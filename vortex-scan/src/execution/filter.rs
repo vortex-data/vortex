@@ -308,7 +308,9 @@ fn reads_row_count(expression: &BoundExpression) -> bool {
 ///
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
 /// announces the projection's, so the conjuncts run back to back and the projection's reads
-/// coalesce with them.
+/// coalesce with them. Once the conjuncts have dropped rows, the announcements the rows that
+/// are left do not read are withdrawn, so a read of the few segments those rows need is not
+/// coalesced with the segments of the rows the filter dropped.
 pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
@@ -317,6 +319,9 @@ pub(super) struct FilterPlanner {
     active: Option<Evaluation>,
     pieces: Vec<Mask>,
     announced: bool,
+    /// The projection segments announced and the rows they were announced for, until the
+    /// announcements the selected rows do not read are withdrawn.
+    projection: Option<(Vec<SegmentId>, usize)>,
     /// Ids for hints, counting down from `u32::MAX` so they never meet an adaptor's fetch ids.
     next_hint: u32,
 }
@@ -358,6 +363,7 @@ impl FilterPlanner {
             active: None,
             pieces: Vec::new(),
             announced: false,
+            projection: None,
             next_hint: u32::MAX,
         }
     }
@@ -429,6 +435,13 @@ impl FilterPlanner {
             dynamic.report(version, selectivity);
         }
     }
+}
+
+/// Whether a filter withdraws the announcements its selected rows do not read.
+///
+/// Experiment (experiments/list-v2): `VORTEX_SCAN_WITHDRAW=off` keeps them.
+fn withdraws() -> bool {
+    !matches!(std::env::var("VORTEX_SCAN_WITHDRAW").as_deref(), Ok("off"))
 }
 
 /// Publishes a hint for each of `segments` not in `seen`, and adds it there.
@@ -520,6 +533,9 @@ impl Planner for FilterPlanner {
                 &mut seen,
                 &mut batch,
             );
+            if withdraws() {
+                self.projection = Some((projection, selected.mask.true_count()));
+            }
             if !batch.is_empty() {
                 return Ok(PlannerOutput::NeedsIO(batch));
             }
@@ -559,6 +575,32 @@ impl Planner for FilterPlanner {
         }
         if self.start_next()? {
             return Ok(PlannerOutput::Continue);
+        }
+        if let Some((announced, rows)) = self.projection.take()
+            && let Some(selected) = &self.selected
+            && selected.mask.true_count() < rows
+        {
+            let read = segments_read(
+                &self.scan.session,
+                std::iter::once(&self.scan.projection),
+                selected.scope.rows.clone(),
+                &selected.mask,
+            )?;
+            let unread: Vec<SegmentId> = announced
+                .into_iter()
+                .filter(|segment| read.binary_search(segment).is_err())
+                .collect();
+            let mut batch = Vec::new();
+            hint(
+                &mut self.next_hint,
+                IoIntent::Withdraw,
+                &unread,
+                &mut FxHashSet::default(),
+                &mut batch,
+            );
+            if !batch.is_empty() {
+                return Ok(PlannerOutput::NeedsIO(batch));
+            }
         }
         let selected = self.selected.take().vortex_expect("selected rows exist");
         Ok(PlannerOutput::Planner(

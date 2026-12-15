@@ -25,6 +25,7 @@ use crate::plan::pipeline::Chain;
 use crate::plan::pipeline::Compiler;
 use crate::plan::pipeline::Scan;
 use crate::plan::selection::selected_slice;
+use crate::plan::weight::values_per_row;
 
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -201,7 +202,12 @@ impl PlanVTable for ListPack {
         // rows that hold all of them; without one they are guessed from the average list.
         let element_rows = elements.row_count();
         let ahead = match plan.element_index().and_then(thinned) {
-            Some(index) => index.element_selection(&list_rows, &mask, element_rows)?,
+            Some(index) => index.element_selection(
+                &list_rows,
+                &mask,
+                values_per_row(&elements)?,
+                exact_ahead(),
+            )?,
             None => guess_elements(&list_rows, &mask, plan.row_count(), element_rows)
                 .map(|guess| -> VortexResult<_> {
                     let len = usize::try_from(guess.end - guess.start)?;
@@ -234,10 +240,23 @@ impl PlanVTable for ListPack {
 /// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX=off` ignores the index and
 /// `VORTEX_LIST_INDEX=<n>` keeps every `n`-th anchor of it.
 fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
-    match std::env::var("VORTEX_LIST_INDEX") {
-        Ok(stride) => Some(Cow::Owned(index.thinned(stride.parse().ok()?))),
-        Err(_) => Some(Cow::Borrowed(index)),
-    }
+    let index = match std::env::var("VORTEX_LIST_INDEX") {
+        Ok(stride) => Cow::Owned(index.thinned(stride.parse().ok()?)),
+        Err(_) => Cow::Borrowed(index),
+    };
+    // Experiment: `VORTEX_LIST_SMALL_READ=<values>` overrides what is read without an estimate.
+    Some(match std::env::var("VORTEX_LIST_SMALL_READ") {
+        Ok(values) => Cow::Owned(index.into_owned().with_small_read(values.parse().ok()?)),
+        Err(_) => index,
+    })
+}
+
+/// Whether an index is read for every element row the lists can hold, and not only for those
+/// a short run of them probably holds.
+///
+/// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX_EXACT` set.
+fn exact_ahead() -> bool {
+    std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some()
 }
 
 /// The fraction of the guessed element span read on either side of it, for lists that are

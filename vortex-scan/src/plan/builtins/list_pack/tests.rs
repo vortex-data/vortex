@@ -93,6 +93,10 @@ enum Lengths {
     /// Lists 4 to 7 are empty, the rest as `Varied`.
     EmptyInTheMiddle,
     AllEmpty,
+    /// Two elements each.
+    Equal,
+    /// Twenty elements in the first list and two in each of the rest.
+    LongFirst,
 }
 
 impl Lengths {
@@ -103,6 +107,9 @@ impl Lengths {
                 Lengths::EmptyInTheMiddle if (4..8).contains(&i) => 0,
                 Lengths::EmptyInTheMiddle => 1 + (i as u64 % 3),
                 Lengths::AllEmpty => 0,
+                Lengths::Equal => 2,
+                Lengths::LongFirst if i == 0 => 20,
+                Lengths::LongFirst => 2,
             })
             .collect()
     }
@@ -142,7 +149,13 @@ impl Lists {
     }
 
     /// The same lists with an element index that anchors every `stride`-th list.
-    fn indexed(mut self, stride: usize) -> VortexResult<Self> {
+    fn indexed(self, stride: usize) -> VortexResult<Self> {
+        self.indexed_with(stride, None)
+    }
+
+    /// As [`Self::indexed`], with an index that reads `pad` element rows on either side of the
+    /// rows a short run of lists is estimated to hold.
+    fn indexed_with(mut self, stride: usize, pad: Option<u64>) -> VortexResult<Self> {
         let lists = self.offsets.len() - 1;
         let anchored: Vec<u64> = (0..=lists as u64).step_by(stride).collect();
         let elements: Vec<u64> = anchored
@@ -151,6 +164,10 @@ impl Lists {
             .collect();
         let element_rows = self.offsets[lists] - self.offsets[0];
         let index = ElementIndex::try_new(anchored, elements, lists as u64, element_rows)?;
+        let index = match pad {
+            Some(pad) => index.with_pad(pad).with_small_read(0),
+            None => index,
+        };
         // SAFETY: the slots are those of the plan `try_new` checked, and the index anchors
         // lists at their offsets.
         self.plan = unsafe {
@@ -418,6 +435,39 @@ fn indexed_lists_read_their_elements_with_their_offsets(
     assert_selected(&lists.array, &mask, run.arrays)
 }
 
+/// One list between far anchors reads the element rows it probably holds, not all the rows
+/// between the anchors: with equal lists those are the rows it holds, and with unequal lists it
+/// reads the rest a round later.
+#[rstest]
+#[case::equal(Lengths::Equal, 1)]
+#[case::unequal(Lengths::LongFirst, 2)]
+fn a_short_run_reads_the_rows_it_probably_holds(
+    #[case] lengths: Lengths,
+    #[case] rounds: usize,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let lists = lists(&store, &lengths.get(LISTS), None, PType::U32, 0, |total| {
+        integers(&store, total)
+    })?
+    .indexed_with(100, Some(0))?;
+    let mask = Mask::from_indices(LISTS, [9]);
+    let run = run(&store, &lists.plan, mask.clone(), false)?;
+    assert_eq!(run.rounds.len(), rounds, "{:?}", run.rounds);
+    let elements_read: Vec<u32> = run
+        .segments()
+        .into_iter()
+        .filter(|&segment| lists.is_element_segment(segment))
+        .collect();
+    let exact = lists.element_segments_for(&mask);
+    if rounds == 1 {
+        assert_eq!(elements_read, exact);
+    } else {
+        assert!(exact.iter().all(|segment| elements_read.contains(segment)));
+        assert!(elements_read.len() < lists.element_segments.len());
+    }
+    assert_selected(&lists.array, &mask, run.arrays)
+}
+
 /// Lists come out in the type their offsets are stored in, whichever reads complete first.
 #[rstest]
 fn offsets_keep_their_stored_type(
@@ -611,6 +661,8 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     let stride = || gs::optional(gs::integers::<usize>().min_value(1).max_value(8));
     let inner_stride = tc.draw(stride());
     let outer_stride = tc.draw(stride());
+    // With little padding, an index reads only what a short run of lists probably holds.
+    let pad = tc.draw(gs::optional(gs::integers::<u64>().max_value(4)));
 
     let store = Store::default();
     let inner = lists_in(
@@ -625,7 +677,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     )
     .unwrap();
     let inner = match inner_stride {
-        Some(stride) => inner.indexed(stride).unwrap(),
+        Some(stride) => inner.indexed_with(stride, pad).unwrap(),
         None => inner,
     };
     // The inner lists are themselves the elements of the outer ones, in segments of their own.
@@ -641,7 +693,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
     )
     .unwrap();
     let outer = match outer_stride {
-        Some(stride) => outer.indexed(stride).unwrap(),
+        Some(stride) => outer.indexed_with(stride, pad).unwrap(),
         None => outer,
     };
     let mask = Mask::from_iter(selected);
@@ -649,7 +701,7 @@ fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
         tc.draw(gs::integers::<usize>().max_value(inflight.len() - 1))
     })
     .unwrap();
-    if inner_stride.is_some() && outer_stride.is_some() {
+    if inner_stride.is_some() && outer_stride.is_some() && pad.is_none() {
         assert!(run.rounds.len() <= 1, "{:?}", run.rounds);
     }
     assert_selected(&outer.array, &mask, run.arrays).unwrap();

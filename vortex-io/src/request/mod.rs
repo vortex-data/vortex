@@ -43,6 +43,8 @@ pub enum IoIntent {
     Prefetch,
     /// Coalescing interest only; never starts an independent read.
     Announce,
+    /// Withdraws the announcements of the target that no read has taken up.
+    Withdraw,
 }
 
 /// One request: a consumer-chosen id and the target it names.

@@ -628,7 +628,7 @@ mod tests {
         }
         for start in 0..lengths.len() {
             for end in start + 1..=lengths.len() {
-                let range = index.element_range(start as u64..end as u64, element_rows);
+                let range = index.element_range(start as u64..end as u64);
                 let (first, last) = (offsets[start], offsets[end]);
                 assert!(
                     range.start <= first && first - range.start < spacing.max(base + 1),

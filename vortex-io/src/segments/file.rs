@@ -44,6 +44,7 @@ use super::SegmentLocation;
 use super::SegmentSource;
 use super::read::IoRequest;
 use super::read::IoRequestStream;
+use super::read::SlotPolicy;
 use super::read::ReadRequest;
 use super::read::RequestId;
 use super::slot::FillHooks;
@@ -188,6 +189,9 @@ struct ReadDriver<R> {
     num_active: usize,
     batches_done: bool,
     concurrency: usize,
+    // Experiment (experiments/list-v2): the reads that can start now, published to the request
+    // stream, and whether requests are taken from it only as slots free up.
+    slots: Option<(Arc<AtomicUsize>, bool)>,
     metrics: RequestMetrics,
 }
 
@@ -206,8 +210,14 @@ impl<R: VortexReadAt> ReadDriver<R> {
             num_active: 0,
             batches_done: false,
             concurrency,
+            slots: None,
             metrics,
         }
+    }
+
+    fn with_slots(mut self, slots: Arc<AtomicUsize>, late: bool) -> Self {
+        self.slots = Some((slots, late));
+        self
     }
 
     fn submit_pending(&mut self) {
@@ -248,6 +258,16 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
         // Observe every batch already available so submission can fill all free slots at once.
         if !this.batches_done {
             loop {
+                if let Some((slots, late)) = &this.slots {
+                    let free = this
+                        .concurrency
+                        .saturating_sub(this.num_active + this.pending.len());
+                    slots.store(free, Ordering::Relaxed);
+                    // A completed read wakes the driver, which then asks for more.
+                    if *late && free == 0 {
+                        break;
+                    }
+                }
                 match this.batches.poll_next_unpin(cx) {
                     Poll::Ready(Some(batch)) => this.pending.extend(batch),
                     Poll::Ready(None) => {
@@ -343,10 +363,28 @@ impl FileSegmentSource {
             max_alignment,
             concurrency,
             metrics.clone(),
-        )
-        .boxed();
+        );
+        // Experiment (experiments/list-v2): `VORTEX_IO_LATE` takes requests from the stream
+        // only as read slots free up, and `VORTEX_COALESCE_LOW=<bytes>` sizes coalesced reads
+        // by the free slots, no smaller than that.
+        let policy = SlotPolicy {
+            late: std::env::var_os("VORTEX_IO_LATE").is_some(),
+            low: std::env::var("VORTEX_COALESCE_LOW")
+                .ok()
+                .and_then(|low| low.parse().ok()),
+        };
+        let slots = (policy.late || policy.low.is_some())
+            .then(|| Arc::new(AtomicUsize::new(concurrency)));
+        let stream = match &slots {
+            Some(slots) => stream.with_slots(Arc::clone(slots), policy).boxed(),
+            None => stream.boxed(),
+        };
 
-        let drive_fut = ReadDriver::new(reader, stream, concurrency, metrics).collect::<()>();
+        let mut driver = ReadDriver::new(reader, stream, concurrency, metrics);
+        if let Some(slots) = slots {
+            driver = driver.with_slots(slots, policy.late);
+        }
+        let drive_fut = driver.collect::<()>();
 
         // Spawn the driver so the runtime makes I/O progress independently of any reader. Readers
         // join it (below) only to surface a panic raised while driving reads.

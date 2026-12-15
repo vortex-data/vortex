@@ -790,3 +790,85 @@ knobs (`VORTEX_SCAN_CHUNK_VALUES`, `VORTEX_SCAN_CHUNK_BUDGET`), ratio to V1 list
   (the unit of parallel compute), object storage wants about 4M (the unit of IO), and
   PolarSignals q00 moves 2x between them on NVMe. Open: size chunks by where the file is, or
   let a chunk's compute run on several tasks while its reads stay together.
+
+## E17: a short run of lists reads what it probably holds
+
+With the index, a selection reads every element row between the anchors around it: under one
+anchor spacing before and under two after. For ten lists that is far more than they hold, and
+the lists of a nested list are the elements of the list around it, so the over-read multiplies
+at each level down. E15 showed it: `LIMIT 10` on the nested tables got slower on NVMe than
+with the average-length guess (structs 4.2 to 6.2 ms, events 3.9 to 6.4 ms).
+
+Change: for one contiguous run of lists, estimate the rows it holds by taking the lists between
+two anchors to be equally long, pad the estimate by `max(len/8, 2048)` rows, and read that
+when it is under half of what lies between the anchors. A list that proves the estimate wrong
+reads the rest a round later, through the path a file without an index uses.
+`VORTEX_LIST_INDEX_EXACT` restores reading everything between the anchors.
+
+Read-ahead over all 115 listbench queries: 5 segments missed (three queries on the
+heavy-tailed table), against 0 when reading everything. A first version also narrowed every
+run of a scattered selection: 442 misses, 28% of the list sources of the heavy-tailed table's
+filtered queries took a second round, so it was limited to one run.
+
+Timings (`e17-*`, ratio to V1 list; S3 listbench is shapes 1, 2, 9 at 7 iterations, minimum):
+
+| Shape, storage        | Everything between anchors | Narrowed |
+| --------------------- | -------------------------- | -------- |
+| LIMIT 10, S3          | 0.58x                      | 0.51x    |
+| 1% range, S3          | 0.88x                      | 0.86x    |
+| one row, S3           | 0.78x                      | 0.79x    |
+| LIMIT 10, NVMe (E18)  | 1.00 (base)                | 0.78     |
+
+Nothing else moves outside the noise: PolarSignals NVMe 0.865x (0.862x), StatPopGen NVMe
+1.003x (1.011x). The gain is real but narrow: `LIMIT` and short ranges on nested columns.
+
+### S3 timings are noisy: how they are compared from here on
+
+The same query on the simulator varies by 30-50% between iterations (PolarSignals q00, V1:
+236-349 ms over seven), and a run's median moves by 10-20% between runs of the same binary:
+PolarSignals q05 reads no list, and its V2 median was 87 ms in `e15` and 111 ms in `e17`.
+The simulator draws each GET's latency from the measured distribution, tails included, so
+this is what S3 does, not an artifact. `ab.py` pools the iterations of repeated, interleaved
+runs and prints the ratio of the minimums and of the medians. A difference under about 10% on
+one query on S3 is not a result.
+
+PolarSignals on S3, both V2 runs pooled against V1 (minimum, median): q00 0.99, 1.16; q01
+1.18, 1.12; q03 1.42, 1.15; q05 1.37, 1.55; q08 1.04, 1.15; the other eight 0.42-1.08;
+geomean 0.83, 0.83. So q01, q03, q05 and probably q08 are real gaps, and q00 is not clear.
+
+## E18: narrow every run when the read is heavy? No.
+
+A point lookup on the heavy-tailed table was 1.8x V1 on S3 (201 ms against 112 ms) and read
+16 MB where V1 read 0.9 MB. Hypothesis: a one-row selection after a filter is one slice of a
+mask, not an all-true mask, so E17 did not narrow it. Change: narrow any selection, run by
+run, when everything between the anchors weighs more than 2^18 values (rows times
+`values_per_row` of the elements).
+
+Result (`e18-*`, two interleaved S3 runs of 7 iterations pooled; NVMe 3 iterations):
+
+- The point lookup did not move: 201 ms either way. The hypothesis was wrong, see below.
+- S3, filtered shapes, ratio to V1 (minimum): 1.05-1.12x narrowed, 1.06-1.11x not. No gain.
+- NVMe, filtered shapes, ratio to not narrowing: 1.03-1.14x (filter 50%: 1.14x). A loss: 440
+  segments missed, all on the heavy-tailed table, each a second round.
+
+So narrowing stays limited to one run of lists (now also a single slice of a mask), and the
+weight threshold is kept only so that a small read is never narrowed.
+
+### What the point lookup was really reading
+
+`FilterPlanner` announces the projection's segments for the chunk's rows before the filter
+runs (upstream behaviour: a request registered and never polled, so that the coalescer can fold
+it into a nearby read). The announcements stay for the life of the chunk. When the filter
+keeps one row, the projection asks for that row's one element segment, and the coalescer folds
+the announced neighbours into it up to its 16 MiB cap: 16 MB read for 0.9 MB needed. Nothing
+about lists: any wide column under a selective filter over-reads this way on V2.
+
+Fix: when the conjuncts have dropped rows, the filter planner computes the segments the rows
+that are left read and withdraws the other announcements (`IoIntent::Withdraw`, which drops
+the held request). `VORTEX_SCAN_WITHDRAW=off` keeps them. Trace of the lookup's data round:
+
+| Announcements | GET for the elements | Cost   |
+| ------------- | -------------------- | ------ |
+| kept          | 16.16 MB             | 149 ms |
+| withdrawn     | 1.80 MB              | 42 ms  |
+| V1            | 0.90 MB (a round later) | 53 ms |
