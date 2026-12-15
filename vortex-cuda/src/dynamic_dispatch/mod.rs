@@ -645,7 +645,6 @@ mod tests {
     use crate::CudaBufferExt;
     use crate::CudaExecutionCtx;
     use crate::cuda_session;
-    use crate::executor::CudaArrayExt;
     use crate::executor::CudaDispatchMode;
     use crate::hybrid_dispatch::try_gpu_dispatch;
     use crate::session::CudaSession;
