@@ -75,6 +75,8 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                #[cfg(feature = "pco")]
+                excluded.extend([integer::BinnedIntScheme.id(), float::BinnedFloatScheme.id()]);
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -94,6 +96,8 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
+                    integer::BinnedIntScheme.id(),
+                    float::BinnedFloatScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -703,6 +707,7 @@ mod tests {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
         vortex_pivco::initialize(&session);
+        vortex_binned::initialize(&session);
         for family in EDITION_FAMILIES {
             session.editions().declare_family(family)?;
         }
@@ -716,13 +721,24 @@ mod tests {
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let compact = builder.clone().with_compact();
+        let cuda = builder.clone().only_cuda_compatible();
         let pivco = integer::PivcoScheme.id();
-        let has = |preset: &BtrBlocksCompressorBuilder| {
-            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
-        };
-        assert_eq!(has(&builder), unstable);
-        assert_eq!(has(&builder.clone().with_compact()), unstable);
-        assert!(!has(&builder.only_cuda_compatible()));
+        for id in [
+            pivco,
+            integer::BinnedIntScheme.id(),
+            float::BinnedFloatScheme.id(),
+        ] {
+            let has = |preset: &BtrBlocksCompressorBuilder| {
+                preset.allowed_schemes().iter().any(|s| s.id() == id)
+            };
+            assert_eq!(has(&builder), unstable);
+            assert_eq!(
+                has(&compact),
+                unstable && (id == pivco || !cfg!(feature = "pco"))
+            );
+            assert!(!has(&cuda));
+        }
         Ok(())
     }
 
