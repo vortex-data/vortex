@@ -44,6 +44,61 @@ use crate::DEFAULT_BINNED_BLOCK_SIZE;
 /// predicates (`<`, `<=`, `>`, `>=`) can execute via `vortex.pivco` spine-walking.
 const OP_PHA_PROMOTE_MAX_PENALTY_BPV: f64 = 0.02;
 
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+fn coprime_step(n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let mut step = 37 % n;
+    if step == 0 {
+        step = 1;
+    }
+    while gcd(step, n) != 1 {
+        step += 1;
+        if step == n {
+            step = 1;
+        }
+    }
+    step
+}
+
+/// Samples short consecutive runs spread across `values` to avoid periodic aliasing.
+///
+/// Within each stratum of 16-row slots, the chosen slot rotates by a step coprime to the
+/// slot count so no stratum size collapses the rotation to a fixed offset.
+pub(crate) fn sample_values<T: Copy>(
+    values: &[T],
+    mask: &Mask,
+    target_samples: usize,
+) -> impl Iterator<Item = T> + Clone {
+    const RUN: usize = 16;
+    let stride = values.len().div_ceil(target_samples).max(1) * RUN;
+    let all_valid = mask.all_true();
+    values
+        .chunks(stride)
+        .enumerate()
+        .flat_map(move |(i, chunk)| {
+            let runs = chunk.len().div_ceil(RUN);
+            let step = coprime_step(runs);
+            let start = (i * step % runs) * RUN;
+            chunk[start..]
+                .iter()
+                .take(RUN)
+                .enumerate()
+                .filter_map(move |(j, &x)| {
+                    (all_valid || mask.value(i * stride + start + j)).then_some(x)
+                })
+        })
+}
+
 /// Chooses `OP-PHA` when its estimated cost is within `OP_PHA_PROMOTE_MAX_PENALTY_BPV`
 /// (`0.02 bpv`) of `PHA`, otherwise chooses `PHA`.
 fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
@@ -52,13 +107,11 @@ fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
         return ByteOptions::op_pha().with_block_size(block_size);
     }
     let mut counts = [0u64; 256];
-    let step = (n / 16_384).max(1);
     let mut sn = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        counts[usize::from(syms[i])] += 1;
+    let all_valid = Mask::new_true(n);
+    for sym in sample_values(syms, &all_valid, 16_384) {
+        counts[usize::from(sym)] += 1;
         sn += 1;
-        i += step;
     }
     let pha_opts = ByteOptions::pha().with_block_size(block_size);
     let op_opts = ByteOptions::op_pha().with_block_size(block_size);
@@ -104,8 +157,6 @@ fn encode_masked<T: Copy>(
         };
     }
     let all_valid = mask.all_true();
-    let step = (n / 16_384).max(1);
-    let mut sample = Vec::with_capacity(n.div_ceil(step));
     let mut min = u64::MAX;
     let mut max = 0;
     for (i, &x) in vals.iter().enumerate() {
@@ -113,11 +164,9 @@ fn encode_masked<T: Copy>(
             let q = ordered(x);
             min = min.min(q);
             max = max.max(q);
-            if i % step == 0 {
-                sample.push(q);
-            }
         }
     }
+    let mut sample: Vec<u64> = sample_values(vals, mask, 16_384).map(&ordered).collect();
     if sample.is_empty() {
         sample.push(min);
     }
@@ -160,10 +209,11 @@ fn trailing_zeros<T: Copy>(vals: &[T], mask: &Mask, limit: u8, bits: impl Fn(T) 
 }
 
 fn encode_f64_learned(vals: &[f64], mask: &Mask, block_size: usize) -> EncodedBinned {
-    if mask.all_true() {
-        return binned::encode_f64_learned(vals, block_size);
-    }
-    let tz = trailing_zeros(vals, mask, binned::MAX_TZ_F64, f64::to_bits);
+    let tz = if mask.all_true() {
+        binned::detect_f64_tz(vals)
+    } else {
+        trailing_zeros(vals, mask, binned::MAX_TZ_F64, f64::to_bits)
+    };
     if tz == 0 {
         return encode_masked(vals, mask, block_size, tz, f64_to_ordered_tz0);
     }
@@ -173,10 +223,11 @@ fn encode_f64_learned(vals: &[f64], mask: &Mask, block_size: usize) -> EncodedBi
 }
 
 fn encode_f32_learned(vals: &[f32], mask: &Mask, block_size: usize) -> EncodedBinned {
-    if mask.all_true() {
-        return binned::encode_f32_learned(vals, block_size);
-    }
-    let tz = trailing_zeros(vals, mask, binned::MAX_TZ_F32, |x| u64::from(x.to_bits()));
+    let tz = if mask.all_true() {
+        binned::detect_f32_tz(vals)
+    } else {
+        trailing_zeros(vals, mask, binned::MAX_TZ_F32, |x| u64::from(x.to_bits()))
+    };
     encode_masked(vals, mask, block_size, tz, |x| {
         f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz))
     })
@@ -361,12 +412,6 @@ impl Binned {
             PType::F64 => encode_f64_learned(array.as_slice::<f64>(), &mask, block_size),
             PType::F32 => encode_f32_learned(array.as_slice::<f32>(), &mask, block_size),
             PType::F16 => encode_f16_learned(array.as_slice::<f16>(), &mask, block_size),
-            PType::I64 if mask.all_true() => {
-                binned::encode_i64_learned(array.as_slice::<i64>(), block_size)
-            }
-            PType::U64 if mask.all_true() => {
-                binned::encode_u64_learned(array.as_slice::<u64>(), block_size)
-            }
             ptype => vortex_array::match_each_integer_ptype!(ptype, |I| {
                 let bias = if ptype.is_signed_int() {
                     1i128 << (ptype.bit_width() - 1)

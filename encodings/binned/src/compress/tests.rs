@@ -338,4 +338,18 @@ fn nullable_learned_widths_round_trip() -> VortexResult<()> {
     round_trip!(f64);
     Ok(())
 }
->>>>>>> e3efe8ccd9 (Share the Binned compressor across integer and floating-point inputs)
+
+#[test]
+fn periodic_alternating_f64_learns_singleton_bins() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let vals: Vec<f64> = (0..32_768)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 2.0_f64.next_up() })
+        .collect();
+    let input = PrimitiveArray::from_iter(vals);
+    let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+    // Both values land in singleton bins (ebits == 0), so no residual payload bytes are written
+    // beyond the 16-byte trailing slack.
+    assert!(encoded.data().raw_bits().len() <= 16);
+    assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
+    Ok(())
+}
