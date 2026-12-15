@@ -182,9 +182,7 @@ def _literal_value(
                 )
                 for item in items
             ]
-            element = members[0][0]
-            if any(dtype != element for dtype, _ in members):
-                raise ValueError("Substrait list elements must share a type")
+            element = _list_element_type([dtype for dtype, _ in members])
             return (_dtype.list_(element, nullable=nullable), [value for _, value in members])
         case "empty_list":
             # The element type and the list's own nullability live on Type.List.
@@ -212,6 +210,28 @@ def _literal_value(
             raise NotImplementedError
         case literal_type:
             raise ValueError(f"unknown literal_type {literal_type}")
+
+
+def _list_element_type(types: list[_dtype.DType]) -> _dtype.DType:
+    first = types[0]
+    if all(dtype == first for dtype in types):
+        return first
+
+    # Empty lists declare the child type while populated lists infer it from values.
+    # Merge the nullable flags at every depth, keeping the leaf types strict.
+    def merge(fields: list[pa.Field]) -> pa.Field:
+        nullable = any(field.nullable for field in fields)
+        dtype = fields[0].type
+        list_types = (pa.ListType, pa.LargeListType, pa.ListViewType, pa.LargeListViewType)
+        children = [field.type.value_field for field in fields if isinstance(field.type, list_types)]
+        if len(children) == len(fields):
+            dtype = pa.list_(merge(children))
+        elif any(field.type != dtype for field in fields):
+            raise ValueError("Substrait list elements must share a type")
+        return pa.field("item", dtype, nullable=nullable)
+
+    field = merge([pa.field("item", dtype.to_arrow_type(), nullable=dtype.is_nullable()) for dtype in types])
+    return _dtype.DType.from_arrow(field.type, non_nullable=not field.nullable)
 
 
 def _uuid_dtype(nullable: bool) -> _dtype.DType:

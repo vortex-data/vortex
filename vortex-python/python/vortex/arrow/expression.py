@@ -14,7 +14,7 @@ from substrait.proto import (
 
 from vortex._lib.expr import Expr
 
-from ..substrait import extended_expression
+from ..substrait import Expression, extended_expression, reference_segment
 
 
 @overload
@@ -60,7 +60,9 @@ def _normalize_view_literals(expression: pc.Expression) -> pc.Expression | None:
     for i, field in enumerate(batch.schema):
         target = _field_for_substrait(field)
         if target.type != field.type:
-            batch = batch.set_column(i, target, batch.column(i).cast(target.type))
+            # PyArrow 17 has no view-to-string or view-to-binary cast kernels.
+            column = pa.array([batch.column(i)[0].as_py()], type=target.type)
+            batch = batch.set_column(i, target, column)
     if batch is original:
         return None
 
@@ -69,6 +71,34 @@ def _normalize_view_literals(expression: pc.Expression) -> pc.Expression | None:
         writer.write_batch(batch)
     normalized = restore(sink.getvalue())
     return normalized if isinstance(normalized, pc.Expression) else None
+
+
+def _restore_timestamp_units(expr: Expression, schema: pa.Schema) -> None:
+    """Restore the field unit that Arrow normalizes to microseconds in timestamp_tz literals."""
+    if not expr.HasField("scalar_function"):
+        return
+    args = expr.scalar_function.arguments
+    for arg in args:
+        if arg.HasField("value"):
+            _restore_timestamp_units(arg.value, schema)
+    if len(args) != 2:
+        return
+    for field, scalar in ((args[0].value, args[1].value), (args[1].value, args[0].value)):
+        if not scalar.literal.HasField("timestamp_tz") or not field.selection.HasField("direct_reference"):
+            continue
+        path = reference_segment(field.selection.direct_reference)
+        if len(path) != 1:
+            continue
+        dtype = schema.field(path[0]).type
+        if not isinstance(dtype, pa.TimestampType) or dtype.tz != "UTC" or dtype.unit not in ("s", "ms"):
+            continue
+        divisor, precision = (1_000_000, 0) if dtype.unit == "s" else (1_000, 3)
+        value, remainder = divmod(scalar.literal.timestamp_tz, divisor)
+        if remainder:
+            raise ValueError(f"UTC timestamp literal cannot be represented exactly in {dtype.unit}")
+        timestamp = scalar.literal.precision_timestamp_tz
+        timestamp.precision = precision
+        timestamp.value = value
 
 
 def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:
@@ -85,6 +115,8 @@ def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:
     substrait_object = ExtendedExpression()
     substrait_object.ParseFromString(bytes(serialized))
 
+    for ref in substrait_object.referred_expr:
+        _restore_timestamp_units(ref.expression, schema)
     expressions = extended_expression(substrait_object)
 
     if len(expressions) < 0 or len(expressions) > 1:

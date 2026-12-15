@@ -197,7 +197,10 @@ class TestArrowToVortexWithViews:
 class TestArrowToVortexTemporal:
     """Temporal literals are built as typed values, since Vortex does not cast integers to them."""
 
-    @pytest.mark.parametrize(("arrow_type", "value", "other"), TEMPORAL_CASES)
+    @pytest.mark.parametrize(
+        ("arrow_type", "value", "other"),
+        [*TEMPORAL_CASES, (pa.timestamp("s", tz="UTC"), -1, 1), (pa.timestamp("ms", tz="UTC"), 1, -1)],
+    )
     def test_equality(self, arrow_type: pa.DataType, value: object, other: object) -> None:
         schema = pa.schema([("col", arrow_type)])
         vortex_expr = arrow_to_vortex(pc.field("col") == pa.scalar(value, type=arrow_type), schema)
@@ -278,14 +281,15 @@ def test_substrait_list_with_typed_null(null_index: int) -> None:
     assert result.scalar_at(0).as_py() == ([None, 7] if null_index == 0 else [7, None])
 
 
-def test_substrait_nested_list_with_empty_list() -> None:
+@pytest.mark.parametrize("nullable", [True, False])
+def test_substrait_nested_list_with_empty_list(nullable: bool) -> None:
     literal = Expression.Literal()
     empty = literal.list.values.add().empty_list
     empty.nullability = Type.NULLABILITY_REQUIRED
-    empty.type.i16.nullability = Type.NULLABILITY_REQUIRED
+    empty.type.i16.nullability = Type.NULLABILITY_NULLABLE if nullable else Type.NULLABILITY_REQUIRED
     literal.list.values.add().list.values.add(i16=-1)
     result = vx.array([0]).apply(vx_substrait.literal(literal))
-    assert result.dtype == vx.list_(vx.list_(vx.int_(16)))
+    assert result.dtype == vx.list_(vx.list_(vx.int_(16, nullable=nullable)))
     assert result.scalar_at(0).as_py() == [[], [-1]]
 
 
