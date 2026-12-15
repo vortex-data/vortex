@@ -85,7 +85,7 @@ pub(super) fn coalesce_null_structs(
     session: &VortexSession,
 ) -> SendableSequentialStream {
     let dtype = stream.dtype();
-    if !matches!(dtype, DType::Struct(_, Nullability::Nullable)) || !supports_null_runs(dtype) {
+    if !matches!(dtype, DType::Struct(_, Nullability::Nullable)) {
         return stream;
     }
     let dtype = dtype.clone();
@@ -93,10 +93,14 @@ pub(super) fn coalesce_null_structs(
     let chunks = try_stream! {
         let stream = stream.peekable();
         pin_mut!(stream);
+        let mut supported = None;
         while let Some(item) = stream.next().await {
             let mut chunk = item?;
             let mut len = chunk.array().len();
-            if is_absent(&chunk) {
+            if len < MAX_NULL_RUN_ROWS
+                && is_absent(&chunk)
+                && *supported.get_or_insert_with(|| supports_null_runs(chunk.array().dtype()))
+            {
                 while len < MAX_NULL_RUN_ROWS
                     && let Some(next) = stream.as_mut().next_if(|item| {
                         item.as_ref().is_ok_and(|next| {
