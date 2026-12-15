@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use hegel::TestCase;
+use hegel::generators as gs;
 use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
@@ -113,6 +115,8 @@ struct Lists {
     offsets: Vec<u64>,
     /// The element rows each element segment holds, by segment id.
     element_segments: Vec<(u32, Range<u64>)>,
+    /// The segments holding the offsets.
+    offsets_segments: Range<u32>,
 }
 
 impl Lists {
@@ -154,6 +158,22 @@ fn lists(
     base: u64,
     elements: impl Fn(u64) -> VortexResult<(ArrayRef, PlanRef)>,
 ) -> VortexResult<Lists> {
+    lists_in(store, lengths, valid, ptype, base, ELEMENT_CHUNK, 5, elements)
+}
+
+/// As [`lists`], with elements in segments of `element_chunk` and the first `offsets_split`
+/// offsets in a chunk of their own.
+#[allow(clippy::too_many_arguments)]
+fn lists_in(
+    store: &Store,
+    lengths: &[u64],
+    valid: Option<Vec<bool>>,
+    ptype: PType,
+    base: u64,
+    element_chunk: usize,
+    offsets_split: usize,
+    elements: impl Fn(u64) -> VortexResult<(ArrayRef, PlanRef)>,
+) -> VortexResult<Lists> {
     let mut offsets = vec![base];
     for length in lengths {
         offsets.push(offsets[offsets.len() - 1] + length);
@@ -161,17 +181,26 @@ fn lists(
     let total = offsets[offsets.len() - 1];
     let first_segment = store.len() as u32;
     let (elements, elements_plan) = elements(total)?;
-    let element_segments = (0..total.div_ceil(ELEMENT_CHUNK as u64))
+    let element_segments = (0..total.div_ceil(element_chunk as u64))
         .map(|chunk| {
-            let start = chunk * ELEMENT_CHUNK as u64;
+            let start = chunk * element_chunk as u64;
             (
                 first_segment + chunk as u32,
-                start..total.min(start + ELEMENT_CHUNK as u64),
+                start..total.min(start + element_chunk as u64),
             )
         })
         .collect();
     let offsets_array = offsets_array(&offsets, ptype)?;
-    let offsets_plan = store.chunked(&offsets_array, &[5, lengths.len() + 1 - 5])?;
+    let first_offsets_segment = store.len() as u32;
+    let offsets_plan = if (1..=lengths.len()).contains(&offsets_split) {
+        store.chunked(
+            &offsets_array,
+            &[offsets_split, lengths.len() + 1 - offsets_split],
+        )?
+    } else {
+        store.flat(&offsets_array)?
+    };
+    let offsets_segments = first_offsets_segment..store.len() as u32;
     let (validity, validity_plan) = match &valid {
         Some(valid) => {
             let bools = BoolArray::from_iter(valid.iter().copied()).into_array();
@@ -200,15 +229,21 @@ fn lists(
         array,
         offsets,
         element_segments,
+        offsets_segments,
     })
 }
 
 /// `total` integer elements, ten times their row, in segments of [`ELEMENT_CHUNK`].
 fn integers(store: &Store, total: u64) -> VortexResult<(ArrayRef, PlanRef)> {
+    integers_in(store, total, ELEMENT_CHUNK)
+}
+
+/// `total` integer elements, ten times their row, in segments of `chunk`.
+fn integers_in(store: &Store, total: u64, chunk: usize) -> VortexResult<(ArrayRef, PlanRef)> {
     let array = PrimitiveArray::from_iter((0..total as i32).map(|row| row * 10)).into_array();
-    let mut sizes = vec![ELEMENT_CHUNK; total as usize / ELEMENT_CHUNK];
-    if !(total as usize).is_multiple_of(ELEMENT_CHUNK) {
-        sizes.push(total as usize % ELEMENT_CHUNK);
+    let mut sizes = vec![chunk; total as usize / chunk];
+    if !(total as usize).is_multiple_of(chunk) {
+        sizes.push(total as usize % chunk);
     }
     let plan = store.chunked(&array, &sizes)?;
     Ok((array, plan))
@@ -231,6 +266,19 @@ impl Run {
 /// Runs `plan` over all its rows under `mask`, completing reads only while the scan waits,
 /// oldest first or newest first.
 fn run(store: &Store, plan: &PlanRef, mask: Mask, lifo: bool) -> VortexResult<Run> {
+    run_in_order(store, plan, mask, |inflight| {
+        if lifo { inflight.len() - 1 } else { 0 }
+    })
+}
+
+/// Runs `plan` over all its rows under `mask`, completing one read whenever the scan waits:
+/// the one `next` picks out of the number in flight.
+fn run_in_order(
+    store: &Store,
+    plan: &PlanRef,
+    mask: Mask,
+    mut next: impl FnMut(&[ReadRequest]) -> usize,
+) -> VortexResult<Run> {
     let rows = 0..plan.row_count();
     let mut scan = Scan::try_new(SESSION.clone(), plan.clone(), vec![Split { rows, mask }])?;
     let mut inflight: Vec<ReadRequest> = Vec::new();
@@ -249,12 +297,10 @@ fn run(store: &Store, plan: &PlanRef, mask: Mask, lifo: bool) -> VortexResult<Ru
                     round.sort_unstable();
                     rounds.push(std::mem::take(&mut round));
                 }
-                let read = if lifo {
-                    inflight.pop()
-                } else {
-                    (!inflight.is_empty()).then(|| inflight.remove(0))
+                if inflight.is_empty() {
+                    return Err(vortex_err!("scan waits with no reads in flight"));
                 }
-                .ok_or_else(|| vortex_err!("scan waits with no reads in flight"))?;
+                let read = inflight.remove(next(&inflight));
                 scan.deliver(read.id, store.read(read.segment_id))?;
             }
             Turn::Done => break,
@@ -424,4 +470,109 @@ fn decreasing_offsets_fail_the_scan() -> VortexResult<()> {
         "{error}"
     );
     Ok(())
+}
+
+/// An inner list may finish without elements it asked for ahead of its offsets. The outer
+/// list has not read them ahead itself when its own guess was shorter, and must not be left
+/// waiting for them.
+///
+/// The first two outer lists are long and the rest short, so the outer list guesses few inner
+/// lists for them. The first inner lists are nearly empty and the rest long, so the inner list
+/// guesses many elements for the ten it is asked for and needs two. Everything else arrives
+/// before the outer offsets do, so the inner list runs to its end in one step.
+#[test]
+fn a_nested_list_finishes_without_its_read_ahead() -> VortexResult<()> {
+    let store = Store::default();
+    let mut inner_lengths = vec![1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    inner_lengths.extend([9; 10]);
+    let inner = lists_in(&store, &inner_lengths, None, PType::U32, 0, 4, 0, |total| {
+        integers_in(&store, total, 4)
+    })?;
+    let mut outer_lengths = vec![5, 5];
+    outer_lengths.extend([1; 10]);
+    let outer = lists_in(&store, &outer_lengths, None, PType::U32, 0, 4, 0, |_| {
+        Ok((inner.array.clone(), inner.plan.clone()))
+    })?;
+    let mask = Mask::from_iter((0..outer_lengths.len()).map(|list| list < 2));
+    let run = run_in_order(&store, &outer.plan, mask.clone(), |inflight| {
+        inflight
+            .iter()
+            .position(|read| !outer.offsets_segments.contains(&*read.segment_id))
+            .unwrap_or(0)
+    })?;
+    // The inner list's guess reached element segments its two elements are not in.
+    let elements_read = run
+        .segments()
+        .into_iter()
+        .filter(|&segment| inner.is_element_segment(segment))
+        .count();
+    assert!(elements_read < inner.element_segments.len());
+    assert_selected(&outer.array, &mask, run.arrays)
+}
+
+/// A list of lists comes out whole whatever the lengths at either level, the lists selected,
+/// the size of the element segments, and the order the reads complete in. The inner lists read
+/// elements ahead of their offsets, and may finish without some of them.
+#[vortex_hegel::test(test_cases = 200)]
+fn nested_lists_survive_any_shape_and_read_order(tc: TestCase) {
+    let outer_lengths = tc.draw(
+        gs::vecs(gs::integers::<u64>().max_value(5))
+            .min_size(1)
+            .max_size(48),
+    );
+    let inner_count = usize::try_from(outer_lengths.iter().sum::<u64>()).unwrap();
+    let inner_lengths = tc.draw(
+        gs::vecs(gs::integers::<u64>().max_value(9))
+            .min_size(inner_count)
+            .max_size(inner_count),
+    );
+    let inner_valid = tc.draw(
+        gs::vecs(gs::booleans())
+            .min_size(inner_count)
+            .max_size(inner_count),
+    );
+    // Lists read elements ahead only when most of their rows are selected.
+    let selected = if tc.draw(gs::booleans()) {
+        vec![true; outer_lengths.len()]
+    } else {
+        tc.draw(
+            gs::vecs(gs::booleans())
+                .min_size(outer_lengths.len())
+                .max_size(outer_lengths.len()),
+        )
+    };
+    let element_chunk = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
+    let inner_split = tc.draw(gs::integers::<usize>().max_value(inner_count));
+    let outer_split = tc.draw(gs::integers::<usize>().max_value(outer_lengths.len()));
+
+    let store = Store::default();
+    let inner = lists_in(
+        &store,
+        &inner_lengths,
+        Some(inner_valid),
+        PType::U32,
+        0,
+        element_chunk,
+        inner_split,
+        |total| integers_in(&store, total, element_chunk),
+    )
+    .unwrap();
+    // The inner lists are themselves the elements of the outer ones, in segments of their own.
+    let outer = lists_in(
+        &store,
+        &outer_lengths,
+        None,
+        PType::U32,
+        0,
+        element_chunk,
+        outer_split,
+        |_| Ok((inner.array.clone(), inner.plan.clone())),
+    )
+    .unwrap();
+    let mask = Mask::from_iter(selected);
+    let run = run_in_order(&store, &outer.plan, mask.clone(), |inflight| {
+        tc.draw(gs::integers::<usize>().max_value(inflight.len() - 1))
+    })
+    .unwrap();
+    assert_selected(&outer.array, &mask, run.arrays).unwrap();
 }

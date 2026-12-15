@@ -315,12 +315,18 @@ impl ElementScan {
                 .ok_or_else(|| vortex_err!("List elements got segment {segment} unasked"))?;
             self.scan.deliver(read, bytes)?;
         }
+        // Reads whose segment was read ahead. Like any driver of a scan, they are delivered
+        // only once the scan waits, when it has handed over every read it queued.
+        let mut arrived = Vec::new();
+        // Reads to pass on. A nested list asks for elements ahead that it may not need, so the
+        // scan can finish without them: they are passed on only once the scan waits.
+        let mut missed = Vec::new();
         loop {
             match self.scan.step()? {
                 Turn::Read(read) => {
                     if let Some(bytes) = speculation.arrived.get(&read.segment_id) {
                         speculation.used.insert(read.segment_id);
-                        self.scan.deliver(read.id, bytes.clone())?;
+                        arrived.push((read.id, bytes.clone()));
                         continue;
                     }
                     self.reads
@@ -330,12 +336,22 @@ impl ElementScan {
                     if speculation.pending.contains(&read.segment_id) {
                         speculation.used.insert(read.segment_id);
                     } else {
-                        speculation.missed += 1;
-                        cx.request_read(read.segment_id);
+                        missed.push(read.segment_id);
                     }
                 }
                 Turn::Output(_, array) => self.elements.push(array),
-                Turn::Waiting => return Ok(false),
+                Turn::Waiting if arrived.is_empty() => {
+                    speculation.missed += missed.len();
+                    for segment in missed {
+                        cx.request_read(segment);
+                    }
+                    return Ok(false);
+                }
+                Turn::Waiting => {
+                    for (read, bytes) in arrived.drain(..) {
+                        self.scan.deliver(read, bytes)?;
+                    }
+                }
                 Turn::Done => return Ok(true),
             }
         }
