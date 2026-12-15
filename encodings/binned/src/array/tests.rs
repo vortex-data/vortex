@@ -95,7 +95,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
                 Validity::NonNullable,
             )?
             .into_array();
-
+            assert!(array.execute_scalar(0, &mut ctx).is_ok());
             assert!(array.execute_scalar(1, &mut ctx).is_err());
             assert!(array.execute::<PrimitiveArray>(&mut ctx).is_err());
         }

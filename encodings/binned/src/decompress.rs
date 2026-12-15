@@ -14,8 +14,9 @@ use vortex_array::dtype::half::f16;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::ValidityVTable;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
+use vortex_pivco::Pivco;
 
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
@@ -51,6 +52,98 @@ pub(crate) fn decode_binned(
 
     let data = array.data();
     let decoder = Decoder::new(data)?;
+    let offset = data.offset();
+    let tz = data.tz();
+    let pow2_table = data.is_pow2_table();
+
+    if let Some(pb) = array.bin_ids().as_opt::<Pivco>() {
+        // Decode complete blocks directly into the output for native 64-bit types.
+        // Sliced edges and narrower types share one reusable scratch buffer.
+        macro_rules! decode_blocks {
+            ($ty:ty, $unpack:expr) => {{
+                let mut out = BufferMut::<$ty>::zeroed_in(len, ctx.allocator().clone());
+                let mut unpack = $unpack;
+                pb.data().try_for_each_selected_block(
+                    len,
+                    |_, _, _| true,
+                    |b, start, syms| {
+                        let block = decoder.block(b, syms)?;
+                        let skip = offset.saturating_sub(start);
+                        let first = start.saturating_sub(offset);
+                        let count = (syms.len() - skip).min(len - first);
+                        unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
+                        Ok(())
+                    },
+                )?;
+                return Ok(PrimitiveArray::new(out.freeze(), validity));
+            }};
+        }
+        macro_rules! decode_direct {
+            ($ty:ty, $method:ident) => {{
+                let mut scratch = Vec::new();
+                decode_blocks!($ty, |block: &crate::block::Block<'_>,
+                                     skip: usize,
+                                     dst: &mut [$ty]| {
+                    if dst.len() == block.len() {
+                        block.$method(dst);
+                    } else {
+                        scratch.resize(block.len(), <$ty>::default());
+                        block.$method(&mut scratch);
+                        dst.copy_from_slice(&scratch[skip..skip + dst.len()]);
+                    }
+                });
+            }};
+        }
+        macro_rules! decode_pivco_mapped {
+            ($ty:ty, $convert:expr) => {{
+                let mut scratch = Vec::new();
+                decode_blocks!($ty, |block: &crate::block::Block<'_>,
+                                     skip: usize,
+                                     dst: &mut [$ty]| {
+                    scratch.resize(block.len(), 0);
+                    block.unpack(&mut scratch);
+                    let convert = $convert;
+                    for (value, &q) in dst.iter_mut().zip(&scratch[skip..]) {
+                        *value = convert(q);
+                    }
+                });
+            }};
+        }
+        match ptype {
+            PType::F64 => decode_direct!(f64, unpack_f64),
+            PType::F32 => {
+                let width_mask = u32::MAX >> tz;
+                let top_bit = 1u32 << (31 - tz);
+                decode_pivco_mapped!(f32, |q| binned::ordered_quant_to_f32(
+                    q, tz, width_mask, top_bit
+                ));
+            }
+            PType::F16 => {
+                let width_mask = u16::MAX >> tz;
+                let top_bit = 1u16 << (15 - tz);
+                decode_pivco_mapped!(f16, |q| ordered_quant_to_f16(q, tz, width_mask, top_bit));
+            }
+            PType::U8 => decode_pivco_mapped!(u8, |q: u64| q as u8),
+            PType::U16 => decode_pivco_mapped!(u16, |q: u64| q as u16),
+            PType::U32 => decode_pivco_mapped!(u32, |q: u64| q as u32),
+            PType::I8 => {
+                let flip = if pow2_table { 0u8 } else { 0x80u8 };
+                decode_pivco_mapped!(i8, |q: u64| ((q as u8) ^ flip) as i8);
+            }
+            PType::I16 => {
+                let flip = if pow2_table { 0u16 } else { 0x8000u16 };
+                decode_pivco_mapped!(i16, |q: u64| ((q as u16) ^ flip) as i16);
+            }
+            PType::I32 => {
+                let flip = if pow2_table { 0u32 } else { 0x8000_0000u32 };
+                decode_pivco_mapped!(i32, |q: u64| ((q as u32) ^ flip) as i32);
+            }
+            PType::I64 if !pow2_table => decode_direct!(i64, unpack_i64),
+            PType::I64 => decode_pivco_mapped!(i64, |q: u64| q as i64),
+            PType::U64 => decode_direct!(u64, unpack),
+        }
+    }
+
     decode_generic(array, &decoder, validity, ctx)
 }
 
@@ -65,11 +158,6 @@ fn decode_generic(
     let ptype = array.dtype().as_ptype();
     let tz = data.tz();
     let pow2_table = data.is_pow2_table();
-    // Generic fallback when `bin_ids` is any other `u8` Vortex array (requires offset == 0).
-    vortex_ensure!(
-        data.offset() == 0 || data.max_ebits() == 0,
-        "Binned with non-Pivco bin_ids and non-zero offset is unsupported"
-    );
     let sym_prim = array.bin_ids().clone().execute::<PrimitiveArray>(ctx)?;
     let syms_all = sym_prim.as_slice::<u8>();
     let block_size = data.block_size();

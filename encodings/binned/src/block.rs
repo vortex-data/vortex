@@ -17,7 +17,7 @@ pub(super) struct Decoder {
     bins: usize,
     pow2: bool,
     max_ebits: u8,
-
+    tz: u8,
     offsets: ByteBuffer,
     bits: ByteBuffer,
 }
@@ -29,7 +29,7 @@ impl Decoder {
             bins: data.bin_count(),
             pow2: data.is_pow2_table(),
             max_ebits: data.max_ebits(),
-
+            tz: data.tz(),
             offsets: data.raw_lane_offsets().try_to_host_sync()?,
             bits: data.raw_bits().try_to_host_sync()?,
         })
@@ -85,6 +85,41 @@ pub(super) struct Block<'a> {
 }
 
 impl Block<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Locate one residual without allocating a decoded block.
+    pub(super) fn value(&self, pos: usize) -> VortexResult<u64> {
+        let id = usize::from(
+            *self
+                .ids
+                .get(pos)
+                .ok_or_else(|| vortex_err!("Missing bin ID at {pos}"))?,
+        );
+        let luts = &self.decoder.luts;
+        if luts.eb[id] == 0 {
+            return Ok(luts.lo[id]);
+        }
+        let tail = self.ids.len() / 4 * 4;
+        let lane = if pos < tail { pos % 4 } else { 0 };
+        let mut bit = 0;
+        for i in (lane..pos.min(tail)).step_by(4) {
+            bit += usize::from(luts.eb[usize::from(self.ids[i])]);
+        }
+        for i in tail..pos {
+            bit += usize::from(luts.eb[usize::from(self.ids[i])]);
+        }
+        let start = self.offsets[lane] + bit / 8;
+        let word = u128::from_le_bytes(
+            *self.decoder.bits[start..]
+                .first_chunk()
+                .ok_or_else(|| vortex_err!("Missing residual"))?,
+        );
+        let residual = (word >> (bit % 8)) & u128::from(luts.mask[id]);
+        Ok(luts.lo[id].wrapping_add(u64::try_from(residual)?))
+    }
+
     pub(super) fn unpack(&self, dst: &mut [u64]) {
         assert_eq!(self.ids.len(), dst.len());
         let d = self.decoder;
@@ -96,6 +131,39 @@ impl Block<'_> {
                 &d.bits,
                 &d.luts,
                 d.max_ebits,
+                dst,
+            )
+        }
+    }
+
+    pub(super) fn unpack_i64(&self, dst: &mut [i64]) {
+        assert_eq!(self.ids.len(), dst.len());
+        let d = self.decoder;
+        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        unsafe {
+            binned::unpack_block_4way_i64(
+                self.ids,
+                self.offsets,
+                &d.bits,
+                &d.luts,
+                d.max_ebits,
+                dst,
+            )
+        }
+    }
+
+    pub(super) fn unpack_f64(&self, dst: &mut [f64]) {
+        assert_eq!(self.ids.len(), dst.len());
+        let d = self.decoder;
+        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        unsafe {
+            binned::unpack_block_4way_f64(
+                self.ids,
+                self.offsets,
+                &d.bits,
+                &d.luts,
+                d.max_ebits,
+                d.tz,
                 dst,
             )
         }
