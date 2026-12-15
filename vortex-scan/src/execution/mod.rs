@@ -87,6 +87,9 @@ pub struct PreparedScan {
     pub(crate) values: ValueCache,
     /// The rows of one chunk, the unit of work a chunk planner emits.
     pub(crate) chunk_rows: usize,
+    /// How many chunks make up what one of a driver's slots carries: one, unless the rows are
+    /// so heavy that a chunk is cut smaller than a slot's worth of them.
+    pub(crate) chunks_per_slot: usize,
     /// Whether the scan skips a dynamic conjunct that kept almost every row at its current
     /// values, in its pruning and its evaluation. The filter plans record how selective each
     /// dynamic conjunct was for every scan of the file; this scan's engine decides whether to act

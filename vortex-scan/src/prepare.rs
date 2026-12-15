@@ -186,17 +186,27 @@ impl ScanBuilder {
             MAX_ROWS_PER_CHUNK
         };
         // A chunk is the unit of parallel work, so it holds about `CHUNK_VALUES` leaf values
-        // whatever its rows weigh: rows of long or nested lists come in smaller chunks.
-        let chunk_values = std::env::var("VORTEX_SCAN_CHUNK_VALUES")
-            .ok()
-            .and_then(|values| values.parse().ok())
-            .unwrap_or(CHUNK_VALUES);
-        let weighted = (chunk_values / values_per_row(&projection)?) as usize;
-        let chunk_rows = chunk_rows.min(
-            weighted
-                .checked_next_power_of_two()
-                .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK)),
-        );
+        // whatever its rows weigh: rows of long or nested lists come in smaller chunks. A
+        // driver's slot carries about `SLOT_VALUES`, so several such chunks run in one.
+        let values_per_row = values_per_row(&projection)?;
+        let rows_holding = |values: f64| {
+            let weighted = (values / values_per_row) as usize;
+            chunk_rows.min(
+                weighted
+                    .checked_next_power_of_two()
+                    .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK)),
+            )
+        };
+        // Experiment knobs (experiments/list-v2).
+        let knob = |name: &str, default: f64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|values| values.parse().ok())
+                .unwrap_or(default)
+        };
+        let slot_rows = rows_holding(knob("VORTEX_SCAN_SLOT_VALUES", SLOT_VALUES));
+        let chunk_rows = rows_holding(knob("VORTEX_SCAN_CHUNK_VALUES", CHUNK_VALUES)).min(slot_rows);
+        let chunks_per_slot = slot_rows / chunk_rows;
         // Experiment knob (experiments/list-v2): override the chunk size.
         let chunk_rows = std::env::var("VORTEX_SCAN_CHUNK_ROWS")
             .ok()
@@ -215,15 +225,18 @@ impl ScanBuilder {
             row_offset: self.row_offset,
             values,
             chunk_rows,
+            chunks_per_slot,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
         })
     }
 }
 
-/// The leaf values a chunk aims to hold. Local disk is indifferent between one and four
-/// million. Object storage wants the larger: a chunk waiting for its reads holds one of the
-/// driver's slots, so the fewer chunks a scan has, the more of its reads are in flight at once.
-const CHUNK_VALUES: f64 = 4_194_304.0;
+/// The leaf values a chunk aims to hold. A chunk is computed on one task, so this is how finely
+/// a scan of heavy rows is cut for the cores (experiments/list-v2, E16 and E24).
+const CHUNK_VALUES: f64 = 2_097_152.0;
+/// The leaf values one of a driver's slots aims to carry. A slot's reads are in flight
+/// together, so on object storage this is what bounds the throughput of a scan (E11, E16).
+const SLOT_VALUES: f64 = 4_194_304.0;
 /// The fewest rows of a chunk, however much each row weighs.
 const MIN_ROWS_PER_CHUNK: usize = 64;
 

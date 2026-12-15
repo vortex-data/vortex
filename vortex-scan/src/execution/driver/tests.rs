@@ -422,6 +422,46 @@ fn shared_budget_bounds_chunks_in_flight_across_drivers() -> VortexResult<()> {
     Ok(())
 }
 
+/// A scan whose chunks are cut smaller than a slot's worth of rows runs as many of them in each
+/// slot as make one up, and frees the slot when the last of them ends.
+#[rstest]
+fn chunks_smaller_than_a_slot_share_it(#[values(1, 2, 3)] share: usize) -> VortexResult<()> {
+    let runtime = Arc::new(ControlledRuntime::default());
+    let mut pool = LocalPool::new();
+    let segments = Arc::new(GatedSegments::default());
+
+    let chunks = 9;
+    let builder = gated_chunked_builder(
+        runtime.handle(),
+        Arc::clone(&segments),
+        &vec![MAX_ROWS_PER_CHUNK; chunks],
+    )?;
+    let driver = ScanDriver::with_budget(runtime.handle(), ChunkBudget::new(1), true);
+    let mut prepared = builder.prepare()?;
+    prepared.chunks_per_slot = share;
+    // The budget's slot and the driver's own.
+    let limit = 2 * share;
+
+    let scan = pool
+        .spawner()
+        .spawn_local_with_handle(driver.run_prepared(prepared, Ok).try_collect::<Vec<_>>())
+        .map_err(|err| vortex_err!("spawn scan: {err}"))?;
+    for completed in 0..chunks {
+        runtime.run_until_stalled(&mut pool);
+        assert!(segments.pending_count() >= 1);
+        assert!(segments.pending_count() <= limit.min(chunks - completed));
+        segments.complete(1);
+    }
+    runtime.run_until_stalled(&mut pool);
+    let batches = scan
+        .now_or_never()
+        .ok_or_else(|| vortex_err!("the scan did not finish after all reads completed"))??;
+    assert_eq!(batches.len(), chunks);
+    assert_eq!(segments.started(), chunks);
+    assert_eq!(segments.peak(), limit);
+    Ok(())
+}
+
 /// A scan whose output nobody reads keeps its share of the budget, but the others still finish
 /// on slots of their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
