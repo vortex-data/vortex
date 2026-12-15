@@ -4,7 +4,7 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::arrays::Null;
-use vortex_array::arrays::dict::has_fallible_scalar_fn;
+use vortex_array::arrays::scalar_fn::contains_fallible_scalar_fn;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
@@ -17,8 +17,8 @@ impl ZipReduce for Null {
         mask: &ArrayRef,
     ) -> VortexResult<Option<ArrayRef>> {
         if if_false.dtype() != &DType::Null
-            || has_fallible_scalar_fn(if_false)
-            || has_fallible_scalar_fn(mask)
+            || contains_fallible_scalar_fn(if_false)
+            || contains_fallible_scalar_fn(mask)
         {
             return Ok(None);
         }

@@ -24,9 +24,9 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::draw_bool_pattern;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
@@ -298,14 +298,25 @@ fn check_case_when_differential(tc: &TestCase) -> VortexResult<()> {
         expected_dtype = expected_dtype.as_nullable();
     }
 
+    fn cast_to_merged_dtype(scalar: &Scalar, dtype: &DType) -> VortexResult<Scalar> {
+        let scalar = scalar.cast(dtype)?;
+        if dtype.is_nullable() {
+            Ok(scalar)
+        } else {
+            scalar.assert_not_null()
+        }
+    }
+
     // Exact row-by-row SQL CASE WHEN 3-valued truth reference.
     let mut expected_builder = builder_with_capacity_in(&expected_dtype, len, ctx.allocator());
     for row in 0..len {
         let matched = (0..num_pairs).find(|&p| cond_truths[p][row] == Some(true));
         let scalar = match matched {
-            Some(p) => then_scalars[p][row].cast_exact(&expected_dtype)?,
+            Some(p) => cast_to_merged_dtype(&then_scalars[p][row], &expected_dtype)?,
             None => match &else_branch {
-                Some((_, else_scalars)) => else_scalars[row].cast_exact(&expected_dtype)?,
+                Some((_, else_scalars)) => {
+                    cast_to_merged_dtype(&else_scalars[row], &expected_dtype)?
+                }
                 None => Scalar::null(expected_dtype.clone()),
             },
         };
@@ -495,7 +506,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
 
     // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
     let bound_root = root().bind(input.dtype())?;
-    let widened = bound::cast_exact(bound_root.clone(), original_dtype.clone());
+    let converted = bound::cast(bound_root.clone(), original_dtype.clone());
+    let widened = if converted.dtype() == &original_dtype {
+        converted
+    } else {
+        bound::assert_not_null(converted)?
+    };
     if fill_scalar.is_null() {
         assert!(
             optimized == bound_root || optimized == widened,

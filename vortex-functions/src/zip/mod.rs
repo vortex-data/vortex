@@ -39,8 +39,8 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::dict::has_fallible_scalar_fn;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
+use vortex_array::arrays::scalar_fn::contains_fallible_scalar_fn;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
@@ -219,11 +219,17 @@ impl ScalarFnVTable for Zip {
         }
 
         // Executing an entire fallible branch can fail on rows selected from the other one.
-        if (has_fallible_scalar_fn(&if_true) || has_fallible_scalar_fn(&if_false))
+        if (contains_fallible_scalar_fn(&if_true) || contains_fallible_scalar_fn(&if_false))
             && has_builder(&return_dtype)
         {
             let remaining = !&mask;
-            return merge_compact(&[(mask, if_true)], &remaining, &if_false, &return_dtype, ctx);
+            return merge_compact(
+                &[(mask, if_true)],
+                &remaining,
+                &if_false,
+                &return_dtype,
+                ctx,
+            );
         }
 
         if !if_true.is_canonical() || !if_false.is_canonical() {
@@ -281,7 +287,12 @@ pub(crate) fn cast_branch(value: &ArrayRef, dtype: &DType) -> VortexResult<Array
     if value.dtype() == dtype {
         return Ok(value.clone());
     }
-    value.cast_exact(dtype.clone())
+    let casted = value.cast(dtype.clone())?;
+    if dtype.is_nullable() {
+        Ok(casted)
+    } else {
+        casted.assert_not_null()
+    }
 }
 
 fn zip_impl(
@@ -415,6 +426,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -500,7 +512,29 @@ mod tests {
 
         let expected = PrimitiveArray::from_option_iter([Some(5i32), None, Some(10)]);
         assert_arrays_eq!(result, expected, &mut ctx);
-        assert_eq!(result.execute_scalar(1, &mut ctx)?, Scalar::from(None::<i32>));
+        assert_eq!(
+            result.execute_scalar(1, &mut ctx)?,
+            Scalar::from(None::<i32>)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zip_selects_codes_before_casting_dictionary_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = buffer![1000i32, 7]
+            .into_array()
+            .cast(DType::from(PType::I8))?;
+        let dict = DictArray::try_new(buffer![0u8, 1].into_array(), values)?.into_array();
+        let nulls = NullArray::new(2).into_array();
+        let mask = Mask::from_iter([true, false]).into_array();
+        let expected = PrimitiveArray::from_option_iter([None, Some(7i8)]);
+        assert_arrays_eq!(mask.zip(nulls.clone(), dict.clone())?, expected, &mut ctx);
+        assert!(
+            mask.zip(dict, nulls)?
+                .execute::<Canonical>(&mut ctx)
+                .is_err()
+        );
         Ok(())
     }
 

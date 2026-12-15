@@ -147,7 +147,10 @@ mod tests {
         let null = Scalar::null(DType::Null);
         let lhs = build([null.clone(), null], true)?;
         let rhs = build([Scalar::from(10i32), Scalar::from(20i32)], false)?;
-        let expected = build([Scalar::from(None::<i32>), Scalar::from(Some(20i32))], false)?;
+        let expected = build(
+            [Scalar::from(None::<i32>), Scalar::from(Some(20i32))],
+            false,
+        )?;
         let result = Mask::from_iter([true, false]).into_array().zip(lhs, rhs)?;
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())

@@ -27,6 +27,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
+use vortex_array::arrays::scalar_fn::contains_fallible_scalar_fn;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
@@ -282,7 +283,13 @@ impl ScalarFnVTable for CaseWhen {
             return cast_branch(&else_value, &output_dtype);
         }
 
-        if prefer_runs(&branches, row_count) {
+        // The run path normalizes whole branches. Filter first if any selected branch can fail.
+        if prefer_runs(&branches, row_count)
+            && branches
+                .iter()
+                .all(|(_, value)| !contains_fallible_scalar_fn(value))
+            && (remaining.all_false() || !contains_fallible_scalar_fn(&else_value))
+        {
             return merge_runs(&branches, &remaining, &else_value, &output_dtype, ctx);
         }
 
@@ -414,7 +421,13 @@ impl ScalarFnVTable for CaseWhen {
         // or `struct{a: i32?}`). A nullable `x` then fills to the CASE's dtype with no cast, and
         // the widening never asks a dtype for a non-nullable form it may not have.
         let fill = if scalar.dtype() != &node_dtype {
-            node.new_constant(scalar.cast_exact(&node_dtype)?)
+            let scalar = scalar.cast(&node_dtype)?;
+            let scalar = if node_dtype.is_nullable() {
+                scalar
+            } else {
+                scalar.assert_not_null()?
+            };
+            node.new_constant(scalar)
         } else {
             fill
         };
