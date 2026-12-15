@@ -23,7 +23,9 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::messages::ArrayMetadataFn;
 use crate::messages::AsyncMessageReader;
+use crate::messages::CustomMetadata;
 use crate::messages::DecoderMessage;
 use crate::messages::EncoderMessage;
 use crate::messages::MessageEncoder;
@@ -33,6 +35,7 @@ pin_project! {
     pub struct AsyncIPCReader<R> {
         #[pin]
         reader: AsyncMessageReader<R>,
+        stream_metadata: Option<CustomMetadata>,
         dtype: DType,
         session: VortexSession,
     }
@@ -55,10 +58,23 @@ impl<R: AsyncRead + Unpin> AsyncIPCReader<R> {
         let dtype = DType::from_flatbuffer(dtype, session)?;
 
         Ok(AsyncIPCReader {
+            stream_metadata: reader.take_custom_metadata(),
             reader,
             dtype,
             session: session.clone(),
         })
+    }
+}
+
+impl<R> AsyncIPCReader<R> {
+    /// Application metadata from the initial DType message.
+    pub fn stream_metadata(&self) -> Option<&CustomMetadata> {
+        self.stream_metadata.as_ref()
+    }
+
+    /// Application metadata from the last array message. Read this after a successful `next`.
+    pub fn array_metadata(&self) -> Option<&CustomMetadata> {
+        self.reader.custom_metadata()
     }
 }
 
@@ -111,6 +127,25 @@ pub trait ArrayStreamIPC {
     where
         Self: Sized;
 
+    /// Set stream metadata and call `array_metadata` once per array, including empty arrays.
+    fn into_ipc_with_metadata(
+        self,
+        session: &VortexSession,
+        stream_metadata: Option<CustomMetadata>,
+        array_metadata: impl FnMut(&ArrayRef) -> Option<CustomMetadata> + 'static,
+    ) -> ArrayStreamIPCBytes
+    where
+        Self: ArrayStream + Sized + 'static,
+    {
+        ArrayStreamIPCBytes {
+            stream: Box::pin(self),
+            array_metadata: Box::new(array_metadata),
+            encoder: MessageEncoder::new(session.clone()),
+            buffers: vec![],
+            state: StreamState::Init(stream_metadata),
+        }
+    }
+
     fn write_ipc<W: AsyncWrite + Unpin>(
         self,
         write: W,
@@ -125,12 +160,7 @@ impl<S: ArrayStream + 'static> ArrayStreamIPC for S {
     where
         Self: Sized,
     {
-        ArrayStreamIPCBytes {
-            stream: Box::pin(self),
-            encoder: MessageEncoder::new(session.clone()),
-            buffers: vec![],
-            state: StreamState::Init,
-        }
+        self.into_ipc_with_metadata(session, None, |_| None)
     }
 
     async fn write_ipc<W: AsyncWrite + Unpin>(
@@ -150,13 +180,14 @@ impl<S: ArrayStream + 'static> ArrayStreamIPC for S {
 }
 
 enum StreamState {
-    Init,
+    Init(Option<CustomMetadata>),
     Streaming,
     Done,
 }
 
 pub struct ArrayStreamIPCBytes {
     stream: Pin<Box<dyn ArrayStream + 'static>>,
+    array_metadata: ArrayMetadataFn,
     encoder: MessageEncoder,
     buffers: Vec<Bytes>,
     state: StreamState,
@@ -185,11 +216,11 @@ impl Stream for ArrayStreamIPCBytes {
 
         match this.state {
             StreamState::Done => return Poll::Ready(None),
-            StreamState::Init => {
-                match this
-                    .encoder
-                    .encode(EncoderMessage::DType(this.stream.dtype()))
-                {
+            StreamState::Init(ref metadata) => {
+                match this.encoder.encode_with_metadata(
+                    EncoderMessage::DType(this.stream.dtype()),
+                    metadata.as_ref(),
+                ) {
                     Ok(buffers) => {
                         this.buffers.extend(buffers);
                         this.state = StreamState::Streaming;
@@ -216,8 +247,11 @@ impl Stream for ArrayStreamIPCBytes {
                 this.state = StreamState::Done;
                 return Poll::Ready(None);
             }
-            Some(chunk) => match chunk.and_then(|c| this.encoder.encode(EncoderMessage::Array(&c)))
-            {
+            Some(chunk) => match chunk.and_then(|chunk| {
+                let metadata = (this.array_metadata)(&chunk);
+                this.encoder
+                    .encode_with_metadata(EncoderMessage::Array(&chunk), metadata.as_ref())
+            }) {
                 Ok(buffers) => {
                     this.buffers.extend(buffers);
                 }
@@ -252,6 +286,7 @@ mod test {
     use vortex_array::dtype::extension::ExtDType;
     use vortex_array::dtype::extension::ExtId;
     use vortex_array::dtype::extension::ExtVTable;
+    use vortex_array::iter::ArrayIteratorAdapter;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stream::ArrayStream;
     use vortex_array::stream::ArrayStreamAdapter;
@@ -260,9 +295,59 @@ mod test {
     use vortex_error::VortexExpect;
 
     use super::*;
+    use crate::iterator::ArrayIteratorIPC;
     use crate::iterator::SyncIPCReader;
     use crate::test::SESSION;
     use crate::test::assert_io_error_kind;
+
+    #[tokio::test]
+    async fn metadata_follows_messages_across_stream_adapters() -> VortexResult<()> {
+        let array = buffer![1i32, 2, 3].into_array();
+        let empty = array.slice(0..0)?;
+        let stream_metadata = vec![(Bytes::from("method"), Bytes::from("fetch"))];
+        let control = vec![
+            (Bytes::from("state"), Bytes::from_static(b"\xff\x00")),
+            (Bytes::from("cancel"), Bytes::new()),
+        ];
+        let chunks = [Ok(empty.clone()), Ok(array.clone()), Ok(array.clone())];
+        let mut annotations = [Some(control.clone()), None, Some(vec![])].into_iter();
+        let bytes = ArrayStreamAdapter::new(array.dtype().clone(), futures::stream::iter(chunks))
+            .into_ipc_with_metadata(&SESSION, Some(stream_metadata.clone()), move |_| {
+                annotations.next().vortex_expect("one call per array")
+            })
+            .collect_to_buffer()
+            .await?;
+
+        let mut reader = SyncIPCReader::try_new(io::Cursor::new(bytes), &SESSION)?;
+        assert_eq!(reader.stream_metadata(), Some(&stream_metadata));
+        assert_eq!(reader.array_metadata(), None);
+        let mut ctx = SESSION.create_execution_ctx();
+        let expected_chunks = [(&empty, Some(control)), (&array, None), (&array, Some(vec![]))];
+        for (expected, metadata) in expected_chunks {
+            let actual = reader.next().vortex_expect("expected a chunk")?;
+            assert_arrays_eq!(actual, expected, &mut ctx);
+            assert_eq!(reader.array_metadata(), metadata.as_ref());
+        }
+        assert!(reader.next().is_none());
+        assert_eq!(reader.stream_metadata(), Some(&stream_metadata));
+
+        let chunks =
+            ArrayIteratorAdapter::new(array.dtype().clone(), [Ok(array.clone())].into_iter());
+        let bytes = chunks
+            .into_ipc_with_metadata(&SESSION, None, |_| Some(vec![]))?
+            .collect_to_buffer()?;
+        let source = ChunkedReader {
+            inner: Cursor::new(bytes),
+            chunk_size: 1,
+        };
+        let mut reader = AsyncIPCReader::try_new(source, &SESSION).await?;
+        assert_eq!(reader.stream_metadata(), None);
+        let actual = reader.next().await.vortex_expect("expected a chunk")?;
+        assert_arrays_eq!(actual, array, &mut ctx);
+        assert_eq!(reader.array_metadata(), Some(&vec![]));
+        assert!(reader.next().await.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_async_stream() {

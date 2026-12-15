@@ -16,6 +16,7 @@ use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::flatbuffers::message as fb;
+use crate::messages::CustomMetadata;
 
 /// An IPC message ready to be passed to the encoder.
 pub enum EncoderMessage<'a> {
@@ -42,6 +43,15 @@ impl MessageEncoder {
     ///
     /// The returned buffers should be written contiguously to the stream.
     pub fn encode(&mut self, message: EncoderMessage) -> VortexResult<Vec<Bytes>> {
+        self.encode_with_metadata(message, None)
+    }
+
+    /// Encode a message with optional application metadata in its header.
+    pub fn encode_with_metadata(
+        &mut self,
+        message: EncoderMessage<'_>,
+        metadata: Option<&CustomMetadata>,
+    ) -> VortexResult<Vec<Bytes>> {
         let mut buffers = vec![];
 
         // We'll push one buffer as a placeholder for the flatbuffer message length, and one
@@ -111,6 +121,22 @@ impl MessageEncoder {
             }
         };
 
+        let custom_metadata = metadata.map(|entries| {
+            let mut offsets = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let key = fbb.create_vector(key);
+                let value = fbb.create_vector(value);
+                offsets.push(fb::KeyValue::create(
+                    &mut fbb,
+                    &fb::KeyValueArgs {
+                        key: Some(key),
+                        value: Some(value),
+                    },
+                ));
+            }
+            fbb.create_vector(&offsets)
+        });
+
         let mut msg = fb::MessageBuilder::new(&mut fbb);
         msg.add_version(Default::default());
         msg.add_header_type(match message {
@@ -120,6 +146,9 @@ impl MessageEncoder {
         });
         msg.add_header(header);
         msg.add_body_size(body_len);
+        if let Some(metadata) = custom_metadata {
+            msg.add_custom_metadata(metadata);
+        }
         let msg = msg.finish();
 
         // Finish the flatbuffer and swap it out for the placeholder buffer.

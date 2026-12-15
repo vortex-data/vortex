@@ -1,13 +1,35 @@
 #  SPDX-License-Identifier: Apache-2.0
 #  SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-from collections.abc import Sequence
-from typing import final
+from collections.abc import Mapping, Sequence
+from typing import Protocol, final
 
 import pyarrow as pa
 
 from .arrays import Array
 from .dtype import DType
+from .io import _BinaryOutput
+
+_Metadata = Mapping[bytes, bytes] | pa.KeyValueMetadata
+
+class _BinaryInput(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+@final
+class StreamReader:
+    def __init__(self, source: _BinaryInput) -> None: ...
+    @property
+    def dtype(self) -> DType: ...
+    @property
+    def stream_metadata(self) -> dict[bytes, bytes] | None: ...
+    def __iter__(self) -> StreamReader: ...
+    def __next__(self) -> tuple[Array, dict[bytes, bytes] | None]: ...
+
+@final
+class StreamWriter:
+    def __init__(self, sink: _BinaryOutput, dtype: DType, *, stream_metadata: _Metadata | None = None) -> None: ...
+    def write(self, array: Array, *, metadata: _Metadata | None = None) -> None: ...
+    def flush(self) -> None: ...
 
 @final
 class SerializedArray:
@@ -31,9 +53,16 @@ class ArrayContext:
 
 def encode_ipc_array_buffers(
     array: Array,
+    *,
+    array_metadata: _Metadata | None = None,
+    stream_metadata: _Metadata | None = None,
 ) -> tuple[list[bytes], list[bytes]]: ...
 def decode_ipc_array(array_bytes: bytes, dtype_bytes: bytes) -> Array: ...
 def decode_ipc_array_buffers(
     array_buffers: Sequence[bytes | memoryview],
     dtype_buffers: Sequence[bytes | memoryview],
 ) -> Array: ...
+def decode_ipc_array_buffers_with_metadata(
+    array_buffers: Sequence[bytes | memoryview],
+    dtype_buffers: Sequence[bytes | memoryview],
+) -> tuple[Array, dict[bytes, bytes] | None, dict[bytes, bytes] | None]: ...

@@ -43,10 +43,17 @@ The `Message` FlatBuffer is the header, which contains the following fields:
   the body.
 - **`body_size`** (`uint64`): the exact length of the body, so a reader always knows where the next
   message starts.
+- **`custom_metadata`** (`[KeyValue]`) optionally carries ordered pairs of byte strings. Keys
+  and values may be empty or contain non-UTF-8 bytes. An empty list differs from an absent field.
 
 Messages are written back-to-back, with no padding between or within them. This means that
 header or body bytes are not guaranteed to land on an aligned offset. Thus, after receiving a
 message, a reader copies each FlatBuffer and data buffer into appropriately aligned memory.
+
+Metadata on the initial `DTypeMessage` applies to the stream. Each `ArrayMessage` has its own
+independent metadata, including arrays with zero rows. A `BufferMessage` can also carry metadata.
+The field only affects the header. Older readers ignore it, and streams written without the
+field yield absent metadata.
 
 ## Message types
 
@@ -147,6 +154,51 @@ fn round_trip() -> VortexResult<()> {
 
 Decoding resolves encoding IDs through the session, so the reader's session must register every
 encoding the writer used.
+
+### Custom metadata
+
+Both stream adapters offer `into_ipc_with_metadata(session, stream_metadata, array_metadata)`.
+The last argument is a closure that receives each array and returns optional
+`messages::CustomMetadata`, an ordered list of byte pairs. On the reader, `stream_metadata()`
+is available immediately. Read `array_metadata()` after each successful `next()` and before
+advancing again. The iterator and stream still yield arrays.
+
+For individual messages, use `MessageEncoder::encode_with_metadata` or a message writer's
+`write_message_with_metadata`. The decoder and message readers expose the most recently
+decoded message's metadata through `custom_metadata()`.
+
+## Python API
+
+`vortex.ipc.StreamWriter` and `StreamReader` use binary file-like objects. The caller owns
+the underlying stream. Metadata accepts byte mappings such as `dict[bytes, bytes]` or
+`pyarrow.KeyValueMetadata`. Python returns a dictionary with the first value for each key,
+matching `pyarrow.KeyValueMetadata.to_dict()`, or `None` when the field is absent.
+
+```python
+import io
+
+import vortex as vx
+
+data = vx.array([1, 2, 3])
+sink = io.BytesIO()
+writer = vx.ipc.StreamWriter(sink, data.dtype, stream_metadata={b"method": b"fetch"})
+writer.write(data, metadata={b"id": b"42"})
+writer.write(data.slice(0, 0), metadata={b"done": b""})
+writer.flush()
+
+sink.seek(0)
+reader = vx.ipc.StreamReader(sink)
+assert reader.stream_metadata == {b"method": b"fetch"}
+assert [(len(batch), metadata) for batch, metadata in reader] == [
+    (3, {b"id": b"42"}),
+    (0, {b"done": b""}),
+]
+```
+
+For one array, pass `array_metadata=` and `stream_metadata=` to
+`vortex.serde.encode_ipc_array_buffers`. The matching `decode_ipc_array_buffers_with_metadata`
+returns `(array, array_metadata, stream_metadata)`. Use `decode_ipc_array_buffers` to read just
+the array.
 
 ## Limitations
 

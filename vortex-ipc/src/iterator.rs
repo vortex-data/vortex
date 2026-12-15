@@ -15,6 +15,8 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::messages::ArrayMetadataFn;
+use crate::messages::CustomMetadata;
 use crate::messages::DecoderMessage;
 use crate::messages::EncoderMessage;
 use crate::messages::MessageEncoder;
@@ -23,6 +25,7 @@ use crate::messages::SyncMessageReader;
 /// An [`ArrayIterator`] for reading messages off an IPC stream.
 pub struct SyncIPCReader<R: Read> {
     reader: SyncMessageReader<R>,
+    stream_metadata: Option<CustomMetadata>,
     dtype: DType,
     session: VortexSession,
 }
@@ -35,6 +38,7 @@ impl<R: Read> SyncIPCReader<R> {
                 DecoderMessage::DType(fb_dtype) => {
                     let dtype = DType::from_flatbuffer(fb_dtype, session)?;
                     Ok(SyncIPCReader {
+                        stream_metadata: reader.take_custom_metadata(),
                         reader,
                         dtype,
                         session: session.clone(),
@@ -46,6 +50,16 @@ impl<R: Read> SyncIPCReader<R> {
             },
             None => vortex_bail!("Expected DType message, got EOF"),
         }
+    }
+
+    /// Application metadata from the initial DType message.
+    pub fn stream_metadata(&self) -> Option<&CustomMetadata> {
+        self.stream_metadata.as_ref()
+    }
+
+    /// Application metadata from the last array message. Read this after a successful `next`.
+    pub fn array_metadata(&self) -> Option<&CustomMetadata> {
+        self.reader.custom_metadata()
     }
 }
 
@@ -89,6 +103,29 @@ pub trait ArrayIteratorIPC {
     where
         Self: Sized;
 
+    /// Set stream metadata and call `array_metadata` once per array, including empty arrays.
+    fn into_ipc_with_metadata(
+        self,
+        session: &VortexSession,
+        stream_metadata: Option<CustomMetadata>,
+        array_metadata: impl FnMut(&ArrayRef) -> Option<CustomMetadata> + 'static,
+    ) -> VortexResult<ArrayIteratorIPCBytes>
+    where
+        Self: ArrayIterator + Sized + 'static,
+    {
+        let mut encoder = MessageEncoder::new(session.clone());
+        let buffers = encoder.encode_with_metadata(
+            EncoderMessage::DType(self.dtype()),
+            stream_metadata.as_ref(),
+        )?;
+        Ok(ArrayIteratorIPCBytes {
+            inner: Box::new(self),
+            array_metadata: Box::new(array_metadata),
+            encoder,
+            buffers,
+        })
+    }
+
     fn write_ipc<W: Write>(self, write: W, session: &VortexSession) -> VortexResult<W>
     where
         Self: Sized;
@@ -99,13 +136,7 @@ impl<I: ArrayIterator + 'static> ArrayIteratorIPC for I {
     where
         Self: Sized,
     {
-        let mut encoder = MessageEncoder::new(session.clone());
-        let buffers = encoder.encode(EncoderMessage::DType(self.dtype()))?;
-        Ok(ArrayIteratorIPCBytes {
-            inner: Box::new(self),
-            encoder,
-            buffers,
-        })
+        self.into_ipc_with_metadata(session, None, |_| None)
     }
 
     fn write_ipc<W: Write>(self, mut write: W, session: &VortexSession) -> VortexResult<W>
@@ -122,6 +153,7 @@ impl<I: ArrayIterator + 'static> ArrayIteratorIPC for I {
 
 pub struct ArrayIteratorIPCBytes {
     inner: Box<dyn ArrayIterator + 'static>,
+    array_metadata: ArrayMetadataFn,
     encoder: MessageEncoder,
     buffers: Vec<Bytes>,
 }
@@ -148,11 +180,11 @@ impl Iterator for ArrayIteratorIPCBytes {
         }
 
         // Or else try to serialize the next array
-        match self
-            .inner
-            .next()?
-            .and_then(|chunk| self.encoder.encode(EncoderMessage::Array(&chunk)))
-        {
+        match self.inner.next()?.and_then(|chunk| {
+            let metadata = (self.array_metadata)(&chunk);
+            self.encoder
+                .encode_with_metadata(EncoderMessage::Array(&chunk), metadata.as_ref())
+        }) {
             Ok(buffers) => self.buffers.extend(buffers),
             Err(e) => return Some(Err(e)),
         }
