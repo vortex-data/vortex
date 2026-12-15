@@ -557,9 +557,7 @@ fn cast_widens_map_key_value_and_outer_nullability() -> VortexResult<()> {
         .vortex_expect("target dtype is map")
         .clone();
     let mut ctx = SESSION.create_execution_ctx();
-    let cast = source
-        .cast_exact(target_dtype)?
-        .execute::<MapArray>(&mut ctx)?;
+    let cast = source.cast(target_dtype)?.execute::<MapArray>(&mut ctx)?;
     let expected = map_array_from_rows(
         target_map_dtype,
         Nullability::Nullable,
@@ -633,7 +631,7 @@ fn cast_can_drop_but_not_create_sortedness_assertion() -> VortexResult<()> {
     )?;
     assert!(
         unsorted_source
-            .cast_exact(sorted_target)
+            .cast(sorted_target)
             .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
             .is_err()
     );
@@ -654,14 +652,18 @@ fn reordering_struct_keys_cannot_preserve_a_sorted_map_assertion() -> VortexResu
         (Scalar::struct_(from, [key(1), key(1)]), key(20)),
     ];
     let scalar = Scalar::try_map(DType::Map(source.clone(), required), entries.clone())?;
-    assert!(scalar.cast_with_mode(&target, StructCastMode::ByName).is_err());
+    assert!(
+        scalar
+            .cast_with_mode(&target, StructCastMode::ByName)
+            .is_err()
+    );
 
     let mut ctx = SESSION.create_execution_ctx();
     let array = map_array_from_rows(source, required, [Some(entries)])?;
     assert!(
         array
             .into_array()
-            .cast_exact(target)
+            .cast(target)
             .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
             .is_err()
     );
@@ -684,7 +686,7 @@ fn null_map_cast_cannot_create_sortedness_assertion() -> VortexResult<()> {
     )?;
     let scalar = Scalar::null(unsorted_dtype);
 
-    assert!(scalar.cast_exact(&sorted_dtype).is_err());
+    assert!(scalar.cast(&sorted_dtype).is_err());
     let constant = ConstantArray::new(scalar, 2).into_array();
     let mut ctx = SESSION.create_execution_ctx();
     let all_null =
@@ -692,7 +694,7 @@ fn null_map_cast_cannot_create_sortedness_assertion() -> VortexResult<()> {
     for array in [constant, all_null] {
         assert!(
             array
-                .cast_exact(sorted_dtype.clone())
+                .cast(sorted_dtype.clone())
                 .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
                 .is_err()
         );

@@ -123,6 +123,12 @@ pub(crate) fn check_extension_cast_with_mode(
             check_extension_cast_with_mode(&source.key_dtype(), &target.key_dtype(), mode)?;
             check_extension_cast_with_mode(&source.value_dtype(), &target.value_dtype(), mode)
         }
+        (DType::Union(source, _), DType::Union(target, _)) => {
+            for (source, target) in source.variants().zip(target.variants()) {
+                check_extension_cast_with_mode(&source, &target, mode)?;
+            }
+            Ok(())
+        }
         (DType::Struct(source, _), DType::Struct(target, _)) => {
             check_struct_extension_cast(source, target, mode)
         }

@@ -34,7 +34,11 @@ impl CastReduce for List {
         // SAFETY: Only the outer nullability changes. The offsets and elements stay paired.
         Ok(Some(
             unsafe {
-                ListArray::new_unchecked(array.elements().clone(), array.offsets().clone(), validity)
+                ListArray::new_unchecked(
+                    array.elements().clone(),
+                    array.offsets().clone(),
+                    validity,
+                )
             }
             .into_array(),
         ))
@@ -109,7 +113,7 @@ mod tests {
             validity,
             &mut ctx,
         )?;
-        let cast = list.into_array().cast_exact(expected.dtype().clone())?;
+        let cast = list.into_array().cast(expected.dtype().clone())?;
         assert_arrays_eq!(cast, expected, &mut ctx);
         Ok(())
     }
@@ -148,12 +152,11 @@ mod tests {
 
     #[test]
     fn test_cast_to_wrong_type() {
-        let mut ctx = SESSION.create_execution_ctx();
         let list = ListArray::try_new(
             buffer![0i32, 2, 3, 4].into_array(),
             buffer![0, 2, 3].into_array(),
             Validity::NonNullable,
-            &mut ctx,
+            &mut SESSION.create_execution_ctx(),
         )
         .unwrap();
 
@@ -162,7 +165,7 @@ mod tests {
 
         let result = list
             .into_array()
-            .cast_exact(target_dtype)
+            .cast(target_dtype)
             .and_then(|a| a.execute::<Canonical>(&mut SESSION.create_execution_ctx()))
             .map(|c| c.into_array());
         assert!(result.is_err());
@@ -171,9 +174,8 @@ mod tests {
     #[test]
     fn test_cant_cast_nulls_to_non_null() {
         let mut ctx = SESSION.create_execution_ctx();
-        // Test that if list has nulls, the conversion will fail
 
-        // Nulls in the list itself
+        // Nulls in the list itself fail the cast while cast still checks outer nullability.
         let list = ListArray::try_new(
             buffer![0i32, 2, 3, 4].into_array(),
             buffer![0, 2, 3].into_array(),
@@ -210,7 +212,7 @@ mod tests {
 
         let result = list
             .into_array()
-            .cast_exact(target_dtype)
+            .cast(target_dtype)
             .and_then(|a| a.execute::<Canonical>(&mut ctx));
         assert!(result.is_err());
     }

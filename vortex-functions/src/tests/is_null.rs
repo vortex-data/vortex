@@ -31,7 +31,6 @@ use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::and;
 use vortex_expr::cast;
-use vortex_expr::cast_exact;
 use vortex_expr::col;
 use vortex_expr::get_item;
 use vortex_expr::is_not_null;
@@ -83,7 +82,10 @@ fn null_checks_preserve_cast_errors_through_optimization() -> VortexResult<()> {
 #[test]
 fn null_checks_evaluate_exact_cast_on_the_requested_rows() -> VortexResult<()> {
     let input = PrimitiveArray::from_option_iter([Some(7i32), None]).into_array();
-    let exact = cast_exact(root(), DType::Primitive(PType::I32, Nullability::NonNullable));
+    let exact = vortex_expr::assert_not_null(cast(
+        root(),
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+    ));
     let mut ctx = SESSION.create_execution_ctx();
     let asserted = input.clone().apply(&exact)?;
     assert!(asserted.is_valid(0, &mut ctx)?);

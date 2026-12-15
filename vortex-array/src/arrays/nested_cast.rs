@@ -21,13 +21,15 @@ use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar::Scalar;
-use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::cast::Cast;
 
 fn check_child_cast(source: &DType, target: &DType, ctx: &ExecutionCtx) -> VortexResult<()> {
     let cast = Cast.bind(target.clone());
     vortex_ensure!(
-        ctx.session().kernels().supports(&cast, std::slice::from_ref(source)),
+        ctx.session()
+            .kernels()
+            .supports(&cast, std::slice::from_ref(source)),
         "Cannot cast {source} to {target}"
     );
     Ok(())
@@ -71,6 +73,7 @@ pub(super) fn cast_valid_rows(
     match visible {
         Mask::AllTrue(_) => cast_child(child, target, ctx),
         Mask::AllFalse(_) => {
+            // A required child still needs physical slots, but no parent can expose their values.
             check_child_cast(child.dtype(), target, ctx)?;
             let fill = Scalar::try_default_value(target)
                 .ok_or_else(|| vortex_err!("No default value for hidden {target} rows"))?;

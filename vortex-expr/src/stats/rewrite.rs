@@ -257,7 +257,10 @@ mod tests {
     fn no_validity_proof_over_wrapped_fallible_cast() -> VortexResult<()> {
         let session = VortexSession::empty();
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let narrow = cast(root(), DType::Primitive(PType::I8, Nullability::NonNullable));
+        let narrow = cast(
+            root(),
+            DType::Primitive(PType::I8, Nullability::NonNullable),
+        );
         let predicate = is_not_null(is_not_null(narrow)).bind(&dtype)?;
         assert!(predicate.falsify(&session)?.is_none());
         assert!(predicate.satisfy(&session)?.is_none());

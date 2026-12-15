@@ -109,7 +109,7 @@ impl ArrayParentReduceRule<Struct> for StructGetItemRule {
             }
             Validity::AllValid => {
                 // If struct is nullable, field must also be nullable
-                field.cast_exact(field.dtype().as_nullable()).map(Some)
+                field.cast(field.dtype().as_nullable()).map(Some)
             }
             Validity::AllInvalid => {
                 // If everything is invalid, the field is also all invalid

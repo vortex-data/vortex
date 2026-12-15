@@ -26,8 +26,7 @@ fn build_with_validity(
     elements: ArrayRef,
     validity: Validity,
 ) -> ArrayRef {
-    // SAFETY: The only requirements for safety here are related to lengths, and no lengths have
-    // changed here. So as long as the original array is valid, this is also valid.
+    // SAFETY: The cast preserves `len * list_size` elements and one validity bit per list.
     unsafe { FixedSizeListArray::new_unchecked(elements, array.list_size(), validity, array.len()) }
         .into_array()
 }
@@ -124,7 +123,7 @@ mod tests {
         let lists = FixedSizeListArray::try_new(elements.into_array(), 2, validity.clone(), 2)?;
         let expected =
             FixedSizeListArray::try_new(buffer![0i8, 0, 1, 2].into_array(), 2, validity, 2)?;
-        let cast = lists.into_array().cast_exact(expected.dtype().clone())?;
+        let cast = lists.into_array().cast(expected.dtype().clone())?;
         assert_arrays_eq!(cast, expected, &mut ctx);
         Ok(())
     }
@@ -175,7 +174,9 @@ mod tests {
             2,
         );
         assert_arrays_eq!(
-            nullable_fsl.cast(target_non_null_outer)?,
+            nullable_fsl
+                .cast(target_non_null_outer)?
+                .assert_not_null()?,
             expected_non_null_outer,
             &mut ctx
         );

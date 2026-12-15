@@ -974,9 +974,10 @@ mod tests {
             .into_array();
         let mask = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1)
             .into_array()
-            .cast(DType::Bool(Nullability::NonNullable))?;
+            .cast(DType::Bool(Nullability::NonNullable))?
+            .assert_not_null()?;
         let non_nullable = fsl.dtype().as_nonnullable();
-        let cast = fsl.mask(mask)?.cast(non_nullable)?;
+        let cast = fsl.mask(mask)?.cast(non_nullable)?.assert_not_null()?;
 
         assert!(
             cast.execute::<Canonical>(&mut SESSION.create_execution_ctx())

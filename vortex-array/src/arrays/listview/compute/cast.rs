@@ -24,7 +24,8 @@ fn build_with_validity(
     new_elements: ArrayRef,
     validity: Validity,
 ) -> ArrayRef {
-    // SAFETY: Since `cast` is length-preserving, all of the invariants remain the same.
+    // SAFETY: Each offset and size addresses the same range in the length-preserving cast.
+    // The new validity has one bit per list and does not change which lists are present.
     unsafe {
         ListViewArray::new_unchecked(
             new_elements,
@@ -83,12 +84,20 @@ impl CastKernel for ListView {
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
         if array.elements().dtype() == target_element_type.as_ref() {
-            return Ok(Some(build_with_validity(array, array.elements().clone(), validity)));
+            return Ok(Some(build_with_validity(
+                array,
+                array.elements().clone(),
+                validity,
+            )));
         }
         let view = array
             .into_owned()
             .rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
         let elements = cast_child(view.elements(), target_element_type, ctx)?;
-        Ok(Some(build_with_validity(view.as_view(), elements, validity)))
+        Ok(Some(build_with_validity(
+            view.as_view(),
+            elements,
+            validity,
+        )))
     }
 }

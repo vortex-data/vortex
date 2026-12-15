@@ -140,6 +140,10 @@ impl Scalar {
             }
             DType::Map(..) => self.as_map().cast_with_mode(target_dtype, mode),
             DType::Struct(..) => self.as_struct().cast_with_mode(target_dtype, mode),
+            // Only the selected variant has a value to validate against the new nullability.
+            DType::Union(..) if self.dtype().eq_ignore_nullability(target_dtype) => {
+                Self::try_new(target_dtype.clone(), self.value().cloned())
+            }
             DType::Union(..) => vortex_bail!(
                 "union scalar cast from {} to {target_dtype} is not supported (yet)",
                 self.dtype()

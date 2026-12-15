@@ -139,7 +139,7 @@ pub(super) fn struct_cast_fields(
         } else if let Some((visible, ctx)) = execution.as_mut() {
             fields.push(cast_valid_rows(field, &target, visible, ctx)?);
         } else if validity.definitely_no_nulls() && field.dtype().as_nullable() == target {
-            fields.push(field.cast_exact(target)?);
+            fields.push(field.cast(target)?);
         } else {
             return Ok(None);
         }
@@ -320,7 +320,10 @@ mod tests {
     fn projection_checks_siblings_only_in_valid_structs() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let target = DType::struct_(
-            [("a", DType::from(PType::I64)), ("b", DType::from(PType::I8))],
+            [
+                ("a", DType::from(PType::I64)),
+                ("b", DType::from(PType::I8)),
+            ],
             Nullability::Nullable,
         );
         let project = |validity| {
@@ -329,7 +332,7 @@ mod tests {
                 validity,
             )?
             .into_array()
-            .cast_exact(target.clone())?
+            .cast(target.clone())?
             .get_item("a")
         };
 
@@ -355,7 +358,8 @@ mod tests {
             ["x", "x"].into(),
             vec![
                 buffer![7i32].into_array(),
-                VarBinArray::from_vec(vec!["s"], DType::Utf8(Nullability::NonNullable)).into_array(),
+                VarBinArray::from_vec(vec!["s"], DType::Utf8(Nullability::NonNullable))
+                    .into_array(),
             ],
             1,
             Validity::NonNullable,
@@ -381,7 +385,7 @@ mod tests {
             ],
         );
         assert_arrays_eq!(
-            source.cast_exact(target)?,
+            source.cast(target)?,
             ConstantArray::new(expected, 1),
             &mut ctx
         );
@@ -398,7 +402,7 @@ mod tests {
         let empty = Canonical::try_empty(source.dtype())?.into_array();
         assert!(
             empty
-                .cast_exact(required)
+                .cast(required)
                 .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
                 .is_err()
         );
@@ -421,7 +425,11 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let result = empty_struct.cast(target_dtype.clone()).unwrap();
+        let result = empty_struct
+            .cast(target_dtype.clone())
+            .unwrap()
+            .assert_not_null()
+            .unwrap();
         assert_eq!(result.dtype(), &target_dtype);
         assert_eq!(result.len(), 0);
     }

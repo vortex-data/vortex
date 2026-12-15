@@ -361,7 +361,8 @@ mod tests {
 
         let null_to_nonnull = PrimitiveArray::from_option_iter([Some(0u32), None])
             .into_array()
-            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?
+            .assert_not_null()?;
         let taken = target.take(null_to_nonnull)?.optimize_ctx(&SESSION)?;
         assert!(taken.execute::<Canonical>(&mut ctx).is_err());
 
