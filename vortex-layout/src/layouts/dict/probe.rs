@@ -11,12 +11,12 @@
 use std::hash::Hash;
 
 use rustc_hash::FxBuildHasher;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Primitive;
