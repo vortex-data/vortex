@@ -608,12 +608,15 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
@@ -746,6 +749,26 @@ mod tests {
 
     fn boolean() -> ArrayRef {
         BoolArray::from_iter([true, false]).into_array()
+    }
+
+    #[test]
+    fn constant_code_skips_hidden_elements_of_null_lists() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            PrimitiveArray::from_iter([i32::MAX]).into_array(),
+            1,
+            Validity::AllInvalid,
+            1,
+        )?;
+        let codes = ConstantArray::new(0u64, 3);
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let item = Arc::new(Field::new("item", DataType::Int8, false));
+        let field = Field::new("lists", DataType::FixedSizeList(item, 1), true);
+        let exported = dict.into_array().execute_arrow(Some(&field), &mut ctx)?;
+        assert_eq!(exported.data_type(), field.data_type());
+        assert_eq!(exported.len(), 3);
+        assert_eq!(exported.null_count(), 3);
+        Ok(())
     }
 
     fn list_target() -> DataType {

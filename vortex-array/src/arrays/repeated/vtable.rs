@@ -142,10 +142,14 @@ impl VTable for Repeated {
             ));
         }
         if array.child().len() == 1 {
-            let scalar = array.child().execute_scalar(0, ctx)?;
-            return Ok(ExecutionResult::done(
-                ConstantArray::new(scalar, array.len()).into_array(),
-            ));
+            // Keep valid lists in array form so repeat_nested can reuse their elements.
+            let is_list = matches!(array.dtype(), DType::List(..) | DType::FixedSizeList(..));
+            if !is_list || array.child().is_invalid(0, ctx)? {
+                let scalar = array.child().execute_scalar(0, ctx)?;
+                return Ok(ExecutionResult::done(
+                    ConstantArray::new(scalar, array.len()).into_array(),
+                ));
+            }
         }
 
         let array = require_child!(array, array.child(), RepeatedSlots::CHILD => AnyCanonical);
