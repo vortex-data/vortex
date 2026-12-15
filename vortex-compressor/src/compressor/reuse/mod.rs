@@ -107,8 +107,11 @@ enum PlanUpdate {
     },
     /// A successful replay may update scheme state independently of a ratio comparison.
     Replay {
+        /// Snapshot used by this chunk, for rejecting stale updates after replacement.
         expected: Arc<CompressionPlan>,
+        /// Winning decisions and scheme state recorded during replay.
         recorded: RecordedPlan,
+        /// New root baseline when replay won a comparison with a fresh selection.
         ratio: Option<f64>,
     },
 }
@@ -199,7 +202,9 @@ impl PlanReuseWave {
                     ratio,
                 }) => {
                     if let Some(entry) = cached.as_mut()
-                        && base.as_ref().is_some_and(|plan| Arc::ptr_eq(plan, &expected))
+                        && base
+                            .as_ref()
+                            .is_some_and(|plan| Arc::ptr_eq(plan, &expected))
                     {
                         if recorded.child_replanned {
                             base = None;
@@ -310,12 +315,7 @@ impl PlanReuse {
     }
 
     /// Publish the winning replay. Only a comparison refreshes the root ratio and counter.
-    fn keep(
-        &self,
-        expected: &Arc<CompressionPlan>,
-        recorded: RecordedPlan,
-        ratio: Option<f64>,
-    ) {
+    fn keep(&self, expected: &Arc<CompressionPlan>, recorded: RecordedPlan, ratio: Option<f64>) {
         if ratio.is_none() && !recorded.child_replanned && !recorded.plan.has_state_updates() {
             return;
         }
