@@ -250,6 +250,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::test_harness::check_metadata;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -467,6 +468,26 @@ mod tests {
         let read = read_all(&session, &layout, segments).await?;
         let mut ctx = session.create_execution_ctx();
         assert_arrays_eq!(read, array, &mut ctx);
+        Ok(())
+    }
+
+    /// The metadata bytes of a list with an element index, every field set.
+    #[test]
+    fn test_metadata_is_stable() -> VortexResult<()> {
+        let children = || three_row_children(Nullability::NonNullable);
+        let index = ElementIndex::try_new(vec![0, 2, 3], vec![0, 4, 5], 3, 5)?;
+        let layout = ListLayout::new_indexed(
+            list_dtype(Nullability::NonNullable),
+            children().remove(0),
+            children().remove(1),
+            None,
+            Some(index),
+        )
+        .into_layout();
+        check_metadata(
+            "list.metadata",
+            &LayoutPlugin::serialize(&List, layout.as_ref(), &SESSION)?.metadata,
+        );
         Ok(())
     }
 

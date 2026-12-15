@@ -200,8 +200,10 @@ impl PlanVTable for ListPack {
         // recorded so that a list around this one reads them ahead too. Without an index the
         // offsets are read first.
         let ahead = match plan.element_index().and_then(thinned) {
-            Some(index) => index.element_selection(&list_rows, &mask, exact_ahead())?,
-            None => None,
+            Some(index) if compiler.wants_ahead() || announces_ahead() => {
+                index.element_selection(&list_rows, &mask, exact_ahead())?
+            }
+            _ => None,
         };
         let ahead = match ahead {
             Some((rows, mask)) => {

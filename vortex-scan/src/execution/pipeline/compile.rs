@@ -145,6 +145,12 @@ impl Compiler<'_> {
     pub(crate) fn register_ahead(&mut self, segment: SegmentId) {
         self.core.ahead.push(segment);
     }
+
+    /// Whether this compile is one whose sources run, or whose read-ahead a source around
+    /// them asks for. A compile that only lists a chain's dependencies is neither.
+    pub(crate) fn wants_ahead(&self) -> bool {
+        self.core.wants_ahead
+    }
 }
 
 /// The chunks of `concat` overlapping `rows`: each chunk's index, where it starts, and the rows

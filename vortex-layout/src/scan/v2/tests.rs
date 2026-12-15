@@ -704,16 +704,32 @@ async fn zone_maps_filter_reads_only_the_kept_chunk() -> VortexResult<()> {
     Ok(())
 }
 
-/// V2 rejects list layouts: their element ranges are only known once their offsets are read.
+/// V2 reads list layouts: a table with a list column comes back as it was written, with a
+/// filter on another column or without.
 #[tokio::test]
-async fn list_layouts_return_an_error() -> VortexResult<()> {
+async fn list_layouts_scan_like_any_other() -> VortexResult<()> {
     let session = new_session().with_tokio();
     let strategy = TableStrategy::new(chunked_flat(), chunked_flat()).with_list_layout();
     let (segments, layout) = write(&session, &strategy).await?;
-    let error = run_scan(builder(&session, &segments, &layout)?)
-        .await
-        .expect_err("V2 must reject an unsupported layout");
-    assert!(error.to_string().contains("vortex.plan.list_pack"));
+    let chunks = (0..CHUNKS)
+        .map(|chunk| table_chunk(chunk * CHUNK_ROWS))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let expected = ChunkedArray::try_new(chunks, layout.dtype().clone())?.into_array();
+
+    let scan = builder(&session, &segments, &layout)?;
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+    assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+
+    // `ints` holds the row number.
+    let kept = gt_eq(get_item("ints", root()), lit(2400i32));
+    let scan = builder(&session, &segments, &layout)?
+        .with_some_filter(Some(kept.bind(layout.dtype())?));
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        expected.slice(2400..CHUNKS * CHUNK_ROWS)?,
+        &mut session.create_execution_ctx()
+    );
     Ok(())
 }
 

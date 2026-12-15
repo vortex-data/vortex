@@ -289,6 +289,9 @@ pub(crate) struct Core {
     pub(crate) segments: Vec<SegmentId>,
     /// The segments sources compiled so far read ahead of knowing which they need.
     pub(crate) ahead: Vec<SegmentId>,
+    /// Whether anything reads `ahead`. A compile that only lists a chain's dependencies
+    /// does not, so a source need not work out what it would read ahead.
+    pub(crate) wants_ahead: bool,
     /// Whole values kept for later scans of the same split.
     pub(crate) values: ValueCache,
 }
@@ -310,6 +313,7 @@ impl Core {
             dirty_flags: Vec::new(),
             segments: Vec::new(),
             ahead: Vec::new(),
+            wants_ahead: true,
             values: ValueCache::default(),
         }
     }
@@ -664,6 +668,7 @@ impl Scan {
         mask: &Mask,
     ) -> VortexResult<Vec<SegmentId>> {
         let mut core = Core::new(session.clone(), 0);
+        core.wants_ahead = false;
         core.compile(plan, rows, mask)?;
         let mut segments = core.segments;
         segments.sort_unstable();
