@@ -28,10 +28,16 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+hegeltest = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "pivco"
+harness = false
+
+[[bench]]
+name = "binned_decode"
 harness = false

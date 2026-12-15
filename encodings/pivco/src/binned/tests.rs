@@ -441,3 +441,69 @@ fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
     }
     Ok(())
 }
+
+mod decode_props {
+    use hegel::TestCase;
+    use hegel::generators as gs;
+    use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::dtype::half::f16;
+    use vortex_error::VortexExpect;
+    use vortex_error::VortexResult;
+
+    use super::Binned;
+    use super::test_session;
+    use crate::ByteOptions;
+
+    /// Small block sizes give many blocks, including ones whose length is not a multiple of 4.
+    const BLOCK_SIZES: [usize; 3] = [4, 13, 256];
+
+    /// Decoding any slice of a binned array, with either bin table, matches the same slice of
+    /// its input.
+    #[vortex_hegel::test(test_cases = 50)]
+    fn sliced_decode_matches_input(tc: TestCase) {
+        check_sliced_decode(&tc).vortex_expect("binned decode");
+    }
+
+    fn check_sliced_decode(tc: &TestCase) -> VortexResult<()> {
+        let wide: Vec<i64> = tc.draw(gs::vecs(gs::integers::<i64>()).min_size(1).max_size(600));
+        let narrow: Vec<i64> = wide.iter().map(|v| v % 70_000).collect();
+        let kind = tc.draw(gs::integers::<u8>().max_value(6));
+        let prim = match kind {
+            0 => PrimitiveArray::from_iter(wide.iter().copied()),
+            1 => PrimitiveArray::from_iter(wide.iter().map(|&v| v as u64)),
+            2 => PrimitiveArray::from_iter(narrow.iter().map(|&v| v as i32)),
+            3 => PrimitiveArray::from_iter(narrow.iter().map(|&v| v.unsigned_abs() as u16)),
+            4 => PrimitiveArray::from_iter(narrow.iter().map(|&v| v as f64 / 100.0)),
+            5 => PrimitiveArray::from_iter(narrow.iter().map(|&v| v as f32 / 4.0)),
+            _ => {
+                PrimitiveArray::from_iter(narrow.iter().map(|&v| f16::from_f32((v % 2048) as f32)))
+            }
+        };
+        let block_size = tc.draw(gs::sampled_from(&BLOCK_SIZES));
+        let opts = ByteOptions::pha().with_block_size(block_size);
+
+        let session = test_session();
+        let mut ctx = session.create_execution_ctx();
+        let mut encoded: Vec<ArrayRef> =
+            vec![Binned::encode_with_options(prim.as_view(), opts, &mut ctx)?.into_array()];
+        // `Pow2` tables hold non-negative integers only.
+        if matches!(kind, 1 | 3) {
+            encoded.push(
+                Binned::encode_pow2_with_options(prim.as_view(), opts, &mut ctx)?.into_array(),
+            );
+        }
+
+        let len = prim.len();
+        let start = tc.draw(gs::integers::<usize>().max_value(len - 1));
+        let end = tc.draw(gs::integers::<usize>().min_value(start + 1).max_value(len));
+        let expected = prim.into_array().slice(start..end)?;
+        for array in encoded {
+            assert_arrays_eq!(array.slice(start..end)?, expected, &mut ctx);
+        }
+        Ok(())
+    }
+}

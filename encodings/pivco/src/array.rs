@@ -548,7 +548,7 @@ impl PivcoData {
             if self.offset == 0 && len == view.len() {
                 view.decode_into(out.as_mut_slice())
             } else {
-                let mut decoder = ByteDecoder::for_tree(&self.tree, self.block_size);
+                let mut decoder = self.byte_decoder();
                 view.decode_range_into(
                     self.offset,
                     self.offset + len,
@@ -580,7 +580,7 @@ impl PivcoData {
             let block_size = view.block_size();
             let first_block = start / block_size;
             let end_block = end.div_ceil(block_size);
-            let mut decoder = ByteDecoder::for_tree(&self.tree, block_size);
+            let mut decoder = self.byte_decoder();
             for block in first_block..end_block {
                 let block_start = block * block_size;
                 let block_len = view.block_len(block);
@@ -640,6 +640,17 @@ impl PivcoData {
         )
     }
 
+    /// A block decoder whose workspace fits this array's largest block.
+    ///
+    /// The workspace is zeroed when it is created, so an array shorter than one block sizes it to
+    /// its own length rather than to `block_size`. It still grows if a longer block comes.
+    pub(crate) fn byte_decoder(&self) -> ByteDecoder {
+        ByteDecoder::for_tree(
+            self.tree.as_ref(),
+            self.block_size.min(self.encoded_len()).max(1),
+        )
+    }
+
     /// Decodes each block into a reusable L1-resident scratch slice and invokes `f(block_idx, bytes)`.
     pub fn for_each_block<F>(&self, len: usize, mut f: F) -> VortexResult<()>
     where
@@ -649,7 +660,7 @@ impl PivcoData {
             return Ok(());
         }
         self.with_view(|view| {
-            let mut decoder = ByteDecoder::for_tree(self.tree.as_ref(), self.block_size);
+            let mut decoder = self.byte_decoder();
             let num_blocks = view.num_blocks();
             for block in 0..num_blocks {
                 let blen = view.block_len(block);
@@ -691,9 +702,7 @@ impl PivcoData {
                     let slice = if view.block_is_raw(block) {
                         &view.block_payload(block)[..blen]
                     } else {
-                        let dec = decoder.get_or_insert_with(|| {
-                            ByteDecoder::for_tree(self.tree.as_ref(), self.block_size)
-                        });
+                        let dec = decoder.get_or_insert_with(|| self.byte_decoder());
                         dec.decode_block_slice(
                             view.block_tree(block),
                             view.block_payload(block),

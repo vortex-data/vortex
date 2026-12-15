@@ -73,7 +73,7 @@ struct BlockGather<'a> {
 impl<'a> BlockGather<'a> {
     fn new(data: &PivcoData, view: BytesView<'a>) -> Self {
         Self {
-            decoder: ByteDecoder::for_tree(data.tree(), data.block_size()),
+            decoder: data.byte_decoder(),
             view,
             offset: data.offset(),
         }

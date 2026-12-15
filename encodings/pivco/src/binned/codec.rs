@@ -158,52 +158,76 @@ pub(crate) fn unpack_block_4way_u64(
     }
 }
 
-/// Fused 4-way branchless block unpack directly into `f64`.
+/// Unpacks one full 4-way interleaved block of `syms`, converting each ordered value with `conv`
+/// and writing it straight into `dst`.
+///
+/// Writing the output type directly avoids staging the block as `u64` and narrowing it in a
+/// second pass.
+///
+/// # Safety
+///
+/// `dst.len() == syms.len()`, and when `max_ebits > 0`, `raw_bits` must hold every lane of this
+/// block starting at `lane_byte_offs` plus 16 bytes of trailing slack.
 #[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn unpack_block_4way_f64(
+#[inline(always)]
+pub(crate) unsafe fn unpack_block_4way_map<T>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
-    lo_lut: &[u64; 256],
-    eb_lut: &[u8; 256],
-    mask_lut: &[u64; 256],
+    luts: &DecodeLuts,
     max_ebits: u8,
-    tz: u8,
-    dst: &mut [f64],
+    dst: &mut [T],
+    conv: impl Fn(u64) -> T,
 ) {
-    let luts = DecodeLuts {
-        lo: *lo_lut,
-        eb: *eb_lut,
-        mask: *mask_lut,
-    };
-    // SAFETY: Caller guarantees `raw_bits` has 16 bytes of trailing slack when `max_ebits > 0`.
-    unsafe {
-        binned::unpack_block_4way_f64(syms, lane_byte_offs, raw_bits, &luts, max_ebits, tz, dst);
+    let blen = syms.len();
+    debug_assert_eq!(dst.len(), blen);
+    if max_ebits == 0 {
+        for (d, &s) in dst.iter_mut().zip(syms) {
+            *d = conv(luts.lo[usize::from(s)]);
+        }
+        return;
     }
-}
-
-/// Fused 4-way branchless block unpack directly into `i64`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn unpack_block_4way_i64(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    lo_lut: &[u64; 256],
-    eb_lut: &[u8; 256],
-    mask_lut: &[u64; 256],
-    max_ebits: u8,
-    dst: &mut [i64],
-) {
-    let luts = DecodeLuts {
-        lo: *lo_lut,
-        eb: *eb_lut,
-        mask: *mask_lut,
-    };
-    // SAFETY: Caller guarantees `raw_bits` has 16 bytes of trailing slack when `max_ebits > 0`.
-    unsafe {
-        binned::unpack_block_4way_i64(syms, lane_byte_offs, raw_bits, &luts, max_ebits, dst);
+    let raw = raw_bits.as_ptr();
+    let mut bo = lane_byte_offs.map(|o| o * 8);
+    // One value of `lane`: its bits start at `bo[lane]`; read a word covering them, shift, mask
+    // and rebase on the bin's lower bound.
+    macro_rules! value {
+        ($s:expr, $lane:expr, $word:ty) => {{
+            let s = usize::from($s);
+            let b = bo[$lane];
+            let w = raw.add(b >> 3).cast::<$word>().read_unaligned();
+            bo[$lane] = b + usize::from(*luts.eb.get_unchecked(s));
+            conv(
+                luts.lo
+                    .get_unchecked(s)
+                    .wrapping_add(((w >> (b & 7)) as u64) & *luts.mask.get_unchecked(s)),
+            )
+        }};
+    }
+    macro_rules! unpack {
+        ($word:ty) => {
+            // SAFETY: The caller guarantees `dst.len() == blen` and that `raw_bits` covers every
+            // read, including a 16-byte over-read past the last lane.
+            unsafe {
+                let mut quads = syms.chunks_exact(4).zip(dst.chunks_exact_mut(4));
+                for (s, d) in &mut quads {
+                    d[0] = value!(s[0], 0, $word);
+                    d[1] = value!(s[1], 1, $word);
+                    d[2] = value!(s[2], 2, $word);
+                    d[3] = value!(s[3], 3, $word);
+                }
+                let tail = blen - blen % 4;
+                for (s, d) in syms[tail..].iter().zip(&mut dst[tail..]) {
+                    *d = value!(*s, 0, $word);
+                }
+            }
+        };
+    }
+    // A `u64` read covers any value of at most 57 bits at a bit offset of up to 7.
+    if max_ebits <= 57 {
+        unpack!(u64);
+    } else {
+        unpack!(u128);
     }
 }
 

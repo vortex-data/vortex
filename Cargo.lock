@@ -12288,6 +12288,7 @@ version = "0.1.0"
 dependencies = [
  "binned",
  "codspeed-divan-compat",
+ "hegeltest",
  "pivco",
  "prost 0.14.6",
  "rand 0.10.4",
@@ -12296,6 +12297,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-functions",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
 ]

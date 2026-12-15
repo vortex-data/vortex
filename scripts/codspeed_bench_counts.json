@@ -201,6 +201,7 @@
     "scalar": 4
   },
   "vortex-pivco": {
+    "binned_decode": 8,
     "pivco": 4
   },
   "vortex-row": {
