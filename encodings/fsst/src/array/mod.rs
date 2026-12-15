@@ -988,6 +988,7 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::test_harness::assert_decode_rejects_non_nullable;
     use vortex_array::test_harness::check_metadata;
     use vortex_array::vtable::VTable as _;
     use vortex_buffer::Alignment;
@@ -1361,5 +1362,14 @@ mod test {
         assert!(mask.value(1));
         assert_eq!(decompressed.bytes_at(1).as_slice(), b"defghijk".as_ref());
         Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let input = VarBinViewArray::from_iter_nullable_str([Some("abcabcab"), None]).into_array();
+        let compressor = Compressor::rebuild_from([Symbol::from_slice(b"abc00000")], [3]);
+        let fsst =
+            fsst_compress(&input, &compressor, &mut SESSION.create_execution_ctx())?.into_array();
+        assert_decode_rejects_non_nullable(&fsst, &SESSION)
     }
 }
