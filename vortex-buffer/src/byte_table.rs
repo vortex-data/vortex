@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Byte table lookups: each u8 index selects one byte of a table of at most 32 bytes.
+//! Byte gathers with `u8` indices.
 //!
-//! A table of 16 bytes fits one lookup instruction in each 16-byte block of a vector (VPSHUFB on
-//! x86, TBL on aarch64). A table of 32 bytes takes two lookups and a select. `take_bits` uses the
-//! same lookups to find the byte of each bit in a small bitmap.
+//! SIMD lookups can wrap an out-of-bounds index or return zero. Checking the largest index
+//! against the original table length detects both cases, including reads from padding.
 
 use std::mem::MaybeUninit;
 
@@ -48,10 +47,10 @@ macro_rules! dispatch_byte_lookup {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use dispatch_byte_lookup;
 
-/// Writes `table[index]` for each index to `output`.
+/// Copies bytes from `table` in index order.
 ///
-/// On return, every element of `output` is initialized. Use [`try_take_bytes`] to handle
-/// out-of-bounds indices.
+/// On return, every `output[i]` holds `table[indices[i]]`. Use [`try_take_bytes`] if
+/// indices may be out of bounds.
 ///
 /// # Panics
 ///
@@ -65,17 +64,15 @@ pub fn take_bytes(table: &[u8], indices: &[u8], output: &mut [MaybeUninit<u8>]) 
     }
 }
 
-/// Writes `table[index]` for each index to `output`, checking bounds during the lookup.
+/// Copies bytes from `table` in index order, checking bounds.
 ///
-/// Tables of at most 32 bytes use SIMD byte lookups on x86 CPUs with AVX2 and on aarch64. Other
-/// tables and CPUs use a scalar loop.
-///
-/// On `Ok(())`, every element of `output` has been initialized.
+/// On success, every `output[i]` holds `table[indices[i]]`. Empty indices are valid even
+/// for an empty table.
 ///
 /// # Errors
 ///
-/// Returns `Err(index)` if an out-of-bounds index is encountered. When an error is returned,
-/// `output` may be partially initialized.
+/// Returns `Err(index)` for one of the out-of-bounds indices. On error, `output` may be
+/// partially initialized.
 ///
 /// # Panics
 ///
@@ -92,7 +89,6 @@ pub fn try_take_bytes(
     );
 
     let max_index = match table.len() {
-        0 => indices.iter().copied().max(),
         1..=16 => {
             dispatch_byte_lookup!(simd => take_bytes_simd::<_, false>(simd, table, indices, output))
         }
@@ -102,27 +98,23 @@ pub fn try_take_bytes(
         _ => None,
     };
 
-    let Some(max_index) = max_index else {
-        for (out, &index) in output.iter_mut().zip(indices) {
-            let Some(&byte) = table.get(usize::from(index)) else {
-                return Err(index);
-            };
-            out.write(byte);
+    if let Some(max_index) = max_index {
+        if usize::from(max_index) >= table.len() {
+            return Err(max_index);
         }
         return Ok(());
-    };
-
-    if usize::from(max_index) >= table.len() {
-        return Err(max_index);
     }
 
+    for (out, &index) in output.iter_mut().zip(indices) {
+        out.write(*table.get(usize::from(index)).ok_or(index)?);
+    }
     Ok(())
 }
 
-/// Looks up the bytes of `indices` and returns the largest index, which the caller must check.
+/// Returns the largest index seen during the gather, or zero for an empty input.
 ///
-/// The output for an out-of-bounds index is unspecified. The table holds at most 32 bytes, and at
-/// most 16 bytes unless `WIDE`.
+/// The table **must** contain 1–16 bytes, or 1–32 bytes when `WIDE` is set.
+/// The caller checks the returned index against the unpadded length.
 #[cfg_attr(
     not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
     allow(
@@ -267,6 +259,7 @@ mod tests {
 
     #[test]
     fn try_take_bytes_rejects_out_of_bounds_index() {
+        assert_eq!(take(&[], &[]), Ok(vec![]));
         assert_eq!(take(&[], &[0]), Err(0));
 
         let mut indices = vec![0u8; 65];

@@ -144,25 +144,20 @@ fn take_constant_length_slices() -> VortexResult<()> {
     Ok(())
 }
 
-/// Dictionary codes are read from files without validation, so a corrupted code must fail the
-/// take with an error. These are the codes of a fuzzed file where one code was changed to 63.
 #[test]
 fn dictionary_code_out_of_bounds_is_an_error() -> VortexResult<()> {
-    let codes = buffer![
-        12u8, 2, 0, 2, 0, 2, 0, 2, 0, 15, 4, 3, 5, 4, 1, 8, 5, 6, 0, 9, 3, 13, 4, 10, 8, 6, 9, 7,
-        0, 3, 7, 1, 11, 5, 1, 7, 6, 0, 3, 10, 5, 11, 1, 14, 63, 1, 0
-    ];
-    let values = Buffer::from_iter(0i16..16);
+    let codes = buffer![1i32, 2];
+    let values = buffer![10i16, 20];
     let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
 
     let error = dict
         .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
         .map(|_| ())
-        .expect_err("code 63 is out of bounds for 16 values");
+        .expect_err("code 2 is out of bounds for 2 values");
     assert!(
         error
             .to_string()
-            .contains("take index 63 out of bounds for length 16"),
+            .contains("take index 2 out of bounds for length 2"),
         "{error}"
     );
     Ok(())

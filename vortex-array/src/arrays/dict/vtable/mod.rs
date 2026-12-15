@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Execution of [`Dict`] arrays.
+//!
+//! A row is null if its code or the value it selects is null. The binary builders gather
+//! directly from the dictionary to avoid allocating a temporary view for every row.
+
 use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
@@ -282,8 +287,6 @@ impl VTable for Dict {
 
             let codes = array.codes().clone().execute::<PrimitiveArray>(ctx)?;
 
-            // Decode the children without taking values to the full row count. The
-            // variable-binary builders gather directly through these dictionary codes.
             let values = if array.values().is::<AnyCanonical>() {
                 array.values().clone()
             } else {
@@ -295,17 +298,15 @@ impl VTable for Dict {
             };
             let values = values.as_::<AnyCanonical>();
             let codes = codes.as_view();
-            if let CanonicalView::VarBinView(values) = values
-                && let Some(result) = match_each_varbin_builder!(builder, |builder| {
+            if let CanonicalView::VarBinView(values) = values {
+                if let Some(result) = match_each_varbin_builder!(builder, |builder| {
                     append_dict_to_varbin(codes, values, builder, ctx)
-                })
-            {
-                return result;
-            }
-            if let CanonicalView::VarBinView(values) = values
-                && let Some(builder) = builder.as_any_mut().downcast_mut::<VarBinViewBuilder>()
-            {
-                return append_dict_to_varbinview(codes, values, builder, ctx);
+                }) {
+                    return result;
+                }
+                if let Some(builder) = builder.as_any_mut().downcast_mut::<VarBinViewBuilder>() {
+                    return append_dict_to_varbinview(codes, values, builder, ctx);
+                }
             }
             let canonical =
                 take_canonical(values, codes, array.has_all_values_referenced(), ctx)?.into_array();
@@ -341,6 +342,8 @@ fn sparse_take_ratio(dtype: &DType) -> usize {
     }
 }
 
+/// Checks that each non-null code fits in `usize` and indexes a value. Null codes may
+/// contain arbitrary bits.
 fn validate_view_codes<C: IntegerPType>(
     codes: &[C],
     validity: &Mask,
@@ -355,6 +358,7 @@ fn validate_view_codes<C: IntegerPType>(
                 return Ok(());
             };
 
+            // Computing the minimum and maximum lets LLVM vectorize the bounds check.
             let (min, max) = codes
                 .iter()
                 .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
@@ -371,7 +375,10 @@ fn validate_view_codes<C: IntegerPType>(
     Ok(())
 }
 
-/// Checks non-null codes before either builder reads the values' validity bitmap or appends rows.
+/// Computes row validity from the decoded codes and values.
+///
+/// Checking non-null codes first protects the bitmap lookup in [`Validity::take`] and
+/// lets both builders reject invalid codes before appending, even when all values are null.
 fn view_gather_validity(
     codes: ArrayView<'_, Primitive>,
     values: ArrayView<'_, VarBinView>,
@@ -395,14 +402,6 @@ fn view_gather_validity(
     Ok(validity)
 }
 
-/// Gathers the dictionary values straight into `builder` as views.
-///
-/// The canonical route first takes the values to full logical length — allocating an intermediate
-/// views buffer proportional to the row count — and then `append_varbinview_array` walks all
-/// those views a second time to rebase their buffer indices onto the builder's. Gathering through
-/// the codes directly instead adopts the dictionary's buffers once (deduplicated across chunks
-/// sharing the dictionary, when the builder deduplicates) and writes each row's rebased view in a
-/// single pass, with no byte copy at all.
 fn append_dict_to_varbinview(
     codes: ArrayView<'_, Primitive>,
     values: ArrayView<'_, VarBinView>,
@@ -427,12 +426,6 @@ fn append_dict_to_varbinview(
     Ok(())
 }
 
-/// Gathers the dictionary values straight into `builder`.
-///
-/// The canonical route first takes the values to full logical length, which allocates and then
-/// re-reads a views buffer proportional to the row count. The dictionary is usually far smaller
-/// than the column, so resolving each code against it in place skips that intermediate entirely
-/// and leaves one `memcpy` per row as the only work.
 fn append_dict_to_varbin<O: OffsetBuilderPType>(
     codes: ArrayView<'_, Primitive>,
     values: ArrayView<'_, VarBinView>,
@@ -444,7 +437,6 @@ where
 {
     let validity = view_gather_validity(codes, values, ctx)?;
 
-    // Resolve the dictionary's storage once so that looking up a code is an O(1) read.
     let views = values.views();
     let buffers = values
         .data_buffers()
@@ -457,8 +449,8 @@ where
     })
 }
 
-// Keep each code-width specialization out of the 8-way dispatch function so LLVM does not blow
-// past its inline budget and leave `BitBuffer::for_each_set_index`'s per-row closure out-of-line.
+// Inlining all eight code widths into the dispatcher can exhaust LLVM's inlining budget
+// and leave a call per valid row in BitBuffer::for_each_set_index.
 #[inline(never)]
 fn append_dict_to_varbin_typed<C: IntegerPType, O: OffsetBuilderPType>(
     codes: &[C],
@@ -473,8 +465,6 @@ where
     let len = validity.len();
     let view = |row: usize| &views[AsPrimitive::<usize>::as_(codes[row])];
 
-    // Both passes below resolve a row through its code, so the byte total comes from the same
-    // walk over the valid rows that the copy will make.
     let num_bytes = match validity.bit_buffer() {
         AllOr::All => (0..len).map(|row| view(row).len() as usize).sum(),
         AllOr::None => {

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Byte take from a table of at most 32 one-byte values, with SIMD byte lookups.
+//! Gathers one-byte values with `u8` indices.
+//!
+//! The SIMD path in [`try_take_bytes`] processes 64 indices at a time for tables of up to
+//! 32 bytes. Shorter inputs and larger tables use [`take_values_fallback`].
 
 use std::mem::MaybeUninit;
 use std::slice;
@@ -63,25 +66,20 @@ fn take<T: FixedWidthTakeValue, I: UnsignedPType>(
         return take_values_fallback(values, indices, allocator);
     }
 
-    // SAFETY: the sealed index type is u8, as checked above.
+    // SAFETY: The sealed index type with PType::U8 is u8.
     let indices: &[u8] = unsafe { slice::from_raw_parts(indices.as_ptr().cast(), indices.len()) };
 
-    // SAFETY: T is one byte with no uninitialized bytes, as checked above and as
-    // FixedWidthTakeValue guarantees.
+    // SAFETY: T is one byte wide and FixedWidthTakeValue guarantees that it is initialized.
     let table: &[u8] = unsafe { slice::from_raw_parts(values.as_ptr().cast(), values.len()) };
 
     let mut output = BufferMut::<T>::with_capacity_in(indices.len(), allocator.clone());
 
-    // SAFETY: the spare capacity holds at least indices.len() values of one byte each.
-    let spare = unsafe {
-        slice::from_raw_parts_mut(
-            output
-                .spare_capacity_mut()
-                .as_mut_ptr()
-                .cast::<MaybeUninit<u8>>(),
-            indices.len(),
-        )
-    };
+    let spare = output
+        .spare_capacity_mut()
+        .as_mut_ptr()
+        .cast::<MaybeUninit<u8>>();
+    // SAFETY: The allocation has space for indices.len() one-byte values and is exclusively held.
+    let spare = unsafe { slice::from_raw_parts_mut(spare, indices.len()) };
     try_take_bytes(table, indices, spare).ok()?;
 
     // SAFETY: try_take_bytes succeeded, so each slot holds a byte copied from a valid `T`.

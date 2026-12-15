@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Gathers fixed-width records from a byte buffer.
+//!
+//! Zero-width records occupy no bytes, so bounds checks use the record count.
+//! The result preserves the source alignment for typed access.
+
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
@@ -51,7 +56,9 @@ pub(super) fn take_byte_records<I: UnsignedPType>(
     )
 }
 
+/// Finds the first bad index after a kernel reports a bounds error without its location.
 #[cold]
+#[inline(never)]
 fn out_of_bounds_err<I: UnsignedPType>(indices: &[I], len: usize) -> VortexError {
     if let Some(index) = indices
         .iter()

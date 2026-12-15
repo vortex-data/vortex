@@ -18,8 +18,7 @@ fn take_avx2_if_supported<V: FixedWidthTakeValue, I: UnsignedPType>(
         return None;
     }
 
-    // SAFETY: AVX2 support was detected above, and `FixedWidthTakeValue` guarantees that every
-    // byte in the values is initialized.
+    // SAFETY: The feature check above confirmed AVX2 support.
     let result = unsafe { take_avx2(values, indices, &BufferAllocatorRef::statically_allocated()) };
     assert!(result.is_some(), "indices should be in bounds");
     result
@@ -35,8 +34,7 @@ where
         return;
     }
 
-    // SAFETY: AVX2 support was detected above, and `FixedWidthTakeValue` guarantees that every
-    // byte in the values is initialized.
+    // SAFETY: The feature check above confirmed AVX2 support.
     let result = unsafe { take_avx2(values, indices, &BufferAllocatorRef::statically_allocated()) };
     assert!(
         result.is_none(),
