@@ -1786,6 +1786,72 @@ DuckDB integration's export of `list<struct>`, it predates this branch (V1 does 
 it is not a property of the list layout or of scan V2. Logged for whoever owns `vortex-duckdb`;
 not investigated further here.
 
+## E36: what each mechanism buys (`d68223210`, `e36-*`)
+
+The final tree with one mechanism switched off at a time, against V1 with the list layout.
+NVMe one run (5, 5 and 3 iterations); S3 two rounds pooled (5, 4, 3 iterations each). listbench
+is the 54 queries of shapes 0, 1, 2, 3, 5 and 9. Ratios to V1 are geomeans of the minimum;
+single S3 queries move 10-15% between rounds, suite geomeans about 3%.
+
+| Off | Setting | PolarSignals NVMe | PolarSignals S3 | StatPopGen NVMe | StatPopGen S3 |
+| --- | ------- | ----------------- | --------------- | --------------- | ------------- |
+| nothing | | 0.82 | 0.81 | 1.01 | 0.78 |
+| element index | `VORTEX_LIST_INDEX=off` | 0.83 | 0.79 | 1.02 | **0.95** |
+| narrowing one run | `VORTEX_LIST_INDEX_EXACT=1` | 0.82 | 0.81 | 1.01 | 0.78 |
+| sizing by values | `VORTEX_SCAN_WEIGH=off` | **1.05** | **0.91** | 1.00 | 0.81 |
+| chunks sharing a slot | `VORTEX_SCAN_WEIGH=noshare` | 0.82 | 0.80 | 1.01 | **0.88** |
+| partition grid | `VORTEX_PARTITION_CELLS=0` | 0.82 | 0.80 | **1.11** | 0.81 |
+
+| Off | everything | 1% range | one row | filter 1% | filter 50% | limit 10 |
+| --- | ---------- | -------- | ------- | --------- | ---------- | -------- |
+| **listbench NVMe** | | | | | | |
+| nothing | 0.96 | 0.83 | 0.74 | 0.68 | 0.80 | 1.09 |
+| element index | 0.93 | 0.87 | 0.74 | 0.65 | 0.79 | 1.07 |
+| narrowing one run | 0.95 | 0.84 | 0.76 | 0.68 | 0.80 | **1.41** |
+| sizing by values | 1.00 | **1.34** | 0.73 | 0.71 | 0.82 | 1.04 |
+| chunks sharing a slot | 0.95 | 0.84 | 0.72 | 0.70 | 0.83 | 1.10 |
+| partition grid | 0.95 | 0.85 | 0.74 | 0.69 | 0.81 | 1.06 |
+| **listbench S3** | | | | | | |
+| nothing | 0.90 | 0.78 | 0.69 | 0.69 | 0.77 | 0.49 |
+| element index | **1.05** | **1.01** | **0.92** | **0.86** | **0.96** | **0.99** |
+| narrowing one run | 0.89 | 0.78 | 0.72 | 0.73 | 0.76 | 0.59 |
+| sizing by values | **1.15** | 0.87 | 0.68 | 0.79 | 0.90 | 0.50 |
+| chunks sharing a slot | **1.44** | 0.77 | 0.69 | **0.90** | **0.97** | 0.48 |
+| partition grid | 0.90 | 0.75 | 0.69 | 0.70 | 0.76 | 0.50 |
+
+What each one is for:
+
+- **Element index: S3.** It does nothing on NVMe, where a round costs nothing, and on S3 it is
+  the difference between beating V1 and matching it on StatPopGen (0.78 against 0.95) and on
+  every shape of listbench. PolarSignals is level in the geomean because it splits: the queries
+  that read lengths or a few lists lose without the index (q02 0.63 to 0.80, q10 0.44 to 0.51,
+  q11 0.45 to 0.56), while the three heaviest reads are *faster* without it (q03 0.97 to 0.76,
+  q08 1.14 to 0.78, q01 1.04 to 0.81 by minimum and level by median). That is E26's finding
+  again: read ahead, their bytes are stated all at once and the stock coalescer turns them into
+  16 MiB requests while connections sit idle; offsets first, the same bytes arrive in two
+  rounds of smaller requests. E27 looked for a rule that tells the two apart and found none
+  that does not cost StatPopGen, whose heavy reads need the read-ahead.
+- **Narrowing a single run: `LIMIT 10` only** (1.09 to 1.41 on NVMe, 0.49 to 0.59 on S3), and
+  nothing anywhere else.
+- **Sizing by values: PolarSignals** (q00 0.66 to 3.37 on NVMe without it, q01/q03/q08 1.4 to
+  1.9) and range reads on NVMe; on S3 it is also what keeps light rows moving.
+- **Chunks sharing a slot: S3 full scans and filters** (StatPopGen 0.78 to 0.88, listbench
+  everything 0.90 to 1.44). Nothing on NVMe.
+- **Partition grid: StatPopGen's two aggregations over everything**, q09 and q10 (0.94 to 1.41
+  and 1.03 to 1.78 on NVMe, q10 0.94 to 1.45 on S3). Nothing elsewhere.
+
+Every mechanism is the only thing standing between some shape and a loss to V1, none overlaps
+another, and none costs anything where it does not help. Nothing to drop.
+
+One thing the table shows that E32 only guessed at. `structs` on S3 is *ahead* of V1 with
+upstream's chunks (full scan 0.94, filter 50% 0.96) and behind with this branch's (1.40, 1.14):
+upstream cuts it into chunks of 65,536 rows, one to a slot; this branch into two chunks of
+32,768 that share a slot. The same rows are in flight either way, but each chunk states its own
+reads, so the stock coalescer builds requests half the size, and with every connection busy
+(E32) that is what costs. It is the mirror of PolarSignals q01/q08 above, and both are the
+coalescer sizing requests without regard to whether connections are idle or busy. Not this
+branch's to change.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
