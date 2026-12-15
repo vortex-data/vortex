@@ -1209,6 +1209,12 @@ takes two reads when the footer is over 64 KiB (65 KB then 43 KB on PolarSignals
 1.5 MB on StatPopGen). If the second read started a little before the footer, pruning would
 need no read at all, in either engine, with nothing speculative in the scan.
 
+**Correction (after E37):** that only helps the first open of a file. The DataFusion opener
+caches the footer between queries (`open_opts.with_footer(footer)`), and with a cached footer
+there is no initial read, and the segments an initial read covered are not kept with it. So
+for this to remove the round on every query the footer cache would have to keep those trailing
+segments too. Not built, not measured.
+
 ## E25: the predicate read-ahead as built, and 2M-value chunks without more slots
 
 Default IO. `pred` is `VORTEX_SCAN_PREDICATE_SPAN=1048576` (start the read of predicates that
