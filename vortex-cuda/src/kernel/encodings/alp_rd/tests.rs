@@ -21,6 +21,8 @@ use vortex::encodings::alp::ALPRD;
 use vortex::encodings::alp::ALPRDArrayExt;
 use vortex::encodings::alp::RDEncoder;
 use vortex::encodings::alp::RDEncoderExt;
+use vortex::encodings::fastlanes::BitPacked;
+use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
