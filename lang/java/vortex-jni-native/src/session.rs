@@ -3,8 +3,10 @@
 
 //! JNI bindings for [`vortex::session::VortexSession`].
 
+use jni::Env;
 use jni::EnvUnowned;
 use jni::objects::JClass;
+use jni::objects::JObjectArray;
 use jni::objects::JString;
 use jni::sys::jlong;
 use vortex::VortexSessionDefault;
@@ -13,7 +15,6 @@ use vortex::editions::EditionSessionExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
-use vortex::error::vortex_err;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
@@ -62,11 +63,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_free(
     drop(unsafe { Box::from_raw(pointer as *mut VortexSession) });
 }
 
-/// Enables the edition that has the name `edition` (for example `core2025.10.0`) for writes.
-///
-/// The edition replaces the enabled edition of the same family. Writers that start after this
-/// call use the new selection. Throws a `RuntimeException` if the session has no edition with
-/// this name.
+/// Enable one named edition for subsequent writes.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeSession_enableEdition(
     mut env: EnvUnowned,
@@ -77,18 +74,54 @@ pub extern "system" fn Java_dev_vortex_jni_NativeSession_enableEdition(
     try_or_throw(&mut env, |env| {
         // SAFETY: pointer must have been created by `newSession` and not yet freed.
         let session = unsafe { session_ref(pointer) }?;
-        let name: String = edition.try_to_string(env)?;
-
-        let edition = session
-            .editions()
-            .find_by_name(&name)
-            .ok_or_else(|| vortex_err!("Unknown Vortex edition: {name}"))?;
-
-        session
-            .enable_edition(edition.id)
-            .map_err(|error| vortex_err!("{error}"))?;
-
+        session.enable_editions_by_name(&[edition.try_to_string(env)?])?;
         Ok(())
+    })
+}
+
+fn edition_names(
+    env: &mut Env,
+    editions: &JObjectArray<JString>,
+) -> jni::errors::Result<Vec<String>> {
+    (0..editions.len(env)?)
+        .map(|i| editions.get_element(env, i)?.try_to_string(env))
+        .collect()
+}
+
+/// Enable the named editions together for subsequent writes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeSession_enableEditions(
+    mut env: EnvUnowned,
+    _class: JClass,
+    pointer: jlong,
+    editions: JObjectArray<JString>,
+) {
+    try_or_throw(&mut env, |env| {
+        // SAFETY: pointer must have been created by `newSession` and not yet freed.
+        let session = unsafe { session_ref(pointer) }?;
+        session.enable_editions_by_name(&edition_names(env, &editions)?)?;
+        Ok(())
+    })
+}
+
+/// Inherit the session's enabled families and apply overrides without changing other writers.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeSession_newWriteSession(
+    mut env: EnvUnowned,
+    _class: JClass,
+    pointer: jlong,
+    editions: JObjectArray<JString>,
+) -> jlong {
+    try_or_throw(&mut env, |env| {
+        // SAFETY: pointer must have been created by `newSession` and not yet freed.
+        let parent = unsafe { session_ref(pointer) }?;
+        // A clone would share its enabled editions with the parent.
+        let session = new_session();
+        for edition in parent.enabled_editions().editions() {
+            session.enable_edition(edition)?;
+        }
+        session.enable_editions_by_name(&edition_names(env, &editions)?)?;
+        Ok(Box::into_raw(session) as jlong)
     })
 }
 

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
@@ -408,6 +409,22 @@ pub trait EditionSessionExt: SessionExt {
             vortex_bail!("cannot enable unregistered edition {edition}");
         }
         self.enabled_editions().enable(edition);
+        Ok(())
+    }
+
+    /// Enable registered editions by name in one update. The last name in each family wins.
+    /// An unknown name leaves the entire selection unchanged.
+    fn enable_editions_by_name(&self, names: &[impl AsRef<str>]) -> VortexResult<()> {
+        let registry = self.editions();
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let name = name.as_ref();
+            let edition = registry
+                .find_by_name(name)
+                .ok_or_else(|| vortex_err!("Unknown Vortex edition: {name}"))?;
+            entries.push((Id::from(edition.id.family), edition.id));
+        }
+        self.enabled_editions().inner.insert_many(&entries);
         Ok(())
     }
 
