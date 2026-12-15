@@ -1,44 +1,82 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
-"""The split experiment of s3_request_size.py on ranges S3 has already served: the same 352 MiB
-read six times in each cut, so every repetition after the first is warm.
+"""The split experiment of s3_request_size.py on ranges S3 has already served: the same bytes
+read `--reps` times in each cut, so every repetition after the first is warm.
 
-    s3_request_size_warm.py <https url of a large public object> <out.tsv>
+    s3_request_size_warm.py <url of a large object> <out.tsv> [--total-mib 352] [--base-mib N]
 
-Rows: piece MiB (or 2x2), rep, wall ms, headers p50 and p90, transfer p50 and p90, slowest ms.
-The 64 MiB run in the log is this script with 64 in place of 352 and rounds of 16 requests.
+The url may be real S3 (https) or the simulator (http://127.0.0.1:<port>/<bucket>/<key>).
+Rows: piece MiB (or 2x2: two rounds of 2 MiB, the second sent when the first has arrived),
+rep, wall ms, headers p50 and p90, transfer p50 and p90, slowest request ms.
 """
-import sys, time, multiprocessing, urllib.parse, statistics, random
-sys.path.insert(0, __import__('os').path.dirname(__file__))
-import s3_request_size as m
+import argparse
+import multiprocessing
+import os
+import random
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import s3_request_size as probe  # noqa: E402
+
 MIB = 1 << 20
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("url")
+    parser.add_argument("out")
+    parser.add_argument("--total-mib", type=int, default=352)
+    parser.add_argument("--base-mib", type=int, default=77 << 10)
+    parser.add_argument("--reps", type=int, default=6)
+    args = parser.parse_args()
     multiprocessing.set_start_method("fork")
-    url = urllib.parse.urlparse(sys.argv[1]); out = open(sys.argv[2], "w")
+    url = urllib.parse.urlparse(args.url)
+    out = open(args.out, "w")
     pipes = []
-    for _ in range(192):
-        a, b = multiprocessing.Pipe(); multiprocessing.Process(target=m.work, args=(url, b), daemon=True).start(); pipes.append(a)
+    for _ in range(probe.WORKERS):
+        ours, theirs = multiprocessing.Pipe()
+        multiprocessing.Process(target=probe.work, args=(url, theirs), daemon=True).start()
+        pipes.append(ours)
+
     def burst(ranges):
-        n = min(len(ranges), 192); use = pipes[:n]
-        for i, p in enumerate(use): p.send(ranges[i::n])
-        for p in use: assert p.recv() == "ready"
+        n = min(len(ranges), probe.WORKERS)
+        use = pipes[:n]
+        for i, pipe in enumerate(use):
+            pipe.send(ranges[i::n])
+        for pipe in use:
+            assert pipe.recv() == "ready"
         go = time.monotonic() + 0.05
-        for p in use: p.send(go)
-        res = [r for p in use for r in p.recv()]
-        return [((b - a) * 1e3, (c - b) * 1e3, (c - a) * 1e3) for a, b, c in res], (max(c for _, _, c in res) - go) * 1e3
-    base = 77 * (1 << 30)
-    variants = [1, 2, 4, 8, 16, "2x2"]; rng = random.Random(7)
-    for rep in range(6):
+        for pipe in use:
+            pipe.send(go)
+        res = [r for pipe in use for r in pipe.recv()]
+        return [((b - a) * 1e3, (c - b) * 1e3, (c - a) * 1e3) for a, b, c in res], (
+            max(c for _, _, c in res) - go
+        ) * 1e3
+
+    base, total = args.base_mib * MIB, args.total_mib
+    variants = [v for v in (1, 2, 4, 8, 16, 32, 64) if v <= 16 or total <= 64] + ["2x2"]
+    rng = random.Random(7)
+    half = total // 4
+    for rep in range(args.reps):
         rng.shuffle(variants)
         for v in variants:
             if v == "2x2":
-                r1, w1 = burst([(base + i * 2 * MIB, 2 * MIB) for i in range(88)])
-                r2, w2 = burst([(base + (88 + i) * 2 * MIB, 2 * MIB) for i in range(88)])
+                r1, w1 = burst([(base + i * 2 * MIB, 2 * MIB) for i in range(half)])
+                r2, w2 = burst([(base + (half + i) * 2 * MIB, 2 * MIB) for i in range(half)])
                 res, wall = r1 + r2, w1 + w2
             else:
-                res, wall = burst([(base + i * v * MIB, v * MIB) for i in range(352 // v)])
-            h = sorted(x[0] for x in res); t = sorted(x[1] for x in res); tot = sorted(x[2] for x in res)
-            out.write(f"{v}\t{rep}\t{wall:.1f}\t{h[len(h)//2]:.1f}\t{h[9*len(h)//10]:.1f}\t{t[len(t)//2]:.1f}\t{t[9*len(t)//10]:.1f}\t{tot[-1]:.1f}\n"); out.flush()
-    for p in pipes: p.send(None)
-if __name__ == "__main__": main()
+                res, wall = burst([(base + i * v * MIB, v * MIB) for i in range(total // v)])
+            h, t, tot = (sorted(x[k] for x in res) for k in range(3))
+            n = len(res)
+            out.write(f"{v}\t{rep}\t{wall:.1f}\t{h[n // 2]:.1f}\t{h[9 * n // 10]:.1f}\t"
+                      f"{t[n // 2]:.1f}\t{t[9 * n // 10]:.1f}\t{tot[-1]:.1f}\n")
+            out.flush()
+    for pipe in pipes:
+        pipe.send(None)
+
+
+if __name__ == "__main__":
+    main()

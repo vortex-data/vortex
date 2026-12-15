@@ -113,6 +113,11 @@ impl Profile {
         self.metadata_header_us
     }
 
+    /// The largest request size the profile observed; transfer cost beyond it is extrapolated.
+    pub(super) fn largest_observed_bytes(&self) -> u64 {
+        self.bands.last().map_or(u64::MAX, |band| band.max_bytes)
+    }
+
     pub(super) fn timing(
         &self,
         path: &str,

@@ -75,8 +75,50 @@ impl Drop for Guard {
     }
 }
 
+/// Limits of real S3 that the learned profile does not hold, measured for the list layout
+/// experiments (`experiments/list-v2/LOG.md`). Both are off unless their variable is set.
+#[derive(Debug)]
+struct Limits {
+    /// `S3_SIMULATE_BANDWIDTH_MIB`: the MiB a second that all responses share, as the
+    /// microseconds one byte takes and the time the next byte may leave.
+    shared: Option<(f64, Mutex<Instant>)>,
+    /// `S3_SIMULATE_STEADY_MIB`: the MiB a second a response gets beyond the largest request
+    /// size the profile observed, as the microseconds one byte takes.
+    steady_us_per_byte: Option<f64>,
+}
+
+impl Limits {
+    fn from_env() -> anyhow::Result<Self> {
+        let us_per_byte = |name: &str| -> anyhow::Result<Option<f64>> {
+            let Some(value) = std::env::var_os(name) else {
+                return Ok(None);
+            };
+            let mib: f64 = value.to_str().context("Invalid rate")?.parse()?;
+            anyhow::ensure!(mib > 0.0, "{name} must be positive");
+            Ok(Some(1e6 / (mib * 1024.0 * 1024.0)))
+        };
+        Ok(Self {
+            shared: us_per_byte("S3_SIMULATE_BANDWIDTH_MIB")?
+                .map(|us| (us, Mutex::new(Instant::now()))),
+            steady_us_per_byte: us_per_byte("S3_SIMULATE_STEADY_MIB")?,
+        })
+    }
+
+    /// When `bytes` that are ready at `ready` may leave: after everything reserved before them.
+    fn reserve(&self, ready: Instant, bytes: usize) -> Instant {
+        let Some((us_per_byte, next)) = &self.shared else {
+            return ready;
+        };
+        let mut next = next.lock();
+        let at = ready.max(*next);
+        *next = at + Duration::from_secs_f64(bytes as f64 * us_per_byte / 1e6);
+        at
+    }
+}
+
 #[derive(Debug)]
 struct State {
+    limits: Limits,
     store: InMemory,
     profile: Profile,
     bucket: String,
@@ -120,6 +162,7 @@ impl Server {
             "Bucket and resident byte limit are required"
         );
         let state = Arc::new(State {
+            limits: Limits::from_env()?,
             store: InMemory::new(),
             profile,
             bucket,
@@ -480,13 +523,29 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> anyhow::Result<
                 *ordinal = ordinal.wrapping_add(1);
                 current
             };
-            let timing = state.profile.timing(
+            // The profile's costs by in-flight count are its approximation of shared
+            // bandwidth. An explicit shared limit replaces it, so that it is not charged twice.
+            let inflight = if state.limits.shared.is_some() {
+                1
+            } else {
+                active
+            };
+            let mut timing = state.profile.timing(
                 key.as_ref(),
                 &range_key,
                 data.len() as u64,
-                active,
+                inflight,
                 ordinal,
             )?;
+            let observed = state.profile.largest_observed_bytes();
+            if let Some(us_per_byte) = state.limits.steady_us_per_byte
+                && data.len() as u64 > observed
+            {
+                let total = data.len() as u64;
+                let head = u128::from(timing.transfer_us) * u128::from(observed) / u128::from(total);
+                timing.transfer_us = u64::try_from(head).unwrap_or(u64::MAX)
+                    + ((total - observed) as f64 * us_per_byte) as u64;
+            }
             if let Some(trace) = &state.trace {
                 use std::io::Write;
                 writeln!(
@@ -512,9 +571,12 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> anyhow::Result<
                 .context("Invalid transfer deadline")?;
             tokio::time::sleep_until(header_ready.into()).await;
             let length = data.len();
+            let shared = Arc::clone(&state);
             let body = stream::unfold(
-                (data, 0usize, Some(guard)),
-                move |(data, offset, guard)| async move {
+                (data, 0usize, Some(guard), Duration::ZERO),
+                move |(data, offset, guard, mut lag)| {
+                    let state = Arc::clone(&shared);
+                    async move {
                     if offset == data.len() {
                         return None;
                     }
@@ -532,7 +594,20 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> anyhow::Result<
                                 u64::try_from(micros).unwrap_or(timing.transfer_us),
                             )
                     };
-                    tokio::time::sleep_until(deadline.into()).await;
+                    // The shared limit delays a frame, and everything after it on this
+                    // connection, so that a connection never runs faster than its own cost.
+                    // Timers tick in milliseconds, so a wait shorter than one is not taken:
+                    // those frames leave at once and the limit holds over each millisecond.
+                    let due = deadline + lag;
+                    tokio::time::sleep_until(due.into()).await;
+                    if state.limits.shared.is_some() {
+                        let ready = Instant::now();
+                        let at = state.limits.reserve(ready, next - offset);
+                        if at.duration_since(ready) > Duration::from_millis(1) {
+                            lag += at.duration_since(ready);
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                    }
                     if let Some(guard) = &guard {
                         guard
                             .metrics
@@ -541,8 +616,9 @@ async fn route(state: Arc<State>, request: Request<Incoming>) -> anyhow::Result<
                     }
                     Some((
                         Ok::<_, Infallible>(Frame::data(data.slice(offset..next))),
-                        (data, next, guard),
+                        (data, next, guard, lag),
                     ))
+                    }
                 },
             );
             let mut response = Response::new(StreamBody::new(body).boxed_unsync());

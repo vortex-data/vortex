@@ -30,7 +30,8 @@ WORKERS = 192
 
 
 def work(url, pipe):
-    conn = http.client.HTTPSConnection(url.netloc, timeout=120)
+    connect = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    conn = connect(url.netloc, timeout=120)
     buf = memoryview(bytearray(MIB))
 
     def get(start, nbytes):
