@@ -402,36 +402,43 @@ fn compare_satisfy(
     let value_predicate = match options.operator() {
         CompareOperator::Gt => min(lhs, session)
             .zip(max(rhs, session))
-            .map(|(a, b)| cmp(CompareOperator::Gt, a, b)),
+            .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+            .transpose()?,
         CompareOperator::Gte => min(lhs, session)
             .zip(max(rhs, session))
-            .map(|(a, b)| cmp(CompareOperator::Gte, a, b)),
+            .map(|(a, b)| cmp(CompareOperator::Gte, a, b))
+            .transpose()?,
         CompareOperator::Lt => max(lhs, session)
             .zip(min(rhs, session))
-            .map(|(a, b)| cmp(CompareOperator::Lt, a, b)),
+            .map(|(a, b)| cmp(CompareOperator::Lt, a, b))
+            .transpose()?,
         CompareOperator::Lte => max(lhs, session)
             .zip(min(rhs, session))
-            .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
+            .map(|(a, b)| cmp(CompareOperator::Lte, a, b))
+            .transpose()?,
         CompareOperator::Eq => min(lhs, session)
             .zip(max(rhs, session))
             .zip(max(lhs, session).zip(min(rhs, session)))
-            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| {
-                and(
-                    cmp(CompareOperator::Eq, min_lhs, max_rhs),
-                    cmp(CompareOperator::Eq, max_lhs, min_rhs),
-                )
-            }),
+            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| -> VortexResult<_> {
+                Ok(and(
+                    cmp(CompareOperator::Eq, min_lhs, max_rhs)?,
+                    cmp(CompareOperator::Eq, max_lhs, min_rhs)?,
+                ))
+            })
+            .transpose()?,
         CompareOperator::NotEq => {
             let left = min(lhs, session)
                 .zip(max(rhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             let right = min(rhs, session)
                 .zip(max(lhs, session))
-                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b))
+                .transpose()?;
             or_collect(left.into_iter().chain(right))
         }
     };
-    let Some(value_predicate) = value_predicate.transpose()? else {
+    let Some(value_predicate) = value_predicate else {
         return Ok(None);
     };
     let (Some(lhs_nulls), Some(rhs_nulls)) = (null_count(lhs, session), null_count(rhs, session))
