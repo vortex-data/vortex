@@ -24,6 +24,7 @@ use crate::dtype::NativePType;
 use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::NumericOperator;
+use crate::scalar::PValue;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
@@ -47,26 +48,23 @@ pub(super) fn execute_numeric_primitive(
 }
 
 /// Apply the same checked operation as the batch kernel without building one-row arrays.
-pub(super) fn probe_numeric_primitive(
+pub(super) fn probe_numeric_primitive<T: CheckedArithmetic + Into<PValue>>(
     args: &mut ScalarFnProbe<'_, '_>,
     op: NumericOperator,
 ) -> VortexResult<Scalar> {
-    let lhs = args.get(0)?;
-    match_each_native_ptype!(args.dtype().as_ptype(), |T| {
-        let Some(lhs) = lhs.as_primitive().typed_value::<T>() else {
-            return Ok(Scalar::null(args.dtype().clone()));
-        };
-        let Some(rhs) = args.get(1)?.as_primitive().typed_value::<T>() else {
-            return Ok(Scalar::null(args.dtype().clone()));
-        };
-        let value = match op {
-            NumericOperator::Add => probe_checked::<T, CheckedAdd>(lhs, rhs)?,
-            NumericOperator::Sub => probe_checked::<T, CheckedSub>(lhs, rhs)?,
-            NumericOperator::Mul => probe_checked::<T, CheckedMul>(lhs, rhs)?,
-            NumericOperator::Div => probe_checked::<T, CheckedDiv>(lhs, rhs)?,
-        };
-        Ok(Scalar::primitive(value, args.dtype().nullability()))
-    })
+    let Some(lhs) = args.get(0)?.as_primitive().typed_value::<T>() else {
+        return Ok(Scalar::null(args.dtype().clone()));
+    };
+    let Some(rhs) = args.get(1)?.as_primitive().typed_value::<T>() else {
+        return Ok(Scalar::null(args.dtype().clone()));
+    };
+    let value = match op {
+        NumericOperator::Add => probe_checked::<T, CheckedAdd>(lhs, rhs)?,
+        NumericOperator::Sub => probe_checked::<T, CheckedSub>(lhs, rhs)?,
+        NumericOperator::Mul => probe_checked::<T, CheckedMul>(lhs, rhs)?,
+        NumericOperator::Div => probe_checked::<T, CheckedDiv>(lhs, rhs)?,
+    };
+    Ok(Scalar::primitive(value, args.dtype().nullability()))
 }
 
 fn probe_checked<T: NativePType, Op: CheckedPrimitiveOp<T>>(lhs: T, rhs: T) -> VortexResult<T> {
