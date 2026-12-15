@@ -2833,7 +2833,7 @@ mod tests {
         Ok(())
     }
 
-    /// Dict with nullable codes must fall back to Unfused (not fused).
+    /// Dict with null codes must fall back to Unfused.
     #[test]
     fn test_dict_nullable_codes_rejected() -> VortexResult<()> {
         use vortex::buffer::buffer;
@@ -2845,31 +2845,23 @@ mod tests {
         let plan = DispatchPlan::new(&dict.into_array(), CudaDispatchMode::Auto)?;
         assert!(
             matches!(plan, DispatchPlan::Unfused),
-            "Dict with nullable codes should fall back to Unfused"
+            "Dict with null codes should fall back to Unfused"
         );
         Ok(())
     }
 
-    /// Dict with non-nullable codes but nullable values should still fuse.
+    /// Known-valid codes can fuse even when the dictionary values contain nulls.
+    #[rstest]
+    #[case::non_nullable(NonNullable)]
+    #[case::all_valid(Validity::AllValid)]
     #[crate::test]
-    async fn test_dict_nullable_values_fuses() -> VortexResult<()> {
+    async fn test_dict_nullable_values_fuses(#[case] validity: Validity) -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
-
-        let codes = PrimitiveArray::new(buffer![0u32, 1, 2, 2, 1, 0], NonNullable);
+        let codes = PrimitiveArray::new(buffer![0u32, 1, 2, 2, 1, 0], validity);
         let values = PrimitiveArray::from_option_iter([Some(10u32), None, Some(30)]);
-        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
-
-        let gpu = dict
-            .clone()
-            .into_array()
-            .execute_cuda(&mut cuda_ctx)
-            .await?
-            .into_host(cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        assert_arrays_eq!(dict, gpu, &mut cpu_ctx);
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+        let gpu = decode_fused(&dict).await?;
+        assert_arrays_eq!(gpu, dict, &mut cpu_ctx);
         Ok(())
     }
 

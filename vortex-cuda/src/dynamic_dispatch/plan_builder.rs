@@ -120,9 +120,10 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
     }
     if id == Dict.id() {
         let arr = array.as_::<Dict>();
-        // Nullable codes could hold garbage values at null positions, causing
-        // out-of-bounds shared memory reads in the DICT gather scalar op.
-        if arr.codes().dtype().is_nullable() {
+        // Sparse patch values can retain a nullable dtype after removing every null.
+        // Keep the standalone path when codes might still contain nulls.
+        let codes = arr.codes();
+        if codes.dtype().is_nullable() && !codes.validity().is_ok_and(|v| v.definitely_no_nulls()) {
             return false;
         }
         // Dict codes and values may have different byte widths.
@@ -130,7 +131,7 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
         // but only when codes are no wider than values (the output type).
         // Wider codes would be truncated by load_element<T>().
         let values_ptype = PType::try_from(arr.values().dtype());
-        let codes_ptype = PType::try_from(arr.codes().dtype());
+        let codes_ptype = PType::try_from(codes.dtype());
         return match (values_ptype, codes_ptype) {
             (Ok(vp), Ok(cp)) => cp.byte_width() <= vp.byte_width(),
             _ => false,
@@ -594,9 +595,8 @@ impl DispatchPlan {
     /// - **F16 primitives** are not supported (no reinterpret path in the kernel).
     /// - **ALP** is supported for f32 and f64 only (including patches).
     /// - **BitPacked** with patches is supported.
-    /// - **Dict** with nullable codes is rejected (garbage at null positions
-    ///   could OOB the DICT gather). Dict with codes wider than values is
-    ///   also rejected (load would truncate code indices).
+    /// - **Dict** requires known-valid codes no wider than the values (load would
+    ///   truncate wider code indices).
     /// - **RunEnd** with nullable ends is rejected (garbage values break the
     ///   binary search). RunEnd with ends wider than values is also rejected.
     /// - Validity is propagated from the root array to the output.
@@ -1181,8 +1181,7 @@ impl FusedPlan {
     /// Cases that require a separate kernel dispatch:
     ///
     /// - **F16 primitives** — no reinterpret path in the kernel.
-    /// - **Dict with nullable codes** — garbage at null positions could OOB
-    ///   the DICT gather in shared memory.
+    /// - **Dict with potentially null codes** — only known-valid codes are fused.
     /// - **Dict with codes wider than values** — `load_element<T>()` would
     ///   truncate the code indices.
     /// - **RunEnd with nullable ends** — garbage values break the binary
