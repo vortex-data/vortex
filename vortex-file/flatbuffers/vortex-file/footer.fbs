@@ -183,6 +183,9 @@ enum EncryptionAlgorithm: uint8 {
     /// little-endian uint32, the AAD prefix, `aad_file_unique`, and a module identifier that binds
     /// the ciphertext to its position in the file.
     AesGcm = 1,
+    /// Reserved for AES-GCM metadata with AES-CTR data segments. Readers and writers
+    /// must reject this mode until its wire format is defined.
+    AesGcmCtr = 2,
 }
 
 /// Definition of an encryption scheme.
