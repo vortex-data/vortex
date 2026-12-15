@@ -309,14 +309,12 @@ fn is_spatialbench(path: &Path) -> bool {
 ///
 /// Each gets an adaptive Bloom filter zone map beside its min/max one. Clustered columns (such as
 /// ClickBench's `CounterID`) and low-cardinality ones are left out: min/max or dictionary
-/// encoding already prune those, so a filter would only add metadata.
+/// encoding already prune those, so a filter would only add metadata. ClickBench's `URLHash` and
+/// `RefererHash` are left out too: their queries also filter on `CounterID` and a date range,
+/// which already prune, so their filters added size without speeding anything up.
 const BLOOM_FILTER_COLUMNS: &[&str] = &[
-    // ClickBench
-    "UserID",
-    "URLHash",
-    "RefererHash",
-    // TSBS
-    "hostname",
+    "UserID",   // ClickBench
+    "hostname", // TSBS
 ];
 
 /// The zone maps of a column listed in [`BLOOM_FILTER_COLUMNS`]: the default min/max zone map,
