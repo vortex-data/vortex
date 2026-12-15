@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+use crate::Binned;
 use crate::BinnedIntStrategy;
 use crate::estimate_int_binned_bpv;
+use crate::estimate_learned_f64_bpv;
+use crate::test_session;
 
 #[test]
 fn sample_periodic_values_outside_the_first_run() {
@@ -66,4 +71,34 @@ fn select_bins_for_unsigned_and_signed_samples() {
     let i16_est = estimate_int_binned_bpv(prim_i16.as_view(), &mask_all)
         .expect("i16 estimate should succeed");
     assert_eq!(i16_est.strategy, BinnedIntStrategy::Explicit);
+}
+
+#[test]
+fn estimated_and_actual_sizes_agree_on_periodic_alternating_f64() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let vals: Vec<f64> = (0..32_768)
+        .map(|i| if i % 2 == 0 { 1.0 } else { 2.0_f64.next_up() })
+        .collect();
+    let mask = Mask::new_true(vals.len());
+    let estimated_bpv = estimate_learned_f64_bpv(&vals, &mask).expect("estimate should succeed");
+    let input = PrimitiveArray::from_iter(vals.iter().copied());
+    let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+    let actual_bpv = (encoded.as_array().nbytes() * 8) as f64 / vals.len() as f64;
+    assert!(
+        (actual_bpv - estimated_bpv).abs() < 1.0,
+        "estimated {estimated_bpv:.2} bpv vs actual {actual_bpv:.2} bpv"
+    );
+    Ok(())
+}
+
+#[test]
+fn stratum_with_37_runs_does_not_collapse_rotation() {
+    let n = 75_776usize;
+    let stratum = 37 * 16;
+    let mask = Mask::from_iter((0..n).map(|i| i % stratum >= 16));
+    let floats: Vec<f64> = (0..n).map(|i| (i % 17) as f64).collect();
+    assert!(estimate_learned_f64_bpv(&floats, &mask).is_some());
+
+    let ints = PrimitiveArray::from_iter((0..n).map(|i| (i % 17) as i32));
+    assert!(estimate_int_binned_bpv(ints.as_view(), &mask).is_some());
 }

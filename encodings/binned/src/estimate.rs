@@ -17,6 +17,7 @@ use vortex_mask::Mask;
 use vortex_pivco::ByteOptions;
 
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
+use crate::compress::sample_values;
 
 /// Strategy selected by `BinnedIntScheme` for encoding an integer column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,36 +77,14 @@ fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option
     Some((bits as f64 + raw_bits as f64) / sample_len as f64 + overhead as f64 / n as f64)
 }
 
-// Use short consecutive runs spread over the column. A single fixed stride
-// can keep sampling the same value in periodic inputs.
-fn sample_values<T: Copy>(values: &[T], mask: &Mask) -> impl Iterator<Item = T> + Clone {
-    const RUN: usize = 16;
-    let stride = values.len().div_ceil(2048).max(1) * RUN;
-    let all_valid = mask.all_true();
-    values
-        .chunks(stride)
-        .enumerate()
-        .flat_map(move |(i, chunk)| {
-            // Rotate the run within each stratum so a periodic column cannot
-            // hide every value outside its first 16 rows. A prime step also
-            // spreads the sample when a stratum contains many runs.
-            let start = (i * 37 % chunk.len().div_ceil(RUN)) * RUN;
-            chunk[start..]
-                .iter()
-                .take(RUN)
-                .enumerate()
-                .filter_map(move |(j, &x)| {
-                    (all_valid || mask.value(i * stride + start + j)).then_some(x)
-                })
-        })
-}
+const ESTIMATE_SAMPLE_TARGET: usize = 2048;
 
 /// Fast estimated bits-per-value for an explicit f64 bin table.
 pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 {
         return None;
     }
-    let values = sample_values(vals, mask);
+    let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
     let tz = values
         .clone()
         .map(|x| x.to_bits().trailing_zeros())
@@ -122,7 +101,7 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 {
         return None;
     }
-    let values = sample_values(vals, mask);
+    let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
     let tz = values
         .clone()
         .map(|x| x.to_bits().trailing_zeros())
@@ -238,7 +217,7 @@ pub fn estimate_int_binned_bpv(
 }
 
 fn sample_integers<T: Copy + Into<i128>>(values: &[T], mask: &Mask, bias: u64) -> Vec<u64> {
-    sample_values(values, mask)
+    sample_values(values, mask, ESTIMATE_SAMPLE_TARGET)
         .map(|x| (x.into() + i128::from(bias)) as u64)
         .collect()
 }
