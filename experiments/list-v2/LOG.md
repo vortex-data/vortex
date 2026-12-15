@@ -41,8 +41,9 @@ What is left behind V1, and whose it is:
 
 - S3 request sizes on heavy reads (PolarSignals q01/q08 1.0-1.2, nested TPC-H q12/q13 1.3,
   `structs` full scan 1.4): the stock coalescer, which sizes requests without regard to
-  whether connections are idle or busy. Out of scope by the owner's instruction, and the
-  "too large" half rests on the simulator's extrapolation past 8 MiB (see the trace after E36).
+  whether connections are idle or busy. **Mostly the simulator's, not S3's**: measured on real
+  S3 after E36, a 350 MB read takes the same time cut at 4, 8 or 16 MiB, because the instance's
+  bandwidth is shared and the simulator's is not. Only `structs` (requests too small) holds.
 - PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
   fix in `02f9c19dc`, removed because it breaks an engine invariant.
 - StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
@@ -1933,6 +1934,97 @@ How far to trust it:
 
 AWS's own guidance for parallel ranged GETs is 8-16 MB parts, which is the stock cap. Nothing
 here is evidence strong enough to argue with the default.
+
+### Real S3 says the simulator is wrong about request size (`s3-real-*`)
+
+Owner: "what do you think? do some research maybe on object store coalescing."
+
+**What other readers do** (sources read, not recalled):
+
+| Reader | Merges ranges within | Largest request | In flight |
+| ------ | -------------------- | --------------- | --------- |
+| Vortex | 1 MiB | 16 MiB | per scan |
+| Arrow C++ `ReadRangeCache` | 8 KiB | 32 MiB | |
+| Rust `object_store::coalesce_ranges` (arrow-rs Parquet, DataFusion) | 1 MiB | none | 10 |
+| Lance | 64 KiB | 16 MiB, larger reads are split | 64 |
+| DuckDB Parquet | 16 KiB between columns | a column chunk; 1 MB prefetch | |
+| AWS guidance | | 8-16 MB ranges, one connection per 85-90 MB/s wanted | |
+
+Arrow derives both numbers from two measurements (`CacheOptions::MakeFromNetworkMetrics`): the
+gap worth reading through is first-byte time x bandwidth, and a request should be large enough
+to spend 90% of its time transferring, "but we also want to leverage parallelism by slicing
+very large IO chunks". Lance bridges gaps only when requests already queue behind its
+connections, and caps what that builds at 1 MiB "so coalescing never creates multi-megabyte
+tail-latency stragglers on a single connection". AnyBlob (Durner, Leis, Neumann, VLDB 2023)
+finds 8-16 MiB the cost-throughput optimum once bandwidth is saturated. `driver.rs` already
+carries a FIXME to separate the merge distance from the maximum read.
+
+**Measured here** (`s3_request_size.py`, `s3_request_size_warm.py`): anonymous ranged GETs of a
+public 172 GB object in `us-east-1` from this instance, one process a kept-alive connection,
+each warmed just before it is timed. About 50 GB read in all.
+
+One request, alone:
+
+| | First byte | Then |
+| - | ---------- | ---- |
+| A range S3 served in the last seconds | 25 ms (p90 35), also with 64 in flight | 100 MiB/s: 16 MiB 148 ms, 32 MiB 317 ms, 64 MiB 652 ms, to the millisecond |
+| A range not read before | 160-200 ms | the same |
+
+A read cut into requests sent at once, wall ms, median of the warm repetitions (minimum):
+
+| Request size | 64 MiB read | 352 MiB read |
+| ------------ | ----------- | ------------ |
+| 1 MiB | 263 (69) | 345 (336) |
+| 2 MiB | 140 (76) | 316 (305) |
+| 4 MiB | 80 (67) | 265 (250) |
+| 8 MiB | 107 (88) | 244 (236) |
+| 16 MiB | 172 (171) | 274 (252) |
+| 32 MiB | 339 (338) | |
+| 64 MiB | 674 (673) | |
+| two rounds of 2 MiB, the second after the first | 116 (96) | 523 (392) |
+
+On ranges not read before (352 MiB, six repetitions, fresh ranges each): 1 MiB 583, 2 MiB 465,
+4 MiB 576, 8 MiB 494, 16 MiB 651, two rounds 783.
+
+What it says:
+
+- **A connection is capped near 100 MiB/s**, as AWS says. So the simulator's 135 MB/s is
+  about right, and for a small read the effect E19-E22 saw is real: 64 MiB as four 16 MiB
+  requests takes 172 ms, as sixteen 4 MiB requests 80 ms.
+- **The instance is capped too, near 1.2-1.5 GB/s, and the simulator has no such cap.** A
+  352 MiB read takes 245-275 ms whether it is cut at 4, 8 or 16 MiB. The simulator gives
+  every connection its own 135 MB/s, so there 190 requests of 2 MiB finish in 40 ms; here
+  they take 316. PolarSignals q08 reads 350 MB a query, so its "requests too large" gap
+  (and q01's, and nested TPC-H's) is the simulator's, not S3's.
+- **Small requests lose to the tail.** A read waits for its slowest request and more requests
+  draw a slower one: 1 MiB pieces are the worst cut at both sizes, and vary fourfold between
+  repetitions. **The 2 MiB cap of E20-E22 would have been a regression on real S3** (140
+  against 107 ms, 316 against 244). The owner's objection was right.
+- **A second round costs what the owner said it would**: 523 against 244-274 ms at 352 MiB,
+  and on bytes S3 has not served lately each round adds 160-200 ms of first byte before
+  anything else. The simulator only ever sees warm ranges (its probe rereads four 16 MiB
+  fixtures; benchmark iterations reread a file), at 17-25 ms.
+- **8 MiB is at least as good as 16 MiB in both columns**, and 4-8 MiB is where the small
+  read is fastest. If the stock cap moved at all it would be to 8 MiB, which is still AWS's
+  range; one instance and one object are not enough to ask for that.
+
+What this does to the results above:
+
+- Conclusions that rest on **rounds** stand and are understated: the element index, lengths
+  from offsets, reading ahead.
+- Conclusions that rest on **request size on S3** do not: "V2's requests are too large" (E26,
+  E32, E34, E36), and everything E12 and E19-E22 measured about caps. `structs` on S3, where
+  two chunks sharing a slot halve the requests, is the one place the simulator and S3 agree
+  on the direction (larger is better), and it is this branch's own doing.
+- The simulator's model lacks a shared bandwidth limit, sizes over 8 MiB, more than 64 in
+  flight, and cold ranges. For its owner.
+
+Sources: [AWS S3 performance guidelines](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html),
+[AnyBlob, PVLDB 16(11)](https://vldb.org/pvldb/vol16/p2769-durner.pdf),
+[Arrow `caching.cc`](https://github.com/apache/arrow/blob/main/cpp/src/arrow/io/caching.cc),
+[`object_store` `util.rs`](https://github.com/apache/arrow-rs-object-store/blob/main/src/util.rs),
+[Lance `scheduler.rs`](https://github.com/lance-format/lance/blob/main/rust/lance-io/src/scheduler.rs),
+[DuckDB `thrift_tools.hpp`](https://github.com/duckdb/duckdb/blob/main/extension/parquet/include/thrift_tools.hpp).
 
 ### `LIMIT 10` on the wide nested tables: the plan for the whole file (NVMe)
 
