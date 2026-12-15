@@ -12232,6 +12232,7 @@ dependencies = [
  "vortex-arrow",
  "vortex-buffer",
  "vortex-edition",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-file",
