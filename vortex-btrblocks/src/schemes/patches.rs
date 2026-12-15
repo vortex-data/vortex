@@ -27,9 +27,11 @@ use crate::Scheme;
 const MIN_PATCH_VALUE_BYTES: u64 = 16 * 1024;
 
 fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    Ok(vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)?
-        .and_then(|value| value.as_bool().value())
-        .unwrap_or_default())
+    Ok(
+        vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)?
+            .and_then(|value| value.as_bool().value())
+            .unwrap_or_default(),
+    )
 }
 
 /// Compresses the given patches by downscaling integers and checking for constant values.
