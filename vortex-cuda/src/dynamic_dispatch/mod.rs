@@ -583,6 +583,7 @@ mod tests {
     use vortex::encodings::fastlanes::FoRReferences;
     use vortex::encodings::runend::RunEnd;
     use vortex::encodings::sequence::Sequence;
+    use vortex::encodings::sparse::Sparse;
     use vortex::encodings::zigzag::ZigZag;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
@@ -2217,6 +2218,31 @@ mod tests {
                 e.to_bits(),
             );
         }
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_alp_slice_with_sparse_integers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda = CudaSession::create_execution_ctx(&cuda_session())?;
+        let encoded = Sparse::try_new(
+            buffer![2u32, 5, 7].into_array(),
+            PrimitiveArray::from_option_iter([Some(125i64), Some(-250), Some(42)]).into_array(),
+            8,
+            Scalar::null_native::<i64>(),
+            &mut ctx,
+        )?;
+        let alp = ALP::try_new(encoded.into_array(), Exponents { e: 2, f: 0 }, None)?;
+        let slice = alp.into_array().slice(2..6)?;
+        assert!(matches!(
+            DispatchPlan::new(&slice, CudaDispatchMode::Auto)?,
+            DispatchPlan::PartiallyFused { pending_subtrees, .. }
+                if pending_subtrees.len() == 1 && pending_subtrees[0].len() == slice.len()
+        ));
+        let result = try_gpu_dispatch(&slice, &mut cuda).await?;
+        let result = result.into_host(cuda.execution_ctx()).await?.into_array();
+        let expected = PrimitiveArray::from_option_iter([Some(1.25f64), None, None, Some(-2.5)]);
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 

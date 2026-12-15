@@ -49,6 +49,7 @@ use vortex::encodings::runend::RunEnd;
 use vortex::encodings::runend::RunEndArrayExt;
 use vortex::encodings::runend::RunEndArraySlotsExt;
 use vortex::encodings::sequence::Sequence;
+use vortex::encodings::sparse::Sparse;
 use vortex::encodings::zigzag::ZigZag;
 use vortex::encodings::zigzag::ZigZagArraySlotsExt;
 use vortex::error::VortexResult;
@@ -157,11 +158,15 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
     if id == Widen.id() {
         return is_dyn_dispatch_widen_compatible(array);
     }
+    if id == Slice.id() {
+        // Let the sparse executor materialize just this range, even when a fused
+        // parent (such as ALP) pushes a slice down to its encoded child.
+        return !array.as_::<Slice>().child().is::<Sparse>();
+    }
     (id == FoR.id() && array.as_::<FoR>().references().is_global())
         || id == Delta.id()
         || id == ZigZag.id()
         || id == Primitive.id()
-        || id == Slice.id()
         || id == Sequence.id()
 }
 
