@@ -4,6 +4,7 @@
 //! Reuse complete columns when changing the shredding of an object.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use arrow_schema::Fields;
@@ -46,7 +47,7 @@ pub(super) fn try_reshred_object(
         {
             kept.insert(name, column.clone());
         } else {
-            added.push(field.clone());
+            added.push(Arc::clone(field));
         }
     }
     if kept.is_empty() {

@@ -281,7 +281,9 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let array = input.clone().execute_until::<ParquetVariantExportable>(ctx)?;
+    let array = input
+        .clone()
+        .execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();

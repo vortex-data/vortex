@@ -547,6 +547,9 @@ async fn compaction_samples_typed_and_residual_fields_across_batches() -> Vortex
     let builder =
         WriteStrategyBuilder::from_session(&session).with_variant_shredding(Reshred(policy));
     let file = write_file(&session, &input, builder).await?;
-    assert_eq!(shredded_fields(&file, file.footer().layout()).await?, ["kind"]);
+    assert_eq!(
+        shredded_fields(&file, file.footer().layout()).await?,
+        ["kind"]
+    );
     assert_variant_rows(&file, &raw).await
 }

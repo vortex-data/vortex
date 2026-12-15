@@ -13,7 +13,7 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
-use vortex_array::arrays::Struct;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -90,12 +90,17 @@ fn shredded_names(array: ArrayRef) -> VortexResult<FieldNames> {
 }
 
 fn typed_field(array: &ArrayRef, name: &str) -> VortexResult<ArrayRef> {
+    let mut ctx = SESSION.create_execution_ctx();
     let variant = array.as_::<Variant>();
     let object = variant
         .shredded()
         .ok_or_else(|| vortex_err!("not shredded"))?
-        .as_::<Struct>();
-    let field = object.unmasked_field_by_name(name)?.as_::<Variant>();
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
+    let field = object
+        .unmasked_field_by_name(name)?
+        .clone()
+        .execute::<VariantArray>(&mut ctx)?;
     field
         .shredded()
         .cloned()
@@ -286,7 +291,10 @@ fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
     ])
     .into_array();
     let policy = InferredShredding::default().with_min_presence_percent(100);
-    assert_eq!(policy.infer_schema(&chunks, &mut ctx)?, Some(target.clone()));
+    assert_eq!(
+        policy.infer_schema(&chunks, &mut ctx)?,
+        Some(target.clone())
+    );
 
     let result = shred_into(chunks, target)?;
     assert_eq!(shredded_names(result.clone())?, ["kind"]);
