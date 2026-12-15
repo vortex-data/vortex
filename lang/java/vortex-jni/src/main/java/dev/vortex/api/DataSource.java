@@ -47,7 +47,7 @@ public final class DataSource implements AutoCloseable {
 
     /** Open a single URI. */
     public static DataSource open(Session session, String uri) {
-        return open(session, uri, Collections.emptyMap());
+        return open(session, uri, Collections.emptyMap(), null);
     }
 
     /**
@@ -59,7 +59,16 @@ public final class DataSource implements AutoCloseable {
      * @param properties object-store credentials / options
      */
     public static DataSource open(Session session, String uri, Map<String, String> properties) {
-        return open(session, List.of(uri), properties);
+        return open(session, List.of(uri), properties, null);
+    }
+
+    /**
+     * Open a single URI or glob with object-store {@code properties} and optional {@code decryption} (may be
+     * {@code null} for plaintext files).
+     */
+    public static DataSource open(
+            Session session, String uri, Map<String, String> properties, FileDecryption decryption) {
+        return open(session, List.of(uri), properties, decryption);
     }
 
     /**
@@ -71,6 +80,15 @@ public final class DataSource implements AutoCloseable {
      * @param properties object-store credentials / options
      */
     public static DataSource open(Session session, List<String> uris, Map<String, String> properties) {
+        return open(session, uris, properties, null);
+    }
+
+    /**
+     * Open one or more URIs or globs with optional {@code decryption} applied to every matched file (may be
+     * {@code null} for plaintext files).
+     */
+    public static DataSource open(
+            Session session, List<String> uris, Map<String, String> properties, FileDecryption decryption) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(uris, "uris");
         if (uris.isEmpty()) {
@@ -82,21 +100,41 @@ public final class DataSource implements AutoCloseable {
         }
         long pointer;
         try {
-            pointer = NativeDataSource.open(session.nativePointer(), uriArray, properties);
+            pointer = NativeDataSource.open(session.nativePointer(), uriArray, properties, decryption);
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryption);
         }
         return new DataSource(session, pointer);
     }
 
     /** Open a single file through a caller-provided byte source. See {@link #open(Session, List, int)}. */
     public static DataSource open(Session session, NativeReadable readable) {
-        return open(session, List.of(readable), 0);
+        return open(session, List.of(readable), (List<FileDecryption>) null, 0);
+    }
+
+    /**
+     * Open a single file through a caller-provided byte source with optional {@code decryption} (may be {@code null}
+     * for plaintext files).
+     */
+    public static DataSource open(Session session, NativeReadable readable, FileDecryption decryption) {
+        Objects.requireNonNull(readable, "readable");
+        return open(session, List.of(readable), decryption != null ? Collections.singletonList(decryption) : null, 0);
     }
 
     /** Open files through caller-provided byte sources with the default read concurrency. */
     public static DataSource open(Session session, List<NativeReadable> readables) {
-        return open(session, readables, 0);
+        return open(session, readables, (List<FileDecryption>) null, 0);
+    }
+
+    /**
+     * Open files through caller-provided byte sources with the same optional {@code decryption} applied to every file
+     * (may be {@code null} for plaintext files).
+     */
+    public static DataSource open(Session session, List<NativeReadable> readables, FileDecryption decryption) {
+        Objects.requireNonNull(readables, "readables");
+        return open(
+                session, readables, decryption != null ? Collections.nCopies(readables.size(), decryption) : null, 0);
     }
 
     /**
@@ -114,6 +152,20 @@ public final class DataSource implements AutoCloseable {
      *     selects the default. Each in-flight read occupies one native thread and typically one stream on its readable.
      */
     public static DataSource open(Session session, List<NativeReadable> readables, int readConcurrency) {
+        return open(session, readables, null, readConcurrency);
+    }
+
+    /**
+     * Open one or more files through caller-provided byte sources with per-file decryption configurations.
+     *
+     * @param session open session
+     * @param readables byte sources
+     * @param decryptions parallel per-file {@link FileDecryption} list (or {@code null} when all files are plaintext;
+     *     individual elements may also be {@code null} for plaintext files in a mixed scan)
+     * @param readConcurrency maximum in-flight {@code readFully} calls across all files ({@code 0} selects the default)
+     */
+    public static DataSource open(
+            Session session, List<NativeReadable> readables, List<FileDecryption> decryptions, int readConcurrency) {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(readables, "readables");
         if (readables.isEmpty()) {
@@ -123,6 +175,14 @@ public final class DataSource implements AutoCloseable {
             throw new IllegalArgumentException("readConcurrency must not be negative");
         }
         Object[] readableArray = readables.toArray();
+        Object[] decryptionArray = null;
+        if (decryptions != null) {
+            decryptionArray = decryptions.toArray();
+            if (decryptionArray.length != readableArray.length) {
+                throw new IllegalArgumentException("decryptions length (" + decryptionArray.length
+                        + ") must match readables length (" + readableArray.length + ")");
+            }
+        }
         String[] names = new String[readableArray.length];
         long[] lengths = new long[readableArray.length];
         for (int i = 0; i < readableArray.length; i++) {
@@ -141,10 +201,11 @@ public final class DataSource implements AutoCloseable {
         }
         long pointer;
         try {
-            pointer =
-                    NativeDataSource.openFiles(session.nativePointer(), readableArray, names, lengths, readConcurrency);
+            pointer = NativeDataSource.openFiles(
+                    session.nativePointer(), readableArray, names, lengths, readConcurrency, decryptionArray);
         } finally {
             Reference.reachabilityFence(session);
+            Reference.reachabilityFence(decryptionArray);
         }
         return new DataSource(session, pointer);
     }
