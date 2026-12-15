@@ -1074,6 +1074,101 @@ the stored `u32`s. `structs` at SF 10 has 310M offsets. Now (`select` in
 `list_pack/execute.rs`): one vectorized sortedness pass and one rebase pass, in the stored
 type. Checksums of all 139 queries against V1 unchanged. Measured with E24.
 
+## E24: back on default IO (2026-12-15)
+
+`vortex-io` is upstream's. V1 list against V2 list at its defaults (4M-value chunks, 128
+slots), at 2M values with 256 slots, without withdraw, and with a first version of "predicates
+read with the zone maps" (every predicate of the scan when they total under 1 MiB, fetched in
+the pruning round). Ratio to V1 list of the same session, min and median (`e24-*`; NVMe 7
+iterations, listbench 3; S3 two rounds of 7 pooled, listbench one of 5).
+
+| Suite, storage      | V2 default | 2M values, 256 slots | no withdraw | predicates with zone maps |
+| ------------------- | ---------- | -------------------- | ----------- | ------------------------- |
+| PolarSignals, NVMe  | 0.89, 0.87 | 0.84, 0.81           | 0.89, 0.88  | 0.90, 0.88                |
+| StatPopGen, NVMe    | 1.03, 1.02 | 1.02, 0.99           | 1.03, 1.01  | 1.03, 1.02                |
+| PolarSignals, S3    | 0.85, 0.85 | 0.87, 0.85           | 0.86, 0.87  | **0.72, 0.71**            |
+| StatPopGen, S3      | 0.85, 0.85 | 0.83, 0.83           | 0.85, 0.83  | 0.81, 0.80                |
+
+PolarSignals per query, the ones that are not level (min, median):
+
+| Query, storage | V2 default | 2M, 256    | predicates with zone maps |
+| -------------- | ---------- | ---------- | ------------------------- |
+| q00, NVMe      | 1.23, 1.24 | 0.66, 0.65 | 1.30, 1.28                |
+| q01, NVMe      | 1.09, 1.01 | 0.97, 0.86 | 1.10, 0.99                |
+| q03, NVMe      | 1.15, 1.10 | 1.00, 0.96 | 1.15, 1.13                |
+| q01, S3        | 1.51, 1.25 | 1.42, 1.21 | 1.15, 1.12                |
+| q03, S3        | 1.32, 1.23 | 1.22, 1.16 | 1.21, 1.13                |
+| q05, S3        | 1.36, 1.32 | 1.32, 1.38 | 1.08, 0.92                |
+| q08, S3        | 1.23, 1.09 | 1.23, 1.09 | 1.09, 1.02                |
+
+listbench SF 10 by shape:
+
+| Shape, storage    | V2 default | 2M, 256    | no withdraw | predicates with zone maps |
+| ----------------- | ---------- | ---------- | ----------- | ------------------------- |
+| everything, NVMe  | 0.94, 0.92 | 0.93, 0.91 | 0.95, 0.93  | 0.96, 0.93                |
+| 1% range, NVMe    | 1.07, 0.96 | 0.92, 0.83 | 1.10, 0.98  | 1.14, 1.01                |
+| one row, NVMe     | 0.80, 0.69 | 0.80, 0.70 | 0.88, 0.75  | 0.93, 0.80                |
+| filter 1%, NVMe   | 0.77, 0.76 | 0.76, 0.75 | 0.81, 0.78  | 0.75, 0.74                |
+| `LIMIT 10`, NVMe  | 1.17, 1.15 | 1.19, 1.16 | 1.19, 1.13  | 1.16, 1.13                |
+| everything, S3    | 1.11, 1.09 | 1.10, 1.09 | 1.09, 1.13  | 1.09, 1.09                |
+| 1% range, S3      | 0.86, 0.85 | 0.85, 0.84 | 0.87, 0.85  | 0.80, 0.78                |
+| one row, S3       | 0.70, 0.71 | 0.69, 0.73 | 0.76, 0.75  | 0.52, 0.53                |
+| filter 1%, S3     | 1.03, 0.96 | 0.95, 0.91 | 1.12, 1.02  | 0.93, 0.87                |
+| filter 50%, S3    | 1.12, 1.06 | 1.08, 1.00 | 1.11, 1.10  | 1.04, 0.96                |
+| `LIMIT 10`, S3    | 0.48, 0.50 | 0.50, 0.51 | 0.49, 0.53  | 0.50, 0.50                |
+
+What it says:
+
+- **The acceptance suites are met on default IO** in geomean on both storages, with nothing
+  in `vortex-io` changed: PolarSignals 0.89 and 0.85, StatPopGen 1.03/1.02 and 0.85.
+- **Offsets in their stored type** closed the full-scan gaps: `structs` q400 1.11-1.13x to
+  1.08x at 2M (1.18x at 4M), `events` q800 1.12x to 1.03-1.08x, `vectors` q200 1.10x to 1.01-1.03x.
+- **Chunk size.** 2M values with 256 slots is at least as good as 4M with 128 everywhere and
+  better on NVMe wherever a query's rows fit in fewer chunks than there are cores: PolarSignals
+  q00, q01, q03 and every 1% range (`structs` q401 1.94x at 4M, 1.28x at 2M; `deep` q701 1.62x
+  and 1.31x; `events` q801 1.41x and 1.02x). The slots are the shared budget of the DataFusion
+  source (`4 * cores`), which every scan uses: E25 measures 2M values with the budget left alone.
+- **Withdraw earns its place on default IO**: one row 0.80 to 0.88 on NVMe and 0.70 to 0.76 on
+  S3, filter 1% on S3 1.03 to 1.12. (Under a 2 MiB cap it was redundant; there is no such cap.)
+- **StatPopGen on NVMe is level, not behind.** q05, 40 iterations each: V1 min 38.1, median
+  41.6, p90 46.6 ms; V2 min 41.7, median 43.1, p90 44.2 ms; 39.3 and 39.7 CPU-seconds. V2's
+  times are tighter and its best is 3.5 ms behind V1's best. 84% of the query is `LIST_SUM`
+  over `LIST_TRANSFORM(g IS NOT NULL)` (a bool-to-f64 cast, 34%, and a float sum, 23%), the
+  same kernels in both engines; the scan itself is 11%.
+- **Full scans on S3 are 9-11% behind V1** whatever the variant (E15: V2's unfiltered chunks
+  are at most 65,536 rows, so its requests are smaller than V1's and each slot carries less).
+  It is the same for flat columns and is not the list's.
+
+### Predicates read with the zone maps: what the rule should be
+
+V1 reads PolarSignals q05 in two rounds and V2 in three (E19): V1 registers a split's filter
+reads while its pruning read is still unpolled, so the coalescer folds them into one 98 KB GET
+(the small filter columns are stored 96 KB before the zone maps, which are stored immediately
+before the footer: the writer flushes its small columns last). V2 prunes the whole scan before
+any chunk exists, so the predicates are a round of their own.
+
+Variants tried for the scan root (`PrunePlanner`), with traces (`/data/logs/trace/e25-*`):
+
+| Variant | Outcome |
+| ------- | ------- |
+| Fetch every predicate when they total under 1 MiB (E24) | Two rounds. But a point lookup on a 100M-row table registers 25 predicate segments in each of DataFusion's 32 partition scans, 800 requests to the segment source for one kept chunk: +1.1 ms on NVMe (2.7 to 3.8 ms, 12 to 19 CPU-ms: the source's request channel under contention). |
+| Announce the predicates, fetch the kept rows' after pruning | Free riders only, as V1. Racy under partitioned scans: the partition whose zone-map read is cut first carries its predicates, the others registered theirs too late and take three rounds. |
+| Fetch only predicates stored within 1 MiB of the zone maps | Deterministic, two rounds on PolarSignals. Misses StatPopGen q07/q08 and single rows, whose predicates are elsewhere in the file. |
+| **Start the read of predicates that span under 1 MiB and are at most 32 segments; after pruning take up the kept rows'** | Two rounds on PolarSignals q05, StatPopGen q07 and a single row of `short`. At most one more request. NVMe cost unchanged from the first variant (it is the requests, not their delivery). |
+
+The last is on the branch as an **opt-in experiment** (`VORTEX_SCAN_PREDICATE_SPAN=1048576`),
+off by default, because it changes what the engine promises: three upstream tests assert that
+a scan reads the zone map and the chunks pruning keeps and nothing else
+(`shared_cache_prunes_zones_once`, `nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls`,
+`prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps`), and with it on they read
+predicates of pruned rows. It is an engine decision, not a list one. E25 measures it.
+
+A cleaner way to the same round, for whoever owns file opening: the zone maps are the bytes
+immediately before the footer in all three suites (1.3 KB, 0.6 KB, 2.5 KB), and opening already
+takes two reads when the footer is over 64 KiB (65 KB then 43 KB on PolarSignals, 65 KB then
+1.5 MB on StatPopGen). If the second read started a little before the footer, pruning would
+need no read at all, in either engine, with nothing speculative in the scan.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
@@ -1113,10 +1208,11 @@ footer so that it costs no read.
 | Option | Status |
 | ------ | ------ |
 | Chunks sized by leaf values, not rows | Kept, E9. 2M values is the size that works on both storages (E21). |
-| Slots scaled with the chunk size | Open, E23. |
-| Withdrawing a filter's unneeded announcements | Works (E18/E19); may be redundant under a 2 MiB cap and costs a compile per chunk. E23 decides. |
+| 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan. E25 measures 2M with the budget unchanged. |
+| Withdrawing a filter's unneeded announcements | Kept, E24: on default IO it is worth 8-10% on single rows on both storages and on sparse filters on S3. |
 | Projection pieces as parallel planners | Rejected, E7: nested spawns run inline. |
-| Reading small predicates with the zone maps | Open, E24: would remove the round V2 spends on zone maps (PolarSignals q05). |
+| Reading close-together predicates with the zone maps | Opt-in experiment, E24/E25: PolarSignals on S3 0.85 to 0.72. Breaks the engine's read-only-what-pruning-keeps invariant, so it is the engine owners' call. |
+| Offsets kept in their stored type | Kept, E24: four passes over every offsets buffer became two. |
 | Partition grid, morsel rows, LIMIT pushdown, lengths from offsets | Kept, E4-E6, E13. |
 
 ### IO layer
