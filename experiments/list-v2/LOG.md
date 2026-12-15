@@ -510,3 +510,46 @@ this branch changes it.
 Still over V1 on S3: StatPopGen q10 (1.31x, compute, see NVMe) and PolarSignals q05 (1.4-1.5x,
 64 ms against 95 ms; it reads no list and V2 on the flat layout is as slow, so it is V2's, not
 the list's).
+
+## Correctness: V2 list against V1 list
+
+`VORTEX_BENCH_CHECKSUM=1` makes `datafusion-bench` print each query's row count and a hash of
+its rows that does not depend on their order (experiment knob). V1 against V2 with read-ahead,
+NVMe: PolarSignals 13 of 13 queries equal, StatPopGen 11 of 11, listbench SF 1 105 of 115. The
+ten that differ are the nine `LIMIT 10` shapes, which have no `ORDER BY`, and `events` shape 43,
+a `SUM` of doubles whose last bits follow the order of the batches; all ten have equal row
+counts.
+
+`vortex-scan/src/plan/builtins/list_pack/tests.rs` (117 cases, adapted from the parked port):
+selections, nulls, empty lists, every offset type, nested lists, a list beside a column
+chunked elsewhere, reads completing in either order, and decreasing offsets failing the scan.
+They pass with read-ahead off, at slack 0.1 and at slack 1.0.
+
+## E13: StatPopGen q09 and q10 were a partitioning problem
+
+Both spend their time in DataFusion above the scan: q09's `SUM(LIST_SUM(GT))` runs in the
+partial aggregate, q10's `array_sum(CAST(GT AS List(Float64)))` is a residual the opener
+evaluates on each partition's stream. `perf` gave V2 less total CPU than V1 for q10 and 1.8x
+the wall time; sampled by 20 ms, V1 keeps 32 cores busy and V2 keeps 32 busy for 50 ms (the
+scan) and then exactly 12.
+
+DataFusion cuts the 1.6 GB file into 32 byte ranges. V1 maps them to rows by the layout's
+natural splits. V2's `partition_row_range` maps them in proportion and rounds to the executor's
+8,192-row blocks, and StatPopGen has 100,000 rows: 12 blocks, so 20 of the 32 partitions are
+empty. A file of few rows that is still large enough to split is a file of heavy rows, which is
+what a list column makes.
+
+Fix (`vortex-layout/src/scan/v2/mod.rs`): the partition grid is 8,192 rows unless the file has
+under 256 blocks, then a power of two fewer rows (floor 64) until it has 256 cells. StatPopGen
+gets a 256-row grid, PolarSignals (1M rows) 2,048; files of 2.1M rows or more are unchanged.
+`VORTEX_PARTITION_CELLS=0` restores the block grid (experiment knob).
+
+StatPopGen, NVMe, ratio to V1 list:
+
+| Query   | Before (4M chunks) | After, 4M chunks | After, 1M chunks |
+| ------- | ------------------ | ---------------- | ---------------- |
+| q09     | 1.42x              | 0.96x            | 0.88x            |
+| q10     | 1.74x              | 1.03x            | 0.95x            |
+| geomean | 1.11x              | 1.02x            | 1.00x            |
+
+Every StatPopGen query is now within 9% of V1 on NVMe.

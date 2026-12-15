@@ -190,14 +190,21 @@ impl PlanVTable for ListPack {
     }
 }
 
+/// The fraction of the guessed element span read on either side of it, for lists that are
+/// longer or shorter than the average.
+const AHEAD_SLACK: f64 = 0.1;
+
 /// The element rows the lists `rows` of a column of `lists` lists and `elements` elements are
 /// guessed to hold, from the average list alone, so that they can be read before the offsets
 /// say exactly which they are. `None` when a guess is not worth reading for.
 ///
-/// Experiment (experiments/list-v2): `VORTEX_LIST_GUESS` enables it, and its value is the
-/// fraction of the guessed span added on either side.
+/// Experiment (experiments/list-v2): `VORTEX_LIST_GUESS` overrides the slack, and `off`
+/// disables the guess.
 fn guess_elements(rows: &Range<u64>, mask: &Mask, lists: u64, elements: u64) -> Option<Range<u64>> {
-    let slack: f64 = std::env::var("VORTEX_LIST_GUESS").ok()?.parse().ok()?;
+    let slack = match std::env::var("VORTEX_LIST_GUESS") {
+        Ok(slack) => slack.parse().ok()?,
+        Err(_) => AHEAD_SLACK,
+    };
     // A sparse selection reads few of the elements its rows span.
     if lists == 0 || elements == 0 || mask.true_count() * 2 < mask.len() {
         return None;

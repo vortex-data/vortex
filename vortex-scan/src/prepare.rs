@@ -220,8 +220,10 @@ impl ScanBuilder {
     }
 }
 
-/// The leaf values a chunk aims to hold.
-const CHUNK_VALUES: f64 = 1_048_576.0;
+/// The leaf values a chunk aims to hold. Local disk is indifferent between one and four
+/// million. Object storage wants the larger: a chunk waiting for its reads holds one of the
+/// driver's slots, so the fewer chunks a scan has, the more of its reads are in flight at once.
+const CHUNK_VALUES: f64 = 4_194_304.0;
 /// The fewest rows of a chunk, however much each row weighs.
 const MIN_ROWS_PER_CHUNK: usize = 64;
 
