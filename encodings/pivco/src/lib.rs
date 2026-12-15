@@ -53,6 +53,7 @@ pub use array::PivcoMetadata;
 pub use array::PivcoSlots;
 pub use array::pivco_id;
 pub use pivco::ByteOptions;
+pub use pivco::BytePredicate;
 pub use pivco::MAX_BYTE_BLOCK_SIZE;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;

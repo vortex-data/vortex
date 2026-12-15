@@ -783,7 +783,7 @@ impl PivcoData {
 
     /// Evaluates `pred` over the array's `len` bytes by walking only each block's tree spine,
     /// returning `None` when the tree cannot answer it (an ordering predicate on a Huffman tree).
-    pub(crate) fn evaluate_predicate(
+    pub fn evaluate_predicate(
         &self,
         len: usize,
         pred: BytePredicate,
