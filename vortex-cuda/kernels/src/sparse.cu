@@ -27,29 +27,29 @@ __device__ void sparse_scatter(ValueT *const output,
                                const uint8_t *const values_validity,
                                uint64_t values_validity_offset,
                                uint8_t fill_valid) {
-    const uint64_t worker = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint64_t stop = stop_elem(worker, num_patches);
-    for (uint64_t patch = start_elem(worker, num_patches); patch < stop; patch++) {
-        const uint64_t index = static_cast<uint64_t>(indices[patch]);
-        if (index < offset || index - offset >= len) {
-            continue;
-        }
-        const uint64_t row = index - offset;
-        if (output != nullptr) {
-            output[row] = values[patch];
-        }
-        if (validity == nullptr) {
-            continue;
-        }
-        const uint64_t validity_bit = values_validity_offset + patch;
-        const bool valid = values_validity == nullptr
-                               ? !fill_valid
-                               : ((values_validity[validity_bit / 8] >> (validity_bit % 8)) & 1);
-        if (valid && !fill_valid) {
-            atomicOr(&validity[row / 32], 1u << (row % 32));
-        } else if (!valid && fill_valid) {
-            atomicAnd(&validity[row / 32], ~(1u << (row % 32)));
-        }
+    const uint64_t patch = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (patch >= num_patches) {
+        return;
+    }
+    const uint64_t index = static_cast<uint64_t>(indices[patch]);
+    if (index < offset || index - offset >= len) {
+        return;
+    }
+    const uint64_t row = index - offset;
+    if (output != nullptr) {
+        output[row] = values[patch];
+    }
+    if (validity == nullptr) {
+        return;
+    }
+    const uint64_t validity_bit = values_validity_offset + patch;
+    const bool valid = values_validity == nullptr
+                           ? !fill_valid
+                           : ((values_validity[validity_bit / 8] >> (validity_bit % 8)) & 1);
+    if (valid && !fill_valid) {
+        atomicOr(&validity[row / 32], 1u << (row % 32));
+    } else if (!valid && fill_valid) {
+        atomicAnd(&validity[row / 32], ~(1u << (row % 32)));
     }
 }
 

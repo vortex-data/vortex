@@ -29,6 +29,7 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
 use vortex_cuda_driver::ValidAsZeroBits;
 
@@ -40,6 +41,7 @@ use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
+use crate::kernel::checked_grid_dim_x;
 
 /// CUDA decoder for primitive sparse arrays and their sparse validity masks.
 #[derive(Debug)]
@@ -312,7 +314,15 @@ impl Scatter {
         let values = values.as_ref().map(|v| v.cuda_view::<U>()).transpose()?;
         let indices = indices.cuda_view::<I>()?;
         let num_patches = self.num_patches as u64;
-        ctx.launch_kernel(&function, self.num_patches, |args| {
+        // One patch per thread keeps index and value reads contiguous across a warp.
+        const THREADS: u32 = 256;
+        let blocks = checked_grid_dim_x(self.num_patches.div_ceil(THREADS as usize))?;
+        let config = LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        ctx.launch_kernel_config(&function, config, self.num_patches, |args| {
             match (output, &values) {
                 (Some(output), Some(values)) => args.arg(output).arg(values),
                 _ => args.arg(&NULL_POINTER).arg(&NULL_POINTER),
