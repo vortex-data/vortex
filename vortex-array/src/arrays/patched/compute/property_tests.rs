@@ -191,8 +191,7 @@ fn take(tc: TestCase) {
             .into_array();
     // The kernel declines a take with more indices than rows, leaving it to the ordinary
     // gather over the decoded array.
-    let taken = match <Patched as TakeExecute>::take(array.as_view(), &indices, &mut ctx).unwrap()
-    {
+    let taken = match <Patched as TakeExecute>::take(array.as_view(), &indices, &mut ctx).unwrap() {
         Some(taken) => taken,
         None => {
             assert!(indices.len() > array.len());
