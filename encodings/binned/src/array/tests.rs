@@ -5,6 +5,9 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -186,4 +189,37 @@ fn validate_residual_layout() {
     assert!(validate([0, 0, 0, 0, 0], 15).is_err());
     assert!(validate([0, 2, 1, 3, 4], 20).is_err());
     assert!(validate([0, 1, 2, 3, 5], 20).is_err());
+}
+
+#[test]
+fn scalar_reads_decode_one_block() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let empty = || BufferHandle::new_host(ByteBuffer::empty());
+    // Block size 2 splits the three rows over two blocks.
+    let data = BinnedData::try_new(
+        0,
+        2,
+        0,
+        vec![12, 33].into(),
+        vec![0, 0].into(),
+        empty(),
+        empty(),
+    )?;
+    let ids = PrimitiveArray::from_iter([1u8, 0, 1]);
+    let array = Binned::try_new(
+        DType::Primitive(PType::U8, Nullability::Nullable),
+        3,
+        data,
+        ids.into_array(),
+        Validity::from_iter([true, false, true]),
+    )?
+    .into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(33u8), None, Some(33)]).into_array();
+    for index in 0..3 {
+        assert_eq!(
+            array.execute_scalar(index, &mut ctx)?,
+            expected.execute_scalar(index, &mut ctx)?
+        );
+    }
+    Ok(())
 }
