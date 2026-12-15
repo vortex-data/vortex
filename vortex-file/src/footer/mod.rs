@@ -61,7 +61,8 @@ pub(crate) type MetadataSegments = Arc<[(String, SegmentSpec)]>;
 pub struct Footer {
     root_layout: LayoutRef,
     segments: Arc<[SegmentSpec]>,
-    statistics: Option<FileStatistics>,
+    // Share the statistics as a unit so cached footer handles stay compact.
+    statistics: Option<Arc<FileStatistics>>,
     metadata: Arc<[(String, SegmentSpec)]>,
     // `segments` followed by the `metadata` segments, which is the segment table a file is opened
     // with. Precomputed so opening a file with a cached footer does not copy every segment spec.
@@ -93,7 +94,7 @@ impl Footer {
             segments_with_metadata: Arc::clone(&segments),
             segments_end: segments_end(&segments),
             segments,
-            statistics,
+            statistics: statistics.map(Arc::new),
             metadata: Arc::from([]),
             encryption_specs: Arc::from([]),
             array_read_ctx,
@@ -201,7 +202,7 @@ impl Footer {
             segments_end: segments_end(&segments_with_metadata),
             segments_with_metadata,
             segments,
-            statistics,
+            statistics: statistics.map(Arc::new),
             metadata,
             encryption_specs,
             array_read_ctx,
@@ -235,7 +236,7 @@ impl Footer {
 
     /// Returns the statistics of the file.
     pub fn statistics(&self) -> Option<&FileStatistics> {
-        self.statistics.as_ref()
+        self.statistics.as_deref()
     }
 
     /// Returns the specs of the keys that encrypt data segments.
