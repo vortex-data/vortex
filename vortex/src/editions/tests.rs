@@ -62,8 +62,8 @@ use super::CORE_2026_08_1;
 use super::CORE_2026_08_2;
 use super::CORE_2026_08_3;
 use super::DEFAULT_CORE_EDITION;
-use super::DEFAULT_PREVIEW_EDITION;
 use super::EDITION_DECLARATIONS;
+use super::PREVIEW;
 use super::UNSTABLE;
 use crate::VortexSessionDefault;
 
@@ -214,6 +214,24 @@ fn core_2026_08_editions_add_onpair_before_map() {
 }
 
 #[test]
+fn preview_is_a_single_permanent_draft() -> VortexResult<()> {
+    let previews: Vec<_> = session()?
+        .editions()
+        .into_iter()
+        .filter(|edition| edition.id.family == PREVIEW.family)
+        .collect();
+
+    let [preview] = previews.as_slice() else {
+        panic!("expected one preview edition, got {previews:?}");
+    };
+    assert_eq!(preview.id.to_string(), "preview2026.11.0");
+    assert!(!preview.immutable);
+    assert!(preview.is_draft());
+
+    Ok(())
+}
+
+#[test]
 fn default_session_enables_the_write_editions() {
     let session = VortexSession::default();
     let enabled = session.enabled_editions().editions();
@@ -224,7 +242,7 @@ fn default_session_enables_the_write_editions() {
             .contains(&Id::from("vortex.pco"))
     );
 
-    assert!(!enabled.contains(&DEFAULT_PREVIEW_EDITION));
+    assert!(!enabled.contains(&PREVIEW));
     assert!(!enabled.contains(&UNSTABLE));
 }
 
@@ -600,9 +618,9 @@ async fn list_layout_follows_enabled_editions() -> VortexResult<()> {
     session.editions().declare_inclusion(EditionInclusion::new(
         ComponentKind::Layout,
         "vortex.list",
-        DEFAULT_PREVIEW_EDITION,
+        PREVIEW,
     ))?;
-    session.enable_edition(DEFAULT_PREVIEW_EDITION)?;
+    session.enable_edition(PREVIEW)?;
 
     // Permitted: the default writer emits it.
     let written = written_layout_ids(&session, write_with(&session, array).await?)?;

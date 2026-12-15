@@ -99,7 +99,7 @@ use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
 use vortex_edition::declarations::core::CORE_2026_08_3;
-use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
+use vortex_edition::declarations::preview::PREVIEW;
 use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -2090,7 +2090,7 @@ async fn uncompressed_size_follows_editions(
     }
     session.enable_edition(CORE_2026_08_3)?;
     if preview {
-        session.enable_edition(PREVIEW_2026_08_0)?;
+        session.enable_edition(PREVIEW)?;
     }
 
     let c = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();

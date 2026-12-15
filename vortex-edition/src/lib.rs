@@ -45,6 +45,7 @@ use std::fmt::Formatter;
 
 pub use declarations::EDITION_DECLARATIONS;
 pub use declarations::EDITION_FAMILIES;
+pub use declarations::preview::PREVIEW;
 pub use declarations::unstable::UNSTABLE;
 pub use session::EditionSession;
 pub use session::EditionSessionExt;
@@ -199,9 +200,8 @@ impl Display for ComponentKind {
 pub struct Edition {
     /// The edition identifier. For a `core` edition, its date records when it freezes.
     pub id: EditionId,
-    /// Whether this edition becomes immutable when it freezes. An edition that is not immutable,
-    /// such as [`UNSTABLE`], never freezes and stays a draft, so its members can always change or
-    /// be removed.
+    /// Whether this edition can freeze. [`PREVIEW`] and [`UNSTABLE`] stay drafts forever,
+    /// so their members can change or be removed.
     pub immutable: bool,
     /// The minimum version of the edition family's [`EditionFamily::origin`] whose reader
     /// supports every member of this edition. Always `None` for an edition that never freezes.

@@ -26,7 +26,7 @@ public:
 
     /**
      * Enable a registered edition by name, for example `VX_EDITION_CORE_2025_10_0`.
-     * New sessions enable core but not preview. Pass `VX_EDITION_DEFAULT_PREVIEW` to opt in.
+     * New sessions enable core by default. Pass `VX_EDITION_PREVIEW` to opt in to preview formats.
      * This replaces the enabled edition of the same family on the shared session.
      * Call before opening a Writer. Use separate sessions for overlapping writes with different editions.
      * Throws VortexException for an unknown edition name.

@@ -82,14 +82,14 @@ members through ordinary edition inclusions.
 - `layout`: `vortex.zoned.v2`
 - `dtype`: `vortex.duration`, `vortex.enum`
 
-### `preview2026.08.0`
+### `preview`
 
-- `array`: `fastlanes.delta`
+`PREVIEW` is a single draft edition that never freezes. Writers can opt in to formats with
+settled wire contracts before they join `core`. Its name stays `preview2026.11.0` as formats
+enter and leave the edition, so upgrading Vortex can change which formats a writer may emit.
+
+- `array`: `fastlanes.delta`, `vortex.decimal_byte_parts.v2`, `vortex.widen`
 - `aggregate`: `vortex.uncompressed_size_in_bytes`
-
-### `preview2026.11.0`
-
-- `array`: `vortex.decimal_byte_parts.v2`, `vortex.widen`
 
 ### `tensor2026.04.0`
 
@@ -145,7 +145,7 @@ removed without a new edition or wire ID. Applications writing these formats nee
 matching implementations.
 
 Once the contract is settled, move its inclusion from `UNSTABLE` to another edition. A format
-intended for `core` enters `preview` for broader opt-in use, then a later `core` edition for default
+intended for `core` enters `PREVIEW` for broader opt-in use, then a later `core` edition for default
 use. Optional modules use their own families. The format can keep its ID, but earlier experimental
 files acquire no compatibility guarantee.
 
@@ -154,9 +154,9 @@ ID and a later edition.
 
 ## Freezing an edition
 
-A draft edition other than `UNSTABLE` can freeze when its origin publishes the code that first
-supports all its members. For `core`, this is a Vortex Rust crate release. Independent plugins use
-their own versions.
+Except for `PREVIEW` and `UNSTABLE`, a draft edition can freeze when its origin publishes the code
+that first supports all its members. For `core`, this is a Vortex Rust crate release. Independent
+plugins use their own versions.
 
 Until the release version is known, the declaration uses `min_library_version: None`. Once it is
 known, the field records the first release that supports all members, usually while the next release
@@ -178,8 +178,8 @@ family.
 
 1. Register a changing format in `UNSTABLE`. Third-party plugins use ordinary edition inclusions.
 2. Once its contract is settled, move its inclusion from `UNSTABLE` to a draft edition. Formats
-   intended for `core` pass through `preview`; optional modules use their own families. Revisions
-   to frozen members require a new ID and a later edition.
+   intended for `core` pass through `PREVIEW`. Update its membership in place. Optional modules
+   use their own families. Revisions to frozen members require a new ID and a later edition.
 3. When an edition freezes, record the first release of its origin that supports every permitted
    component, including inherited members.
 4. Regenerate the records:
@@ -189,6 +189,6 @@ family.
    ```
 
 CI's `check-editions` command rejects changes to frozen records, including renames, unfreezing, and
-deletion, so changes to permitted wire formats require a later edition. The command also rejects a
-new edition that does not follow its family's chronology. Draft records, including `UNSTABLE`, can
-change or be deleted.
+deletion. New editions must follow their family's chronology. The check excludes editions that
+never freeze from this ordering. Draft records, including `PREVIEW` and `UNSTABLE`, can change
+or be deleted.

@@ -9,10 +9,9 @@ use std::process::Command;
 use std::process::exit;
 
 use vortex_edition::EDITION_DECLARATIONS;
+use vortex_edition::PREVIEW;
 use vortex_edition::declarations::DEFAULT_CORE_EDITION;
-use vortex_edition::declarations::DEFAULT_PREVIEW_EDITION;
 use vortex_edition::declarations::core;
-use vortex_edition::declarations::preview;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(vortex_asan)");
@@ -67,18 +66,20 @@ fn main() {
     header.push_str("\n// Core and preview edition names accepted by vx_session_enable_edition.\n");
     for declaration in EDITION_DECLARATIONS {
         let id = declaration.edition.id;
-        if id.family == core::FAMILY.name || id.family == preview::FAMILY.name {
-            let family = id.family.to_ascii_uppercase();
-            let name = format!(
-                "VX_EDITION_{family}_{:04}_{:02}_{}",
-                id.year, id.month, id.version
-            );
-            writeln!(header, "#define {name} \"{id}\"").unwrap();
-            if id == DEFAULT_CORE_EDITION || id == DEFAULT_PREVIEW_EDITION {
-                writeln!(header, "#define VX_EDITION_DEFAULT_{family} {name}").unwrap();
-            }
+        if id.family != core::FAMILY.name {
+            continue;
+        }
+
+        let name = format!(
+            "VX_EDITION_CORE_{:04}_{:02}_{}",
+            id.year, id.month, id.version
+        );
+        writeln!(header, "#define {name} \"{id}\"").unwrap();
+        if id == DEFAULT_CORE_EDITION {
+            writeln!(header, "#define VX_EDITION_DEFAULT_CORE {name}").unwrap();
         }
     }
+    writeln!(header, "#define VX_EDITION_PREVIEW \"{PREVIEW}\"").unwrap();
 
     // Generate and write header
     let result = cbindgen::Builder::new()

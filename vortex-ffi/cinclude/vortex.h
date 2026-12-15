@@ -67,17 +67,15 @@ typedef struct ArrowArrayStream FFI_ArrowArrayStream;
     ((((X).ptr[((I) + (X).bit_offset) / 8] & (1 << (((I) + (X).bit_offset) % 8))) != 0))
 
 // Core and preview edition names accepted by vx_session_enable_edition.
-#define VX_EDITION_CORE_2025_05_0    "core2025.05.0"
-#define VX_EDITION_CORE_2025_06_0    "core2025.06.0"
-#define VX_EDITION_CORE_2025_10_0    "core2025.10.0"
-#define VX_EDITION_CORE_2026_08_0    "core2026.08.0"
-#define VX_EDITION_CORE_2026_08_1    "core2026.08.1"
-#define VX_EDITION_CORE_2026_08_2    "core2026.08.2"
-#define VX_EDITION_CORE_2026_08_3    "core2026.08.3"
-#define VX_EDITION_DEFAULT_CORE      VX_EDITION_CORE_2026_08_3
-#define VX_EDITION_PREVIEW_2026_08_0 "preview2026.08.0"
-#define VX_EDITION_PREVIEW_2026_11_0 "preview2026.11.0"
-#define VX_EDITION_DEFAULT_PREVIEW   VX_EDITION_PREVIEW_2026_11_0
+#define VX_EDITION_CORE_2025_05_0 "core2025.05.0"
+#define VX_EDITION_CORE_2025_06_0 "core2025.06.0"
+#define VX_EDITION_CORE_2025_10_0 "core2025.10.0"
+#define VX_EDITION_CORE_2026_08_0 "core2026.08.0"
+#define VX_EDITION_CORE_2026_08_1 "core2026.08.1"
+#define VX_EDITION_CORE_2026_08_2 "core2026.08.2"
+#define VX_EDITION_CORE_2026_08_3 "core2026.08.3"
+#define VX_EDITION_DEFAULT_CORE   VX_EDITION_CORE_2026_08_3
+#define VX_EDITION_PREVIEW        "preview2026.11.0"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1733,7 +1731,7 @@ vx_session *vx_session_clone(const vx_session *session);
 
 /**
  * Enable a registered edition by its UTF-8 name. Pass an edition macro with `vx_view_from_cstr`,
- * for example `VX_EDITION_DEFAULT_PREVIEW` to opt in to this header's preview edition.
+ * for example `VX_EDITION_PREVIEW` to opt in to preview formats.
  *
  * This replaces the enabled edition of the same family on the shared session. Call this
  * before opening a file sink. Use separate sessions for overlapping writes with different editions.

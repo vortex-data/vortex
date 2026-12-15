@@ -267,7 +267,7 @@ historical writing implementation.
 
 A new format starts in a draft edition so it can be tested before its origin commits to reading it
 indefinitely. Drafts have no recorded minimum version or frozen guarantee, and their members can
-change or be removed. A format intended for `core` can progress to `preview` for broader testing,
+change or be removed. A format intended for `core` can progress to `PREVIEW` for broader testing,
 then to `core` for default use. Promotion preserves its wire ID and interpretation. The
 [registry instructions](editions.md#format-testing-and-promotion) cover promotion, freezing, and
 recording the minimum version. Before a format is promoted, its contract should follow the
@@ -293,5 +293,5 @@ writer that enforces editions writes multi-child decimal arrays only when a sele
 permits it.
 
 [^decimal-availability]:
-    Enable `preview2026.11.0` to write the multi-child format. See the
+    Enable [`PREVIEW`](editions.md#preview) to write the multi-child format. See the
     [compression section](#compression) for how the default compressor selects a format.
