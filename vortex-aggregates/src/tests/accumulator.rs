@@ -80,11 +80,9 @@ fn dict_of_seven() -> ArrayRef {
 #[test]
 fn native_kernel_handles_initial_and_intermediate_encodings() -> VortexResult<()> {
     let session = fresh_session();
-    session.get::<AggregateFnSession>().register_aggregate_kernel(
-        Dict.id(),
-        Some(Sum.id()),
-        &SentinelSumPartialKernel,
-    );
+    session
+        .get::<AggregateFnSession>()
+        .register_aggregate_kernel(Dict.id(), Some(Sum.id()), &SentinelSumPartialKernel);
     let mut ctx = session.create_execution_ctx();
     let input = StructArray::from_fields(&[("x", dict_of_seven())])?;
     let projection = GetItem::try_new(input.into_array(), "x")?.into_array();

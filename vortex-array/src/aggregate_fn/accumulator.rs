@@ -184,8 +184,8 @@ pub trait DynAccumulator: 'static + Send {
     /// The aggregate function and options bound to this accumulator.
     fn aggregate_fn(&self) -> &AggregateFnRef;
 
-    /// The input, partial, and result dtypes resolved for this accumulator.
-    fn dtypes(&self) -> &AggregateDTypes;
+    /// The accumulator's input dtype, which may be nullable even for a non-nullable batch.
+    fn input_dtype(&self) -> &DType;
 
     /// Accumulate a new array into the accumulator's state.
     ///
@@ -269,8 +269,8 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
         &self.aggregate_fn
     }
 
-    fn dtypes(&self) -> &AggregateDTypes {
-        &self.dtypes
+    fn input_dtype(&self) -> &DType {
+        &self.dtypes.dtype
     }
 
     fn accumulate(&mut self, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {

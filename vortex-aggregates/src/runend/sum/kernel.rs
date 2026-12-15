@@ -96,7 +96,8 @@ impl DynAggregateKernel for RunEndSumKernel {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Scalar>> {
-        if !batch.dtype().is_primitive() || !(aggregate_fn.is::<Sum>() || aggregate_fn.is::<SumV2>())
+        if !batch.dtype().is_primitive()
+            || !(aggregate_fn.is::<Sum>() || aggregate_fn.is::<SumV2>())
         {
             return Ok(None);
         }

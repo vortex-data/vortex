@@ -28,7 +28,7 @@ impl DynAggregateKernel for ChunkedArrayAggregate {
         // additions. The destination can be nullable even when the chunks are non-nullable.
         let Some(mut partial) = accumulate_chunks(
             accumulator.aggregate_fn(),
-            &accumulator.dtypes().dtype,
+            accumulator.input_dtype(),
             batch,
             ctx,
         )?
