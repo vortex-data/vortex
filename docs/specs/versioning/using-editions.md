@@ -58,19 +58,32 @@ vortex::Session session;
 session.enable_edition(VX_EDITION_DEFAULT_PREVIEW);
 ```
 
-In Java, enable the edition on the session before opening a writer.
+In Java, use `enableEdition` for one name or `enableEditions` for several. To override the session
+for one file, call `editions` on the writer builder. Both URI and stream writers accept overrides.
 
 ```java
 Session session = Session.create();
-session.enableEdition("core2025.10.0");
+session.enableEditions("core2025.10.0", "preview2026.11.0");
+
+try (VortexWriter writer = VortexWriter.builder(session, path, schema, allocator)
+        .editions("core2026.08.3", "unstable2026.10.0")
+        .build()) {
+    writer.writeBatch(batch, allocator);
+}
 ```
 
-In Python, set the edition on the write options, or pass it to `write`:
+In Python, pass a name or a sequence of names to `write`, `write_to`, or `with_edition`.
+Chaining `with_edition` calls also combines families.
 
 ```python
-options = vortex.io.VortexWriteOptions.default().with_edition("core2025.10.0")
-vortex.io.write(array, "data.vortex", edition="core2025.10.0")
+editions = ["preview2026.11.0", "unstable2026.10.0"]
+vortex.io.write(array, "data.vortex", edition=editions)
+options = vortex.io.VortexWriteOptions.default().with_edition(editions)
+options.write_to(array, output)
 ```
+
+In both bindings, the last name for a family wins. Unspecified families keep their existing
+selection. An unknown name rejects the whole request before the writer opens the destination.
 
 An edition declaration describes permitted formats, but registering it does not install the code to
 read or write those formats. When constructing a session without the defaults, register the required

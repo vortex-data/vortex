@@ -6,6 +6,7 @@ package dev.vortex.api;
 import dev.vortex.VortexCleaner;
 import dev.vortex.io.NativeWritable;
 import dev.vortex.jni.NativeBuffers;
+import dev.vortex.jni.NativeSession;
 import dev.vortex.jni.NativeWriter;
 import java.io.IOException;
 import java.lang.ref.Cleaner;
@@ -102,6 +103,7 @@ public final class VortexWriter implements AutoCloseable {
         private final BufferAllocator allocator;
         private final Map<String, String> options = new HashMap<>();
         private final Map<String, byte[]> metadata = new HashMap<>();
+        private String[] editions = new String[0];
         private boolean compact;
 
         private Builder(
@@ -157,6 +159,15 @@ public final class VortexWriter implements AutoCloseable {
         }
 
         /**
+         * Select editions for this writer only, replacing any previous builder selection. The last name in each family
+         * wins. Other families inherit the session's selection at {@link #build()}.
+         */
+        public Builder editions(String... editions) {
+            this.editions = editions.clone();
+            return this;
+        }
+
+        /**
          * Write with the compact strategy, which prefers a smaller file over read throughput and latency. It is what
          * {@code vortex.io.VortexWriteOptions.compact()} selects in Python, and is off by default. The file is read
          * like any other.
@@ -170,19 +181,23 @@ public final class VortexWriter implements AutoCloseable {
          * Open the writer.
          *
          * @throws IOException if the writer cannot be opened, including when the native side rejects the configured
-         *     metadata
+         *     metadata or editions
          */
         public VortexWriter build() throws IOException {
             ArrowSchema ffi = ArrowSchema.allocateNew(allocator);
+            long writeSession = session.nativePointer();
             try {
                 Data.exportSchema(allocator, arrowSchema, null, ffi);
                 final long pointer;
                 try {
+                    if (editions.length != 0) {
+                        writeSession = NativeSession.newWriteSession(writeSession, editions);
+                    }
                     pointer = uri != null
                             ? NativeWriter.create(
-                                    session.nativePointer(), uri, ffi.memoryAddress(), options, metadata, compact)
+                                    writeSession, uri, ffi.memoryAddress(), options, metadata, compact)
                             : NativeWriter.createStream(
-                                    session.nativePointer(), writable, ffi.memoryAddress(), metadata, compact);
+                                    writeSession, writable, ffi.memoryAddress(), metadata, compact);
                 } catch (RuntimeException e) {
                     // Native failures arrive as RuntimeException. Wrap them so callers can handle every
                     // failure to open a writer as an IOException, as writeBatch and finish already do.
@@ -193,6 +208,10 @@ public final class VortexWriter implements AutoCloseable {
                 }
                 return new VortexWriter(pointer, arrowSchema);
             } finally {
+                if (writeSession != session.nativePointer()) {
+                    // The native writer keeps its own reference to the session.
+                    NativeSession.free(writeSession);
+                }
                 Reference.reachabilityFence(session);
                 // Native code takes and releases the schema. If it failed before it took the schema, release it here.
                 if (ffi.snapshot().release != 0) {

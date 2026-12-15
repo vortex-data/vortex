@@ -22,4 +22,10 @@ public final class NativeSession {
      * this call. Throws a {@link RuntimeException} if the edition is not known.
      */
     public static native void enableEdition(long pointer, String edition);
+
+    /** Enable all the named editions, leaving the session unchanged if any name is unknown. */
+    public static native void enableEditions(long pointer, String[] editions);
+
+    /** Create a session with the given edition overrides for one writer. Free with {@link #free(long)}. */
+    public static native long newWriteSession(long pointer, String[] editions);
 }

@@ -217,6 +217,23 @@ fn registered_and_enabled_editions_are_separate() -> VortexResult<()> {
 }
 
 #[test]
+fn enabling_by_name_validates_before_replacing_families() -> VortexResult<()> {
+    let session = VortexSession::empty().with_some(session());
+    session.register_edition(&unstable::DECLARATION)?;
+    session.enable_edition(SECOND)?;
+
+    let result = session.enable_editions_by_name(&["test2026.01.0", "unknown"]);
+    assert!(result.is_err());
+    assert_eq!(session.enabled_editions().editions(), [SECOND]);
+
+    session.enable_editions_by_name(&["test2026.07.0", "unstable2026.10.0", "test2026.01.0"])?;
+    let mut enabled = session.enabled_editions().editions();
+    enabled.sort_unstable();
+    assert_eq!(enabled, [FIRST, UNSTABLE]);
+    Ok(())
+}
+
+#[test]
 fn enabling_requires_registration() {
     let session = VortexSession::empty().with::<EnabledEditions>();
     assert!(session.enable_edition(FIRST).is_err());
