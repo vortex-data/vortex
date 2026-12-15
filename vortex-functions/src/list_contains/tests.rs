@@ -1345,7 +1345,10 @@ fn test_constant_null_list_does_not_probe_needle() -> VortexResult<()> {
         let result = needles.clone().apply(&expr)?;
         assert_arrays_eq!(result, ConstantArray::new(expected.clone(), 2), &mut ctx);
         assert_eq!(result.execute_scalar(0, &mut ctx)?, expected);
-        assert_eq!(result.repeated_probe().execute_scalar(0, &mut ctx)?, expected);
+        assert_eq!(
+            result.repeated_probe().execute_scalar(0, &mut ctx)?,
+            expected
+        );
     }
     Ok(())
 }
