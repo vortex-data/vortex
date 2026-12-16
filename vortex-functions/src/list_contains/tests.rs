@@ -1328,7 +1328,7 @@ fn test_constant_empty_list_does_not_evaluate_needle() -> VortexResult<()> {
 }
 
 #[test]
-fn test_constant_null_list_does_not_probe_needle() -> VortexResult<()> {
+fn test_constant_null_list_skips_needle_only_for_list_contains() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let needles = buffer![i32::MAX, 1].into_array();
     let overflowing = checked_add(root(), root());
@@ -1338,17 +1338,29 @@ fn test_constant_null_list_does_not_probe_needle() -> VortexResult<()> {
     ));
     let expected = Scalar::null(DType::Bool(Nullability::Nullable));
 
-    for expr in [
-        list_contains(lit(null_list.clone()), overflowing.clone()),
-        in_list(overflowing, lit(null_list)),
+    let contains = list_contains(lit(null_list.clone()), overflowing.clone());
+    let result = needles.clone().apply(&contains)?;
+    assert_arrays_eq!(result, ConstantArray::new(expected.clone(), 2), &mut ctx);
+    assert_eq!(result.execute_scalar(0, &mut ctx)?, expected);
+    let mut probe = result.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, &mut ctx)?, expected);
+
+    let result = needles.apply(&in_list(overflowing, lit(null_list)))?;
+    let mut probe = result.repeated_probe();
+    assert_eq!(probe.execute_scalar(1, &mut ctx)?, expected);
+    for err in [
+        result
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .expect_err("batch"),
+        result
+            .execute_scalar(0, &mut ctx)
+            .expect_err("one-off probe"),
+        probe
+            .execute_scalar(0, &mut ctx)
+            .expect_err("repeated probe"),
     ] {
-        let result = needles.clone().apply(&expr)?;
-        assert_arrays_eq!(result, ConstantArray::new(expected.clone(), 2), &mut ctx);
-        assert_eq!(result.execute_scalar(0, &mut ctx)?, expected);
-        assert_eq!(
-            result.repeated_probe().execute_scalar(0, &mut ctx)?,
-            expected
-        );
+        assert!(err.to_string().contains("overflow"), "{err}");
     }
     Ok(())
 }

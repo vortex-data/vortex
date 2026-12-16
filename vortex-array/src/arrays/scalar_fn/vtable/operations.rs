@@ -4,7 +4,6 @@
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
-use crate::AnyColumnar;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
@@ -17,7 +16,6 @@ use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
 use crate::dtype::DType;
-use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
@@ -57,10 +55,12 @@ impl ScalarFnProbe<'_, '_> {
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
             let value = self.get(slot)?;
-            if value.is_null()
-                && slot + 1 < array.child_count()
-                && array.scalar_fn().signature().is_strict()
-            {
+
+            // Strictness determines the result, but a later argument can still fail.
+            if value.is_null() && array.scalar_fn().signature().is_strict() {
+                for remaining in slot + 1..array.child_count() {
+                    self.get(remaining)?;
+                }
                 return Ok(Scalar::null(array.dtype().clone()));
             }
             inputs.push(value);
@@ -125,25 +125,6 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
             }
         }
 
-        // A null columnar operand can decide a strict result before a fallible sibling runs.
-        if array.dtype().is_nullable()
-            && array.child_count() > 1
-            && array.scalar_fn().signature().is_strict()
-            && array.iter_children().any(|c| !AnyColumnar::matches(c))
-        {
-            for (slot, child) in array.iter_children().enumerate() {
-                if child.dtype().is_nullable()
-                    && AnyColumnar::matches(child)
-                    && state
-                        .slot(slot)?
-                        .vortex_expect("ScalarFnArray child slot is present")
-                        .execute_is_invalid(index, ctx)?
-                {
-                    return Ok(Scalar::null(array.dtype().clone()));
-                }
-            }
-        }
-
         array
             .scalar_fn()
             .probe_scalar(&mut ScalarFnProbe { state, index, ctx })
@@ -182,8 +163,6 @@ mod tests {
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::compute::conformance::consistency::test_scalar_probe_consistency;
-    use crate::dtype::DType;
-    use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
@@ -460,19 +439,12 @@ mod tests {
         // GetItem on a Struct skips sibling fallible fields.
         let struct_arr = StructArray::try_from_iter([
             ("ok", buffer![42u32, 43].into_array()),
-            ("bad", div_zero.clone()),
+            ("bad", div_zero),
         ])?
         .into_array();
         let field = struct_arr.get_item("ok")?;
         assert_eq!(field.execute_scalar(1, &mut ctx)?, Scalar::from(43u32));
 
-        // Strict function with a null columnar child on the right skips fallible lhs.
-        let all_null_rhs = PrimitiveArray::new(buffer![0u32, 0], Validity::AllInvalid).into_array();
-        let cmp = div_zero.compare(all_null_rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-        assert_eq!(
-            cmp.execute_scalar(0, &mut ctx)?,
-            Scalar::null(DType::Bool(Nullability::Nullable))
-        );
         Ok(())
     }
 }

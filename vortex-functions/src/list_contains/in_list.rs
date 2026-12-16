@@ -5,8 +5,10 @@
 
 use std::fmt::Formatter;
 
+use vortex_array::AnyColumnar;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
@@ -15,6 +17,7 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ReduceNodeValidity;
+use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -25,6 +28,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::MembershipOptions;
+use super::PreparedSet;
 use super::deserialize_compare_mode;
 use super::execute_membership;
 use super::fmt_membership;
@@ -120,6 +124,26 @@ impl ScalarFnVTable for InList {
             [needle, list] => membership_supports(list, needle),
             _ => false,
         }
+    }
+
+    fn execute_step(
+        &self,
+        compare_mode: &CompareMode,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ScalarFnExecutionResult> {
+        // Gathering needles for nonempty lists can otherwise discard an error on a null list.
+        // Leave encoded inputs and the prepared set available to the membership kernels.
+        if args.input_matches(0, |input| input.is::<ScalarFn>())? {
+            return Ok(ScalarFnExecutionResult::execute_input::<AnyColumnar>(0));
+        }
+        if args.input_matches(1, |list| {
+            list.is::<ScalarFn>() && PreparedSet::set_of(list).is_none()
+        })? {
+            return Ok(ScalarFnExecutionResult::execute_input::<AnyColumnar>(1));
+        }
+        self.execute(compare_mode, args, ctx)
+            .map(ScalarFnExecutionResult::done)
     }
 
     fn execute(

@@ -30,7 +30,6 @@ use super::visitor::Fused;
 use crate::AnyColumnar;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
-use crate::arrays::Constant;
 use crate::arrays::ScalarFn;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
@@ -87,27 +86,18 @@ impl<F: RowFn> ScalarFnVTable for F {
         execute_rows(self, options, args, ctx)
     }
 
-    // A lazy scalar-function input executes first, so one that evaluates to a constant takes the
-    // all-constant path and the result stays constant. A null literal makes every row null, so then
-    // no input executes. Other encoded inputs reach the row decoders as they are.
+    // Execute lazy arguments before choosing a batch strategy. Encoded inputs can still
+    // go directly to the row decoders.
     fn execute_step(
         &self,
         options: &Self::Options,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
-        let mut lazy = None;
         for index in 0..args.num_inputs() {
-            if args.input_matches(index, is_null_literal)? {
-                lazy = None;
-                break;
+            if args.input_matches(index, |input| input.is::<ScalarFn>())? {
+                return Ok(ScalarFnExecutionResult::execute_input::<AnyColumnar>(index));
             }
-            if lazy.is_none() && args.input_matches(index, |input| input.is::<ScalarFn>())? {
-                lazy = Some(index);
-            }
-        }
-        if let Some(index) = lazy {
-            return Ok(ScalarFnExecutionResult::execute_input::<AnyColumnar>(index));
         }
         execute_rows(self, options, args, ctx).map(ScalarFnExecutionResult::done)
     }
@@ -238,12 +228,6 @@ fn execute_nullary_rows<F: RowFn>(
     let values = plan.relabel_output(execute_row_kernel(function, options, args, ctx)?)?;
 
     finalize_kernel_output(RowFn::id(function), &result_dtype, row_count, values, ctx)
-}
-
-fn is_null_literal(input: &ArrayRef) -> bool {
-    input
-        .as_opt::<Constant>()
-        .is_some_and(|constant| constant.scalar().is_null())
 }
 
 fn ensure_arity<F: RowFn>(function: &F, actual: usize) -> VortexResult<()> {

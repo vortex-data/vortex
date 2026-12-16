@@ -4,6 +4,7 @@
 //! Expression display, binding and optimizer tests that involve this crate's functions.
 
 mod is_null;
+mod scalar_probe;
 mod select;
 
 use hegel::TestCase;

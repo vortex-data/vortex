@@ -68,6 +68,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::execute_for_errors;
 use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
@@ -462,19 +463,20 @@ fn execute_membership(
 
 /// Reduces membership in a constant list in both expression and array trees.
 ///
-/// 1. A null list folds to null without evaluating the needle.
+/// 1. For a null list, `list_contains` skips the needle. SQL `IN` evaluates the needle
+///    because it can fail even when the result is null.
 /// 2. If the needle is also constant, every row has the same answer. For example, `2 IN (1, 2, 3)`
 ///    folds to `true`. Scalar equality compares float bits, so comparisons that need float
 ///    normalization use the lookup in case 3 instead.
-/// 3. When the needle varies by row, all batches and chunks share one [`PreparedSet`] for the
-///    list. For example, `x IN (1, 2, 3)` looks up each row's value of `x` in the same set.
+/// 3. When the needle varies by row and the list is non-null, all batches and chunks share
+///    one [`PreparedSet`]. For example, `x IN (1, 2, 3)` looks up each row's value of `x` in it.
 fn reduce_membership<T: ReduceNode>(
     options: &MembershipOptions,
     node: &T,
     list: T,
     needle: T,
 ) -> VortexResult<Option<T>> {
-    if list.as_constant().is_some_and(Scalar::is_null) {
+    if !options.sql_null_semantics && list.as_constant().is_some_and(Scalar::is_null) {
         return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
     }
 
@@ -595,7 +597,11 @@ fn compute_list_contains(
 
     // A null needle is null against every list only when the function is strict: otherwise an
     // empty list still answers `false`, which the paths below work out per list.
-    if array.all_invalid(ctx)? || (options.sql_null_semantics && value.all_invalid(ctx)?) {
+    let null_lists = array.all_invalid(ctx)?;
+    if null_lists || (options.sql_null_semantics && value.all_invalid(ctx)?) {
+        if options.sql_null_semantics {
+            execute_for_errors(if null_lists { value } else { array }, ctx)?;
+        }
         return Ok(ConstantArray::new(
             Scalar::null(DType::Bool(Nullability::Nullable)),
             array.len(),

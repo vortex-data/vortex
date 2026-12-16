@@ -25,6 +25,7 @@ use vortex_session::registry::CachedId;
 
 use super::finalize_kernel_output;
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
@@ -1778,7 +1779,7 @@ fn test_null_literal_skips_earlier_decode() -> VortexResult<()> {
 }
 
 #[test]
-fn test_null_literal_skips_lazy_input_execution() -> VortexResult<()> {
+fn test_null_literal_preserves_lazy_input_error() -> VortexResult<()> {
     let lhs = Numeric::try_new(
         PrimitiveArray::from_iter([1_i64, 2]).into_array(),
         ConstantArray::new(0_i64, 2).into_array(),
@@ -1792,13 +1793,14 @@ fn test_null_literal_skips_lazy_input_execution() -> VortexResult<()> {
     let args = VecExecutionArgs::new(vec![lhs, rhs.into_array()], 2);
     let mut ctx = SESSION.create_execution_ctx();
 
-    let actual = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)?;
-    assert_arrays_eq!(actual, BoolArray::from_iter([None::<bool>, None]), &mut ctx);
+    let err = execute_rows(&PackedGreaterThan::<false>, &EmptyOptions, &args, &mut ctx)
+        .expect_err("division by zero");
+    assert!(err.to_string().contains("division by zero"), "{err}");
     Ok(())
 }
 
 #[test]
-fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexResult<()> {
+fn test_null_literal_preserves_lazy_input_error_in_scalar_fn_array() -> VortexResult<()> {
     let lhs = Numeric::try_new(
         PrimitiveArray::from_iter([1_i64]).into_array(),
         ConstantArray::new(0_i64, 1).into_array(),
@@ -1812,10 +1814,25 @@ fn test_null_literal_skips_lazy_input_execution_in_scalar_fn_array() -> VortexRe
     let array = ScalarFnArray::try_new(
         PackedGreaterThan::<false>.bind(EmptyOptions),
         [lhs, rhs.into_array()],
-    )?;
+    )?
+    .into_array();
     let mut ctx = SESSION.create_execution_ctx();
 
-    assert_arrays_eq!(array, BoolArray::from_iter([None::<bool>]), &mut ctx);
+    let mut probe = array.repeated_probe();
+    for err in [
+        array
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .expect_err("batch"),
+        array
+            .execute_scalar(0, &mut ctx)
+            .expect_err("one-off probe"),
+        probe
+            .execute_scalar(0, &mut ctx)
+            .expect_err("repeated probe"),
+    ] {
+        assert!(err.to_string().contains("division by zero"), "{err}");
+    }
     Ok(())
 }
 

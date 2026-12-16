@@ -38,6 +38,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::execute_for_errors;
 use vortex_array::session::SessionRegisterExt;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
@@ -201,7 +202,7 @@ impl ScalarFnVTable for Like {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
-        // A null pattern decides every row without reading the input.
+        // For a null pattern, execute_like only needs to check the input for errors.
         if !args.input_matches(1, |pattern| {
             pattern
                 .as_constant()
@@ -249,7 +250,7 @@ pub(crate) fn execute_like(
 
     if let Some(pattern_const) = pattern.as_constant() {
         let Some(pattern_str) = pattern_const.as_utf8().value() else {
-            // A null pattern makes every row null.
+            execute_for_errors(array, ctx)?;
             return Ok(
                 ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), len)
                     .into_array(),

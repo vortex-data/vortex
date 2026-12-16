@@ -14,6 +14,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
@@ -46,6 +47,7 @@ use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
 use crate::proto::expr as pb;
 use crate::scalar::DecimalValue;
+use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
@@ -742,8 +744,39 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
     Ok(())
 }
 
-/// An operand that is null once executed decides the comparison, so the other operand, which
-/// fails here, is not executed. The expression optimizer folds the same comparison to null.
+#[test]
+fn null_comparison_preserves_nested_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let zero = buffer![0i32].into_array();
+    let division = zero.numeric(zero.clone(), NumericOperator::Div)?;
+    let list = FixedSizeListArray::new(division, 1, Validity::NonNullable, 1).into_array();
+    let null = ConstantArray::new(Scalar::null(list.dtype().as_nullable()), 1).into_array();
+    let all_invalid = FixedSizeListArray::new(zero, 1, Validity::AllInvalid, 1).into_array();
+
+    for result in [
+        null.compare(list.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?,
+        list.compare(all_invalid, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?,
+    ] {
+        for err in [
+            result
+                .clone()
+                .execute::<Canonical>(&mut ctx)
+                .expect_err("batch"),
+            result
+                .execute_scalar(0, &mut ctx)
+                .expect_err("one-off probe"),
+            result
+                .repeated_probe()
+                .execute_scalar(0, &mut ctx)
+                .expect_err("repeated probe"),
+        ] {
+            assert!(err.to_string().contains("division by zero"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+/// Folding an infallible expression avoids materializing an unsupported fill encoding.
 #[test]
 fn compare_with_lazy_null_operand_is_null() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
