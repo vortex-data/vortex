@@ -10,7 +10,7 @@
 //!
 //! Before the canonical export, the encoding exporters that the [`ArrowSession`] registers for the
 //! kind of the target Arrow type get a chance to export the array without decoding it, such as a
-//! run-end array to a run-end target.
+//! run-end array to a run-end target, or a dictionary to a dictionary target.
 //!
 //! [`ArrowSession`]: crate::ArrowSession
 
@@ -87,6 +87,7 @@ use crate::session::ArrowSessionExt;
 /// Registers the encoding exporters that every [`ArrowSession`] starts with.
 pub(crate) fn register_builtin_encoding_exporters(session: &ArrowSession) {
     run_end::register_run_end_exporters(session);
+    dictionary::register_dictionary_exporters(session);
 }
 
 /// Execution of a Vortex array into an Arrow array, for every type that implements [`IntoArray`].
@@ -205,8 +206,13 @@ fn execute_arrow_array(
     }
 
     if let DataType::Dictionary(codes, values) = target_field.data_type() {
-        let values_field = target_field.clone().with_data_type(values.as_ref().clone());
-        return to_arrow_dictionary(array, codes, &values_field, options, ctx);
+        // Encoding exporters only see the Arrow type, so a field that names an extension type
+        // keeps the built-in export, which passes the name on to the values.
+        if target_field.extension_type_name().is_some() {
+            let values_field = target_field.clone().with_data_type(values.as_ref().clone());
+            return to_arrow_dictionary(array, codes, &values_field, options, ctx);
+        }
+        return execute_arrow_naive(array, Some(target_field.data_type()), options, ctx);
     }
 
     if let Some(arrow_ext_name) = target_field.extension_type_name() {

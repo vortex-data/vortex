@@ -436,9 +436,10 @@ impl ArrowSession {
 
     /// Register `export` for arrays of `encoding` exported to Arrow types of `kind`.
     ///
-    /// Exporters for one pair are tried in registration order. A top-level
-    /// [`DataType::Dictionary`] target takes the dictionary export first, so exporters for that
-    /// kind only see nested dictionary targets.
+    /// Exporters for one pair are tried in registration order. Dict, Constant and Chunked arrays
+    /// have built-in exporters for [`DataType::Dictionary`] that always accept, so register
+    /// dictionary exporters for other encodings. A dictionary target whose field names an Arrow
+    /// extension type skips encoding exporters, since they receive only the Arrow type.
     pub fn register_encoding_exporter(
         &self,
         kind: ArrowTypeKind,

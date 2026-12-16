@@ -14,6 +14,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayVTable;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
@@ -43,12 +44,46 @@ use vortex_error::vortex_ensure;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
+use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::ArrowSession;
+use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
 use crate::executor::primitive::canonical_primitive_to_arrow;
 
+/// Registers the Dict, Constant and Chunked dictionary exporters.
+pub(super) fn register_dictionary_exporters(session: &ArrowSession) {
+    let kind = ArrowTypeKind::of(&DataType::Dictionary(
+        Box::new(DataType::Int32),
+        Box::new(DataType::Null),
+    ));
+    session.register_encoding_exporter(kind, Dict.id(), export_dictionary);
+    session.register_encoding_exporter(kind, Constant.id(), export_dictionary);
+    session.register_encoding_exporter(kind, Chunked.id(), export_dictionary);
+}
+
+/// Export a dictionary, a constant, or a chunked array to a dictionary target by joining its
+/// leaves (see [`to_dictionary`]).
+fn export_dictionary(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let DataType::Dictionary(codes_type, values_type) = data_type else {
+        vortex_bail!("expected a dictionary target, got {data_type}");
+    };
+    let values_field = Field::new(
+        "",
+        values_type.as_ref().clone(),
+        array.dtype().is_nullable(),
+    );
+    to_arrow_dictionary(array, codes_type, &values_field, options, ctx).map(ArrowExport::Exported)
+}
+
 /// Matches the encodings [`to_arrow_dictionary`] joins into an Arrow dictionary without decoding:
-/// dictionaries, constants, and chunks of them.
+/// dictionaries, constants, and chunks of them. The registered dictionary exporters and the
+/// canonical fallback share this join.
 struct ArrowDictExportable;
 
 impl Matcher for ArrowDictExportable {
@@ -452,6 +487,8 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::TimeUnit as ArrowTimeUnit;
     use rstest::rstest;
+    use vortex_array::ArrayVTable;
+    use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -460,6 +497,7 @@ mod tests {
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::builtins::ArrayBuiltins;
@@ -476,8 +514,12 @@ mod tests {
     use vortex_temporal::datetime::Duration;
     use vortex_temporal::datetime::TimeUnit;
 
+    use crate::ArrowExport;
+    use crate::ArrowExportOptions;
     use crate::ArrowSessionExt;
+    use crate::ArrowTypeKind;
     use crate::ExecuteArrowExt;
+    use crate::ext_metadata::set_arrow_extension_name;
 
     #[track_caller]
     fn check_fixed_size_list_dictionary_round_trip(len: usize) -> VortexResult<()> {
@@ -975,6 +1017,78 @@ mod tests {
 
         let expected = StringArray::from(vec![Some("a"), None, Some("a")]);
         assert_eq!(flat.as_ref(), &expected as &dyn arrow_array::Array);
+        Ok(())
+    }
+
+    fn marker_export(
+        _array: vortex_array::ArrayRef,
+        _data_type: &DataType,
+        _options: &ArrowExportOptions,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrowExport> {
+        let marker = ArrowDictArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 0, 0]),
+            Arc::new(Int32Array::from(vec![42])),
+        )?;
+        Ok(ArrowExport::Exported(Arc::new(marker)))
+    }
+
+    fn marker_session() -> VortexSession {
+        let session = VortexSession::empty();
+        session.arrow().register_encoding_exporter(
+            ArrowTypeKind::of(&dict_type(DataType::Int32, DataType::Null)),
+            Primitive.id(),
+            marker_export,
+        );
+        session
+    }
+
+    #[test]
+    fn registered_exporter_exports_top_level_dictionary() -> VortexResult<()> {
+        let session = marker_session();
+        let mut ctx = session.create_execution_ctx();
+        let field = Field::new("d", dict_type(DataType::Int32, DataType::Int32), false);
+        let actual = PrimitiveArray::from_iter([1i32, 2, 3])
+            .into_array()
+            .execute_arrow(Some(&field), &mut ctx)?;
+
+        let values = actual.as_any_dictionary().values();
+        assert_eq!(
+            values.as_ref(),
+            &Int32Array::from(vec![42]) as &dyn arrow_array::Array
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extension_named_dictionary_field_skips_exporters() -> VortexResult<()> {
+        let session = marker_session();
+        let mut ctx = session.create_execution_ctx();
+        let mut field = Field::new("d", dict_type(DataType::Int32, DataType::Int32), false);
+        set_arrow_extension_name(&mut field, "test.unregistered");
+        let actual = PrimitiveArray::from_iter([1i32, 2, 3])
+            .into_array()
+            .execute_arrow(Some(&field), &mut ctx)?;
+
+        let flat = arrow_cast::cast(&actual, &DataType::Int32)?;
+        assert_eq!(
+            flat.as_ref(),
+            &Int32Array::from(vec![1, 2, 3]) as &dyn arrow_array::Array
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mask_wrapped_dict_keeps_its_values() -> VortexResult<()> {
+        let dict = DictArray::try_new(
+            buffer![0u8, 1, 0].into_array(),
+            VarBinViewArray::from_iter_str(["a", "b"]).into_array(),
+        )?;
+        let mask = BoolArray::from_iter([true, false, true]);
+        let masked = Mask::try_new(dict.into_array(), mask.into_array())?.into_array();
+
+        let actual = execute(masked, &dict_type(DataType::UInt8, DataType::Utf8))?;
+        assert_eq!(actual.as_any_dictionary().values().len(), 2);
         Ok(())
     }
 
