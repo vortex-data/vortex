@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::cell::Cell;
+use std::ops::Range;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -132,22 +133,21 @@ impl CompareKernel for Binned {
         let decoder = Decoder::new(data)?;
         let mut scratch = Vec::new();
         let offset = data.offset();
-        let logical = |start: usize, n: usize| {
-            start.saturating_sub(offset)..(start + n).saturating_sub(offset).min(len)
-        };
         // A handful of matches can read individual lanes. Bound those prefix
         // scans so dense bins still pay for only one bulk unpack.
         let sparse = Cell::new(false);
         ids.data().try_for_each_selected_block(
             ids.len(),
             |_, start, n| {
-                let count = hits.slice(logical(start, n)).true_count();
+                let count = hits
+                    .slice(logical_range(start..start + n, offset, len))
+                    .true_count();
                 sparse.set(count <= 4);
                 count != 0
             },
             |b, start, syms| {
                 let block = decoder.block(b, syms)?;
-                let range = logical(start, syms.len());
+                let range = logical_range(start..start + syms.len(), offset, len);
                 let selected = hits.slice(range.clone());
                 let start_pos = range.start + offset - start;
                 let mut refine = |i, value| {
@@ -171,6 +171,12 @@ impl CompareKernel for Binned {
         )?;
         finish(out.freeze())
     }
+}
+
+/// Map a physical ID block into the sliced predicate bitmap.
+fn logical_range(block: Range<usize>, offset: usize, len: usize) -> Range<usize> {
+    let logical = |row: usize| row.saturating_sub(offset).min(len);
+    logical(block.start)..logical(block.end)
 }
 
 /// Returns `true` when no bin wraps the output type and no bin before `bin` can decode to a value

@@ -11340,11 +11340,13 @@ name = "vortex-binned"
 version = "0.1.0"
 dependencies = [
  "binned",
+ "hegeltest",
  "prost 0.14.6",
  "rand 0.10.4",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-pivco",
  "vortex-session",

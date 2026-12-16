@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
+use hegel::TestCase;
+use hegel::generators as gs;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
@@ -22,24 +26,25 @@ use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
 use vortex_pivco::Pivco;
 
+use super::logical_range;
 use crate::Binned;
+use crate::BinnedArray;
 use crate::BinnedArraySlotsExt;
 use crate::BinnedData;
 use crate::test_session;
 
 #[test]
-fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
-    use CompareOperator::Eq;
-    use CompareOperator::Gt;
-    use CompareOperator::Gte;
-    use CompareOperator::Lt;
-    use CompareOperator::Lte;
-    use CompareOperator::NotEq;
+fn blocks_after_the_slice_have_no_hits() {
+    assert_eq!(logical_range(8192..16384, 3, 100), 100..100);
+}
 
+#[test]
+fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
     let values = [0i32, 1, 2, 4, 5, 7, 127, 1023, 1024, 1025, 65_537];
@@ -53,32 +58,124 @@ fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
         Validity::from_iter((0..19003).map(|i| i % 9 != 0)),
     );
     let opts = ByteOptions::op_pha().with_block_size(8192);
-    let expected = input.as_array().slice(8291..18997)?;
     for encoded in [
         Binned::encode_with_options(input.as_view(), opts, &mut ctx)?,
         Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?,
     ] {
-        let sliced = Binned::slice(encoded.as_view(), 8291..18997)?.unwrap();
+        // Stop inside the first block, with two more blocks in the source array.
+        check_slice(&input, &encoded, 3..103, Scalar::from(5i32), &mut ctx)?;
         for value in [
             -1i32, 0, 1, 4, 5, 6, 7, 1025, 65_537, 100_000, 524_289, 524_290,
         ] {
-            let rhs = ConstantArray::new(Scalar::from(value), sliced.len()).into_array();
-            for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
-                let kernel_result =
-                    Binned::compare(sliced.as_opt::<Binned>().unwrap(), &rhs, op, &mut ctx)?;
-                if encoded.data().is_pow2_table() {
-                    assert!(kernel_result.is_some());
-                }
-                let actual = match kernel_result {
-                    Some(res) => res,
-                    None => sliced.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
-                };
-                let want = expected.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
-                assert_arrays_eq!(actual, want, &mut ctx);
-            }
+            check_slice(&input, &encoded, 8291..18997, Scalar::from(value), &mut ctx)?;
         }
     }
     Ok(())
+}
+
+fn check_slice(
+    input: &PrimitiveArray,
+    encoded: &BinnedArray,
+    range: Range<usize>,
+    target: Scalar,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    use CompareOperator::Eq;
+    use CompareOperator::Gt;
+    use CompareOperator::Gte;
+    use CompareOperator::Lt;
+    use CompareOperator::Lte;
+    use CompareOperator::NotEq;
+
+    let expected = input.as_array().slice(range.clone())?;
+    let sliced = Binned::slice(encoded.as_view(), range)?.vortex_expect("Binned slice");
+    let view = sliced.as_opt::<Binned>().vortex_expect("Binned slice");
+    let rhs = ConstantArray::new(target, sliced.len()).into_array();
+    for op in [Eq, NotEq, Lt, Lte, Gt, Gte] {
+        let result = Binned::compare(view, &rhs, op, ctx)?;
+        if encoded.data().is_pow2_table() {
+            assert!(result.is_some());
+        }
+        let actual = match result {
+            Some(res) => res,
+            None => sliced.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?,
+        };
+        let want = expected.compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+        assert_arrays_eq!(actual, want, ctx);
+    }
+    Ok(())
+}
+
+#[vortex_hegel::test]
+fn compare_integer_slices(tc: TestCase) {
+    // Vary the number of hits in the threshold bin across the sparse/dense cutoff.
+    let width = tc.draw(gs::integers::<u32>().min_value(2).max_value(63));
+    let base = 1u64 << width;
+    let max = base | (base - 1);
+    let target = tc.draw(gs::integers::<u64>().min_value(base).max_value(max));
+    let stride = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
+    let values = [base - 1, base, target, max, u64::MAX];
+    let input = PrimitiveArray::new(
+        Buffer::from_iter((0usize..197).map(|i| {
+            if i.is_multiple_of(stride) {
+                values[i / stride % values.len()]
+            } else {
+                0
+            }
+        })),
+        Validity::from_iter((0..197).map(|i| i % 11 != 0)),
+    );
+    let start = tc.draw(gs::integers::<usize>().max_value(input.len() - 1));
+    let end = tc.draw(
+        gs::integers::<usize>()
+            .min_value(start + 1)
+            .max_value(input.len()),
+    );
+    let opts = ByteOptions::op_pha().with_block_size(64);
+    let mut ctx = test_session().create_execution_ctx();
+    for encoded in [
+        Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx),
+        Binned::encode_with_options(input.as_view(), opts, &mut ctx),
+    ] {
+        let encoded = encoded.vortex_expect("encode integers");
+        check_slice(&input, &encoded, start..end, Scalar::from(target), &mut ctx)
+            .vortex_expect("compare integer slice");
+    }
+}
+
+#[vortex_hegel::test]
+fn compare_float_slices(tc: TestCase) {
+    let pattern = tc.draw(gs::vecs(gs::integers::<i16>()).min_size(2).max_size(32));
+    let input = PrimitiveArray::new(
+        Buffer::from_iter(
+            pattern
+                .iter()
+                .cycle()
+                .take(131)
+                .map(|&v| f64::from(v) / 8.0),
+        ),
+        Validity::from_iter((0..131).map(|i| i % 7 != 0)),
+    );
+    let value = f64::from(pattern[1]) / 8.0;
+    let target = match tc.draw(gs::integers::<u8>().max_value(5)) {
+        0 => -0.0,
+        1 => f64::NAN,
+        2 => f64::INFINITY,
+        3 => value.next_up(),
+        _ => value,
+    };
+    let start = tc.draw(gs::integers::<usize>().max_value(63));
+    let end = tc.draw(
+        gs::integers::<usize>()
+            .min_value(start + 1)
+            .max_value(input.len()),
+    );
+    let opts = ByteOptions::op_pha().with_block_size(64);
+    let mut ctx = test_session().create_execution_ctx();
+    let encoded =
+        Binned::encode_with_options(input.as_view(), opts, &mut ctx).vortex_expect("encode floats");
+    check_slice(&input, &encoded, start..end, Scalar::from(target), &mut ctx)
+        .vortex_expect("compare float slice");
 }
 
 #[test]
