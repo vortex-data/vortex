@@ -26,6 +26,7 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDType;
+use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
@@ -53,13 +54,35 @@ const MAX_ELEMENTS: usize = 3;
 
 /// Given entropy and remaining nesting depth, generate a dtype
 type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
-/// Given argument dtypes A..., return expression valid for R(A...) for some R
+
+/// A rule proposes calls from the pool of dtypes available to the tree builder.
 type Rule = fn(&[DType]) -> Vec<Call>;
 
+/// A candidate call specifies a scalar function and the target dtype of each argument.
+///
+/// A column and a literal can have the same dtype. In `fill_null(x, fill)`, both arguments have
+/// the same base dtype, but `fill` must be a scalar. Setting [`Self::literal_indices`] to `&[1]`
+/// leaves only `x` available for the current expression.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
+    /// The tree builder **must** generate literals at these zero-based indices into [`Self::args`].
+    /// At other positions, it can reuse an expression or generate a literal.
+    pub(crate) literal_indices: &'static [usize],
+}
+
+impl Call {
+    /// Returns the positions that can accept the current expression, ignoring dtype nullability.
+    ///
+    /// Each step grows the tree by wrapping the current expression. If every matching position
+    /// requires a literal, the tree builder must skip this call.
+    pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
+        self.args
+            .iter()
+            .positions(move |arg| dtype.eq_ignore_nullability(arg))
+            .filter(|index| !self.literal_indices.contains(index))
+    }
 }
 
 #[derive(Default)]
@@ -164,6 +187,7 @@ fn register(registry: &mut Registry) {
     builtin::register(registry);
     temporal::register(registry);
     enum_::register(registry);
+    json::register(registry);
 }
 
 pub(crate) fn hole() -> Expression {
@@ -175,11 +199,13 @@ pub(crate) fn function(shape: Expression) -> ScalarFnRef {
     function.vortex_expect("is a scalar function").clone()
 }
 
-fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression, arity: usize) -> Vec<Call> {
+fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call> {
+    let arity = shape.children().len();
     let function = function(shape);
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
+        literal_indices: &[],
     });
     calls.collect()
 }
@@ -188,6 +214,7 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
+        literal_indices: &[],
     }
 }
 
@@ -295,14 +322,14 @@ mod builtin {
     }
 
     fn not(pool: &[DType]) -> Vec<Call> {
-        over(pool, DType::is_boolean, vx::not(hole()), 1)
+        over(pool, DType::is_boolean, vx::not(hole()))
     }
 
     fn logic(pool: &[DType]) -> Vec<Call> {
         let operators = [BooleanOperator::And, BooleanOperator::Or];
         let calls = operators.into_iter().flat_map(|operator| {
             let shape = vx::boolean(operator, hole(), hole());
-            over(pool, DType::is_boolean, shape, 2)
+            over(pool, DType::is_boolean, shape)
         });
         calls.collect()
     }
@@ -311,13 +338,13 @@ mod builtin {
         let number = |dtype: &DType| dtype.is_primitive() || dtype.is_decimal();
         let calls = ARITHMETIC.into_iter().flat_map(|operator| {
             let shape = vx::numeric(operator, hole(), hole());
-            over(pool, number, shape, 2)
+            over(pool, number, shape)
         });
         calls.collect()
     }
 
     fn lower(pool: &[DType]) -> Vec<Call> {
-        over(pool, DType::is_utf8, vx::lower(hole()), 1)
+        over(pool, DType::is_utf8, vx::lower(hole()))
     }
 
     fn pack(pool: &[DType]) -> Vec<Call> {
@@ -361,7 +388,11 @@ mod builtin {
     }
 
     fn fill_null(pool: &[DType]) -> Vec<Call> {
-        over(pool, |_| true, vx::fill_null(hole(), hole()), 2)
+        let mut calls = over(pool, |_| true, vx::fill_null(hole(), hole()));
+        for call in &mut calls {
+            call.literal_indices = &[1];
+        }
+        calls
     }
 
     fn mask(pool: &[DType]) -> Vec<Call> {
@@ -402,7 +433,7 @@ mod builtin {
         let typed = pool.iter().filter(|dtype| !dtype.is_variant());
         let dtypes = iter::once(None).chain(typed.map(|dtype| Some(dtype.as_nullable())));
         let fields = ["a", "b", ""].into_iter().map(VariantPath::field);
-        let indices = (0..4u64).map(|index| VariantPath::from_iter([index.into()]));
+        let indices = (0..=MAX_ELEMENTS as u64).map(|index| VariantPath::from_iter([index.into()]));
         let paths = iter::once(VariantPath::root()).chain(fields).chain(indices);
         let calls = iproduct!(paths, dtypes.collect_vec()).map(|(path, dtype)| {
             let shape = vx::variant_get(hole(), path, dtype);
@@ -472,12 +503,12 @@ mod builtin {
             DType::List(element, _) | DType::FixedSizeList(element, ..) => element.is_primitive(),
             _ => false,
         };
-        over(pool, list, vx::list_sum(hole()), 1)
+        over(pool, list, vx::list_sum(hole()))
     }
 
     fn list_length(pool: &[DType]) -> Vec<Call> {
         let list = |dtype: &DType| matches!(dtype, DType::List(..) | DType::FixedSizeList(..));
-        over(pool, list, vx::list_length(hole()), 1)
+        over(pool, list, vx::list_length(hole()))
     }
 
     fn byte_length(_: &[DType]) -> Vec<Call> {
@@ -521,28 +552,22 @@ mod temporal {
     }
 
     fn to_date(pool: &[DType]) -> Vec<Call> {
-        over(pool, DType::is_extension, timestamp_to_date(hole()), 1)
+        over(pool, DType::is_extension, timestamp_to_date(hole()))
     }
 
     fn to_time(pool: &[DType]) -> Vec<Call> {
-        over(pool, DType::is_extension, timestamp_to_time(hole()), 1)
+        over(pool, DType::is_extension, timestamp_to_time(hole()))
     }
 
     fn convert(pool: &[DType]) -> Vec<Call> {
-        let calls = ZONES.into_iter().flat_map(|zone| {
-            over(
-                pool,
-                DType::is_extension,
-                convert_time_zone(hole(), zone),
-                1,
-            )
-        });
+        let calls = ZONES
+            .into_iter()
+            .flat_map(|zone| over(pool, DType::is_extension, convert_time_zone(hole(), zone)));
         calls.collect()
     }
 }
 
 mod enum_ {
-    use vortex_array::dtype::extension::ExtVTable;
     use vortex_enum::Enum;
     use vortex_enum::EnumMetadata;
 
@@ -591,7 +616,7 @@ mod enum_ {
 
     fn enum_to_utf8(pool: &[DType]) -> Vec<Call> {
         let expr = vortex_enum::enum_to_utf8(hole());
-        over(pool, is_enum, expr, 1)
+        over(pool, is_enum, expr)
     }
 
     fn utf8_to_enum(pool: &[DType]) -> Vec<Call> {
@@ -601,6 +626,84 @@ mod enum_ {
         };
         let metadata = dtype.as_extension().metadata::<Enum>();
         let expr = vortex_enum::utf8_to_enum(hole(), metadata.clone());
-        over(pool, DType::is_utf8, expr, 1)
+        over(pool, DType::is_utf8, expr)
+    }
+}
+
+mod json {
+    use serde_json::Map;
+    use serde_json::Number;
+    use serde_json::Value;
+    use vortex_array::EmptyMetadata;
+    use vortex_json::Json;
+    use vortex_json::ShreddingSpec;
+
+    use super::*;
+
+    pub(super) fn register(r: &mut Registry) {
+        r.add_type(10, new_json);
+        r.add_ext_scalar_generator((Json.id(), json_value));
+        r.add_rule(10, utf8_to_json);
+        r.add_rule(10, json_to_utf8);
+        r.add_rule(10, json_to_variant);
+    }
+
+    fn new_json(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
+        let ext_dtype = ExtDType::try_with_vtable(Json, EmptyMetadata, u.arbitrary()?);
+        Ok(DType::Extension(ext_dtype.vortex_expect("json").erased()))
+    }
+
+    fn json_value(u: &mut Unstructured<'_>, ext_dtype: &ExtDTypeRef) -> AResult<Scalar> {
+        let text = json(u, TYPE_DEPTH)?.to_string();
+        let storage = Scalar::utf8(text, ext_dtype.storage_dtype().nullability());
+        Ok(Scalar::extension_ref(ext_dtype.clone(), storage))
+    }
+
+    fn json(u: &mut Unstructured<'_>, depth: usize) -> AResult<Value> {
+        let kinds = if depth == 0 { 3 } else { 5 };
+        Ok(match u.int_in_range(0..=kinds)? {
+            0 => Value::Null,
+            1 => Value::Bool(u.arbitrary()?),
+            2 => number(u)?,
+            3 => Value::String(u.arbitrary()?),
+            4 => {
+                let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+                let items = (0..count).map(|_| json(u, depth - 1));
+                Value::Array(items.collect::<AResult<_>>()?)
+            }
+            _ => {
+                let count = u.int_in_range(0..=MAX_ELEMENTS)?;
+                let fields = (0..count).map(|_| Ok((u.arbitrary()?, json(u, depth - 1)?)));
+                Value::Object(fields.collect::<AResult<Map<_, _>>>()?)
+            }
+        })
+    }
+
+    fn number(u: &mut Unstructured<'_>) -> AResult<Value> {
+        let dtype = DType::Primitive(u.arbitrary()?, Nullability::NonNullable);
+        let scalar = random_scalar(u, &dtype, &[])?;
+        let value = scalar.as_primitive().pvalue().ok_or(IncorrectFormat)?;
+        let integer = value.as_i128().and_then(Number::from_i128);
+        let number = integer.or_else(|| Number::from_f64(value.cast().ok()?));
+        Ok(number.map_or(Value::Null, Value::Number))
+    }
+
+    fn utf8_to_json(pool: &[DType]) -> Vec<Call> {
+        over(pool, DType::is_utf8, vortex_json::utf8_to_json(hole()))
+    }
+
+    fn is_json(dtype: &DType) -> bool {
+        let dtype = dtype.as_extension_opt();
+        dtype.is_some_and(|e| e.is::<Json>())
+    }
+
+    fn json_to_utf8(pool: &[DType]) -> Vec<Call> {
+        over(pool, is_json, vortex_json::json_to_utf8(hole()))
+    }
+
+    fn json_to_variant(pool: &[DType]) -> Vec<Call> {
+        let spec = ShreddingSpec::empty();
+        let shape = vortex_json::json_to_variant(hole(), spec);
+        over(pool, is_json, shape)
     }
 }

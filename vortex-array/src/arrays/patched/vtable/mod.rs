@@ -8,6 +8,7 @@ mod slice;
 #[cfg(test)]
 mod tests;
 
+use num_traits::AsPrimitive;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -227,10 +228,6 @@ pub struct PatchReplace<T: NativePType> {
 
 impl<T: NativePType> PatchReplace<T> {
     /// Patch `values` and `validity`, the rows from `start` on.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "validated offsets index the patch values, so they fit usize"
-    )]
     pub fn apply(&self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
         let begin = self.offset + start;
         let end = begin + values.len();
@@ -239,11 +236,12 @@ impl<T: NativePType> PatchReplace<T> {
         // A block usually spans one patch chunk. A slice can straddle two.
         for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
             let lane = chunk - self.offset / PATCH_CHUNK_SIZE;
-            let first = self.offsets[lane] as usize;
+            // Validated offsets index the patch values, so they fit usize.
+            let first: usize = self.offsets[lane].as_();
             let last = self
                 .offsets
                 .get(lane + 1)
-                .map_or(self.indices.len(), |&n| n as usize);
+                .map_or(self.indices.len(), |n| n.as_());
             let base = chunk * PATCH_CHUNK_SIZE;
             for (i, &index) in self.indices[first..last].iter().enumerate() {
                 let row = base + usize::from(index);

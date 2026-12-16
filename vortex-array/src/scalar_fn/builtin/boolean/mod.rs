@@ -19,6 +19,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::arrays::Constant;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
@@ -142,6 +143,24 @@ impl ScalarFnVTable for Boolean {
         args: &[DType],
     ) -> bool {
         matches!(args, [DType::Bool(_), DType::Bool(_)])
+    }
+
+    fn probe_scalar(
+        &self,
+        operator: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let lhs = args.get(0)?.as_bool().value();
+        let decisive = *operator == BooleanOperator::Or;
+        let result = if lhs == Some(decisive) {
+            lhs
+        } else {
+            kernel::boolean_scalar_scalar(lhs, args.get(1)?.as_bool().value(), *operator)?
+        };
+        Ok(match result {
+            Some(value) => Scalar::bool(value, args.dtype().nullability()),
+            None => Scalar::null(args.dtype().clone()),
+        })
     }
 
     fn execute(

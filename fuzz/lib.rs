@@ -25,7 +25,7 @@ pub const FUZZ_FILE_ARRAY_MAX_LEN: usize = 16_384;
 /// Fuzzer covers all editions
 const FUZZ_EDITIONS: [vortex::editions::EditionId; 3] = [
     vortex::editions::DEFAULT_CORE_EDITION,
-    vortex::editions::DEFAULT_PREVIEW_EDITION,
+    vortex::editions::PREVIEW,
     vortex::editions::UNSTABLE,
 ];
 
@@ -100,6 +100,7 @@ mod wasm_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default().with_handle(WasmRuntime::handle());
+        vortex_json::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });
@@ -119,6 +120,7 @@ mod wasi_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default();
+        vortex_json::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });
