@@ -519,6 +519,25 @@ def overview_text(fake) -> str:
     return json.dumps(fake.messages[overview_ts(fake)]["blocks"], ensure_ascii=False)
 
 
+def test_team_pr_resumes_without_the_pre_draft_verdict():
+    fake = FakeSlack()
+    comments = [event(ago(hours=2))]
+    ready = item(1, kind="pr", author=TEAMMATE, events=comments)
+    judgment = judged(fake, [ready], NOW, claude_says("contributor"))
+    assert run(fake, [ready], NOW, claude=judgment) == []
+    assert payload(fake, 1)["verdict_owes"] == "contributor"
+
+    draft = item(1, kind="pr", author=TEAMMATE, draft=True, events=comments)
+    assert run(fake, [draft], NOW + timedelta(minutes=5)) == []
+    assert payload(fake, 1)["status"] == "untracked"
+
+    # The teammate's ready event is filtered out, so the external comment is still the last event.
+    resumed = NOW + timedelta(minutes=10)
+    assert judged(fake, [ready], resumed, claude_says("vortex")).asked == {1}
+    assert run(fake, [ready], resumed, pings=True) == []
+    assert len(item_reminders(fake, 1)) == 1
+
+
 def test_claude_priority_changes_get_one_note_each():
     target = item(1, kind="pr", created=ago(days=1))
     fake = FakeSlack()
