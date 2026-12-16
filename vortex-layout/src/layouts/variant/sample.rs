@@ -18,6 +18,7 @@ use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
+use vortex_mask::Mask;
 
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -59,15 +60,28 @@ pub(super) fn sample_rows(
     defined: &Definedness,
     rows: usize,
 ) -> VortexResult<ArrayRef> {
-    if rows == 0 || defined.all_true() {
-        return chunk.slice(0..rows.min(chunk.len()));
-    }
     let visible = defined.present() & defined.defined();
-    chunk.filter(visible.limit(rows))
+    let len = visible.true_count();
+    if rows == 0 {
+        return chunk.slice(0..0);
+    }
+    if len <= rows {
+        return if visible.all_true() {
+            Ok(chunk.clone())
+        } else {
+            chunk.filter(visible)
+        };
+    }
+    // Select ranks among visible rows first. Never include a row hidden by its parent.
+    let indices = (0..rows).map(|i| {
+        let rank = ((i as u128 * len as u128) / rows as u128) as usize;
+        visible.rank(rank)
+    });
+    chunk.filter(Mask::from_indices(chunk.len(), indices))
 }
 
 /// Extend a short sample while retaining the original chunks and masks for replay.
-pub(super) async fn sample_prefix(
+pub(super) async fn extend_sample(
     first: (ArrayRef, Definedness),
     first_sample: ArrayRef,
     rows: usize,

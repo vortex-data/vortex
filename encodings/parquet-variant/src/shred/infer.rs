@@ -21,6 +21,7 @@ use vortex_functions::variant_get::VariantPath;
 use vortex_functions::variant_get::VariantPathElement;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
+use vortex_mask::Mask;
 
 use super::visit_rows;
 use crate::ParquetVariant;
@@ -35,7 +36,7 @@ const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// A bounded prefix selects fields with string values among non-null observations.
+/// A bounded sample across the input selects fields with string values among non-null observations.
 /// Explicit overrides take priority over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) unshredded rows, the writer
@@ -149,13 +150,21 @@ impl VariantShreddingPolicy for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from the leading rows of an unshredded Parquet Variant array.
+    /// Infers a shredding schema from evenly spaced rows of an unshredded Parquet Variant array.
     pub fn infer_schema(
         &self,
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
-        let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
+        let rows = self.max_sampled_rows;
+        let sample = if array.len() <= rows {
+            array.clone()
+        } else {
+            // A sorted prefix can miss fields present in the rest of the chunk.
+            let indices =
+                (0..rows).map(|i| ((i as u128 * array.len() as u128) / rows as u128) as usize);
+            array.filter(Mask::from_indices(array.len(), indices))?
+        };
         let mut chunks = Vec::new();
         collect_shreddable_chunks(sample, &mut chunks, ctx)?;
         if let Some(schema) = &self.overrides {
