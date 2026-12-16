@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod cast;
+pub(crate) mod sum;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
