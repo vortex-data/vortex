@@ -38,7 +38,7 @@ def test_label_result_line_names_both_axes(name: str) -> None:
     assert record["all_runtimes"] == [10, 11]
 
 
-@pytest.mark.parametrize(("benchmark", "scan"), [(Benchmark.TPCH, "v2"), (Benchmark.TPCH_NESTED, "v1")])
+@pytest.mark.parametrize(("benchmark", "scan"), [(Benchmark.TPCH, "v2"), (Benchmark.TPCH_NESTED, "v2")])
 def test_label_result_line_keeps_the_default_identity(benchmark: Benchmark, scan: str) -> None:
     name = "tpch_q01/datafusion:vortex-file-compressed"
 

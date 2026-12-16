@@ -241,13 +241,8 @@ def test_nightly_runs_every_scan_except_datasource_v1() -> None:
     groups = _group_targets("nightly")
 
     assert groups["tpch-s3"] == NIGHTLY_SCANS
-    # Nested TPC-H stays on the v1 scan until CI has measured it on v2.
-    assert groups["tpch-nested-s3"] == {
-        ("datafusion", "parquet"),
-        ("datafusion", "vortex [file, v1]"),
-        ("duckdb", "parquet"),
-        ("duckdb", "vortex [file, v1]"),
-    }
+    # Nested TPC-H reads list layouts, which both scans read.
+    assert groups["tpch-nested-s3"] == NIGHTLY_SCANS
 
 
 def test_pr_target_selection() -> None:
@@ -278,9 +273,7 @@ def test_nightly_runs_every_valid_scan_except_datasource_v1() -> None:
             continue
         engines = {engine for engine, fmt in targets if fmt.startswith("vortex [")}
         scans = {(engine, fmt) for engine, fmt in targets if fmt.startswith("vortex [")}
-        expected = {(engine, "vortex [file, v1]") for engine in engines}
-        if not benchmark_id.startswith("tpch-nested"):
-            expected |= {(engine, "vortex [file, v2]") for engine in engines}
+        expected = {(engine, f"vortex [file, {scan}]") for engine in engines for scan in ("v1", "v2")}
         assert scans == expected, benchmark_id
 
 

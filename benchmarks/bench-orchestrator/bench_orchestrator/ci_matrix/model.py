@@ -44,7 +44,7 @@ class Coverage:
     def resolved_targets(self, benchmark: Benchmark) -> TargetSet:
         """Return the targets this coverage runs in `benchmark`, with every scan engine named.
 
-        Combinations the suite cannot run, such as v2 on a list-layout suite, are left out of the
+        Combinations the suite cannot run, such as v2 on a suite it cannot read yet, are left out of the
         added ones; a declared target the suite cannot run stays in and fails validation.
         """
         resolved = [target.resolved(benchmark) for target in self.targets]
