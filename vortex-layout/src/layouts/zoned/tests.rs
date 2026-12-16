@@ -137,6 +137,45 @@ fn zone_maps_are_children_after_the_data() -> VortexResult<()> {
 }
 
 #[test]
+fn zero_width_v1_zone_has_no_file_statistics() -> VortexResult<()> {
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let (table, ..) = zone_map(Stat::Max, 3, 1);
+        let metadata = ZonedMetadata {
+            zone_len: 0,
+            aggregate_specs: zone_map_metadata(Stat::Max, 3)?.aggregate_specs.into(),
+            logical_stats: true,
+        };
+        let serialized = LayoutSerialization {
+            serialized_id: zoned_v1_id(),
+            metadata: metadata.serialize(),
+        };
+        let layout = read(&serialized, vec![data(), table], &session)?;
+        let segments: Arc<dyn SegmentSource> = Arc::new(TestSegments::default());
+        let expr = root().bind(layout.dtype())?;
+        for rows in [0..ROWS, 1..ROWS] {
+            let stats = crate::lowering::eval_plan_expression_stats(
+                &layout, &expr, rows, &segments, &session,
+            )
+            .await?;
+            assert!(stats.is_none());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn whole_column_zone_length_exceeding_u32_round_trips() -> VortexResult<()> {
+    let width = u32::MAX as usize + 1;
+    let layout =
+        ZonedLayout::try_new_with_zone_maps(data(), [zone_map(Stat::Max, width, 1)])?.into_layout();
+    let reopened = reopen(&layout)?;
+    assert_eq!(reopened.as_::<Zoned>().zone_maps()[0].zone_len(), width);
+    Ok(())
+}
+
+#[test]
 fn a_layout_needs_a_zone_map() {
     assert!(ZonedLayout::try_new_with_zone_maps(data(), []).is_err());
 }
@@ -189,7 +228,7 @@ fn zone_map_metadata(stat: Stat, zone_len: u32) -> VortexResult<ZoneMapMetadata>
     let aggregate_fn =
         vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate");
     Ok(ZoneMapMetadata {
-        zone_len,
+        zone_len: u64::from(zone_len),
         aggregate_specs: vec![aggregate_fn.serialize_proto()?],
     })
 }

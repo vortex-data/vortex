@@ -6,7 +6,11 @@ use std::sync::Arc;
 use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -25,6 +29,8 @@ use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
 use vortex_array::dtype::Nullability;
+use vortex_array::partial_ord::partial_max;
+use vortex_array::partial_ord::partial_min;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
@@ -268,6 +274,22 @@ impl AggregateStat {
         }
     }
 
+    /// Masking and widening casts keep bounds without a mergeable partial. An absent
+    /// bound on either side leaves the combined bound unknown.
+    fn merge_bounds(&self, other: &Self) -> Precision<Scalar> {
+        let agg = &self.aggregate_fn;
+        let combine = if agg.is::<Min>() || agg.is::<BoundedMin>() {
+            partial_min::<Scalar>
+        } else if agg.is::<Max>() || agg.is::<BoundedMax>() {
+            partial_max::<Scalar>
+        } else {
+            return Precision::Absent;
+        };
+        non_null(self.value.clone())
+            .zip(non_null(other.value.clone()))
+            .and_then(|(left, right)| combine(left, right))
+    }
+
     /// The aggregate function this value was computed by.
     pub fn aggregate_fn(&self) -> &AggregateFnRef {
         &self.aggregate_fn
@@ -278,7 +300,7 @@ impl AggregateStat {
         self.partial.as_ref()
     }
 
-    /// The aggregate's value. A null value means the aggregate saw no valid input.
+    /// The aggregate's value. A null can represent empty input or an overflow.
     pub fn value(&self) -> &Precision<Scalar> {
         &self.value
     }
@@ -342,17 +364,19 @@ impl AggregateStats {
     }
 
     /// Merges two [`AggregateStats`] over independent partitions of `dtype` by combining matching
-    /// aggregate partial states. An incomplete pair retains its slot with an absent value.
+    /// partial states or projected bounds. Unsupported combinations retain an absent slot.
     pub fn merge_partials(&self, other: &Self, dtype: &DType) -> VortexResult<Self> {
         let mut merged = Vec::with_capacity(self.aggregates.len());
         for stat in &self.aggregates {
             let right = other
                 .aggregates
                 .iter()
-                .find(|candidate| candidate.aggregate_fn == stat.aggregate_fn)
-                .and_then(AggregateStat::partial);
-            let Some((left_partial, right_partial)) = stat.partial().zip(right) else {
-                merged.push(AggregateStat::absent(stat.aggregate_fn.clone()));
+                .find(|candidate| candidate.aggregate_fn == stat.aggregate_fn);
+            let Some((left_partial, right_partial)) =
+                stat.partial().zip(right.and_then(AggregateStat::partial))
+            else {
+                let value = right.map_or(Precision::Absent, |other| stat.merge_bounds(other));
+                merged.push(AggregateStat::from_value(stat.aggregate_fn.clone(), value));
                 continue;
             };
             let mut acc = stat.aggregate_fn.accumulator(dtype)?;
@@ -1723,6 +1747,28 @@ mod tests {
             &dtype,
         )?;
         assert_eq!(rebuilt.value(), recorded.value());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_bounds_merge_without_inventing_missing_partials() -> VortexResult<()> {
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let count = NullCount.bind(EmptyOptions);
+        let projected = |low: i32, high: i32| {
+            AggregateStats::new(vec![
+                AggregateStat::from_value(min.clone(), Precision::exact(Scalar::from(low))),
+                AggregateStat::from_value(max.clone(), Precision::inexact(Scalar::from(high))),
+                AggregateStat::from_value(count.clone(), Precision::exact(Scalar::from(0u64))),
+            ])
+        };
+        let merged = projected(3, 8).merge_partials(&projected(1, 5), &i32_dtype())?;
+        assert_eq!(merged.get(&min), Precision::exact(Scalar::from(1i32)));
+        assert_eq!(merged.get(&max), Precision::inexact(Scalar::from(8i32)));
+        assert!(merged.get(&count).is_absent());
+        let incomplete = merged.merge_partials(&AggregateStats::default(), &i32_dtype())?;
+        assert_eq!(incomplete.iter().count(), 3);
+        assert!(incomplete.get(&max).is_absent());
         Ok(())
     }
 

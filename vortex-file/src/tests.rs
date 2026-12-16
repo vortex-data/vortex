@@ -4146,6 +4146,40 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn overflowing_zone_poisoning_sum_preserves_other_slots() -> VortexResult<()> {
+    let sum = vortex_aggregates::stat_aggregate_fn(Stat::Sum).expect("sum");
+    let count = vortex_aggregates::stat_aggregate_fn(Stat::NullCount).expect("null count");
+    let strategy = ZonedStrategy::new(
+        FlatLayoutStrategy::default(),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions::default().with_default_zone_maps([ZoneMapOptions::new(
+            NonZeroU32::new(2).unwrap(),
+            [sum.clone(), count.clone()],
+        )]),
+    );
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .disable_editions()
+        .exclude_legacy_statistics()
+        .with_strategy(Arc::new(strategy))
+        .write(
+            &mut buf,
+            buffer![i64::MAX, 1, 2].into_array().to_array_stream(),
+        )
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let stats = file
+        .expression_stats(&root().bind(file.dtype())?)
+        .await?
+        .expect("zone statistics");
+    assert_eq!(stats.iter().count(), 2);
+    assert!(stats.get(&sum).is_absent());
+    assert_eq!(stats.get(&count), Precision::exact(Scalar::from(0u64)));
+    Ok(())
+}
+
 #[rstest]
 #[case::fine(false)]
 #[case::whole_column(true)]
