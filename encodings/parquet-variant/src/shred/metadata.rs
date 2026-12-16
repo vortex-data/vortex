@@ -10,11 +10,17 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Chunked;
+use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::Variant;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -22,12 +28,14 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
 use crate::ParquetVariantArraySlotsExt;
 use crate::array::shredded_list;
+use crate::arrow::ParquetVariantExportable;
 
 /// Arrow looks up each field name in a read-only dictionary and panics if a
 /// name is missing. Complete the dictionary before projecting the fields to
@@ -46,7 +54,17 @@ pub(crate) fn prepare_unshredding(
     if fields.is_empty() && projection.is_none() {
         return Ok(array.into_owned());
     }
-    let metadata = extend_metadata(array.metadata(), &valid, &fields, ctx)?;
+    let metadata = extend_metadata(
+        array.metadata(),
+        &valid,
+        |row| {
+            fields
+                .iter()
+                .filter(move |(_, present)| present.value(row))
+                .map(|(name, _)| name.as_ref())
+        },
+        ctx,
+    )?;
     let typed = match projection {
         Some(names) => typed
             .clone()
@@ -63,10 +81,10 @@ pub(crate) fn prepare_unshredding(
     )
 }
 
-fn extend_metadata(
+fn extend_metadata<'a, I: Iterator<Item = &'a str>>(
     original: &ArrayRef,
     valid: &Mask,
-    fields: &[(FieldName, Mask)],
+    names: impl Fn(usize) -> I,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let metadata = original.clone().execute::<VarBinViewArray>(ctx)?;
@@ -77,10 +95,7 @@ fn extend_metadata(
             continue;
         }
         let dict = VariantMetadata::try_new(views.bytes(row))?;
-        let mut missing = fields
-            .iter()
-            .filter(|(_, present)| present.value(row))
-            .map(|(name, _)| name.as_ref())
+        let mut missing = names(row)
             .filter(|name| dict.get_entry(name).is_none())
             .peekable();
         if missing.peek().is_none() {
@@ -112,6 +127,129 @@ fn extend_metadata(
         }))
         .into_array(),
     )
+}
+
+/// A nested Variant's wrapper stores bytes but no dictionary. Reserve names in
+/// the owning row before any sibling folds its own chunks into residual bytes.
+pub(crate) fn nested_metadata(
+    core: ArrayView<'_, ParquetVariant>,
+    shredded: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let valid = core.validity()?.execute_mask(core.len(), ctx)?;
+    let mut rows = vec![Vec::new(); core.len()];
+    collect_nested(shredded, &mut rows, false, ctx)?;
+    if rows.iter().all(Vec::is_empty) {
+        return Ok(core.metadata().clone());
+    }
+    extend_metadata(
+        core.metadata(),
+        &valid,
+        |row| rows[row].iter().map(FieldName::as_ref),
+        ctx,
+    )
+}
+
+pub(crate) fn has_nested_variant(dtype: &DType) -> bool {
+    match dtype {
+        DType::Variant(_) => true,
+        DType::Struct(fields, _) => fields.fields().any(|dtype| has_nested_variant(&dtype)),
+        DType::List(element, _) => has_nested_variant(element),
+        _ => false,
+    }
+}
+
+/// Walk the logical tree until we reach physical storage. Keep each chunk's
+/// contributions in its own range and gather list elements into their parent.
+fn collect_nested(
+    array: &ArrayRef,
+    rows: &mut [Vec<FieldName>],
+    may_fold: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if array.is_empty() || (!may_fold && !has_nested_variant(array.dtype())) {
+        return Ok(());
+    }
+    match array.dtype() {
+        DType::Variant(_) => {
+            let array = array
+                .clone()
+                .execute_until::<ParquetVariantExportable>(ctx)?;
+            if let Some(chunks) = array.as_opt::<Chunked>() {
+                let mut offset = 0;
+                for chunk in chunks.iter_chunks() {
+                    let end = offset + chunk.len();
+                    collect_nested(chunk, &mut rows[offset..end], true, ctx)?;
+                    offset = end;
+                }
+            } else if let Some(variant) = array.as_opt::<Variant>() {
+                let core = variant.core_storage();
+                collect_nested(core, rows, true, ctx)?;
+                if let Some(typed) = variant.shredded() {
+                    // Fully typed fields need no IDs until they are actually folded.
+                    // Outside mixed chunks, only a residual can force that merge.
+                    let may_shadow = match core.as_opt::<ParquetVariant>() {
+                        Some(storage) => match storage.value() {
+                            Some(value) => !value.validity()?.definitely_all_null(),
+                            None => false,
+                        },
+                        None => true,
+                    };
+                    collect_nested(typed, rows, may_fold || may_shadow, ctx)?;
+                }
+            } else if let Some(masked) = array.as_opt::<Masked>() {
+                collect_nested(masked.child(), rows, may_fold, ctx)?;
+            } else if may_fold
+                && let Some(storage) = array.as_opt::<ParquetVariant>()
+                && let Some(typed) = storage.typed_value()
+            {
+                let valid = storage.validity()?.execute_mask(storage.len(), ctx)?;
+                let mut fields = Vec::new();
+                collect_fields(typed, &valid, &mut fields, ctx)?;
+                for (name, present) in fields {
+                    record_present(rows, &name, &present);
+                }
+            }
+        }
+        DType::Struct(..) => {
+            let object = array.clone().execute::<StructArray>(ctx)?;
+            for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
+                if may_fold {
+                    let valid = field.validity()?.execute_mask(field.len(), ctx)?;
+                    record_present(rows, name, &valid);
+                }
+                collect_nested(field, rows, may_fold, ctx)?;
+            }
+        }
+        DType::List(..) => {
+            let list = shredded_list(array.clone(), ctx)?;
+            let mut elements = vec![Vec::new(); list.elements().len()];
+            collect_nested(list.elements(), &mut elements, may_fold, ctx)?;
+            let offsets = list
+                .offsets()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(ctx)?;
+            for (row, bounds) in rows.iter_mut().zip(offsets.as_slice::<u64>().windows(2)) {
+                let range = usize::try_from(bounds[0])?..usize::try_from(bounds[1])?;
+                for fields in elements
+                    .get_mut(range)
+                    .ok_or_else(|| vortex_err!("invalid Variant list offsets"))?
+                {
+                    row.append(fields);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_present(rows: &mut [Vec<FieldName>], name: &FieldName, present: &Mask) {
+    for (row, valid) in rows.iter_mut().zip(present.iter()) {
+        if valid {
+            row.push(name.clone());
+        }
+    }
 }
 
 /// A missing field has two null children. Do not add every schema name to

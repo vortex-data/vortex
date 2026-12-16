@@ -536,11 +536,13 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
 }
 
 #[rstest]
-#[case::inferred(true)]
-#[case::fixed(false)]
+#[case::inferred(true, false)]
+#[case::fixed(false, false)]
+#[case::reshred_fixed(false, true)]
 #[tokio::test]
 async fn writer_shreds_parquet_variant_beside_constant_chunks(
     #[case] inferred: bool,
+    #[case] reshred: bool,
 ) -> VortexResult<()> {
     let session = file_session()?;
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(WRITER_ROWS));
@@ -556,6 +558,8 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
     let builder = WriteStrategyBuilder::from_session(&session);
     let builder = if inferred {
         builder.with_variant_shredding(InferredShredding::default())
+    } else if reshred {
+        builder.with_variant_shredding(Reshred(FixedShredding::new(kind_schema())))
     } else {
         builder.with_variant_shredding(FixedShredding::new(kind_schema()))
     };
@@ -607,6 +611,28 @@ async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<(
     );
     assert_variant_rows(&inferred, &raw).await?;
 
+    struct Deferred;
+    impl VariantShreddingPolicy for Deferred {
+        fn sample_rows(&self, _: u64, _: Option<&VariantArray>) -> Option<usize> {
+            None
+        }
+
+        fn schema(&self, _: &ArrayRef, _: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
+            unreachable!("a deferred sample must not select a schema")
+        }
+    }
+    let deferred = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(Deferred)),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&deferred, deferred.footer().layout()).await?,
+        ["commit", "kind", "n"]
+    );
+    assert_variant_rows(&deferred, &raw).await?;
+
     let replaced = write_file(
         &session,
         &input,
@@ -626,7 +652,16 @@ async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<(
     )
     .await?;
     assert!(!plain.footer().layout().is::<VariantLayoutEncoding>());
-    assert_variant_rows(&plain, &raw).await
+    assert_variant_rows(&plain, &raw).await?;
+
+    let root = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(FixedShredding::new(input.dtype().clone()))),
+    )
+    .await?;
+    assert!(!root.footer().layout().is::<VariantLayoutEncoding>());
+    assert_variant_rows(&root, &raw).await
 }
 
 #[tokio::test]

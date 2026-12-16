@@ -16,15 +16,9 @@ use vortex_error::VortexResult;
 /// eligible chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
 /// `Some(n)`, the writer buffers up to `n` eligible rows on the next eligible chunk and calls
 /// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
-/// values unshredded. By default a pre-shredded batch keeps its own schema. A policy that
-/// opts into [reshredding](Self::reshred) also samples and counts those batches, and
-/// returning `None` folds their typed values back into storage. Columns may be written concurrently.
+/// values unshredded. Wrap the policy in [`Reshred`] to include already shredded batches.
+/// Columns may be written concurrently.
 pub trait VariantShreddingPolicy: Send + Sync + 'static {
-    /// Whether to sample and rewrite already shredded batches. Defaults to preserving them.
-    fn reshred(&self) -> bool {
-        false
-    }
-
     /// Returns how many eligible rows to sample for the next [`schema`](Self::schema) call,
     /// or `None` to keep the active schema.
     ///
@@ -55,10 +49,6 @@ where
 }
 
 impl VariantShreddingPolicy for Arc<dyn VariantShreddingPolicy> {
-    fn reshred(&self) -> bool {
-        self.as_ref().reshred()
-    }
-
     fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
         self.as_ref().sample_rows(run_rows, last_chunk)
     }
@@ -92,16 +82,29 @@ impl VariantShreddingPolicy for FixedShredding {
 #[derive(Clone, Debug)]
 pub struct Reshred<P>(pub P);
 
-impl<P: VariantShreddingPolicy> VariantShreddingPolicy for Reshred<P> {
-    fn reshred(&self) -> bool {
-        true
-    }
+/// A column's schema policy and the batches to which the writer applies it.
+#[derive(Clone)]
+pub struct VariantShredding {
+    /// Chooses the sampling schedule and target schema.
+    pub policy: Arc<dyn VariantShreddingPolicy>,
+    /// Include already shredded batches when sampling and rewriting.
+    pub reshred: bool,
+}
 
-    fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
-        self.0.sample_rows(run_rows, last_chunk)
+impl<P: VariantShreddingPolicy> From<P> for VariantShredding {
+    fn from(policy: P) -> Self {
+        Self {
+            policy: Arc::new(policy),
+            reshred: false,
+        }
     }
+}
 
-    fn schema(&self, sample: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
-        self.0.schema(sample, ctx)
+impl<P: VariantShreddingPolicy> From<Reshred<P>> for VariantShredding {
+    fn from(Reshred(policy): Reshred<P>) -> Self {
+        Self {
+            policy: Arc::new(policy),
+            reshred: true,
+        }
     }
 }

@@ -691,7 +691,7 @@ fn requested_reshredding_fails_without_a_kernel() -> VortexResult<()> {
     let policy = Reshred(FixedShredding::new(typed.dtype().clone()));
     let input = VariantArray::try_new(core, Some(typed))?.into_array();
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
-    let strategy = VariantStrategy::new(Arc::clone(&flat), flat).with_shredding(Arc::new(policy));
+    let strategy = VariantStrategy::new(Arc::clone(&flat), flat).with_shredding(policy);
 
     let err = write_and_reload(input, &strategy)
         .map(|_| ())
@@ -875,7 +875,7 @@ async fn sampling_to_eof_after_matching_run_does_not_deadlock() -> VortexResult<
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(policy);
+    .with_variant_shredding(policy as Arc<dyn VariantShreddingPolicy>);
 
     let segments = Arc::new(CollapsingSegments(TestSegments::default()));
     let (ptr, eof) = SequenceId::root().split();
