@@ -6,6 +6,11 @@
 //!
 //! See the [module docs](super) for how these fit the shared dispatch.
 
+#![expect(
+    clippy::cast_ptr_alignment,
+    reason = "the SIMD loads and stores accept unaligned addresses"
+)]
+
 use std::arch::x86_64::_mm256_loadu_si256;
 use std::arch::x86_64::_mm256_maskload_epi32;
 use std::arch::x86_64::_mm256_maskload_epi64;

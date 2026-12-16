@@ -302,6 +302,10 @@ fn pack_bool_word_inline(bools: &[bool; 64]) -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "sse2")]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "the SIMD load accepts unaligned addresses"
+)]
 pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m128i;
     use std::arch::x86_64::_mm_cmpgt_epi8;
@@ -326,6 +330,10 @@ pub unsafe fn pack_bool_word_sse2(bools: &[bool; 64]) -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "the SIMD load accepts unaligned addresses"
+)]
 pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m256i;
     use std::arch::x86_64::_mm256_cmpgt_epi8;
@@ -348,6 +356,10 @@ pub unsafe fn pack_bool_word_avx2(bools: &[bool; 64]) -> u64 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "the SIMD load accepts unaligned addresses"
+)]
 pub unsafe fn pack_bool_word_avx512(bools: &[bool; 64]) -> u64 {
     use std::arch::x86_64::__m512i;
     use std::arch::x86_64::_mm512_cmpgt_epi8_mask;
