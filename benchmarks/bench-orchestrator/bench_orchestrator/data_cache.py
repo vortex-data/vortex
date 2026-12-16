@@ -172,6 +172,13 @@ def cached_dataset(benchmark: Benchmark, options: dict[str, str], workspace_root
             workspace_root,
             ["vortex-bench/src/statpopgen", "vortex-bench/src/utils/parquet.rs"],
         )
+    if benchmark is Benchmark.TSBS and "remote-data-dir" not in options:
+        return _dataset(
+            "tsbs",
+            data_dir / "tsbs" / "parquet",
+            workspace_root,
+            ["vortex-bench/src/tsbs", "vortex-bench/src/utils/parquet.rs"],
+        )
     if benchmark is Benchmark.CLICKBENCH_SORTED:
         return _dataset(
             "clickbench-sorted",

@@ -3,6 +3,7 @@
 
 //! Integer compression schemes.
 
+mod binned;
 mod bitpacking;
 mod delta;
 mod elias_fano;
@@ -17,6 +18,7 @@ mod zigzag;
 #[cfg(feature = "pco")]
 mod pco;
 
+pub use binned::BinnedIntScheme;
 pub(crate) use bitpacking::BITPACKING_V1;
 pub use bitpacking::BitPackingScheme;
 pub use delta::DeltaScheme;
@@ -30,6 +32,7 @@ pub use rle::IntRLEScheme;
 pub(crate) use rle::rle_encode;
 pub use runend::RunEndScheme;
 pub use sequence::SequenceScheme;
+pub(crate) use sparse::CudaSparseScheme;
 pub use sparse::SparseScheme;
 // Re-export builtin schemes from vortex-compressor.
 pub use vortex_compressor::builtins::IntDictScheme;

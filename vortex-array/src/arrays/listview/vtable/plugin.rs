@@ -27,7 +27,7 @@ use crate::arrays::listview::ListViewData;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::validity::Validity;
+use crate::vtable::deserialize_validity;
 
 impl ArrayPlugin for ListView {
     fn id(&self) -> ArrayId {
@@ -88,17 +88,7 @@ impl ArrayPlugin for ListView {
             vortex_bail!("Expected List dtype, got {:?}", dtype);
         };
 
-        let validity = if children.len() == 3 {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 4 {
-            let validity = children.get(3, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!(
-                "`ListViewArray::build` expects 3 or 4 children, got {}",
-                children.len()
-            );
-        };
+        let validity = deserialize_validity(children, 3, dtype.nullability(), len)?;
 
         // Get elements with the correct length from metadata.
         let elements = children.get(

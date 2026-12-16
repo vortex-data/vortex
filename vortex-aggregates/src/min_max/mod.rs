@@ -631,6 +631,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::is_constant::is_constant;
     use crate::min_max::MinMax;
     use crate::min_max::MinMaxPartial;
     use crate::min_max::MinMaxResult;
@@ -1555,6 +1556,17 @@ mod tests {
             .vortex_expect("should have result");
         assert_eq!(ext_storage_f64(&result.min)?, 1.0);
         assert_eq!(ext_storage_f64(&result.max)?, 3.0);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_cached_extrema_do_not_hide_extension_nans() -> VortexResult<()> {
+        let array = f64_ext_array(buffer![1.0f64, f64::NAN])?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let extrema = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
+            .vortex_expect("one finite value");
+        assert_eq!(extrema.min, extrema.max);
+        assert!(!is_constant(&array, &mut ctx)?);
         Ok(())
     }
 

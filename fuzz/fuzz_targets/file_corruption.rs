@@ -3,6 +3,7 @@
 
 #![no_main]
 
+use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
 use vortex_array::ExecutionCtx;
 use vortex_array::RecursiveCanonical;
@@ -24,4 +25,4 @@ fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     Ok(())
 }
 
-fuzz_target!(|data: &[u8]| run_prepared_corruption(data, read_corrupted));
+fuzz_target!(|data: &[u8]| -> Corpus { run_prepared_corruption(data, read_corrupted) });
