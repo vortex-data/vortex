@@ -23,6 +23,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -40,7 +41,7 @@ use super::Variant;
 use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
-use super::sample::eligible;
+use super::sample::policy_input;
 use super::sample::sample_prefix;
 use super::sample::sample_rows;
 use crate::LayoutRef;
@@ -128,14 +129,15 @@ impl LayoutStrategy for VariantStrategy {
             }
             let chunk_rows = chunk.len();
             let mut exec = session.create_execution_ctx();
-            let mut variant = chunk.clone().execute::<VariantArray>(&mut exec)?;
-            if policy.is_some() {
-                variant = VariantShred::resolve_storage(variant, &mut exec)?;
-            }
+            let mut variant = chunk
+                .optimize_ctx(&exec)?
+                .execute::<VariantArray>(&mut exec)?;
             if let Some(policy) = policy
-                && eligible(&variant, reshred, &exec)
+                && let Some(input) = policy_input(&variant, reshred, &mut exec)?
             {
+                variant = input;
                 if let Some(rows) = pending_sample.take() {
+                    let chunk = variant.clone().into_array();
                     run_rows = 0;
                     let sample = sample_rows(&chunk, &defined, rows)?;
                     if sample.len() < rows && chunk.nbytes() < MAX_BUFFERED_BYTES {
@@ -163,15 +165,9 @@ impl LayoutStrategy for VariantStrategy {
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
                 if schema.is_some() || variant.shredded().is_some() {
-                    // A missing schema requests plain storage. Pass both children so that
-                    // demoted values can be recovered even when the core has no residual.
+                    // A missing schema folds typed values back into unshredded storage.
                     let target = schema.as_ref().unwrap_or(&dtype);
-                    let input = if variant.shredded().is_some() {
-                        variant.into_array()
-                    } else {
-                        variant.core_storage().clone()
-                    };
-                    variant = VariantShred::try_new(input, target.clone())?
+                    variant = VariantShred::try_new(variant.into_array(), target.clone())?
                         .into_array()
                         .execute::<VariantArray>(&mut exec)?;
                 }

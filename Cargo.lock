@@ -1451,6 +1451,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "binned"
+version = "0.1.0-unstable.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40cba30bcb1354e8b4a1cf65269e53ae026634eadea7d3381ba2b2bb860028e5"
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8108,9 +8114,9 @@ dependencies = [
 
 [[package]]
 name = "pivco"
-version = "0.1.0-unstable.5"
+version = "0.1.0-unstable.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b115f8b8075b39527012dd461b2b8a4b35b19f861f6b0cc02ab4238303d0e84b"
+checksum = "8c47f45c73b8d81c0f5fb2f389d285ba962f38cf7b9a7b0784f01febd83c2a9b"
 dependencies = [
  "num-traits",
 ]
@@ -11239,6 +11245,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-scan",
  "vortex-session",
+ "vortex-sparse",
  "vortex-temporal",
  "vortex-zstd",
 ]
@@ -11315,6 +11322,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "vortex-binned"
+version = "0.1.0"
+dependencies = [
+ "binned",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-pivco",
+ "vortex-session",
 ]
 
 [[package]]
@@ -11957,6 +11976,7 @@ dependencies = [
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -12351,9 +12371,11 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-hegel",
+ "vortex-json",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+ "vortex-tensor",
 ]
 
 [[package]]

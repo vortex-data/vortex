@@ -39,15 +39,15 @@ use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
-use vortex_array::arrays::dict::TakeExecute;
-use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::dict::TakeReduce;
+use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::filter::FilterExecuteAdaptor;
-use vortex_array::arrays::filter::FilterKernel;
+use vortex_array::arrays::filter::FilterReduce;
+use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
-use vortex_array::arrays::slice::SliceExecuteAdaptor;
-use vortex_array::arrays::slice::SliceKernel;
+use vortex_array::arrays::slice::SliceReduce;
+use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -90,20 +90,25 @@ use crate::shred::shredding_type;
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(
-        Filter.id(),
+    kernels.register_reduce_parent_rule(
+        Filter,
         ParquetVariant,
-        FilterExecuteAdaptor(ParquetVariant),
+        const { &FilterReduceAdaptor(ParquetVariant) },
     );
-    kernels.register_execute_parent_kernel(
-        Slice.id(),
+    kernels.register_reduce_parent_rule(
+        Slice,
         ParquetVariant,
-        SliceExecuteAdaptor(ParquetVariant),
+        const { &SliceReduceAdaptor(ParquetVariant) },
+    );
+    kernels.register_reduce_parent_rule(
+        Dict,
+        ParquetVariant,
+        const { &TakeReduceAdaptor(ParquetVariant) },
     );
     kernels.register_execute_parent_kernel(
         Dict.id(),
         ParquetVariant,
-        TakeExecuteAdaptor(ParquetVariant),
+        TakeReduceAdaptor(ParquetVariant),
     );
     kernels.register_execute_parent_kernel(
         MaskFn.id(),
@@ -459,12 +464,8 @@ fn to_arrow_as_type(
     }
 }
 
-impl SliceKernel for ParquetVariant {
-    fn slice(
-        array: ArrayView<'_, Self>,
-        range: Range<usize>,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl SliceReduce for ParquetVariant {
+    fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.slice(range.clone())?;
         let metadata = array.metadata().slice(range.clone())?;
         let value = array.value().map(|v| v.slice(range.clone())).transpose()?;
@@ -475,12 +476,8 @@ impl SliceKernel for ParquetVariant {
     }
 }
 
-impl FilterKernel for ParquetVariant {
-    fn filter(
-        array: ArrayView<'_, Self>,
-        mask: &Mask,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl FilterReduce for ParquetVariant {
+    fn filter(array: ArrayView<'_, Self>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.filter(mask)?;
         let metadata = array.metadata().filter(mask.clone())?;
         let value = array.value().map(|v| v.filter(mask.clone())).transpose()?;
@@ -494,12 +491,8 @@ impl FilterKernel for ParquetVariant {
     }
 }
 
-impl TakeExecute for ParquetVariant {
-    fn take(
-        array: ArrayView<'_, Self>,
-        indices: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl TakeReduce for ParquetVariant {
+    fn take(array: ArrayView<'_, Self>, indices: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.take(indices)?;
         let mut metadata = array.metadata().take(indices.clone())?;
         // Parquet Variant requires `metadata` to be non-nullable binary. Taking with nullable
@@ -629,7 +622,7 @@ mod tests {
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
-    use super::TakeExecute;
+    use super::TakeReduce;
     use super::to_arrow_as_type;
     use crate::ParquetVariant;
     use crate::ParquetVariantArraySlotsExt;
@@ -1352,11 +1345,9 @@ mod tests {
         expected: impl IntoIterator<Item = Option<i32>>,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let executed = array
-            .optimize_ctx(&SESSION)?
-            .execute::<ArrayRef>(&mut ctx)?;
-        let executed_variant = executed.as_::<ParquetVariant>();
-        let typed_value = executed_variant
+        let reduced = array.optimize_ctx(&SESSION)?;
+        let reduced_variant = reduced.as_::<ParquetVariant>();
+        let typed_value = reduced_variant
             .typed_value()
             .ok_or_else(|| vortex_err!("expected typed_value child"))?;
 
@@ -1699,9 +1690,8 @@ mod tests {
         let arr = make_unshredded_array()?;
         let indices = PrimitiveArray::from_option_iter([Some(0u64), None, Some(2)]).into_array();
         let mut ctx = SESSION.create_execution_ctx();
-        let taken =
-            <ParquetVariant as TakeExecute>::take(arr.as_::<ParquetVariant>(), &indices, &mut ctx)?
-                .ok_or_else(|| vortex_err!("ParquetVariant take must return Some"))?;
+        let taken = <ParquetVariant as TakeReduce>::take(arr.as_::<ParquetVariant>(), &indices)?
+            .ok_or_else(|| vortex_err!("ParquetVariant take must return Some"))?;
 
         let pv = taken.as_::<ParquetVariant>();
         assert_eq!(
