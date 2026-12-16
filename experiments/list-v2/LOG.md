@@ -2377,7 +2377,7 @@ pruned, nothing changes. NVMe (`e41b-*`):
 | StatPopGen | 1.01 | 1.01 |
 
 On S3 (E42, where every V2 configuration has the rule) 1% ranges are 0.64 against 0.73 before.
-`docs` 1% range went from 1.80 to 1.02 and `strings` from 1.25 to 0.69.
+On NVMe the `docs` 1% range went from 1.79 to 0.99 and the `strings` one from 1.12 to 0.68.
 
 `SLOT_VALUES` is 16M from here on (E38b).
 
