@@ -63,9 +63,21 @@ impl ScalarFnProbe<'_, '_> {
             {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
-            inputs.push(ConstantArray::new(value, 1).into_array());
+            inputs.push(value);
         }
+        self.execute_inputs(inputs)
+    }
 
+    /// Execute the function over inputs already read for this row, one per child slot.
+    ///
+    /// A function that must not read every input decides which ones to read, and calls this to
+    /// compute the row from them.
+    pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        let inputs = inputs
+            .into_iter()
+            .map(|value| ConstantArray::new(value, 1).into_array())
+            .collect();
         let args = VecExecutionArgs::new(inputs, 1);
         let result = array.scalar_fn().execute(&args, self.ctx)?;
         match result.execute::<Columnar>(self.ctx)? {
