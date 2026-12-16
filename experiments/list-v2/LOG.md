@@ -3005,3 +3005,37 @@ of large GETs and says nothing about what requests cost in dollars.
 | Late cut: emit a request only when a slot is free | Not this branch's. Measured E19-E22. |
 | Object-store coalescing cap 16 MiB to 2 MiB | Not this branch's. Measured E20/E22; helps V1 4-14% too. |
 | Cap sized by free slots (share rule) | Deleted, E22: no gain over the constant. |
+
+## E52: the DuckDB thread rule on every suite (2026-12-16)
+
+The extended CI run on #13441 (`cdbe24dc0`, the thread rule alone on `develop`, 96 cores).
+PR ÷ `develop`, hot, DuckDB on Vortex V2; the Parquet control on the same engine in brackets.
+
+| Suite | Regular | Compact |
+|---|---|---|
+| TPC-DS SF 1 NVMe | 0.94 (16 faster) [0.99] | 0.89 (53 faster) |
+| TPC-DS SF 10 NVMe | 0.97 (8 faster, 3 slower) | |
+| JOB NVMe | 0.97 (10 faster, 3 slower) | |
+| TPC-H SF 1 NVMe | 1.00–1.01 | 0.97 |
+| TPC-H SF 1 S3 | 1.01 | 0.95 |
+| ClickBench, Appian, TSBS, TSM-Bench, Westermo, FineWeb NVMe | 0.97–1.03 | |
+| **TPC-H SF 10 NVMe** | **1.11 (11 slower)** [1.00] | 1.05 |
+| **TPC-H SF 10 S3** | **1.28 (15 slower)** [0.98] | 1.09 |
+
+Suites that `develop` runs on V1 (StatPopGen, PolarSignals, nested TPC-H) do not exercise the
+rule there; their DuckDB columns moved 0.86–1.06, which is the noise of the run.
+
+**Cause of the SF 10 regression (reproduced).** The rule compares one file's queue with the
+machine's cores. At SF 10 `lineitem` is 8 files and `orders` 2, each of 115 parts (others: 123,
+92, 1, 1). A file's threads take a second part only while more than `cores` are left, so on 96
+cores 96 of each file's 115 parts run with no part beside them, although the scan as a whole
+(920 parts for `lineitem`) keeps every thread busy and no thread was idle to begin with. What is
+lost is the overlap of one part's reads with another's compute.
+
+Local A/B at 32 cores, TPC-H SF 10 NVMe, same binary with the rule switched by a temporary
+environment variable, two rounds: rule on ÷ off 1.025 and 1.021 by best run (off against off
+1.009). q06 1.08–1.10, q19 1.07–1.08, q16 1.04–1.09. Here 32 of 115 parts a file lose the second
+part where CI loses 96 of 115, which fits 2% here against 11% there.
+
+So the rule is right for a scan of one file of few parts and wrong for a file that others follow.
+Not built: applying it only to the last file of a scan, or counting parts over the whole scan.
