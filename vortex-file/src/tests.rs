@@ -12,6 +12,8 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
@@ -86,7 +88,9 @@ use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
+use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::PlanReuseOptions;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::string::StringDictScheme;
 use vortex_buffer::Buffer;
@@ -129,10 +133,17 @@ use vortex_io::VortexWrite;
 use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
+use vortex_io::session::RuntimeSessionExt;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::compressed::CompressingStrategy;
+use vortex_layout::layouts::compressed::CompressorPlugin;
+use vortex_layout::layouts::compressed::StatefulCompressorPlugin;
+use vortex_layout::layouts::dict::writer::DictLayoutConstraints;
+use vortex_layout::layouts::dict::writer::DictLayoutOptions;
+use vortex_layout::layouts::dict::writer::DictStrategy;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
@@ -4618,6 +4629,235 @@ mod writer_terminal_error_tests {
         assert_eq!(write_calls.load(Ordering::SeqCst), calls_after_failure);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn file_writer_starts_stateful_by_default_and_respects_opt_out() -> VortexResult<()> {
+    struct TrackStateful {
+        compressor: BtrBlocksCompressor,
+        started: Arc<AtomicBool>,
+    }
+
+    impl CompressorPlugin for TrackStateful {
+        fn compress_chunk(
+            &self,
+            chunk: &ArrayRef,
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            self.compressor.compress_chunk(chunk, ctx)
+        }
+
+        fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+            let stateful = self.compressor.stateful();
+            self.started.store(stateful.is_some(), Ordering::Relaxed);
+            stateful
+        }
+    }
+
+    for opt_out in [false, true] {
+        let started = Arc::new(AtomicBool::new(false));
+        let mut builder = crate::WriteStrategyBuilder::from_session(&SESSION)
+            .with_compressor(TrackStateful {
+                compressor: BtrBlocksCompressor::from_session(&SESSION),
+                started: Arc::clone(&started),
+            })
+            .with_row_block_size(256)
+            .with_data_block_target_bytes(None);
+        if opt_out {
+            builder = builder.with_plan_reuse(None);
+        }
+        let input = PrimitiveArray::from_iter(0..1024i64).into_array();
+        SESSION
+            .write_options()
+            .with_strategy(builder.build())
+            .write(&mut Vec::new(), input.to_array_stream())
+            .await?;
+        assert_eq!(started.load(Ordering::Relaxed), !opt_out);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_write_plan_reuse_deterministic_concurrent() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>()
+        .with_handle(TokioRuntime::current());
+    crate::register_default_encodings(&session);
+    crate::enable_all_registered_array_encodings(&session);
+
+    // Build 24 chunks whose distribution drifts halfway through so replay, challenge, and
+    // ratio-deviation replacement all trigger across multiple fixed batches.
+    let chunks: Vec<ArrayRef> = (0..24u64)
+        .map(|chunk_idx| {
+            let values: Buffer<i64> = (0..4096i64)
+                .map(|i| {
+                    if chunk_idx < 10 {
+                        (i * 7) % 8
+                    } else {
+                        chunk_idx as i64 * 100_000 + i * 1_000_003
+                    }
+                })
+                .collect();
+            PrimitiveArray::new(values, Validity::NonNullable).into_array()
+        })
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+
+    let make_stream = || {
+        ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype.clone(),
+            futures::stream::iter(chunks.clone().into_iter().map(Ok)),
+        ))
+    };
+
+    let options = PlanReuseOptions::default().with_challenge_after(Some(2));
+
+    let write_with_concurrency = |concurrency: usize| {
+        let session = session.clone();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&session)
+            .with_plan_reuse(Some(options))
+            .build();
+        let strategy = CompressingStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            compressor,
+        )
+        .with_concurrency(concurrency);
+        let stream = make_stream();
+        async move {
+            let mut buf = Vec::new();
+            session
+                .write_options()
+                .with_strategy(Arc::new(strategy))
+                .write(&mut buf, stream)
+                .await?;
+            Ok::<_, vortex_error::VortexError>(buf)
+        }
+    };
+
+    let serial = write_with_concurrency(1).await?;
+    for concurrency in [1, 2, 4, 8] {
+        for _ in 0..2 {
+            let next = write_with_concurrency(concurrency).await?;
+            assert_eq!(
+                serial, next,
+                "output differed for concurrency={concurrency}"
+            );
+        }
+    }
+
+    // Exercise the same path as callers that supply no custom writer strategy.
+    let write_default = || {
+        let stream = make_stream();
+        let session = session.clone();
+        async move {
+            let mut buf = Vec::new();
+            session.write_options().write(&mut buf, stream).await?;
+            Ok::<_, vortex_error::VortexError>(buf)
+        }
+    };
+
+    let default_first = write_default().await?;
+    let default_second = write_default().await?;
+    assert_eq!(default_first, default_second);
+
+    // Verify both plan-reuse files read back identically to the input chunks.
+    let expected = ChunkedArray::try_new(chunks, dtype.clone())?.into_array();
+    let mut ctx = session.create_execution_ctx();
+    for buf in [serial, default_first] {
+        let actual = session
+            .open_options()
+            .open_buffer(ByteBuffer::from(buf))?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
+    // Exercise multi-run DictStrategy sharing PlanReuseScope across runs in run order.
+    let dict_chunks: Vec<ArrayRef> = (0..6u64)
+        .map(|chunk_idx| {
+            let run_offset = chunk_idx / 2;
+            let values: Vec<String> = (0..4096usize)
+                .map(|i| format!("dict-run-{run_offset}-entry-{:04}-payload-padding", i % 12))
+                .collect();
+            VarBinViewArray::from_iter_str(values).into_array()
+        })
+        .collect();
+    let dict_dtype = dict_chunks[0].dtype().clone();
+    let dict_expected =
+        ChunkedArray::try_new(dict_chunks.clone(), dict_dtype.clone())?.into_array();
+    let write_multi_run_dict = || {
+        let session = session.clone();
+        let compressor = BtrBlocksCompressor::from_session(&session);
+        let codes = CompressingStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            compressor.clone(),
+        )
+        .with_concurrency(4);
+        let values = CompressingStrategy::new(FlatLayoutStrategy::default(), compressor.clone());
+        let fallback = CompressingStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            compressor.clone(),
+        );
+        let dict_strategy = Arc::new(DictStrategy::new(
+            codes,
+            values,
+            fallback,
+            DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: usize::MAX,
+                    max_len: 16,
+                },
+                ..Default::default()
+            },
+            Arc::new(compressor),
+        ));
+        let stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dict_dtype.clone(),
+            futures::stream::iter(dict_chunks.clone().into_iter().map(Ok)),
+        ));
+        async move {
+            let mut buf = Vec::new();
+            let summary = session
+                .write_options()
+                .with_strategy(dict_strategy)
+                .write(&mut buf, stream)
+                .await?;
+            VortexResult::Ok((buf, summary))
+        }
+    };
+
+    let (dict_first, dict_summary) = write_multi_run_dict().await?;
+    let (dict_second, _) = write_multi_run_dict().await?;
+    assert_eq!(dict_first, dict_second);
+
+    fn count_dict_layouts(layout: &dyn DynLayout) -> usize {
+        let here = usize::from(layout.encoding_id().as_ref() == "vortex.dict");
+        let below: usize = layout
+            .children()
+            .unwrap()
+            .into_iter()
+            .map(|child| count_dict_layouts(child.as_ref()))
+            .sum();
+        here + below
+    }
+    assert!(
+        count_dict_layouts(dict_summary.footer().layout().as_ref()) > 1,
+        "expected multiple dict runs to share PlanReuseScope"
+    );
+
+    let dict_actual = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(dict_first))?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(dict_actual, dict_expected, &mut ctx);
+
+    Ok(())
 }
 
 #[tokio::test]

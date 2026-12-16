@@ -37,7 +37,9 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
+use super::ROOT_SCHEME_ID;
 use super::constant;
+use super::plan::NodeRecorder;
 use super::policy::SchemeSelector;
 use super::policy::SelectionPolicy;
 use super::select::WinnerEstimate;
@@ -175,6 +177,21 @@ impl CascadingCompressor {
         self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
     }
 
+    /// Like [`Self::compress`], recording decisions and scheme state into `root`.
+    pub(super) fn compress_in_node(
+        &self,
+        array: &ArrayRef,
+        root: Arc<NodeRecorder>,
+        chunk_index: u64,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        self.compress_with_ctx(
+            array,
+            CompressorContext::new().with_node(root, chunk_index),
+            exec_ctx,
+        )
+    }
+
     /// Compresses `array` starting from `compress_ctx`.
     pub(super) fn compress_with_ctx(
         &self,
@@ -276,7 +293,14 @@ impl CascadingCompressor {
             Canonical::Struct(struct_array) => {
                 let fields = struct_array
                     .iter_unmasked_fields()
-                    .map(|field| self.compress_with_ctx(field, compress_ctx.fresh_root(), exec_ctx))
+                    .enumerate()
+                    .map(|(i, field)| {
+                        self.compress_with_ctx(
+                            field,
+                            compress_ctx.structural_child(ROOT_SCHEME_ID, i),
+                            exec_ctx,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 Ok(StructArray::try_new(
@@ -295,12 +319,19 @@ impl CascadingCompressor {
             Canonical::Union(union_array) => {
                 let type_ids = self.compress_with_ctx(
                     union_array.type_ids(),
-                    compress_ctx.fresh_root(),
+                    compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
                     exec_ctx,
                 )?;
                 let children = union_array
                     .iter_children()
-                    .map(|child| self.compress_with_ctx(child, compress_ctx.fresh_root(), exec_ctx))
+                    .enumerate()
+                    .map(|(i, child)| {
+                        self.compress_with_ctx(
+                            child,
+                            compress_ctx.structural_child(ROOT_SCHEME_ID, i + 1),
+                            exec_ctx,
+                        )
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 Ok(
@@ -388,7 +419,11 @@ impl CascadingCompressor {
                         if arr.is::<Variant>() {
                             self.compress_physical_slots(arr, exec_ctx)
                         } else {
-                            self.compress_with_ctx(arr, compress_ctx.fresh_root(), exec_ctx)
+                            self.compress_with_ctx(
+                                arr,
+                                compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+                                exec_ctx,
+                            )
                         }
                     })
                     .transpose()?;
@@ -585,8 +620,11 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(fsl_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let compressed_elems = self.compress_with_ctx(
+            fsl_array.elements(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
         Ok(FixedSizeListArray::try_new(
             compressed_elems,
             fsl_array.list_size(),
@@ -611,7 +649,7 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let compressed_storage = self.compress_with_ctx(
             ext_array.storage_array(),
-            compress_ctx.fresh_root(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
             exec_ctx,
         )?;
         Ok(ExtensionArray::new(ext_array.ext_dtype().clone(), compressed_storage).into_array())

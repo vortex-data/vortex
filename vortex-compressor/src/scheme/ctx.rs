@@ -11,8 +11,18 @@ use vortex_error::VortexExpect;
 use crate::SelectionPolicy;
 use crate::compressor::InitialStates;
 use crate::compressor::ROOT_SCHEME_ID;
+use crate::compressor::plan::NodeRecorder;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
+
+/// Controls whether a scheme attempt may read its previously committed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayMode {
+    /// Fresh selection or training: [`CompressorContext::previous_state`] returns `None`.
+    Fresh,
+    /// Replaying `scheme`: [`CompressorContext::previous_state`] borrows `scheme`'s saved state.
+    Replay(SchemeId),
+}
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
 /// Maximum cascade depth for compression.
@@ -45,6 +55,16 @@ pub struct CompressorContext {
     /// [`ancestor_exclusions`]: crate::scheme::Scheme::ancestor_exclusions
     cascade_history: Vec<(SchemeId, usize)>,
 
+    /// Recording node for the current cascade position, if compressing inside a
+    /// [`StatefulCompressor`](crate::StatefulCompressor).
+    node: Option<Arc<NodeRecorder>>,
+
+    /// Whether the current attempt may consult saved scheme state.
+    replay_mode: ReplayMode,
+
+    /// Deterministic zero-based chunk index within the stateful compressor (0 for one-shot).
+    chunk_index: u64,
+
     /// Caller-provided configuration, also available during estimation.
     initial_states: Option<InitialStates>,
 
@@ -69,10 +89,33 @@ impl CompressorContext {
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
+            node: None,
+            replay_mode: ReplayMode::Fresh,
+            chunk_index: 0,
             initial_states: None,
             skip_initial_for: None,
             selection_policy: None,
         }
+    }
+
+    /// Attaches a root recording node and deterministic `chunk_index` for stateful compression.
+    pub(crate) fn with_node(mut self, node: Arc<NodeRecorder>, chunk_index: u64) -> Self {
+        self.node = Some(node);
+        self.chunk_index = chunk_index;
+        self.replay_mode = ReplayMode::Fresh;
+        self
+    }
+
+    /// Configures a context for one isolated candidate attempt.
+    pub(crate) fn for_attempt(
+        mut self,
+        node: Option<Arc<NodeRecorder>>,
+        replay_mode: ReplayMode,
+    ) -> Self {
+        self.node = node;
+        self.replay_mode = replay_mode;
+        self.selection_policy = None;
+        self
     }
 
     /// Attaches the current compressor's immutable configuration to this selection.
@@ -100,6 +143,11 @@ impl CompressorContext {
     /// Returns the child-level [`SelectionPolicy`] override at this node, if any.
     pub(crate) fn selection_policy(&self) -> Option<&Arc<dyn SelectionPolicy>> {
         self.selection_policy.as_ref()
+    }
+
+    /// Returns the recording node at this cascade position, if any.
+    pub(crate) fn node(&self) -> Option<&NodeRecorder> {
+        self.node.as_deref()
     }
 }
 
@@ -146,7 +194,10 @@ impl CompressorContext {
     /// state has been saved. Concurrent jobs in one batch observe the same immutable snapshot.
     /// In debug builds, panics if state was saved for this scheme under a different type `T`.
     pub fn previous_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        None
+        let ReplayMode::Replay(scheme) = self.replay_mode else {
+            return None;
+        };
+        self.node()?.state(scheme)
     }
 
     /// Whether the compressor may retain state attached to [`Encoded::with_state`].
@@ -156,18 +207,18 @@ impl CompressorContext {
     ///
     /// [`Encoded::with_state`]: crate::scheme::Encoded::with_state
     pub fn is_recording(&self) -> bool {
-        false
+        self.node.is_some()
     }
 
     /// Whether this call is replaying a scheme with access to its saved state.
     pub fn is_replay(&self) -> bool {
-        false
+        matches!(self.replay_mode, ReplayMode::Replay(_))
     }
 
     /// Deterministic zero-based chunk index within the [`StatefulCompressor`](crate::StatefulCompressor),
     /// or `0` for stateless one-shot compression.
     pub fn chunk_index(&self) -> u64 {
-        0
+        self.chunk_index
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -219,18 +270,35 @@ impl CompressorContext {
     /// Returns a context marked as a trial whose output is discarded.
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
+        self.node = None;
+        self.replay_mode = ReplayMode::Fresh;
         self.selection_policy = None;
         self
     }
 
-    /// Returns a fresh root context, preserving sampling, trial mode, and initial states from `self`.
-    pub(crate) fn fresh_root(&self) -> Self {
-        Self {
+    /// Returns a fresh cascade root context for a structural child (e.g. a struct field or list
+    /// element), keeping its own recording node, chunk index, and configured initial states.
+    pub(crate) fn structural_child(&self, owner: SchemeId, index: usize) -> Self {
+        let mut child = Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
+            chunk_index: self.chunk_index,
             initial_states: self.initial_states.clone(),
             ..Self::new()
+        };
+        if let Some(node) = self.node() {
+            child.node = Some(node.child(owner, index));
         }
+        child
+    }
+
+    /// Structural root context for list/listview metadata (offsets or sizes), preserving root
+    /// exclusions while recording under a dedicated child node.
+    pub(crate) fn list_metadata(&self, index: usize) -> Self {
+        let mut child = self.structural_child(ROOT_SCHEME_ID, index);
+        child.cascade_history.push((ROOT_SCHEME_ID, index));
+        child.allowed_cascading -= 1;
+        child
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is
@@ -244,7 +312,12 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.skip_initial_for = None;
+        self.replay_mode = ReplayMode::Fresh;
         self.selection_policy = None;
+        self.node = self
+            .node
+            .as_ref()
+            .map(|parent| parent.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self
     }
