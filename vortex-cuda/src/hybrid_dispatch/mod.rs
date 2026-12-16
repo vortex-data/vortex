@@ -48,8 +48,8 @@
 use tracing::trace;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
-use vortex::array::arrays::Filter;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 
 use crate::dynamic_dispatch::plan_builder::DispatchPlan;
@@ -76,29 +76,7 @@ pub async fn try_gpu_dispatch(
     try_gpu_dispatch_optimized(array, array, ctx).await
 }
 
-/// The array optimizer may turn Filter(FoR(BP)) into FoR(Filter(BP)), or push a
-/// filter into dictionary codes. Prefer the original tree when it removes that
-/// materialization boundary. Keep reductions to slices and other complete plans.
-fn plan_for_execution(
-    original: &ArrayRef,
-    optimized: &ArrayRef,
-    mode: CudaDispatchMode,
-) -> VortexResult<DispatchPlan> {
-    let plan = DispatchPlan::new(optimized, mode)?;
-    if let DispatchPlan::PartiallyFused {
-        pending_subtrees, ..
-    } = &plan
-        && original.is::<Filter>()
-        && !optimized.is::<Filter>()
-        && pending_subtrees.iter().any(|child| child.is::<Filter>())
-        && let DispatchPlan::Fused(fused) = DispatchPlan::new(original, mode)?
-    {
-        return Ok(DispatchPlan::Fused(fused));
-    }
-    Ok(plan)
-}
-
-#[allow(clippy::cognitive_complexity)]
+/// Plan against both trees, but always use the optimized array for standalone execution.
 pub(crate) async fn try_gpu_dispatch_optimized(
     original: &ArrayRef,
     array: &ArrayRef,
@@ -106,19 +84,16 @@ pub(crate) async fn try_gpu_dispatch_optimized(
 ) -> VortexResult<Canonical> {
     trace!(encoding = %array.encoding_id(), dtype = ?array.dtype(), len = array.len(), "try GPU dispatch");
 
-    // Short-circuit: standalone-only skips the plan builder entirely.
-    if ctx.dispatch_mode() == CudaDispatchMode::StandaloneOnly {
-        trace!(encoding = %array.encoding_id(), "standalone-only dispatch");
-        return ctx
-            .cuda_session()
-            .kernel(&array.encoding_id())
-            .ok_or_else(|| vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id()))?
-            .execute(array.clone(), ctx)
-            .await;
-    }
-
-    match plan_for_execution(original, array, ctx.dispatch_mode())? {
-        DispatchPlan::Standalone => {
+    let mode = ctx.dispatch_mode();
+    let plan = DispatchPlan::new(array, mode)?.prefer_fused_filter(original, mode)?;
+    match plan {
+        DispatchPlan::Unfused if mode == CudaDispatchMode::DynDispatchOnly => {
+            vortex_bail!(
+                "Array with encoding {:?} is not dyn-dispatch-compatible",
+                array.encoding_id()
+            );
+        }
+        DispatchPlan::Standalone | DispatchPlan::Unfused => {
             trace!(encoding = %array.encoding_id(), "standalone dispatch");
             ctx.cuda_session()
                 .kernel(&array.encoding_id())
@@ -152,24 +127,6 @@ pub(crate) async fn try_gpu_dispatch_optimized(
             let num_stages = materialized.dispatch_plan.num_stages();
             trace!(encoding = %array.encoding_id(), num_stages, num_subtrees, "partially-fused dispatch");
             materialized.execute(array.len(), ctx)
-        }
-        DispatchPlan::Unfused => {
-            // In dyn-dispatch-only mode, don't fall back to standalone kernels.
-            if ctx.dispatch_mode() == CudaDispatchMode::DynDispatchOnly {
-                return Err(vortex_err!(
-                    "Array with encoding {:?} is not dyn-dispatch-compatible",
-                    array.encoding_id()
-                ));
-            }
-
-            // Unfused kernel dispatch fallback.
-            ctx.cuda_session()
-                .kernel(&array.encoding_id())
-                .ok_or_else(|| {
-                    vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id())
-                })?
-                .execute(array.clone(), ctx)
-                .await
         }
     }
 }
@@ -206,7 +163,6 @@ mod tests {
     use vortex_array::VortexSessionExecute;
 
     use super::DispatchPlan;
-    use super::plan_for_execution;
     use super::try_gpu_dispatch;
     use crate::CanonicalCudaExt;
     use crate::executor::CudaArrayExt;
@@ -365,38 +321,23 @@ mod tests {
     /// Filter(FoR(BP), mask) — compact the selected rows as FoR+BP decodes.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
-        let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut ctx =
-            CudaSession::create_execution_ctx(&crate::cuda_session()).vortex_expect("ctx");
-
-        let len = 2048u32;
-        let data: Vec<u32> = (0..len).map(|i| i % 128).collect();
-        let bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(data.clone()), NonNullable).into_array(),
-            7,
-            &mut cpu_ctx,
-        )
-        .vortex_expect("bp");
-        let for_arr = FoR::try_new(bp.into_array(), 100u32.into()).vortex_expect("for");
-
-        // Keep every other element.
-        let mask = Mask::from_iter((0..len as usize).map(|i| i % 2 == 0));
-        let filtered = for_arr.into_array().filter(mask)?;
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let data: Vec<u32> = (0..2048).map(|i| i % 128).collect();
+        let expected = PrimitiveArray::from_iter(data.iter().step_by(2).map(|v| v + 100));
+        let mask = Mask::from_iter((0..data.len()).map(|i| i % 2 == 0));
+        let filtered = for_bp(data, 100).filter(mask)?;
         let optimized = filtered.optimize_ctx(ctx.execution_ctx())?;
-        assert!(matches!(
-            plan_for_execution(&filtered, &optimized, ctx.dispatch_mode())?,
-            DispatchPlan::Fused(_)
-        ));
+        let mode = ctx.dispatch_mode();
+        let plan = DispatchPlan::new(&optimized, mode)?.prefer_fused_filter(&filtered, mode)?;
+        assert!(matches!(plan, DispatchPlan::Fused(_)));
 
-        let expected: Vec<u32> = data.iter().step_by(2).map(|v| v + 100).collect();
-        let cpu = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
         let gpu = filtered
             .execute_cuda(&mut ctx)
             .await?
             .into_host(ctx.execution_ctx())
             .await?
             .into_array();
-        assert_arrays_eq!(gpu, cpu, &mut cpu_ctx);
+        assert_arrays_eq!(gpu, expected, ctx.execution_ctx());
         Ok(())
     }
 

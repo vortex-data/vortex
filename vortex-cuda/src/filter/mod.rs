@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use vortex::array::buffer::BufferHandle;
+use vortex::buffer::BitBuffer;
 use vortex::dtype::half::f16;
 use vortex::dtype::i256;
 use vortex::error::VortexError;
@@ -24,7 +25,6 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
-use vortex::mask::Mask;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
 use vortex_cuda_driver::CudaView;
@@ -45,9 +45,9 @@ use crate::kernel::checked_grid_dim_x;
 const THREADS_PER_BLOCK: u32 = 256;
 const WARPS_PER_BLOCK: u32 = THREADS_PER_BLOCK / 32;
 const ROWS_PER_TILE: usize = THREADS_PER_BLOCK as usize * 32;
-const ROWS_PER_BOUNDED_TILE: usize = 32 * 32;
+const ROWS_PER_WARP_TILE: usize = 32 * 32;
 // The last standalone scatter block reads at most four preceding counts per thread.
-const MAX_BOUNDED_ROWS: usize = FILTER_MAX_BOUNDED_TILES as usize * ROWS_PER_BOUNDED_TILE;
+const MAX_BOUNDED_ROWS: usize = FILTER_MAX_BOUNDED_TILES as usize * ROWS_PER_WARP_TILE;
 
 #[repr(C)]
 struct PackedMask {
@@ -72,13 +72,13 @@ impl PackedMask {
         Ok(bit_offset / 32 * 4..end_byte)
     }
 
-    fn new(data: u64, bytes: usize, bit_offset: usize) -> VortexResult<Self> {
-        Ok(Self {
+    fn new(data: u64, bytes: usize, bit_offset: usize) -> Self {
+        Self {
             data,
             bytes: bytes as u64,
-            shift: u32::try_from(bit_offset % 32)?,
+            shift: (bit_offset % 32) as u32,
             _padding: 0,
-        })
+        }
     }
 }
 
@@ -89,19 +89,23 @@ pub(crate) struct FilterOffsets {
     levels: u64,
 }
 
+const _: () = {
+    assert!(size_of::<PackedMask>() == 24);
+    assert!(size_of::<FilterOffsets>() == 32);
+};
+
 impl FilterOffsets {
     /// Prepare counts or prefixes for warp-sized decode tiles. The decode launch tracks
     /// reads of the mask and scratch with the other plan buffers.
     pub(crate) fn upload(
-        mask: Mask,
+        mask: &BitBuffer,
         device_buffers: &mut Vec<BufferHandle>,
         ctx: &mut CudaExecutionCtx,
     ) -> VortexResult<Self> {
-        let (offset, len, flags) = mask.into_bit_buffer().into_inner();
-        let window = PackedMask::window(flags.len(), offset, len)?;
-        let bytes = window.len();
-        let flags = ctx.copy_to_device(&flags.as_slice()[window])?;
-        let mode = if len > ROWS_PER_BOUNDED_TILE && len <= MAX_BOUNDED_ROWS {
+        let len = mask.len();
+        let window = PackedMask::window(mask.inner().len(), mask.offset(), len)?;
+        let flags = ctx.copy_to_device(&mask.inner().as_slice()[window])?;
+        let mode = if len > ROWS_PER_WARP_TILE && len <= MAX_BOUNDED_ROWS {
             TileMode::WarpCounts
         } else {
             TileMode::WarpScan
@@ -112,12 +116,12 @@ impl FilterOffsets {
         let mut guards = CudaReadGuards::with_capacity(2);
         let data = guards.track_read(&flags, &stream)?;
         let offsets = Self {
-            mask: PackedMask::new(data, bytes, offset)?,
+            mask: PackedMask::new(data, flags.len(), mask.offset()),
             levels: tiles.track_scratch(&mut scratch, &stream, &mut guards)?,
         };
         // SAFETY: The mask window and scratch cover these tiles. The guards order both
         // buffers on this stream until all count and scan launches have been enqueued.
-        let result = unsafe { tiles.launch_prefixes(ctx, len, &offsets) };
+        let result = unsafe { tiles.launch_prefixes(ctx, &offsets) };
         guards.finish_after(result, "packed filter prefixes")?;
         device_buffers.push(flags);
         if let Some(levels) = scratch.levels {
@@ -147,7 +151,6 @@ impl FilterElement for i256 {}
 
 /// The shape of a stable packed-mask filter for a fixed input length and record width.
 pub struct FilterPlan {
-    len: usize,
     record_width: usize,
     tiles: FilterTiles,
     scatter_kernel: &'static str,
@@ -164,6 +167,7 @@ enum TileMode {
 }
 
 struct FilterTiles {
+    len: usize,
     mode: TileMode,
     num_tiles: u32,
     scratch_entries: usize,
@@ -181,12 +185,15 @@ impl FilterPlan {
     /// rereading earlier counts is cheap; other multi-tile plans reserve space for each scan level.
     pub fn new<T: FilterElement>(len: usize) -> VortexResult<Self> {
         let record_width = size_of::<T>();
-        let reread_tile_counts =
-            record_width == 4 && len > ROWS_PER_TILE && len <= MAX_BOUNDED_ROWS;
+        let mode = if record_width == 4 && len > ROWS_PER_TILE && len <= MAX_BOUNDED_ROWS {
+            TileMode::WarpCounts
+        } else {
+            TileMode::BlockScan
+        };
         let scatter_kernel = match record_width {
             1 => "scatter_1",
             2 => "scatter_2",
-            4 if reread_tile_counts => "bounded_scatter_4",
+            4 if mode == TileMode::WarpCounts => "bounded_scatter_4",
             4 if len > ROWS_PER_TILE => "hierarchical_scatter_4",
             4 => "scatter_4",
             8 => "scatter_8",
@@ -194,13 +201,7 @@ impl FilterPlan {
             32 => "scatter_32",
             _ => vortex_bail!("Unsupported packed filter record width: {record_width}"),
         };
-        let mode = if reread_tile_counts {
-            TileMode::WarpCounts
-        } else {
-            TileMode::BlockScan
-        };
         Ok(Self {
-            len,
             record_width,
             tiles: FilterTiles::new(len, mode)?,
             scatter_kernel,
@@ -240,9 +241,9 @@ impl FilterPlan {
         scratch: &mut FilterScratch,
     ) -> VortexResult<()> {
         vortex_ensure_eq!(self.record_width, size_of::<T>());
-        vortex_ensure_eq!(input.len(), self.len);
-        let window = PackedMask::window(mask.len(), bit_offset, self.len)?;
-        if self.len == 0 {
+        vortex_ensure_eq!(input.len(), self.tiles.len);
+        let window = PackedMask::window(mask.len(), bit_offset, self.tiles.len)?;
+        if self.tiles.len == 0 {
             return Ok(());
         }
 
@@ -272,7 +273,7 @@ impl FilterPlan {
             .map_err(VortexError::external)?;
         guards.push(guard);
         let offsets = FilterOffsets {
-            mask: PackedMask::new(data, window.len(), bit_offset)?,
+            mask: PackedMask::new(data, window.len(), bit_offset),
             levels,
         };
         // SAFETY: The checked views cover the plan, and the caller guarantees output capacity.
@@ -300,13 +301,13 @@ impl FilterPlan {
         output: &mut CudaSlice<T>,
     ) -> VortexResult<()> {
         // SAFETY: The caller guarantees the mask and scratch are valid for these tiles.
-        unsafe { self.tiles.launch_prefixes(ctx, self.len, offsets)? };
-        let len = self.len as u64;
+        unsafe { self.tiles.launch_prefixes(ctx, offsets)? };
+        let len = self.tiles.len as u64;
         let scatter = ctx.load_function_with_suffixes("packed_filter", &[self.scatter_kernel])?;
         ctx.launch_kernel_config(
             &scatter,
             tile_launch_config(self.tiles.num_tiles),
-            self.len,
+            self.tiles.len,
             |args| {
                 args.arg(&offsets.mask)
                     .arg(&len)
@@ -322,21 +323,16 @@ impl FilterTiles {
     fn new(len: usize, mode: TileMode) -> VortexResult<Self> {
         let rows_per_tile = match mode {
             TileMode::BlockScan => ROWS_PER_TILE,
-            TileMode::WarpCounts | TileMode::WarpScan => ROWS_PER_BOUNDED_TILE,
+            TileMode::WarpCounts | TileMode::WarpScan => ROWS_PER_WARP_TILE,
         };
         let num_tiles = checked_grid_dim_x(len.div_ceil(rows_per_tile))?;
         let scratch_entries = if mode == TileMode::WarpCounts {
             num_tiles as usize
         } else {
-            let mut entries = 0;
-            let mut level_len = num_tiles;
-            while level_len > 1 {
-                entries += level_len as usize;
-                level_len = level_len.div_ceil(THREADS_PER_BLOCK);
-            }
-            entries
+            scan_levels(num_tiles).map(|(len, _)| len as usize).sum()
         };
         Ok(Self {
+            len,
             mode,
             num_tiles,
             scratch_entries,
@@ -381,47 +377,54 @@ impl FilterTiles {
     ///
     /// # Safety
     ///
-    /// `rows` must match this plan. `offsets` must reference its initialized mask window
-    /// and disjoint, writable scratch, with stream guards covering every launch.
+    /// `offsets` must reference this plan's initialized mask window and disjoint, writable
+    /// scratch, with stream guards covering every launch.
     unsafe fn launch_prefixes(
         &self,
         ctx: &mut CudaExecutionCtx,
-        rows: usize,
         offsets: &FilterOffsets,
     ) -> VortexResult<()> {
-        let len = rows as u64;
-        if self.num_tiles > 1 {
-            let (count_kernel, num_blocks) = match self.mode {
-                TileMode::BlockScan => ("count", self.num_tiles),
-                TileMode::WarpCounts | TileMode::WarpScan => {
-                    ("bounded_count", self.num_tiles.div_ceil(WARPS_PER_BLOCK))
-                }
-            };
-            let count = ctx.load_function_with_suffixes("packed_filter", &[count_kernel])?;
-            ctx.launch_kernel_config(&count, tile_launch_config(num_blocks), rows, |args| {
-                args.arg(&offsets.mask).arg(&len).arg(&offsets.levels);
-            })?;
-            if self.mode != TileMode::WarpCounts {
-                let scan = ctx.load_function_with_suffixes("packed_filter", &["scan"])?;
-                let mut level_start = 0u64;
-                let mut level_len = self.num_tiles;
-                while level_len > 1 {
-                    let num_groups = level_len.div_ceil(THREADS_PER_BLOCK);
-                    ctx.launch_kernel_config(
-                        &scan,
-                        tile_launch_config(num_groups),
-                        level_len as usize,
-                        |args| {
-                            args.arg(&offsets.levels).arg(&level_start).arg(&level_len);
-                        },
-                    )?;
-                    level_start += u64::from(level_len);
-                    level_len = num_groups;
-                }
+        if self.num_tiles <= 1 {
+            return Ok(());
+        }
+        let len = self.len as u64;
+        let (count_kernel, num_blocks) = match self.mode {
+            TileMode::BlockScan => ("count", self.num_tiles),
+            TileMode::WarpCounts | TileMode::WarpScan => {
+                ("bounded_count", self.num_tiles.div_ceil(WARPS_PER_BLOCK))
             }
+        };
+        let count = ctx.load_function_with_suffixes("packed_filter", &[count_kernel])?;
+        ctx.launch_kernel_config(&count, tile_launch_config(num_blocks), self.len, |args| {
+            args.arg(&offsets.mask).arg(&len).arg(&offsets.levels);
+        })?;
+        if self.mode == TileMode::WarpCounts {
+            return Ok(());
+        }
+
+        let scan = ctx.load_function_with_suffixes("packed_filter", &["scan"])?;
+        let mut start = 0u64;
+        for (len, groups) in scan_levels(self.num_tiles) {
+            ctx.launch_kernel_config(&scan, tile_launch_config(groups), len as usize, |args| {
+                args.arg(&offsets.levels).arg(&start).arg(&len);
+            })?;
+            start += u64::from(len);
         }
         Ok(())
     }
+}
+
+/// Each scan level needs one scratch entry per input and one block per group.
+/// The final single group has no parent level to allocate or launch.
+fn scan_levels(mut len: u32) -> impl Iterator<Item = (u32, u32)> {
+    std::iter::from_fn(move || {
+        if len <= 1 {
+            return None;
+        }
+        let inputs = len;
+        len = inputs.div_ceil(THREADS_PER_BLOCK);
+        Some((inputs, len))
+    })
 }
 
 /// Configures a one-dimensional grid of 256-thread blocks for the packed filter kernels.
@@ -789,7 +792,7 @@ mod tests {
             ),
             (
                 enqueue(&plan, input.slice(..len - 1), full, &mut scratch),
-                "self.len",
+                "input.len()",
             ),
             (enqueue(&plan, input, full, &mut tiny), "scratch"),
             (enqueue(&plan, pairs(1), full, &mut scratch), "alignment"),

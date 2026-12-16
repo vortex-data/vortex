@@ -47,8 +47,6 @@ use crate::CudaReadGuards;
 use crate::executor::CudaExecutionCtx;
 use crate::filter::FilterOffsets;
 
-#[cfg(test)]
-mod filter_tests;
 pub(crate) mod plan_builder;
 pub use plan_builder::DispatchPlan;
 pub use plan_builder::FusedPlan;
@@ -157,31 +155,27 @@ pub fn dispatch_kernel(
     len: usize,
     shared_mem_bytes: u32,
 ) -> VortexResult<(CudaFunction, u32)> {
-    let input_len = match plan.kernel {
+    let (input_len, suffix) = match plan.kernel {
+        DispatchKernel::SingleRange => (len, None),
+        DispatchKernel::LoopRanges => (len, Some("loop_ranges")),
+        DispatchKernel::Delta => (len, Some("delta")),
         DispatchKernel::Filter {
             input_len,
             output_len,
-            ..
+            delta,
         } => {
             vortex_ensure!(
                 len == output_len,
                 "Filter output length must be {output_len}"
             );
-            input_len
+            (input_len, Some(if delta { "filter_delta" } else { "filter" }))
         }
-        _ => len,
     };
     let ranges = u32::try_from(input_len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;
     let ptype = ptype.to_string();
-    let suffix = match plan.kernel {
-        DispatchKernel::SingleRange => {
-            let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?;
-            return Ok((function, ranges));
-        }
-        DispatchKernel::LoopRanges => "loop_ranges",
-        DispatchKernel::Delta => "delta",
-        DispatchKernel::Filter { delta: false, .. } => "filter",
-        DispatchKernel::Filter { delta: true, .. } => "filter_delta",
+    let Some(suffix) = suffix else {
+        let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype])?;
+        return Ok((function, ranges));
     };
     let function = ctx.load_function_with_suffixes("dynamic_dispatch", &[&ptype, suffix])?;
 
@@ -235,12 +229,11 @@ struct PlanPacker {
 impl PlanPacker {
     /// Bytes before the first stage, shared by the planner's limit check and the packer.
     fn header_bytes(filtered: bool) -> usize {
-        size_of::<PlanHeader>()
-            + if filtered {
-                size_of::<FilterOffsets>()
-            } else {
-                0
-            }
+        let mut bytes = size_of::<PlanHeader>();
+        if filtered {
+            bytes += size_of::<FilterOffsets>();
+        }
+        bytes
     }
 
     /// Reserves a kernel parameter for stages given in execution order by their packed bytes.
@@ -489,6 +482,7 @@ impl ScalarOp {
 }
 
 impl MaterializedPlan {
+    /// Decode `len` output rows. For a filtered plan this is the selected count, not the input length.
     pub fn execute(self, len: usize, ctx: &mut CudaExecutionCtx) -> VortexResult<Canonical> {
         let output_ptype = self.dispatch_plan.output_ptype();
 
@@ -630,11 +624,9 @@ mod tests {
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::error::vortex_bail;
-    use vortex::mask::Mask;
     use vortex::session::VortexSession;
     use vortex_array::ExecutionCtx;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::FilterArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::patches::Patches;
     use vortex_cuda_driver::LaunchConfig;
@@ -648,6 +640,8 @@ mod tests {
     use crate::executor::CudaDispatchMode;
     use crate::hybrid_dispatch::try_gpu_dispatch;
     use crate::session::CudaSession;
+
+    mod filter;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -2917,81 +2911,6 @@ mod tests {
         let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
         let gpu = decode_fused(&dict).await?;
         assert_arrays_eq!(gpu, dict, &mut cpu_ctx);
-        Ok(())
-    }
-
-    /// Force a single resident block to reuse its word ranks across disjoint ranges.
-    #[crate::test]
-    async fn test_filter_grid_stride() -> VortexResult<()> {
-        let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?;
-        let rows = 0..8197u32;
-        let keep = |row: u32| !(2048..4096).contains(&row) && row.is_multiple_of(3);
-        let mask = Mask::from_iter(rows.clone().map(keep));
-        let expected = PrimitiveArray::from_iter(rows.clone().filter(|&row| keep(row)));
-        let filter = PrimitiveArray::from_iter(rows).into_array().filter(mask)?;
-        let plan = dispatch_plan(&filter, &mut ctx).await?;
-        let (function, _) = dispatch_kernel(
-            &ctx,
-            PType::U32,
-            &plan.dispatch_plan,
-            filter.len(),
-            plan.shared_mem_bytes,
-        )?;
-        let actual = run_dynamic_dispatch_plan_with_grid(
-            &ctx,
-            &function,
-            filter.len(),
-            &plan.dispatch_plan,
-            plan.shared_mem_bytes,
-            1,
-        )?;
-        assert_arrays_eq!(
-            PrimitiveArray::from_iter(actual),
-            expected,
-            ctx.execution_ctx()
-        );
-        Ok(())
-    }
-
-    /// Fused filtering must preserve nulls at the selected positions.
-    #[rstest]
-    #[case::primitive(false)]
-    #[case::for_bitpacked(true)]
-    #[crate::test]
-    async fn test_nullable_fused_filter(#[case] compressed: bool) -> VortexResult<()> {
-        let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?
-            .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
-
-        let len = 2048usize;
-        let values: Vec<Option<u32>> = (0..len)
-            .map(|i| {
-                if i % 7 == 0 {
-                    None
-                } else {
-                    Some((i % 64) as u32)
-                }
-            })
-            .collect();
-        let prim = PrimitiveArray::from_option_iter(values.iter().copied());
-
-        // Keep every other element.
-        let mask = Mask::from_iter((0..len).map(|i| i % 2 == 0));
-        let child = if compressed {
-            let bp = BitPacked::encode(&prim.into_array(), 6, &mut cpu_ctx)?;
-            FoR::try_new(bp.into_array(), 0u32.into())?.into_array()
-        } else {
-            prim.into_array()
-        };
-        let filter_array = FilterArray::try_new(child, mask)?.into_array();
-        let gpu = try_gpu_dispatch(&filter_array, &mut cuda_ctx)
-            .await?
-            .into_host(cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        let expected = PrimitiveArray::from_option_iter(values.into_iter().step_by(2));
-        assert_arrays_eq!(gpu, expected, &mut cpu_ctx);
         Ok(())
     }
 

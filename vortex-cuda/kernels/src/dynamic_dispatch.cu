@@ -147,6 +147,24 @@ __device__ inline uint64_t wrap_to_ptype(uint64_t value, enum PTypeTag ptype) {
 struct FilterOffsets {
     packed_filter::Mask mask;
     const uint64_t *levels;
+
+    /// One warp cooperates on each tile. The planner limits filtered inputs to UINT32_MAX rows.
+    __device__ uint32_t tile_start(unsigned tile, unsigned num_tiles) const {
+        if (num_tiles == 1 || tile >= num_tiles) {
+            // Single tiles need no scratch; the last block may have an inactive second warp.
+            return 0;
+        }
+        if (num_tiles > FILTER_MAX_BOUNDED_TILES) {
+            return static_cast<uint32_t>(packed_filter::tile_output_start(levels, tile, num_tiles));
+        }
+
+        // For short inputs summing earlier counts avoids a separate scan launch.
+        unsigned sum = 0;
+        for (unsigned i = threadIdx.x % warp_scan::WARP; i < tile; i += warp_scan::WARP) {
+            sum += static_cast<uint32_t>(levels[i]);
+        }
+        return __shfl_sync(warp_scan::FULL_MASK, warp_scan::sum_warp_lanes(sum), 0);
+    }
 };
 static_assert(sizeof(FilterOffsets) == 32);
 
@@ -161,26 +179,16 @@ static_assert(BLOCK_SIZE * 32 == ELEMENTS_PER_BLOCK);
 
 __device__ inline bool
 prepare_filter(const FilterOffsets &filter, FilterWord *words, uint64_t start, uint64_t len) {
-    constexpr unsigned tile_rows = packed_filter::BOUNDED_TILE_ROWS;
+    constexpr unsigned tile_rows = packed_filter::WARP_TILE_ROWS;
     const uint64_t row = start + threadIdx.x * 32;
     const unsigned tile = row / tile_rows;
     const unsigned num_tiles = (len + tile_rows - 1) / tile_rows;
-    uint32_t base = 0;
-    if (num_tiles > 1 && num_tiles <= FILTER_MAX_BOUNDED_TILES) {
-        // Sum earlier counts across the warp to avoid separate scan launches on short inputs.
-        unsigned sum = 0;
-        for (unsigned i = threadIdx.x % warp_scan::WARP; i < tile; i += warp_scan::WARP) {
-            sum += static_cast<uint32_t>(filter.levels[i]);
-        }
-        base = __shfl_sync(warp_scan::FULL_MASK, warp_scan::sum_warp_lanes(sum), 0);
-    } else if (tile < num_tiles) {
-        // The last block may have an entirely inactive second warp with no prefix entry.
-        base = packed_filter::tile_output_start(filter.levels, tile, num_tiles);
-    }
+    const uint32_t base = filter.tile_start(tile, num_tiles);
     const uint32_t bits = filter.mask.selection_word(row, len);
     const unsigned count = __popc(bits);
     const unsigned before = warp_scan::inclusive_scan_warp<warp_scan::WARP>(count) - count;
     words[threadIdx.x] = {bits, base + before};
+    // Publish both warps' ranks and skip the range only if the entire block is empty.
     return __syncthreads_or(bits != 0);
 }
 
@@ -975,12 +983,14 @@ __device__ void execute_input_stage(const Stage &stage,
 // Kernel entry
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// How each thread block traverses output ranges of `ELEMENTS_PER_BLOCK` elements.
+/// How each thread block traverses ranges of `ELEMENTS_PER_BLOCK` input rows.
 enum class LoopMode {
     /// Each block processes one range (`blockIdx.x * ELEMENTS_PER_BLOCK`).
     SingleRange,
     /// Each block grid-stride loops across ranges, amortizing input-stage decodes into smem.
     LoopRanges,
+    /// Grid-stride over input ranges, skipping empty ones and compacting selected rows.
+    Filtered,
 };
 
 /// Kernel entry point. Parses the packed plan, runs all input stages to
@@ -989,18 +999,16 @@ enum class LoopMode {
 /// `LOOP_MODE` and `DELTA_MODE` are separate kernel instantiations because
 /// their extra control flow increases register spills on plans that don't
 /// need them.
-template <typename T, LoopMode LOOP_MODE, DeltaMode DELTA_MODE, StoreMode MODE = StoreMode::Streaming>
+template <typename T, LoopMode LOOP_MODE, DeltaMode DELTA_MODE>
 __device__ void
 dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__restrict packed_plan) {
     extern __shared__ char smem[];
 
+    constexpr bool filtered = LOOP_MODE == LoopMode::Filtered;
     const auto *hdr = reinterpret_cast<const struct PlanHeader *>(packed_plan);
-    const uint8_t *cursor = packed_plan + sizeof(struct PlanHeader);
+    const uint8_t *params = packed_plan + sizeof(struct PlanHeader);
+    const uint8_t *cursor = params + (filtered ? sizeof(FilterOffsets) : 0);
     const uint8_t last = hdr->num_stages - 1;
-    const auto *filter = reinterpret_cast<const FilterOffsets *>(cursor);
-    if constexpr (MODE == StoreMode::Filtered) {
-        cursor += sizeof(FilterOffsets);
-    }
 
     // Input stages with `ScalarOp::DELTA` borrow the output stage's scratch tile, which is free
     // until all input stages finish.
@@ -1017,37 +1025,34 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
         execute_input_stage<T, DELTA_MODE>(parse_stage(cursor), smem, scratch_byte_offset);
     }
 
-    Stage output_stage = parse_stage(cursor);
-    if constexpr (MODE == StoreMode::Filtered) {
-        // The launch length is the compacted size, not the number of rows to decode.
-        array_len = output_stage.len;
-    }
-    auto run_range = [&](uint64_t block_start) {
-        const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, array_len);
+    const Stage output_stage = parse_stage(cursor);
+    // Filtered launches pass the compacted length, but ranges span the input.
+    const uint64_t input_len = filtered ? output_stage.len : array_len;
+    auto run_range = [&](uint64_t block_start, auto dst) {
+        const uint64_t block_end = min(block_start + ELEMENTS_PER_BLOCK, input_len);
         const uint32_t block_len = static_cast<uint32_t>(block_end - block_start);
-        StageOutput<T, MODE> dst {output};
-        if constexpr (MODE == StoreMode::Filtered) {
-            __shared__ FilterWord words[BLOCK_SIZE];
-            if (!prepare_filter(*filter, words, block_start, array_len)) {
-                return;
-            }
-            dst.words = words;
-        }
         execute_output_stage<T, DELTA_MODE>(dst, output_stage, smem, block_start, block_len);
-        if constexpr (MODE == StoreMode::Filtered) {
-            __syncthreads(); // All patch and store lookups must finish before reusing words.
-        }
     };
 
+    const uint64_t first = static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK;
+    const StageOutput<T, StoreMode::Streaming> streaming {output};
     if constexpr (LOOP_MODE == LoopMode::SingleRange) {
-        run_range(static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK);
-    } else {
-        const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * ELEMENTS_PER_BLOCK;
-        // The loop bounds are uniform across the block, so every thread reaches the same barriers.
-        for (uint64_t block_start = static_cast<uint64_t>(blockIdx.x) * ELEMENTS_PER_BLOCK;
-             block_start < array_len;
-             block_start += grid_stride) {
-            run_range(block_start);
+        run_range(first, streaming);
+        return;
+    }
+
+    const uint64_t grid_stride = static_cast<uint64_t>(gridDim.x) * ELEMENTS_PER_BLOCK;
+    for (uint64_t start = first; start < input_len; start += grid_stride) {
+        if constexpr (filtered) {
+            const auto *filter = reinterpret_cast<const FilterOffsets *>(params);
+            __shared__ FilterWord words[BLOCK_SIZE];
+            if (!prepare_filter(*filter, words, start, input_len)) {
+                continue;
+            }
+            run_range(start, StageOutput<T, StoreMode::Filtered> {output, words});
+            __syncthreads(); // Finish all stores and patches before reusing words.
+        } else {
+            run_range(start, streaming);
         }
     }
 }
@@ -1082,17 +1087,13 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
         dynamic_dispatch_##suffix##_filter(Type *__restrict output,                                          \
                                            uint64_t array_len,                                               \
                                            const __grid_constant__ struct DispatchPlanParam plan) {          \
-        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Disabled, StoreMode::Filtered>(output,       \
-                                                                                               array_len,    \
-                                                                                               plan.bytes);  \
+        dynamic_dispatch<Type, LoopMode::Filtered, DeltaMode::Disabled>(output, array_len, plan.bytes);      \
     }                                                                                                        \
     extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 16)                                             \
         dynamic_dispatch_##suffix##_filter_delta(Type *__restrict output,                                    \
                                                  uint64_t array_len,                                         \
                                                  const __grid_constant__ struct DispatchPlanParam plan) {    \
-        dynamic_dispatch<Type, LoopMode::LoopRanges, DeltaMode::Enabled, StoreMode::Filtered>(output,        \
-                                                                                              array_len,     \
-                                                                                              plan.bytes);   \
+        dynamic_dispatch<Type, LoopMode::Filtered, DeltaMode::Enabled>(output, array_len, plan.bytes);       \
     }
 
 FOR_EACH_UNSIGNED_INT(GENERATE_KERNEL)

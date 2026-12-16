@@ -10,15 +10,9 @@
 
 namespace packed_filter {
 
-using warp_scan::FULL_MASK;
-using warp_scan::inclusive_scan_warp;
-using warp_scan::sum_warp_lanes;
-using warp_scan::WARP;
-
+// Both standalone scatter and fused decode consume the same mask and prefix hierarchy.
 constexpr unsigned THREADS = 256;
-constexpr unsigned WARPS = THREADS / WARP;
-constexpr unsigned TILE_ROWS = THREADS * 32;      // One packed word per thread.
-constexpr unsigned BOUNDED_TILE_ROWS = WARP * 32; // One packed word per lane of the counting warp.
+constexpr unsigned WARP_TILE_ROWS = warp_scan::WARP * 32; // One packed word per lane.
 
 // Passed by value; the field layout must match `PackedMask` in `src/filter/mod.rs`.
 struct Mask {

@@ -11,6 +11,14 @@
 
 namespace packed_filter {
 
+using warp_scan::FULL_MASK;
+using warp_scan::inclusive_scan_warp;
+using warp_scan::sum_warp_lanes;
+using warp_scan::WARP;
+
+constexpr unsigned WARPS = THREADS / WARP;
+constexpr unsigned TILE_ROWS = THREADS * 32; // One packed word per thread.
+
 /// Returns the inclusive sum through this thread in a 256-thread block.
 ///
 /// All threads participate and `warp_totals` has one shared slot per warp. Each warp scans
@@ -219,7 +227,7 @@ extern "C" __global__ void packed_filter_count(Mask mask, uint64_t n, uint64_t *
 extern "C" __global__ void packed_filter_bounded_count(Mask mask, uint64_t n, uint64_t *counts) {
     const unsigned lane = threadIdx.x % WARP;
     const unsigned tile = blockIdx.x * WARPS + threadIdx.x / WARP;
-    const uint64_t first = uint64_t {tile} * BOUNDED_TILE_ROWS;
+    const uint64_t first = uint64_t {tile} * WARP_TILE_ROWS;
     if (first < n) {
         const unsigned total = sum_warp_lanes(__popc(mask.selection_word(first + lane * 32, n)));
         if (lane == 0) {
@@ -243,7 +251,7 @@ extern "C" __global__ void packed_filter_bounded_scatter_4(Mask mask,
     const unsigned t = threadIdx.x;
     const unsigned lane = t % WARP;
     const unsigned warp = t / WARP;
-    const uint64_t first = uint64_t {blockIdx.x} * BOUNDED_TILE_ROWS;
+    const uint64_t first = uint64_t {blockIdx.x} * WARP_TILE_ROWS;
 
     uint64_t sum = 0;
     for (unsigned i = t; i < blockIdx.x; i += THREADS) {

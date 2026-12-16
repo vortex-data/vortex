@@ -3,80 +3,50 @@
 
 //! Root filters fused with primitive-output CUDA decode plans.
 
-use rstest::rstest;
-use vortex::array::ArrayRef;
-use vortex::array::IntoArray;
-use vortex::array::VortexSessionExecute;
-use vortex::array::arrays::DictArray;
-use vortex::array::arrays::FilterArray;
 use vortex::array::arrays::Primitive;
-use vortex::array::arrays::PrimitiveArray;
-use vortex::array::assert_arrays_eq;
-use vortex::encodings::alp::ALPArrayExt;
-use vortex::encodings::alp::ALPRDArrayExt;
-use vortex::encodings::alp::Exponents;
-use vortex::encodings::alp::RDEncoder;
-use vortex::encodings::alp::RDEncoderExt;
-use vortex::encodings::alp::alp_encode;
-use vortex::encodings::fastlanes::BitPacked;
-use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::encodings::fastlanes::Delta;
-use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
 use vortex::mask::Mask;
-use vortex::session::VortexSession;
 
-use super::DispatchPlan;
-use crate::CanonicalCudaExt;
-use crate::CudaDispatchMode;
-use crate::CudaSession;
-use crate::cuda_session;
-use crate::hybrid_dispatch::try_gpu_dispatch;
+use super::*;
 
 async fn assert_fused_filter(
     child: ArrayRef,
     mask: Mask,
     expected: PrimitiveArray,
 ) -> VortexResult<()> {
-    let compressed = !child.is::<Primitive>();
-    let filter = FilterArray::try_new(child, mask)?.into_array();
-    if compressed {
+    let filter = child.filter(mask)?;
+    if !child.is::<Primitive>() {
         assert!(matches!(
             DispatchPlan::new(&filter, CudaDispatchMode::Auto)?,
             DispatchPlan::Fused(_)
         ));
     }
 
-    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?
-        .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
-    assert!(matches!(
-        DispatchPlan::new(&filter, ctx.dispatch_mode())?,
-        DispatchPlan::Fused(_)
-    ));
-    let actual = try_gpu_dispatch(&filter, &mut ctx)
-        .await?
-        .into_host(ctx.execution_ctx())
-        .await?
-        .into_array();
-    assert_arrays_eq!(actual, expected, ctx.execution_ctx());
+    let actual = decode_fused(&filter).await?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
 #[rstest]
-#[case::bounded(1024 * 1024 + 37, false)]
-#[case::hierarchical_delta(1025 * 1024 + 37, true)]
+#[case::bounded(1024, false)]
+#[case::hierarchical_delta(1026, true)]
 #[crate::test]
-async fn test_filter_order_across_tiles(#[case] len: u32, #[case] delta: bool) -> VortexResult<()> {
-    // Straddle the 1,025-tile count/scan cutoff, skipping individual tiles and whole ranges.
-    let keep = |row: u32| match (row / 1024) % 8 {
-        0 | 4 | 5 => false,
+async fn test_filter_order_across_tiles(
+    #[case] full_tiles: u32,
+    #[case] delta: bool,
+) -> VortexResult<()> {
+    // Straddle the 1,025-tile cutoff. An even number of full tiles leaves the last
+    // block with a partial first warp and no prefix entry for the second.
+    const TILE_ROWS: u32 = 1024;
+    let len = full_tiles * TILE_ROWS + 37;
+    let keep = |row: u32| match (row / TILE_ROWS) % 8 {
+        3..=5 => false,
         1 => true,
         _ => row % 5 < 2,
     };
     let input = PrimitiveArray::from_iter(0..len);
     let child = if delta {
-        let mut ctx = VortexSession::empty().create_execution_ctx();
-        Delta::try_from_primitive_array(&input, &mut ctx)?.into_array()
+        Delta::try_from_primitive_array(&input, &mut SESSION.create_execution_ctx())?.into_array()
     } else {
         input.into_array()
     };
@@ -85,9 +55,69 @@ async fn test_filter_order_across_tiles(#[case] len: u32, #[case] delta: bool) -
     assert_fused_filter(child, mask, expected).await
 }
 
+/// One resident block must resume after an empty range without reusing stale word ranks.
+#[crate::test]
+async fn test_filter_grid_stride() -> VortexResult<()> {
+    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+    let rows = 0..8197u32;
+    let keep = |row: u32| !(2048..4096).contains(&row) && row.is_multiple_of(3);
+    let mask = Mask::from_iter(rows.clone().map(keep));
+    let expected = PrimitiveArray::from_iter(rows.clone().filter(|&row| keep(row)));
+    let filter = PrimitiveArray::from_iter(rows).into_array().filter(mask)?;
+    let plan = dispatch_plan(&filter, &mut ctx).await?;
+    let (function, _) = dispatch_kernel(
+        &ctx,
+        PType::U32,
+        &plan.dispatch_plan,
+        filter.len(),
+        plan.shared_mem_bytes,
+    )?;
+    let actual = run_dynamic_dispatch_plan_with_grid(
+        &ctx,
+        &function,
+        filter.len(),
+        &plan.dispatch_plan,
+        plan.shared_mem_bytes,
+        1,
+    )?;
+    assert_arrays_eq!(
+        PrimitiveArray::from_iter(actual),
+        expected,
+        ctx.execution_ctx()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::primitive(false)]
+#[case::for_bitpacked(true)]
+#[crate::test]
+async fn test_nullable_fused_filter(#[case] compressed: bool) -> VortexResult<()> {
+    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?
+        .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
+    let values = (0..2048u32).map(|i| (i % 7 != 0).then_some(i % 64));
+    let prim = PrimitiveArray::from_option_iter(values.clone());
+    let mask = Mask::from_iter((0..prim.len()).map(|i| i % 2 == 0));
+    let child = if compressed {
+        let bp = BitPacked::encode(&prim.into_array(), 6, ctx.execution_ctx())?;
+        FoR::try_new(bp.into_array(), 0u32.into())?.into_array()
+    } else {
+        prim.into_array()
+    };
+    let filter = child.filter(mask)?;
+    let gpu = try_gpu_dispatch(&filter, &mut ctx)
+        .await?
+        .into_host(ctx.execution_ctx())
+        .await?
+        .into_array();
+    let expected = PrimitiveArray::from_option_iter(values.step_by(2));
+    assert_arrays_eq!(gpu, expected, ctx.execution_ctx());
+    Ok(())
+}
+
 #[crate::test]
 async fn test_filter_sliced_bitpacked_with_offset_mask() -> VortexResult<()> {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let range = 1041..3502;
     let mut values: Vec<_> = (0..4096u32).map(|i| i % 31).collect();
     values[range.start + 1023] = 1000;
@@ -106,7 +136,7 @@ async fn test_filter_sliced_bitpacked_with_offset_mask() -> VortexResult<()> {
 
 #[crate::test]
 async fn test_filter_alp_patches() -> VortexResult<()> {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     // Zero exponents force every fractional value into the scalar op's patches.
     let mut values: Vec<_> = (0..2050u16).map(f32::from).collect();
     values[31] = 31.25;
