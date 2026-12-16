@@ -4102,7 +4102,7 @@ async fn several_zone_maps_need_the_unstable_edition(#[case] unstable: bool) -> 
 #[case::fine(false)]
 #[case::whole_column(true)]
 #[tokio::test]
-async fn null_variant_zone_slots(#[case] whole_column: bool) -> VortexResult<()> {
+async fn all_null_zone_slots(#[case] whole_column: bool) -> VortexResult<()> {
     let first = First.bind(EmptyOptions);
     let last = Last.bind(EmptyOptions);
     let count = vortex_aggregates::stat_aggregate_fn(Stat::NullCount).expect("null count");
@@ -4117,7 +4117,10 @@ async fn null_variant_zone_slots(#[case] whole_column: bool) -> VortexResult<()>
         FlatLayoutStrategy::default(),
         options,
     );
-    let input = ConstantArray::new(Scalar::null(DType::Variant(Nullability::Nullable)), 3);
+    let input = ConstantArray::new(
+        Scalar::null(DType::Primitive(I32, Nullability::Nullable)),
+        3,
+    );
     let mut buf = ByteBufferMut::empty();
     SESSION
         .write_options()
@@ -4154,39 +4157,32 @@ async fn variant_file_stats_use_zone_partials(
     #[case] legacy: bool,
     #[case] nested: bool,
 ) -> VortexResult<()> {
-    let first = First.bind(EmptyOptions);
-    let last = Last.bind(EmptyOptions);
-    let aggregates = [first.clone(), last.clone()];
-    let mut options = ZonedLayoutOptions::default()
-        .with_default_zone_maps([ZoneMapOptions::new(NonZeroU32::MIN, aggregates.clone())]);
+    let mut options = ZonedLayoutOptions::with_one_default_zone(NonZeroU32::MIN);
     if whole_column {
-        options = options.with_file_stats_aggregates(aggregates);
+        options = options.with_file_stats();
     }
     let strategy = ZonedStrategy::new(
         ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
         FlatLayoutStrategy::default(),
         options,
     );
-    let value = |scalar| {
-        let variant = Scalar::variant(scalar);
-        if nested {
-            Scalar::list(
-                variant.dtype().clone(),
-                vec![variant],
-                Nullability::Nullable,
-            )
-        } else {
-            variant.into_nullable()
-        }
+    let variant = Scalar::variant(Scalar::from(true));
+    let value = if nested {
+        Scalar::list(
+            variant.dtype().clone(),
+            vec![variant],
+            Nullability::Nullable,
+        )
+    } else {
+        variant.into_nullable()
     };
-    let a = value(Scalar::from(true));
-    let b = value(Scalar::from(42i32));
+    let dtype = value.dtype().clone();
     let input = ChunkedArray::try_new(
         vec![
-            ConstantArray::new(a.clone(), 2).into_array(),
-            ConstantArray::new(b.clone(), 1).into_array(),
+            ConstantArray::new(value, 2).into_array(),
+            ConstantArray::new(Scalar::null(dtype.clone()), 1).into_array(),
         ],
-        a.dtype().clone(),
+        dtype,
     )?;
     let mut buf = ByteBufferMut::empty();
     let mut writer = SESSION.write_options().disable_editions();
@@ -4202,13 +4198,12 @@ async fn variant_file_stats_use_zone_partials(
         .expression_stats(&root().bind(file.dtype())?)
         .await?
         .vortex_expect("Variant statistics");
-    assert_eq!(stats.get(&first), Precision::exact(a));
-    assert_eq!(stats.get(&last), Precision::exact(b));
-    if legacy {
-        assert_eq!(
-            stat_value(&stats, Stat::NullCount),
-            Precision::exact(ScalarValue::from(0u64))
-        );
+    assert_eq!(
+        stat_value(&stats, Stat::NullCount),
+        Precision::exact(ScalarValue::from(1u64))
+    );
+    if !legacy {
+        assert_eq!(stats.iter().count(), 1);
     }
     Ok(())
 }

@@ -343,8 +343,7 @@ impl VortexFile {
             if !is_variant_stats_leaf(stats_dtype) {
                 return Ok(Some(aggs.clone()));
             }
-            // A Variant or list of Variants can have NullCount in the footer
-            // and First or Last in zone maps. Preserve both sources.
+            // A custom Variant footer can omit the null count stored in the zone map.
             footer = aggs.clone();
         }
         let zones = eval_plan_expression_stats(

@@ -41,26 +41,21 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
-use vortex_array::scalar::Scalar;
-use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 
-use crate::layouts::variant::contains_variant;
-use crate::layouts::zoned::schema::aggregate_state_dtype;
+use crate::layouts::zoned::schema::zone_map_state_dtype;
 
 /// Builds a zone table from chunks that need not align with zone boundaries.
 ///
@@ -89,9 +84,9 @@ struct ZonePiece {
     accumulators: Vec<AccumulatorRef>,
 }
 
-/// Nonempty batches with the same aggregate columns in field order.
+/// A zone table and the aggregates in field order.
 pub(crate) struct FinishedZoneTable {
-    pub(crate) batches: Vec<ArrayRef>,
+    pub(crate) array: StructArray,
     pub(crate) aggregate_fns: Arc<[AggregateFnRef]>,
 }
 
@@ -99,14 +94,8 @@ pub(crate) struct FinishedZoneTable {
 struct ZoneTable {
     /// The closed zones, with one builder for each aggregate.
     builders: Vec<Box<dyn ArrayBuilder>>,
-    /// Every batch has one column per selected aggregate, even for all-null partials.
+    /// One column per selected aggregate, even for all-null partials.
     names: FieldNames,
-    batches: Vec<ArrayRef>,
-    /// Reuse the row of partials when checking whether the next zone fits.
-    row: Vec<Scalar>,
-    /// Estimated buffer slots used by the current batch, or None when the table
-    /// has no Variant values or the layout cannot split the table into chunks.
-    variant_slots: Option<usize>,
     /// The zone that is still receiving rows, with one accumulator for each aggregate.
     open: Vec<AccumulatorRef>,
     /// Total rows merged. The open zone holds the last `rows_merged % zone_len` rows.
@@ -119,7 +108,6 @@ impl AggregateStatsAccumulator {
         dtype: &DType,
         zone_len: NonZeroUsize,
         mut aggregate_fns: Arc<[AggregateFnRef]>,
-        allow_chunked: bool,
     ) -> VortexResult<Self> {
         // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
         // derive both the builders and accumulators from the nullable dtype; nullable accumulators
@@ -135,7 +123,7 @@ impl AggregateStatsAccumulator {
         let builders = aggregate_fns
             .iter()
             .map(|aggregate_fn| {
-                let Some(partial_dtype) = aggregate_state_dtype(&acc_dtype, aggregate_fn) else {
+                let Some(partial_dtype) = zone_map_state_dtype(&acc_dtype, aggregate_fn) else {
                     vortex_bail!(
                         "Aggregate {} has no zone map state for a column of dtype {}",
                         aggregate_fn.id(),
@@ -155,7 +143,6 @@ impl AggregateStatsAccumulator {
             })
             .collect::<VortexResult<Vec<_>>>()?;
 
-        let chunked = allow_chunked && builders.iter().any(|b| contains_variant(b.dtype()));
         let open = empty_accumulators(&aggregate_fns, &acc_dtype)?;
 
         Ok(Self {
@@ -164,9 +151,6 @@ impl AggregateStatsAccumulator {
             aggregate_fns,
             table: Arc::new(Mutex::new(ZoneTable {
                 names,
-                batches: Vec::new(),
-                row: Vec::with_capacity(builders.len()),
-                variant_slots: chunked.then_some(0),
                 builders,
                 open,
                 rows_merged: 0,
@@ -303,12 +287,14 @@ impl AggregateStatsAccumulator {
         if !table.rows_merged.is_multiple_of(self.zone_len.get()) {
             table.close_zone()?;
         }
-        table.finish_batch()?;
-        if table.batches.is_empty() {
+        if table.rows_merged == 0 {
             return Ok(None);
         }
+        let len = table.rows_merged.div_ceil(self.zone_len.get());
+        let names = table.names.clone();
+        let fields = table.builders.iter_mut().map(|builder| builder.finish());
         Ok(Some(FinishedZoneTable {
-            batches: std::mem::take(&mut table.batches),
+            array: StructArray::try_new(names, fields, len, Validity::NonNullable)?,
             aggregate_fns: Arc::clone(&self.aggregate_fns),
         }))
     }
@@ -333,74 +319,10 @@ impl ZoneTable {
 
     /// Appends the open zone to the builders, which leaves the open accumulators empty.
     fn close_zone(&mut self) -> VortexResult<()> {
-        const BATCH_LIMIT: usize = u16::MAX as usize / 2;
-
-        for open in &mut self.open {
-            self.row.push(open.flush()?);
-        }
-        if let Some(used) = self.variant_slots {
-            // Each Variant run can require a separate buffer. Leave half the u16 index
-            // space for offsets, validity and the other aggregate columns. A zone is atomic.
-            let slots = self
-                .row
-                .iter()
-                .map(|v| scalar_slots(v.value()))
-                .sum::<usize>();
-            if used + slots > BATCH_LIMIT {
-                self.finish_batch()?;
-                if slots > BATCH_LIMIT {
-                    // Keep each scalar intact. Expanding a list into Variant runs can
-                    // exhaust the buffer indices even in a single-row batch.
-                    let fields = self
-                        .builders
-                        .iter()
-                        .zip_eq(self.row.drain(..))
-                        .map(|(builder, value)| {
-                            Ok(ConstantArray::new(value.cast(builder.dtype())?, 1).into_array())
-                        })
-                        .collect::<VortexResult<Vec<_>>>()?;
-                    self.batches.push(
-                        StructArray::try_new(self.names.clone(), fields, 1, Validity::NonNullable)?
-                            .into_array(),
-                    );
-                    self.variant_slots = Some(0);
-                    return Ok(());
-                }
-                self.variant_slots = Some(slots);
-            } else {
-                self.variant_slots = Some(used + slots);
-            }
-        }
-        for (builder, value) in self.builders.iter_mut().zip_eq(self.row.drain(..)) {
-            builder.append_scalar(&value.cast(builder.dtype())?)?;
+        for (open, builder) in self.open.iter_mut().zip_eq(&mut self.builders) {
+            builder.append_scalar(&open.flush()?.cast(builder.dtype())?)?;
         }
         Ok(())
-    }
-
-    fn finish_batch(&mut self) -> VortexResult<()> {
-        if let Some(first) = self.builders.first()
-            && !first.is_empty()
-        {
-            let len = first.len();
-            let fields = self.builders.iter_mut().map(|builder| builder.finish());
-            let batch =
-                StructArray::try_new(self.names.clone(), fields, len, Validity::NonNullable)?;
-            self.batches.push(batch.into_array());
-        }
-        Ok(())
-    }
-}
-
-// A list or struct partial can append many Variants. A Variant's payload stays in one run.
-fn scalar_slots(value: Option<&ScalarValue>) -> usize {
-    match value {
-        Some(ScalarValue::Tuple(items)) => items
-            .iter()
-            .map(|item| scalar_slots(item.as_ref()))
-            .sum::<usize>()
-            .max(1),
-        Some(ScalarValue::Union(value)) => scalar_slots(value.child_value()),
-        _ => 1,
     }
 }
 
