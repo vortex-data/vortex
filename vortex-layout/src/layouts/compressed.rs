@@ -189,7 +189,7 @@ impl PlanReuseScope {
     }
 }
 
-/// Fixed number of chunks compressed per wave after the initial plan is established.
+/// Maximum number of chunks compressed per wave after the initial plan is established.
 ///
 /// Keeping the wave size independent of `concurrency` ensures that plan snapshots and commits
 /// produce identical output regardless of machine core count.
@@ -235,9 +235,9 @@ impl CompressingStrategy {
     /// Override how the chunks of one stream reuse the scheme decisions of earlier chunks, or
     /// pass `None` to select schemes for each chunk separately.
     ///
-    /// Reuse is off by default. When it is on, the strategy compresses the chunks in waves of a
-    /// fixed size, so that the output does not depend on `concurrency`. Thus, fewer chunks can be
-    /// in progress at the same time.
+    /// Reuse is off by default. When it is on, the strategy chooses wave boundaries from the plan
+    /// and its comparison schedule, independently of `concurrency`. This can limit how many
+    /// chunks are in progress at the same time.
     pub fn with_plan_reuse(mut self, plan_reuse: Option<PlanReuseOptions>) -> Self {
         self.plan_reuse = plan_reuse;
         self
@@ -356,11 +356,15 @@ impl LayoutStrategy for CompressingStrategy {
             let mut first_wave = !reuse.has_plan();
             loop {
                 // Establish the initial plan from one chunk before fanning out so subsequent
-                // chunks replay it rather than selecting independently. Use a fixed wave size
-                // afterward so plan snapshots and commits do not depend on `concurrency`.
-                let wave_limit = if first_wave { 1 } else { PLAN_REUSE_WAVE_SIZE };
-                first_wave = false;
+                // chunks can replay it. Commit a due comparison before scheduling more
+                // chunks, since a constant can leave the comparison pending.
                 let mut wave_state = reuse.begin_wave();
+                let wave_limit = if first_wave {
+                    1
+                } else {
+                    wave_state.chunk_limit(PLAN_REUSE_WAVE_SIZE)
+                };
+                first_wave = false;
                 let mut wave_commits = Vec::with_capacity(wave_limit);
                 let mut yielded = 0usize;
 
