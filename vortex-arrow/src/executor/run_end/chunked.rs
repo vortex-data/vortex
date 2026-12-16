@@ -44,7 +44,10 @@ fn export_chunks(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrowArrayRef>> {
-    if chunked.iter_chunks().all(|chunk| chunk.is::<AnyCanonical>()) {
+    if chunked
+        .iter_chunks()
+        .all(|chunk| chunk.is::<AnyCanonical>())
+    {
         return Ok(None);
     }
     let (ends_type, values_field) = ree_parts(data_type)?;

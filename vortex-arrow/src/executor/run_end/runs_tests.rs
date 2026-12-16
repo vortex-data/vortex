@@ -103,9 +103,12 @@ fn masked_constant_runs_and_slices() -> VortexResult<()> {
     }
 
     for (validity, value) in [(Validity::AllValid, Some(42)), (Validity::AllInvalid, None)] {
-        let array =
-            MaskedArray::try_new(ConstantArray::new(42i32, 3).into_array(), validity, &mut ctx)?
-                .into_array();
+        let array = MaskedArray::try_new(
+            ConstantArray::new(42i32, 3).into_array(),
+            validity,
+            &mut ctx,
+        )?
+        .into_array();
         let exported = export(array, DataType::Int32, DataType::Int32)?;
         assert_eq!(ends_i32(&exported)?, vec![3]);
         let values = flat(&exported, &DataType::Int32)?;
@@ -200,10 +203,7 @@ fn chunked_runs_rebase() -> VortexResult<()> {
 #[test]
 fn canonical_chunks_merge_runs() -> VortexResult<()> {
     let chunked = ChunkedArray::try_new(
-        [
-            buffer![1i32, 1].into_array(),
-            buffer![1i32, 2].into_array(),
-        ],
+        [buffer![1i32, 1].into_array(), buffer![1i32, 2].into_array()],
         DType::from(PType::I32),
     )?
     .into_array();

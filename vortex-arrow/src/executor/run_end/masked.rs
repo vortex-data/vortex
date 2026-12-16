@@ -97,7 +97,10 @@ fn masked_to_run_end(
         bools.null_count() == 0,
         "Run-end validity of a masked array must not hold nulls"
     );
-    let mask = BoolArray::new(BitBuffer::from(bools.values().clone()), Validity::NonNullable);
+    let mask = BoolArray::new(
+        BitBuffer::from(bools.values().clone()),
+        Validity::NonNullable,
+    );
     let values = ConstantArray::new(constant.scalar().clone(), bools.len())
         .into_array()
         .mask(mask.into_array())?;

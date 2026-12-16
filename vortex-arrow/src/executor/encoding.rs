@@ -160,13 +160,22 @@ mod tests {
     fn exporter_sees_matching_encoding() -> VortexResult<()> {
         let session = session_with(&[false_if_len_3]);
 
-        let marked = export(ConstantArray::new(Scalar::from(true), 3).into_array(), &session)?;
+        let marked = export(
+            ConstantArray::new(Scalar::from(true), 3).into_array(),
+            &session,
+        )?;
         assert_eq!(true_count(&marked), 0);
 
-        let constant = export(ConstantArray::new(Scalar::from(true), 4).into_array(), &session)?;
+        let constant = export(
+            ConstantArray::new(Scalar::from(true), 4).into_array(),
+            &session,
+        )?;
         assert_eq!(true_count(&constant), 4);
 
-        let canonical = export(BoolArray::from_iter([true, true, true]).into_array(), &session)?;
+        let canonical = export(
+            BoolArray::from_iter([true, true, true]).into_array(),
+            &session,
+        )?;
         assert_eq!(true_count(&canonical), 3);
         Ok(())
     }

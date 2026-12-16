@@ -450,7 +450,10 @@ impl ArrowSession {
     }
 
     /// All exporters registered for `kind`, or `None` if there are none.
-    pub(crate) fn encoding_exporters(&self, kind: ArrowTypeKind) -> Option<Arc<[EncodingExporter]>> {
+    pub(crate) fn encoding_exporters(
+        &self,
+        kind: ArrowTypeKind,
+    ) -> Option<Arc<[EncodingExporter]>> {
         self.encoding_exporters.get(&kind)
     }
 
