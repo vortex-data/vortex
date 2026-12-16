@@ -273,6 +273,37 @@ fn scalar_probe_matches_execution(#[case] lengths: ArrayRef) -> VortexResult<()>
 }
 
 #[test]
+fn signed_pieces_wrap_and_restart() -> VortexResult<()> {
+    let array = PiecewiseSequenceArray::try_new_i64(
+        buffer![i64::MAX, -3, 42].into_array(),
+        buffer![2u64, 3, 1].into_array(),
+        buffer![1i64, -2, 0].into_array(),
+        6,
+    )?
+    .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = buffer![i64::MAX, i64::MIN, -3, -5, -7, 42].into_array();
+    test_scalar_probe_consistency(&array, &mut ctx);
+    assert_arrays_eq!(array, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn malformed_lengths_fail_before_expansion() -> VortexResult<()> {
+    for length in [0u64, 1, u64::MAX] {
+        let array = PiecewiseSequenceArray::try_new_i64(
+            buffer![1i64].into_array(),
+            buffer![length].into_array(),
+            buffer![1i64].into_array(),
+            2,
+        )?;
+        let mut ctx = SESSION.create_execution_ctx();
+        assert!(array.into_array().execute::<PrimitiveArray>(&mut ctx).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn constructor_defers_range_value_validation() -> VortexResult<()> {
     let starts = buffer![u64::MAX].into_array();
     let lengths = buffer![2u64].into_array();
