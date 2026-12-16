@@ -74,6 +74,9 @@ table AggregateSet {
     /// Indices into `FileStatistics.aggregate_specs`, in the order their partial states appear in
     /// `FileStatistics.partials`. May be empty for an entry that records nothing.
     specs: [uint16] (required);
+    /// Full selection, including aggregates unavailable for this field. Omitted when equal to
+    /// specs. Only specs has partials, in the same order, so older readers stay aligned.
+    slots: [uint16];
 }
 
 /// The `FileStatistics` object contains file-level statistics for the Vortex file.
@@ -90,8 +93,8 @@ table FileStatistics {
     aggregate_specs: [AggregateSpec];
     /// Dictionary of the distinct aggregate lists used by entries, up to u16::MAX.
     aggregate_sets: [AggregateSet];
-    /// One element per file statistics entry, in post-order of the root `DType`: each leaf field
-    /// gets an entry, and each nullable struct additionally gets a trailing entry for its own null
+    /// Entries in post-order of the root `DType`. Leaves containing Variant are stored separately
+    /// in `variant_entry_sets`. Each nullable struct gets a trailing entry for its own null
     /// count, after its children's entries. Each element is an index into `aggregate_sets`.
     ///
     /// The entry paths and dtypes are not stored; readers derive them from the root `DType` with
@@ -111,6 +114,12 @@ table FileStatistics {
     /// Readers skip the partial of an aggregate they don't recognize using its length prefix, so
     /// unknown aggregates never desynchronize the stream.
     partials: [ubyte];
+    /// Optional entries for leaves containing Variant, including opaque lists and maps, in
+    /// post-order. They use the same aggregate dictionaries. Older readers omit these leaves
+    /// from their traversal and require the original entry count and partial stream length.
+    variant_entry_sets: [uint16];
+    /// Partial states for `variant_entry_sets`, encoded the same way as `partials`.
+    variant_partials: [ubyte];
 }
 
 /// The `Registry` object stores dictionary-encoded configuration for segments,

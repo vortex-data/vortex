@@ -6,15 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
-use vortex_aggregates::bounded_max::BoundedMax;
-use vortex_aggregates::bounded_max::BoundedMaxOptions;
-use vortex_aggregates::bounded_min::BoundedMin;
-use vortex_aggregates::bounded_min::BoundedMinOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
-use vortex_aggregates::max::Max;
-use vortex_aggregates::min::Min;
-use vortex_aggregates::nan_count::NanCount;
-use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -24,7 +16,6 @@ use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnSatisfaction;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
@@ -48,7 +39,8 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
-use crate::layouts::zoned::default_bounded_stat_max_bytes;
+use crate::layouts::variant::contains_variant;
+use crate::layouts::zoned::writer::default_pruning_aggregate_fns;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
@@ -223,14 +215,18 @@ pub fn accumulate_stats(
 #[derive(Clone, Debug)]
 pub struct AggregateStat {
     aggregate_fn: AggregateFnRef,
-    /// The aggregate's partial state, which is what the footer stores. `None` for values recovered
-    /// from the legacy `ArrayStats` footer format, which only stores results.
+    /// The partial is absent for unsupported aggregates and legacy result-only statistics.
     partial: Option<Scalar>,
     value: Precision<Scalar>,
 }
 
 impl AggregateStat {
-    fn from_accumulator(
+    /// A selected aggregate with no usable state for this field.
+    pub fn absent(aggregate_fn: AggregateFnRef) -> Self {
+        Self::from_value(aggregate_fn, Precision::Absent)
+    }
+
+    pub(crate) fn from_accumulator(
         aggregate_fn: AggregateFnRef,
         accumulator: &AccumulatorRef,
     ) -> VortexResult<Self> {
@@ -310,6 +306,9 @@ impl AggregateStats {
     pub fn get(&self, requested: &AggregateFnRef) -> Precision<Scalar> {
         let mut approximate = Precision::Absent;
         for stat in &self.aggregates {
+            if stat.value.is_absent() {
+                continue;
+            }
             match stat.aggregate_fn.can_satisfy(requested) {
                 AggregateFnSatisfaction::Exact => return non_null(stat.value.clone()),
                 AggregateFnSatisfaction::Approximate => {
@@ -319,6 +318,56 @@ impl AggregateStats {
             }
         }
         non_null(approximate)
+    }
+
+    /// Adds aggregates from another source covering the same rows. Keep the first
+    /// result for each aggregate, so a footer and a zone map never double-count rows.
+    pub fn extend_missing(&mut self, other: &Self) {
+        for stat in &other.aggregates {
+            match self
+                .aggregates
+                .iter_mut()
+                .find(|prev| prev.aggregate_fn == stat.aggregate_fn)
+            {
+                Some(prev) if prev.value.is_absent() => *prev = stat.clone(),
+                Some(_) => {}
+                None => self.aggregates.push(stat.clone()),
+            }
+        }
+    }
+
+    /// Merges two [`AggregateStats`] over independent partitions of `dtype` by combining matching
+    /// aggregate partial states. An incomplete pair retains its slot with an absent value.
+    pub fn merge_partials(&self, other: &Self, dtype: &DType) -> VortexResult<Self> {
+        let mut merged = Vec::with_capacity(self.aggregates.len());
+        for stat in &self.aggregates {
+            let right = other
+                .aggregates
+                .iter()
+                .find(|candidate| candidate.aggregate_fn == stat.aggregate_fn)
+                .and_then(AggregateStat::partial);
+            let Some((left_partial, right_partial)) = stat.partial().zip(right) else {
+                merged.push(AggregateStat::absent(stat.aggregate_fn.clone()));
+                continue;
+            };
+            let mut acc = stat.aggregate_fn.accumulator(dtype)?;
+            acc.combine_partials(left_partial)?;
+            acc.combine_partials(right_partial)?;
+            merged.push(AggregateStat::from_accumulator(
+                stat.aggregate_fn.clone(),
+                &acc,
+            )?);
+        }
+        for stat in &other.aggregates {
+            if !self
+                .aggregates
+                .iter()
+                .any(|left| left.aggregate_fn == stat.aggregate_fn)
+            {
+                merged.push(AggregateStat::absent(stat.aggregate_fn.clone()));
+            }
+        }
+        Ok(Self::new(merged))
     }
 
     /// Returns the recorded aggregates as a [`StatsSet`], for consumers keyed by [`Stat`].
@@ -357,17 +406,10 @@ fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
 
 /// Accumulates write-time statistics for a single file column.
 struct StatsAccumulator {
-    aggregates: Vec<(AggregateFnRef, AccumulatorRef)>,
+    aggregates: Vec<(AggregateFnRef, Option<AccumulatorRef>)>,
 }
 
 impl StatsAccumulator {
-    /// An accumulator that records nothing.
-    fn empty() -> Self {
-        Self {
-            aggregates: Vec::new(),
-        }
-    }
-
     /// Builds the accumulators for `stats`, or for the dtype's defaults when `None`, skipping any
     /// aggregate `allowed` rejects so that it is not computed only to be dropped.
     fn new(
@@ -375,10 +417,6 @@ impl StatsAccumulator {
         stats: Option<&[AggregateFnRef]>,
         allowed: &dyn Fn(&AggregateFnRef) -> bool,
     ) -> Self {
-        if !supports_file_stats(dtype) {
-            return Self::empty();
-        }
-
         // When no explicit list is requested, each leaf picks its own default the way
         // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
         // variable-length columns, exact min/max otherwise.
@@ -396,19 +434,13 @@ impl StatsAccumulator {
         let acc_dtype = dtype.as_nullable();
         let mut aggregates = Vec::new();
         for aggregate_fn in stats.iter().filter(|aggregate_fn| allowed(aggregate_fn)) {
-            // A dtype that doesn't support a given aggregate is silently skipped, matching this
-            // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
-            // builds an error, and an error captures a backtrace, which is expensive for wide
-            // schemas.
-            if aggregate_fn.return_dtype(&acc_dtype).is_none()
-                || aggregate_fn.state_dtype(&acc_dtype).is_none()
-            {
-                continue;
-            }
-
-            if let Ok(accumulator) = aggregate_fn.accumulator(&acc_dtype) {
-                aggregates.push((aggregate_fn.clone(), accumulator));
-            }
+            // Reserve the slot even if this field cannot produce a partial. Check support
+            // before constructing the accumulator to avoid capturing a backtrace per field.
+            let accumulator = aggregate_fn
+                .return_dtype(&acc_dtype)
+                .and_then(|_| aggregate_fn.state_dtype(&acc_dtype))
+                .and_then(|_| aggregate_fn.accumulator(&acc_dtype).ok());
+            aggregates.push((aggregate_fn.clone(), accumulator));
         }
 
         Self { aggregates }
@@ -423,7 +455,9 @@ impl StatsAccumulator {
     ) -> VortexResult<()> {
         let batch = DefinedBatch::try_new(array, defined)?;
         for (_, accumulator) in &mut self.aggregates {
-            accumulator.accumulate_defined(&batch, ctx)?;
+            if let Some(accumulator) = accumulator {
+                accumulator.accumulate_defined(&batch, ctx)?;
+            }
         }
         Ok(())
     }
@@ -435,7 +469,9 @@ impl StatsAccumulator {
             .iter_mut()
             .zip_eq(other.aggregates.iter_mut())
         {
-            accumulator.merge_from(other.as_mut())?;
+            if let (Some(accumulator), Some(other)) = (accumulator, other) {
+                accumulator.merge_from(other.as_mut())?;
+            }
         }
         Ok(())
     }
@@ -448,63 +484,31 @@ impl StatsAccumulator {
         self.aggregates
             .iter()
             .filter(|(aggregate_fn, _)| allowed(aggregate_fn))
-            .map(|(aggregate_fn, accumulator)| {
-                AggregateStat::from_accumulator(aggregate_fn.clone(), accumulator)
+            .map(|(aggregate_fn, accumulator)| match accumulator {
+                Some(accumulator) => {
+                    AggregateStat::from_accumulator(aggregate_fn.clone(), accumulator)
+                }
+                None => Ok(AggregateStat::absent(aggregate_fn.clone())),
             })
             .collect::<VortexResult<_>>()
             .map(AggregateStats::new)
     }
 }
 
-/// Whether `dtype` is, or holds anywhere within it, a variant, which no builder can hold.
-pub(crate) fn contains_variant(dtype: &DType) -> bool {
-    match dtype {
-        DType::Variant(_) => true,
-        DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_variant(element),
-        DType::Map(map, _) => {
-            contains_variant(&map.key_dtype()) || contains_variant(&map.value_dtype())
-        }
-        DType::Extension(ext) => contains_variant(ext.storage_dtype()),
-        _ => false,
-    }
+/// Released readers omit opaque leaves containing Variant from the nested footer.
+/// A nullable struct has its own entry even when one of its children is a Variant.
+pub fn is_variant_stats_leaf(dtype: &DType) -> bool {
+    !dtype.is_struct() && contains_variant(dtype)
 }
 
-fn supports_file_stats(dtype: &DType) -> bool {
-    // A variant, also one nested in a struct or list, has no builder to hold its statistics.
-    !contains_variant(dtype)
-}
-
-fn is_varlen_dtype(dtype: &DType) -> bool {
-    matches!(dtype, DType::Utf8(_) | DType::Binary(_))
-}
-
-/// Default file-level aggregates for `dtype`. The pruning aggregates are chosen the way
-/// `default_zoned_aggregate_fns` picks zoned aggregates: a byte-bounded min/max (capped at
-/// [`default_bounded_stat_max_bytes`]) for variable-length columns, and exact min/max otherwise.
-/// Callers wanting a different bound pass their own `BoundedMax`/`BoundedMin` instead.
+/// Use the same pruning aggregates as zone maps, plus the file's uncompressed size.
 fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
-    let (max, min) = if is_varlen_dtype(dtype) {
-        // These read back as inexact even when nothing was truncated, until a V2 of the bounded
-        // aggregates records that in its partial state.
-        let max_bytes = default_bounded_stat_max_bytes();
-        (
-            BoundedMax.bind(BoundedMaxOptions { max_bytes }),
-            BoundedMin.bind(BoundedMinOptions { max_bytes }),
-        )
-    } else {
-        (
-            Max.bind(NumericalAggregateOpts::skip_nans()),
-            Min.bind(NumericalAggregateOpts::skip_nans()),
-        )
-    };
-
-    // `Sum` is left out until the footer records the overflow-aware `SumV2`.
+    let [max, min, nan_count, null_count] = default_pruning_aggregate_fns(dtype);
     vec![
         max,
         min,
-        NullCount.bind(EmptyOptions),
-        NanCount.bind(EmptyOptions),
+        null_count,
+        nan_count,
         UncompressedSizeInBytes.bind(EmptyOptions),
     ]
 }
@@ -515,9 +519,8 @@ fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
 /// Each leaf field (including opaque `List`/`FixedSizeList` columns, which are not recursed into)
 /// gets one entry. Each **nullable** struct additionally gets a trailing entry, keyed by its own
 /// path and dtype, inserted immediately after its children's entries — this carries the struct's
-/// own null count. Dtypes that don't support file stats (see `supports_file_stats`), such as
-/// [`DType::Variant`], are skipped entirely: no entry is emitted for them or anything beneath
-/// them.
+/// own null count. The footer stores [`is_variant_stats_leaf`] entries separately to preserve the
+/// positions of the other fields for older readers.
 ///
 /// Entries beneath a nullable struct describe the logical column, which is null wherever any
 /// ancestor struct is null, whatever the unmasked child holds there.
@@ -554,7 +557,6 @@ fn postorder_stats_layout_into(
                 out.push((path, dtype.clone()));
             }
         }
-        None if !supports_file_stats(dtype) => {}
         None => out.push((path, dtype.clone())),
     }
     Ok(())
@@ -564,7 +566,7 @@ fn postorder_stats_layout_into(
 enum StatsNode {
     /// An opaque leaf: a dtype with no addressable children. Currently includes List/FixedSizeList and Map.
     Leaf(StatsAccumulator),
-    /// A dtype that does not support file stats (e.g. [`DType::Variant`]); contributes no entries.
+    /// A non-nullable struct has no entry of its own in the nested layout.
     Skipped,
     /// Stats accumulated only for the legacy top-level-only layout; contributes no nested entries.
     ///
@@ -705,7 +707,6 @@ impl StatsNode {
                     own: Box::new(own),
                 }
             }
-            None if !supports_file_stats(dtype) => Self::Skipped,
             None => Self::Leaf(StatsAccumulator::new(dtype, stats, allowed)),
         }
     }
@@ -999,13 +1000,23 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use rstest::rstest;
+    use vortex_aggregates::bounded_max::BoundedMax;
+    use vortex_aggregates::bounded_max::BoundedMaxOptions;
+    use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::bounded_min::BoundedMinOptions;
     use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
     use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
     use vortex_aggregates::is_compound_sorted::SortDirection;
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::nan_count::NanCount;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::VarBinViewBuilder;
@@ -1208,9 +1219,17 @@ mod tests {
         Arc::new(DType::Variant(Nullability::Nullable)),
         Nullability::Nullable,
     ))]
-    fn variant_columns_record_no_file_statistics(#[case] dtype: DType) {
-        let acc = StatsAccumulator::new(&dtype, None, &|_| true);
-        assert!(acc.aggregates.is_empty());
+    fn variant_columns_record_null_counts(#[case] dtype: DType) -> VortexResult<()> {
+        let array = ConstantArray::new(Scalar::null(dtype.as_nullable()), 3).into_array();
+        let mut acc = StatsAccumulator::new(array.dtype(), None, &|_| true);
+        acc.push_all(&array, &mut SESSION.create_execution_ctx())?;
+
+        assert_eq!(
+            stats_set(&acc)?.get(Stat::NullCount).as_exact(),
+            Some(ScalarValue::from(3u64))
+        );
+
+        Ok(())
     }
 
     fn i32_dtype() -> DType {
@@ -1290,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn postorder_layout_variant_field_is_skipped() {
+    fn postorder_layout_includes_variant_leaves() {
         let dtype = DType::struct_(
             [
                 ("a", i32_dtype()),
@@ -1300,7 +1319,16 @@ mod tests {
         );
 
         let layout = postorder_stats_layout(&dtype);
-        assert_eq!(layout, vec![(FieldPath::from_name("a"), i32_dtype())]);
+        assert_eq!(
+            layout,
+            vec![
+                (FieldPath::from_name("a"), i32_dtype()),
+                (
+                    FieldPath::from_name("v"),
+                    DType::Variant(Nullability::NonNullable)
+                ),
+            ]
+        );
     }
 
     #[test]

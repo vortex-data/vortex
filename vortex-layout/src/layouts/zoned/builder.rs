@@ -49,10 +49,10 @@ use vortex_array::arrays::StructArray;
 use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::FieldName;
-use vortex_array::scalar::Scalar;
+use vortex_array::dtype::FieldNames;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
 
 use crate::layouts::zoned::schema::zone_map_state_dtype;
@@ -84,10 +84,18 @@ struct ZonePiece {
     accumulators: Vec<AccumulatorRef>,
 }
 
+/// A zone table and the aggregates in field order.
+pub(crate) struct FinishedZoneTable {
+    pub(crate) array: StructArray,
+    pub(crate) aggregate_fns: Arc<[AggregateFnRef]>,
+}
+
 /// The zones that are merged so far.
 struct ZoneTable {
     /// The closed zones, with one builder for each aggregate.
-    builders: Vec<AggregateStatsArrayBuilder>,
+    builders: Vec<Box<dyn ArrayBuilder>>,
+    /// One column per selected aggregate, even for all-null partials.
+    names: FieldNames,
     /// The zone that is still receiving rows, with one accumulator for each aggregate.
     open: Vec<AccumulatorRef>,
     /// Total rows merged. The open zone holds the last `rows_merged % zone_len` rows.
@@ -95,33 +103,45 @@ struct ZoneTable {
 }
 
 impl AggregateStatsAccumulator {
-    /// Creates an empty table, omitting aggregates whose state cannot be stored for `dtype`.
+    /// Creates a table for the selected aggregates. Each must have a state for the nullable column.
     pub(crate) fn try_new(
         dtype: &DType,
         zone_len: NonZeroUsize,
-        aggregate_fns: &[AggregateFnRef],
+        mut aggregate_fns: Arc<[AggregateFnRef]>,
     ) -> VortexResult<Self> {
         // Columns beneath a nullable ancestor may receive undefined rows (which become null), so
         // derive both the builders and accumulators from the nullable dtype; nullable accumulators
         // also accept non-nullable batches.
         let acc_dtype = dtype.as_nullable();
+
+        // Fix the field order once, before creating any accumulators or builders.
+        Arc::make_mut(&mut aggregate_fns).sort_by_cached_key(ToString::to_string);
+        let names = aggregate_fns.iter().map(ToString::to_string).collect();
+
+        // The writer has already filtered the defaults. Silently dropping an explicit aggregate
+        // would leave the file with less pruning information than the caller requested.
         let builders = aggregate_fns
             .iter()
-            .filter_map(|aggregate_fn| {
-                let partial_dtype = zone_map_state_dtype(&acc_dtype, aggregate_fn)?;
+            .map(|aggregate_fn| {
+                let Some(partial_dtype) = zone_map_state_dtype(&acc_dtype, aggregate_fn) else {
+                    vortex_bail!(
+                        "Aggregate {} has no zone map state for a column of dtype {}",
+                        aggregate_fn.id(),
+                        dtype
+                    );
+                };
 
-                Some(AggregateStatsArrayBuilder::new(
-                    aggregate_fn.clone(),
+                Ok(builder_with_capacity_in(
                     &partial_dtype.as_nullable(),
-                    1024,
+                    if zone_len == NonZeroUsize::MAX {
+                        1
+                    } else {
+                        1024
+                    },
+                    vortex_buffer::BufferAllocatorRef::static_ref(),
                 ))
             })
-            .collect::<Vec<_>>();
-
-        let aggregate_fns: Arc<[AggregateFnRef]> = builders
-            .iter()
-            .map(|builder| builder.aggregate_fn.clone())
-            .collect();
+            .collect::<VortexResult<Vec<_>>>()?;
 
         let open = empty_accumulators(&aggregate_fns, &acc_dtype)?;
 
@@ -130,6 +150,7 @@ impl AggregateStatsAccumulator {
             zone_len,
             aggregate_fns,
             table: Arc::new(Mutex::new(ZoneTable {
+                names,
                 builders,
                 open,
                 rows_merged: 0,
@@ -142,9 +163,9 @@ impl AggregateStatsAccumulator {
         self.zone_len
     }
 
-    /// Returns the retained aggregates in accumulator order.
-    pub(crate) fn aggregate_fns(&self) -> Arc<[AggregateFnRef]> {
-        Arc::clone(&self.aggregate_fns)
+    /// Returns the aggregates in accumulator order.
+    pub(crate) fn aggregate_fns(&self) -> &[AggregateFnRef] {
+        &self.aggregate_fns
     }
 
     /// Aggregates the defined rows of each piece of `chunk`, which starts at row `start` of the
@@ -163,6 +184,47 @@ impl AggregateStatsAccumulator {
         }
 
         Ok(ChunkAggregates { start, pieces })
+    }
+
+    /// Reuse partials from the chunk's fine zones. Only aggregates absent from every
+    /// zone map need to look at the original rows.
+    pub(crate) fn aggregate_file_chunk(
+        &self,
+        chunk: &ArrayRef,
+        defined: &Definedness,
+        start: usize,
+        zones: &[Self],
+        partials: &[ChunkAggregates],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ChunkAggregates> {
+        if chunk.is_empty() {
+            return Ok(ChunkAggregates {
+                start,
+                pieces: Vec::new(),
+            });
+        }
+        let batch = DefinedBatch::try_new(chunk, defined)?;
+        let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
+        for (agg, acc) in self.aggregate_fns.iter().zip_eq(&mut accumulators) {
+            let source = zones.iter().zip_eq(partials).find_map(|(zone, states)| {
+                let idx = zone.aggregate_fns.iter().position(|f| f == agg)?;
+                Some((states, idx))
+            });
+            if let Some((states, idx)) = source {
+                for piece in &states.pieces {
+                    acc.combine_partials(&piece.accumulators[idx].partial_scalar()?)?;
+                }
+            } else {
+                acc.accumulate_defined(&batch, ctx)?;
+            }
+        }
+        Ok(ChunkAggregates {
+            start,
+            pieces: vec![ZonePiece {
+                row_count: chunk.len(),
+                accumulators,
+            }],
+        })
     }
 
     /// `range` **must** be nonempty, within `chunk`, and contained in one logical zone.
@@ -216,49 +278,25 @@ impl AggregateStatsAccumulator {
     }
 
     /// Returns the table, including any final partial zone, and its aggregates in field order.
-    /// Columns with no valid values are omitted. Returns `None` if no columns remain.
+    /// Only an empty stream has no table.
     ///
     /// This drains the shared table. Call it **once**, after the last chunk is merged, and do not
     /// merge further chunks through any handle.
-    pub(crate) fn finish(
-        &self,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(StructArray, Arc<[AggregateFnRef]>)>> {
+    pub(crate) fn finish(&self) -> VortexResult<Option<FinishedZoneTable>> {
         let mut table = self.table.lock();
-        let zone_len = self.zone_len.get();
-
-        if !table.rows_merged.is_multiple_of(zone_len) {
+        if !table.rows_merged.is_multiple_of(self.zone_len.get()) {
             table.close_zone()?;
         }
-
-        let zone_count = table.rows_merged.div_ceil(zone_len);
-        let mut names = Vec::new();
-        let mut fields = Vec::new();
-        let mut aggregate_fns = Vec::new();
-
-        for builder in table
-            .builders
-            .iter_mut()
-            .sorted_unstable_by_key(|builder| builder.aggregate_fn.to_string())
-        {
-            let values = builder.finish();
-
-            if values.all_invalid(ctx)? {
-                continue;
-            }
-
-            aggregate_fns.push(builder.aggregate_fn.clone());
-            names.extend(values.names);
-            fields.extend(values.arrays);
-        }
-
-        if names.is_empty() {
+        if table.rows_merged == 0 {
             return Ok(None);
         }
-
-        let array = StructArray::try_new(names.into(), fields, zone_count, Validity::NonNullable)?;
-
-        Ok(Some((array, aggregate_fns.into())))
+        let len = table.rows_merged.div_ceil(self.zone_len.get());
+        let names = table.names.clone();
+        let fields = table.builders.iter_mut().map(|builder| builder.finish());
+        Ok(Some(FinishedZoneTable {
+            array: StructArray::try_new(names, fields, len, Validity::NonNullable)?,
+            aggregate_fns: Arc::clone(&self.aggregate_fns),
+        }))
     }
 }
 
@@ -281,10 +319,9 @@ impl ZoneTable {
 
     /// Appends the open zone to the builders, which leaves the open accumulators empty.
     fn close_zone(&mut self) -> VortexResult<()> {
-        for (builder, open) in self.builders.iter_mut().zip_eq(&mut self.open) {
-            builder.append_scalar(open.flush()?)?;
+        for (open, builder) in self.open.iter_mut().zip_eq(&mut self.builders) {
+            builder.append_scalar(&open.flush()?.cast(builder.dtype())?)?;
         }
-
         Ok(())
     }
 }
@@ -307,53 +344,9 @@ fn piece_ranges(zone_len: usize, chunk_start: usize, chunk_len: usize) -> Vec<Ra
     let mut offset = 0;
     while offset < chunk_len {
         let zone_rows_left = zone_len - (chunk_start + offset) % zone_len;
-        let end = (offset + zone_rows_left).min(chunk_len);
+        let end = offset.saturating_add(zone_rows_left).min(chunk_len);
         pieces.push(offset..end);
         offset = end;
     }
     pieces
-}
-
-struct AggregateStatsArrayBuilder {
-    aggregate_fn: AggregateFnRef,
-    dtype: DType,
-    builder: Box<dyn ArrayBuilder>,
-}
-
-impl AggregateStatsArrayBuilder {
-    fn new(aggregate_fn: AggregateFnRef, dtype: &DType, capacity: usize) -> Self {
-        Self {
-            aggregate_fn,
-            dtype: dtype.clone(),
-            builder: builder_with_capacity_in(
-                dtype,
-                capacity,
-                vortex_buffer::BufferAllocatorRef::static_ref(),
-            ),
-        }
-    }
-
-    fn append_scalar(&mut self, value: Scalar) -> VortexResult<()> {
-        self.builder.append_scalar(&value.cast(&self.dtype)?)
-    }
-
-    fn finish(&mut self) -> NamedArrays {
-        NamedArrays {
-            names: vec![self.aggregate_fn.to_string().into()],
-            arrays: vec![self.builder.finish()],
-        }
-    }
-}
-
-/// Arrays with their associated names, reduced version of a `StructArray`.
-struct NamedArrays {
-    names: Vec<FieldName>,
-    arrays: Vec<ArrayRef>,
-}
-
-impl NamedArrays {
-    fn all_invalid(&self, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        // By convention the first array is the logical validity signal for the stat column.
-        self.arrays[0].all_invalid(ctx)
-    }
 }

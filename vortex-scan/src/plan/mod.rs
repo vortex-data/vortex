@@ -53,7 +53,11 @@ pub use builtins::ZonedData;
 pub use builtins::ZonedPlan;
 pub(crate) use builtins::plan_row_idx_expression;
 #[doc(hidden)]
+pub use builtins::zoned::contains_stat_fn;
+#[doc(hidden)]
 pub use builtins::zoned::is_zone_pruning;
+#[doc(hidden)]
+pub use builtins::zoned::prune_zones;
 pub use display::PlanIndentedFormatter;
 pub use display::PlanSummaryExtractor;
 pub use display::PlanTreeContext;

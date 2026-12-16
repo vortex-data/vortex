@@ -32,6 +32,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::file_stats::is_variant_stats_leaf;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
 use vortex_session::VortexSession;
@@ -193,33 +194,36 @@ impl FileStatistics {
                 .flat_map(|specs| specs.iter())
                 .map(|spec| aggregate_fn_from_spec(&spec, session))
                 .try_collect()?;
-            let aggregate_sets: Vec<Vec<u16>> = fb
+            let aggregate_sets: Vec<_> = fb
                 .aggregate_sets()
                 .iter()
                 .flat_map(|sets| sets.iter())
-                .map(|set| {
-                    set.specs()
-                        .iter()
-                        .map(|spec| {
-                            vortex_ensure!(
-                                usize::from(spec) < aggregate_fns.len(),
-                                "aggregate spec index {spec} out of range for {} specs",
-                                aggregate_fns.len()
-                            );
-                            Ok(spec)
-                        })
-                        .collect()
-                })
+                .map(|set| aggregate_slots(&set, aggregate_fns.len()))
                 .try_collect()?;
             let layout = try_postorder_stats_layout(file_dtype)?;
-            vortex_ensure_eq!(entry_sets.len(), layout.len());
-
+            // Older footers have no entries for Variant leaves. Never consume a sibling's
+            // set or partial in their place.
+            let mut entries = entry_sets.iter();
+            let mut variants = fb.variant_entry_sets().map(|sets| sets.iter());
+            let mut variant_partials =
+                PartialsReader::new(fb.variant_partials().map(|p| p.bytes()).unwrap_or_default());
             let mut partials =
                 PartialsReader::new(fb.partials().map(|p| p.bytes()).unwrap_or_default());
             let mut aggregates = Vec::with_capacity(layout.len());
-            let mut dtypes = Vec::with_capacity(layout.len());
-            let mut paths = Vec::with_capacity(layout.len());
-            for (set, (path, dtype)) in entry_sets.iter().zip(layout) {
+            for (path, dtype) in &layout {
+                let (sets, reader) = if is_variant_stats_leaf(dtype) {
+                    let Some(sets) = variants.as_mut() else {
+                        // Keep the same logical slot even when the old file has no physical entry.
+                        aggregates.push(AggregateStats::default());
+                        continue;
+                    };
+                    (sets, &mut variant_partials)
+                } else {
+                    (&mut entries, &mut partials)
+                };
+                let set = sets
+                    .next()
+                    .ok_or_else(|| vortex_err!("missing statistics entry for {path}"))?;
                 let set = aggregate_sets.get(usize::from(set)).ok_or_else(|| {
                     vortex_err!(
                         "aggregate set index {set} out of range for {} sets",
@@ -229,15 +233,20 @@ impl FileStatistics {
                 aggregates.push(aggregate_stats_from_partials(
                     set,
                     &aggregate_fns,
-                    &mut partials,
-                    &dtype,
+                    reader,
+                    dtype,
                     session,
                 )?);
-                dtypes.push(dtype);
-                paths.push(path);
             }
+            vortex_ensure!(entries.next().is_none(), "extra statistics entries");
+            vortex_ensure!(
+                variants.is_none_or(|mut sets| sets.next().is_none()),
+                "extra Variant statistics entries"
+            );
             partials.finish()?;
+            variant_partials.finish()?;
 
+            let (paths, dtypes): (Vec<_>, Vec<_>) = layout.into_iter().unzip();
             return Ok(Self::from_parts(
                 aggregates.into(),
                 dtypes.into(),
@@ -295,10 +304,7 @@ impl FileStatistics {
     /// Returns `true` if there is no statistical information at all, in either the nested or the
     /// legacy layout.
     ///
-    /// These can disagree: a non-nullable struct field whose entire subtree is unsupported dtypes
-    /// (e.g. all-`Variant`) contributes no entries to the nested post-order layout (every leaf is
-    /// skipped, and there's no nullable struct along the way to emit an own entry), but still gets
-    /// a legacy top-level entry with a real `NullCount`, since that stat is dtype-agnostic.
+    /// An empty, non-nullable struct field has a legacy entry but contributes no nested entries.
     pub fn is_empty(&self) -> bool {
         self.aggregates.is_empty() && self.legacy_aggregates.is_empty()
     }
@@ -378,21 +384,57 @@ fn aggregate_fn_from_spec(
     vortex_aggregates::resolve_aggregate_fn(id, options, session)
 }
 
-/// Reads one entry's partial states, one per spec in `set`, from `partials`.
-///
-/// `set`'s spec indices must already be checked against `aggregate_fns`.
+/// Only slots with a partial consume bytes in the original stream.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AggregateSlot {
+    spec: u16,
+    has_partial: bool,
+}
+
+fn aggregate_slots(
+    set: &fb::AggregateSet<'_>,
+    num_specs: usize,
+) -> VortexResult<Vec<AggregateSlot>> {
+    let mut stored = set.specs().iter().peekable();
+    let slots = set.slots().unwrap_or_else(|| set.specs());
+    let mut result = Vec::with_capacity(slots.len());
+    for spec in slots {
+        vortex_ensure!(
+            usize::from(spec) < num_specs,
+            "aggregate spec index {spec} out of range for {num_specs} specs"
+        );
+        result.push(AggregateSlot {
+            spec,
+            has_partial: stored.next_if_eq(&spec).is_some(),
+        });
+    }
+    vortex_ensure!(
+        stored.next().is_none(),
+        "aggregate slots do not match stored specs"
+    );
+    Ok(result)
+}
+
+/// Reads one entry's partial states in selection order.
 fn aggregate_stats_from_partials(
-    set: &[u16],
+    set: &[AggregateSlot],
     aggregate_fns: &[Option<AggregateFnRef>],
     partials: &mut PartialsReader<'_>,
     dtype: &DType,
     session: &VortexSession,
 ) -> VortexResult<AggregateStats> {
     let mut aggregates = Vec::with_capacity(set.len());
-    for &spec in set {
-        // Read the partial even for an unknown aggregate, to stay in step with the stream.
-        let bytes = partials.next_partial()?;
-        let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
+    for slot in set {
+        // Consume a stored partial even when its aggregate is unknown.
+        let bytes = slot
+            .has_partial
+            .then(|| partials.next_partial())
+            .transpose()?;
+        let Some(aggregate_fn) = &aggregate_fns[usize::from(slot.spec)] else {
+            continue;
+        };
+        let Some(bytes) = bytes else {
+            aggregates.push(AggregateStat::absent(aggregate_fn.clone()));
             continue;
         };
         let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
@@ -518,22 +560,31 @@ impl WriteFlatBuffer for FileStatistics {
         // Aggregate functions and the lists of them recorded per entry are dictionary-encoded, so
         // each distinct function and list is written once however many entries use it.
         let mut specs = Dictionary::<&AggregateFnRef>::new("aggregate functions");
-        let mut sets = Dictionary::<Vec<u16>>::new("aggregate sets");
+        let mut sets = Dictionary::<Vec<AggregateSlot>>::new("aggregate sets");
         let mut entry_sets = Vec::with_capacity(self.aggregates.len());
         let mut partials = Vec::new();
-        for field_aggregates in self.aggregates.iter() {
+        let mut variant_entry_sets = Vec::new();
+        let mut variant_partials = Vec::new();
+        for (field_aggregates, dtype) in self {
+            let (entries, bytes) = if is_variant_stats_leaf(dtype) {
+                (&mut variant_entry_sets, &mut variant_partials)
+            } else {
+                (&mut entry_sets, &mut partials)
+            };
             let mut set = Vec::new();
-            // Values without a partial state (e.g. from legacy statistics) can't be written.
             for stat in field_aggregates.iter() {
+                set.push(AggregateSlot {
+                    spec: specs.intern(stat.aggregate_fn())?,
+                    has_partial: stat.partial().is_some(),
+                });
                 let Some(partial) = stat.partial() else {
                     continue;
                 };
-                set.push(specs.intern(stat.aggregate_fn())?);
                 let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
-                encode_varint(partial.len() as u64, &mut partials);
-                partials.extend_from_slice(&partial);
+                encode_varint(partial.len() as u64, bytes);
+                bytes.extend_from_slice(&partial);
             }
-            entry_sets.push(sets.intern(set)?);
+            entries.push(sets.intern(set)?);
         }
 
         let aggregate_specs = specs
@@ -557,13 +608,30 @@ impl WriteFlatBuffer for FileStatistics {
             .values
             .iter()
             .map(|set| {
-                let specs = fbb.create_vector(set.as_slice());
-                fb::AggregateSet::create(fbb, &fb::AggregateSetArgs { specs: Some(specs) })
+                let stored = set
+                    .iter()
+                    .filter(|slot| slot.has_partial)
+                    .map(|slot| slot.spec)
+                    .collect_vec();
+                let slots = (stored.len() != set.len())
+                    .then(|| fbb.create_vector(&set.iter().map(|slot| slot.spec).collect_vec()));
+                let specs = fbb.create_vector(&stored);
+                fb::AggregateSet::create(
+                    fbb,
+                    &fb::AggregateSetArgs {
+                        specs: Some(specs),
+                        slots,
+                    },
+                )
             })
             .collect::<Vec<_>>();
         let aggregate_sets = fbb.create_vector(aggregate_sets.as_slice());
         let entry_sets = fbb.create_vector(entry_sets.as_slice());
         let partials = fbb.create_vector(partials.as_slice());
+        let variant_entry_sets =
+            (!variant_entry_sets.is_empty()).then(|| fbb.create_vector(&variant_entry_sets));
+        let variant_partials =
+            (!variant_partials.is_empty()).then(|| fbb.create_vector(&variant_partials));
 
         Ok(fb::FileStatistics::create(
             fbb,
@@ -573,6 +641,8 @@ impl WriteFlatBuffer for FileStatistics {
                 aggregate_sets: Some(aggregate_sets),
                 entry_sets: Some(entry_sets),
                 partials: Some(partials),
+                variant_entry_sets,
+                variant_partials,
             },
         ))
     }
@@ -599,6 +669,7 @@ mod tests {
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
@@ -848,7 +919,13 @@ mod tests {
             .iter()
             .map(|set| {
                 let specs = fbb.create_vector(set);
-                fb::AggregateSet::create(&mut fbb, &fb::AggregateSetArgs { specs: Some(specs) })
+                fb::AggregateSet::create(
+                    &mut fbb,
+                    &fb::AggregateSetArgs {
+                        specs: Some(specs),
+                        slots: None,
+                    },
+                )
             })
             .collect::<Vec<_>>();
         let sets = fbb.create_vector(&sets);
@@ -862,6 +939,7 @@ mod tests {
                 aggregate_sets: Some(sets),
                 entry_sets: Some(entry_sets),
                 partials: Some(partials),
+                ..Default::default()
             },
         );
         fbb.finish_minimal(root);
@@ -888,6 +966,82 @@ mod tests {
         encode_varint(partial.len() as u64, &mut prefixed);
         prefixed.extend_from_slice(&partial);
         Ok((options, prefixed))
+    }
+
+    #[test]
+    fn variant_entries_preserve_the_original_nested_stream() -> VortexResult<()> {
+        let variant = DType::Variant(Nullability::Nullable);
+        let payload = DType::struct_([("v", variant.clone())], Nullability::NonNullable);
+        let dtype = DType::struct_(
+            [("payload", payload), ("id", i32_dtype())],
+            Nullability::NonNullable,
+        );
+        let (options, partial) = min_spec_and_partial(7)?;
+        let old = raw_file_stats(&[("vortex.min", &options)], &[&[0]], &[0], &partial);
+        let old = read_raw(&old, &dtype)?;
+        let id = FieldPath::from_name("id");
+        let path = FieldPath::from_name("payload").push("v");
+        assert_eq!(old.paths().as_ref(), &[path.clone(), id]);
+        let (missing, dtype_of_v) = old.get_by_path(&path).expect("slot for payload.v");
+        assert!(missing.is_empty());
+        assert_eq!(dtype_of_v, &variant);
+        assert_eq!(
+            value(&old.aggregates()[1], &min_fn()),
+            Precision::exact(ScalarValue::from(7i32))
+        );
+
+        let stats = FileStatistics::new_with_dtype(
+            Arc::from([
+                AggregateStats::new(vec![null_count(2, &variant)]),
+                AggregateStats::new(vec![min(7)]),
+            ]),
+            Arc::from([AggregateStats::default(), AggregateStats::default()]),
+            &dtype,
+        );
+        let bytes = stats.write_flatbuffer_bytes()?;
+        let fb = flatbuffers::root::<fb::FileStatistics>(&bytes).vortex_expect("valid footer");
+        // Released readers require the exact entry count and consume every original byte.
+        assert_eq!(fb.entry_sets().expect("id").len(), 1);
+        assert_eq!(fb.partials().expect("id min").bytes(), partial);
+        assert_eq!(fb.variant_entry_sets().expect("payload.v").len(), 1);
+        let read = read_raw(&bytes, &dtype)?;
+        assert_eq!(read.paths(), old.paths());
+        assert_eq!(read.dtypes(), old.dtypes());
+        assert_eq!(
+            value(&read.aggregates()[0], &NullCount.bind(EmptyOptions)),
+            Precision::exact(ScalarValue::from(2u64))
+        );
+        assert_eq!(
+            value(&read.aggregates()[1], &min_fn()),
+            Precision::exact(ScalarValue::from(7i32))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_partition_stats_keep_their_slots() -> VortexResult<()> {
+        let dtype = i32_dtype();
+        let count = NullCount.bind(EmptyOptions);
+        let left = AggregateStats::new(vec![min(7), null_count(0, &dtype)]);
+        let right = AggregateStats::new(vec![null_count(0, &dtype)]);
+        let mut merged = left.merge_partials(&right, &dtype)?;
+        assert_eq!(merged.iter().count(), 2);
+        assert!(merged.get(&min_fn()).is_absent());
+        assert_eq!(merged.get(&count), Precision::exact(Scalar::from(0u64)));
+
+        // A complete result covering both partitions fills the existing slot.
+        merged.extend_missing(&AggregateStats::new(vec![min(3)]));
+        assert!(
+            merged
+                .iter()
+                .map(AggregateStat::aggregate_fn)
+                .eq([&min_fn(), &count])
+        );
+        assert_eq!(
+            value(&merged, &min_fn()),
+            Precision::exact(ScalarValue::from(3i32))
+        );
+        Ok(())
     }
 
     #[test]
@@ -1065,23 +1219,10 @@ mod tests {
 
     #[test]
     fn is_empty_considers_legacy_stats_too() {
-        // Regression test: the nested (post-order) layout can be empty while the legacy layout
-        // still carries real content, e.g. a non-nullable struct field whose entire subtree is
-        // unsupported dtypes contributes no nested entries, but still gets a legacy NullCount
-        // (dtype-agnostic). `is_empty` must not report "nothing to write" in that case, or the
-        // caller (the footer serializer) would silently drop the legacy stats too.
-        // A non-nullable struct field whose only child is an unsupported dtype (`Variant`)
-        // contributes zero entries to the nested post-order layout: the leaf is skipped, and the
-        // struct itself is non-nullable so it gets no own entry either.
-        let file_dtype = DType::struct_(
-            [("a", DType::Variant(Nullability::NonNullable))],
-            Nullability::NonNullable,
-        );
+        let empty = DType::Struct(StructFields::empty(), Nullability::NonNullable);
+        let file_dtype = DType::struct_([("a", empty.clone())], Nullability::NonNullable);
         assert_eq!(postorder_stats_layout(&file_dtype), Vec::new());
-        let legacy = AggregateStats::new(vec![null_count(
-            0,
-            &DType::Variant(Nullability::NonNullable),
-        )]);
+        let legacy = AggregateStats::new(vec![null_count(0, &empty)]);
 
         let file_stats =
             FileStatistics::new_with_dtype(Arc::from([]), Arc::from([legacy]), &file_dtype);

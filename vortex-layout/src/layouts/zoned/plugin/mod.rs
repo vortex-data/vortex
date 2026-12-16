@@ -71,9 +71,11 @@ impl LayoutPlugin for Zoned {
                 LayoutPlugin::id(self)
             );
         };
-        // Readers of `vortex.zoned` read a layout with one zone map, so it keeps that ID.
+        // V1 stores the zone length in a u32. A whole column can be longer.
         match layout.zone_maps() {
-            [zone_map] => v1::serialize(layout, zone_map),
+            [zone_map] if u32::try_from(zone_map.zone_len()).is_ok() => {
+                v1::serialize(layout, zone_map)
+            }
             _ => v2::serialize(layout),
         }
     }
