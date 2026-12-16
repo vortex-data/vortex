@@ -517,28 +517,64 @@ impl PivcoData {
     pub(crate) fn get(&self, index: usize) -> VortexResult<u8> {
         let pos = self.offset + index;
         let block = pos / self.block_size;
+        self.with_block(block, |wire, len, raw| {
+            let idx = pos % self.block_size;
+            if raw {
+                return wire
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"));
+            }
+            decode_symbol_at(&self.tree, wire, len, idx).map_err(map_pivco_err)
+        })
+    }
+
+    /// Visit one physical block without scanning offsets for the rest of the column.
+    pub fn with_decoded_block<R>(
+        &self,
+        block: usize,
+        f: impl FnOnce(&[u8]) -> VortexResult<R>,
+    ) -> VortexResult<R> {
+        self.with_block(block, |wire, len, raw| {
+            if raw {
+                return f(wire);
+            }
+            let mut decoder = ByteDecoder::for_tree(&self.tree, self.block_size);
+            f(decoder
+                .decode_block_slice(&self.tree, wire, len)
+                .map_err(map_pivco_err)?)
+        })
+    }
+
+    fn with_block<R>(
+        &self,
+        block: usize,
+        f: impl FnOnce(&[u8], usize, bool) -> VortexResult<R>,
+    ) -> VortexResult<R> {
         let num_blocks = self.num_blocks();
-        vortex_ensure!(block < num_blocks, "PivcoArray index {index} out of bounds");
+        vortex_ensure!(block < num_blocks, "PivcoArray block {block} out of bounds");
         let offsets = self.block_offsets.try_to_host_sync()?;
         let payload = self.payload.try_to_host_sync()?;
         let lo = le_u32_at(offsets.as_slice(), block)?;
-        let hi = le_u32_at(offsets.as_slice(), block + 1)?;
+        let hi = le_u32_entry(offsets.as_slice(), block + 1)?;
+        let raw = hi & RAW_BLOCK_BIT != 0;
+        let end = usize::try_from(hi & BLOCK_OFFSET_MASK)?;
         let wire = payload
             .as_slice()
-            .get(lo..hi)
+            .get(lo..end)
             .ok_or_else(|| vortex_err!("PivcoArray block {block} out of payload bounds"))?;
-        if le_u32_entry(offsets.as_slice(), block + 1)? & RAW_BLOCK_BIT != 0 {
-            return wire
-                .get(pos % self.block_size)
-                .copied()
-                .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"));
-        }
-        let block_len = if block + 1 == num_blocks {
+        let len = if block + 1 == num_blocks {
             self.last_block_len
         } else {
             self.block_size
         };
-        decode_symbol_at(&self.tree, wire, block_len, pos % self.block_size).map_err(map_pivco_err)
+        let wire = if raw {
+            wire.get(..len)
+                .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"))?
+        } else {
+            wire
+        };
+        f(wire, len, raw)
     }
 
     /// Decodes the array's `len` bytes.
@@ -666,25 +702,7 @@ impl PivcoData {
     where
         F: FnMut(usize, &[u8]),
     {
-        if len == 0 {
-            return Ok(());
-        }
-        self.with_view(|view| {
-            let mut decoder = ByteDecoder::for_tree(self.tree.as_ref(), self.block_size);
-            let num_blocks = view.num_blocks();
-            for block in 0..num_blocks {
-                let blen = view.block_len(block);
-                let slice = if view.block_is_raw(block) {
-                    &view.block_payload(block)[..blen]
-                } else {
-                    decoder
-                        .decode_block_slice(view.block_tree(block), view.block_payload(block), blen)
-                        .map_err(map_pivco_err)?
-                };
-                f(block, slice);
-            }
-            Ok(())
-        })
+        self.for_each_selected_block(len, |_, _, _| true, |b, _, bytes| f(b, bytes))
     }
 
     /// Decodes only blocks for which `should_decode(block_idx, elem_start, block_len)` returns
@@ -692,12 +710,31 @@ impl PivcoData {
     pub fn for_each_selected_block<P, F>(
         &self,
         len: usize,
-        mut should_decode: P,
+        should_decode: P,
         mut f: F,
     ) -> VortexResult<()>
     where
         P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(usize, usize, &[u8]),
+    {
+        self.try_for_each_selected_block(len, should_decode, |block, start, bytes| {
+            f(block, start, bytes);
+            Ok(())
+        })
+    }
+
+    /// Visits selected physical blocks, stopping at the first callback or decoding error.
+    /// The predicate receives the block index, physical start and row count. The callback
+    /// receives the same index and start with all bytes of the block, including sliced edges.
+    pub fn try_for_each_selected_block<P, F>(
+        &self,
+        len: usize,
+        mut should_decode: P,
+        mut f: F,
+    ) -> VortexResult<()>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(usize, usize, &[u8]) -> VortexResult<()>,
     {
         if len == 0 {
             return Ok(());
@@ -722,7 +759,7 @@ impl PivcoData {
                         )
                         .map_err(map_pivco_err)?
                     };
-                    f(block, elem_start, slice);
+                    f(block, elem_start, slice)?;
                 }
                 elem_start += blen;
             }

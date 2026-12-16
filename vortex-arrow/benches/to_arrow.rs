@@ -77,6 +77,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     vortex_decimal_byte_parts::initialize(&session);
     vortex_fsst::initialize(&session);
     vortex_onpair::initialize(&session);
+    vortex_sparse::initialize(&session);
     session.arrays().register(Zstd);
 
     // The Arrow session is otherwise created on its first use, which would be inside the first
@@ -272,7 +273,8 @@ const ARROW_STRING_LAYOUTS: &[ArrowStringLayout] =
 
 const STRING_ROWS: usize = 32_768;
 const STRING_CHUNKS: usize = 4;
-const DICTIONARY_SIZE: usize = 2_048;
+const DICTIONARY_SIZE: usize = 256;
+const DICTIONARY_ROWS: usize = 16 * DICTIONARY_SIZE;
 const SPARSE_DICTIONARY_ROWS: usize = 1_024;
 
 fn string_cases() -> Vec<StringCase> {
@@ -321,7 +323,7 @@ fn structured_strings(len: usize, validity: StringValidity) -> VarBinViewArray {
 
 fn dictionary_codes() -> ArrayRef {
     PrimitiveArray::from_iter(
-        (0..STRING_ROWS).map(|index| u16::try_from(index % DICTIONARY_SIZE).unwrap()),
+        (0..DICTIONARY_ROWS).map(|index| u16::try_from(index % DICTIONARY_SIZE).unwrap()),
     )
     .into_array()
 }
