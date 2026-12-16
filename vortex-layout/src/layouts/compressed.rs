@@ -12,6 +12,9 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::CompressionBatch;
+use vortex_btrblocks::StatefulCompressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -28,16 +31,68 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A boxed compressor function from arrays into compressed arrays.
+type CompressionTaskFn =
+    Box<dyn FnOnce(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send>;
+
+/// A single-use, `Send` compression task reserved from a [`CompressionBatchPlugin`].
+pub struct CompressionTask(CompressionTaskFn);
+
+impl CompressionTask {
+    /// Wraps a single-use compression closure as a [`CompressionTask`].
+    pub fn new(
+        f: impl FnOnce(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send + 'static,
+    ) -> Self {
+        Self(Box::new(f))
+    }
+
+    /// Compresses `chunk` and stages any state update for the owning batch.
+    pub fn compress(self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        (self.0)(chunk, ctx)
+    }
+}
+
+/// A batch of chunks reading one snapshot of a [`StatefulCompressorPlugin`].
 ///
-/// API consumers are free to implement this trait to provide new plugin compressors.
+/// Dropping the batch without calling [`Self::commit`] discards all staged updates.
+pub trait CompressionBatchPlugin: Send {
+    /// Recommended maximum number of jobs to reserve before committing.
+    fn max_jobs(&self) -> usize;
+
+    /// Reserves a single-use [`CompressionTask`] for the next chunk in input order.
+    fn next_job(&mut self) -> CompressionTask;
+
+    /// Commits all completed jobs in reservation order.
+    fn commit(self: Box<Self>) -> VortexResult<()>;
+}
+
+/// A stateful per-column compressor supporting deterministic batched concurrency.
+pub trait StatefulCompressorPlugin: Send + 'static {
+    /// Begins a batch of chunks that read the same snapshot and can run concurrently.
+    fn begin_batch(&mut self) -> Box<dyn CompressionBatchPlugin + '_>;
+}
+
+/// A boxed compressor factory from arrays into compressed arrays.
+///
+/// Stateless plugins only implement [`Self::compress_chunk`]. Plugins that reuse compression
+/// decisions or trained state across chunks of a column can also implement [`Self::stateful`].
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates a stateful compressor for a single logical column, if supported and enabled.
+    ///
+    /// Returning `None` compresses every chunk independently through [`Self::compress_chunk`].
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        None
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.as_ref().stateful()
     }
 }
 
@@ -50,9 +105,49 @@ where
     }
 }
 
+struct StatefulBatchAdapter<'a>(CompressionBatch<'a>);
+
+impl CompressionBatchPlugin for StatefulBatchAdapter<'_> {
+    fn max_jobs(&self) -> usize {
+        self.0.max_jobs()
+    }
+
+    fn next_job(&mut self) -> CompressionTask {
+        let job = self.0.next_job();
+        CompressionTask::new(move |chunk, ctx| job.compress(chunk, ctx))
+    }
+
+    fn commit(self: Box<Self>) -> VortexResult<()> {
+        self.0.commit()
+    }
+}
+
+impl StatefulCompressorPlugin for StatefulCompressor {
+    fn begin_batch(&mut self) -> Box<dyn CompressionBatchPlugin + '_> {
+        Box::new(StatefulBatchAdapter(self.begin_batch()))
+    }
+}
+
+impl CompressorPlugin for CascadingCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
+    }
+}
+
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.0
+            .stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
     }
 }
 
@@ -70,6 +165,7 @@ pub struct CompressingStrategy {
     compressor: Arc<dyn CompressorPlugin>,
     stats: Arc<[Stat]>,
     concurrency: usize,
+    stateful: bool,
 }
 
 impl CompressingStrategy {
@@ -80,6 +176,7 @@ impl CompressingStrategy {
             compressor: Arc::new(compressor),
             stats: Stat::all().collect(),
             concurrency: get_available_parallelism().unwrap_or(1),
+            stateful: true,
         }
     }
 
@@ -88,6 +185,16 @@ impl CompressingStrategy {
     /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Configures whether the strategy creates a stateful per-column compressor via
+    /// [`CompressorPlugin::stateful`] when supported by the compressor.
+    ///
+    /// Defaults to `true`. Pass `false` to compress every chunk independently via
+    /// [`CompressorPlugin::compress_chunk`].
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
         self
     }
 

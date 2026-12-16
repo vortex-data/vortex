@@ -6,17 +6,33 @@
 mod cascade;
 mod constant;
 mod encoded;
+pub(crate) mod plan;
+mod policy;
 mod sample;
 mod select;
+mod stateful;
 mod structural;
 
 use std::sync::Arc;
 
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
+pub use plan::NodeHistory;
+pub use plan::StreamHistory;
+pub use policy::Candidate;
+pub use policy::FreshSelectionPolicy;
+pub use policy::OrderedPolicy;
+pub use policy::PlanReuseOptions;
+pub use policy::PlanReusePolicy;
+pub use policy::SchemeSelector;
+pub use policy::Selected;
+pub use policy::SelectionPolicy;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
+pub use stateful::CompressionBatch;
+pub use stateful::CompressionJob;
+pub use stateful::StatefulCompressor;
 pub(crate) use structural::leaf_validity_slot;
 
 use crate::builtins::IntDictScheme;
@@ -62,6 +78,9 @@ pub struct CascadingCompressor {
     /// Overrides schemes' decisions about which children to compress.
     child_policy: Option<Arc<dyn ChildPolicy>>,
 
+    /// Controls how schemes are selected at each cascade node and batched across chunks.
+    selection_policy: Arc<dyn SelectionPolicy>,
+
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
     allow_constant: bool,
 
@@ -88,6 +107,7 @@ impl CascadingCompressor {
             schemes,
             root_exclusions,
             child_policy: None,
+            selection_policy: Arc::new(PlanReusePolicy::default()),
             allow_constant: true,
             allow_masked: true,
             variant_storage: None,
@@ -99,6 +119,28 @@ impl CascadingCompressor {
     pub fn with_child_policy(mut self, policy: Arc<dyn ChildPolicy>) -> Self {
         self.child_policy = Some(policy);
         self
+    }
+
+    /// Sets the [`SelectionPolicy`] controlling scheme selection and cross-chunk plan/state reuse.
+    ///
+    /// Defaults to [`PlanReusePolicy::default`].
+    pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
+        self.selection_policy = policy;
+        self
+    }
+
+    /// Configures [`PlanReusePolicy`] with `options`, or switches to [`FreshSelectionPolicy`]
+    /// when `None` is passed.
+    pub fn with_plan_reuse(self, options: Option<PlanReuseOptions>) -> Self {
+        match options {
+            Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
+            None => self.with_selection_policy(Arc::new(FreshSelectionPolicy)),
+        }
+    }
+
+    /// Returns the active [`SelectionPolicy`].
+    pub fn selection_policy(&self) -> &Arc<dyn SelectionPolicy> {
+        &self.selection_policy
     }
     /// Configures whether the compressor may emit built-in constant arrays (`vortex.constant`).
     pub fn with_allow_constant(mut self, allow: bool) -> Self {

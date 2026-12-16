@@ -162,7 +162,7 @@ fn estimate_bytes_dictionary(
             exec_ctx,
         );
     };
-    let compressed = compressor.compress_encoded(
+    let (compressed, state) = compressor.compress_encoded_with_state(
         scheme.id(),
         dictionary_encoded(scheme, &dictionary),
         &compress_ctx,
@@ -174,6 +174,7 @@ fn estimate_bytes_dictionary(
     data.get_or_insert_with(|| TrialOutput {
         scheme: scheme.id(),
         array: compressed,
+        state,
     });
     if !score_is_best(score, best_so_far) {
         return Ok(EstimateVerdict::Skip);

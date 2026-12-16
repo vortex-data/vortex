@@ -22,9 +22,13 @@ use crate::BtrBlocksCompressor;
 use crate::CascadingCompressor;
 use crate::ChildPolicy;
 use crate::CompressionSessionExt;
+use crate::FreshSelectionPolicy;
+use crate::PlanReuseOptions;
+use crate::PlanReusePolicy;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::SchemeId;
+use crate::SelectionPolicy;
 use crate::allowed_ids::AllowedIds;
 use crate::schemes::binary;
 use crate::schemes::boolean;
@@ -195,6 +199,7 @@ pub struct BtrBlocksCompressorBuilder {
     pub(crate) allowed: AllowedIds,
     mode: CompressionMode,
     child_policy: Option<Arc<dyn ChildPolicy>>,
+    selection_policy: Option<Arc<dyn SelectionPolicy>>,
 }
 
 impl BtrBlocksCompressorBuilder {
@@ -207,6 +212,7 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::from_session(session),
             mode: CompressionMode::Default,
             child_policy: None,
+            selection_policy: None,
         }
     }
 
@@ -220,6 +226,7 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::all(),
             mode: CompressionMode::All,
             child_policy: None,
+            selection_policy: None,
         }
     }
 
@@ -292,6 +299,24 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
+    /// Sets the [`SelectionPolicy`] used to choose schemes and reuse decisions/state across
+    /// chunks.
+    ///
+    /// Defaults to [`PlanReusePolicy::default`].
+    pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
+        self.selection_policy = Some(policy);
+        self
+    }
+
+    /// Configures [`PlanReusePolicy`] with `options`, or disables reuse by switching to
+    /// [`FreshSelectionPolicy`] when `None` is passed.
+    pub fn with_plan_reuse(self, options: Option<PlanReuseOptions>) -> Self {
+        match options {
+            Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
+            None => self.with_selection_policy(Arc::new(FreshSelectionPolicy)),
+        }
+    }
+
     /// Builds the configured [`BtrBlocksCompressor`] from the schemes that its preset does not
     /// exclude and whose produced serialized IDs are all allowed.
     pub fn build(self) -> BtrBlocksCompressor {
@@ -299,13 +324,17 @@ impl BtrBlocksCompressorBuilder {
         let allow_constant = allowed(&Constant.id());
         let allow_masked = allowed(&Masked.id());
 
-        // The child policy and built-in allowlist apply to the Variant storage compressor too.
+        // The policies and built-in allowlist apply to the Variant storage compressor too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
                 .with_allow_masked(allow_masked);
-            match &self.child_policy {
+            let compressor = match &self.child_policy {
                 Some(policy) => compressor.with_child_policy(Arc::clone(policy)),
+                None => compressor,
+            };
+            match &self.selection_policy {
+                Some(policy) => compressor.with_selection_policy(Arc::clone(policy)),
                 None => compressor,
             }
         };

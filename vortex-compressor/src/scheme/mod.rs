@@ -24,6 +24,7 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
+pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -62,6 +63,24 @@ impl fmt::Display for SchemeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name)
     }
+}
+
+/// Per-scheme reuse and cadence hints consulted by [`PlanReusePolicy`](crate::PlanReusePolicy).
+///
+/// Schemes can override [`Scheme::reuse_policy`] to declare their own evaluation cadence (for
+/// example, trying an expensive scheme once every 60 chunks) or custom replay thresholds without
+/// conflicting with sibling schemes at the same node.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SchemeReusePolicy {
+    /// Only include this scheme in fresh selection every `N` chunks (`chunk_index % N == 0`).
+    ///
+    /// `None` means the scheme is eligible on every fresh selection. When the scheme is already
+    /// the active winner at a node, it still replays on intermediate chunks.
+    pub evaluate_every: Option<u64>,
+    /// Override the challenge cadence when this scheme is the active winner at a node.
+    pub challenge_after: Option<usize>,
+    /// Override the allowed reciprocal ratio deviation when replaying this scheme.
+    pub max_ratio_deviation: Option<f64>,
 }
 
 // TODO(connor): Remove all default implemented methods.
@@ -220,6 +239,12 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<usize> {
         Ok(1)
+    }
+
+    /// Returns optional per-scheme reuse and cadence hints consulted by stateful selection
+    /// policies such as [`PlanReusePolicy`](crate::PlanReusePolicy).
+    fn reuse_policy(&self) -> SchemeReusePolicy {
+        SchemeReusePolicy::default()
     }
 
     /// Cheaply estimate the compression ratio for this scheme on the given array.

@@ -22,8 +22,10 @@
 //! [`Scheme`]: crate::scheme::Scheme
 //! [`Scheme::encode`]: crate::scheme::Scheme::encode
 
+use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
@@ -35,6 +37,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
+use crate::SelectionPolicy;
 use crate::compressor::leaf_validity_slot;
 use crate::scheme::CompressorContext;
 use crate::scheme::Scheme;
@@ -65,6 +68,8 @@ pub struct Child {
     pub kind: ChildKind,
     /// The child array.
     pub array: ArrayRef,
+    /// Optional [`SelectionPolicy`] override chosen by the parent scheme for this child.
+    pub selection_policy: Option<Arc<dyn SelectionPolicy>>,
 }
 
 impl Child {
@@ -76,6 +81,7 @@ impl Child {
                 index,
             },
             array,
+            selection_policy: None,
         }
     }
 
@@ -84,7 +90,17 @@ impl Child {
         Self {
             kind: ChildKind::Validity,
             array: bitmap,
+            selection_policy: None,
         }
+    }
+
+    /// Overrides the [`SelectionPolicy`] used to select a scheme for this child.
+    ///
+    /// For example, a parent scheme that knows a child's shape (such as monotonic offsets) can
+    /// attach an [`OrderedPolicy`](crate::OrderedPolicy) to skip ratio estimation for that child.
+    pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
+        self.selection_policy = Some(policy);
+        self
     }
 }
 
@@ -151,6 +167,21 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
+/// Type-erased per-scheme state shared read-only across concurrent jobs in a batch.
+pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
+
+/// How a winning encoding updates its scheme's saved state at this cascade node.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum StateUpdate {
+    /// Preserve the previously saved state when replaying, or store no state on fresh training.
+    #[default]
+    Keep,
+    /// Save a new state value for subsequent replays.
+    Set(#[expect(dead_code, reason = "read when stateful recording lands")] SchemeState),
+    /// Clear any previously saved state.
+    Clear,
+}
+
 /// A scheme's encoding, with its children not compressed yet.
 ///
 /// The compressor compresses every child in [`compress`](Self::compress) and the bitmap in
@@ -169,6 +200,8 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
+    /// Proposed scheme-state change, committed only if this encoding wins.
+    pub(crate) state: StateUpdate,
 }
 
 impl Debug for Encoded {
@@ -194,6 +227,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
+            state: StateUpdate::Keep,
         }
     }
 
@@ -259,7 +293,9 @@ impl Encoded {
     /// children, then calls `wrap` with its output and the children that remain: the outer ones.
     ///
     /// The outer encoding registers no validity of its own: the result keeps this encoding's,
-    /// which [`with_validity`](Self::with_validity) on the result would replace.
+    /// which [`with_validity`](Self::with_validity) on the result would replace. It also preserves
+    /// any inner state update unless replaced with [`with_state`](Self::with_state) or
+    /// [`clear_state`](Self::clear_state).
     pub fn wrap(
         self,
         compress: Vec<Child>,
@@ -273,6 +309,7 @@ impl Encoded {
             validity,
             ctor,
             uses_compress,
+            state,
         } = self;
         inner_compress.extend(compress);
         inner_keep.extend(keep);
@@ -285,7 +322,24 @@ impl Encoded {
                 wrap(inner, children, exec_ctx)
             }),
             uses_compress,
+            state,
         }
+    }
+
+    /// Saves a state value for subsequent replays of this scheme at the current cascade node.
+    ///
+    /// Only a winning encoding commits state. Omitting this call on replay preserves the previous
+    /// value; fresh selection starts with no state unless this is called.
+    pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
+        self.state = StateUpdate::Set(Arc::new(state));
+        self
+    }
+
+    /// Clears this scheme's previously saved state at the current cascade node if this encoding
+    /// wins.
+    pub fn clear_state(mut self) -> Self {
+        self.state = StateUpdate::Clear;
+        self
     }
 
     /// Registers the encoding's validity. Its bitmap, if any, is compressed.
@@ -308,9 +362,23 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children and constructor.
-    pub(crate) fn into_parts(self) -> (Vec<Child>, Vec<Child>, Option<Validity>, EncodedCtor) {
-        (self.compress, self.keep, self.validity, self.ctor)
+    /// Splits the encoding into its children, constructor, and state update.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<Child>,
+        Vec<Child>,
+        Option<Validity>,
+        EncodedCtor,
+        StateUpdate,
+    ) {
+        (
+            self.compress,
+            self.keep,
+            self.validity,
+            self.ctor,
+            self.state,
+        )
     }
 }
 
