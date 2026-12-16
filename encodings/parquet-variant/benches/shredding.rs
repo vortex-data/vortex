@@ -13,11 +13,11 @@ use divan::Bencher;
 use mimalloc::MiMalloc;
 use parquet_variant_compute::json_to_variant;
 use vortex_array::ArrayRef;
+use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::stream::ArrayStreamExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::ByteBufferMut;
 use vortex_expr::root;
@@ -60,7 +60,7 @@ fn input(session: &VortexSession, rows: usize) -> ArrayRef {
 fn infer_clustered(bencher: Bencher) {
     let session = VortexSession::empty();
     vortex_parquet_variant::initialize(&session);
-    let rows = if cfg!(codspeed) { 128 } else { 1024 };
+    let rows = if cfg!(codspeed) { 32 } else { 256 };
     let array = input(&session, rows * 4);
     let policy = InferredShredding::default().with_max_sampled_rows(rows);
     bencher
@@ -75,8 +75,10 @@ fn project_residual(bencher: Bencher, key: &str) {
         .with::<LayoutSession>()
         .with_handle(runtime.handle());
     vortex_file::register_default_encodings(&session);
+    vortex_functions::initialize(&session);
     vortex_parquet_variant::initialize(&session);
-    let array = input(&session, if cfg!(codspeed) { 128 } else { 4096 });
+    let rows = if cfg!(codspeed) { 32 } else { 1024 };
+    let array = input(&session, rows);
     // Fix the schema so both projections exercise the residual lookup, independent of inference.
     let utf8 = DType::Utf8(Nullability::Nullable);
     let schema = DType::struct_([("job", utf8.clone())], Nullability::Nullable);
@@ -98,16 +100,18 @@ fn project_residual(bencher: Bencher, key: &str) {
     let expr = variant_get(root(), VariantPath::field(key), Some(utf8))
         .bind(file.dtype())
         .unwrap();
+    // Reuse the reader so scan planning and opening the file stay outside the measurement.
+    let reader = file.layout_reader().unwrap();
+    let range = 0..file.row_count();
+    let mut ctx = session.create_execution_ctx();
     bencher.bench_local(|| {
-        let stream = file
-            .scan()
-            .unwrap()
-            .with_projection(expr.clone())
-            .into_array_stream()
+        let read = reader
+            .projection_evaluation(&range, &expr, MaskFuture::new_true(rows))
             .unwrap();
-        let result = runtime.block_on(stream.read_all()).unwrap();
-        result
-            .execute::<VarBinViewArray>(&mut session.create_execution_ctx())
+        runtime
+            .block_on(read)
+            .unwrap()
+            .execute::<VarBinViewArray>(&mut ctx)
             .unwrap()
     });
 }
