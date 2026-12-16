@@ -64,6 +64,37 @@ def test_ipc_stream_metadata() -> None:
     assert reader.stream_metadata == {b"id": b"123"}
 
 
+@pytest.mark.parametrize("error", [BlockingIOError, TimeoutError, InterruptedError, None])
+def test_ipc_resumes_partial_batch(error: type[OSError] | None) -> None:
+    array = vx.array([1, 2, 3])
+    batch, dtype = encode_ipc_array_buffers(array, array_metadata={b"id": b"42"})
+    source = io.BytesIO(b"".join(dtype + batch))
+    # Interrupt the read halfway through the batch's four-byte length prefix.
+    offset = sum(map(len, dtype)) + 2
+
+    class InterruptedSource:
+        interrupted = False
+
+        def read(self, size: int) -> bytes | None:
+            if not self.interrupted:
+                if source.tell() == offset:
+                    self.interrupted = True
+                    if error is None:
+                        return None
+                    raise error("try again")
+                size = min(size, offset - source.tell())
+            return source.read(size)
+
+    reader = vx.ipc.StreamReader(InterruptedSource())
+    if error is not InterruptedError:
+        with pytest.raises(error or BlockingIOError, match="try again" if error else "would block"):
+            next(reader)
+    restored, metadata = next(reader)
+    assert restored.to_arrow_array() == array.to_arrow_array()
+    assert metadata == {b"id": b"42"}
+    assert next(reader, None) is None
+
+
 def test_ipc_writer_rejects_mismatched_dtype_before_writing() -> None:
     sink = io.BytesIO()
     writer = vx.ipc.StreamWriter(sink, vx.array([1]).dtype)

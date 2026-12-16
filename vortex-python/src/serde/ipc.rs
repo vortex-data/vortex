@@ -3,14 +3,18 @@
 
 //! Sequential IPC over caller-owned Python binary streams.
 
+use std::error::Error;
 use std::io;
 use std::io::Read;
 
+use pyo3::exceptions::PyBlockingIOError;
+use pyo3::exceptions::PyOSError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use vortex::array::iter::ArrayIterator;
 use vortex::dtype::DType;
+use vortex::error::VortexError;
 use vortex::ipc::iterator::SyncIPCReader;
 use vortex::ipc::messages::EncoderMessage;
 use vortex::ipc::messages::SyncMessageWriter;
@@ -20,6 +24,7 @@ use super::extract_metadata;
 use super::metadata_dict;
 use crate::arrays::PyArrayRef;
 use crate::dtype::PyDType;
+use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::session::session;
 use crate::writable::PyWritable;
@@ -30,6 +35,10 @@ impl Read for StreamInput {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         Python::attach(|py| {
             let result = self.0.bind(py).call1((buf.len(),))?;
+            // Nonblocking RawIOBase.read() can return None when no data is available.
+            if result.is_none() {
+                return Err(PyBlockingIOError::new_err("read() would block"));
+            }
             let bytes = result.cast::<PyBytes>()?.as_bytes();
             if bytes.len() > buf.len() {
                 return Err(PyValueError::new_err(
@@ -39,11 +48,24 @@ impl Read for StreamInput {
             buf[..bytes.len()].copy_from_slice(bytes);
             Ok(bytes.len())
         })
-        .map_err(io::Error::other)
+        .map_err(io::Error::from)
     }
 }
 
+// io::Error::source() skips the wrapped exception. Recover it so callers can retry a read.
+fn read_error(py: Python, err: VortexError) -> PyVortexError {
+    if let Some(io_err) = err.source().and_then(|e| e.downcast_ref::<io::Error>())
+        && let Some(cause) = io_err.get_ref().and_then(|e| e.downcast_ref::<PyErr>())
+        && cause.is_instance_of::<PyOSError>(py)
+    {
+        return cause.clone_ref(py).into();
+    }
+    err.into()
+}
+
 /// Read a binary IPC stream as (array, metadata) pairs until EOF.
+///
+/// During iteration, retry next() after BlockingIOError or TimeoutError to resume a partial batch.
 #[pyclass(module = "vortex.ipc")]
 pub(super) struct StreamReader(SyncIPCReader<StreamInput>);
 
@@ -53,7 +75,9 @@ impl StreamReader {
     fn new(py: Python, source: &Bound<'_, PyAny>) -> PyVortexResult<Self> {
         let input = StreamInput(source.getattr("read")?.unbind());
         let session = session();
-        Ok(Self(py.detach(|| SyncIPCReader::try_new(input, session))?))
+        py.detach(|| SyncIPCReader::try_new(input, session))
+            .map(Self)
+            .map_err(|err| read_error(py, err))
     }
 
     /// The data type shared by all arrays in this stream.
@@ -76,7 +100,11 @@ impl StreamReader {
         &mut self,
         py: Python<'py>,
     ) -> PyVortexResult<Option<(PyArrayRef, PyMetadata<'py>)>> {
-        let Some(array) = py.detach(|| self.0.next()).transpose()? else {
+        let Some(array) = py
+            .detach(|| self.0.next())
+            .transpose()
+            .map_err(|err| read_error(py, err))?
+        else {
             return Ok(None);
         };
         let metadata = metadata_dict(py, self.0.array_metadata())?;

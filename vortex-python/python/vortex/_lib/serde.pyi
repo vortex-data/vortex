@@ -13,7 +13,7 @@ from .io import _BinaryOutput
 _Metadata = Mapping[bytes, bytes] | pa.KeyValueMetadata
 
 class _BinaryInput(Protocol):
-    def read(self, size: int, /) -> bytes: ...
+    def read(self, size: int, /) -> bytes | None: ...
 
 @final
 class StreamReader:
