@@ -892,6 +892,38 @@ mod tests {
         Ok(())
     }
 
+    /// Zipping Variant branches of different nullability casts the non-nullable branch to the
+    /// nullable result, both when the mask selects only `if_true` and when it is mixed.
+    #[rstest]
+    #[case::all_true(vec![true, true])]
+    #[case::mixed(vec![true, false])]
+    fn test_zip_variant_widens_nullability(#[case] mask: Vec<bool>) -> VortexResult<()> {
+        let len = mask.len();
+        let nullable = DType::Variant(Nullability::Nullable);
+        let value =
+            |value: i32| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable));
+        let if_true = VariantArray::try_new(ConstantArray::new(value(1), len).into_array(), None)?;
+        let if_false = VariantArray::try_new(
+            ConstantArray::new(value(2).cast(&nullable)?, len).into_array(),
+            None,
+        )?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let zipped = Mask::from_iter(mask.iter().copied())
+            .into_array()
+            .zip(if_true.into_array(), if_false.into_array())?
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+
+        assert_eq!(zipped.dtype(), &nullable);
+        assert_eq!(zipped.len(), len);
+        for (i, selected) in mask.into_iter().enumerate() {
+            let expected = value(if selected { 1 } else { 2 }).cast(&nullable)?;
+            assert_eq!(zipped.execute_scalar(i, &mut ctx)?, expected);
+        }
+        Ok(())
+    }
+
     /// Fixed-size binary arrays have no zip kernel, so a mixed mask zips them through the builder
     /// fallback.
     #[test]
