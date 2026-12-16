@@ -25,11 +25,15 @@ if [ "$data" != list ]; then export VORTEX_BENCH_DATA_DIR=/data/bench-$data; fi
 mkdir -p "$out"
 rm -f "$out/$name.jsonl" "$out/$name.manifest.json" "$out/$name.manifest.md"
 case $scan in v1) v1=true ;; v2) v1=false ;; *) echo "scan must be v1 or v2" >&2; exit 2 ;; esac
+# BENCH_BIN=<path> runs another build of datafusion-bench, such as another branch's.
 # CORES=<n> confines the benchmark, not the simulator, to the first n cores. The peak resident
 # memory of the benchmark process goes to stderr as `maxrss_kb <n>`.
 pin=()
 if [ -n "${CORES:-}" ]; then pin=(taskset -c "0-$((CORES - 1))"); fi
-cmd=(/usr/bin/time -f "maxrss_kb %M" "${pin[@]}" "$bin/datafusion-bench" "$suite" --formats "${FORMATS:-vortex}" --scan-v1 "$v1"
+# The benchmark process alone runs under a memory limit (MEM, default 45G), so that one that
+# grows without bound is killed and the machine is not. Files warmed beforehand stay cached.
+cmd=(systemd-run --user --scope -q -p "MemoryMax=${MEM:-45G}" -p MemorySwapMax=0
+  /usr/bin/time -f "maxrss_kb %M" "${pin[@]}" "${BENCH_BIN:-$bin/datafusion-bench}" "$suite" --formats "${FORMATS:-vortex}" --scan-v1 "$v1"
   -i "${ITERATIONS:-5}" --hide-progress-bar -d gh-json -o "$out/$name.jsonl" "$@")
 cd "$root"
 case $storage in

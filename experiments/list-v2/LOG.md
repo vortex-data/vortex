@@ -2191,6 +2191,151 @@ Peak resident memory, GB:
 (The run of StatPopGen on S3 at 4 cores logged a failure after it had written its results: I
 edited `bench.sh` while it ran. Its numbers are in the table.)
 
+## E39: the index spaced by element bytes, against the old index, no index and #12435 (2026-12-16, `27c3869a3`)
+
+The file writer cuts a column into chunks by bytes (1 MiB uncompressed, a multiple of 8,192
+rows), and the index was spaced by elements: 65,536 of them are 1/16 of a chunk of `int8`,
+half a chunk of `int64`, 8 chunks of 400-byte strings, and 64 MB of leaf data when an element
+is a vector of 256 floats. `27c3869a3` spaces the anchors by uncompressed element bytes, 1 MiB,
+greedily (a list is anchored once the elements since the last anchor weigh a spacing), with no
+cap. Same wire format, same reader.
+
+Two tables were added for the case (`34ae1d545`): `docs` (`list<utf8>`, about 8 passages of
+100-700 bytes, queries 9xx) and `multi_vec` (`list<list<f32>>`, about 6 vectors of 256 floats,
+queries 10xx).
+
+Configurations: `old` the 65,536-element index, `noindex` the same files read with
+`VORTEX_LIST_INDEX=off`, `rk` the head of #12435 (`origin/rk/scan-v2-list-layout`, 43 commits
+of `develop` newer than this branch's base, built in a worktree with this branch's benchmark
+code) on the `old` files, whose index it ignores, `new` the byte-spaced index, `new-x` the same
+without narrowing (`VORTEX_LIST_INDEX_EXACT`). (A sixth, spaced by the heaviest column of a
+struct, came out identical to `new`: the weighting was a no-op, fixed after this run.) Files
+are read twice before every NVMe run and only the benchmark process is under the memory cap:
+the first attempt read freshly written files under the cap and every iteration was cold.
+
+Ratio to V1 with the list layout, minimum and median. NVMe is one run (`e39-*`), S3 two runs
+pooled (`e39-r1-*`, `e39-r2-*`), on the simulator with shared bandwidth.
+
+| NVMe | old | noindex | rk | new | new-x |
+| ---- | --- | ------- | -- | --- | ----- |
+| PolarSignals | 0.81 | 0.81 | 0.82 | 0.79 | 0.80 |
+| StatPopGen | 0.99 | 0.98 | 0.96 | 0.98 | 0.98 |
+| everything | 0.95 | 0.94 | 1.02 | 0.95 | 0.95 |
+| 1% range | 0.87 | 0.88 | **0.72** | 0.85 | 0.86 |
+| one row | 0.74 | 0.74 | 0.74 | 0.74 | 0.74 |
+| filter 1% | 0.77 | 0.64 | 0.70 | 0.68 | 0.69 |
+| filter 50% | 0.86 | 0.84 | 0.95 | 0.84 | 0.86 |
+| `LIMIT 10` | 1.14 | 1.07 | 1.06 | 1.15 | 1.22 |
+
+| S3 | old | noindex | rk | new | new-x |
+| -- | --- | ------- | -- | --- | ----- |
+| PolarSignals | 0.82, 0.83 | 0.84, 0.92 | 0.83, 0.88 | 0.81, 0.84 | 0.80, 0.85 |
+| StatPopGen | 0.75, 0.76 | 0.93, 0.95 | 0.96, 0.96 | 0.75, 0.77 | 0.76, 0.76 |
+| everything | 0.94, 0.91 | 1.00, 1.03 | 1.21, 1.18 | 0.93, 0.89 | 0.91, 0.87 |
+| 1% range | 0.73, 0.72 | 0.89, 0.90 | 0.89, 0.86 | 0.74, 0.70 | 0.74, 0.69 |
+| one row | 0.72, 0.72 | 0.96, 0.98 | 0.95, 0.98 | 0.70, 0.70 | 0.71, 0.69 |
+| filter 1% | 0.84, 0.87 | 0.73, 0.79 | 0.92, 0.99 | 0.77, 0.78 | 0.76, 0.81 |
+| filter 50% | 0.90, 0.93 | 0.95, 0.95 | 1.21, 1.19 | 0.89, 0.89 | 0.91, 0.91 |
+| `LIMIT 10` | 0.55, 0.58 | 0.98, 0.97 | 0.97, 0.98 | 0.53, 0.59 | 0.59, 0.60 |
+
+Single queries the suite numbers hide (S3, minimum):
+
+| Query | old | noindex | rk | new | new-x |
+| ----- | --- | ------- | -- | --- | ----- |
+| `multi_vec` filter 1% (q1003) | **1.26** | 0.38 | 0.35 | 0.43 | 0.42 |
+| `multi_vec` `LIMIT 10` (q1009) | 0.65 | 0.95 | 0.92 | 0.37 | 0.47 |
+| `docs` filter 1% (q903) | 1.09 | 0.76 | 0.74 | 0.92 | 0.94 |
+| `heavy_tail` filter 1% (q203) | 0.60 | 0.45 | 0.46 | 0.67 | 0.68 |
+| `heavy_tail` `LIMIT 10` (q209) | 0.58 | 1.06 | 1.15 | 0.77 | 0.87 |
+| `events` `LIMIT 10` (q809) | 0.70 | 1.06 | 1.05 | 0.62 | 0.91 |
+| `deep` filter 1% (q703) | 0.64 | 0.76 | 1.48 | 0.64 | 0.66 |
+| StatPopGen q07, q08 | 0.56 | 0.76, 0.83 | 0.94, 0.95 | 0.56, 0.57 | 0.55, 0.56 |
+
+Layout flatbuffer bytes (`vx inspect`): no index / old / new.
+
+| File | no index | old | new |
+| ---- | -------- | --- | --- |
+| `short` | 246,760 | 263,944 | 281,136 |
+| `fixed_long` | 55,936 | 71,568 | 71,816 |
+| `structs` | 477,992 | 511,136 | 659,592 |
+| `deep` | 71,808 | 98,952 | 108,080 |
+| `docs` | - | 55,352 | 78,216 |
+| `multi_vec` | - | 131,696 | 101,976 |
+| PolarSignals | 62.1K | 70,360 | 107,816 |
+| StatPopGen | 1,014K | 1,052,352 | 1,140,928 |
+
+- **Any index beats none and beats #12435 on S3**: StatPopGen 0.75 against 0.93 and 0.96, one
+  row 0.70 against 0.96, `LIMIT 10` 0.53 against 0.98. #12435 pays a round per list level
+  (`deep` filter 1.48, `events` and `structs` full scans) and has no slot sharing (full scans
+  1.21, filter 50% 1.21).
+- **On NVMe the three designs are level on the acceptance suites.** #12435 is ahead on 1%
+  ranges (0.72 against 0.85): it cuts chunks four times smaller. It is behind on full scans
+  and half-selective filters for the same reason. E41 takes the win without the loss.
+- **The byte-spaced index fixes heavy elements**: `multi_vec` filter 1.26 to 0.43 on S3 and
+  1.47 to 0.66 on NVMe. On the acceptance suites it equals the old one.
+- **It is worse than the old one where the old one happened to fit**: `heavy_tail` (`int64`
+  elements, 131,072 to a chunk). The old anchors sat on multiples of 65,536 elements, which
+  are chunk boundaries, so a read between two anchors was one chunk. Greedy byte spacing puts
+  an anchor every one to two chunks' worth, nowhere in particular, so the same read is two or
+  three chunks. The same shows against `noindex` on scattered filters (q203 0.67 against 0.45,
+  q903 0.92 against 0.76): reading ahead costs bytes that offsets-first does not read.
+- **Narrowing is now worth little except on deep nesting**: `LIMIT 10` 0.53 against 0.59 on
+  S3, almost all of it `events` (0.62 against 0.91).
+- **The index grew**, because a struct was weighed whole: PolarSignals' layout by 53% over
+  the old index. Fixed by weighing the heaviest column (below).
+
+What this says about the index: the bytes a read costs are whole chunks, so what matters is
+where the anchors sit relative to chunk boundaries, not only how far apart they are. Every
+chunk the writer cuts is a multiple of 8,192 rows, and a column of fixed-width values is cut
+at a power of two of rows (`int64` 131,072, `float32` 262,144, dictionary codes 524,288,
+400-byte strings 8,192). E42 puts the anchors on that grid.
+
+## E40: chunks of the string tables cut 16 times smaller (2026-12-16)
+
+`docs` and `strings` were behind V1 on 1% ranges with any index or none (`docs` 1.85 on NVMe).
+`c16` is `VORTEX_SCAN_CHUNK_VALUES=131072`. Ratio to V1, minimum (`e40-*`, five iterations).
+
+| Query | NVMe base | NVMe c16 | S3 base | S3 c16 |
+| ----- | --------- | -------- | ------- | ------ |
+| `strings` everything (q500) | 0.86 | 0.95 | 0.88 | 0.89 |
+| `strings` 1% range (q501) | 1.13 | **0.65** | 0.74 | 0.69 |
+| `strings` filter 1% (q503) | 0.55 | 0.64 | 0.84 | 0.87 |
+| `strings` filter 50% (q505) | 0.70 | 0.78 | 0.83 | 0.98 |
+| `docs` everything (q900) | 1.11 | 1.06 | 1.06 | 1.00 |
+| `docs` 1% range (q901) | 1.81 | **1.47** | 1.15 | 0.78 |
+| `docs` filter 50% (q905) | 1.00 | 1.01 | 0.98 | 0.97 |
+
+Smaller chunks help a small range, which otherwise is one or two chunks on one or two cores,
+and cost a tenth on scans that already have a chunk for every core. The same trade as E29
+(`share4`) and as #12435. So the chunk size should follow how much of the scan pruning keeps:
+E41.
+
+## E38b: what a slot carries, with fewer cores (2026-12-16)
+
+`VORTEX_SCAN_SLOT_VALUES` at 4M (the default), 16M and 64M, on S3 at 16, 8 and 32 cores, and
+on NVMe at 32. Ratio to V1 at the same cores, minimum and median (`e38b-*`; listbench is shapes
+0, 3 and 5).
+
+| S3 cores | Suite | 4M | 16M | 64M |
+| -------- | ----- | -- | --- | --- |
+| 32 | PolarSignals | 0.80, 0.84 | 0.80, 0.86 | 0.79, 0.83 |
+| 32 | StatPopGen | 0.76, 0.78 | 0.75, 0.78 | 0.75, 0.78 |
+| 32 | listbench | 0.84, 0.83 | 0.81, 0.78 | 0.82, 0.80 |
+| 16 | PolarSignals | 0.78, 0.85 | 0.79, 0.85 | 0.78, 0.86 |
+| 16 | StatPopGen | 0.89, 0.95 | **0.82, 0.82** | 0.81, 0.83 |
+| 16 | listbench | 0.82, 0.85 | 0.75, 0.78 | 0.76, 0.77 |
+| 8 | PolarSignals | 0.81, 0.81 | 0.80, 0.82 | 0.81, 0.81 |
+| 8 | StatPopGen | 0.89, 0.98 | **0.82, 0.83** | 0.82, 0.83 |
+| 8 | listbench | 0.66, 0.69 | 0.58, 0.59 | 0.56, 0.57 |
+
+On NVMe at 32 cores the three are the same (PolarSignals 0.82/0.81/0.81, StatPopGen 1.00,
+listbench 0.79). Peak memory does not move with the slot (StatPopGen 8.0-8.1 GB at 32 cores,
+5.3-5.9 at 8; V1 9.9-10.3 and 6.9).
+
+16M is as good or better in every row and 64M adds nothing, so `SLOT_VALUES` is 16M: eight
+2M-value chunks to a slot. StatPopGen at 16 cores per query: q02 1.04 to 0.83, q05 1.44 to
+0.84, q09 1.06 to 0.87.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
