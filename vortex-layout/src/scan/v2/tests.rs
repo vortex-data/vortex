@@ -704,16 +704,32 @@ async fn zone_maps_filter_reads_only_the_kept_chunk() -> VortexResult<()> {
     Ok(())
 }
 
-/// V2 rejects list layouts: their element ranges are only known once their offsets are read.
+/// V2 reads list layouts: a table with a list column comes back as it was written, with a
+/// filter on another column or without.
 #[tokio::test]
-async fn list_layouts_return_an_error() -> VortexResult<()> {
+async fn list_layouts_scan_like_any_other() -> VortexResult<()> {
     let session = new_session().with_tokio();
     let strategy = TableStrategy::new(chunked_flat(), chunked_flat()).with_list_layout();
     let (segments, layout) = write(&session, &strategy).await?;
-    let error = run_scan(builder(&session, &segments, &layout)?)
-        .await
-        .expect_err("V2 must reject an unsupported layout");
-    assert!(error.to_string().contains("vortex.plan.list_pack"));
+    let chunks = (0..CHUNKS)
+        .map(|chunk| table_chunk(chunk * CHUNK_ROWS))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let expected = ChunkedArray::try_new(chunks, layout.dtype().clone())?.into_array();
+
+    let scan = builder(&session, &segments, &layout)?;
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+    assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+
+    // `ints` holds the row number.
+    let kept = gt_eq(get_item("ints", root()), lit(2400i32));
+    let scan =
+        builder(&session, &segments, &layout)?.with_some_filter(Some(kept.bind(layout.dtype())?));
+    let actual = collect_scan(scan.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        expected.slice(2400..CHUNKS * CHUNK_ROWS)?,
+        &mut session.create_execution_ctx()
+    );
     Ok(())
 }
 
@@ -993,7 +1009,7 @@ async fn assert_projection_reads(
 
 #[test]
 fn partition_rows_tile_the_file_on_row_blocks() {
-    let (file_size, row_count) = (1_000u64, 100_000u64);
+    let (file_size, row_count) = (1_000u64, 4_000_000u64);
     let bytes = [0..300, 300..600, 600..1_000];
     let rows: Vec<_> = bytes
         .iter()
@@ -1011,4 +1027,23 @@ fn partition_rows_tile_the_file_on_row_blocks() {
         0..0,
         "a range inside one block owns no rows"
     );
+}
+
+/// A file of few rows, which an engine splits by bytes only when its rows are heavy, is cut on
+/// a finer grid, so that every one of an engine's partitions owns rows.
+#[test]
+fn partitions_of_a_file_of_few_rows_all_own_rows() {
+    let (file_size, row_count, partitions) = (3_200u64, 100_000u64, 32u64);
+    let rows: Vec<_> = (0..partitions)
+        .map(|partition| {
+            let bytes = partition * 100..(partition + 1) * 100;
+            super::partition_row_range(bytes, file_size, row_count)
+        })
+        .collect();
+    assert_eq!(rows[0].start, 0);
+    assert_eq!(rows[rows.len() - 1].end, row_count);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+    }
+    assert!(rows.iter().all(|rows| !rows.is_empty()), "{rows:?}");
 }
