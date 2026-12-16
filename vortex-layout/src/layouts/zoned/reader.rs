@@ -4,6 +4,7 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use futures::future::BoxFuture;
 use futures::future::try_join_all;
@@ -33,7 +34,9 @@ use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::VTable;
+use crate::expr_cache::WeakExprCache;
 use crate::layouts::zoned::ZoneMapSpec;
+use crate::layouts::zoned::pruning::PruningFutures;
 use crate::layouts::zoned::pruning::PruningState;
 use crate::segments::SegmentSource;
 
@@ -44,6 +47,8 @@ pub struct ZonedReader {
     lazy_children: Arc<LazyReaderChildren>,
     /// The pruning state of each zone map the reader prunes with, in child order.
     pruning: Vec<PruningState>,
+    /// Keep the predicate identity stable across splits of the same projection.
+    projection_predicates: LazyLock<WeakExprCache<BoundExpression>>,
 }
 
 impl ZonedReader {
@@ -101,6 +106,7 @@ impl ZonedReader {
 
         Ok(Arc::new(Self {
             pruning,
+            projection_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             dtype: layout.dtype().clone(),
             row_count: layout.row_count(),
             name,
@@ -108,9 +114,45 @@ impl ZonedReader {
         }))
     }
 
+    fn zone_pruning(&self, expr: &BoundExpression) -> Vec<(u64, PruningFutures)> {
+        self.pruning
+            .iter()
+            .filter_map(|state| Some((state.zone_len(), state.pruning_futures(expr)?)))
+            .collect()
+    }
+
     fn data_child(&self) -> VortexResult<&LayoutReaderRef> {
         self.lazy_children.get(0)
     }
+}
+
+/// Start independent table reads together, then evaluate predicates in order until
+/// there are no selected rows left.
+async fn prune_zones(
+    pruning: Vec<(u64, PruningFutures)>,
+    rows: &Range<u64>,
+    mut mask: Mask,
+) -> VortexResult<Mask> {
+    if mask.all_false() {
+        return Ok(mask);
+    }
+    let unread = pruning
+        .iter()
+        .map(|(_, futures)| &futures.zone_map)
+        .filter(|zone_map| zone_map.peek().is_none())
+        .cloned();
+    try_join_all(unread).await?;
+
+    for (zone_len, futures) in pruning {
+        let pruned = futures.result.await?.mask()?;
+        if !pruned.all_false() {
+            mask = mask.bitand(&kept_rows(&pruned, zone_len, rows)?);
+            if mask.all_false() {
+                break;
+            }
+        }
+    }
+    Ok(mask)
 }
 
 /// Returns the rows of `row_range` that lie in zones which `pruned_zones` does not prune.
@@ -175,11 +217,7 @@ impl LayoutReader for ZonedReader {
 
         // Every zone map that can prune `expr` is asked for here, which registers the reads of
         // their tables before any is polled, so the segment source can coalesce them.
-        let pruning: Vec<_> = self
-            .pruning
-            .iter()
-            .filter_map(|pruning| Some((pruning.zone_len(), pruning.pruning_futures(expr)?)))
-            .collect();
+        let pruning = self.zone_pruning(expr);
         if pruning.is_empty() {
             trace!("Stats pruning evaluation: not prune-able {expr}");
             return Ok(data_eval);
@@ -193,28 +231,7 @@ impl LayoutReader for ZonedReader {
             trace!("Invoking stats pruning evaluation {}: {}", name, expr);
 
             let mask_density = mask.density();
-            let mut stats_mask = mask;
-
-            // The tables that are not read yet are read at once, rather than one round trip
-            // after another.
-            let unread = pruning
-                .iter()
-                .map(|(_, futures)| &futures.zone_map)
-                .filter(|zone_map| zone_map.peek().is_none())
-                .cloned();
-            try_join_all(unread).await?;
-
-            // Keep a row only if no zone map prunes it. Once every row is pruned, the zone maps
-            // that are left are not evaluated.
-            for (zone_len, futures) in pruning {
-                if stats_mask.all_false() {
-                    break;
-                }
-                let pruned_zones = futures.result.await?.mask()?;
-                let kept = kept_rows(&pruned_zones, zone_len, &row_range)?;
-                assert_eq!(kept.len(), stats_mask.len(), "Mask length mismatch");
-                stats_mask = stats_mask.bitand(&kept);
-            }
+            let mut stats_mask = prune_zones(pruning, &row_range, mask).await?;
 
             // Forward to data child for further pruning.
             if !stats_mask.all_false() {
@@ -256,12 +273,11 @@ impl LayoutReader for ZonedReader {
         {
             return data.projection_evaluation(row_range, expr, mask);
         }
-        let predicate = is_not_null(expr.clone());
-        let pruning: Vec<_> = self
-            .pruning
-            .iter()
-            .filter_map(|state| Some((state.zone_len(), state.pruning_futures(&predicate)?)))
-            .collect();
+        // The cached predicate must not keep its own weak key alive.
+        let predicate = self
+            .projection_predicates
+            .get_or_insert_with(expr, || is_not_null(expr.detach_identity()));
+        let pruning = self.zone_pruning(&predicate);
         if pruning.is_empty() {
             return data.projection_evaluation(row_range, expr, mask);
         }
@@ -271,16 +287,7 @@ impl LayoutReader for ZonedReader {
         let expr = expr.clone();
         Ok(Box::pin(async move {
             let selected = mask.await?;
-            let mut read = selected.clone();
-            for (zone_len, futures) in pruning {
-                if read.all_false() {
-                    break;
-                }
-                let pruned = futures.result.await?.mask()?;
-                if !pruned.all_false() {
-                    read = &read & &kept_rows(&pruned, zone_len, &rows)?;
-                }
-            }
+            let read = prune_zones(pruning, &rows, selected.clone()).await?;
             let count = selected.true_count();
             if read.all_false() {
                 let null = Scalar::null(expr.dtype().clone());
@@ -510,6 +517,29 @@ mod test {
             let expected = PrimitiveArray::from_option_iter([None, Some(1i64), Some(3), None]);
             assert_arrays_eq!(result, expected.into_array(), &mut ctx);
             assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn projection_evaluates_the_zone_predicate_once_across_splits() -> VortexResult<()> {
+        let (segments, layout) = nullable_layout();
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+            let expr = vortex_expr::cast(root(), dtype).bind(reader.dtype())?;
+            for rows in [0..3, 6..9] {
+                let result = reader
+                    .projection_evaluation(&rows, &expr, MaskFuture::new_true(3))?
+                    .await?;
+                assert_eq!(result.len(), 3);
+            }
+            let reader = reader
+                .as_any()
+                .downcast_ref::<ZonedReader>()
+                .vortex_expect("zoned reader");
+            assert_eq!(reader.pruning[0].evaluations.load(Ordering::Relaxed), 1);
             Ok(())
         })
     }
