@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use futures::future::BoxFuture;
 use futures::future::try_join_all;
 use tracing::trace;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
@@ -47,6 +48,7 @@ pub struct ZonedReader {
     lazy_children: Arc<LazyReaderChildren>,
     /// The pruning state of each zone map the reader prunes with, in child order.
     pruning: Vec<PruningState>,
+    prune_projections: bool,
     /// Keep the predicate identity stable across splits of the same projection.
     projection_predicates: LazyLock<WeakExprCache<BoundExpression>>,
 }
@@ -104,8 +106,15 @@ impl ZonedReader {
             }
         }
 
+        // A Variant null count alone cannot tell which object keys are absent.
+        // Skip predicate construction for these files on every split.
+        let prune_projections = !layout.dtype().is_variant()
+            || zone_maps.iter().any(|map| {
+                map.is_readable() && map.aggregate_fns().iter().any(|f| !f.is::<NullCount>())
+            });
         Ok(Arc::new(Self {
             pruning,
+            prune_projections,
             projection_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             dtype: layout.dtype().clone(),
             row_count: layout.row_count(),
@@ -269,7 +278,10 @@ impl LayoutReader for ZonedReader {
         let data = self.data_child()?;
         // Do not add a zone table read to ordinary column scans. For computed nullable
         // projections, a proof that IS NOT NULL cannot match gives the result directly.
-        if expr.is_root() || !expr.dtype().is_nullable() || mask.peek().is_some_and(Mask::all_false)
+        if !self.prune_projections
+            || expr.is_root()
+            || !expr.dtype().is_nullable()
+            || mask.peek().is_some_and(Mask::all_false)
         {
             return data.projection_evaluation(row_range, expr, mask);
         }
