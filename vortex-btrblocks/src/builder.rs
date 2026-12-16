@@ -697,17 +697,25 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco` is a member of the `unstable` edition only, so its scheme is used only
-    /// when that edition is enabled, and never by the CUDA preset,
-    /// which cannot decode them.
+    /// Binned writes a Pivco child, so both plugins must be registered and permitted.
     #[rstest]
-    #[case::stable(false)]
-    #[case::unstable(true)]
-    fn pivco_follows_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    #[case::stable(false, true, true)]
+    #[case::unstable(true, true, true)]
+    #[case::missing_pivco(true, false, true)]
+    #[case::missing_binned(true, true, false)]
+    fn pivco_and_binned_follow_the_unstable_edition(
+        #[case] unstable: bool,
+        #[case] register_pivco: bool,
+        #[case] register_binned: bool,
+    ) -> VortexResult<()> {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
-        vortex_pivco::initialize(&session);
-        vortex_binned::initialize(&session);
+        if register_pivco {
+            vortex_pivco::initialize(&session);
+        }
+        if register_binned {
+            vortex_binned::initialize(&session);
+        }
         for family in EDITION_FAMILIES {
             session.editions().declare_family(family)?;
         }
@@ -732,10 +740,11 @@ mod tests {
             let has = |preset: &BtrBlocksCompressorBuilder| {
                 preset.allowed_schemes().iter().any(|s| s.id() == id)
             };
-            assert_eq!(has(&builder), unstable);
+            let enabled = unstable && register_pivco && (id == pivco || register_binned);
+            assert_eq!(has(&builder), enabled);
             assert_eq!(
                 has(&compact),
-                unstable && (id == pivco || !cfg!(feature = "pco"))
+                enabled && (id == pivco || !cfg!(feature = "pco"))
             );
             assert!(!has(&cuda));
         }

@@ -53,6 +53,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_binned::Binned;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
@@ -97,8 +98,10 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
+use crate::schemes::float::BinnedFloatScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
@@ -1074,11 +1077,6 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
 
 #[test]
 fn binned_numeric_selection() -> VortexResult<()> {
-    use vortex_binned::Binned;
-
-    use crate::schemes::float::BinnedFloatScheme;
-    use crate::schemes::integer::BinnedIntScheme;
-
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = CascadingCompressor::new(vec![&BinnedIntScheme, &BinnedFloatScheme]);
     let short = PrimitiveArray::from_iter(0..1024u32).into_array();

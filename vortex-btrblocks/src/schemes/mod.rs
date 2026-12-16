@@ -57,15 +57,19 @@ use crate::Encoded;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme;
 
-/// The array's stats cache is shared between selection and encoding. Keep only
-/// the estimate so the sample and candidate tables can be dropped immediately.
-fn int_binned_estimate(data: &ArrayAndStats, mask: &Mask) -> Option<IntBinnedEstimate> {
-    struct CachedEstimate(Option<IntBinnedEstimate>);
+/// Selection and encoding share the estimate. Execute validity only on a cache miss
+/// so looking up the chosen strategy never decodes the bitmap again.
+fn int_binned_estimate(
+    data: &ArrayAndStats,
+    mask: impl FnOnce() -> VortexResult<Mask>,
+) -> VortexResult<Option<IntBinnedEstimate>> {
+    struct CachedEstimate(VortexResult<Option<IntBinnedEstimate>>);
 
-    data.get_or_insert_with(|| {
-        CachedEstimate(estimate_int_binned_bpv(data.array_as_primitive(), mask))
-    })
-    .0
+    let cached = data.get_or_insert_with(|| {
+        let prim = data.array_as_primitive();
+        CachedEstimate(mask().map(|mask| estimate_int_binned_bpv(prim, &mask)))
+    });
+    cached.0.clone()
 }
 
 /// Account for the validity bitmap and leave room for estimation error before
@@ -97,15 +101,15 @@ fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionE
             if best_bpv.is_some_and(|bits| bits <= overhead + 1.0) {
                 return Ok(EstimateVerdict::Skip);
             }
-            let mask = validity.execute_mask(prim.len(), exec_ctx)?;
+            let mut mask = || validity.execute_mask(prim.len(), exec_ctx);
             let estimate = match prim.ptype() {
                 PType::F64 => {
-                    vortex_binned::estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask)
+                    vortex_binned::estimate_learned_f64_bpv(prim.as_slice::<f64>(), &mask()?)
                 }
                 PType::F32 => {
-                    vortex_binned::estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask)
+                    vortex_binned::estimate_learned_f32_bpv(prim.as_slice::<f32>(), &mask()?)
                 }
-                _ => int_binned_estimate(data, &mask)
+                _ => int_binned_estimate(data, mask)?
                     .filter(|e| {
                         !e.dict_bpv
                             .is_some_and(|dict| dict - e.bpv < 1.0 || e.bpv > dict * 0.80)

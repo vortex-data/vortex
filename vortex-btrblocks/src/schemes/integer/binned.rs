@@ -62,8 +62,8 @@ impl Scheme for BinnedIntScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let prim = data.array_as_primitive();
-        let mask = prim.validity()?.execute_mask(prim.len(), exec_ctx)?;
-        let strategy = super::super::int_binned_estimate(data, &mask)
+        let mask = || prim.validity()?.execute_mask(prim.len(), exec_ctx);
+        let strategy = super::super::int_binned_estimate(data, mask)?
             .map_or(BinnedIntStrategy::Explicit, |est| est.strategy);
         // A sample can miss a negative value. Check the cached column minimum
         // before choosing Pow2 so genuine encoder errors propagate.
