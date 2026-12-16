@@ -7,61 +7,32 @@
     clippy::cast_possible_truncation
 )]
 
-use binned::POW2_EBITS;
+mod compat;
+
 use binned::f32_to_ordered_quant;
 use binned::f64_to_ordered_quant;
-use binned::learn_bins_dp;
-use binned::pow2_sym;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_mask::Mask;
 use vortex_pivco::ByteOptions;
 
+use self::compat::BinStats;
+pub use self::compat::BinnedIntStrategy;
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
 use crate::compress::sample_values;
 
-/// Strategy selected by `BinnedIntScheme` for encoding an integer column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinnedIntStrategy {
-    /// Implicit power-of-2 bins anchored at `0` (0 table bytes in metadata; non-negative values).
-    Pow2,
-    /// Sampled DP-learned contiguous variable-width bins (supports negative values and clusters).
-    Explicit,
+const ESTIMATE_SAMPLE_TARGET: usize = 2048;
+// Bound the cost of evaluating each candidate. BinStats scores the full sample.
+const TRAINING_QUANTILES: usize = 32;
+
+fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option<f64> {
+    let stats = BinStats::learned(sample, n, &mut [0; TRAINING_QUANTILES])?;
+    estimate_bpv(&stats, sample.len(), n, ordered_tree)
 }
 
-// Estimation is repeated across candidates and children. Bound the quadratic
-// interval search with quantiles, then score the bins against the entire sample.
-// The actual encoder still learns its table from the full training sample.
-fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option<f64> {
-    const QUANTILES: usize = 32;
-    sample.sort_unstable();
-    let sample_len = sample.len();
-    let min = *sample.first()?;
-    let max = *sample.last()?;
-    let mut training = [0; QUANTILES];
-    let points = if sample_len <= QUANTILES {
-        &mut *sample
-    } else {
-        for (i, q) in training.iter_mut().enumerate() {
-            *q = sample[i * (sample_len - 1) / (QUANTILES - 1)];
-        }
-        &mut training[..]
-    };
-    let (lowers, widths) = learn_bins_dp(points, n, min, max);
-    let mut counts = [0u64; 256];
-    let mut start = 0;
-    let mut raw_bits = 0;
-    for (bin, &width) in widths.iter().enumerate() {
-        let end = match lowers.get(bin + 1) {
-            Some(&next) => start + sample[start..].partition_point(|&q| q < next),
-            None => sample_len,
-        };
-        counts[bin] = (end - start) as u64;
-        raw_bits += counts[bin] * u64::from(width);
-        start = end;
-    }
+fn estimate_bpv(stats: &BinStats, sample_len: usize, n: usize, ordered_tree: bool) -> Option<f64> {
     let estimate = |opts: ByteOptions| {
         vortex_pivco::estimate_byte_compressed_bits(
-            &counts,
+            &stats.counts,
             sample_len,
             DEFAULT_BINNED_BLOCK_SIZE,
             opts.with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
@@ -73,11 +44,11 @@ fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option
     if ordered_tree {
         bits = bits.min(estimate(ByteOptions::op_pha())?);
     }
-    let overhead = (lowers.len() * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32) * 8;
-    Some((bits as f64 + raw_bits as f64) / sample_len as f64 + overhead as f64 / n as f64)
+    let overhead = (stats.explicit_bins * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32) * 8;
+    Some(
+        (bits as f64 + stats.residual_bits as f64) / sample_len as f64 + overhead as f64 / n as f64,
+    )
 }
-
-const ESTIMATE_SAMPLE_TARGET: usize = 2048;
 
 /// Estimated bits per value for an explicit `f64` bin table.
 /// Returns `None` for a mismatched mask or insufficient valid samples.
@@ -156,8 +127,6 @@ pub fn estimate_int_binned_bpv(
     }
     let all_nonneg = bias == 0 || sample_ordered.iter().all(|&q| q >= bias);
     let sample_len = sample_ordered.len();
-    let num_blocks = n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE);
-    let block_overhead_bpv = ((num_blocks * 16 + 32) * 8) as f64 / (n as f64);
 
     let dict_bpv = |distinct: usize| {
         (distinct * 4 <= sample_len).then(|| {
@@ -168,27 +137,12 @@ pub fn estimate_int_binned_bpv(
     };
 
     let pow2_bpv = if all_nonneg {
-        let mut counts = [0u64; 256];
-        let mut raw_bits_total = 0u64;
-        for &v in &sample_ordered {
-            let s = pow2_sym(v - bias);
-            counts[usize::from(s)] += 1;
-            raw_bits_total += u64::from(POW2_EBITS[usize::from(s)]);
-        }
-        let sym_bits = vortex_pivco::estimate_byte_compressed_bits(
-            &counts,
-            sample_len,
-            DEFAULT_BINNED_BLOCK_SIZE,
-            ByteOptions::pha().with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-        )
-        .ok()?
-        .0;
-        let bpv =
-            (sym_bits as f64 + raw_bits_total as f64) / sample_len as f64 + block_overhead_bpv;
+        let stats = BinStats::pow2(sample_ordered.iter().map(|&v| v - bias));
+        let bpv = estimate_bpv(&stats, sample_len, n, false)?;
         // Only symbols 0 and 1 have no residuals. Their ID stream already
         // represents every sampled value exactly without a learned table.
-        if raw_bits_total == 0 {
-            let distinct = usize::from(counts[0] != 0) + usize::from(counts[1] != 0);
+        if stats.residual_bits == 0 {
+            let distinct = usize::from(stats.counts[0] != 0) + usize::from(stats.counts[1] != 0);
             return Some(IntBinnedEstimate {
                 strategy: BinnedIntStrategy::Pow2,
                 bpv,
@@ -201,7 +155,7 @@ pub fn estimate_int_binned_bpv(
     };
 
     let explicit_bpv = estimate_explicit(&mut sample_ordered, n, false)?;
-    // The estimator sorted the sample, so adjacent changes count distinct values.
+    // BinStats::learned sorts in place, so adjacent changes count distinct values.
     let distinct = 1 + sample_ordered
         .windows(2)
         .map(|w| usize::from(w[0] != w[1]))
