@@ -2,30 +2,43 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use prost::Message;
+use vortex_array::ArrayContext;
 use vortex_array::ArrayDeserialization;
 use vortex_array::ArrayPlugin;
+use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
+use vortex_pivco::Pivco;
+use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
 use crate::Binned;
+use crate::BinnedArraySlotsExt;
 use crate::BinnedMetadata;
 use crate::test_session;
 
 #[test]
-fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult<()> {
+fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
     let n = 12_000usize;
@@ -80,7 +93,7 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
     )?;
     assert_arrays_eq!(rebuilt, prim_u32.clone().into_array(), &mut ctx);
 
-    // Slice + wire trim roundtrip on Pow2.
+    // Logical slicing also works before serialization.
     let sliced = enc_pow2.as_array().slice(1_000..9_500)?;
     assert_arrays_eq!(sliced, prim_u32.as_array().slice(1_000..9_500)?, &mut ctx);
 
@@ -95,7 +108,7 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
         &mut ctx,
     )?;
     assert_arrays_eq!(
-        enc_i32_pow2.clone().into_array(),
+        wire_round_trip(enc_i32_pow2.as_array(), &session)?,
         prim_i32_nn.clone().into_array(),
         &mut ctx
     );
@@ -132,7 +145,7 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
     let enc_i16 = Binned::encode(prim_i16.as_view(), &mut ctx)?;
     assert!(!enc_i16.data().is_pow2_table());
     assert_arrays_eq!(
-        enc_i16.into_array(),
+        wire_round_trip(enc_i16.as_array(), &session)?,
         prim_i16.clone().into_array(),
         &mut ctx
     );
@@ -143,7 +156,72 @@ fn unified_pow2_and_explicit_all_int_widths_and_wire_roundtrip() -> VortexResult
     let enc_bin = Binned::encode_pow2(prim_bin.as_view(), &mut ctx)?;
     assert_eq!(enc_bin.data().max_ebits(), 0);
     assert!(enc_bin.data().raw_bits().is_empty());
-    assert_arrays_eq!(enc_bin.into_array(), prim_bin.into_array(), &mut ctx);
+    assert_arrays_eq!(
+        wire_round_trip(enc_bin.as_array(), &session)?,
+        prim_bin.into_array(),
+        &mut ctx
+    );
+    Ok(())
+}
+
+fn wire_round_trip(array: &ArrayRef, session: &VortexSession) -> VortexResult<ArrayRef> {
+    let ctx = ArrayContext::empty();
+    let mut bytes = ByteBufferMut::empty();
+    for buffer in array.serialize(&ctx, session, &SerializeOptions::default())? {
+        bytes.extend_from_slice(buffer.as_ref());
+    }
+    SerializedArray::try_from(bytes.freeze())?.decode(
+        array.dtype(),
+        array.len(),
+        &ReadContext::new(ctx.to_ids()),
+        session,
+    )
+}
+
+#[test]
+fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    // Eight rows with four residual bits each occupy four bytes per block.
+    let input = PrimitiveArray::from_iter((0..24u32).map(|i| 16 + i % 16));
+    let encoded = Binned::encode_pow2_with_options(
+        input.as_view(),
+        ByteOptions::pha().with_block_size(8),
+        &mut ctx,
+    )?;
+    let original = encoded.as_view();
+    let ids = original.bin_ids().as_::<Pivco>();
+    let bits = encoded.data().raw_bits().as_host();
+    // The middle block starts four bytes into an eight-byte-aligned allocation.
+    let aligned = ByteBuffer::copy_from_aligned(bits.as_slice(), Alignment::of::<u64>());
+    for end in [15usize, 24] {
+        let blocks = end.div_ceil(8) - 1;
+        let mut data = encoded.data().clone();
+        data.offset = 1;
+        data.raw_lane_offsets = data.raw_lane_offsets.slice(16..16 + blocks * 16 + 4);
+        data.raw_bits = BufferHandle::new_host(aligned.clone());
+        let child = <Pivco as SliceReduce>::slice(ids, 9..end)?
+            .vortex_expect("Pivco slices without decoding");
+        let view = Binned::try_new(
+            input.dtype().clone(),
+            end - 9,
+            data,
+            child,
+            Validity::NonNullable,
+        )?;
+        let restored = wire_round_trip(view.as_array(), &session)?;
+        let decoded = restored.as_::<Binned>();
+        let offsets = decoded.data().raw_lane_offsets().as_host().as_slice();
+        let expected: Vec<_> = (0..=u32::try_from(blocks * 4)?)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(offsets, expected);
+        let payload = decoded.data().raw_bits().as_host().as_slice();
+        let (residuals, padding) = payload.split_at(blocks * 4);
+        assert_eq!(residuals, &bits.as_slice()[4..4 + blocks * 4]);
+        assert_eq!(padding, &[0; 16]);
+        assert_arrays_eq!(restored, input.as_array().slice(9..end)?, &mut ctx);
+    }
     Ok(())
 }
 

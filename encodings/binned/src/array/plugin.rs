@@ -13,13 +13,12 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
-use vortex_array::vtable::ValidityVTable;
 use vortex_buffer::Alignment;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -104,14 +103,13 @@ impl ArrayPlugin for Binned {
         let view = array
             .as_opt::<Binned>()
             .ok_or_else(|| vortex_err!("Binned plugin cannot serialize {}", array.encoding_id()))?;
-        let trimmed = trim_for_wire(view)?;
-        let target = trimmed.as_ref().unwrap_or(array);
-        let has_validity = view.validity_child().is_some();
-        let meta = view.data().to_metadata(has_validity);
-        Ok(Some(ArraySerialization::from_array(
+        let data = view.data();
+        let meta = data.to_metadata(view.validity_child().is_some());
+        Ok(Some(ArraySerialization::new(
             binned_id(),
-            target,
             meta.encode_to_vec(),
+            wire_buffers(data)?,
+            array.children(),
         )))
     }
 
@@ -213,72 +211,50 @@ impl ArrayPlugin for Binned {
     }
 }
 
-/// Trims both prefix AND suffix of `raw_bits` and rebases `raw_lane_offsets` to start at `0`
-/// using the trailing end sentinel. Returns `None` (zero copy) when already tightly trimmed.
-fn trim_for_wire(view: vortex_array::ArrayView<'_, Binned>) -> VortexResult<Option<ArrayRef>> {
-    let data = view.data();
-    if view.is_empty() || data.max_ebits() == 0 {
-        return Ok(None);
-    }
-    let offs_host = data.raw_lane_offsets().try_to_host_sync()?;
-    let offs_bytes = offs_host.as_slice();
-    let num_entries = offs_bytes.len() / 4;
-    if num_entries < 5 {
-        return Ok(None);
-    }
-    let read_u32 = |idx: usize| -> usize {
-        u32::from_le_bytes([
-            offs_bytes[idx * 4],
-            offs_bytes[idx * 4 + 1],
-            offs_bytes[idx * 4 + 2],
-            offs_bytes[idx * 4 + 3],
-        ]) as usize
+/// A sliced view retains the full residual payload. Only write the blocks between the
+/// first lane offset and the end sentinel, with offsets relative to the first byte.
+fn wire_buffers(data: &BinnedData) -> VortexResult<Vec<ByteBuffer>> {
+    const PADDING: usize = 16;
+    let offsets = data.raw_lane_offsets().try_to_host_sync()?;
+    let bits = data.raw_bits().try_to_host_sync()?;
+    let (entries, _) = offsets.as_slice().as_chunks::<4>();
+    let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
+        // Empty arrays and tables without residuals have no offsets or payload.
+        return Ok(vec![offsets, bits]);
     };
-    let first_off = read_u32(0);
-    let end_off = read_u32(num_entries - 1);
-    let raw_host = data.raw_bits().try_to_host_sync()?;
-    let raw_slice = raw_host.as_slice();
-    if first_off == 0 && end_off + 16 == raw_slice.len() {
-        return Ok(None);
-    }
+    let first = u32::from_le_bytes(first);
+    let start = first as usize;
+    let end = u32::from_le_bytes(last) as usize;
     vortex_ensure!(
-        first_off <= end_off && end_off <= raw_slice.len().saturating_sub(16),
-        "BinnedArray invalid raw_lane_offsets range {first_off}..{end_off} for {} raw bytes",
-        raw_slice.len()
+        start <= end && end <= bits.len().saturating_sub(PADDING),
+        "Invalid Binned residual range {start}..{end} for {} bytes",
+        bits.len()
     );
-
-    let mut new_data = data.clone();
-    if first_off != 0 {
-        let mut rebased =
-            ByteBufferMut::with_capacity_aligned(offs_bytes.len(), Alignment::of::<u32>());
-        for idx in 0..num_entries {
-            let o = read_u32(idx);
-            let rel = o
-                .checked_sub(first_off)
-                .ok_or_else(|| vortex_err!("BinnedArray non-monotonic offset {o} < {first_off}"))?;
-            rebased.extend_from_slice(&u32::try_from(rel)?.to_le_bytes());
-        }
-        new_data.raw_lane_offsets = BufferHandle::new_host(rebased.freeze());
-    }
-    new_data.raw_bits = if end_off + 16 == raw_slice.len() {
-        data.raw_bits().slice(first_off..raw_slice.len())
+    let offsets = if start == 0 {
+        offsets
     } else {
-        // A middle slice must not serialize bytes from the following block as padding.
-        let mut trimmed = ByteBufferMut::with_capacity(end_off - first_off + 16);
-        trimmed.extend_from_slice(&raw_slice[first_off..end_off]);
-        trimmed.extend_from_slice(&[0u8; 16]);
-        BufferHandle::new_host(trimmed.freeze())
+        let mut rebased = ByteBufferMut::with_capacity_aligned(offsets.len(), Alignment::of::<u32>());
+        for &entry in entries {
+            let offset = u32::from_le_bytes(entry)
+                .checked_sub(first)
+                .ok_or_else(|| vortex_err!("Binned lane offset precedes the first block"))?;
+            rebased.extend_from_slice(&offset.to_le_bytes());
+        }
+        rebased.freeze()
     };
-    Ok(Some(
-        Binned::try_new(
-            view.dtype().clone(),
-            view.len(),
-            new_data,
-            view.bin_ids().clone(),
-            Binned::validity(view)?,
-        )?
-        .into_array(),
-    ))
+    let bits = if end + PADDING < bits.len() {
+        // Bytes from the next block must never become padding on the wire.
+        let mut trimmed = ByteBufferMut::with_capacity(end - start + PADDING);
+        trimmed.extend_from_slice(&bits[start..end]);
+        trimmed.extend_from_slice(&[0; PADDING]);
+        trimmed.freeze()
+    } else if start != 0 {
+        // Residual streams start at arbitrary byte offsets, even in an aligned buffer.
+        bits.slice_unaligned(start..)
+    } else {
+        bits
+    };
+    Ok(vec![offsets, bits])
 }
 
 #[cfg(test)]
