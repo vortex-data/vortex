@@ -29,6 +29,9 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::fmt::Debug;
+use std::fmt::Formatter;
+use std::mem::Discriminant;
+use std::mem::discriminant;
 use std::sync::Arc;
 
 use arrow_array::Array as ArrowArray;
@@ -44,6 +47,7 @@ use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -304,6 +308,49 @@ type ArrowExporterRegistry = ArcSwapMap<Id, Arc<[ArrowExportVTableRef]>>;
 type VortexExporterRegistry = ArcSwapMap<ExtId, Arc<[ArrowExportVTableRef]>>;
 /// Registry of Arrow importers, keyed by source Arrow extension [`Id`].
 type ArrowImporterRegistry = ArcSwapMap<Id, Arc<[ArrowImportVTableRef]>>;
+/// Registry of encoding exporters, keyed by target Arrow type kind.
+type EncodingExporterRegistry = ArcSwapMap<ArrowTypeKind, Arc<[EncodingExporter]>>;
+
+/// The kind of an Arrow [`DataType`], ignoring its parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArrowTypeKind(Discriminant<DataType>);
+
+impl ArrowTypeKind {
+    /// The kind of `data_type`.
+    pub fn of(data_type: &DataType) -> Self {
+        Self(discriminant(data_type))
+    }
+
+    /// The kind of every [`DataType::RunEndEncoded`].
+    pub fn run_end_encoded() -> Self {
+        Self::of(&DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Null, true)),
+        ))
+    }
+}
+
+/// Exports an array of one encoding to an Arrow type of one kind, or hands the array back.
+///
+/// Never called with an empty array. [`ArrowExport::Unsupported`] must return the array it
+/// received.
+pub type ArrowEncodingExportFn =
+    fn(ArrayRef, &DataType, &ArrowExportOptions, &mut ExecutionCtx) -> VortexResult<ArrowExport>;
+
+/// An [`ArrowEncodingExportFn`] for arrays of one encoding.
+#[derive(Clone, Copy)]
+pub(crate) struct EncodingExporter {
+    pub(crate) encoding: ArrayId,
+    pub(crate) export: ArrowEncodingExportFn,
+}
+
+impl Debug for EncodingExporter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodingExporter")
+            .field("encoding", &self.encoding)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Session-scoped registry of Arrow extension plugins.
 ///
@@ -352,6 +399,11 @@ type ArrowImporterRegistry = ArcSwapMap<Id, Arc<[ArrowImportVTableRef]>>;
 /// its extension name so it remains a plain struct. Key and value fields still reach their
 /// importers.
 ///
+/// Encoding exporters export arrays of one encoding to one kind of Arrow type, such as a run-end
+/// array to [`DataType::RunEndEncoded`], without decoding them first. The export of a target
+/// without an extension name tries them before the canonical export, stepping the array's
+/// execution until one accepts it or it is canonical (see [`Self::register_encoding_exporter`]).
+///
 /// [`ExecuteArrowExt`]: crate::ExecuteArrowExt
 /// [`ext_metadata`]: crate::ext_metadata
 /// [`VortexSession`]: vortex_session::VortexSession
@@ -361,21 +413,45 @@ pub struct ArrowSession {
     exporters: ArrowExporterRegistry,
     exporters_by_vortex: VortexExporterRegistry,
     importers: ArrowImporterRegistry,
+    encoding_exporters: EncodingExporterRegistry,
     /// The extension dtypes that the session can look up by Vortex ID. This is the registry of a
     /// [`DTypeSession`], so dtypes that are registered there later are also found.
     ext_dtypes: ExtDTypeRegistry,
 }
 
 impl ArrowSession {
-    /// Create a session without plugins that can look up the extension dtypes of `dtype_session`
-    /// by Vortex ID.
+    /// Create a session with the built-in encoding exporters and no extension plugins that can
+    /// look up the extension dtypes of `dtype_session` by Vortex ID.
     fn new(dtype_session: &DTypeSession) -> Self {
-        Self {
+        let session = Self {
             exporters: ArrowExporterRegistry::default(),
             exporters_by_vortex: VortexExporterRegistry::default(),
             importers: ArrowImporterRegistry::default(),
+            encoding_exporters: EncodingExporterRegistry::default(),
             ext_dtypes: dtype_session.registry().clone(),
-        }
+        };
+        crate::executor::register_builtin_encoding_exporters(&session);
+        session
+    }
+
+    /// Register `export` for arrays of `encoding` exported to Arrow types of `kind`.
+    ///
+    /// Exporters for one pair are tried in registration order. A top-level
+    /// [`DataType::Dictionary`] target takes the dictionary export first, so exporters for that
+    /// kind only see nested dictionary targets.
+    pub fn register_encoding_exporter(
+        &self,
+        kind: ArrowTypeKind,
+        encoding: ArrayId,
+        export: ArrowEncodingExportFn,
+    ) {
+        self.encoding_exporters
+            .push(kind, EncodingExporter { encoding, export });
+    }
+
+    /// All exporters registered for `kind`, or `None` if there are none.
+    pub(crate) fn encoding_exporters(&self, kind: ArrowTypeKind) -> Option<Arc<[EncodingExporter]>> {
+        self.encoding_exporters.get(&kind)
     }
 
     /// Register an [`ArrowExportVTable`] under its target Arrow extension Id (for dispatch)

@@ -8,6 +8,10 @@
 //! with an Arrow extension name goes to the export plugins of the [`ArrowSession`] first.
 //! An enum exports directly to an ordered dictionary.
 //!
+//! Before the canonical export, the encoding exporters that the [`ArrowSession`] registers for the
+//! kind of the target Arrow type get a chance to export the array without decoding it, such as a
+//! run-end array to a run-end target.
+//!
 //! [`ArrowSession`]: crate::ArrowSession
 
 pub mod bool;
@@ -15,6 +19,7 @@ mod byte;
 pub mod byte_view;
 mod decimal;
 mod dictionary;
+mod encoding;
 mod fixed_size_binary;
 mod fixed_size_list;
 mod list;
@@ -61,6 +66,7 @@ use crate::executor::byte::to_arrow_byte_array;
 use crate::executor::byte_view::to_arrow_byte_view;
 use crate::executor::decimal::to_arrow_decimal;
 use crate::executor::dictionary::to_arrow_dictionary;
+use crate::executor::encoding::export_by_encoding;
 use crate::executor::fixed_size_binary::to_arrow_fixed_size_binary;
 use crate::executor::fixed_size_list::to_arrow_fixed_list;
 use crate::executor::list::to_arrow_list;
@@ -75,7 +81,13 @@ use crate::executor::temporal::to_arrow_duration;
 use crate::executor::temporal::to_arrow_time;
 use crate::executor::temporal::to_arrow_timestamp;
 use crate::ordered_dictionary::export_ordered_dictionary;
+use crate::session::ArrowSession;
 use crate::session::ArrowSessionExt;
+
+/// Registers the encoding exporters that every [`ArrowSession`] starts with.
+pub(crate) fn register_builtin_encoding_exporters(session: &ArrowSession) {
+    run_end::register_run_end_exporters(session);
+}
 
 /// Execution of a Vortex array into an Arrow array, for every type that implements [`IntoArray`].
 ///
@@ -427,6 +439,11 @@ pub(crate) fn execute_arrow_naive(
     let resolved_type: DataType = match data_type {
         Some(dt) => dt.clone(),
         None => infer_nearest_arrow_type(&array, ctx)?,
+    };
+
+    let array = match export_by_encoding(array, &resolved_type, options, ctx)? {
+        ArrowExport::Exported(arrow) => return Ok(arrow),
+        ArrowExport::Unsupported(array) => array,
     };
 
     let arrow = match &resolved_type {
