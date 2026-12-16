@@ -19,6 +19,7 @@ use vortex_error::VortexResult;
 use vortex_expr::traversal::Transformed;
 use vortex_functions::between::Between;
 use vortex_functions::dynamic::DynamicComparison;
+use vortex_functions::ext_pack::ExtPack;
 
 /// Removes masks for `parent_validity` where every original match is preserved.
 ///
@@ -92,6 +93,12 @@ fn unmaskable_children(
     is_strict: bool,
     in_filter_connectives: bool,
 ) -> usize {
+    // The child reader rebinds a field to its stored dtype. Removing the parent mask from
+    // a required field would give a nullable-only extension a non-nullable argument.
+    if expr.is::<ExtPack>() && expr.dtype().try_as_nonnullable().is_none() {
+        return 0;
+    }
+
     // A strict function propagates the null from a masked input, so exposing a value can only
     // change a null result. At the top of the filter, `AND` and `OR` preserve a true result when a
     // null operand gains a value.
@@ -131,6 +138,7 @@ mod tests {
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
@@ -158,11 +166,14 @@ mod tests {
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
     use vortex_functions::expr::dynamic;
+    use vortex_functions::expr::ext_pack;
+    use vortex_functions::expr::ext_storage;
     use vortex_functions::expr::is_nan;
     use vortex_functions::expr::is_null;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::unmask_pruning_filter;
@@ -205,6 +216,16 @@ mod tests {
 
     fn parent_masked_x() -> Expression {
         mask(get_item("x", root()), is_not_null(root()))
+    }
+
+    fn pack_nullable_only(storage: Expression) -> VortexResult<Expression> {
+        let ext = ForeignExtDType::from_parts(
+            *CachedId::new("test.opaque"),
+            vec![],
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        )?;
+
+        Ok(ext_pack(ext, storage))
     }
 
     fn inclusive_between(value: Expression, lower: Expression, upper: Expression) -> Expression {
@@ -277,6 +298,18 @@ mod tests {
         let actual = unmask_pruning_filter(filter.bind(&dtype)?, &validity)?;
 
         assert_eq!(actual, expected.bind(&dtype)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_keeps_mask_for_nullable_only_extension() -> VortexResult<()> {
+        let dtype = struct_dtype();
+        let validity = is_not_null(root()).bind(&dtype)?;
+        let packed = pack_nullable_only(parent_masked_x())?;
+        let filter = gt(ext_storage(packed), lit(0i64)).bind(&dtype)?;
+
+        assert_eq!(unmask_pruning_filter(filter.clone(), &validity)?, filter);
+
         Ok(())
     }
 
@@ -577,6 +610,26 @@ mod tests {
         let reads = table.assert_scan(filter).await?;
 
         assert_eq!(reads, expected_reads(depth, kept_zones));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::single_field(lit(2_500i64))]
+    #[case::two_fields(deep_int())]
+    #[tokio::test]
+    async fn scans_nullable_only_extension_storage(#[case] lower: Expression) -> VortexResult<()> {
+        let packed = pack_nullable_only(nested_field("int"))?;
+
+        // The outer mask prevents the optimizer from removing the pack before pruning.
+        // Removing both parent masks would rebind the pack to the non-nullable `int` field.
+        let masked = mask(packed, is_not_null(get_item("nested", root())));
+        let filter = gt_eq(ext_storage(masked), lower);
+
+        NullableZones::write(ZoneMapLayout::Zoned, false)
+            .await?
+            .assert_scan(filter)
+            .await?;
+
         Ok(())
     }
 

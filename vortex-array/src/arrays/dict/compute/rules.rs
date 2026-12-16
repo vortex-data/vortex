@@ -217,8 +217,13 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
             }
         }
 
-        let transformed_values =
-            ScalarFnArray::try_new(scalar_fn.clone(), value_children)?.into_array();
+        // Null codes can make the dictionary nullable even when its values are non-nullable.
+        // A function bound to the exact argument dtype may reject that substitution.
+        let transformed_values = match ScalarFnArray::try_new(scalar_fn.clone(), value_children) {
+            Ok(values) => values.into_array(),
+            Err(_) if array.values().dtype() != array.dtype() => return Ok(None),
+            Err(err) => return Err(err),
+        };
 
         // A non-strict function reaches this point only when the codes are all valid, but their
         // dtype may still be nullable. Remove that declared nullability while rebuilding the
