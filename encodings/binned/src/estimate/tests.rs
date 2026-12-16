@@ -151,7 +151,7 @@ fn report_taxi_estimator_error() -> VortexResult<()> {
     let dir = std::path::PathBuf::from(std::env::var_os("TAXI_DIR").expect("test inputs"));
     let mut ctx = test_session().create_execution_ctx();
     let mut table = String::from(
-        "## Binned vs Vortex #13308 estimates\n\nBits per value. Positive error means the estimate is too high. Actual size uses the encoded array's nbytes().\n\n| Column | Batch rows | Estimate | Actual | Error |\n| --- | ---: | ---: | ---: | ---: |\n",
+        "## Binned vs Vortex #13308 estimates\n\nBits per value. Positive error means the estimate is too high. Actual size uses the encoded array's nbytes().\n\n| Column | Batch rows | Estimate | Actual | Error | Mean absolute error | Worst absolute error |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     );
     for column in ["fare_amount", "tip_amount", "total_amount", "trip_distance"] {
         let bytes = std::fs::read(dir.join(column)).expect("taxi column");
@@ -166,18 +166,26 @@ fn report_taxi_estimator_error() -> VortexResult<()> {
         for rows in [262_144, 8192] {
             let mut estimated = 0.0;
             let mut actual_bytes = 0u64;
+            let mut absolute = 0.0;
+            let mut worst = 0.0f64;
             let mask = Mask::new_true(rows);
             for chunk in vals.chunks_exact(rows) {
-                estimated += estimate_learned_f64_bpv(chunk, &mask).expect("estimate");
+                let estimate = estimate_learned_f64_bpv(chunk, &mask).expect("estimate");
+                estimated += estimate;
                 let input = PrimitiveArray::from_iter(chunk.iter().copied());
                 let encoded = Binned::encode(input.as_view(), &mut ctx)?;
-                actual_bytes += encoded.as_array().nbytes();
+                let size = encoded.as_array().nbytes();
+                actual_bytes += size;
+                let error = (estimate - (size * 8) as f64 / rows as f64).abs();
+                absolute += error;
+                worst = worst.max(error);
             }
+            let mae = absolute / (vals.len() / rows) as f64;
             let est = estimated / (vals.len() / rows) as f64;
             let actual = (actual_bytes * 8) as f64 / vals.len() as f64;
             assert!(est.is_finite() && actual > 0.0);
             table.push_str(&format!(
-                "| {column} | {rows} | {est:.4} | {actual:.4} | {:+.4} |\n",
+                "| {column} | {rows} | {est:.4} | {actual:.4} | {:+.4} | {mae:.4} | {worst:.4} |\n",
                 est - actual
             ));
         }
