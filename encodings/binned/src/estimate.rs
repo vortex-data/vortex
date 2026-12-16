@@ -116,16 +116,21 @@ pub fn estimate_int_binned_bpv(
         return None;
     }
     // Distance from the type minimum preserves order, including at i64::MIN.
-    // Subtract the ordered zero to recover nonnegative values for Pow2.
-    let (mut sample_ordered, bias) = vortex_array::match_each_integer_ptype!(ptype, |I| {
-        let sample: Vec<_> = sample_values(prim.as_slice::<I>(), mask, INTEGER_SAMPLE_TARGET)
-            .map(|x| u64::from(x.abs_diff(I::MIN)))
-            .collect();
-        (sample, u64::from(I::MIN.abs_diff(0)))
+    let mut sample_ordered = vortex_array::match_each_integer_ptype!(ptype, |I| {
+        sample_values(prim.as_slice::<I>(), mask, INTEGER_SAMPLE_TARGET)
+            .map(|x| x.abs_diff(I::MIN))
+            .map(u64::from)
+            .collect::<Vec<_>>()
     });
     if sample_ordered.is_empty() {
         return None;
     }
+    // Subtract the ordered zero to recover nonnegative values for Pow2.
+    let bias = if ptype.is_signed_int() {
+        1u64 << (ptype.bit_width() - 1)
+    } else {
+        0
+    };
     let all_nonneg = bias == 0 || sample_ordered.iter().all(|&q| q >= bias);
     let sample_len = sample_ordered.len();
 

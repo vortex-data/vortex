@@ -127,13 +127,14 @@ fn f16_to_ordered_quant(x: f16, tz: u8, width_mask: u16, top_bit: u16) -> u64 {
 
 // Use the same ordered representation for sampling and packing. The minimum
 // valid value gives nulls a defined ID without adding a bin to the table.
-fn encode_masked<T: Copy>(
+fn encode_masked<T: Copy, Q: Into<u64>>(
     vals: &[T],
     mask: &Mask,
     block_size: usize,
     tz: u8,
-    ordered: impl Fn(T) -> u64,
+    ordered: impl Fn(T) -> Q,
 ) -> EncodedBinned {
+    let ordered = |x| ordered(x).into();
     let n = vals.len();
     if n == 0 || mask.all_false() {
         return EncodedBinned {
@@ -412,7 +413,7 @@ impl Binned {
             PType::F16 => encode_f16_learned(array.as_slice::<f16>(), &mask, block_size),
             ptype => vortex_array::match_each_integer_ptype!(ptype, |I| {
                 encode_masked(array.as_slice::<I>(), &mask, block_size, 0, |x| {
-                    u64::from(x.abs_diff(I::MIN))
+                    x.abs_diff(I::MIN)
                 })
             }),
         };
