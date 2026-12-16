@@ -31,6 +31,9 @@ pub(crate) struct Planned {
     pub(crate) ratio: f64,
     /// If `true`, preserve the previously committed scheme state rather than overwriting it.
     pub(crate) state_inherited: bool,
+    /// This node chose a replacement relative to its snapshot. Keep this flag on each
+    /// decision so later replacements in a batch survive earlier changes to the same field.
+    replanned: bool,
     /// If `true`, refresh the node's baseline ratio and reset its replay counter to zero.
     pub(crate) reset_baseline: bool,
 }
@@ -83,10 +86,12 @@ impl CompressionPlan {
         let Some(selected) = incoming.selected else {
             return;
         };
-        if !parent_replanned && incoming.revision < self.revision {
+        // Only replays can be stale. Apply independent replacements in reservation order.
+        let replaced = parent_replanned || selected.replanned;
+        if !replaced && incoming.revision < self.revision {
             return;
         }
-        let is_replan = parent_replanned
+        let is_replan = replaced
             || incoming.revision != self.revision
             || self.root_decision() != Some(selected.decision);
 
@@ -99,7 +104,7 @@ impl CompressionPlan {
                 current.ratio = selected.ratio;
             }
             self.replays = 0;
-        } else {
+        } else if self.root_scheme().is_some() {
             self.replays = self.replays.saturating_add(1);
         }
 
@@ -236,20 +241,11 @@ impl StreamHistory {
     }
 }
 
-/// Outcome of recording one traversal or isolated candidate attempt.
-#[derive(Debug, Default)]
-pub(crate) struct RecordedPlan {
-    /// Learned decisions, scheme states, and child subtrees.
-    pub(crate) plan: CompressionPlan,
-    /// Whether this node replanned relative to the committed snapshot.
-    pub(crate) replanned: bool,
-}
-
 /// Mutable tentative recording attached to a [`NodeRecorder`].
 #[derive(Debug, Default)]
 struct NodeRecording {
     /// Explicitly accepted leaf recording from [`SchemeSelector`](crate::SchemeSelector).
-    explicit: Option<RecordedPlan>,
+    explicit: Option<CompressionPlan>,
     /// Child recorders created while descending into structural containers or scheme children.
     children: FxHashMap<(SchemeId, usize), Arc<NodeRecorder>>,
 }
@@ -337,11 +333,11 @@ impl NodeRecorder {
     }
 
     /// Records the winning leaf decision chosen by a [`SelectionPolicy`](crate::SelectionPolicy).
-    pub(crate) fn set_explicit(&self, plan: RecordedPlan) {
+    pub(crate) fn set_explicit(&self, plan: CompressionPlan) {
         self.recorded.lock().explicit = Some(plan);
     }
 
-    /// Consumes an isolated attempt recorder and builds its [`RecordedPlan`].
+    /// Consumes an isolated attempt recorder and builds its [`CompressionPlan`].
     pub(crate) fn into_attempt_recorded(
         self,
         decision: Decision,
@@ -350,7 +346,7 @@ impl NodeRecorder {
         state_update: StateUpdate,
         reset_baseline: bool,
         replanned: bool,
-    ) -> RecordedPlan {
+    ) -> CompressionPlan {
         let recording = self.recorded.into_inner();
         let state_inherited = used_state && matches!(state_update, StateUpdate::Keep);
         let state = match state_update {
@@ -378,8 +374,8 @@ impl NodeRecorder {
                 }
                 if let Some(child) = Arc::into_inner(child) {
                     let child = child.into_recorded();
-                    if child.plan.selected.is_some() {
-                        memory.children.insert(index, Arc::new(child.plan));
+                    if child.selected.is_some() {
+                        memory.children.insert(index, Arc::new(child));
                     }
                 }
             }
@@ -392,35 +388,34 @@ impl NodeRecorder {
             decision,
             ratio,
             state_inherited,
+            replanned,
             reset_baseline,
         });
 
-        RecordedPlan { plan, replanned }
+        plan
     }
 
     /// Consumes this recorder after traversal completes.
-    pub(crate) fn into_recorded(self) -> RecordedPlan {
+    pub(crate) fn into_recorded(self) -> CompressionPlan {
         let recording = self.recorded.into_inner();
         if let Some(explicit) = recording.explicit {
             return explicit;
         }
 
         let mut memory = SchemeMemory::default();
-        let mut any_replanned = false;
         for ((owner, index), child) in recording.children {
             if owner != ROOT_SCHEME_ID {
                 continue;
             }
             if let Some(child) = Arc::into_inner(child) {
                 let child = child.into_recorded();
-                if child.plan.selected.is_some() {
-                    any_replanned |= child.replanned;
-                    memory.children.insert(index, Arc::new(child.plan));
+                if child.selected.is_some() {
+                    memory.children.insert(index, Arc::new(child));
                 }
             }
         }
         if memory.children.is_empty() {
-            return RecordedPlan::default();
+            return CompressionPlan::default();
         }
 
         let mut plan = CompressionPlan {
@@ -429,15 +424,15 @@ impl NodeRecorder {
                 decision: Decision::Scheme(ROOT_SCHEME_ID),
                 ratio: 1.0,
                 state_inherited: true,
+                // A structural node never chooses a scheme. Each field's revision
+                // rejects its own stale replays without invalidating sibling updates.
+                replanned: false,
                 reset_baseline: false,
             }),
             replays: 0,
             schemes: FxHashMap::default(),
         };
         plan.schemes.insert(ROOT_SCHEME_ID, memory);
-        RecordedPlan {
-            plan,
-            replanned: any_replanned,
-        }
+        plan
     }
 }

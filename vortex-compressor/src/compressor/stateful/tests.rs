@@ -35,6 +35,8 @@ use crate::FreshSelectionPolicy;
 use crate::OrderedPolicy;
 use crate::PlanReuseOptions;
 use crate::builtins::IntDictScheme;
+use crate::compressor::ROOT_SCHEME_ID;
+use crate::compressor::plan::NodeRecorder;
 use crate::scheme::Child;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
@@ -350,9 +352,11 @@ impl Scheme for ParentWithChildPolicy {
         &self,
         data: &ArrayAndStats,
         _ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
+        _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let dict = dict_encode(data.array(), exec_ctx)?;
+        // Leave enough repeated values for the child scheme to shrink the dictionary.
+        let dict = dict_with_padding(data.array(), 128)?;
+        let dict = dict.as_::<Dict>();
         let child_policy = Arc::new(OrderedPolicy::new([OrderedScheme::A.id()]));
         Ok(Encoded::new(
             vec![Child::new(self, 0, dict.values().clone()).with_selection_policy(child_policy)],
@@ -536,6 +540,66 @@ fn snapshot_commit_validates_order_freshness_and_owner() -> VortexResult<()> {
 }
 
 #[test]
+fn fresh_parent_can_reuse_child_state() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&ParentWithChildPolicy, &OrderedScheme::A])
+        .with_selection_policy(Arc::new(FreshSelectionPolicy));
+    let mut stateful = compressor.stateful().expect("child state enabled");
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = low_cardinality(0);
+
+    for width in [10, 11] {
+        let out = stateful.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(out, input, &mut ctx);
+        let parent = out.as_::<Dict>();
+        let child = parent.values().as_::<Dict>();
+        assert_eq!(child.values().len(), width);
+    }
+    Ok(())
+}
+
+#[test]
+fn uncommitted_or_invalid_snapshot_leaves_state_unchanged() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&OrderedScheme::A])
+        .with_selection_policy(Arc::new(OrderedPolicy::new([OrderedScheme::A.id()])));
+    let mut stateful = compressor.stateful().expect("stateful");
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = low_cardinality(0);
+    assert_eq!(stateful.snapshot().max_chunks().get(), 1);
+    stateful.compress(&input, &mut ctx)?;
+
+    let snapshot = stateful.snapshot();
+    let (_, u0) = snapshot.compress(0, &input, &mut ctx)?;
+    let (_, u2) = snapshot.compress(2, &input, &mut ctx)?;
+    assert!(stateful.commit([u0, u2]).is_err());
+    assert_eq!(stateful.history().chunks_committed(), 1);
+    let next = stateful.compress(&input, &mut ctx)?;
+    assert_eq!(next.as_::<Dict>().values().len(), 11);
+    Ok(())
+}
+
+#[test]
+fn structural_roots_keep_parallel_snapshots_after_child_challenges() -> VortexResult<()> {
+    let options = PlanReuseOptions::default().with_challenge_after(Some(1));
+    let compressor = CascadingCompressor::new(vec![&PaddedBaseline]).with_plan_reuse(Some(options));
+    let mut stateful = compressor.stateful().expect("stateful");
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = StructArray::try_new(
+        FieldNames::from(["x"]),
+        vec![low_cardinality(0)],
+        4096,
+        Validity::NonNullable,
+    )?
+    .into_array();
+
+    for _ in 0..4 {
+        let out = stateful.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(out, input, &mut ctx);
+        assert!(stateful.snapshot().max_chunks().get() > 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn parallel_snapshot_is_deterministic_across_completion_orders() -> VortexResult<()> {
     let policy = Arc::new(OrderedPolicy::new([
         OrderedScheme::A.id(),
@@ -544,43 +608,87 @@ fn parallel_snapshot_is_deterministic_across_completion_orders() -> VortexResult
     let compressor = CascadingCompressor::new(vec![&OrderedScheme::A, &OrderedScheme::B])
         .with_selection_policy(policy);
 
-    let make_struct = |x: i64, y: i64| -> VortexResult<ArrayRef> {
+    let make_struct = |x: i64, y: ArrayRef| -> VortexResult<ArrayRef> {
         Ok(StructArray::try_new(
             FieldNames::from(["x", "y"]),
-            vec![low_cardinality(x * 8), low_cardinality(y * 8)],
+            vec![low_cardinality(x * 8), y],
             4096,
             Validity::NonNullable,
         )?
         .into_array())
     };
 
-    let mut final_widths = Vec::new();
     for order in [[0usize, 1], [1, 0]] {
         let mut stateful = compressor.stateful().expect("stateful");
         let mut ctx = SESSION.create_execution_ctx();
 
         // Warm up chunk 0 so both fields establish state (gen 0 -> stores 1).
-        stateful.compress(&make_struct(0, 0)?, &mut ctx)?;
+        stateful.compress(&make_struct(0, low_cardinality(0))?, &mut ctx)?;
         assert!(stateful.has_plan());
 
         // Compress 2 chunks against the same snapshot in opposite completion orders.
+        // Chunk 0 replans x to B and bypasses selection for constant y.
+        // Chunk 1 replays A for both. Only its y update is still current.
         let snapshot = stateful.snapshot();
-        let inputs = [make_struct(1, 0)?, make_struct(0, 0)?];
+        let constant = PrimitiveArray::new(Buffer::from(vec![5i64; 4096]), Validity::NonNullable);
+        let inputs = [
+            make_struct(1, constant.into_array())?,
+            make_struct(0, low_cardinality(0))?,
+        ];
         let mut updates = [None, None];
         for i in order {
-            let (_, update) = snapshot.compress(i, &inputs[i], &mut ctx)?;
+            let (out, update) = snapshot.compress(i, &inputs[i], &mut ctx)?;
+            assert_arrays_eq!(out, inputs[i], &mut ctx);
             updates[i] = Some(update);
         }
         stateful.commit(updates.into_iter().map(Option::unwrap))?;
 
-        let after = stateful.compress(&make_struct(0, 0)?, &mut ctx)?;
+        let after = stateful.compress(&make_struct(0, low_cardinality(0))?, &mut ctx)?;
         let s = after.as_::<Struct>();
-        final_widths.push([
-            s.unmasked_field(0).as_::<Dict>().values().len(),
-            s.unmasked_field(1).as_::<Dict>().values().len(),
-        ]);
+        // A resumes generation 1 on x and advances to generation 2 on y.
+        assert_eq!(s.unmasked_field(0).as_::<Dict>().values().len(), 11);
+        assert_eq!(s.unmasked_field(1).as_::<Dict>().values().len(), 12);
     }
+    Ok(())
+}
 
-    assert_eq!(final_widths[0], final_widths[1]);
+#[test]
+fn later_field_replacements_survive_earlier_replans() -> VortexResult<()> {
+    let policy = Arc::new(OrderedPolicy::new([
+        OrderedScheme::A.id(),
+        OrderedScheme::B.id(),
+        OrderedScheme::C.id(),
+    ]));
+    let compressor = CascadingCompressor::new(vec![
+        &OrderedScheme::A,
+        &OrderedScheme::B,
+        &OrderedScheme::C,
+    ])
+    .with_selection_policy(policy);
+    let mut stateful = compressor.stateful().expect("stateful");
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = |tag: i64| {
+        StructArray::try_new(
+            FieldNames::from(["x"]),
+            vec![low_cardinality(tag * 8)],
+            4096,
+            Validity::NonNullable,
+        )
+        .map(IntoArray::into_array)
+    };
+    stateful.compress(&input(0)?, &mut ctx)?;
+    let snapshot = stateful.snapshot();
+    // All chunks see A. The last B is a new selection, while the final A is a stale replay.
+    let mut updates = Vec::new();
+    for (offset, tag) in [1, 2, 1, 0].into_iter().enumerate() {
+        let (_, update) = snapshot.compress(offset, &input(tag)?, &mut ctx)?;
+        updates.push(update);
+    }
+    stateful.commit(updates)?;
+
+    let root = NodeRecorder::new_root(stateful.plan.clone(), 0);
+    let field = root.child(ROOT_SCHEME_ID, 0);
+    let history = field.history(stateful.history().chunks_committed());
+    assert_eq!(history.last_winner(), Some(OrderedScheme::B.id()));
     Ok(())
 }

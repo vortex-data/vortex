@@ -17,7 +17,6 @@ use super::CascadingCompressor;
 use super::plan::CompressionPlan;
 use super::plan::Decision;
 use super::plan::NodeRecorder;
-use super::plan::RecordedPlan;
 use super::plan::StreamHistory;
 use super::policy::SelectionPolicy;
 use crate::scheme::SchemeExt;
@@ -165,16 +164,16 @@ impl StatefulCompressor {
     }
 
     /// Applies committed recordings from one or more chunks in offset order.
-    fn apply(&mut self, updates: impl IntoIterator<Item = RecordedPlan>) {
+    fn apply(&mut self, updates: impl IntoIterator<Item = CompressionPlan>) {
         for recorded in updates {
             self.chunks_committed = self.chunks_committed.saturating_add(1);
-            if !matches!(recorded.plan.root_decision(), Some(Decision::Scheme(_))) {
+            if !matches!(recorded.root_decision(), Some(Decision::Scheme(_))) {
                 continue;
             }
             if let Some(current) = &mut self.plan {
-                Arc::make_mut(current).merge(recorded.plan, recorded.replanned);
+                Arc::make_mut(current).merge(recorded, false);
             } else {
-                self.plan = Some(Arc::new(recorded.plan));
+                self.plan = Some(Arc::new(recorded));
             }
         }
     }
@@ -279,7 +278,7 @@ pub struct CompressionUpdate {
     /// Zero-based chunk offset within the snapshot window.
     offset: usize,
     /// Recorded cascade plan and scheme-state updates for this chunk.
-    recorded: RecordedPlan,
+    recorded: CompressionPlan,
 }
 
 impl CascadingCompressor {
@@ -292,7 +291,7 @@ impl CascadingCompressor {
         chunk_index: u64,
         replays_offset: usize,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(ArrayRef, RecordedPlan)> {
+    ) -> VortexResult<(ArrayRef, CompressionPlan)> {
         let root = Arc::new(NodeRecorder::new_root(snapshot, replays_offset));
         let compressed = self.compress_in_node(array, Arc::clone(&root), chunk_index, exec_ctx)?;
         let recorded = Arc::into_inner(root)
