@@ -78,6 +78,8 @@ use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
 use vortex_fsst::FSST;
+use vortex_fsst::fsst_compress;
+use vortex_fsst::fsst_train_compressor;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
@@ -93,6 +95,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -1131,5 +1134,27 @@ fn test_fsst_reuses_trained_symbol_table_in_stateful_compressor() -> VortexResul
     assert_ne!(first.symbols(), independent.symbols());
     assert_eq!(replayed.symbols(), first.symbols());
     assert_eq!(replayed.symbol_lengths(), first.symbol_lengths());
+    Ok(())
+}
+
+#[test]
+fn test_fsst_uses_pretrained_table_on_first_chunk_and_one_shot() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let trained = fsst_train_compressor(&unique_prose(4096, 1), &mut ctx)?;
+    let input = unique_prose(4096, 2);
+    let expected = fsst_compress(&input, &trained, &mut ctx)?;
+    let compressor = CascadingCompressor::new(vec![&FSSTScheme])
+        .with_initial_state(FSSTScheme.id(), trained);
+    let mut stateful = compressor.stateful().expect("plan reuse enabled");
+
+    for output in [
+        stateful.compress(&input, &mut ctx)?,
+        compressor.compress(&input, &mut ctx)?,
+    ] {
+        assert_arrays_eq!(output, input, &mut ctx);
+        let fsst = output.as_::<FSST>();
+        assert_eq!(fsst.symbols(), expected.symbols());
+        assert_eq!(fsst.symbol_lengths(), expected.symbol_lengths());
+    }
     Ok(())
 }
