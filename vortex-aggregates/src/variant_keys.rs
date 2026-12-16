@@ -191,3 +191,35 @@ impl AggregateFnVTable for VariantKeys {
         self.to_scalar(args, partial)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::aggregate_fn::AggregateDTypes;
+    use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+
+    use super::KeyFilter;
+    use super::VariantKeys;
+
+    #[test]
+    fn unknown_coverage_invalidates_either_merge_order() -> VortexResult<()> {
+        let dtypes =
+            AggregateDTypes::try_new(&VariantKeys, &EmptyOptions, DType::Variant(Nullable))?;
+        let args = dtypes.args(&EmptyOptions);
+        let mut filter = KeyFilter::default();
+        filter.insert("region");
+        let known = Some(filter);
+        let unknown =
+            VariantKeys.partial_from_scalar(args, &Scalar::null(DType::Binary(Nullable)))?;
+
+        for (left, right) in [(known, unknown), (unknown, known)] {
+            let merged = VariantKeys.merge_partials(args, left, right)?;
+            assert!(VariantKeys.finalize_scalar(args, &merged)?.is_null());
+        }
+        Ok(())
+    }
+}
