@@ -220,7 +220,7 @@ geomean of the minimum (E47, E48):
 | | NVMe | Simulated S3 |
 | - | ---- | ------------ |
 | V2, list layout | 0.70 | 0.90 |
-| V2, list layout, index ignored | 0.70 | 0.93 before E48's change to `LIMIT`; one row 1.14 against 0.88 |
+| V2, list layout, index ignored | 0.70 | 0.93 (one row 1.14 against 0.88) |
 | V2, lists in flat row chunks | 0.76 | 0.88 |
 | V1, lists in flat row chunks | 0.74 | 0.85 |
 

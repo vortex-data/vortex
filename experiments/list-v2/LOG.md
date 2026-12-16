@@ -2747,12 +2747,15 @@ Ratio to V1, minimum; NVMe seven iterations, S3 four in two pooled rounds (`e48-
 | `events` | | 0.60 | 0.79 | 0.57 | 1.30 |
 | `deep` | | 0.65 | 0.31 | 0.47 | 1.24 |
 | GitHub Archive L8 | 0.67 | 0.49 | 1.18 | 0.68 (47 ms) | 1.19 (83 ms) |
-| StatPopGen q01 (`LIMIT 1`) | 0.97 | 1.04 | | 0.65 | |
+| StatPopGen q01 (`LIMIT 1`) | 1.00 | 1.04 | 0.51 (28 ms) | 0.65 (36 ms) | |
 
 - GitHub Archive `LIMIT 10` on S3 goes from 93 ms to 47, and the index is now what it
   should be there: one round against two (47 ms against 83).
-- listbench on S3 is where it was (0.57 against 0.54, single queries of 30-60 ms): its
-  chunks compress to a tenth of GitHub Archive's strings, so the race cost little.
+- **Where the reads are light the race was a hedge, and it is gone**: listbench on S3 0.57
+  against 0.54, StatPopGen q01 36 ms against 28. Thirty-two partitions each drew a latency
+  and the fastest won; one partition draws once. The price of the hedge was 32 times the
+  requests on every such query and the collapse above when the reads are heavy, so one read
+  it is. Both remain well ahead of V1 (55 ms on q01).
 - What is left on NVMe (`short`, `fixed_long`, `heavy_tail`, `structs` at 1.15-1.29 on
   queries of 1-3 ms) is building the plan for the whole file, as before.
 
