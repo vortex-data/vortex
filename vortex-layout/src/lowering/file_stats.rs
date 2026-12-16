@@ -660,43 +660,59 @@ fn constant_aggregate_stats(scalar: &Scalar, row_count: u64) -> AggregateStats {
         IsConstant.bind(EmptyOptions),
         Precision::exact(Scalar::from(true)),
     ));
+    let is_nan = scalar
+        .as_primitive_opt()
+        .is_some_and(|value| value.is_nan());
     if scalar.dtype().is_float() {
-        let is_nan = !scalar.is_null()
-            && scalar
-                .as_primitive_opt()
-                .and_then(|p| p.as_::<f64>())
-                .is_some_and(f64::is_nan);
         let nan_count = if is_nan { row_count } else { 0 };
         stats.push(AggregateStat::from_value(
             NanCount.bind(EmptyOptions),
             Precision::exact(Scalar::from(nan_count)),
         ));
-        if !scalar.is_null()
-            && !is_nan
-            && row_count > 0
-            && let Ok(val) = scalar.cast(&scalar.dtype().as_nullable())
-        {
-            stats.push(AggregateStat::from_value(
-                Min.bind(NumericalAggregateOpts::skip_nans()),
-                Precision::exact(val.clone()),
-            ));
-            stats.push(AggregateStat::from_value(
-                Max.bind(NumericalAggregateOpts::skip_nans()),
-                Precision::exact(val),
-            ));
-        }
-    } else if !scalar.is_null()
-        && row_count > 0
-        && let Ok(val) = scalar.cast(&scalar.dtype().as_nullable())
-    {
+    }
+    // A missing column is a typed null literal. Keep its empty extrema so
+    // concatenating it with a projected column can retain the latter's bounds.
+    let min = Min.bind(NumericalAggregateOpts::skip_nans());
+    if min.state_dtype(scalar.dtype()).is_some() {
+        let value = if is_nan || row_count == 0 {
+            Scalar::null(scalar.dtype().as_nullable())
+        } else {
+            scalar.clone().into_nullable()
+        };
         stats.push(AggregateStat::from_value(
-            Min.bind(NumericalAggregateOpts::skip_nans()),
-            Precision::exact(val.clone()),
+            min,
+            Precision::exact(value.clone()),
         ));
         stats.push(AggregateStat::from_value(
             Max.bind(NumericalAggregateOpts::skip_nans()),
-            Precision::exact(val),
+            Precision::exact(value),
         ));
     }
     AggregateStats::new(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_column_keeps_the_other_partitions_projected_bounds() -> VortexResult<()> {
+        let scalar = Scalar::from(7i32).into_nullable();
+        let dtype = scalar.dtype();
+        let projected = inexact_bounds(constant_aggregate_stats(&scalar, 3));
+        let missing = constant_aggregate_stats(&Scalar::null(dtype.clone()), 2);
+        for merged in [
+            projected.merge_partials(&missing, dtype)?,
+            missing.merge_partials(&projected, dtype)?,
+        ] {
+            for bound in [
+                Min.bind(NumericalAggregateOpts::skip_nans()),
+                Max.bind(NumericalAggregateOpts::skip_nans()),
+            ] {
+                assert_eq!(merged.get(&bound), Precision::inexact(scalar.clone()));
+            }
+            assert!(merged.get(&NullCount.bind(EmptyOptions)).is_absent());
+        }
+        Ok(())
+    }
 }

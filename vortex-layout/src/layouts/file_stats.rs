@@ -280,9 +280,17 @@ impl AggregateStat {
         } else {
             return Precision::Absent;
         };
-        non_null(self.value.clone())
-            .zip(non_null(other.value.clone()))
-            .and_then(|(left, right)| combine(left, right))
+        // A null Min or Max saw no comparable values. A null bounded result
+        // can instead mean truncation lost the bound, so it is not an identity.
+        self.value
+            .clone()
+            .zip(other.value.clone())
+            .and_then(|(left, right)| match (left.is_null(), right.is_null()) {
+                (false, false) => combine(left, right),
+                _ if agg.is::<BoundedMin>() || agg.is::<BoundedMax>() => None,
+                (true, _) => Some(right),
+                (_, true) => Some(left),
+            })
     }
 
     /// The aggregate function this value was computed by.
