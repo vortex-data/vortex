@@ -30,9 +30,6 @@ use crate::arrow::prepare_variant_for_export_with_mode;
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
 
-/// Reconsider the schema at each large input chunk while amortizing inference on small batches.
-const DEFAULT_RESAMPLE_INTERVAL: u64 = 65_536;
-
 /// Shreds the object fields that a sample of the values has in common.
 ///
 /// A bounded prefix selects fields with string values among non-null observations.
@@ -60,12 +57,16 @@ impl Default for InferredShredding {
             max_depth: 4,
             max_fields: 64,
             min_presence_percent: 5,
-            resample_interval: Some(DEFAULT_RESAMPLE_INTERVAL),
+            resample_interval: Some(Self::DEFAULT_RESAMPLE_INTERVAL),
         }
     }
 }
 
 impl InferredShredding {
+    /// Minimum number of unshredded rows before the writer reconsiders the schema
+    /// at the next chunk boundary by default.
+    pub const DEFAULT_RESAMPLE_INTERVAL: u64 = 65_536;
+
     /// Pins leaves of a shredding schema and infers their siblings, recursively.
     /// Explicit leaves count towards the field budget and are always kept, even when
     /// absent from the sample or excluded from inference.
@@ -121,7 +122,7 @@ impl InferredShredding {
     }
 
     /// Re-samples after at least `rows` unshredded rows have been written under the active schema.
-    /// The default is 65,536.
+    /// Defaults to [`Self::DEFAULT_RESAMPLE_INTERVAL`].
     pub fn with_resample_interval(mut self, rows: u64) -> Self {
         self.resample_interval = Some(rows.max(1));
         self
