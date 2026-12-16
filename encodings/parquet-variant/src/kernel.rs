@@ -55,6 +55,9 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::CastExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
 use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 use vortex_array::scalar_fn::builtin::mask::MaskKernel;
@@ -111,6 +114,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         MaskFn,
         ParquetVariant,
         const { &MaskReduceAdaptor(ParquetVariant) },
+    );
+    kernels.register_execute_parent_kernel(
+        Cast.id(),
+        ParquetVariant,
+        CastExecuteAdaptor(ParquetVariant),
     );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
@@ -505,6 +513,33 @@ impl TakeExecute for ParquetVariant {
     }
 }
 
+// Rebuild just the validity slot. Canonicalizing first would put the same Parquet
+// storage back under the Variant whose core we are casting.
+impl CastKernel for ParquetVariant {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let DType::Variant(nullability) = dtype else {
+            return Ok(None);
+        };
+        let validity =
+            array
+                .parquet_variant_validity()
+                .cast_nullability(*nullability, array.len(), ctx)?;
+        Ok(Some(
+            ParquetVariant::try_new(
+                validity,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
+}
+
 impl MaskReduce for ParquetVariant {
     const VALIDITY_IS_METADATA_ONLY: bool = true;
 
@@ -580,6 +615,7 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar_is_null;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType as VortexDType;
@@ -1708,6 +1744,31 @@ mod tests {
             taken.execute_scalar(2, &mut ctx)?,
             arr.execute_scalar(2, &mut ctx)?.into_nullable()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_variant_cast_keeps_parquet_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = make_shredded_typed_array()?;
+        let nullable = input
+            .cast(input.dtype().as_nullable())?
+            .execute::<VariantArray>(&mut ctx)?;
+        let narrowed = nullable
+            .into_array()
+            .cast(input.dtype().clone())?
+            .execute::<VariantArray>(&mut ctx)?;
+        assert!(narrowed.core_storage().is::<ParquetVariant>());
+        assert_arrays_eq!(narrowed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::plain(make_unshredded_array()?)]
+    #[case::mixed_validity(make_nullable_array()?)]
+    #[case::shredded(make_shredded_typed_array()?)]
+    fn parquet_variant_cast_conformance(#[case] array: ArrayRef) -> VortexResult<()> {
+        test_cast_conformance(&array, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 

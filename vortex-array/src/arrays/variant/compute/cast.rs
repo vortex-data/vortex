@@ -7,24 +7,22 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::arrays::ChunkedArray;
+use crate::arrays::Masked;
 use crate::arrays::MaskedArray;
 use crate::arrays::Variant;
 use crate::arrays::VariantArray;
+use crate::arrays::masked::MaskedArraySlotsExt;
 use crate::arrays::variant::VariantArraySlotsExt;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::validity::Validity;
 
-/// Casts a Variant array to a Variant dtype of wider nullability.
-///
-/// A Variant value has no other dtype to convert to, so the only cast that changes the dtype is
-/// one of nullability. Widening wraps the core storage in an all-valid [`MaskedArray`], as masking
-/// a non-nullable Variant does, and keeps the shredded tree, which has no rows to null.
-///
-/// Narrowing is not supported: a non-nullable core storage cannot be rebuilt without knowing its
-/// encoding.
+/// Only the core storage determines row validity. The shredded tree can contain nulls
+/// even when every Variant row is valid, so keep it unchanged in both directions.
 impl CastKernel for Variant {
     fn cast(
         array: ArrayView<'_, Variant>,
@@ -37,20 +35,36 @@ impl CastKernel for Variant {
         if array.dtype() == dtype {
             return Ok(Some(array.array().clone()));
         }
-        if *nullability == Nullability::NonNullable {
-            return Ok(None);
-        }
-
-        let core_storage =
-            MaskedArray::try_new(array.core_storage().clone(), Validity::AllValid, ctx)?;
+        let core = array.core_storage();
+        let core = match nullability {
+            Nullability::Nullable => {
+                MaskedArray::try_new(core.clone(), Validity::AllValid, ctx)?.into_array()
+            }
+            Nullability::NonNullable if core.is_empty() => {
+                ChunkedArray::try_new([], dtype.clone())?.into_array()
+            }
+            Nullability::NonNullable => {
+                // Check every row now, even if the storage cast stays lazy.
+                core.validity()?
+                    .cast_nullability(*nullability, array.len(), ctx)?;
+                // Widening introduced an all-valid mask. Reuse its child when narrowing back.
+                let storage = core
+                    .as_opt::<Masked>()
+                    .map_or(core, |masked| masked.child());
+                if storage.dtype() == dtype {
+                    storage.clone()
+                } else {
+                    storage.cast(dtype.clone())?.execute::<ArrayRef>(ctx)?
+                }
+            }
+        };
         Ok(Some(
-            VariantArray::try_new(core_storage.into_array(), array.shredded().cloned())?
-                .into_array(),
+            VariantArray::try_new(core, array.shredded().cloned())?.into_array(),
         ))
     }
 
     fn supports(_supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
-        source.is_variant() && target.is_variant() && (source == target || target.is_nullable())
+        source.is_variant() && target.is_variant()
     }
 }
 
@@ -60,54 +74,66 @@ mod tests {
 
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
-    use vortex_error::vortex_bail;
-    use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
-    use crate::Canonical;
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::VariantArray;
     use crate::arrays::variant::VariantArraySlotsExt;
-    use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
+    use crate::compute::conformance::cast::test_cast_conformance;
     use crate::dtype::DType;
-    use crate::dtype::Nullability;
     use crate::scalar::Scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
-    fn cast_widens_nullability() -> VortexResult<()> {
+    fn cast_variant_nullability() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let nullable = DType::Variant(Nullability::Nullable);
-        let scalar = Scalar::variant(Scalar::primitive(7i32, Nullability::NonNullable));
-        let source = VariantArray::try_new(
-            ConstantArray::new(scalar, 3).into_array(),
-            Some(buffer![1i32, 2, 3].into_array()),
-        )?
+        // A Variant null is a valid value. Only a SQL null prevents narrowing.
+        let value = Scalar::variant(Scalar::null(DType::Null)).into_nullable();
+        let sql_null = Scalar::null(value.dtype().clone());
+        let valid = ConstantArray::new(value, 2).into_array();
+        let mixed = ChunkedArray::from_iter([
+            valid.clone(),
+            ConstantArray::new(sql_null.clone(), 1).into_array(),
+        ])
         .into_array();
+        let empty = ConstantArray::new(sql_null, 0).into_array();
+        for core in [valid, mixed, empty] {
+            let array = VariantArray::try_new(core, None)?.into_array();
+            test_cast_conformance(&array, &mut ctx);
+        }
+        Ok(())
+    }
 
-        let cast = source
-            .cast(nullable.clone())?
-            .execute::<Canonical>(&mut ctx)?;
-        let Canonical::Variant(cast) = cast else {
-            vortex_bail!("expected a canonical Variant, found {cast:?}");
-        };
+    #[test]
+    fn cast_preserves_shredded_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let core = ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 3).into_array();
+        let shredded = buffer![1i32, 2, 3].into_array();
+        let source = VariantArray::try_new(core.clone(), Some(shredded.clone()))?.into_array();
+        test_cast_conformance(&source, &mut ctx);
 
-        assert_eq!(cast.dtype(), &nullable);
-        for i in 0..source.len() {
-            assert_eq!(
-                cast.execute_scalar(i, &mut ctx)?,
-                source.execute_scalar(i, &mut ctx)?.cast(&nullable)?
+        let wide = source
+            .cast(source.dtype().as_nullable())?
+            .execute::<VariantArray>(&mut ctx)?;
+        let narrow = wide
+            .clone()
+            .into_array()
+            .cast(source.dtype().clone())?
+            .execute::<VariantArray>(&mut ctx)?;
+        for array in [&wide, &narrow] {
+            assert!(
+                array
+                    .shredded()
+                    .is_some_and(|child| ArrayRef::ptr_eq(child, &shredded))
             );
         }
-        let shredded = cast
-            .shredded()
-            .cloned()
-            .ok_or_else(|| vortex_err!("expected a shredded child"))?;
-        assert_arrays_eq!(shredded, buffer![1i32, 2, 3].into_array(), &mut ctx);
+        assert!(ArrayRef::ptr_eq(narrow.core_storage(), &core));
         Ok(())
     }
 }

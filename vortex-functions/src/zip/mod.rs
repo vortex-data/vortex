@@ -895,6 +895,7 @@ mod tests {
     /// Zipping Variant branches of different nullability casts the non-nullable branch to the
     /// nullable result, both when the mask selects only `if_true` and when it is mixed.
     #[rstest]
+    #[case::empty(vec![])]
     #[case::all_true(vec![true, true])]
     #[case::mixed(vec![true, false])]
     fn test_zip_variant_widens_nullability(#[case] mask: Vec<bool>) -> VortexResult<()> {
