@@ -2474,6 +2474,113 @@ Layout flatbuffer bytes: no index / old / greedy / grid.
   (0.73 and 0.76 against 0.93 and 0.92) is its own. Both are `SELECT *` of a few rows and take
   140-190 ms. Not yet explained.
 
+## E43: the grid laid on the heaviest column beneath the list, through nested lists (2026-12-16)
+
+E42 laid the grid on the rows of the list's own elements. Under a second list those are inner
+lists, and the column that is cut into the most chunks is a leaf beneath them, whose rows the
+outer grid knew nothing about: a run of outer lists read whole cells of inner lists, and each
+cell of inner lists spread over several chunks of the leaf it did not need. That is what
+narrowing was papering over on `events`.
+
+New rule (`heaviest_column` in the list writer; same wire format, same reader). The grid is
+laid on the rows of the heaviest column the elements are written as, wherever it sits: for
+struct elements the heaviest field, for list elements the inner offsets or the heaviest
+column beneath them, whichever weighs more, found by walking down. A list's position on the
+grid is where its first element starts in that column, which composes the offsets on the way
+down. Nothing else changes: at every grid point the same pair of lists is anchored.
+
+`x1m` is this grid, `x1mx` the same without narrowing; `g1m` and `g1mx` are E42's. Same V1,
+same chunk rule and slots as E42. NVMe one run (`e43-*`), S3 two runs pooled (`e43-r1-*`,
+`e43-r2-*`). Ratio to V1 with the list layout, minimum.
+
+| NVMe | noindex | g1m | g1mx | x1m | x1mx |
+| ---- | ------- | --- | ---- | --- | ---- |
+| PolarSignals | 0.82 | 0.80 | 0.80 | 0.81 | 0.81 |
+| StatPopGen | 1.00 | 1.00 | 1.01 | 1.01 | 1.01 |
+| everything | 0.93 | 0.96 | 0.95 | 0.95 | 0.95 |
+| 1% range | 0.63 | 0.62 | 0.63 | 0.64 | 0.64 |
+| one row | 0.79 | 0.74 | 0.76 | 0.73 | 0.76 |
+| filter 0.1% | 0.63 | 0.64 | 0.67 | 0.67 | 0.66 |
+| filter 10% | 0.82 | 0.82 | 0.83 | 0.83 | 0.84 |
+| `LIMIT 10` | 1.05 | 1.07 | 1.09 | 1.06 | 1.07 |
+
+| S3 | noindex | g1m | g1mx | x1m | x1mx |
+| -- | ------- | --- | ---- | --- | ---- |
+| PolarSignals | 0.86 | 0.82 | 0.78 | 0.81 | 0.80 |
+| StatPopGen | 0.93 | 0.76 | 0.75 | 0.75 | 0.75 |
+| everything | 0.96 | 0.89 | 0.89 | 0.89 | 0.88 |
+| 1% range | 0.88 | 0.66 | 0.65 | 0.63 | 0.62 |
+| one row | 0.96 | 0.69 | 0.69 | 0.70 | 0.70 |
+| filter 0.1% | 0.74 | 0.70 | 0.70 | 0.70 | 0.69 |
+| filter 10% | 0.92 | 0.88 | 0.87 | 0.89 | 0.88 |
+| `LIMIT 10` | 1.00 | 0.56 | 0.57 | 0.54 | 0.54 |
+
+(The two filter rows are the shapes E42's tables call "filter 1%" and "filter 50%": `k = 7`
+keeps 0.1% of the rows and `k < 100` keeps 10%.)
+
+Single queries (S3, minimum):
+
+| Query | noindex | g1m | g1mx | x1m | x1mx |
+| ----- | ------- | --- | ---- | --- | ---- |
+| `events` `LIMIT 10` (q809) | 1.10 | 0.85 | 0.98 | 0.82 | 0.79 |
+| `multi_vec` `LIMIT 10` (q1009) | 1.02 | 0.45 | 0.45 | 0.37 | 0.37 |
+| `deep` `LIMIT 10` (q709) | 0.96 | 0.36 | 0.41 | 0.36 | 0.31 |
+| `structs` `LIMIT 10` (q409) | 1.12 | 0.62 | 0.60 | 0.59 | 0.52 |
+| `deep` filter 0.1% (q703) | 0.81 | 0.68 | 0.68 | 0.64 | 0.64 |
+| `heavy_tail` `LIMIT 10` (q209) | 1.06 | 0.63 | 0.63 | 0.62 | 0.94 |
+
+Layout flatbuffer bytes, `g1m` then `x1m`: `structs` 594,936 and 580,120; `deep` 104,104 and
+105,504; `events` 160,248 and 158,560; PolarSignals 84,616 and 87,120; the files whose
+elements are not lists are unchanged (`short` 291,192, `heavy_tail` 228,920, `docs` 96,496,
+`multi_vec` 106,408, StatPopGen 1,097,840).
+
+- **Without narrowing, the leaf grid is as good as or better than narrowing on the old grid
+  on every nested query**: `deep` `LIMIT 10` 0.31 (0.36 narrowed on `g1m`), `structs` 0.52
+  (0.62), `events` 0.79 (0.85). On `g1m`, taking narrowing away cost `events` 0.85 to 0.98.
+- **Minimums flatter `x1mx` on `events`.** The six iterations of q809 (ms): `x1m` 96, 89, 96,
+  88, 90, 90; `x1mx` 105, 126, 108, 104, 99, 85; `g1mx` 132, 139, 133, 169, 134, 132;
+  `noindex` 132, 148, 155, 129, 119, 144. So on that one query narrowing is still worth
+  about 15 ms of 105 on a typical iteration, where on `g1m` it was worth 40 of 130.
+- **`heavy_tail` q209 at 0.94 is noise, not narrowing.** Every configuration's iterations
+  are a mix of about 26, 41 and 52 ms (`g1m` 52, 41, 40, 41, 41, 26; `g1mx` 42, 40, 27, 42,
+  41, 26; `x1m` 42, 39, 26, 53, 42, 41; `x1mx` 51, 42, 40, 51, 42, 40), and the request trace
+  taken in E42 showed the same requests and bytes with narrowing on and off. `x1mx` drew no
+  26 ms iteration in six.
+- **NVMe does not tell the grids apart**, as expected: it pays for neither rounds nor bytes.
+
+## E44: narrowing removed (2026-12-16)
+
+Narrowing was the one heuristic in the reader: a single short run of lists read the element
+rows it was estimated to hold (the lists between two anchors taken as equally long, padded
+by 2,048 rows or an eighth) instead of all the rows between the anchors, and read the rest a
+round later when the estimate was wrong. It existed because the element rows between two
+anchors multiplied at each nesting level (E26). With the grid laid on the leaf (E43) they do
+not: an anchor names about one chunk of the heaviest column at every depth.
+
+By E43's numbers, taking it away changes no suite and no shape by more than 0.01 on either
+store, improves the nested `LIMIT` and point queries or leaves them level, and costs about
+15 ms on a typical iteration of one query (`events` `LIMIT 10` on S3, 105 ms against 90),
+which stays ahead of V1 (0.79 by minimum, about 0.9 by typical iteration) and of no index.
+
+Removed: `ElementIndex::likely`, `position`, the pad and its constant, the `exact` argument
+of `element_selection`, the sort of spans (runs are in order, so spans are merged as they are
+made), `VORTEX_LIST_INDEX_EXACT`, and three tests of the estimate. 170 lines out, 18 in. The
+index now has one reading rule: each run of lists reads the element rows between the anchors
+around it. A read can no longer be wrong, so a list with an index never takes a second round
+for elements.
+
+The test of a nested list that finishes without the elements it asked for ahead is kept in
+the form that can still happen: an inner list with a sparse index under an outer list with
+none.
+
+Checks on this tree: `cargo test -p vortex-scan --lib` 554 passed (575 before, less the 21
+cases of the three removed tests); `cargo test -p vortex-layout --lib layouts::list` 94
+passed on the E43 writer. `VORTEX_BENCH_CHECKSUM=1`, V1 on the old-index files against V2 on
+the `x1m` files, NVMe (`ck44-*`): all 161 row counts equal (PolarSignals 13, StatPopGen 11,
+listbench 137), 148 hashes equal, and the 13 that differ are the eleven `LIMIT 10` shapes
+(no `ORDER BY`) and the two sums of doubles over an unnest (`structs` 31, `events` 43), as
+in every earlier check.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.

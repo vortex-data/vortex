@@ -202,7 +202,7 @@ impl PlanVTable for ListPack {
         // offsets are read first.
         let ahead = match plan.element_index().and_then(thinned) {
             Some(index) if compiler.wants_ahead() => {
-                index.element_selection(&list_rows, &mask, exact_ahead())?
+                index.element_selection(&list_rows, &mask)?
             }
             _ => None,
         };
@@ -242,16 +242,6 @@ fn thinned(index: &ElementIndex) -> Option<Cow<'_, ElementIndex>> {
         Some(stride) => Cow::Owned(index.thinned(stride?)),
         None => Cow::Borrowed(index),
     })
-}
-
-/// Whether an index is read for every element row the lists can hold, and not only for those
-/// a short run of them probably holds.
-///
-/// Experiment (experiments/list-v2): `VORTEX_LIST_INDEX_EXACT` set.
-fn exact_ahead() -> bool {
-    static EXACT: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VORTEX_LIST_INDEX_EXACT").is_some());
-    *EXACT
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {
