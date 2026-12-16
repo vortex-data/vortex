@@ -524,6 +524,7 @@ mod tests {
     use rstest::rstest;
     use vortex_aggregates::bounded_max::BoundedMax;
     use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::count::Count;
     use vortex_aggregates::first::First;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
@@ -545,6 +546,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
     use vortex_array::dtype::proto::dtype as pb;
     use vortex_array::dtype::proto::dtype::d_type::DtypeType;
     use vortex_array::scalar::Scalar;
@@ -592,6 +594,11 @@ mod tests {
         Arc::new(DType::Variant(Nullability::Nullable)),
         Nullability::Nullable
     ))]
+    #[case::variant_in_union(DType::Union(
+        UnionVariants::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)])
+            .vortex_expect("valid union"),
+        Nullability::NonNullable
+    ))]
     #[case::variant_storage(variant_extension())]
     fn variant_columns_only_support_null_count(#[case] dtype: DType) {
         assert_eq!(
@@ -599,6 +606,8 @@ mod tests {
             &[NullCount.bind(EmptyOptions)]
         );
         assert!(zone_map_state_dtype(&dtype, &First.bind(EmptyOptions)).is_none());
+        // Count has a u64 state, so filtering out Variant states alone would let it through.
+        assert!(zone_map_state_dtype(&dtype, &Count.bind(Default::default())).is_none());
     }
 
     fn variant_extension() -> DType {
