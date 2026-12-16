@@ -310,7 +310,7 @@ async fn convert_file(
         file = %output_path.display(),
         rows = summary.row_count(),
         bytes = summary.size(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
+        elapsed_ms = started.elapsed().as_millis(),
         "Converted Parquet to Vortex"
     );
 
