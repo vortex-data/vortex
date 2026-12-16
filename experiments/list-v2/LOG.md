@@ -2121,6 +2121,76 @@ layout has more (elements, offsets and validity at every level); the plan cache 
 keep it is held weakly and gone between queries. With each mechanism off in turn (60
 iterations) nothing moves it outside the noise of a 3 ms query. The engine's, not the list's.
 
+## E38: fewer cores, and peak memory (2026-12-16, `5ca973712`)
+
+Every sizing constant was tuned on this 32-core box, and memory had not been measured.
+`bench.sh` now takes `CORES=<n>` (the benchmark is confined with `taskset`, the simulator is
+not) and reports the peak resident memory of the benchmark process. One run each; S3 is the
+simulator with shared bandwidth (E37). `noshare` is `VORTEX_SCAN_WEIGH=noshare`, `woff` is
+upstream's chunk sizing (`VORTEX_SCAN_WEIGH=off`). listbench is shapes 0, 3 and 5 of the nine
+tables. Ratio to V1 with the list layout at the same core count, minimum and median (`e38-*`).
+
+| NVMe cores | Suite | V2 | noshare | woff |
+| ---------- | ----- | -- | ------- | ---- |
+| 32 | PolarSignals | 0.81, 0.80 | 0.81, 0.80 | 1.03, 1.02 |
+| 32 | StatPopGen | 1.00, 0.96 | 0.99, 0.96 | 0.98, 0.96 |
+| 32 | everything | 0.93, 0.91 | 0.92, 0.91 | 1.00, 0.98 |
+| 16 | PolarSignals | 0.92, 0.91 | 0.93, 0.92 | 1.24, 1.22 |
+| 16 | StatPopGen | 1.00, 0.99 | 1.00, 0.97 | 1.00, 0.97 |
+| 16 | everything | 0.87, 0.87 | 0.89, 0.89 | 0.91, 0.92 |
+| 8 | PolarSignals | 0.97, 0.97 | 0.98, 0.97 | 1.31, 1.30 |
+| 8 | StatPopGen | 1.00, 0.99 | 0.99, 0.99 | 0.98, 0.97 |
+| 8 | everything | 0.84, 0.83 | 0.88, 0.88 | 0.88, 0.88 |
+| 4 | PolarSignals | 0.97, 0.96 | 0.97, 0.97 | 1.13, 1.12 |
+| 4 | StatPopGen | 1.01, 1.00 | 1.01, 1.00 | 0.99, 0.99 |
+| 4 | everything | 0.81, 0.81 | 0.85, 0.85 | 0.82, 0.83 |
+
+| S3 cores | Suite | V2 | noshare | woff |
+| -------- | ----- | -- | ------- | ---- |
+| 32 | PolarSignals | 0.81, 0.86 | 0.81, 0.84 | 0.85, 0.92 |
+| 32 | StatPopGen | 0.77, 0.78 | 0.90, 0.99 | 0.83, 0.81 |
+| 32 | everything | 0.87, 0.84 | 1.06, 1.09 | 1.04, 1.04 |
+| 32 | filter 50% | 0.86, 0.87 | 0.99, 1.06 | 0.92, 0.95 |
+| 16 | PolarSignals | 0.79, 0.82 | 0.81, 0.88 | 0.94, 1.00 |
+| 16 | StatPopGen | **0.99, 1.01** | 1.10, 1.16 | 0.85, 0.83 |
+| 16 | everything | 0.83, 0.84 | 1.12, 1.18 | 1.01, 1.03 |
+| 16 | filter 50% | 0.85, 0.82 | 1.10, 1.11 | 0.96, 0.95 |
+| 8 | PolarSignals | 0.82, 0.82 | 0.83, 0.89 | 0.96, 0.97 |
+| 8 | StatPopGen | **0.91, 1.02** | 1.04, 1.12 | 0.84, 0.84 |
+| 8 | everything | 0.69, 0.72 | 1.09, 1.05 | 0.93, 0.90 |
+| 8 | filter 50% | 0.68, 0.67 | 1.00, 1.04 | 0.78, 0.77 |
+| 4 | PolarSignals | 0.86, 0.89 | 0.92, 0.88 | 0.98, 0.95 |
+| 4 | StatPopGen | **0.99, 0.99** | 1.09, 1.11 | 0.89, 0.89 |
+| 4 | everything | 0.40, 0.40 | 0.75, 0.75 | 0.60, 0.61 |
+| 4 | filter 50% | 0.36, 0.36 | 0.65, 0.66 | 0.46, 0.45 |
+
+Peak resident memory, GB:
+
+| Suite, storage, cores | V1 | V2 | noshare | woff |
+| --------------------- | -- | -- | ------- | ---- |
+| PolarSignals, NVMe, 32 | 4.0 | 3.3 | 3.3 | 5.6 |
+| StatPopGen, NVMe, 32 | 9.6 | 7.6 | 7.4 | 12.9 |
+| listbench, NVMe, 32 | 26.4 | 27.7 | 27.4 | 30.7 |
+| StatPopGen, NVMe, 8 | 6.8 | 5.4 | 5.2 | 12.5 |
+| StatPopGen, S3, 32 | 9.9 | 8.0 | 7.3 | 12.9 |
+| listbench, S3, 8 | 24.6 | 25.3 | 25.2 | 26.1 |
+
+- **NVMe holds at every core count**: V2 is never behind V1 from 32 cores down to 4, and
+  sizing by values matters more with fewer cores (PolarSignals with upstream's chunks 1.24 at
+  16 cores, 1.31 at 8).
+- **Memory is level with V1 or below it**, and well below upstream's sizing on the heavy rows
+  (StatPopGen 7.6 GB against 12.9).
+- **On S3 the synthetic suite gains as cores fall** (full scans 0.87 at 32 cores, 0.40 at 4):
+  V1's reads in flight follow its cores more closely than V2's.
+- **StatPopGen on S3 loses its lead below 32 cores**: 0.77 at 32, level with V1 at 16, 8 and
+  4, where upstream's two whole-table chunks are at 0.84-0.89. What a scan has in flight is
+  the driver's slots, `4 * cores`, times what a slot carries, and `SLOT_VALUES` was chosen at
+  128 slots. So the slot's size is a 32-core constant. Slot sharing matters at every count
+  (`noshare` 1.04-1.16). E38b sweeps `SLOT_VALUES` at 16 and 8 cores.
+
+(The run of StatPopGen on S3 at 4 cores logged a failure after it had written its results: I
+edited `bench.sh` while it ran. Its numbers are in the table.)
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.

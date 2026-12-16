@@ -69,11 +69,16 @@ pub enum Table {
     /// `list<struct>` whose struct holds a struct, a `list<utf8>` and a `list<struct>` that
     /// itself holds a `list<f32>`: sibling lists and lists under structs under lists.
     Events,
+    /// `list<utf8>` of about 8 passages of 100 to 700 bytes: heavy elements.
+    Docs,
+    /// `list<list<f32>>` of about 6 vectors of exactly 256 floats: multi-vector embeddings,
+    /// where one element of the outer list is a kilobyte.
+    MultiVec,
 }
 
 impl Table {
     /// Every table, in the order their queries are numbered.
-    pub const ALL: [Table; 9] = [
+    pub const ALL: [Table; 11] = [
         Table::Short,
         Table::FixedLong,
         Table::Vectors,
@@ -83,6 +88,8 @@ impl Table {
         Table::Sparse,
         Table::Deep,
         Table::Events,
+        Table::Docs,
+        Table::MultiVec,
     ];
 
     /// The table's name in SQL and on disk.
@@ -97,6 +104,8 @@ impl Table {
             Table::Sparse => "sparse",
             Table::Deep => "deep",
             Table::Events => "events",
+            Table::Docs => "docs",
+            Table::MultiVec => "multi_vec",
         }
     }
 
@@ -112,6 +121,8 @@ impl Table {
             Table::Sparse => 10_000_000,
             Table::Deep => 500_000,
             Table::Events => 300_000,
+            Table::Docs => 200_000,
+            Table::MultiVec => 50_000,
         }
     }
 
@@ -119,7 +130,8 @@ impl Table {
     fn batch_rows(self) -> usize {
         match self {
             Table::FixedLong => 512,
-            Table::Vectors => 2_048,
+            Table::Vectors | Table::MultiVec => 2_048,
+            Table::Docs => 4_096,
             Table::Structs | Table::Deep | Table::Events => 8_192,
             Table::Short | Table::HeavyTail | Table::Strings | Table::Sparse => 65_536,
         }
@@ -139,7 +151,8 @@ impl Table {
             Table::Short | Table::HeavyTail | Table::Sparse => list_of(DataType::Int64),
             Table::FixedLong => list_of(DataType::Int32),
             Table::Vectors => list_of(DataType::Float32),
-            Table::Strings => list_of(DataType::Utf8),
+            Table::Strings | Table::Docs => list_of(DataType::Utf8),
+            Table::MultiVec => list_of(list_of(DataType::Float32)),
             Table::Structs => list_of(DataType::Struct(frame_fields())),
             Table::Deep => list_of(list_of(list_of(DataType::Int32))),
             Table::Events => list_of(DataType::Struct(event_fields())),
@@ -336,6 +349,31 @@ fn build_list(table: Table, rng: &mut StdRng, rows: usize) -> Result<ListArray> 
                 None,
             )?;
             list(&lengths, Arc::new(values), None)
+        }
+        Table::Docs => {
+            let lengths: Vec<usize> = (0..rows).map(|_| geometric(rng, 8.0, 64)).collect();
+            let total: usize = lengths.iter().sum();
+            let values = StringArray::from_iter_values((0..total).map(|_| {
+                let bytes = rng.random_range(100..700);
+                let mut passage = String::with_capacity(bytes + 16);
+                while passage.len() < bytes {
+                    let draw: f64 = rng.random_range(0.0..1.0);
+                    passage.push_str("word_");
+                    passage.push_str(&((draw * draw * draw * 50_000.0) as u32).to_string());
+                    passage.push(' ');
+                }
+                passage
+            }));
+            list(&lengths, Arc::new(values), None)
+        }
+        Table::MultiVec => {
+            let outer: Vec<usize> = (0..rows).map(|_| geometric(rng, 6.0, 48)).collect();
+            let vectors: usize = outer.iter().sum();
+            let values = Float32Array::from_iter_values(
+                (0..vectors * 256).map(|_| rng.random_range(-1.0f32..1.0)),
+            );
+            let inner = list(&vec![256; vectors], Arc::new(values), None)?;
+            list(&outer, Arc::new(inner), None)
         }
         Table::Deep => {
             let outer: Vec<usize> = (0..rows).map(|_| geometric(rng, 4.0, 16)).collect();

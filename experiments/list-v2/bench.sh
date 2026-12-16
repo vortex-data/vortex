@@ -6,8 +6,9 @@
 #
 #   bench.sh <label> <suite> <nvme|s3> <v1|v2> [datafusion-bench arguments...]
 #
-# DATA=flat reads the copies written without the list layout (VORTEX_BENCH_LIST_LAYOUT=0 into
-# /data/bench-flat); the default, DATA=list, reads vortex-bench/data.
+# DATA=<name> reads the copies in /data/bench-<name>, such as DATA=flat for the ones written
+# without the list layout (VORTEX_BENCH_LIST_LAYOUT=0); the default, DATA=list, reads
+# vortex-bench/data.
 #
 # Results go to $OUT (default /data/results) as <label>-<suite>-<storage>-<scan>.jsonl. On s3 the
 # data is served by the latency simulator from RAM with the profile learned from CI's S3 traces,
@@ -20,11 +21,15 @@ bin=${CARGO_TARGET_DIR:-$root/target}/release_debug
 out=${OUT:-/data/results}
 data=${DATA:-list}
 name=$label-$suite-$storage-$scan-$data
-if [ "$data" = flat ]; then export VORTEX_BENCH_DATA_DIR=/data/bench-flat; fi
+if [ "$data" != list ]; then export VORTEX_BENCH_DATA_DIR=/data/bench-$data; fi
 mkdir -p "$out"
 rm -f "$out/$name.jsonl" "$out/$name.manifest.json" "$out/$name.manifest.md"
 case $scan in v1) v1=true ;; v2) v1=false ;; *) echo "scan must be v1 or v2" >&2; exit 2 ;; esac
-cmd=("$bin/datafusion-bench" "$suite" --formats "${FORMATS:-vortex}" --scan-v1 "$v1"
+# CORES=<n> confines the benchmark, not the simulator, to the first n cores. The peak resident
+# memory of the benchmark process goes to stderr as `maxrss_kb <n>`.
+pin=()
+if [ -n "${CORES:-}" ]; then pin=(taskset -c "0-$((CORES - 1))"); fi
+cmd=(/usr/bin/time -f "maxrss_kb %M" "${pin[@]}" "$bin/datafusion-bench" "$suite" --formats "${FORMATS:-vortex}" --scan-v1 "$v1"
   -i "${ITERATIONS:-5}" --hide-progress-bar -d gh-json -o "$out/$name.jsonl" "$@")
 cd "$root"
 case $storage in
