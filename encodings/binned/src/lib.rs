@@ -29,9 +29,12 @@ use vortex_array::arrays::dict::TakeExecuteAdaptor;
 use vortex_array::arrays::filter::FilterExecuteAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::optimizer::kernels::ArrayKernelsExt as _;
+use vortex_array::scalar_fn::ScalarFnVTable as _;
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt as _;
 
-/// Registers the `vortex.binned` encoding plugin, slice rule, and filter/take kernels.
+/// Registers the `vortex.binned` encoding plugin, slice rule, and filter/take/compare kernels.
 /// Register the Pivco child encoding separately with `vortex_pivco::initialize`.
 pub fn initialize(session: &vortex_session::VortexSession) {
     session.register_array(Binned, Binned);
@@ -39,6 +42,7 @@ pub fn initialize(session: &vortex_session::VortexSession) {
     kernels.register_reduce_parent_rule(Slice, Binned, const { &SliceReduceAdaptor(Binned) });
     kernels.register_execute_parent_kernel(Filter.id(), Binned, FilterExecuteAdaptor(Binned));
     kernels.register_execute_parent_kernel(Dict.id(), Binned, TakeExecuteAdaptor(Binned));
+    kernels.register_execute_parent_kernel(Compare.id(), Binned, CompareExecuteAdaptor(Binned));
 }
 
 #[cfg(test)]
