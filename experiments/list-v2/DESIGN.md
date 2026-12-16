@@ -97,6 +97,9 @@ without and with the index:
 | `structs` | | 478 K | 580 K | 102 K |
 | `short` | | 247 K | 291 K | 44 K |
 
+Recording it costs no write time that can be measured: conversion of each suite takes the
+same wall and CPU time with and without it (E49).
+
 One known waste: a string column is weighed by its uncompressed bytes, and when the writer
 dictionary-encodes it the chunks it really cuts are of codes, 524,288 rows each. Where
 strings are the heaviest column the cells are then finer than any chunk, which costs index
