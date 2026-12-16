@@ -36,6 +36,9 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
+use vortex_expr::col;
+use vortex_expr::get_item;
+use vortex_expr::is_not_null;
 use vortex_expr::root;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
@@ -48,6 +51,7 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::variant::Variant as VariantLayoutEncoding;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::file_session_with_layout_edition;
@@ -63,6 +67,7 @@ const WRITER_ROWS: [&str; 3] = [
 
 fn file_session() -> VortexResult<VortexSession> {
     let session = file_session_with_layout_edition(true)?;
+    vortex_functions::initialize(&session);
     crate::initialize(&session);
     Ok(session)
 }
@@ -491,6 +496,61 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
     assert!(file.footer().layout().is::<VariantLayoutEncoding>());
     let read = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(read, input, &mut session.create_execution_ctx());
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn variant_keys_prune_only_zones_missing_the_field(
+    #[values(false, true)] nested: bool,
+) -> VortexResult<()> {
+    let session = file_session()?;
+    let first = variants(&session, &[r#"{"kind":"a","early":"yes"}"#])?;
+    let second = variants(
+        &session,
+        &[
+            r#"{"kind":"b","late":"yes"}"#,
+            r#"{"kind":"c","other":"value"}"#,
+            r#"{"kind":"d","other":null}"#,
+            r#"{"kind":"e","late":"end"}"#,
+        ],
+    )?;
+    let (input, column) = if nested {
+        let wrap = |payload| -> VortexResult<ArrayRef> {
+            let event = VxStruct::from_fields(&[("payload", payload)])?.into_array();
+            Ok(VxStruct::from_fields(&[("event", event)])?.into_array())
+        };
+        (
+            ChunkedArray::from_iter([wrap(first)?, wrap(second)?]),
+            get_item("payload", col("event")),
+        )
+    } else {
+        (ChunkedArray::from_iter([first, second]), root())
+    };
+    let input = input.into_array();
+    let builder = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_variant_shredding(FixedShredding::new(kind_schema()));
+    let file = write_file(&session, &input, builder).await?;
+    let reader = file.layout_reader()?;
+    // The first zone straddles input chunks. The final zone has only one row.
+    for (field, kept) in [
+        ("early", [true, true, false, false, false]),
+        ("late", [true, true, false, false, true]),
+        ("absent", [false; 5]),
+        ("kind", [true; 5]),
+    ] {
+        let get = variant_get(
+            column.clone(),
+            VariantPath::field(field),
+            Some(DType::Utf8(Nullability::Nullable)),
+        );
+        let expr = is_not_null(get).bind(file.dtype())?;
+        let actual = reader
+            .pruning_evaluation(&(0..5), &expr, Mask::new_true(5))?
+            .await?;
+        assert_eq!(actual, Mask::from_iter(kept), "{field}");
+    }
     Ok(())
 }
 

@@ -35,6 +35,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         min_library_version: None,
     },
     added: &[
+        EditionMember::aggregate(&"vortex.variant_keys"),
         EditionMember::array(&"vortex.binned"),
         EditionMember::array(&"vortex.patched.bool"),
         EditionMember::array(&"vortex.patched.float"),

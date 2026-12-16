@@ -22,6 +22,7 @@ use parquet_variant_compute::ShreddedSchemaBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get as arrow_variant_get;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
@@ -126,6 +127,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         JsonExtensionToVariantKernel,
     );
     let aggregates = session.aggregate_fns();
+    aggregates.register_aggregate_kernel(
+        ParquetVariant.id(),
+        Some(VariantKeys.id()),
+        &crate::shred::ParquetVariantKeys,
+    );
     aggregates.register_aggregate_kernel(
         Struct.id(),
         Some(AllNonDistinct.id()),

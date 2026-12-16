@@ -12267,6 +12267,7 @@ dependencies = [
  "prost 0.14.6",
  "rstest",
  "tokio",
+ "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",

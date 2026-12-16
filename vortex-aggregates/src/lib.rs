@@ -57,6 +57,7 @@ mod stats;
 pub mod sum;
 pub mod sum_v2;
 pub mod uncompressed_size_in_bytes;
+pub mod variant_keys;
 mod widen;
 
 #[cfg(test)]
@@ -93,6 +94,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(sum::Sum);
     aggregate_fns.register(sum_v2::SumV2);
     aggregate_fns.register(uncompressed_size_in_bytes::UncompressedSizeInBytes);
+    aggregate_fns.register(variant_keys::VariantKeys);
 
     aggregate_fns.register_aggregate_kernel(
         Dict.id(),
