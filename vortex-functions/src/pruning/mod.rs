@@ -210,7 +210,7 @@ impl StatsRewriteRule for LikeStatsRewrite {
         session: &VortexSession,
     ) -> VortexResult<Option<BoundExpression>> {
         let like_options = expr.as_::<Like>();
-        if like_options.negated || like_options.case_insensitive {
+        if like_options.negated || like_options.is_case_insensitive() {
             return Ok(None);
         }
 

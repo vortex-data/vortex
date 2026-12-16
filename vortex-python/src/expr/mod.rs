@@ -23,6 +23,7 @@ use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::like::CaseFolding;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
@@ -996,21 +997,40 @@ pub fn like(child: PyIntoExpr, pattern: PyIntoExpr) -> PyExpr {
     }
 }
 
+fn parse_case_folding(case_folding: &str) -> PyResult<CaseFolding> {
+    match case_folding {
+        "exact" => Ok(CaseFolding::Exact),
+        "unicode_simple" => Ok(CaseFolding::UnicodeSimple),
+        "unicode_simple_lower" => Ok(CaseFolding::UnicodeSimpleLower),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown case_folding: {other}"
+        ))),
+    }
+}
+
 /// A case-insensitive SQL ``ILIKE`` expression.
 ///
 /// Parameters
 /// ----------
 /// child : :class:`Any`
 /// pattern : :class:`Any`
+/// case_folding : :class:`str`, default ``"unicode_simple"``
+///     How case-insensitive matching folds characters: ``"unicode_simple"`` (DataFusion/Arrow),
+///     ``"unicode_simple_lower"`` (DuckDB), or ``"exact"``.
 ///
 /// Returns
 /// -------
 /// :class:`vortex.Expr`
 #[pyfunction]
-pub fn ilike(child: PyIntoExpr, pattern: PyIntoExpr) -> PyExpr {
-    PyExpr {
-        inner: expr::ilike(child.into_inner(), pattern.into_inner()),
-    }
+#[pyo3(signature = (child, pattern, *, case_folding = "unicode_simple"))]
+pub fn ilike(child: PyIntoExpr, pattern: PyIntoExpr, case_folding: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::ilike_with_case_folding(
+            child.into_inner(),
+            pattern.into_inner(),
+            parse_case_folding(case_folding)?,
+        ),
+    })
 }
 
 /// A negated SQL ``NOT LIKE`` expression.
@@ -1036,15 +1056,23 @@ pub fn not_like(child: PyIntoExpr, pattern: PyIntoExpr) -> PyExpr {
 /// ----------
 /// child : :class:`Any`
 /// pattern : :class:`Any`
+/// case_folding : :class:`str`, default ``"unicode_simple"``
+///     How case-insensitive matching folds characters: ``"unicode_simple"`` (DataFusion/Arrow),
+///     ``"unicode_simple_lower"`` (DuckDB), or ``"exact"``.
 ///
 /// Returns
 /// -------
 /// :class:`vortex.Expr`
 #[pyfunction]
-pub fn not_ilike(child: PyIntoExpr, pattern: PyIntoExpr) -> PyExpr {
-    PyExpr {
-        inner: expr::not_ilike(child.into_inner(), pattern.into_inner()),
-    }
+#[pyo3(signature = (child, pattern, *, case_folding = "unicode_simple"))]
+pub fn not_ilike(child: PyIntoExpr, pattern: PyIntoExpr, case_folding: &str) -> PyResult<PyExpr> {
+    Ok(PyExpr {
+        inner: expr::not_ilike_with_case_folding(
+            child.into_inner(),
+            pattern.into_inner(),
+            parse_case_folding(case_folding)?,
+        ),
+    })
 }
 
 /// The byte length of each element, akin to SQL ``OCTET_LENGTH()``.

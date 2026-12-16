@@ -645,3 +645,94 @@ fn test_vortex_scan_zoned_timestamp_filters() -> Result<()> {
 
     Ok(())
 }
+
+/// Pushed `ILIKE` / `NOT ILIKE` filters use `CaseFolding::UnicodeSimpleLower`, so DuckDB's
+/// `utf8proc_tolower` semantics match native DuckDB on Unicode edge cases (`İ`, `ſ`, `K`, `ς`,
+/// `µ`, `ß`/`ẞ`), literal backslashes, wildcards, and nulls.
+#[test]
+fn test_vortex_scan_ilike_filters_match_duckdb() -> Result<()> {
+    let rows: Vec<Option<&str>> = vec![
+        Some("\u{0130}stanbul"), // U+0130 dotted capital I -> lowers to 'i' in DuckDB
+        Some("istanbul"),
+        Some("ISTANBUL"),
+        Some("\u{017f}tatus"), // U+017F long s -> does NOT match 's' in DuckDB
+        Some("STATUS"),
+        Some("rollbac\u{212a}"), // U+212A Kelvin sign -> lowers to 'k' in DuckDB
+        Some("rollback"),
+        Some("\u{03a3}igma"), // Greek capital sigma -> lowers to U+03C3
+        Some("\u{03c3}igma"), // Greek small sigma
+        Some("\u{03c2}igma"), // Greek final sigma -> does NOT match sigma in DuckDB
+        Some("\u{00b5}s"),    // micro sign -> does NOT match mu in DuckDB
+        Some("\u{03bc}s"),    // Greek small mu
+        Some("stra\u{00df}e"),
+        Some("STRA\u{1e9e}E"), // capital sharp s -> lowers to ß
+        Some("a\\b"),
+        Some("100%"),
+        Some("hello\nWORLD"),
+        Some("caf\u{00e9}"),
+        Some("CAF\u{00c9}"),
+        None,
+    ];
+    let file = RUNTIME.block_on(async {
+        let ids: PrimitiveArray = (0..rows.len() as i64).collect();
+        let values = VarBinArray::from_iter(rows.iter().copied(), DType::Utf8(Nullability::Nullable));
+        write_vortex_file([("id", ids.into_array()), ("s", values.into_array())].into_iter()).await
+    });
+    let path = file.path().to_string_lossy();
+    let conn = database_connection();
+    conn.query(&format!("CREATE TABLE native AS SELECT * FROM '{path}'"))?;
+
+    // Verify `ILIKE` actually pushes down with `unicode_simple_lower`.
+    let explain = conn.query(&format!("EXPLAIN SELECT id FROM '{path}' WHERE s ILIKE '%i%'"))?;
+    let mut plan = String::new();
+    for mut chunk in explain {
+        let len = chunk.len().as_();
+        let vec = chunk.get_vector_mut(1);
+        for s in unsafe { vec.as_slice_mut::<duckdb_string_t>(len) } {
+            plan.push_str(&String::from_duckdb_value(s));
+        }
+    }
+    assert!(
+        plan.contains("ilike[unicode_simple_lower]"),
+        "expected pushed ilike[unicode_simple_lower] in plan:\n{plan}"
+    );
+
+    let predicates = [
+        "s ILIKE 'i%'",
+        "s ILIKE '%i%'",
+        "s ILIKE '\u{0130}%'",
+        "s ILIKE 's%'",
+        "s ILIKE '%s%'",
+        "s ILIKE '%k'",
+        "s ILIKE '%\u{212a}'",
+        "s ILIKE '\u{03c3}%'",
+        "s ILIKE '\u{03bc}%'",
+        "s ILIKE '%\u{00df}%'",
+        "s ILIKE 'A\\B'",
+        "s ILIKE '100%'",
+        "s ILIKE 'hello%world'",
+        "s ILIKE 'hello_world'",
+        "s ILIKE '%caf\u{00e9}%'",
+        "s NOT ILIKE 'i%'",
+        "s NOT ILIKE 's%'",
+        "s NOT ILIKE '%k'",
+    ];
+
+    let query_ids = |sql: &str| -> Result<Vec<i64>> {
+        let result = conn.query(sql)?;
+        let mut ids = Vec::new();
+        for chunk in result {
+            let vec = chunk.get_vector(0);
+            ids.extend_from_slice(vec.as_slice_with_len::<i64>(chunk.len().as_()));
+        }
+        Ok(ids)
+    };
+
+    for predicate in predicates {
+        let expected = query_ids(&format!("SELECT id FROM native WHERE {predicate} ORDER BY id"))?;
+        let actual = query_ids(&format!("SELECT id FROM '{path}' WHERE {predicate} ORDER BY id"))?;
+        assert_eq!(actual, expected, "mismatch for {predicate}");
+    }
+
+    Ok(())
+}

@@ -67,6 +67,7 @@ use vortex::expr::var;
 use vortex::expr::variant_get;
 use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::Timestamp;
+use vortex::functions::like::CaseFolding;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::functions::variant_get::VariantPath;
@@ -712,9 +713,14 @@ impl<'a> ConvertibleFixedArity<'a> for ConvertLike {
         _ctx: &Ctx,
         _type_hint: Option<&Field>,
     ) -> DFResult<Option<(Vec<Child<'a>>, Self)>> {
+        let case_folding = if expr.case_insensitive() {
+            CaseFolding::UnicodeSimple
+        } else {
+            CaseFolding::Exact
+        };
         let options = LikeOptions {
             negated: expr.negated(),
-            case_insensitive: expr.case_insensitive(),
+            case_folding,
         };
         Ok(Some((
             vec![Child::new(expr.expr()), Child::new(expr.pattern())],

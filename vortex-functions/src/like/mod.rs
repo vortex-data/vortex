@@ -56,11 +56,106 @@ pub(crate) fn initialize(session: &VortexSession) {
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
 }
 
+/// How [`Like`] folds characters when matching case-insensitively.
+///
+/// The enum is open: a later version can add a folding mode.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CaseFolding {
+    /// Case-sensitive matching (`LIKE`). Characters match only identical characters.
+    #[default]
+    Exact,
+    /// Unicode simple case folding (`CaseFolding.txt` statuses `C + S`), as implemented by
+    /// `arrow-string` and Rust `regex`.
+    ///
+    /// DataFusion uses this folding for `ILIKE`. Among ASCII letters, `k`/`K` also matches
+    /// U+212A (`K`, KELVIN SIGN) and `s`/`S` also matches U+017F (`ſ`, LATIN SMALL LETTER LONG S).
+    UnicodeSimple,
+    /// Unicode 1-to-1 simple lowercasing (`UnicodeData.txt` `Simple_Lowercase_Mapping`, matching
+    /// DuckDB's `utf8proc_tolower`).
+    ///
+    /// DuckDB uses this folding for `ILIKE`. Among ASCII letters, `i`/`I` also matches U+0130
+    /// (`İ`, LATIN CAPITAL LETTER I WITH DOT ABOVE) and `k`/`K` also matches U+212A (`K`), while
+    /// `s`/`S` does not match U+017F (`ſ`).
+    UnicodeSimpleLower,
+}
+
+impl CaseFolding {
+    /// Returns whether matching is case-sensitive ([`CaseFolding::Exact`]).
+    #[inline]
+    pub const fn is_exact(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    /// Returns whether matching is case-insensitive (any variant other than [`CaseFolding::Exact`]).
+    #[inline]
+    pub const fn is_case_insensitive(self) -> bool {
+        !self.is_exact()
+    }
+}
+
+impl Display for CaseFolding {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Exact => "exact",
+            Self::UnicodeSimple => "unicode_simple",
+            Self::UnicodeSimpleLower => "unicode_simple_lower",
+        };
+        f.write_str(name)
+    }
+}
+
+impl From<CaseFolding> for pb::like_opts::CaseFolding {
+    fn from(value: CaseFolding) -> Self {
+        match value {
+            CaseFolding::Exact => Self::Exact,
+            CaseFolding::UnicodeSimple => Self::UnicodeSimple,
+            CaseFolding::UnicodeSimpleLower => Self::UnicodeSimpleLower,
+        }
+    }
+}
+
+impl From<pb::like_opts::CaseFolding> for CaseFolding {
+    fn from(value: pb::like_opts::CaseFolding) -> Self {
+        match value {
+            pb::like_opts::CaseFolding::Exact => Self::Exact,
+            pb::like_opts::CaseFolding::UnicodeSimple => Self::UnicodeSimple,
+            pb::like_opts::CaseFolding::UnicodeSimpleLower => Self::UnicodeSimpleLower,
+        }
+    }
+}
+
 /// Options for SQL LIKE function
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LikeOptions {
     pub negated: bool,
-    pub case_insensitive: bool,
+    pub case_folding: CaseFolding,
+}
+
+impl LikeOptions {
+    /// Creates [`LikeOptions`] with the given negation and [`CaseFolding`].
+    pub const fn new(negated: bool, case_folding: CaseFolding) -> Self {
+        Self {
+            negated,
+            case_folding,
+        }
+    }
+
+    /// Case-sensitive, non-negated `LIKE`.
+    pub const fn like() -> Self {
+        Self::new(false, CaseFolding::Exact)
+    }
+
+    /// Case-insensitive `ILIKE` using [`CaseFolding::UnicodeSimple`].
+    pub const fn ilike() -> Self {
+        Self::new(false, CaseFolding::UnicodeSimple)
+    }
+
+    /// Returns whether matching is case-insensitive.
+    #[inline]
+    pub const fn is_case_insensitive(&self) -> bool {
+        self.case_folding.is_case_insensitive()
+    }
 }
 
 impl Display for LikeOptions {
@@ -68,10 +163,10 @@ impl Display for LikeOptions {
         if self.negated {
             write!(f, "NOT ")?;
         }
-        if self.case_insensitive {
-            write!(f, "ILIKE")
-        } else {
-            write!(f, "LIKE")
+        match self.case_folding {
+            CaseFolding::Exact => write!(f, "LIKE"),
+            CaseFolding::UnicodeSimple => write!(f, "ILIKE"),
+            other => write!(f, "ILIKE[{other}]"),
         }
     }
 }
@@ -107,7 +202,8 @@ impl ScalarFnVTable for Like {
         Ok(Some(
             pb::LikeOpts {
                 negated: instance.negated,
-                case_insensitive: instance.case_insensitive,
+                case_insensitive: instance.case_folding.is_case_insensitive(),
+                case_folding: Some(pb::like_opts::CaseFolding::from(instance.case_folding).into()),
             }
             .encode_to_vec(),
         ))
@@ -115,13 +211,20 @@ impl ScalarFnVTable for Like {
 
     fn deserialize(
         &self,
-        _metadata: &[u8],
+        metadata: &[u8],
         _session: &VortexSession,
     ) -> VortexResult<Self::Options> {
-        let opts = pb::LikeOpts::decode(_metadata)?;
+        let opts = pb::LikeOpts::decode(metadata)?;
+        let case_folding = match opts.case_folding {
+            Some(code) => pb::like_opts::CaseFolding::try_from(code)
+                .map_err(|_| vortex_err!("unknown like case folding code: {code}"))?
+                .into(),
+            None if opts.case_insensitive => CaseFolding::UnicodeSimple,
+            None => CaseFolding::Exact,
+        };
         Ok(LikeOptions {
             negated: opts.negated,
-            case_insensitive: opts.case_insensitive,
+            case_folding,
         })
     }
 
@@ -147,10 +250,10 @@ impl ScalarFnVTable for Like {
         if options.negated {
             write!(f, " not")?;
         }
-        if options.case_insensitive {
-            write!(f, " ilike ")?;
-        } else {
-            write!(f, " like ")?;
+        match options.case_folding {
+            CaseFolding::Exact => write!(f, " like ")?,
+            CaseFolding::UnicodeSimple => write!(f, " ilike ")?,
+            other => write!(f, " ilike[{other}] ")?,
         }
         Display::fmt(expr.display_child(1), f)
     }
@@ -257,15 +360,7 @@ pub(crate) fn execute_like(
         };
         let values = array.clone().execute::<VarBinViewArray>(ctx)?;
         let haystack = values.resolved_views();
-        // The ASCII case-insensitive fast paths are only sound when the haystack is pure
-        // ASCII; see `LikePattern::compile`.
-        let ascii_haystack =
-            options.case_insensitive && pattern_str.as_str().is_ascii() && is_ascii(&haystack);
-        let compiled = LikePattern::compile(
-            pattern_str.as_str(),
-            options.case_insensitive,
-            ascii_haystack,
-        )?;
+        let compiled = LikePattern::compile(pattern_str.as_str(), options.case_folding)?;
         let bits = eval_pattern(&haystack, &compiled, options.negated, ctx.allocator());
         let validity = values.validity()?.union_nullability(nullability);
         return Ok(BoolArray::new(bits, validity).into_array());
@@ -276,11 +371,11 @@ pub(crate) fn execute_like(
     let patterns = pattern.clone().execute::<VarBinViewArray>(ctx)?;
     let haystack = values.resolved_views();
     let pattern_views = patterns.resolved_views();
-    let ascii_haystack = options.case_insensitive && is_ascii(&haystack);
 
     // Reuse the previous row's compiled pattern while the pattern bytes repeat, so runs of
     // identical patterns (the common case for non-constant pattern children) compile once.
     let mut cached: Option<(&[u8], LikePattern)> = None;
+    let mut scratch = Vec::new();
     let mut bits = BitBufferMut::with_capacity_in(len, ctx.allocator().clone());
     for i in 0..len {
         let pattern_bytes = pattern_views.bytes(i);
@@ -289,15 +384,11 @@ pub(crate) fn execute_like(
             _ => {
                 let pattern_str = std::str::from_utf8(pattern_bytes)
                     .map_err(|e| vortex_err!("LIKE pattern is not valid UTF-8: {e}"))?;
-                let compiled = LikePattern::compile(
-                    pattern_str,
-                    options.case_insensitive,
-                    ascii_haystack && pattern_str.is_ascii(),
-                )?;
+                let compiled = LikePattern::compile(pattern_str, options.case_folding)?;
                 &cached.insert((pattern_bytes, compiled)).1
             }
         };
-        bits.append(compiled.matches(haystack.bytes(i)) != options.negated);
+        bits.append(compiled.matches(haystack.bytes(i), &mut scratch) != options.negated);
     }
     let validity = values
         .validity()?
@@ -398,6 +489,37 @@ fn eval_pattern(
             },
             allocator.clone(),
         ),
+        LikePattern::IStartsWithAscii(needle) => {
+            let needle_len = needle.len();
+            BitBuffer::collect_bool_in(
+                len,
+                |i| {
+                    let view = &haystack.views()[i];
+                    let matched = view.len() as usize >= needle_len
+                        && haystack.bytes(i)[..needle_len].eq_ignore_ascii_case(needle);
+                    matched != negated
+                },
+                allocator.clone(),
+            )
+        }
+        LikePattern::IEndsWithAscii(needle) => {
+            let needle_len = needle.len();
+            BitBuffer::collect_bool_in(
+                len,
+                |i| {
+                    // SAFETY: `i` is below the array length, and the suffix slice is only read
+                    // once the view is known to be at least `needle_len` long.
+                    let matched = unsafe {
+                        let view = haystack.views().get_unchecked(i);
+                        view.len() as usize >= needle_len
+                            && suffix_bytes_unchecked(haystack, view, needle_len)
+                                .eq_ignore_ascii_case(needle)
+                    };
+                    matched != negated
+                },
+                allocator.clone(),
+            )
+        }
         LikePattern::Contains(finder, needle_len) => BitBuffer::collect_bool_in(
             len,
             |i| {
@@ -408,20 +530,15 @@ fn eval_pattern(
             },
             allocator.clone(),
         ),
-        _ => BitBuffer::collect_bool_in(
-            len,
-            |i| pattern.matches(haystack.bytes(i)) != negated,
-            allocator.clone(),
-        ),
+        _ => {
+            let mut scratch = Vec::new();
+            BitBuffer::collect_bool_in(
+                len,
+                |i| pattern.matches(haystack.bytes(i), &mut scratch) != negated,
+                allocator.clone(),
+            )
+        }
     }
-}
-
-/// Whether every value in `haystack` is ASCII. Validity is not consulted.
-fn is_ascii(haystack: &ResolvedViews<'_>) -> bool {
-    haystack
-        .views()
-        .iter()
-        .all(|view| haystack.view_bytes(view).is_ascii())
 }
 
 /// The last `suffix_len` bytes of `view`, which must belong to `haystack`.
@@ -465,6 +582,7 @@ fn bytes_eq(lhs: &[u8], rhs: &[u8]) -> bool {
 mod tests {
     use std::sync::LazyLock;
 
+    use prost::Message;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -475,17 +593,21 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::proto::expr as pb;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::ScalarFnVTable;
+    use vortex_error::vortex_err;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
+    use crate::expr::ilike_with_case_folding;
     use crate::expr::like;
     use crate::expr::not_ilike;
+    use crate::like::CaseFolding;
     use crate::like::Like;
     use crate::like::LikeOptions;
-    use crate::like::is_ascii;
     use crate::like::suffix_bytes_unchecked;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -594,7 +716,7 @@ mod tests {
             ConstantArray::new("he%", 2).into_array(),
             LikeOptions {
                 negated: true,
-                case_insensitive: false,
+                case_folding: CaseFolding::Exact,
             },
         );
         assert_arrays_eq!(result, BoolArray::from_iter([false, true]), &mut ctx);
@@ -603,20 +725,41 @@ mod tests {
     #[test]
     fn test_ilike() {
         let mut ctx = SESSION.create_execution_ctx();
-        let ilike = LikeOptions {
-            negated: false,
-            case_insensitive: true,
-        };
+        let ilike = LikeOptions::ilike();
 
-        // Pure-ASCII data takes the ASCII fast paths.
+        // Alias-free ASCII pattern takes the ASCII fast path.
         let array = VarBinViewArray::from_iter_str(["HELLO", "world", "Help"]).into_array();
         let result = run_like(array, ConstantArray::new("he%", 3).into_array(), ilike);
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
 
-        // Non-ASCII data requires full case folding: `k` matches U+212A KELVIN SIGN.
+        // Non-ASCII data requires UnicodeSimple folding: `k` matches U+212A KELVIN SIGN.
         let array = VarBinViewArray::from_iter_str(["\u{212a}", "k", "x"]).into_array();
         let result = run_like(array, ConstantArray::new("k", 3).into_array(), ilike);
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
+    }
+
+    #[rstest]
+    #[case::unicode_simple_k("k", CaseFolding::UnicodeSimple, [true, true, false, false, false, false, false])]
+    #[case::unicode_simple_s("s", CaseFolding::UnicodeSimple, [false, false, true, true, false, false, false])]
+    #[case::unicode_simple_i("i", CaseFolding::UnicodeSimple, [false, false, false, false, false, true, false])]
+    #[case::unicode_simple_lower_k("k", CaseFolding::UnicodeSimpleLower, [true, true, false, false, false, false, false])]
+    #[case::unicode_simple_lower_s("s", CaseFolding::UnicodeSimpleLower, [false, false, false, true, false, false, false])]
+    #[case::unicode_simple_lower_i("i", CaseFolding::UnicodeSimpleLower, [false, false, false, false, true, true, false])]
+    fn test_case_folding_modes(
+        #[case] pattern: &str,
+        #[case] case_folding: CaseFolding,
+        #[case] expected: [bool; 7],
+    ) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let array =
+            VarBinViewArray::from_iter_str(["\u{212a}", "K", "\u{017f}", "S", "\u{0130}", "I", "x"])
+                .into_array();
+        let result = run_like(
+            array,
+            ConstantArray::new(pattern, 7).into_array(),
+            LikeOptions::new(false, case_folding),
+        );
+        assert_arrays_eq!(result, BoolArray::from_iter(expected), &mut ctx);
     }
 
     #[test]
@@ -628,10 +771,59 @@ mod tests {
             ConstantArray::new("he%", 2).into_array(),
             LikeOptions {
                 negated: true,
-                case_insensitive: true,
+                case_folding: CaseFolding::UnicodeSimple,
             },
         );
         assert_arrays_eq!(result, BoolArray::from_iter([false, true]), &mut ctx);
+    }
+
+    #[rstest]
+    #[case::exact(LikeOptions::new(false, CaseFolding::Exact))]
+    #[case::negated_exact(LikeOptions::new(true, CaseFolding::Exact))]
+    #[case::unicode_simple(LikeOptions::new(false, CaseFolding::UnicodeSimple))]
+    #[case::unicode_simple_lower(LikeOptions::new(false, CaseFolding::UnicodeSimpleLower))]
+    #[case::negated_unicode_simple_lower(LikeOptions::new(true, CaseFolding::UnicodeSimpleLower))]
+    fn test_proto_roundtrip(#[case] options: LikeOptions) -> vortex_error::VortexResult<()> {
+        let bytes = Like
+            .serialize(&options)?
+            .ok_or_else(|| vortex_err!("Like::serialize returned None"))?;
+        let decoded = Like.deserialize(&bytes, &SESSION)?;
+        assert_eq!(decoded, options);
+        Ok(())
+    }
+
+    #[test]
+    fn test_proto_legacy_and_unknown_codes() -> vortex_error::VortexResult<()> {
+        let legacy_like = pb::LikeOpts {
+            negated: false,
+            case_insensitive: false,
+            case_folding: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            Like.deserialize(&legacy_like, &SESSION)?,
+            LikeOptions::new(false, CaseFolding::Exact)
+        );
+
+        let legacy_ilike = pb::LikeOpts {
+            negated: true,
+            case_insensitive: true,
+            case_folding: None,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            Like.deserialize(&legacy_ilike, &SESSION)?,
+            LikeOptions::new(true, CaseFolding::UnicodeSimple)
+        );
+
+        let unknown = pb::LikeOpts {
+            negated: false,
+            case_insensitive: true,
+            case_folding: Some(99),
+        }
+        .encode_to_vec();
+        assert!(Like.deserialize(&unknown, &SESSION).is_err());
+        Ok(())
     }
 
     #[test]
@@ -670,6 +862,31 @@ mod tests {
         let patterns = VarBinViewArray::from_iter_str(["he%", "%world", "h_llo"]).into_array();
         let result = run_like(array, patterns, LikeOptions::default());
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+
+        let unicode =
+            VarBinViewArray::from_iter_str(["\u{0130}stanbul", "\u{017f}tatus", "rollbac\u{212a}"])
+                .into_array();
+        let unicode_patterns = VarBinViewArray::from_iter_str(["i%", "s%", "%K"]).into_array();
+        let simple_lower = run_like(
+            unicode.clone(),
+            unicode_patterns.clone(),
+            LikeOptions::new(false, CaseFolding::UnicodeSimpleLower),
+        );
+        assert_arrays_eq!(
+            simple_lower,
+            BoolArray::from_iter([true, false, true]),
+            &mut ctx
+        );
+        let unicode_simple = run_like(
+            unicode,
+            unicode_patterns,
+            LikeOptions::new(false, CaseFolding::UnicodeSimple),
+        );
+        assert_arrays_eq!(
+            unicode_simple,
+            BoolArray::from_iter([false, true, true]),
+            &mut ctx
+        );
     }
 
     #[test]
@@ -725,6 +942,10 @@ mod tests {
 
         let expr2 = not_ilike(root(), lit("test*"));
         assert_eq!(expr2.to_string(), "$ not ilike \"test*\"");
+
+        let expr3 =
+            ilike_with_case_folding(root(), lit("%foo%"), CaseFolding::UnicodeSimpleLower);
+        assert_eq!(expr3.to_string(), "$ ilike[unicode_simple_lower] \"%foo%\"");
     }
 
     #[test]
@@ -739,16 +960,6 @@ mod tests {
                 assert_eq!(suffix, &value[value.len() - suffix_len..]);
             }
         }
-    }
-
-    #[rstest]
-    #[case::inlined(["short", "tiny"], true)]
-    #[case::referenced([LONG, "another long value here"], true)]
-    #[case::inlined_non_ascii(["short", "é"], false)]
-    #[case::referenced_non_ascii([LONG, "a long value ending in é"], false)]
-    fn detects_ascii(#[case] values: [&str; 2], #[case] expected: bool) {
-        let array = VarBinViewArray::from_iter_str(values);
-        assert_eq!(is_ascii(&array.resolved_views()), expected);
     }
 
     /// A non-columnar input is executed through the executor before the pattern is matched.

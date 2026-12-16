@@ -20,6 +20,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::memory::MemorySession;
 use vortex_array::optimizer::kernels::KernelSession;
 use vortex_array::test_harness::mark_optimized;
+use vortex_functions::like::CaseFolding;
 use vortex_functions::like::Like;
 use vortex_functions::like::LikeOptions;
 use vortex_session::VortexSession;
@@ -71,7 +72,7 @@ fn strings() -> ArrayRef {
 /// Case-insensitive, non-negated matching.
 const ILIKE: LikeOptions = LikeOptions {
     negated: false,
-    case_insensitive: true,
+    case_folding: CaseFolding::UnicodeSimple,
 };
 
 /// `array LIKE pattern`, with a constant pattern.

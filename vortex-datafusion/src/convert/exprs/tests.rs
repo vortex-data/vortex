@@ -107,6 +107,7 @@ use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::TimeUnit;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::like::CaseFolding;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::functions::list_contains::InList;
@@ -1391,11 +1392,15 @@ fn test_float_in_list_makes_zeros_equal(#[values(0.0, -0.0)] zero: f64) -> anyho
 }
 
 #[rstest]
-#[case::like_normal(false, false)]
-#[case::like_negated(true, false)]
-#[case::like_case_insensitive(false, true)]
-#[case::like_negated_case_insensitive(true, true)]
-fn test_expr_from_df_like(#[case] negated: bool, #[case] case_insensitive: bool) -> DFResult<()> {
+#[case::like_normal(false, false, CaseFolding::Exact)]
+#[case::like_negated(true, false, CaseFolding::Exact)]
+#[case::like_case_insensitive(false, true, CaseFolding::UnicodeSimple)]
+#[case::like_negated_case_insensitive(true, true, CaseFolding::UnicodeSimple)]
+fn test_expr_from_df_like(
+    #[case] negated: bool,
+    #[case] case_insensitive: bool,
+    #[case] expected_folding: CaseFolding,
+) -> DFResult<()> {
     let expr = Arc::new(df_expr::Column::new("text_col", 0)) as Arc<dyn PhysicalExpr>;
     let pattern = Arc::new(df_expr::Literal::new(ScalarValue::Utf8(Some(
         "test%".to_string(),
@@ -1411,10 +1416,47 @@ fn test_expr_from_df_like(#[case] negated: bool, #[case] case_insensitive: bool)
         like_opts,
         &LikeOptions {
             negated,
-            case_insensitive
+            case_folding: expected_folding,
         }
     );
     Ok(())
+}
+
+#[rstest]
+#[case::kelvin("%k%", false)]
+#[case::long_s("%s%", false)]
+#[case::dotted_i("%i%", false)]
+#[case::final_sigma("%\u{03c3}%", false)]
+#[case::micro_mu("%\u{03bc}%", false)]
+#[case::negated_long_s("%s%", true)]
+fn test_ilike_unicode_matches_datafusion(
+    #[case] pattern: &str,
+    #[case] negated: bool,
+) -> anyhow::Result<()> {
+    let batch = arrow_array::record_batch!((
+        "text_col",
+        Utf8View,
+        vec![
+            Some("\u{212a}"),
+            Some("K"),
+            Some("\u{017f}"),
+            Some("S"),
+            Some("\u{0130}"),
+            Some("I"),
+            Some("\u{03a3}"),
+            Some("\u{03c2}"),
+            Some("\u{00b5}"),
+            Some("\u{03bc}"),
+            None,
+        ]
+    ))?;
+    let column = Arc::new(df_expr::Column::new("text_col", 0)) as Arc<dyn PhysicalExpr>;
+    let pattern = Arc::new(df_expr::Literal::new(ScalarValue::Utf8View(Some(
+        pattern.to_string(),
+    )))) as Arc<dyn PhysicalExpr>;
+    let like = Arc::new(df_expr::LikeExpr::new(negated, true, column, pattern));
+
+    assert_native_matches(like, batch)
 }
 
 #[test]

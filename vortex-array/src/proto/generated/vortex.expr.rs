@@ -395,12 +395,65 @@ pub struct BetweenOpts {
     #[prost(bool, tag = "2")]
     pub upper_strict: bool,
 }
+/// Options for `vortex.like`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct LikeOpts {
     #[prost(bool, tag = "1")]
     pub negated: bool,
+    /// Legacy flag for readers that predate `case_folding`: `false` means `EXACT`, `true` means
+    /// `UNICODE_SIMPLE`. Writers still populate this as `case_folding != EXACT`.
     #[prost(bool, tag = "2")]
     pub case_insensitive: bool,
+    /// How case-insensitive matching folds characters. Options written before this field existed
+    /// omit it and fall back to `case_insensitive` (`true` -> `UNICODE_SIMPLE`, `false` -> `EXACT`).
+    /// Readers fail on an unknown code so they never match with a different folding than requested.
+    #[prost(enumeration = "like_opts::CaseFolding", optional, tag = "3")]
+    pub case_folding: ::core::option::Option<i32>,
+}
+/// Nested message and enum types in `LikeOpts`.
+pub mod like_opts {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum CaseFolding {
+        /// Case-sensitive matching.
+        Exact = 0,
+        /// Unicode simple case folding (`CaseFolding.txt` C + S): DataFusion / Arrow `ILIKE`.
+        UnicodeSimple = 1,
+        /// Unicode 1-to-1 simple lowercasing (`utf8proc_tolower`): DuckDB `ILIKE`.
+        UnicodeSimpleLower = 2,
+    }
+    impl CaseFolding {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Exact => "EXACT",
+                Self::UnicodeSimple => "UNICODE_SIMPLE",
+                Self::UnicodeSimpleLower => "UNICODE_SIMPLE_LOWER",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "EXACT" => Some(Self::Exact),
+                "UNICODE_SIMPLE" => Some(Self::UnicodeSimple),
+                "UNICODE_SIMPLE_LOWER" => Some(Self::UnicodeSimpleLower),
+                _ => None,
+            }
+        }
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CastOpts {

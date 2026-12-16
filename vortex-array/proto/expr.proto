@@ -174,9 +174,25 @@ message BetweenOpts {
   bool upper_strict = 2;
 }
 
+// Options for `vortex.like`.
 message LikeOpts {
   bool negated = 1;
+  // Legacy flag for readers that predate `case_folding`: `false` means `EXACT`, `true` means
+  // `UNICODE_SIMPLE`. Writers still populate this as `case_folding != EXACT`.
   bool case_insensitive = 2;
+  // How case-insensitive matching folds characters. Options written before this field existed
+  // omit it and fall back to `case_insensitive` (`true` -> `UNICODE_SIMPLE`, `false` -> `EXACT`).
+  // Readers fail on an unknown code so they never match with a different folding than requested.
+  optional CaseFolding case_folding = 3;
+
+  enum CaseFolding {
+    // Case-sensitive matching.
+    EXACT = 0;
+    // Unicode simple case folding (`CaseFolding.txt` C + S): DataFusion / Arrow `ILIKE`.
+    UNICODE_SIMPLE = 1;
+    // Unicode 1-to-1 simple lowercasing (`utf8proc_tolower`): DuckDB `ILIKE`.
+    UNICODE_SIMPLE_LOWER = 2;
+  }
 }
 
 message CastOpts {

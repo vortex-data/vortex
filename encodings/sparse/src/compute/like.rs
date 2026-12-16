@@ -73,6 +73,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_functions::like::CaseFolding;
     use vortex_functions::like::Like;
     use vortex_functions::like::LikeOptions;
     use vortex_session::VortexSession;
@@ -89,8 +90,9 @@ mod tests {
     #[rstest]
     #[case::fill_matches("he%", Scalar::from("hello"), LikeOptions::default())]
     #[case::patch_matches("wor%", Scalar::from("hello"), LikeOptions::default())]
-    #[case::negated("he%", Scalar::from("hello"), LikeOptions { negated: true, case_insensitive: false })]
-    #[case::case_insensitive("HE%", Scalar::from("hello"), LikeOptions { negated: false, case_insensitive: true })]
+    #[case::negated("he%", Scalar::from("hello"), LikeOptions::new(true, CaseFolding::Exact))]
+    #[case::case_insensitive("HE%", Scalar::from("hello"), LikeOptions::ilike())]
+    #[case::unicode_simple_lower("i%", Scalar::from("\u{0130}stanbul"), LikeOptions::new(false, CaseFolding::UnicodeSimpleLower))]
     #[case::null_fill(
         "%o%",
         Scalar::null(DType::Utf8(Nullability::Nullable)),

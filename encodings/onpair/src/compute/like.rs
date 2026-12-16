@@ -28,7 +28,7 @@ impl LikeKernel for OnPair {
         let Some(pattern_scalar) = pattern.as_constant() else {
             return Ok(None);
         };
-        if options.case_insensitive {
+        if options.is_case_insensitive() {
             return Ok(None);
         }
         let Some(pattern) = pattern_scalar.as_utf8_opt().and_then(|s| s.value()) else {
@@ -132,6 +132,7 @@ mod tests {
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_functions::like::CaseFolding;
     use vortex_functions::like::Like;
     use vortex_functions::like::LikeKernel;
     use vortex_functions::like::LikeOptions;
@@ -151,7 +152,7 @@ mod tests {
 
     const NEGATED: LikeOptions = LikeOptions {
         negated: true,
-        case_insensitive: false,
+        case_folding: CaseFolding::Exact,
     };
 
     fn values() -> VarBinArray {
@@ -241,7 +242,8 @@ mod tests {
     #[case::suffix("%profile", LikeOptions::default())]
     #[case::underscore("http_%", LikeOptions::default())]
     #[case::two_literals("%example%users%", LikeOptions::default())]
-    #[case::case_insensitive("example", LikeOptions { negated: false, case_insensitive: true })]
+    #[case::case_insensitive("example", LikeOptions::ilike())]
+    #[case::unicode_simple_lower("example", LikeOptions::new(false, CaseFolding::UnicodeSimpleLower))]
     fn like_declines(#[case] pattern: &str, #[case] options: LikeOptions) -> VortexResult<()> {
         let array = compress(&values())?;
         assert!(kernel_like(&array, pattern, options)?.is_none());

@@ -43,6 +43,7 @@ use crate::dynamic_expression::DynamicExpressionSource;
 use crate::ext_storage::ExtStorage;
 use crate::is_nan::IsNan;
 use crate::is_null::IsNull;
+use crate::like::CaseFolding;
 use crate::like::Like;
 use crate::like::LikeOptions;
 use crate::list_contains::InList;
@@ -724,82 +725,75 @@ pub fn variant_shred(child: Expression, schema: DType) -> Expression {
 
 /// Creates a SQL LIKE expression.
 pub fn like(child: Expression, pattern: Expression) -> Expression {
-    Like.new_expr(
-        LikeOptions {
-            negated: false,
-            case_insensitive: false,
-        },
-        [child, pattern],
-    )
+    Like.new_expr(LikeOptions::like(), [child, pattern])
 }
 
 /// Creates a bound SQL LIKE expression.
 pub fn bound_like(child: BoundExpression, pattern: BoundExpression) -> BoundExpression {
-    bound_like_with_options(child, pattern, false, false)
+    bound_like_with_options(child, pattern, LikeOptions::like())
 }
 
-/// Creates a case-insensitive SQL ILIKE expression.
+/// Creates a case-insensitive SQL ILIKE expression using [`CaseFolding::UnicodeSimple`].
 pub fn ilike(child: Expression, pattern: Expression) -> Expression {
-    Like.new_expr(
-        LikeOptions {
-            negated: false,
-            case_insensitive: true,
-        },
-        [child, pattern],
-    )
+    ilike_with_case_folding(child, pattern, CaseFolding::UnicodeSimple)
 }
 
-/// Creates a bound case-insensitive SQL ILIKE expression.
+/// Creates a case-insensitive SQL ILIKE expression using `case_folding`.
+pub fn ilike_with_case_folding(
+    child: Expression,
+    pattern: Expression,
+    case_folding: CaseFolding,
+) -> Expression {
+    Like.new_expr(LikeOptions::new(false, case_folding), [child, pattern])
+}
+
+/// Creates a bound case-insensitive SQL ILIKE expression using [`CaseFolding::UnicodeSimple`].
 pub fn bound_ilike(child: BoundExpression, pattern: BoundExpression) -> BoundExpression {
-    bound_like_with_options(child, pattern, false, true)
+    bound_like_with_options(child, pattern, LikeOptions::ilike())
 }
 
 /// Creates a negated SQL NOT LIKE expression.
 pub fn not_like(child: Expression, pattern: Expression) -> Expression {
-    Like.new_expr(
-        LikeOptions {
-            negated: true,
-            case_insensitive: false,
-        },
-        [child, pattern],
-    )
+    Like.new_expr(LikeOptions::new(true, CaseFolding::Exact), [child, pattern])
 }
 
 /// Creates a bound negated SQL NOT LIKE expression.
 pub fn bound_not_like(child: BoundExpression, pattern: BoundExpression) -> BoundExpression {
-    bound_like_with_options(child, pattern, true, false)
+    bound_like_with_options(child, pattern, LikeOptions::new(true, CaseFolding::Exact))
 }
 
-/// Creates a negated case-insensitive SQL NOT ILIKE expression.
+/// Creates a negated case-insensitive SQL NOT ILIKE expression using
+/// [`CaseFolding::UnicodeSimple`].
 pub fn not_ilike(child: Expression, pattern: Expression) -> Expression {
-    Like.new_expr(
-        LikeOptions {
-            negated: true,
-            case_insensitive: true,
-        },
-        [child, pattern],
-    )
+    not_ilike_with_case_folding(child, pattern, CaseFolding::UnicodeSimple)
 }
 
-/// Creates a bound negated case-insensitive SQL NOT ILIKE expression.
+/// Creates a negated case-insensitive SQL NOT ILIKE expression using `case_folding`.
+pub fn not_ilike_with_case_folding(
+    child: Expression,
+    pattern: Expression,
+    case_folding: CaseFolding,
+) -> Expression {
+    Like.new_expr(LikeOptions::new(true, case_folding), [child, pattern])
+}
+
+/// Creates a bound negated case-insensitive SQL NOT ILIKE expression using
+/// [`CaseFolding::UnicodeSimple`].
 pub fn bound_not_ilike(child: BoundExpression, pattern: BoundExpression) -> BoundExpression {
-    bound_like_with_options(child, pattern, true, true)
+    bound_like_with_options(
+        child,
+        pattern,
+        LikeOptions::new(true, CaseFolding::UnicodeSimple),
+    )
 }
 
 fn bound_like_with_options(
     child: BoundExpression,
     pattern: BoundExpression,
-    negated: bool,
-    case_insensitive: bool,
+    options: LikeOptions,
 ) -> BoundExpression {
-    Like.try_new_bound_expr(
-        LikeOptions {
-            negated,
-            case_insensitive,
-        },
-        [child, pattern],
-    )
-    .vortex_expect("like expressions require UTF-8 or binary operands")
+    Like.try_new_bound_expr(options, [child, pattern])
+        .vortex_expect("like expressions require UTF-8 or binary operands")
 }
 
 // ---- IsNan ----

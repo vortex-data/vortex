@@ -49,6 +49,7 @@ use vortex::extension::datetime::TemporalMetadata;
 use vortex::functions::between::Between;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::like::CaseFolding;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
@@ -353,7 +354,7 @@ fn try_from_bound_function(
             normalize_time_zone(get_item(field, child), ctx.scope_dtype)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
-        like @ ("~~" | "!~~") => {
+        like @ ("~~" | "!~~" | "~~*" | "!~~*") => {
             let children: Vec<_> = func.children().collect();
             vortex_ensure_eq!(children.len(), 2);
             let Some(pattern) = from_bound_str(children[1]) else {
@@ -362,9 +363,17 @@ fn try_from_bound_function(
             let Some(string) = try_from_expression_inner(children[0], ctx)? else {
                 return Ok(None);
             };
+            let negated = matches!(like, "!~~" | "!~~*");
+            // DuckDB's `ILIKE` lowercases both operands with `utf8proc_tolower` (Unicode 1-to-1
+            // simple lowercasing) before matching, rather than Unicode simple case folding.
+            let case_folding = if matches!(like, "~~*" | "!~~*") {
+                CaseFolding::UnicodeSimpleLower
+            } else {
+                CaseFolding::Exact
+            };
             let opts = LikeOptions {
-                negated: like == "!~~",
-                case_insensitive: false,
+                negated,
+                case_folding,
             };
             Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
         }
@@ -518,7 +527,9 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
         ExpressionClass::BoundFunction(func) => {
             let children: Vec<_> = func.children().collect();
             let supported = match func.scalar_function.name() {
-                "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
+                "~~" | "!~~" | "~~*" | "!~~*" => {
+                    children.len() == 2 && from_bound_str(children[1]).is_some()
+                }
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),

@@ -29,7 +29,7 @@ impl LikeKernel for FSST {
             return Ok(None);
         };
 
-        if options.case_insensitive {
+        if options.is_case_insensitive() {
             return Ok(None);
         }
 
@@ -97,6 +97,7 @@ mod tests {
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_panic;
+    use vortex_functions::like::CaseFolding;
     use vortex_functions::like::Like;
     use vortex_functions::like::LikeKernel;
     use vortex_functions::like::LikeOptions;
@@ -216,7 +217,7 @@ mod tests {
         );
         let opts = LikeOptions {
             negated: true,
-            case_insensitive: false,
+            case_folding: CaseFolding::Exact,
         };
         let result = run_like(fsst, "%sdf%", opts)?;
         assert_arrays_eq!(
@@ -303,7 +304,7 @@ mod tests {
         let pattern = ConstantArray::new("abc%", fsst.len()).into_array();
         let opts = LikeOptions {
             negated: false,
-            case_insensitive: true,
+            case_folding: CaseFolding::UnicodeSimple,
         };
         let result = <FSST as LikeKernel>::like(fsst_v, &pattern, opts, &mut ctx)?;
         assert!(result.is_none(), "ilike should fall back");
@@ -624,13 +625,13 @@ mod tests {
                 pattern,
                 LikeOptions {
                     negated,
-                    case_insensitive: false,
+                    case_folding: CaseFolding::Exact,
                 },
                 needle_len <= limit,
             )
         } else {
             let fallback_kind = tc.draw(gs::integers::<u8>().max_value(3));
-            let (pattern, case_insensitive) = match fallback_kind {
+            let (pattern, case_folding) = match fallback_kind {
                 0 => {
                     // Unescaped `_` or internal `%` forces fallback.
                     let left_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
@@ -646,20 +647,24 @@ mod tests {
                     } else {
                         format!("{core}%")
                     };
-                    (pattern, false)
+                    (pattern, CaseFolding::Exact)
                 }
                 1 => {
                     // Suffix `%{core}` with non-empty literal core forces fallback.
                     let core_len = tc.draw(gs::integers::<usize>().min_value(1).max_value(24));
-                    (format!("%{}", draw_literals(core_len)), false)
+                    (format!("%{}", draw_literals(core_len)), CaseFolding::Exact)
                 }
                 2 => {
                     // Exact match `{core}` without trailing `%` forces fallback.
                     let core_len = tc.draw(gs::integers::<usize>().max_value(24));
-                    (draw_literals(core_len), false)
+                    (draw_literals(core_len), CaseFolding::Exact)
                 }
                 _ => {
                     // Case-insensitive LIKE forces fallback even on prefix/contains shapes.
+                    const FOLDINGS: [CaseFolding; 2] = [
+                        CaseFolding::UnicodeSimple,
+                        CaseFolding::UnicodeSimpleLower,
+                    ];
                     let core_len = tc.draw(gs::integers::<usize>().max_value(24));
                     let core = draw_literals(core_len);
                     let pattern = if tc.draw(gs::booleans()) {
@@ -667,14 +672,14 @@ mod tests {
                     } else {
                         format!("{core}%")
                     };
-                    (pattern, true)
+                    (pattern, tc.draw(gs::sampled_from(&FOLDINGS)))
                 }
             };
             (
                 pattern,
                 LikeOptions {
                     negated,
-                    case_insensitive,
+                    case_folding,
                 },
                 false,
             )

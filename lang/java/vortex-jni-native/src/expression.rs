@@ -72,6 +72,7 @@ use vortex::extension::datetime::TimeUnit;
 use vortex::extension::datetime::Timestamp;
 use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
+use vortex::functions::like::CaseFolding;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
 use vortex::functions::merge::DuplicateHandling;
@@ -442,10 +443,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_like(
     try_or_throw(&mut env, |_| {
         let child = unsafe { expr_ref(child) }?.clone();
         let pattern = unsafe { expr_ref(pattern) }?.clone();
+        let case_folding = if case_insensitive {
+            CaseFolding::UnicodeSimple
+        } else {
+            CaseFolding::Exact
+        };
         Ok(into_raw(Like.new_expr(
             LikeOptions {
                 negated,
-                case_insensitive,
+                case_folding,
             },
             [child, pattern],
         )))

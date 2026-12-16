@@ -70,6 +70,7 @@ use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
 use crate::dynamic::DynamicComparison;
 use crate::expr as fn_expr;
+use crate::like::CaseFolding;
 use crate::like::Like;
 use crate::like::LikeOptions;
 use crate::list_contains::InList;
@@ -641,10 +642,15 @@ fn draw_leaf(tc: &TestCase) -> Expression {
             } else {
                 fn_expr::lower(col("s"))
             };
+            const FOLDINGS: [CaseFolding; 3] = [
+                CaseFolding::Exact,
+                CaseFolding::UnicodeSimple,
+                CaseFolding::UnicodeSimpleLower,
+            ];
             Like.new_expr(
                 LikeOptions {
                     negated: tc.draw(gs::booleans()),
-                    case_insensitive: tc.draw(gs::booleans()),
+                    case_folding: tc.draw(gs::sampled_from(&FOLDINGS)),
                 },
                 [target, pat],
             )
@@ -1154,7 +1160,7 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
     Like.new_expr(
         LikeOptions {
             negated: true,
-            case_insensitive: false,
+            case_folding: CaseFolding::Exact,
         },
         [col("s"), lit("exact")],
     ),
