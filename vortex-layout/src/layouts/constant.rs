@@ -11,10 +11,14 @@ use futures::stream;
 use smallvec::SmallVec;
 use vortex_aggregates::is_constant::is_constant;
 use vortex_aggregates::is_constant::supports_is_constant;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -22,6 +26,7 @@ use vortex_session::VortexSession;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::compressed::CompressorPlugin;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -36,10 +41,10 @@ use crate::sequence::SequentialStreamExt;
 /// constant column, each block compresses to the same constant, so these splits only add chunks,
 /// segments and zone maps that have no use.
 ///
-/// This strategy reads chunks while they all hold the same value. If the stream ends in this
-/// state, it writes one [`ConstantArray`] with the `constant` strategy. If a chunk holds a
-/// different value, it gives the stream to the `child` strategy. The rows read until then go first,
-/// as one [`ConstantArray`].
+/// This strategy keeps a scalar for flat values and nulls, or one owned row for nested
+/// values. At EOF it writes the run with the `constant` strategy. On a mismatch it replays
+/// the run before the remaining chunks through `child`. A [`DictArray`] repeats a nested
+/// row without materializing a scalar for each element.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -47,6 +52,7 @@ use crate::sequence::SequentialStreamExt;
 pub struct ConstantStrategy {
     child: Arc<dyn LayoutStrategy>,
     constant: Arc<dyn LayoutStrategy>,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
 }
 
 impl ConstantStrategy {
@@ -56,7 +62,15 @@ impl ConstantStrategy {
         Self {
             child: Arc::new(child),
             constant: Arc::new(constant),
+            compressor: None,
         }
+    }
+
+    /// Compress the single nested row when the entire column is constant.
+    /// Replayed prefixes go through the child strategy's own compression.
+    pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
+        self.compressor = Some(compressor);
+        self
     }
 }
 
@@ -64,8 +78,43 @@ impl ConstantStrategy {
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
-    scalar: Scalar,
+    value: RunValue,
     defined: SmallVec<[Definedness; 1]>,
+}
+
+enum RunValue {
+    Scalar(Scalar),
+    /// One valid nested row, independent of the first chunk's buffers.
+    Row(ArrayRef),
+}
+
+impl RunValue {
+    fn first(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        if chunk.dtype().is_nested() {
+            if chunk.is_invalid(0, ctx)? {
+                return Ok(Self::Scalar(Scalar::null(chunk.dtype().clone())));
+            }
+
+            return Ok(Self::Row(chunk.copy_row(0, ctx)?));
+        }
+
+        Ok(Self::Scalar(Self::scalar(chunk, ctx)?))
+    }
+
+    fn scalar(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
+        match chunk.as_constant() {
+            Some(scalar) => Ok(scalar.clone()),
+            None => chunk.execute_scalar(0, ctx),
+        }
+    }
+
+    fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        match self {
+            Self::Scalar(value) if value.is_null() => chunk.is_invalid(0, ctx),
+            Self::Scalar(value) => Ok(*value == Self::scalar(chunk, ctx)?),
+            Self::Row(row) => all_non_distinct(row, &chunk.slice(0..1)?, ctx),
+        }
+    }
 }
 
 impl ConstantRun {
@@ -85,7 +134,11 @@ impl ConstantRun {
             [defined] => defined.clone(),
             _ => Definedness::concat(self.defined.iter())?,
         };
-        let array = ConstantArray::new(self.scalar, defined.len()).into_array();
+        let array = match self.value {
+            RunValue::Scalar(value) => ConstantArray::new(value, defined.len()).into_array(),
+            RunValue::Row(row) => DictArray::repeat(row, defined.len())?.into_array(),
+        };
+
         SequentialChunk::try_new(self.sequence_id, array, defined)
     }
 }
@@ -126,22 +179,15 @@ impl LayoutStrategy for ConstantStrategy {
                 break;
             }
 
-            let scalar = match chunk.as_constant() {
-                Some(scalar) => scalar.clone(),
-                None => chunk.execute_scalar(0, &mut exec_ctx)?,
-            };
-
             match run.as_mut() {
                 None => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
                     run = Some(ConstantRun {
                         sequence_id,
-                        scalar,
+                        value: RunValue::first(&chunk, &mut exec_ctx)?,
                         defined: SmallVec::from_buf([defined]),
                     });
                 }
-                Some(current) if current.scalar == scalar => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
+                Some(current) if current.value.matches(&chunk, &mut exec_ctx)? => {
                     // Replacing the sequence ID drops the earlier one.
                     current.extend(sequence_id, defined);
                 }
@@ -150,16 +196,24 @@ impl LayoutStrategy for ConstantStrategy {
                     break;
                 }
             }
+
+            ctx.backpressure().record_constant(chunk.nbytes());
         }
 
         let Some((sequence_id, chunk, defined)) = mismatch else {
             // The stream ended, and all of its rows hold the same value.
-            let Some(run) = run else {
+            let Some(mut run) = run else {
                 return self
                     .child
                     .write_stream(ctx, segment_sink, stream, eof, session)
                     .await;
             };
+
+            if let RunValue::Row(row) = &mut run.value
+                && let Some(compressor) = &self.compressor
+            {
+                *row = compressor.compress_chunk(row, &mut exec_ctx)?;
+            }
 
             let constant_stream =
                 SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
@@ -197,12 +251,14 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
@@ -234,11 +290,33 @@ mod tests {
     const BLOCK_LEN: usize = 8192;
 
     #[test]
+    fn nested_prefix_replays_one_row_with_wide_codes() -> VortexResult<()> {
+        let mut sequence = SequenceId::root();
+        let row = FixedSizeListArray::try_new(repeated(42, 2), 2, Validity::NonNullable, 1)?;
+        let mut run = ConstantRun {
+            sequence_id: sequence.advance(),
+            value: RunValue::Row(row.into_array()),
+            defined: SmallVec::from_buf([Definedness::new_true(BLOCK_LEN)]),
+        };
+        run.extend(sequence.advance(), Definedness::new_true(2));
+
+        let (id, array, defined) = run.into_item()?.into_parts();
+        let mut expected = SequenceId::root();
+        drop(expected.advance());
+        assert_eq!(id, expected.advance());
+        assert_eq!(defined, Definedness::new_true(BLOCK_LEN + 2));
+        let dict = array.as_::<Dict>();
+        assert_eq!(dict.codes().as_constant(), Some(&Scalar::from(0u64)));
+        assert_eq!(dict.values().len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn constant_run_preserves_definedness_across_chunks() -> VortexResult<()> {
         let mut sequence = SequenceId::root();
         let mut run = ConstantRun {
             sequence_id: sequence.advance(),
-            scalar: Scalar::from(42i64),
+            value: RunValue::Scalar(Scalar::from(42i64)),
             defined: SmallVec::from_buf([Definedness::new_true(2)]),
         };
         run.extend(sequence.advance(), Definedness::new_true(1));
@@ -409,8 +487,6 @@ mod tests {
         Ok(())
     }
 
-    /// Struct fields are checked with [`is_constant`] on each field, which supports fixed-size
-    /// binary even though list elements of that type cannot be compared yet.
     #[test]
     fn constant_struct_of_fixed_size_binary_becomes_one_flat_layout() -> VortexResult<()> {
         let chunk = || -> VortexResult<ArrayRef> {
