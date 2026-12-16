@@ -13,6 +13,7 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
+use arrow_schema::Schema;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -233,6 +234,15 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             && !arrow
                 .from_arrow_field(field)
                 .is_ok_and(|dtype| &dtype == parent.dtype())
+        {
+            return Ok(None);
+        }
+
+        if let Some(field) = &as_type
+            && Schema::new(vec![Arc::clone(field)])
+                .flattened_fields()
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
         {
             return Ok(None);
         }
@@ -977,6 +987,33 @@ mod tests {
         let expected = ConstantArray::new(Scalar::null(requested), 1);
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_unshredded_as_fieldless_struct() -> VortexResult<()> {
+        let array =
+            make_unshredded_json_array(vec![Some(r#"{"a": {}}"#), Some(r#"{"a": 1}"#), Some("5")])?;
+        let fieldless =
+            VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::Nullable);
+        let requested = VortexDType::struct_([("a", fieldless)], Nullability::NonNullable);
+
+        let result = execute_variant_get(array, "$", Some(requested))?;
+
+        let expected = VortexStructArray::try_from_iter_with_validity(
+            [(
+                "a",
+                VortexStructArray::try_new(
+                    FieldNames::default(),
+                    Vec::<ArrayRef>::new(),
+                    3,
+                    Validity::from_iter([true, false, false]),
+                )?
+                .into_array(),
+            )],
+            Validity::from_iter([true, true, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
