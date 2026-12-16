@@ -3,7 +3,8 @@
 
 # List layout on scan V2: the design
 
-Branch `mk/list-v2-exp`, rewritten 2026-12-16 after the index was redesigned (E39-E44).
+Branch `mk/list-v2-exp`, rewritten 2026-12-16 after the index was redesigned (E39-E44) and
+updated the same day for what it costs and how exact it is (E49, E50).
 `LOG.md` beside this file has every experiment (`E<n>` below); this is the design they led to.
 The code still carries experiment switches and has not been through clippy, fmt or review.
 
@@ -86,16 +87,27 @@ chunks that hold the run.
 
 **Size**, since the objection to the footer was size. About 5 bytes for the first anchor of a
 pair and 2 for the second, as delta varints: about 7 bytes per uncompressed MiB of the
-heaviest column, per list level, with no cap and no other constant. Layout flatbuffer bytes
-without and with the index:
+heaviest column, per list level, with no cap and no other constant. Each file written twice,
+without and with the index (E49); "footer" is everything after the data, that is the dtype,
+layout, statistics and footer segments, of which only the layout grows:
 
-| File | Size | No index | With | Index |
-| ---- | ---- | -------- | ---- | ----- |
-| StatPopGen (about 500 lists) | 1.6 GB | 1,014 K | 1,098 K | 84 K, 0.005% of the file |
-| PolarSignals (2 lists) | 659 MB | 62 K | 87 K | 25 K, 0.004% |
-| `events` (4 lists, 3 deep) | | 120 K | 159 K | 39 K |
-| `structs` | | 478 K | 580 K | 102 K |
-| `short` | | 247 K | 291 K | 44 K |
+| File | Size | Footer without | Index adds | Footer growth |
+| ---- | ---- | -------------- | ---------- | ------------- |
+| GitHub Archive (11 lists in 700 leaves) | 3.2 GB | 861 K | 3.3 K | +0.4% |
+| StatPopGen (about 500 lists) | 1.63 GB | 1,534 K | 83 K | +5.4% |
+| PolarSignals (2 lists) | 659 MB | 100 K | 25 K | +25% |
+| `short` | 1.74 GB | 390 K | 44 K | +11% |
+| `structs` | 6.32 GB | 753 K | 102 K | +14% |
+| `heavy_tail` | 1.87 GB | 293 K | 43 K | +15% |
+| `fixed_long` | 257 MB | 90 K | 16 K | +17% |
+| `events` (4 lists, 3 deep) | 2.02 GB | 190 K | 38 K | +20% |
+| `multi_vec` | 2.42 GB | 124 K | 29 K | +23% |
+| `deep` | 464 MB | 114 K | 34 K | +29% |
+| `docs` | 1.60 GB | 87 K | 42 K | +49% |
+
+The index is 0.0001-0.007% of a file. Its share of the footer is large where the footer was
+small: few columns, much data. It adds no read on opening: the first read of a file is its
+last 64 KiB, and every footer here was past that without the index.
 
 Recording it costs no write time that can be measured: conversion of each suite takes the
 same wall and CPU time with and without it (E49).
@@ -104,9 +116,32 @@ One known waste: a string column is weighed by its uncompressed bytes, and when 
 dictionary-encodes it the chunks it really cuts are of codes, 524,288 rows each. Where
 strings are the heaviest column the cells are then finer than any chunk, which costs index
 bytes and nothing else: PolarSignals' index is about three times what its chunks need. Fixing
-it means thinning the anchors against the chunks the element layout ended up with when the
-list layout is finished. Not built: it would save 20-60 KB a file and tie the list writer to
-the insides of the layouts beneath it.
+it is the second option below. It would save 20-60 KB a file.
+
+**How exact it is** (E50). On 0.1% scattered filters, where a loose bound costs most, the
+segments a list asked for ahead were counted against the segments its elements then needed:
+
+| Elements under the list | Asked ahead that were not needed, in bytes |
+| ----------------------- | ------------------------------------------ |
+| One fixed-width column (`heavy_tail`, `short`, the inner list of `multi_vec`) | 0% |
+| Dictionary-encoded strings (`strings`) | 0% |
+| Variable-width strings (`docs`) | 7% |
+| A struct of several columns (`structs`, `events`) | 7-11% |
+| Another list (the outer list of `multi_vec`) | 12% |
+
+No list in any of them needed a segment it had not asked for, so none took a second round.
+The index is therefore exact for one fixed-width column and within about a tenth otherwise,
+which is not the least possible. The anchors sit where the writer is predicted to cut the
+heaviest column, and two things escape that: columns that are not cut on a power of two of
+rows, and the other columns under the same list, which are cut elsewhere. Two ways to close
+it, neither built:
+
+- **Anchors on every column's grid**, not only the heaviest. More anchors (the sum of the
+  columns' chunks, not the most of any one), same writer, same reader.
+- **Anchors at the boundaries the element writer really cut.** Exact, and it ends the
+  over-fineness below. But the boundaries are known only once that writer finishes, and under
+  a second list they are in inner-list rows, so the list writer would have to keep every
+  offset or be told each cut as it happens.
 
 **Compatibility.** Two optional fields in `ListLayoutMetadata` under the same layout ID. A
 reader that ignores them reads the same lists, and a file without them is read offsets
@@ -144,8 +179,8 @@ never takes a second round for elements.
 - **Nesting.** An outer list's read-ahead maps through the inner index, so a list three levels
   deep is still one round.
 - **Scattered selections.** Each run maps to its own anchors; a filter keeping 0.1% of the
-  rows reads the chunks that hold a kept row. On the grid that costs no more bytes than the
-  offsets would name (`heavy_tail` 0.47 of V1 with the index, 0.49 without, on S3).
+  rows reads the chunks that hold a kept row, and up to a tenth more ("How exact it is"
+  above).
 - **Not announced by the filter.** The engine's filter announces projection segments before it
   runs, and the coalescer then reads any that sit within 1 MiB of a predicate. A list's
   read-ahead is deliberately kept out of that: the source asks for it itself when it starts.
@@ -163,9 +198,11 @@ Alternatives:
 One thing the index does not decide: with read-ahead, a scan chunk's element reads are asked
 for together, and the object store's coalescer reads through gaps under 1 MiB between them.
 Offsets-first asks for the same reads as each list's offsets arrive, and they are not joined.
-On `docs` (one chunk is 0.87 MB) a 0.1% filter therefore reads 1,255 MB with the index and
-985 MB without, and is 0.88 against 0.76 of V1. That is the coalescer doing what it is set to
-do.
+So on S3 a scattered filter can read more bytes in fewer requests than the segment counts
+say: `docs` (one chunk is 0.87 MB) 1.27x the bytes in 0.46x the requests, of which the
+anchors are 7 points; `heavy_tail` 1.12x in 0.83x, of which the anchors are none (E50). In
+single runs those two were 9-17% slower than with the index ignored, and the other three
+tables traced were 3-7% faster. That is the coalescer doing what it is set to do.
 
 ### 4, 5 and 6. Chunks by values, sharing a slot, and cut finer after pruning
 
@@ -255,6 +292,8 @@ work did not touch; StatPopGen's long numeric lists are the opposite case (E1).
 - **The index group (2-3) and the sizing group (4-6) are independent.** Either can land
   without the other: 2-3 is the S3 result, 4-6 is the NVMe result plus S3 throughput.
 - **7, 8 and 9 depend on nothing** and could each be its own small PR.
+- **None of 2-6 depends on how the elements are run** once the offsets arrive: a scan
+  inside the list source, as here, or #12435's deferred compilation (see "Against #12435").
 - **2-3 also work under DuckDB's V2 scan** with no change (nested TPC-H 0.92x of DuckDB on V1,
   E34).
 
@@ -306,6 +345,34 @@ E43's run; #12435 on S3 is one run):
   of field paths, and a 1,000-field dtype compared once per root). Applied to this tree they
   give 0.70 and 0.72 (E45). They are general and should land on their own.
 
+### The mechanism: a scan inside the list source, or deferred compilation
+
+Separate from the index is how the elements get read once the offsets say which they are.
+#12435's head (`96a6505ab`, the build measured above) lets a source ask the scan to compile
+more of the plan while it runs (`Cx::compile`): the elements become ordinary pipelines
+feeding a new inlet of the list source. This branch's list source runs a scan of its own
+over the elements and passes that scan's reads on as its own.
+
+| | Deferred compilation (#12435) | Scan inside the source (this branch) |
+| - | ---------------------------- | ------------------------------------ |
+| List source | 323 lines | 358 lines |
+| Engine code the mechanism needs | About 190 lines and 384 of tests | About 40 lines |
+| Pipeline graph | Grows while the scan runs | Fixed before the scan runs |
+| Who sees the element pipelines | The scan: its scheduling and validation | Only the list source; a chunk's elements are decoded inside its readiness check |
+| Nested lists | Flat: more inlets on one scan | A scan inside a scan per level, each passing reads up |
+| Reading ahead with the index | Needs a way for a deferred pipeline to pick up bytes asked for earlier, which the engine lacks | The list source owns both ends |
+
+Performance does not separate them: on NVMe, where rounds do not matter, #12435 and this
+branch with the index ignored are level (StatPopGen 0.96 and 0.98, PolarSignals 0.82 and
+0.81, E39). That comparison also carries its chunk sizing and planning fixes, so the
+mechanism alone was not isolated.
+
+Deferred compilation is the better home for this if the engine's owners accept a graph that
+grows at run time, mainly for nesting and for the scan seeing the work; that is their
+decision and no measurement here makes it. **The index, the read-ahead rule and the sizing
+(parts 2-6) do not depend on which mechanism is used.** Moving the read-ahead onto
+`Cx::compile` has not been built.
+
 ## Tried and removed
 
 - **Reading what a short run probably holds** (narrowing). See part 3.
@@ -326,10 +393,21 @@ E43's run; #12435 on S3 is one run):
 | `LIMIT 10` on NVMe | 0.98 over eleven tables, 1.15-1.29 on four, on 1-3 ms queries | V2 lowers the whole file's layout to a plan per query. | Scan engine |
 | PolarSignals q03 against Lance | Lance 0.60x | The regex is not pushed into the Vortex scan. | DataFusion integration |
 
+## Open
+
+| Question | State |
+| -------- | ----- |
+| Make the index exact for several columns and variable widths | Two options under "How exact it is". Worth at most a tenth of the bytes of a scattered filter. Not built. |
+| Footer bytes on files with few columns (`docs` +49%, PolarSignals +25%) | The exact-boundary option cuts PolarSignals' 25 K to about 8 K. Doubling the 1 MiB spacing halves every index; its cost on point reads is not measured. |
+| When to shred | On GitHub Archive, short sparse lists of string structs read as fast from flat row chunks. The writer's decision, not touched. |
+| Which mechanism runs the elements | See "Against #12435". The engine owners' decision. |
+| Real S3 | The acceptance suites have only run on the simulator. Needs a writable bucket. |
+
 ## Trust
 
-- **Checked:** `cargo test -p vortex-scan --lib` passed (554) and
-  `cargo test -p vortex-layout --lib layouts::list` passed (94) on the final code. V1 on the
+- **Checked:** `cargo test -p vortex-scan --lib` passed (554),
+  `cargo test -p vortex-layout --lib layouts::list` passed (94) and
+  `cargo test -p vortex-datafusion --lib persistent::opener` passed (81) on the final code. V1 on the
   old files and V2 on the files with the new index return the same rows on all 161 queries of
   the three suites (148 equal hashes; the 13 others are the `LIMIT 10` shapes without an
   `ORDER BY` and two sums of doubles, whose last bits follow the order of the batches).

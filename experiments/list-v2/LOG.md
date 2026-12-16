@@ -2802,18 +2802,43 @@ One run each, so the times are indicative only.
 | `short` (q3) | 1,746, 4,602 | 2,049, 4,575 | 1.01x | 909 / 953 |
 | `strings` (q503) | 787, 2,651 | 1,494, 2,654 | 1.00x | 586 / 601 |
 
-- The anchors are where the writer is predicted to cut the heaviest column, not where it did.
-  Where the prediction is exact or the lists are short the index reads what offsets-first
-  reads, in fewer requests. Where elements are variable-width strings (`docs`) or the lists are
-  long and uneven (`heavy_tail`), a run's bounds take in up to a chunk on either side: 12-27%
-  more bytes, and the two slowest cases here.
-- `multi_vec` reads 25% more and its leaf chunks are on the grid exactly; which column the
-  extra bytes belong to was not looked up.
-- So the index is within a bounded constant of the least a read needs (a chunk either side of
-  a run), not at it. Anchors at the real chunk boundaries would close this and the threefold
-  over-fineness on dictionary-encoded strings. The boundaries are known only once the element
-  writer finishes, and under a second list they are in inner-list rows, so the outer writer
-  would have to keep every offset or be told the cuts as they happen. Not built.
+**Where the extra bytes come from.** The first reading of that table blamed the anchors. A
+count says otherwise. With a temporary counter in the list source (not committed), the same
+queries on NVMe: segments asked for ahead, and how many of them the element scan then read.
+
+| Query | List (elements) | Asked ahead | Needed | Bytes ahead / needed |
+| ----- | --------------- | ----------- | ------ | -------------------- |
+| `docs` (q903) | `utf8` | 1,181 | 1,106 | 1.07x |
+| `heavy_tail` (q203) | `f32` | 845 | 845 | 1.00x |
+| `multi_vec` (q1003) | inner, `f32` | 367 | 367 | 1.00x |
+| | outer, `list<f32>` | 825 | 776 | 1.12x |
+| `short` (q3) | `i64` | 6,408 | 6,395 | 1.00x |
+| `strings` (q503) | `utf8` | 3,765 | 3,751 | 1.00x |
+| `structs` (q403) | outer struct | 29,169 | 25,695 | 1.11x |
+| | inner `{key, val}` | 8,189 | 6,943 | 1.00x |
+| `events` (q803) | outer struct | 9,606 | 9,111 | 1.08x |
+| | `{id, scores}` | 4,246 | 3,772 | 1.07x |
+| | `utf8`, `f32` leaves | 829, 1,233 | 465, 1,231 | 1.01x, 1.00x |
+
+No query read a segment that had not been asked for ahead: never a second round.
+
+- **A list of one fixed-width column is exact** (`heavy_tail`, `short`, the inner list of
+  `multi_vec`): every segment asked for is needed. `heavy_tail`'s 12% more bytes on S3 are the
+  coalescer reading through gaps under 1 MiB between reads asked for together, which
+  offsets-first asks for at different moments.
+- **Variable-width strings cost 7%** (`docs`): chunks do not start on cell boundaries. The
+  other 20 points of its 1.27x are the coalescer (its chunks are 0.87 MB, under the gap).
+- **A list over several columns, or over another list, costs 7-12%** (`structs`, `events`,
+  the outer list of `multi_vec`). The grid is the heaviest column's, and a run's bounds are
+  about a cell of it wide. The columns cut elsewhere, and the inner list's own bounds for
+  that wider range, give a chunk more than the run's own rows would. Which of the two it is
+  in each case was not separated.
+- So the anchors are within 0-12% of the bytes offsets-first reads, exact where there is one
+  fixed-width column. What would close the rest: anchors on every column's grid, not only the
+  heaviest (more anchors, still no coupling), or anchors at the chunk boundaries the element
+  writer really cut (also ends the threefold over-fineness on dictionary-encoded strings, but
+  the boundaries are known only once that writer finishes, and under a second list they are
+  in inner-list rows). Neither is built.
 
 Against #12435 at `96a6505ab` (the build measured in E39 and E45): its list source asks the
 scan to compile the elements over exact rows once the offsets arrive (`Cx::compile`), where
@@ -2837,6 +2862,7 @@ Kept up to date so the search is auditable. "Measured" names the experiment.
 | Anchors every 65,536 elements | Superseded, E39: an anchor interval is 1/16 of a chunk of `int8` and 64 MB of 256-float vectors. |
 | Anchors every 1 MiB of elements, greedily | Superseded, E42: anchors land nowhere in particular, so a read between two is two or three chunks. |
 | Anchors on the grid of the list's own elements | Superseded, E43: under a second list a cell of inner lists spreads over many chunks of the leaf. |
+| Anchors on every column's grid, not only the heaviest | Not built. E50: with several columns or another list under a list, the heaviest column's grid asks for 7-12% more bytes than a scattered filter needs; one fixed-width column is exact. Costs anchors (the sum of the columns' chunks). |
 | Anchors thinned against the chunks the element layout really has | Not built. Would make the index exact where the writer dictionary-encodes the heaviest column (PolarSignals' is about three times what its chunks need): saves 20-60 KB a file, ties the list writer to the layouts beneath it. |
 | Index in a segment of its own instead of the footer | Open. Costs a round unless it is in the file's tail read. Only worth it if the footer bytes are the problem (E25 measures how coarse the index can be). |
 | Index derived from the offsets' zone maps (min and max per zone are element bounds) | Rejected on reasoning, though it needs no format change. Its granularity is list rows: a zone of 8,192 StatPopGen lists is 26M elements, 400 anchors' worth, so one variant would read 26 MB of genotypes. And the zone table is a segment: a round at scan start. |
