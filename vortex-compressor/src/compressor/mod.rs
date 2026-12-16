@@ -15,6 +15,8 @@ mod structural;
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
 pub use plan::NodeHistory;
@@ -42,6 +44,10 @@ use crate::scheme::DescendantExclusion;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::SchemeState;
+
+/// Immutable caller-supplied configuration shared by this compressor's streams.
+pub(crate) type InitialStates = Arc<FxHashMap<SchemeId, SchemeState>>;
 
 /// Synthetic scheme ID used for the compressor's own root-level cascading.
 pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
@@ -78,7 +84,13 @@ pub struct CascadingCompressor {
     /// Overrides schemes' decisions about which children to compress.
     child_policy: Option<Arc<dyn ChildPolicy>>,
 
-    /// Controls how schemes are selected at each cascade node and batched across chunks.
+    /// Optional pretrained state for each configured scheme.
+    initial_states: Option<InitialStates>,
+
+    /// Whether a writer may retain state, including state requested by a child policy.
+    stateful: bool,
+
+    /// Controls scheme selection at each cascade node.
     selection_policy: Arc<dyn SelectionPolicy>,
 
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
@@ -107,11 +119,28 @@ impl CascadingCompressor {
             schemes,
             root_exclusions,
             child_policy: None,
+            initial_states: None,
+            stateful: true,
             selection_policy: Arc::new(PlanReusePolicy::default()),
             allow_constant: true,
             allow_masked: true,
             variant_storage: None,
         }
+    }
+
+    /// Supplies immutable configuration for a scheme, for example a pretrained FSST compressor.
+    ///
+    /// All occurrences of `scheme` can read this through
+    /// [`CompressorContext::initial_state`](crate::scheme::CompressorContext::initial_state),
+    /// including samples and one-shot compression. Learned state remains local to each node.
+    pub fn with_initial_state<T: Send + Sync + 'static>(
+        mut self,
+        scheme: SchemeId,
+        state: T,
+    ) -> Self {
+        let states = self.initial_states.get_or_insert_with(Arc::default);
+        Arc::make_mut(states).insert(scheme, Arc::new(state));
+        self
     }
 
     /// Sets a policy that decides, child by child, whether to compress what schemes register,
@@ -125,16 +154,21 @@ impl CascadingCompressor {
     ///
     /// Defaults to [`PlanReusePolicy::default`].
     pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
+        self.stateful = true;
         self.selection_policy = policy;
         self
     }
 
     /// Configures [`PlanReusePolicy`] with `options`, or switches to [`FreshSelectionPolicy`]
-    /// when `None` is passed.
-    pub fn with_plan_reuse(self, options: Option<PlanReuseOptions>) -> Self {
+    /// and disables state across the entire tree when `None` is passed.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
         match options {
             Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
-            None => self.with_selection_policy(Arc::new(FreshSelectionPolicy)),
+            None => {
+                self.stateful = false;
+                self.selection_policy = Arc::new(FreshSelectionPolicy);
+                self
+            }
         }
     }
 
@@ -142,6 +176,7 @@ impl CascadingCompressor {
     pub fn selection_policy(&self) -> &Arc<dyn SelectionPolicy> {
         &self.selection_policy
     }
+
     /// Configures whether the compressor may emit built-in constant arrays (`vortex.constant`).
     pub fn with_allow_constant(mut self, allow: bool) -> Self {
         self.allow_constant = allow;

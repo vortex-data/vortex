@@ -3,6 +3,7 @@
 
 //! Stateful per-column compression API with deterministic batched concurrency.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -14,6 +15,10 @@ use vortex_error::vortex_ensure;
 use super::CascadingCompressor;
 use super::plan::StreamHistory;
 use super::policy::SelectionPolicy;
+use crate::scheme::SchemeExt;
+
+/// Upper bound on concurrently reserved chunks, independent of worker count.
+const MAX_BATCH_SIZE: usize = 16;
 
 /// A stateful compressor for a single independent sequence of chunks (such as one column).
 ///
@@ -29,11 +34,10 @@ pub struct StatefulCompressor {
 }
 
 impl CascadingCompressor {
-    /// Creates a [`StatefulCompressor`] using this compressor's configured [`SelectionPolicy`], or
-    /// returns `None` when the policy is stateless (for example after `with_plan_reuse(None)` or
-    /// [`FreshSelectionPolicy`](crate::FreshSelectionPolicy)).
+    /// Creates a compressor for an independent column unless reuse was explicitly disabled
+    /// with [`Self::with_plan_reuse(None)`](Self::with_plan_reuse).
     pub fn stateful(&self) -> Option<StatefulCompressor> {
-        if !self.selection_policy.is_stateful() {
+        if !self.stateful {
             return None;
         }
         Some(StatefulCompressor {
@@ -88,6 +92,9 @@ impl StatefulCompressor {
 /// Reserve one job per chunk in input order with [`Self::next_job`]. Jobs can run on worker
 /// threads in any order. Once all succeed, [`Self::commit`] applies their updates in reservation
 /// order. Dropping the batch without committing discards all staged updates.
+/// Each update replaces a value from the same snapshot. For example, two jobs that
+/// increment a saved counter from 1 both propose 2. Use sequential compression for
+/// state that must accumulate every chunk.
 pub struct CompressionBatch<'a> {
     /// Exclusive borrow prevents interleaved batches.
     compressor: &'a mut StatefulCompressor,
@@ -97,13 +104,32 @@ pub struct CompressionBatch<'a> {
 
 impl CompressionBatch<'_> {
     /// Recommended maximum number of jobs to reserve before committing this batch.
-    pub fn max_jobs(&self) -> usize {
+    pub fn max_jobs(&self) -> NonZeroUsize {
         let history = self.compressor.history();
-        self.compressor
-            .compressor
-            .selection_policy
-            .batch_limit(&history, &self.compressor.compressor.schemes)
-            .max(1)
+        if history.chunks_committed() == 0 {
+            return NonZeroUsize::MIN;
+        }
+
+        let compressor = &self.compressor.compressor;
+        let mut limit = MAX_BATCH_SIZE;
+        // Structural roots never run selection themselves. Only a real winner
+        // can have a pending comparison that should end this batch.
+        if let Some(id) = history.root_winner()
+            && let Some(&winner) = compressor.schemes.iter().find(|s| s.id() == id)
+            && let Some(after) = compressor.selection_policy.challenge_after(winner)
+            && after > 0
+        {
+            limit = limit.min(after.saturating_sub(history.replays()).saturating_add(1));
+        }
+
+        for scheme in &compressor.schemes {
+            if let Some(every) = scheme.reuse_policy().evaluate_every {
+                let n = every.get();
+                let remaining = (n - history.chunks_committed() % n) % n;
+                limit = limit.min(usize::try_from(remaining + 1).unwrap_or(MAX_BATCH_SIZE));
+            }
+        }
+        NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN)
     }
 
     /// Reserves a single-use, `Send` job for the next chunk in input order.

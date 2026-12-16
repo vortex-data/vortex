@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,7 +57,7 @@ impl CompressionTask {
 /// Dropping the batch without calling [`Self::commit`] discards all staged updates.
 pub trait CompressionBatchPlugin: Send {
     /// Recommended maximum number of jobs to reserve before committing.
-    fn max_jobs(&self) -> usize;
+    fn max_jobs(&self) -> NonZeroUsize;
 
     /// Reserves a single-use [`CompressionTask`] for the next chunk in input order.
     fn next_job(&mut self) -> CompressionTask;
@@ -108,7 +109,7 @@ where
 struct StatefulBatchAdapter<'a>(CompressionBatch<'a>);
 
 impl CompressionBatchPlugin for StatefulBatchAdapter<'_> {
-    fn max_jobs(&self) -> usize {
+    fn max_jobs(&self) -> NonZeroUsize {
         self.0.max_jobs()
     }
 

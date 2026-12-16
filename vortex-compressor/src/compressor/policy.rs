@@ -4,6 +4,7 @@
 //! Pluggable scheme selection policies and built-in implementations.
 
 use std::fmt::Debug;
+use std::marker::PhantomData;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -14,7 +15,6 @@ use vortex_error::vortex_ensure;
 use super::CascadingCompressor;
 use super::cascade::Selection;
 use super::plan::NodeHistory;
-use super::plan::StreamHistory;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -24,9 +24,6 @@ use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
-
-/// Default maximum batch size for stateful parallel compression.
-pub(crate) const MAX_BATCH_SIZE: usize = 16;
 
 /// Policy knobs for [`PlanReusePolicy`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,12 +60,18 @@ impl PlanReuseOptions {
     ///
     /// Returns an error if `deviation` is outside `[0.0, 1.0)` (including `NaN`).
     pub fn with_max_ratio_deviation(mut self, deviation: f64) -> VortexResult<Self> {
+        Self::validate_ratio_deviation(deviation)?;
+        self.max_ratio_deviation = deviation;
+        Ok(self)
+    }
+
+    /// Validates both global and scheme-specific ratio tolerances.
+    pub(crate) fn validate_ratio_deviation(deviation: f64) -> VortexResult<()> {
         vortex_ensure!(
             (0.0..1.0).contains(&deviation),
             "max_ratio_deviation must be in [0, 1), got {deviation}"
         );
-        self.max_ratio_deviation = deviation;
-        Ok(self)
+        Ok(())
     }
 
     /// Sets the number of replays before challenging the active plan with a fresh selection, or
@@ -93,7 +96,9 @@ impl PlanReuseOptions {
 /// An isolated compressed candidate produced by [`SchemeSelector::try_scheme`] or
 /// [`SchemeSelector::estimate_and_compress`].
 #[derive(Debug)]
-pub struct Candidate {
+pub struct Candidate<'a> {
+    /// Ties this output to the invocation that borrowed the execution context.
+    scope: PhantomData<&'a ()>,
     /// Compressed output array.
     array: ArrayRef,
     /// Scheme that produced `array`.
@@ -104,7 +109,7 @@ pub struct Candidate {
     used_state: bool,
 }
 
-impl Candidate {
+impl Candidate<'_> {
     /// Returns the scheme that produced this candidate.
     pub fn scheme(&self) -> SchemeId {
         self.scheme
@@ -142,7 +147,7 @@ impl Candidate {
 }
 
 /// Opaque result returned by [`SchemeSelector::accept`] or [`SchemeSelector::unchanged`].
-pub struct Selected(pub(super) Selection);
+pub struct Selected<'a>(pub(super) Selection, PhantomData<&'a ()>);
 
 /// Engine handle passed to [`SelectionPolicy::select`] at a single cascade node.
 pub struct SchemeSelector<'a> {
@@ -181,6 +186,7 @@ impl<'a> SchemeSelector<'a> {
         compress_ctx: CompressorContext,
         exec_ctx: &'a mut ExecutionCtx,
     ) -> Self {
+        let compress_ctx = compress_ctx.with_initial_states(compressor.initial_states.clone());
         let eligible_ids = eligible_schemes.iter().map(|s| s.id()).collect();
         let history = NodeHistory::empty(compress_ctx.chunk_index());
         let is_root = compress_ctx.cascade_history().is_empty();
@@ -237,7 +243,7 @@ impl<'a> SchemeSelector<'a> {
         &mut self,
         scheme_id: SchemeId,
         use_state: bool,
-    ) -> VortexResult<Option<Candidate>> {
+    ) -> VortexResult<Option<Candidate<'a>>> {
         let Some(&scheme) = self.eligible_schemes.iter().find(|s| s.id() == scheme_id) else {
             return Ok(None);
         };
@@ -288,6 +294,7 @@ impl<'a> SchemeSelector<'a> {
         }
 
         Ok(Some(Candidate {
+            scope: PhantomData,
             array: compressed,
             scheme: scheme_id,
             before_nbytes: self.before_nbytes,
@@ -304,7 +311,7 @@ impl<'a> SchemeSelector<'a> {
     pub fn estimate_and_compress(
         &mut self,
         schemes: &[SchemeId],
-    ) -> VortexResult<Option<Candidate>> {
+    ) -> VortexResult<Option<Candidate<'a>>> {
         let candidates: Vec<&'static dyn Scheme> = self
             .eligible_schemes
             .iter()
@@ -358,6 +365,7 @@ impl<'a> SchemeSelector<'a> {
         };
 
         Ok(Some(Candidate {
+            scope: PhantomData,
             array: compressed,
             scheme: winner_id,
             before_nbytes: self.before_nbytes,
@@ -366,35 +374,36 @@ impl<'a> SchemeSelector<'a> {
     }
 
     /// Commits `candidate` as the winner at this cascade node.
-    pub fn accept(self, candidate: Candidate) -> Selected {
-        Selected(Selection::Compressed(candidate.array))
+    pub fn accept(self, candidate: Candidate<'a>) -> Selected<'a> {
+        Selected(Selection::Compressed(candidate.array), PhantomData)
     }
 
     /// Leaves the input array uncompressed at this cascade node.
-    pub fn unchanged(self) -> Selected {
-        Selected(Selection::Unchanged(self.array, self.cached_null_count))
+    pub fn unchanged(self) -> Selected<'a> {
+        Selected(
+            Selection::Unchanged(self.array, self.cached_null_count),
+            PhantomData,
+        )
     }
 }
 
-/// Controls how [`CascadingCompressor`] and [`StatefulCompressor`](crate::StatefulCompressor)
-/// choose schemes at each cascade node and schedule parallel batches.
+/// Chooses a scheme at one cascade node. Child nodes can use a separate policy.
+///
+/// Candidates and results belong to one invocation. A policy can retain a scheme ID
+/// across calls, but cannot return an earlier chunk's data.
+///
+/// ```compile_fail
+/// use vortex_compressor::{Candidate, SchemeSelector};
+/// fn save(mut selector: SchemeSelector<'_>) -> Candidate<'static> {
+///     let id = selector.eligible()[0];
+///     selector.try_scheme(id, true).unwrap().unwrap()
+/// }
+/// ```
 pub trait SelectionPolicy: Debug + Send + Sync {
-    /// Whether this policy retains cross-chunk state.
-    ///
-    /// Returning `false` lets callers such as `CompressingStrategy` skip batch synchronization
-    /// and compress every chunk independently.
-    fn is_stateful(&self) -> bool {
-        true
-    }
-
-    /// Recommended maximum number of chunks to schedule concurrently in the next batch before
-    /// committing updates.
-    fn batch_limit(&self, stream: &StreamHistory, _schemes: &[&'static dyn Scheme]) -> usize {
-        if stream.chunks_committed() == 0 {
-            1
-        } else {
-            MAX_BATCH_SIZE
-        }
+    /// Number of replays before the active scheme is due for a fresh comparison.
+    /// The compressor uses this hint to end a batch at the comparison.
+    fn challenge_after(&self, _winner: &dyn Scheme) -> Option<usize> {
+        None
     }
 
     /// Selects and compresses an array at the current cascade node.
@@ -402,7 +411,7 @@ pub trait SelectionPolicy: Debug + Send + Sync {
     /// # Errors
     ///
     /// Returns an error if scheme estimation or encoding fails.
-    fn select(&self, sel: SchemeSelector<'_>) -> VortexResult<Selected>;
+    fn select<'a>(&self, sel: SchemeSelector<'a>) -> VortexResult<Selected<'a>>;
 }
 
 /// Adaptive plan-reuse policy (the default for [`CascadingCompressor`]).
@@ -430,47 +439,14 @@ impl PlanReusePolicy {
 }
 
 impl SelectionPolicy for PlanReusePolicy {
-    fn batch_limit(&self, stream: &StreamHistory, schemes: &[&'static dyn Scheme]) -> usize {
-        if stream.chunks_committed() == 0 {
-            return 1;
-        }
-
-        let mut limit = MAX_BATCH_SIZE;
-
-        let winner_challenge = stream
-            .root_winner()
-            .and_then(|id| schemes.iter().find(|s| s.id() == id))
-            .and_then(|s| s.reuse_policy().challenge_after)
-            .or(self.options.challenge_after);
-        if let Some(challenge_after) = winner_challenge
-            && challenge_after > 0
-            && stream.has_plan()
-        {
-            limit = limit.min(
-                challenge_after
-                    .saturating_sub(stream.replays())
-                    .saturating_add(1),
-            );
-        }
-
-        for scheme in schemes {
-            if let Some(every) = scheme.reuse_policy().evaluate_every
-                && every > 0
-            {
-                let rem = stream.chunks_committed() % every;
-                let until_inclusive = if rem == 0 {
-                    1
-                } else {
-                    usize::try_from(every - rem + 1).unwrap_or(MAX_BATCH_SIZE)
-                };
-                limit = limit.min(until_inclusive);
-            }
-        }
-
-        limit.max(1)
+    fn challenge_after(&self, winner: &dyn Scheme) -> Option<usize> {
+        winner
+            .reuse_policy()
+            .challenge_after
+            .or(self.options.challenge_after)
     }
 
-    fn select(&self, mut sel: SchemeSelector<'_>) -> VortexResult<Selected> {
+    fn select<'a>(&self, mut sel: SchemeSelector<'a>) -> VortexResult<Selected<'a>> {
         let chunk_index = sel.history().chunk_index();
 
         let mut periodic_due = false;
@@ -480,8 +456,7 @@ impl SelectionPolicy for PlanReusePolicy {
             .filter_map(|scheme| {
                 let every = scheme.reuse_policy().evaluate_every;
                 match every {
-                    Some(0) => None,
-                    Some(n) => chunk_index.is_multiple_of(n).then(|| {
+                    Some(n) => chunk_index.is_multiple_of(n.get()).then(|| {
                         if chunk_index > 0 {
                             periodic_due = true;
                         }
@@ -492,22 +467,17 @@ impl SelectionPolicy for PlanReusePolicy {
             })
             .collect();
 
-        if let Some(winner) = sel.history().last_winner() {
-            let winner_policy = sel
-                .eligible_schemes()
-                .iter()
-                .find(|s| s.id() == winner)
-                .map(|s| s.reuse_policy())
-                .unwrap_or_default();
+        if let Some(winner) = sel.history().last_winner()
+            && let Some(&scheme) = sel.eligible_schemes().iter().find(|s| s.id() == winner)
+        {
+            let challenge_after = self.challenge_after(scheme);
+            let max_deviation = scheme
+                .reuse_policy()
+                .max_ratio_deviation()
+                .unwrap_or(self.options.max_ratio_deviation);
 
-            // A replay failure falls back to fresh selection rather than aborting the chunk.
+            // A replay failure falls back to fresh selection.
             if let Ok(Some(replayed)) = sel.try_scheme(winner, true) {
-                let challenge_after = winner_policy
-                    .challenge_after
-                    .or(self.options.challenge_after);
-                let max_deviation = winner_policy
-                    .max_ratio_deviation
-                    .unwrap_or(self.options.max_ratio_deviation);
                 let scheduled_challenge = periodic_due
                     || challenge_after.is_some_and(|limit| sel.history().replays() >= limit);
 
@@ -535,16 +505,12 @@ impl SelectionPolicy for PlanReusePolicy {
     }
 }
 
-/// Stateless policy that always estimates all eligible schemes afresh for every chunk.
+/// Estimates all eligible schemes afresh at this node. A child policy can still reuse state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FreshSelectionPolicy;
 
 impl SelectionPolicy for FreshSelectionPolicy {
-    fn is_stateful(&self) -> bool {
-        false
-    }
-
-    fn select(&self, mut sel: SchemeSelector<'_>) -> VortexResult<Selected> {
+    fn select<'a>(&self, mut sel: SchemeSelector<'a>) -> VortexResult<Selected<'a>> {
         let all: Vec<SchemeId> = sel.eligible().to_vec();
         match sel.estimate_and_compress(&all)? {
             Some(best) => Ok(sel.accept(best)),
@@ -594,11 +560,7 @@ impl OrderedPolicy {
 }
 
 impl SelectionPolicy for OrderedPolicy {
-    fn is_stateful(&self) -> bool {
-        self.use_state
-    }
-
-    fn select(&self, mut sel: SchemeSelector<'_>) -> VortexResult<Selected> {
+    fn select<'a>(&self, mut sel: SchemeSelector<'a>) -> VortexResult<Selected<'a>> {
         for &id in &self.schemes {
             if let Some(candidate) = sel.try_scheme(id, self.use_state)? {
                 return Ok(sel.accept(candidate));

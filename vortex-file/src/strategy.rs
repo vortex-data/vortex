@@ -327,11 +327,10 @@ impl WriteStrategyBuilder {
 
     /// Override the [`SelectionPolicy`] used by the BtrBlocks compressor.
     ///
-    /// Defaults to [`PlanReusePolicy::default`]. Passing a stateless policy (such as
-    /// [`FreshSelectionPolicy`]) also disables stateful per-column compression for opaque
-    /// compressor plugins.
+    /// An explicit policy allows child policies to retain their own state even when the
+    /// root selects afresh. Use [`Self::with_plan_reuse`] with `None` to disable all reuse.
     pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
-        self.stateful = policy.is_stateful();
+        self.stateful = true;
         self.selection_policy = Some(policy);
         self
     }
@@ -340,10 +339,14 @@ impl WriteStrategyBuilder {
     ///
     /// By default each column uses [`PlanReuseOptions::default`]. Pass `None` to select schemes
     /// independently for each chunk (for both BtrBlocks and opaque compressor plugins).
-    pub fn with_plan_reuse(self, options: Option<PlanReuseOptions>) -> Self {
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
         match options {
             Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
-            None => self.with_selection_policy(Arc::new(FreshSelectionPolicy)),
+            None => {
+                self.stateful = false;
+                self.selection_policy = Some(Arc::new(FreshSelectionPolicy));
+                self
+            }
         }
     }
 

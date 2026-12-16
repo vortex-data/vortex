@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex_error::VortexExpect;
 
 use crate::SelectionPolicy;
+use crate::compressor::InitialStates;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
@@ -44,6 +45,9 @@ pub struct CompressorContext {
     /// [`ancestor_exclusions`]: crate::scheme::Scheme::ancestor_exclusions
     cascade_history: Vec<(SchemeId, usize)>,
 
+    /// Caller-provided configuration, also available during estimation.
+    initial_states: Option<InitialStates>,
+
     /// Optional per-child [`SelectionPolicy`] attached by the parent scheme's [`Child`].
     ///
     /// [`Child`]: crate::scheme::Child
@@ -61,8 +65,15 @@ impl CompressorContext {
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
+            initial_states: None,
             selection_policy: None,
         }
+    }
+
+    /// Attaches the current compressor's immutable configuration to this selection.
+    pub(crate) fn with_initial_states(mut self, states: Option<InitialStates>) -> Self {
+        self.initial_states = states;
+        self
     }
 
     /// Attaches an optional child-level [`SelectionPolicy`] override.
@@ -96,6 +107,14 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Borrows the value configured by
+    /// [`CascadingCompressor::with_initial_state`](crate::CascadingCompressor::with_initial_state).
+    /// Returns `None` when absent or stored under a different type. Clearing learned state
+    /// leaves this configuration intact.
+    pub fn initial_state<T: Send + Sync + 'static>(&self, scheme: SchemeId) -> Option<&T> {
+        self.initial_states.as_ref()?.get(&scheme)?.downcast_ref()
     }
 
     /// Borrows this scheme's last committed state at the current cascade node.

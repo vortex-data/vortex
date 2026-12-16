@@ -22,7 +22,6 @@ use crate::BtrBlocksCompressor;
 use crate::CascadingCompressor;
 use crate::ChildPolicy;
 use crate::CompressionSessionExt;
-use crate::FreshSelectionPolicy;
 use crate::PlanReuseOptions;
 use crate::PlanReusePolicy;
 use crate::Scheme;
@@ -212,7 +211,7 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::from_session(session),
             mode: CompressionMode::Default,
             child_policy: None,
-            selection_policy: None,
+            selection_policy: Some(Arc::new(PlanReusePolicy::default())),
         }
     }
 
@@ -226,7 +225,7 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::all(),
             mode: CompressionMode::All,
             child_policy: None,
-            selection_policy: None,
+            selection_policy: Some(Arc::new(PlanReusePolicy::default())),
         }
     }
 
@@ -308,13 +307,11 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
-    /// Configures [`PlanReusePolicy`] with `options`, or disables reuse by switching to
-    /// [`FreshSelectionPolicy`] when `None` is passed.
-    pub fn with_plan_reuse(self, options: Option<PlanReuseOptions>) -> Self {
-        match options {
-            Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
-            None => self.with_selection_policy(Arc::new(FreshSelectionPolicy)),
-        }
+    /// Configures [`PlanReusePolicy`], or disables reuse for the entire tree with `None`.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.selection_policy = options
+            .map(|options| Arc::new(PlanReusePolicy::new(options)) as Arc<dyn SelectionPolicy>);
+        self
     }
 
     /// Builds the configured [`BtrBlocksCompressor`] from the schemes that its preset does not
@@ -335,7 +332,7 @@ impl BtrBlocksCompressorBuilder {
             };
             match &self.selection_policy {
                 Some(policy) => compressor.with_selection_policy(Arc::clone(policy)),
-                None => compressor,
+                None => compressor.with_plan_reuse(None),
             }
         };
 

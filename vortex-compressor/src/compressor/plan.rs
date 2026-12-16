@@ -64,7 +64,7 @@ impl NodeHistory {
 
 /// Read-only summary of a [`StatefulCompressor`](crate::StatefulCompressor)'s committed progress.
 ///
-/// Passed to [`SelectionPolicy::batch_limit`](crate::SelectionPolicy::batch_limit).
+/// Used to size the next batch independently of worker count.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamHistory {
     /// Total chunks committed so far.

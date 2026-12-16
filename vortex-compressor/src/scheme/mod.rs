@@ -15,6 +15,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::num::NonZeroU64;
 
 pub use encoded::Child;
 pub use encoded::ChildDecision;
@@ -24,6 +25,7 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
+pub(crate) use encoded::SchemeState;
 pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
@@ -42,6 +44,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 
 use crate::CascadingCompressor;
+use crate::PlanReuseOptions;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 
@@ -76,11 +79,29 @@ pub struct SchemeReusePolicy {
     ///
     /// `None` means the scheme is eligible on every fresh selection. When the scheme is already
     /// the active winner at a node, it still replays on intermediate chunks.
-    pub evaluate_every: Option<u64>,
+    pub evaluate_every: Option<NonZeroU64>,
     /// Override the challenge cadence when this scheme is the active winner at a node.
     pub challenge_after: Option<usize>,
     /// Override the allowed reciprocal ratio deviation when replaying this scheme.
-    pub max_ratio_deviation: Option<f64>,
+    max_ratio_deviation: Option<f64>,
+}
+
+impl SchemeReusePolicy {
+    /// Sets the allowed reciprocal ratio deviation for this scheme.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for values outside `[0, 1)`, including NaN.
+    pub fn with_max_ratio_deviation(mut self, deviation: f64) -> VortexResult<Self> {
+        PlanReuseOptions::validate_ratio_deviation(deviation)?;
+        self.max_ratio_deviation = Some(deviation);
+        Ok(self)
+    }
+
+    /// Returns this scheme's ratio tolerance, or `None` to use the policy default.
+    pub fn max_ratio_deviation(&self) -> Option<f64> {
+        self.max_ratio_deviation
+    }
 }
 
 // TODO(connor): Remove all default implemented methods.

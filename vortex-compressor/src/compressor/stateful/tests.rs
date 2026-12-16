@@ -38,6 +38,7 @@ use crate::scheme::Encoded;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
+use crate::scheme::SchemeReusePolicy;
 use crate::stats::ArrayAndStats;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -232,6 +233,11 @@ impl Scheme for ParentWithChildPolicy {
 fn plan_reuse_options_validates_eagerly() {
     for invalid in [-0.01, 1.0, 1.5, f64::NAN, f64::INFINITY] {
         assert!(
+            SchemeReusePolicy::default()
+                .with_max_ratio_deviation(invalid)
+                .is_err()
+        );
+        assert!(
             PlanReuseOptions::default()
                 .with_max_ratio_deviation(invalid)
                 .is_err()
@@ -246,13 +252,13 @@ fn plan_reuse_options_validates_eagerly() {
 }
 
 #[test]
-fn fresh_selection_policy_disables_stateful_compressor() {
+fn only_explicit_opt_out_disables_child_state() {
     let compressor = CascadingCompressor::new(vec![&IntDictScheme]).with_plan_reuse(None);
     assert!(compressor.stateful().is_none());
 
     let compressor = CascadingCompressor::new(vec![&IntDictScheme])
         .with_selection_policy(Arc::new(FreshSelectionPolicy));
-    assert!(compressor.stateful().is_none());
+    assert!(compressor.stateful().is_some());
 }
 
 #[test]
@@ -313,7 +319,7 @@ fn incomplete_batch_commit_fails_without_advancing_compressor() -> VortexResult<
     let compressor = CascadingCompressor::new(vec![&IntDictScheme]);
     let mut stateful = compressor.stateful().expect("PlanReusePolicy is stateful");
     let mut batch = stateful.begin_batch();
-    assert_eq!(batch.max_jobs(), 1);
+    assert_eq!(batch.max_jobs().get(), 1);
     let _unfinished = batch.next_job();
     assert!(batch.commit().is_err());
     assert_eq!(stateful.history().chunks_committed(), 0);
