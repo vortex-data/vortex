@@ -140,7 +140,7 @@ impl LayoutStrategy for StructStrategy {
         }
 
         // stream<struct_chunk> -> stream<vec<column_chunk>>
-        let stream = coalesce_null_structs(stream, session);
+        let stream = coalesce_null_structs(stream, ctx.backpressure(), session);
         let columns_session = session.clone();
         let columns_vec_stream = stream.map(move |chunk| {
             let (sequence_id, chunk, defined) = chunk?.into_parts();

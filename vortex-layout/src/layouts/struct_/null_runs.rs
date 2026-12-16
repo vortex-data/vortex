@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Merge all-null runs before the struct writer splits each batch into fields.
+//!
+//! The parent validity hides every child value, so batches can share a representative row
+//! even when their physical fields differ. For visible rows we'd have to prove equality
+//! across every field and batch before discarding any values.
+//!
+//! The default writer applies [`ConstantStrategy`] to individual columns after the split.
+//! It stops looking for a constant at the first mismatch. A null run can start anywhere
+//! in the stream, and merging it here saves work for the entire subtree.
+//!
+//! [`ConstantStrategy`]: crate::layouts::constant::ConstantStrategy
+
 use async_stream::try_stream;
 use futures::StreamExt;
-use futures::pin_mut;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -17,6 +28,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
+use vortex_io::Backpressure;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -82,6 +94,7 @@ fn merged_run(
 /// The most recent sequence orders the whole run, so earlier batches can release their positions.
 pub(super) fn coalesce_null_structs(
     stream: SendableSequentialStream,
+    backpressure: &Backpressure,
     session: &VortexSession,
 ) -> SendableSequentialStream {
     let dtype = stream.dtype();
@@ -90,26 +103,33 @@ pub(super) fn coalesce_null_structs(
     }
     let dtype = dtype.clone();
     let session = session.clone();
+    let backpressure = backpressure.clone();
     let chunks = try_stream! {
-        let stream = stream.peekable();
-        pin_mut!(stream);
+        let mut stream = stream.fuse();
         let mut supported = None;
-        while let Some(item) = stream.next().await {
+        let mut lookahead = stream.next().await;
+        while let Some(item) = lookahead.take() {
             let mut chunk = item?;
             let mut len = chunk.array().len();
             if len < MAX_NULL_RUN_ROWS
                 && is_absent(&chunk)
                 && *supported.get_or_insert_with(|| supports_null_runs(chunk.array().dtype()))
             {
-                while len < MAX_NULL_RUN_ROWS
-                    && let Some(next) = stream.as_mut().next_if(|item| {
-                        item.as_ref().is_ok_and(|next| {
-                            next.array().len() <= MAX_NULL_RUN_ROWS - len && is_absent(next)
-                        })
-                    }).await
-                {
-                    chunk = next?;
-                    len += chunk.array().len();
+                while len < MAX_NULL_RUN_ROWS {
+                    // Only the last batch of the run stays live while we wait for more input.
+                    let _pending = backpressure.reserve_pending(chunk.array().nbytes());
+                    match stream.next().await {
+                        Some(Ok(next))
+                            if next.array().len() <= MAX_NULL_RUN_ROWS - len && is_absent(&next) =>
+                        {
+                            len += next.array().len();
+                            chunk = next;
+                        }
+                        other => {
+                            lookahead = other;
+                            break;
+                        }
+                    }
                 }
                 if len > chunk.array().len() {
                     let (id, array, _) = chunk.into_parts();
@@ -117,7 +137,13 @@ pub(super) fn coalesce_null_structs(
                     chunk = SequentialChunk::fully_defined(id, array);
                 }
             }
+            // The first batch outside the run remains buffered until the next poll.
+            let _pending = lookahead.as_ref().and_then(|item| item.as_ref().ok())
+                .map(|next| backpressure.reserve_pending(next.array().nbytes()));
             yield chunk;
+            if lookahead.is_none() {
+                lookahead = stream.next().await;
+            }
         }
     };
     SequentialStreamAdapter::new(dtype, chunks).sendable()
@@ -132,12 +158,14 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
+    use vortex_io::Backpressure;
     use vortex_mask::Mask;
 
     use super::MAX_NULL_RUN_ROWS;
@@ -159,7 +187,7 @@ mod tests {
             Ok(SequentialChunk::fully_defined(ptr.advance(), array.clone())),
         ];
         let input = SequentialStreamAdapter::new(array.dtype().clone(), stream::iter(chunks));
-        let actual = coalesce_null_structs(input.sendable(), &SESSION)
+        let actual = coalesce_null_structs(input.sendable(), &Backpressure::new(), &SESSION)
             .map_ok(|chunk| chunk.into_parts().2)
             .try_collect::<Vec<_>>()
             .await?;
@@ -167,6 +195,52 @@ mod tests {
             actual,
             [Definedness::new_true(2), masks, Definedness::new_true(2)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lookahead_counts_only_the_retained_batch() -> VortexResult<()> {
+        let batch = |len: i32, validity| {
+            let values = PrimitiveArray::from_iter(0..len).into_array();
+            StructArray::try_from_iter_with_validity([("value", values)], validity)
+                .map(IntoArray::into_array)
+        };
+        let first = batch(2, Validity::AllInvalid)?;
+        let second = batch(3, Validity::AllInvalid)?;
+        let visible = batch(4, Validity::AllValid)?;
+        let mut ptr = SequenceId::root();
+        let (tx, rx) = async_channel::unbounded();
+        let mut push = |array| {
+            let chunk = SequentialChunk::fully_defined(ptr.advance(), array);
+            assert!(tx.try_send(Ok(chunk)).is_ok());
+        };
+        let input = SequentialStreamAdapter::new(first.dtype().clone(), rx).sendable();
+        let budget = Backpressure::new();
+        let mut output =
+            coalesce_null_structs(input, &budget, &SESSION).map_ok(|chunk| chunk.array().len());
+
+        for array in [first, second] {
+            let bytes = array.nbytes();
+            assert!(bytes > 0);
+            push(array);
+            assert!(output.next().now_or_never().is_none());
+            assert_eq!(budget.pending_bytes(), bytes);
+        }
+
+        let bytes = visible.nbytes();
+        push(visible);
+        let merged = output
+            .try_next()
+            .now_or_never()
+            .expect("run ends at a visible batch")?;
+        assert_eq!(merged, Some(5));
+        assert_eq!(budget.pending_bytes(), bytes);
+        let next = output
+            .try_next()
+            .now_or_never()
+            .expect("visible batch is ready")?;
+        assert_eq!(next, Some(4));
+        assert_eq!(budget.pending_bytes(), 0);
         Ok(())
     }
 
@@ -182,7 +256,7 @@ mod tests {
         let chunk = SequentialChunk::fully_defined(SequenceId::root().advance(), batch.clone());
         let input = stream::iter([Ok(chunk)]).chain(stream::pending());
         let input = SequentialStreamAdapter::new(dtype, input).sendable();
-        let output = coalesce_null_structs(input, &SESSION)
+        let output = coalesce_null_structs(input, &Backpressure::new(), &SESSION)
             .try_next()
             .now_or_never()
             .expect("unsupported batches must pass through immediately")?
@@ -203,7 +277,7 @@ mod tests {
             batches.map(|batch| Ok(SequentialChunk::fully_defined(ptr.advance(), batch))),
         );
         let input = SequentialStreamAdapter::new(dtype, input.chain(stream::pending())).sendable();
-        let lengths = coalesce_null_structs(input, &SESSION)
+        let lengths = coalesce_null_structs(input, &Backpressure::new(), &SESSION)
             .map_ok(|chunk| chunk.array().len())
             .take(2)
             .try_collect::<Vec<_>>()
