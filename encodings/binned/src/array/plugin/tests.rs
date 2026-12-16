@@ -37,7 +37,7 @@ use vortex_pivco::Pivco;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
-use super::id_features;
+use super::PHYSICAL_IDS;
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
 use crate::BinnedMetadata;
@@ -212,6 +212,12 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
         let view = Binned::slice(array.as_view(), 9..end)?
             .vortex_expect("Binned slices without decoding")
             .optimize_ctx(&session)?;
+        let wire = Binned
+            .serialize(&view, &session)?
+            .vortex_expect("Binned wire");
+        let meta = BinnedMetadata::decode(wire.metadata.as_slice())?;
+        assert_eq!(meta.features, PHYSICAL_IDS);
+        assert_eq!(meta.trailing_ids as usize, end.next_multiple_of(8) - end);
         let restored = wire_round_trip(&view, &session)?;
         let decoded = restored.as_::<Binned>();
         let offsets = decoded.data().raw_lane_offsets().as_host().as_slice();
@@ -229,7 +235,37 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
 }
 
 #[test]
+fn float_wire_preserves_ieee_bits() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    // Exercise both a shared trailing-zero shift and a subnormal forcing a zero shift.
+    for tail in [0x7ff8_0000_0000_1200, 1] {
+        let values = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(tail),
+        ];
+        let input = PrimitiveArray::from_iter(values);
+        let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+        let restored = wire_round_trip(encoded.as_array(), &session)?;
+        let decoded = restored.execute::<PrimitiveArray>(&mut ctx)?;
+        for (actual, expected) in decoded.as_slice::<f64>().iter().zip(values) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn binned_metadata_golden() {
+    // A zero trailing count is omitted on the wire, so also pin the nonzero tag.
+    let padded = BinnedMetadata {
+        trailing_ids: 1,
+        ..Default::default()
+    };
+    assert_eq!(padded.encode_to_vec(), [0x48, 1]);
     check_metadata(
         "binned.metadata",
         &BinnedMetadata {
@@ -261,25 +297,9 @@ fn sliced_wire_round_trip() -> VortexResult<()> {
             let slice = Binned::slice(array.as_view(), range.clone())?
                 .unwrap()
                 .optimize_ctx(&session)?;
-            let wire = Binned.serialize(&slice, &session)?.unwrap();
-            let buffers: Vec<_> = wire
-                .buffers
-                .iter()
-                .cloned()
-                .map(BufferHandle::new_host)
-                .collect();
-            assert!(buffers[1].len() < array.data().raw_bits().len());
-            let rebuilt = Binned.deserialize(
-                ArrayDeserialization::new(
-                    wire.serialized_id,
-                    slice.dtype(),
-                    slice.len(),
-                    &wire.metadata,
-                    &buffers,
-                    &wire.children,
-                ),
-                &session,
-            )?;
+            let rebuilt = wire_round_trip(&slice, &session)?;
+            let trimmed = rebuilt.as_::<Binned>();
+            assert!(trimmed.data().raw_bits().len() < array.data().raw_bits().len());
             assert_arrays_eq!(rebuilt, input.as_array().slice(range)?, &mut ctx);
         }
     }
@@ -355,6 +375,19 @@ fn deserialize_validates_block_geometry_before_reading_children() {
     let empty = BufferHandle::new_host(ByteBuffer::empty());
     let buffers = [empty.clone(), empty];
     let cases = [
+        // Unknown features and unmarked extra IDs cannot be safely ignored.
+        BinnedMetadata {
+            block_size: 16,
+            pow2_table: true,
+            features: 2,
+            ..Default::default()
+        },
+        BinnedMetadata {
+            block_size: 16,
+            pow2_table: true,
+            trailing_ids: 1,
+            ..Default::default()
+        },
         // Block size above MAX_BYTE_BLOCK_SIZE.
         BinnedMetadata {
             offset: 0,
@@ -377,7 +410,7 @@ fn deserialize_validates_block_geometry_before_reading_children() {
             has_validity: false,
             pow2_table: false,
             trailing_ids: 16,
-            features: id_features(0, 16),
+            features: PHYSICAL_IDS,
         },
         // offset >= block_size.
         BinnedMetadata {
@@ -389,22 +422,18 @@ fn deserialize_validates_block_geometry_before_reading_children() {
             has_validity: false,
             pow2_table: false,
             trailing_ids: 0,
-            features: id_features(16, 0),
+            features: PHYSICAL_IDS,
         },
     ];
     for meta in cases {
         let bytes = meta.encode_to_vec();
         let res = Binned.deserialize(
-            ArrayDeserialization::new(
-                Binned.id(),
-                &dtype,
-                1,
-                &bytes,
-                &buffers,
-                &PanicChildren,
-            ),
+            ArrayDeserialization::new(Binned.id(), &dtype, 1, &bytes, &buffers, &PanicChildren),
             &session,
         );
-        assert!(res.is_err(), "expected invalid metadata to be rejected: {meta:?}");
+        assert!(
+            res.is_err(),
+            "expected invalid metadata to be rejected: {meta:?}"
+        );
     }
 }

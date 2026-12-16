@@ -66,9 +66,10 @@ pub struct BinnedMetadata {
     pub trailing_ids: u32,
 }
 
-// Older readers assume one ID per logical row. Make them reject padded views.
+// The ID child includes rows outside the logical slice to complete the edge blocks.
+const PHYSICAL_IDS: u64 = 1;
+
 fn id_features(offset: u32, trailing_ids: u32) -> u64 {
-    const PHYSICAL_IDS: u64 = 1;
     if offset == 0 && trailing_ids == 0 {
         0
     } else {
@@ -183,7 +184,8 @@ impl ArrayPlugin for Binned {
             let max_ebits = if buffers[1].is_empty() {
                 0
             } else {
-                (dtype.as_ptype().bit_width() as u8).saturating_sub(1)
+                // The leading one is implicit and signed inputs are nonnegative.
+                dtype.as_ptype().bit_width() as u8 - 1 - u8::from(dtype.is_signed_int())
             };
             BinnedData::try_new_pow2(
                 meta.offset as usize,
