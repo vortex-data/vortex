@@ -783,11 +783,15 @@ impl PivcoData {
 
     /// Evaluates `pred` over the array's `len` bytes by walking only each block's tree spine,
     /// returning `None` when the tree cannot answer it (an ordering predicate on a Huffman tree).
-    pub(crate) fn evaluate_predicate(
+    pub fn evaluate_predicate(
         &self,
         len: usize,
         pred: BytePredicate,
     ) -> VortexResult<Option<BitBuffer>> {
+        vortex_ensure!(
+            len <= self.encoded_len().saturating_sub(self.offset),
+            "Pivco predicate length exceeds the encoded rows"
+        );
         let ordering = !matches!(pred, BytePredicate::Eq(_) | BytePredicate::NotEq(_));
         if ordering && !self.tree.is_order_preserving() {
             return Ok(None);
