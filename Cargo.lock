@@ -12371,9 +12371,11 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-hegel",
+ "vortex-json",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+ "vortex-tensor",
 ]
 
 [[package]]
