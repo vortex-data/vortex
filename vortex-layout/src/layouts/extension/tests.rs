@@ -169,7 +169,11 @@ async fn test_storage_reads_use_field_layouts() -> VortexResult<()> {
     assert_eq!(splits.into_sorted_deduped(), [2, 4]);
 
     let mut splits = RowSplits::new_capacity(2);
-    reader.register_splits(&[FieldMask::All], &SplitRange::try_new(10, 1..3)?, &mut splits)?;
+    reader.register_splits(
+        &[FieldMask::All],
+        &SplitRange::try_new(10, 1..3)?,
+        &mut splits,
+    )?;
     assert_eq!(splits.into_sorted_deduped(), [12, 13]);
     assert_eq!(source.requests(), 0);
 

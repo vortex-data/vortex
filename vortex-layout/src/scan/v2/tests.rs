@@ -964,7 +964,14 @@ async fn nested_struct_projection_reads_only_used_fields(
         .chain(validity_paths.iter().map(String::as_str))
         .collect();
 
-    assert_projection_reads(table().as_ref(), input, projection, executor, expected_paths).await
+    assert_projection_reads(
+        table().as_ref(),
+        input,
+        projection,
+        executor,
+        expected_paths,
+    )
+    .await
 }
 
 #[rstest]

@@ -204,7 +204,9 @@ impl LayoutReader for ExtensionReader {
     }
 
     fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
-        self.can_prune_with(expr, &|storage_expr| self.storage.can_prune_file(storage_expr))
+        self.can_prune_with(expr, &|storage_expr| {
+            self.storage.can_prune_file(storage_expr)
+        })
     }
 
     fn split_pruning_evaluation(
