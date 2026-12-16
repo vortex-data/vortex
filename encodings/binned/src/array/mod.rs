@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#![expect(clippy::cast_possible_truncation)]
+
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
@@ -37,6 +39,10 @@ use vortex_pivco::Pivco;
 use vortex_session::registry::CachedId;
 
 use crate::decompress::decode_binned;
+
+mod plugin;
+
+pub use plugin::BinnedMetadata;
 
 #[cfg(test)]
 mod tests;

@@ -16,13 +16,22 @@ pub use array::Binned;
 pub use array::BinnedArray;
 pub use array::BinnedArraySlotsExt;
 pub use array::BinnedData;
+pub use array::BinnedMetadata;
 pub use array::BinnedSlots;
 pub use array::binned_id;
 pub use binned::DEFAULT_BLOCK_SIZE as DEFAULT_BINNED_BLOCK_SIZE;
+use vortex_array::session::SessionRegisterExt as _;
+
+/// Registers the `vortex.binned` encoding plugin.
+/// Register the Pivco child encoding separately with `vortex_pivco::initialize`.
+pub fn initialize(session: &vortex_session::VortexSession) {
+    session.register_array(Binned, Binned);
+}
 
 #[cfg(test)]
 fn test_session() -> vortex_session::VortexSession {
     let session = vortex_session::VortexSession::empty();
     vortex_pivco::initialize(&session);
+    initialize(&session);
     session
 }
