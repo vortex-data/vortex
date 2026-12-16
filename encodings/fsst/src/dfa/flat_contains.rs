@@ -127,17 +127,13 @@ impl FlatContainsDfa {
 
     pub(crate) fn matches(&self, codes: &[u8]) -> bool {
         let mut state = 0u8;
-        let mut pos = 0;
-        while pos < codes.len() {
-            let code = codes[pos];
-            pos += 1;
+        let mut codes = codes.iter();
+        while let Some(&code) = codes.next() {
             let next = self.transitions[usize::from(state) * 256 + usize::from(code)];
             if next == self.sentinel {
-                if pos >= codes.len() {
+                let Some(&b) = codes.next() else {
                     return false;
-                }
-                let b = codes[pos];
-                pos += 1;
+                };
                 state = self.escape_transitions[usize::from(state) * 256 + usize::from(b)];
             } else {
                 state = next;

@@ -74,21 +74,21 @@ independent plugin projects state their own policy.
 
 ### `unstable`
 
-`UNSTABLE` is a draft edition that never freezes. It holds formats whose contracts are still
+`UNSTABLE` is a rolling edition that never freezes. It holds formats whose contracts are still
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
-- `array`: `vortex.fixed_size_binary`
+- `array`: `vortex.binned`, `vortex.patched.bool`, `vortex.patched.float`, `vortex.patched.integer`, `vortex.pivco`
+- `layout`: `vortex.variant`, `vortex.zoned.v2`
 - `dtype`: `vortex.duration`, `vortex.enum`
 
-### `preview2026.08.0`
+### `preview`
 
-- `array`: `fastlanes.delta`
+`PREVIEW` is a rolling edition that never freezes. It holds formats with settled wire contracts
+for broader testing before they enter a dated `core` edition.
+
+- `array`: `fastlanes.delta`, `vortex.decimal_byte_parts.v2`, `vortex.fixed_size_binary`, `vortex.widen`
 - `aggregate`: `vortex.uncompressed_size_in_bytes`
-
-### `preview2026.11.0`
-
-- `array`: `vortex.decimal_byte_parts.v2`, `vortex.widen`
 
 ### `tensor2026.04.0`
 
@@ -120,7 +120,7 @@ four kinds of component:
 | ------------------- | -------------------------------------------------------------------------------------- |
 | Arrays              | Check the serializer's returned wire ID and every serialized child recursively.        |
 | Layouts             | Check every serialized layout ID. The writing strategy must use permitted layouts.     |
-| Extension dtypes    | Check all extension dtypes in the schema, including nested ones, before writing bytes. |
+| Dtypes              | Check extension dtypes and edition-gated built-in dtypes in the schema, including nested dtypes, before writing bytes. |
 | Aggregate functions | Check every function stored in a zone map against the edition and its format contract. |
 
 A forbidden zone-map aggregate causes the write to fail. Silently omitting it would change which
@@ -153,7 +153,7 @@ ID and a later edition.
 
 ## Freezing an edition
 
-A draft edition other than `UNSTABLE` can freeze when its origin publishes the code that first
+A dated draft edition can freeze when its origin publishes the code that first
 supports all its members. For `core`, this is a Vortex Rust crate release. Independent plugins use
 their own versions.
 
@@ -189,5 +189,5 @@ family.
 
 CI's `check-editions` command rejects changes to frozen records, including renames, unfreezing, and
 deletion, so changes to permitted wire formats require a later edition. The command also rejects a
-new edition that does not follow its family's chronology. Draft records, including `UNSTABLE`, can
-change or be deleted.
+new dated edition that does not follow its family's chronology. Draft records, including
+`preview` and `unstable`, can change or be deleted.

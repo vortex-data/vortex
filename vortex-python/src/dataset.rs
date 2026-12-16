@@ -60,6 +60,7 @@ use crate::arrays::PyArrayRef;
 use crate::arrow::IntoPyArrow;
 use crate::arrow::ToPyArrow;
 use crate::current_runtime;
+use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
 use crate::file::row_indices;
@@ -544,6 +545,13 @@ fn take_rows(
 impl PyVortexDataset {
     fn schema(self_: PyRef<Self>) -> PyResult<Py<PyAny>> {
         Arc::clone(&self_.schema).to_pyarrow(self_.py())
+    }
+
+    /// The Vortex row type, including enum variants that are absent from the Arrow schema.
+    #[getter]
+    #[pyo3(name = "dtype")]
+    fn dtype_(self_: PyRef<Self>) -> PyResult<Bound<PyDType>> {
+        PyDType::init(self_.py(), self_.dtype().clone())
     }
 
     /// The default read concurrency of the dataset, or `None` for the automatic default.

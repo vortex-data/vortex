@@ -17,8 +17,8 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use super::ExtDType;
-use super::ExtDTypePlugin;
 use super::ExtId;
+use super::ExtPlugin;
 use super::ExtVTable;
 use super::ForeignExtDType;
 use crate::ArrayDeserialization;

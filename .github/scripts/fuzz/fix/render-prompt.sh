@@ -3,8 +3,11 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -e
 
+SANITIZER=none
+[[ "$TARGET" != file_corruption* ]] || SANITIZER=address
+
 prompt=$(< "$(dirname "$0")/prompt.md")
-names="ISSUE_NUMBER TARGET CRASH_FILE_PATH RSS_LIMIT_MB REPRO_SUMMARY WORK_DIR"
+names="ISSUE_NUMBER TARGET CRASH_FILE_PATH RSS_LIMIT_MB REPRO_SUMMARY WORK_DIR SANITIZER"
 for name in $names; do
   prompt=${prompt//"\${$name}"/${!name}}
 done

@@ -47,7 +47,7 @@
 //!   ZonedReader (zone-map pruning, skips whole chunks)
 //!     └── CudaFlatReader (per chunk)
 //!           └── try_gpu_dispatch
-//!                 └── FilterExecutor (CUB DeviceSelect on full output)
+//!                 └── FilterExecutor (packed-mask filter on full output)
 //! ```
 
 use tracing::trace;
@@ -160,10 +160,13 @@ mod tests {
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::extension::ExtensionArrayExt;
     use vortex::array::assert_arrays_eq;
+    use vortex::array::patches::Patches;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
     use vortex::dtype::NativePType;
     use vortex::dtype::Nullability;
+    use vortex::encodings::alp::ALP;
+    use vortex::encodings::alp::Exponents;
     use vortex::encodings::fastlanes::BitPacked;
     use vortex::encodings::fastlanes::FoR;
     use vortex::error::VortexExpect;
@@ -176,6 +179,7 @@ mod tests {
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
+    use super::try_gpu_dispatch;
     use crate::CanonicalCudaExt;
     use crate::executor::CudaArrayExt;
     use crate::session::CudaSession;
@@ -195,41 +199,11 @@ mod tests {
             .into_array()
     }
 
-    /// FoR(BitPacked) u32 — entire tree compiles into a single fused plan.
-    #[crate::test]
-    async fn test_fused() -> VortexResult<()> {
-        let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut ctx =
-            CudaSession::create_execution_ctx(&crate::cuda_session()).vortex_expect("ctx");
-        let values: Vec<u32> = (0..2048).map(|i| (i % 128) as u32).collect();
-        let bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(values), NonNullable).into_array(),
-            7,
-            &mut cpu_ctx,
-        )
-        .vortex_expect("bp");
-        let arr = FoR::try_new(bp.into_array(), 1000u32.into()).vortex_expect("for");
-
-        let gpu = arr
-            .clone()
-            .into_array()
-            .execute_cuda(&mut ctx)
-            .await?
-            .into_host(ctx.execution_ctx())
-            .await?
-            .into_array();
-        assert_arrays_eq!(arr, gpu, &mut cpu_ctx);
-        Ok(())
-    }
-
     /// ALP(FoR(BP)) f32 — fully fused, output is f32 but kernel runs as u32.
     /// Exercises the unsigned type reinterpretation in CudaDispatchPlan::execute.
     #[crate::test]
     async fn test_fused_f32() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
-        use vortex::encodings::alp::ALP;
-        use vortex::encodings::alp::Exponents;
-
         let mut ctx =
             CudaSession::create_execution_ctx(&crate::cuda_session()).vortex_expect("ctx");
         let encoded: Vec<i32> = (0i32..2048).map(|i| i % 500).collect();
@@ -259,43 +233,38 @@ mod tests {
         Ok(())
     }
 
-    /// ALP with patches retains exception values through automatic GPU dispatch.
     #[crate::test]
-    async fn test_alp_patches_auto_dispatch() -> VortexResult<()> {
-        let mut cpu_ctx = SESSION.create_execution_ctx();
-        use vortex::array::patches::Patches;
-        use vortex::array::validity::Validity::NonNullable as NN;
-        use vortex::buffer::buffer;
-        use vortex::encodings::alp::ALP;
-        use vortex::encodings::alp::Exponents;
-
-        let mut ctx =
-            CudaSession::create_execution_ctx(&crate::cuda_session()).vortex_expect("ctx");
-        let encoded = PrimitiveArray::new(
-            Buffer::from((0i32..2048).map(|i| i % 500).collect::<Vec<_>>()),
-            NonNullable,
-        )
-        .into_array();
+    async fn test_alp_patches_without_chunk_offsets_fall_back_to_cpu() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let encoded = PrimitiveArray::from_iter((0i32..2048).map(|i| i % 500)).into_array();
         let patches = Patches::new(
-            2048,
+            encoded.len(),
             0,
-            PrimitiveArray::new(buffer![0u32, 1024u32], NN).into_array(),
-            PrimitiveArray::new(buffer![99.9f32, 88.8f32], NN).into_array(),
+            PrimitiveArray::from_iter([0u32, 1024]).into_array(),
+            PrimitiveArray::from_iter([99.9f32, 88.8]).into_array(),
             None,
             ctx.execution_ctx(),
-        )
-        .unwrap();
-        let arr = ALP::try_new(encoded, Exponents { e: 0, f: 2 }, Some(patches))?;
+        )?;
+        let array = ALP::try_new(encoded, Exponents { e: 0, f: 2 }, Some(patches))?.into_array();
 
-        let gpu = arr
-            .clone()
-            .into_array()
-            .execute_cuda(&mut ctx)
-            .await?
-            .into_host(ctx.execution_ctx())
-            .await?
-            .into_array();
-        assert_arrays_eq!(arr, gpu, &mut cpu_ctx);
+        let error = try_gpu_dispatch(&array, &mut ctx)
+            .await
+            .expect_err("GPU patch materialization requires chunk offsets");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot load CUDA patches without chunk_offsets"),
+            "{error}"
+        );
+
+        let actual = array.execute_cuda(&mut ctx).await?.into_array();
+        assert!(actual.is_host(), "expected CPU fallback");
+        let expected = PrimitiveArray::from_iter((0u16..2048).map(|i| match i {
+            0 => 99.9,
+            1024 => 88.8,
+            _ => f32::from(i % 500) * 100.0,
+        }));
+        assert_arrays_eq!(actual, expected, ctx.execution_ctx());
         Ok(())
     }
 
@@ -365,7 +334,7 @@ mod tests {
         Ok(())
     }
 
-    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then CUB filters the result.
+    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then the mask filters the result.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();

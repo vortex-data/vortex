@@ -25,6 +25,7 @@ use vortex_array::arrays::Decimal;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
@@ -404,6 +405,20 @@ impl ScalarFnVTable for Between {
         between_canonical(&arr, &lower, &upper, options, ctx)
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let value = args.get(0)?;
+        if value.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+        let lower = args.get(1)?;
+        let upper = args.get(2)?;
+        args.execute_inputs(vec![value, lower, upper])
+    }
+
     fn execute_step(
         &self,
         options: &Self::Options,
@@ -451,6 +466,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::get_item;
     use vortex_expr::lit;
@@ -459,6 +475,7 @@ mod tests {
 
     use super::*;
     use crate::expr::between;
+    use crate::expr::case_when_no_else;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -704,6 +721,21 @@ mod tests {
         // Row 0 stays false because the upper bound falsifies it on its own.
         assert_eq!(result.opt_bool_vec(ctx), [Some(false), None]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn null_skips_bounds() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let data = BoolArray::from_iter([false, false]).into_array();
+        // Every row of the value is null, but only execution shows it.
+        let value = case_when_no_else(root(), lit(1i32));
+        let lower = cast(value.clone(), PType::I32.into());
+        let lazy = data.apply(&between(value, lower, lit(5i32), NON_STRICT))?;
+
+        let null = Scalar::null(Bool(Nullability::Nullable));
+        assert_eq!(lazy.execute_scalar(0, ctx)?, null);
+        assert_arrays_eq!(lazy, ConstantArray::new(null, 2), ctx);
         Ok(())
     }
 

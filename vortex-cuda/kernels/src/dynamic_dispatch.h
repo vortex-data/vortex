@@ -175,7 +175,7 @@ struct SourceOp {
 /// produces. Most ops preserve the input type (FOR, ZIGZAG), but some
 /// change it:
 ///   - ALP: encoded int → float (e.g. i32 → f32, i64 → f64)
-///   - DICT: codes type → values type (e.g. u8 → u32)
+///   - DICT, DICT_BOUNDED: codes type → values type (e.g. u8 → u32)
 ///   - CAST: current type → requested output type
 ///   - EXTEND: narrow integer → wider integer of the same signedness
 ///   - ALPRD: right bits → float bits of the same width
@@ -202,6 +202,7 @@ union ScalarParams {
     /// element type.
     struct DictParams {
         uint32_t values_smem_byte_offset; // byte offset to decoded dict values in smem
+        uint32_t values_len;
     } dict;
 
     /// ALP-RD decode: OR in the left bits from the dictionary entry of each row's code.
@@ -230,7 +231,7 @@ union ScalarParams {
 };
 
 struct ScalarOp {
-    enum ScalarOpCode { FOR, ZIGZAG, ALP, DICT, CAST, EXTEND, ALPRD, DELTA } op_code;
+    enum ScalarOpCode { FOR, ZIGZAG, ALP, DICT_BOUNDED, DICT, CAST, EXTEND, ALPRD, DELTA } op_code;
     /// The PType this op produces. For type-preserving ops (FOR, ZIGZAG) this
     /// equals the input PType. For type-changing ops (ALP, DICT, CAST, EXTEND) this is
     /// the new output PType.
