@@ -2565,6 +2565,7 @@ name = "vortex-data"
 source = { editable = "vortex-python" }
 dependencies = [
     { name = "pyarrow" },
+    { name = "substrait" },
     { name = "typing-extensions" },
 ]
 
@@ -2610,7 +2611,6 @@ dev = [
     { name = "pytest-codspeed" },
     { name = "pytest-xdist" },
     { name = "ray" },
-    { name = "substrait" },
 ]
 
 [package.metadata]
@@ -2622,6 +2622,7 @@ requires-dist = [
     { name = "polars", marker = "extra == 'polars'", specifier = ">=1.32.0" },
     { name = "pyarrow", specifier = ">=25.0.0" },
     { name = "ray", marker = "extra == 'ray'", specifier = ">=2.48" },
+    { name = "substrait", specifier = ">=0.23.0,<0.29.0" },
     { name = "typing-extensions", specifier = ">=4.5.0" },
     { name = "vortex-data-cuda", marker = "extra == 'cuda'", directory = "vortex-python-cuda" },
 ]
@@ -2644,7 +2645,6 @@ dev = [
     { name = "pytest-codspeed", specifier = ">=5.0.3" },
     { name = "pytest-xdist", specifier = ">=3.5.0" },
     { name = "ray", specifier = ">=2.48" },
-    { name = "substrait", specifier = ">=0.23.0,<0.29.0" },
 ]
 
 [[package]]

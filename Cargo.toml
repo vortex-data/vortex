@@ -31,7 +31,6 @@ members = [
     "vortex",
     "vortex-bench",
     "vortex-datafusion",
-    "vortex-substrait",
     "vortex-duckdb",
     "vortex-cuda",
     "vortex-cuda/driver",
@@ -268,8 +267,6 @@ smallvec = "1.15.2"
 smol = "2.0.2"
 spatialbench = "0.2"
 static_assertions = "1.1"
-# PyArrow uses the URI-based extension declarations that newer Substrait schemas removed.
-substrait = "0.59.1"
 syn = { version = "3.0.4", features = ["full"] }
 sysinfo = "0.38.0"
 tabled = { version = "0.21.0", default-features = false }
@@ -350,7 +347,6 @@ vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-feat
 vortex-session = { version = "0.1.0", path = "./vortex-session", default-features = false }
 vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
 vortex-spatial = { version = "0.1.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
-vortex-substrait = { version = "0.1.0", path = "./vortex-substrait", default-features = false }
 vortex-temporal = { version = "0.1.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
 vortex-tensor = { version = "0.1.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
 vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
