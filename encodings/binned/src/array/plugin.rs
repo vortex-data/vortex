@@ -233,7 +233,8 @@ fn wire_buffers(data: &BinnedData) -> VortexResult<Vec<ByteBuffer>> {
     let offsets = if start == 0 {
         offsets
     } else {
-        let mut rebased = ByteBufferMut::with_capacity_aligned(offsets.len(), Alignment::of::<u32>());
+        let mut rebased =
+            ByteBufferMut::with_capacity_aligned(offsets.len(), Alignment::of::<u32>());
         for &entry in entries {
             let offset = u32::from_le_bytes(entry)
                 .checked_sub(first)
