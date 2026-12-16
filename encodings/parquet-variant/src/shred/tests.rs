@@ -27,6 +27,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
@@ -365,6 +366,11 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
     .into_array()
     .execute::<VariantArray>(&mut ctx)?
     .into_array();
+    let target = SESSION.arrow().to_arrow_field("v", input.dtype())?;
+    let exported = input.clone().execute_arrow(Some(&target), &mut ctx)?;
+    let restored = SESSION.arrow().from_arrow_array(exported, &target)?;
+    assert_arrays_eq!(restored, raw, &mut ctx);
+
     let kind = typed_field(&input, "kind")?;
     let result = shred_into(input, object(&[("kind", utf8())]))?;
     assert_eq!(shredded_names(result.clone())?, ["kind"]);
@@ -375,6 +381,64 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
         &mut ctx
     );
     assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn nested_chunks_share_field_ids_across_siblings() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parse = |s: &str| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([s]));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())
+    };
+    // Both children share the original dictionary [event, other, z]. Each
+    // chunk folds a different key back into its residual object.
+    let original = parse(r#"{"event":1,"other":1,"z":1}"#)?;
+    let metadata = original.as_::<ParquetVariant>().metadata().clone();
+    let empty = parse("{}")?;
+    let residual = original;
+    let nested = |name: &str| -> VortexResult<ArrayRef> {
+        let input = parse(&format!(r#"{{"event":1,"other":1,"z":1,"{name}":"x"}}"#))?;
+        let typed = shred(
+            input,
+            &object(&[(name, utf8())]),
+            &mut SESSION.create_execution_ctx(),
+        )?;
+        ParquetVariant::try_new(
+            residual.validity()?,
+            metadata.clone(),
+            residual.as_::<ParquetVariant>().value().cloned(),
+            typed.as_::<ParquetVariant>().typed_value().cloned(),
+        )
+        .map(IntoArray::into_array)
+    };
+    let fields = StructArray::try_from_iter([
+        (
+            "event",
+            ChunkedArray::from_iter([nested("a")?, nested("b")?]),
+        ),
+        (
+            "other",
+            ChunkedArray::from_iter([nested("c")?, nested("d")?]),
+        ),
+    ])?;
+    let core = ParquetVariant::try_new(
+        empty.validity()?,
+        metadata,
+        empty.as_::<ParquetVariant>().value().cloned(),
+        None,
+    )?
+    .into_array();
+    let core = ChunkedArray::from_iter([core.clone(), core]).into_array();
+    let input = VariantArray::try_new(core, Some(fields.into_array()))?.into_array();
+    let plain = shred_into(input.clone(), input.dtype().clone())?;
+    let expected: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"event":{"a":"x","event":1,"other":1,"z":1},"other":{"c":"x","event":1,"other":1,"z":1}}"#,
+        r#"{"event":{"b":"x","event":1,"other":1,"z":1},"other":{"d":"x","event":1,"other":1,"z":1}}"#,
+    ]));
+    let expected =
+        ParquetVariant::from_arrow_variant(&json_to_variant(&expected)?, &SESSION.arrow())?;
+    assert_arrays_eq!(plain, expected, &mut ctx);
     Ok(())
 }
 

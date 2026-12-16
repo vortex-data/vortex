@@ -459,11 +459,23 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
 
 pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     shredded: ArrayRef,
-    mode: PrepareMode,
+    mode: PrepareMode<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if shredded.dtype().is_list() {
         let list_array = shredded_list(shredded, ctx)?;
+        let owner;
+        let mode = if let PrepareMode::Nested(metadata) = mode {
+            owner = element_metadata(
+                metadata,
+                list_array.offsets(),
+                list_array.elements().len(),
+                ctx,
+            )?;
+            PrepareMode::Nested(&owner)
+        } else {
+            mode
+        };
         let elements =
             parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
         return Ok(ListArray::try_new(
@@ -516,7 +528,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
 /// A nested Variant with no shredded tree gives a shell with only a `value` column.
 fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
-    mode: PrepareMode,
+    mode: PrepareMode<'_>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if logical_field.dtype().is_variant() {

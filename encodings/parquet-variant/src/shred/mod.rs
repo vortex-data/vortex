@@ -27,6 +27,8 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+pub(crate) use metadata::has_nested_variant;
+pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
 use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;

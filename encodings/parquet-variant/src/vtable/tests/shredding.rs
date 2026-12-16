@@ -600,7 +600,16 @@ async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<(
     )
     .await?;
     assert!(!plain.footer().layout().is::<VariantLayoutEncoding>());
-    assert_variant_rows(&plain, &raw).await
+    assert_variant_rows(&plain, &raw).await?;
+
+    let root = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(FixedShredding::new(input.dtype().clone()))),
+    )
+    .await?;
+    assert!(!root.footer().layout().is::<VariantLayoutEncoding>());
+    assert_variant_rows(&root, &raw).await
 }
 
 #[tokio::test]
