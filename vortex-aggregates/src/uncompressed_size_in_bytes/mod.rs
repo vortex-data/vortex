@@ -77,6 +77,16 @@ fn uncompressed_size_in_bytes_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> V
             .map_err(|e| e.with_context("Failed to convert uncompressed size stat to u64"));
     }
 
+    // A lazy cast may fail on a value hidden by a null struct. The width
+    // and row count already determine the size of a non-nullable primitive.
+    if let DType::Primitive(ptype, NonNullable) = array.dtype() {
+        let size = checked_len_mul(array.len(), ptype.byte_width(), "primitive")?;
+        array
+            .statistics()
+            .set(Stat::UncompressedSizeInBytes, Precision::Exact(size.into()));
+        return Ok(size);
+    }
+
     // The accumulator caches the size on `array` through the stat slot.
     let mut acc =
         Accumulator::try_new(UncompressedSizeInBytes, EmptyOptions, array.dtype().clone())?;

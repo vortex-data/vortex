@@ -51,6 +51,7 @@ use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
 use vortex_array::builders::dict::dict_encode;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
@@ -1755,6 +1756,26 @@ fn fsl_of_union_skips_constant_detection() -> VortexResult<()> {
     let compressed = compressor().compress(&input, &mut ctx)?;
     assert!(compressed.is::<FixedSizeList>());
     assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = buffer![7i32, -1, 7, -2, 7, -3]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let structs = StructArray::try_new(
+        ["a"].into(),
+        vec![values],
+        6,
+        Validity::from_iter([true, false, true, false, true, false]),
+    )?;
+    let input = FixedSizeListArray::try_new(structs.into_array(), 2, Validity::NonNullable, 3)?
+        .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
     Ok(())
 }
 
