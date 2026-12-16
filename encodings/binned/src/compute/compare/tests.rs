@@ -27,6 +27,7 @@ use vortex_pivco::ByteOptions;
 use vortex_pivco::Pivco;
 
 use crate::Binned;
+use crate::BinnedArraySlotsExt;
 use crate::BinnedData;
 use crate::test_session;
 
@@ -77,6 +78,56 @@ fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn compare_after_narrowing_to_the_output_type() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let opts = ByteOptions::op_pha().with_block_size(4);
+    let empty = BufferHandle::new_host(ByteBuffer::empty());
+    // The decoded u8 value is 0, even though the ordered bin starts at 256.
+    let data = BinnedData::try_new(
+        0,
+        4,
+        0,
+        Arc::from([256u64]),
+        Arc::from([0u8]),
+        empty.clone(),
+        empty,
+    )?;
+    let ids = PrimitiveArray::from_iter([0u8; 4]);
+    let input = Binned::try_new(
+        ids.dtype().clone(),
+        ids.len(),
+        data,
+        Pivco::encode_with_options(ids.as_view(), opts, &mut ctx)?.into_array(),
+        Validity::NonNullable,
+    )?;
+    let rhs = ConstantArray::new(Scalar::from(0u8), 4).into_array();
+    let result = Binned::compare(input.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?;
+    assert!(result.is_none());
+    let lhs = input.into_array();
+    let actual = lhs.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+    let expected = ConstantArray::new(Scalar::from(true), 4).into_array();
+    assert_arrays_eq!(actual, expected, &mut ctx);
+
+    // A signed Pow2 array constructed with the high bit set decodes to negative values.
+    let values = PrimitiveArray::from_iter([128u8, 129, 254, 255]);
+    let encoded = Binned::encode_pow2_with_options(values.as_view(), opts, &mut ctx)?;
+    let signed = Binned::try_new(
+        DType::Primitive(PType::I8, Nullability::NonNullable),
+        values.len(),
+        encoded.data().clone(),
+        encoded.bin_ids().clone(),
+        Validity::NonNullable,
+    )?;
+    let rhs = ConstantArray::new(Scalar::from(0i8), 4).into_array();
+    let result = Binned::compare(signed.as_view(), &rhs, CompareOperator::Lt, &mut ctx)?;
+    assert!(result.is_none());
+    let lhs = signed.into_array();
+    let actual = lhs.compare(rhs, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
     Ok(())
 }
 
@@ -150,10 +201,9 @@ fn overlapping_bins_fall_back_and_match_decoded_values() -> VortexResult<()> {
             let actual = array
                 .as_array()
                 .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
-            let expected =
-                decoded
-                    .as_array()
-                    .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
+            let expected = decoded
+                .as_array()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?;
             assert_arrays_eq!(actual, expected, &mut ctx);
         }
     }

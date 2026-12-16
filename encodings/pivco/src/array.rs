@@ -788,6 +788,10 @@ impl PivcoData {
         len: usize,
         pred: BytePredicate,
     ) -> VortexResult<Option<BitBuffer>> {
+        vortex_ensure!(
+            len <= self.encoded_len().saturating_sub(self.offset),
+            "Pivco predicate length exceeds the encoded rows"
+        );
         let ordering = !matches!(pred, BytePredicate::Eq(_) | BytePredicate::NotEq(_));
         if ordering && !self.tree.is_order_preserving() {
             return Ok(None);

@@ -4,6 +4,7 @@
 use std::sync::LazyLock;
 
 use pivco::ByteOptions;
+use pivco::BytePredicate;
 use pivco::FormatFeatures;
 use prost::Message as _;
 use rand::RngExt;
@@ -330,6 +331,18 @@ fn pushdowns_execute_without_fallback() -> VortexResult<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn predicate_length_excludes_the_sliced_prefix() -> VortexResult<()> {
+    let input = primitive(&skewed_bytes(16, 5), None);
+    let encoded = encode(&input, ByteOptions::pha().with_block_size(16));
+    let sliced = slice_reduce(encoded.as_array(), 5..16)?;
+    let data = sliced.as_::<Pivco>().data();
+    let result = data.evaluate_predicate(12, BytePredicate::Eq(0));
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("predicate length"));
     Ok(())
 }
 

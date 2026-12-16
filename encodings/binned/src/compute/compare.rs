@@ -39,19 +39,19 @@ impl CompareKernel for Binned {
         use CompareOperator::NotEq;
 
         let data = lhs.data();
-        let child = lhs.bin_ids().optimize_ctx(ctx)?;
-        let Some(ids) = data.aligned_pivco(&child) else {
-            return Ok(None);
-        };
         let Some(constant) = rhs.as_constant() else {
             return Ok(None);
         };
         if !data.is_on_host()
             || constant.is_null()
-            || rhs.dtype().as_ptype() != lhs.dtype().as_ptype()
+            || !rhs.dtype().eq_ignore_nullability(lhs.dtype())
         {
             return Ok(None);
         }
+        let child = lhs.bin_ids().optimize_ctx(ctx)?;
+        let Some(ids) = data.aligned_pivco(&child) else {
+            return Ok(None);
+        };
         let Some(target) = ordered_constant(data, constant) else {
             return Ok(None);
         };
@@ -69,17 +69,18 @@ impl CompareKernel for Binned {
             Ok(Some(BoolArray::new(bits, validity).into_array()))
         };
         // Compute Eq, Lt or Lte, then complement for NotEq, Gte or Gt.
+        let ptype = lhs.dtype().as_ptype();
         let lowers = &data.lowers()[..data.bin_count()];
         let equal = matches!(operator, Eq | NotEq);
         let inclusive = matches!(operator, Lte | Gt);
         let Ok(target) = u64::try_from(target) else {
-            if !can_compare_canonically(data, None, 0, false) {
+            if !can_compare_canonically(data, ptype, None, 0, false) {
                 return Ok(None);
             }
             return finish(BitBuffer::new_unset(len));
         };
         let bin = lowers.partition_point(|&lo| lo <= target).checked_sub(1);
-        if !can_compare_canonically(data, bin, target, !equal && inclusive) {
+        if !can_compare_canonically(data, ptype, bin, target, inclusive) {
             return Ok(None);
         }
         let Some(bin) = bin else {
@@ -172,20 +173,25 @@ impl CompareKernel for Binned {
     }
 }
 
-/// Returns `true` when no bin wraps `u64` and no bin before `bin` can decode to a value
+/// Returns `true` when no bin wraps the output type and no bin before `bin` can decode to a value
 /// that crosses `target` (`>= target` for `Eq`/`Lt`, `> target` for `Lte`).
 ///
 /// The compressed compare kernel partitions bins at `lowers[bin] <= target`, which is sound
 /// only when earlier bins stay strictly on the low side of `target` and no bin wraps.
 fn can_compare_canonically(
     data: &BinnedData,
+    ptype: PType,
     bin: Option<usize>,
     target: u64,
     inclusive_range: bool,
 ) -> bool {
     if data.is_pow2_table() {
-        return true;
+        // Pow2 uses the highest set bit as the bin base. Signed values must stay nonnegative.
+        let value_bits = ptype.bit_width() - usize::from(ptype.is_signed_int());
+        return usize::from(data.max_ebits()) < value_bits;
     }
+    // Learned signed bins flip the sign bit and use the entire unsigned range.
+    let max_ordered = u64::MAX >> (64 - ptype.bit_width());
     let lowers = &data.lowers()[..data.bin_count()];
     let ebits = &data.ebits()[..data.bin_count()];
     let limit = bin.unwrap_or(0);
@@ -194,7 +200,10 @@ fn can_compare_canonically(
         let Some(hi) = lo.checked_add(max_delta) else {
             return false;
         };
-        if i < limit && (if inclusive_range { hi > target } else { hi >= target }) {
+        if hi > max_ordered {
+            return false;
+        }
+        if i < limit && (hi > target || (!inclusive_range && hi == target)) {
             return false;
         }
     }
