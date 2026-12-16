@@ -20,16 +20,34 @@ pub use self::compat::BinnedIntStrategy;
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
 use crate::compress::sample_values;
 
-const ESTIMATE_SAMPLE_TARGET: usize = 2048;
+// Repeated floating-point values can save a full mantissa per occurrence.
+// Keep enough observations to find the same frequent runs as the encoder.
+const FLOAT_SAMPLE_TARGET: usize = 8192;
+const INTEGER_SAMPLE_TARGET: usize = 2048;
 // Bound the cost of evaluating each candidate. BinStats scores the full sample.
-const TRAINING_QUANTILES: usize = 32;
+const INTEGER_TRAINING_QUANTILES: usize = 32;
 
-fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option<f64> {
-    let stats = BinStats::learned(sample, n, &mut [0; TRAINING_QUANTILES])?;
-    estimate_bpv(&stats, sample.len(), n, ordered_tree)
+fn estimate_float(sample: &mut [u64], n: usize) -> Option<f64> {
+    let stats = BinStats::estimate_learned(sample, n)?;
+    let payload = estimate_payload_bpv(&stats, sample.len(), true)?;
+    // Array::nbytes counts the four lane offsets per block, the end offset
+    // and padding. The explicit bin table is stored in metadata.
+    let overhead = if stats.residual_bits == 0 {
+        0
+    } else {
+        n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 4 + 16
+    };
+    Some(payload + (overhead * 8) as f64 / n as f64)
 }
 
-fn estimate_bpv(stats: &BinStats, sample_len: usize, n: usize, ordered_tree: bool) -> Option<f64> {
+fn estimate_integer(stats: &BinStats, sample_len: usize, n: usize) -> Option<f64> {
+    // Integer selection charges for the table when comparing against Pow2.
+    let payload = estimate_payload_bpv(stats, sample_len, false)?;
+    let overhead = stats.explicit_bins * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32;
+    Some(payload + (overhead * 8) as f64 / n as f64)
+}
+
+fn estimate_payload_bpv(stats: &BinStats, sample_len: usize, ordered_tree: bool) -> Option<f64> {
     let estimate = |opts: ByteOptions| {
         vortex_pivco::estimate_byte_compressed_bits(
             &stats.counts,
@@ -44,10 +62,7 @@ fn estimate_bpv(stats: &BinStats, sample_len: usize, n: usize, ordered_tree: boo
     if ordered_tree {
         bits = bits.min(estimate(ByteOptions::op_pha())?);
     }
-    let overhead = (stats.explicit_bins * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32) * 8;
-    Some(
-        (bits as f64 + stats.residual_bits as f64) / sample_len as f64 + overhead as f64 / n as f64,
-    )
+    Some((bits as f64 + stats.residual_bits as f64) / sample_len as f64)
 }
 
 /// Estimated bits per value for an explicit `f64` bin table.
@@ -56,7 +71,7 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 || mask.len() != vals.len() || mask.all_false() {
         return None;
     }
-    let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
+    let values = sample_values(vals, mask, FLOAT_SAMPLE_TARGET);
     let tz = values
         .clone()
         .map(|x| x.to_bits().trailing_zeros())
@@ -65,7 +80,7 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     let mut sample: Vec<_> = values
         .map(|x| f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz)))
         .collect();
-    estimate_explicit(&mut sample, vals.len(), true)
+    estimate_float(&mut sample, vals.len())
 }
 
 /// Estimated bits per value for an explicit `f32` bin table.
@@ -74,7 +89,7 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
     if vals.len() < 256 || mask.len() != vals.len() || mask.all_false() {
         return None;
     }
-    let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
+    let values = sample_values(vals, mask, FLOAT_SAMPLE_TARGET);
     let tz = values
         .clone()
         .map(|x| x.to_bits().trailing_zeros())
@@ -83,7 +98,7 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
     let mut sample: Vec<_> = values
         .map(|x| f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz)))
         .collect();
-    estimate_explicit(&mut sample, vals.len(), true)
+    estimate_float(&mut sample, vals.len())
 }
 
 /// Sampled compression estimate for an integer column under `vortex.binned`.
@@ -138,7 +153,7 @@ pub fn estimate_int_binned_bpv(
 
     let pow2_bpv = if all_nonneg {
         let stats = BinStats::pow2(sample_ordered.iter().map(|&v| v - bias));
-        let bpv = estimate_bpv(&stats, sample_len, n, false)?;
+        let bpv = estimate_integer(&stats, sample_len, n)?;
         // Only symbols 0 and 1 have no residuals. Their ID stream already
         // represents every sampled value exactly without a learned table.
         if stats.residual_bits == 0 {
@@ -154,7 +169,8 @@ pub fn estimate_int_binned_bpv(
         None
     };
 
-    let explicit_bpv = estimate_explicit(&mut sample_ordered, n, false)?;
+    let stats = BinStats::learned(&mut sample_ordered, n, &mut [0; INTEGER_TRAINING_QUANTILES])?;
+    let explicit_bpv = estimate_integer(&stats, sample_len, n)?;
     // BinStats::learned sorts in place, so adjacent changes count distinct values.
     let distinct = 1 + sample_ordered
         .windows(2)
@@ -174,7 +190,7 @@ pub fn estimate_int_binned_bpv(
 }
 
 fn sample_integers<T: Copy + Into<i128>>(values: &[T], mask: &Mask, bias: u64) -> Vec<u64> {
-    sample_values(values, mask, ESTIMATE_SAMPLE_TARGET)
+    sample_values(values, mask, INTEGER_SAMPLE_TARGET)
         .map(|x| (x.into() + i128::from(bias)) as u64)
         .collect()
 }
