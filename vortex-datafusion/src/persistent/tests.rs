@@ -17,6 +17,7 @@ use datafusion::arrow::array::RunArray;
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::array::TimestampNanosecondArray;
 use datafusion::arrow::array::UInt32Array;
+use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::Field;
 use datafusion::arrow::datatypes::Int32Type;
@@ -34,6 +35,7 @@ use datafusion_common::ScalarValue;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::stats::Precision;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
@@ -60,6 +62,8 @@ use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::Count;
+use hegel::TestCase;
+use hegel::generators as gs;
 use insta::assert_snapshot;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
@@ -1565,6 +1569,236 @@ async fn test_custom_expr_adapter_gets_whole_table_schema() -> anyhow::Result<()
     }
 
     Ok(())
+}
+
+/// The types a generated struct child can have in the table or in a file.
+const CHILD_TYPES: [DataType; 3] = [DataType::Int32, DataType::Int64, DataType::Utf8];
+
+/// Draws `rows` values of `data_type`, with nulls only when `nullable`.
+fn draw_child_values(
+    tc: &TestCase,
+    data_type: &DataType,
+    nullable: bool,
+    rows: usize,
+) -> Arc<dyn Array> {
+    let valid = || !nullable || tc.draw(gs::weighted_booleans(0.8));
+    match data_type {
+        DataType::Int32 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::integers::<i32>())))
+                .collect::<Int32Array>(),
+        ),
+        DataType::Int64 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::integers::<i64>())))
+                .collect::<Int64Array>(),
+        ),
+        DataType::Utf8 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::from_regex(r"-?[0-9]{1,3}|[a-z]{1,2}"))))
+                .collect::<StringArray>(),
+        ),
+        other => unreachable!("no generator for {other}"),
+    }
+}
+
+/// Writes the struct column `s` with `children` and parent `nulls` to `path`.
+async fn write_struct_file(
+    ctx: &TestSessionContext,
+    path: &str,
+    children: Vec<(Field, Arc<dyn Array>)>,
+    nulls: Option<Vec<bool>>,
+) -> anyhow::Result<()> {
+    let (fields, columns): (Vec<_>, Vec<_>) = children.into_iter().unzip();
+    let s = arrow_array::StructArray::try_new(fields.into(), columns, nulls.map(Into::into))?;
+    let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(s) as Arc<dyn Array>)])?;
+    ctx.write_arrow_batch(path, &batch).await
+}
+
+/// Scans `path` over the table `s: {children}`, projecting `s[name]` for each of `reads` and
+/// keeping the rows where `s[filter]` is not null. A residual filter wraps the read in a safe cast,
+/// which Vortex does not convert, so DataFusion evaluates it on the scan output.
+async fn scan_struct_reads(
+    ctx: &TestSessionContext,
+    path: &str,
+    children: Vec<Field>,
+    reads: &[&str],
+    filter: Option<(&str, bool)>,
+    options: crate::VortexTableOptions,
+    expr_adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+) -> anyhow::Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![Field::new_struct("s", children, true)]));
+    let read = |key: &str| -> anyhow::Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+            vec![Arc::new(df_expr::Column::new("s", 0)), df_expr::lit(key)],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?))
+    };
+    let mut source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    )
+    .with_options(options);
+    if let Some((key, residual)) = filter {
+        let mut filtered = read(key)?;
+        if residual {
+            let safe = CastOptions {
+                safe: true,
+                format_options: DEFAULT_FORMAT_OPTIONS,
+            };
+            filtered = Arc::new(df_expr::CastExpr::new(
+                filtered,
+                DataType::LargeUtf8,
+                Some(safe),
+            ));
+        }
+        let not_null = Arc::new(df_expr::IsNotNullExpr::new(filtered));
+        let pushed = source
+            .try_pushdown_filters(vec![not_null], &ConfigOptions::new())?
+            .updated_node
+            .expect("filter accepted");
+        source = pushed
+            .downcast_ref::<VortexSource>()
+            .expect("Vortex source")
+            .clone();
+    }
+    let projection = reads
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Ok(ProjectionExpr::new(read(key)?, format!("r{i}"))))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    scan_projection(
+        ctx,
+        &source,
+        &ProjectionExprs::from(projection),
+        path,
+        expr_adapter,
+    )
+    .await
+}
+
+/// A scan with the default adapter reads only the struct children that its projection and filter
+/// read, so it must behave like a scan with the whole-schema check of a file that stores only those
+/// children: it fails exactly when that scan fails, and otherwise returns the same values.
+fn check_narrowed_scan_matches_scan_of_read_children(tc: &TestCase) -> anyhow::Result<()> {
+    let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let width = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let mut table_children = Vec::with_capacity(width);
+    // Each stored child with the index of the table child it stores, if any.
+    let mut stored = Vec::new();
+    for i in 0..width {
+        let name = format!("c{i}");
+        let table_type = tc.draw(gs::sampled_from(CHILD_TYPES.to_vec()));
+        let table_nullable = tc.draw(gs::weighted_booleans(0.7));
+        table_children.push(Field::new(&name, table_type.clone(), table_nullable));
+        // Most stored children match the table, so that most scans get past the children they read.
+        let (file_type, nullable) = match tc.draw(gs::integers::<u8>().max_value(4)) {
+            0 => continue,
+            1..=3 => (table_type, table_nullable && tc.draw(gs::booleans())),
+            _ => (
+                tc.draw(gs::sampled_from(CHILD_TYPES.to_vec())),
+                tc.draw(gs::booleans()),
+            ),
+        };
+        let values = draw_child_values(tc, &file_type, nullable, rows);
+        stored.push((Some(i), Field::new(name, file_type, nullable), values));
+    }
+    for i in 0..tc.draw(gs::integers::<usize>().max_value(2)) {
+        let file_type = tc.draw(gs::sampled_from(CHILD_TYPES.to_vec()));
+        let values = draw_child_values(tc, &file_type, true, rows);
+        stored.push((None, Field::new(format!("x{i}"), file_type, true), values));
+    }
+    if tc.draw(gs::booleans()) {
+        stored.reverse();
+    }
+    let nulls = tc.draw(gs::booleans()).then(|| {
+        (0..rows)
+            .map(|_| tc.draw(gs::booleans()))
+            .collect::<Vec<_>>()
+    });
+    let child = || gs::integers::<usize>().max_value(width - 1);
+    let reads = tc.draw(gs::vecs(child()).min_size(1).max_size(3));
+    let filter = tc.draw(gs::optional(child()));
+    let residual = tc.draw(gs::booleans());
+    let options = crate::VortexTableOptions {
+        scan_v2: tc.draw(gs::booleans()),
+        projection_pushdown: tc.draw(gs::booleans()),
+        ..Default::default()
+    };
+
+    let is_read = |i: &usize| reads.contains(i) || filter == Some(*i);
+    let read_stored = stored
+        .iter()
+        .filter(|(i, ..)| i.as_ref().is_some_and(is_read))
+        .map(|(_, field, values)| (field.clone(), Arc::clone(values)))
+        .collect::<Vec<_>>();
+    // Vortex has no Arrow form for a struct without children.
+    tc.assume(!read_stored.is_empty());
+    let read_children = table_children
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| is_read(i))
+        .map(|(_, field)| field.clone())
+        .collect::<Vec<_>>();
+    let read_names = reads
+        .iter()
+        .map(|&i| table_children[i].name().as_str())
+        .collect::<Vec<_>>();
+    let filter_name = filter.map(|i| (table_children[i].name().as_str(), residual));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (narrowed, oracle) = runtime.block_on(async {
+        let ctx = TestSessionContext::default();
+        let all_stored = stored
+            .iter()
+            .map(|(_, field, values)| (field.clone(), Arc::clone(values)))
+            .collect();
+        write_struct_file(&ctx, "wide.vortex", all_stored, nulls.clone()).await?;
+        write_struct_file(&ctx, "read.vortex", read_stored, nulls).await?;
+        let narrowed = scan_struct_reads(
+            &ctx,
+            "wide.vortex",
+            table_children.clone(),
+            &read_names,
+            filter_name,
+            options.clone(),
+            None,
+        )
+        .await;
+        // A factory other than the default keeps the whole schemas.
+        let whole_schema_check: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(RecordingAdapterFactory::default());
+        let oracle = scan_struct_reads(
+            &ctx,
+            "read.vortex",
+            read_children,
+            &read_names,
+            filter_name,
+            options,
+            Some(whole_schema_check),
+        )
+        .await;
+        anyhow::Ok((narrowed, oracle))
+    })?;
+
+    match (narrowed, oracle) {
+        (Ok(narrowed), Ok(oracle)) => assert_eq!(narrowed.columns(), oracle.columns()),
+        (Err(_), Err(_)) => {}
+        (narrowed, oracle) => {
+            panic!("narrowed scan: {narrowed:?}, scan of read children: {oracle:?}")
+        }
+    }
+    Ok(())
+}
+
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
+fn hegel_narrowed_scan_matches_scan_of_read_children(tc: TestCase) {
+    check_narrowed_scan_matches_scan_of_read_children(&tc)
+        .expect("narrowed scan differential failed");
 }
 
 /// An all-null file can join a JSON table without inventing an extension identity for any value.
