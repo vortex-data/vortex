@@ -368,7 +368,11 @@ class Run:
                 if item.draft:
                     # A teammate marking their PR ready doesn't count as new contributor activity.
                     state = replace(
-                        state, verdict=None, verdict_context="", asked_at=0.0, pending_claude_note=""
+                        state,
+                        verdict=None,
+                        verdict_context="",
+                        asked_at=0.0,
+                        pending_claude_note="",
                     )
                 root.state = root.saved = state
                 self.slack.update(
