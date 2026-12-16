@@ -13,6 +13,8 @@
 //!
 //! [`ConstantStrategy`]: crate::layouts::constant::ConstantStrategy
 
+use std::future::poll_fn;
+
 use async_stream::try_stream;
 use futures::StreamExt;
 use vortex_array::ArrayRef;
@@ -116,9 +118,16 @@ pub(super) fn coalesce_null_structs(
                 && *supported.get_or_insert_with(|| supports_null_runs(chunk.array().dtype()))
             {
                 while len < MAX_NULL_RUN_ROWS {
-                    // Only the last batch of the run stays live while we wait for more input.
-                    let _pending = backpressure.reserve_pending(chunk.array().nbytes());
-                    match stream.next().await {
+                    // Walk the retained batch only if we actually suspend waiting for input.
+                    let mut pending = None;
+                    let next = poll_fn(|cx| {
+                        let next = stream.poll_next_unpin(cx);
+                        if next.is_pending() && pending.is_none() {
+                            pending = Some(backpressure.reserve_pending(chunk.array().nbytes()));
+                        }
+                        next
+                    }).await;
+                    match next {
                         Some(Ok(next))
                             if next.array().len() <= MAX_NULL_RUN_ROWS - len && is_absent(&next) =>
                         {
@@ -151,6 +160,8 @@ pub(super) fn coalesce_null_structs(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use futures::FutureExt;
     use futures::StreamExt;
     use futures::TryStreamExt;
@@ -160,10 +171,14 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::test_harness::DeviceBytes;
     use vortex_array::validity::Validity;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_io::Backpressure;
     use vortex_mask::Mask;
@@ -195,6 +210,37 @@ mod tests {
             actual,
             [Definedness::new_true(2), masks, Definedness::new_true(2)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ready_batches_need_no_reservation_and_pending_uses_device_lengths() -> VortexResult<()> {
+        let device = BufferHandle::new_device(Arc::new(DeviceBytes {
+            bytes: ByteBuffer::copy_from([1u8, 2, 3]),
+            fail_copy: true,
+        }));
+        let values = PrimitiveArray::from_buffer_handle(device, PType::U8, Validity::NonNullable);
+        let batch = StructArray::try_from_iter_with_validity(
+            [("value", values.into_array())],
+            Validity::AllInvalid,
+        )?
+        .into_array();
+        let budget = Backpressure::new();
+        let observed = budget.clone();
+        let mut ptr = SequenceId::root();
+        let chunks = [batch.clone(), batch.clone()]
+            .map(|array| Ok(SequentialChunk::fully_defined(ptr.advance(), array)));
+        let input = stream::iter(chunks)
+            .inspect(move |_| assert_eq!(observed.pending_bytes(), 0))
+            .chain(stream::pending());
+        let input = SequentialStreamAdapter::new(batch.dtype().clone(), input).sendable();
+        let mut output = coalesce_null_structs(input, &budget, &SESSION);
+        for _ in 0..2 {
+            assert!(output.next().now_or_never().is_none());
+            assert_eq!(budget.pending_bytes(), batch.nbytes());
+        }
+        drop(output);
+        assert_eq!(budget.pending_bytes(), 0);
         Ok(())
     }
 
