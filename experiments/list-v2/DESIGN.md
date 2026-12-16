@@ -35,7 +35,8 @@ S3 is the simulator with shared bandwidth, two runs pooled.
 | one row | 0.76 | 0.70 |
 | 0.1% of the rows, scattered | 0.66 | 0.69 |
 | 10% of the rows, scattered | 0.84 | 0.88 |
-| `LIMIT 10` | 1.07 | 0.54 |
+| `LIMIT 10` | 0.98 | 0.57 |
+| GitHub Archive, one day: 10 list queries on real nested data | 0.70 | 0.90 |
 
 ## The parts, and why each is there
 
@@ -51,7 +52,7 @@ S3 is the simulator with shared bandwidth, two runs pooled.
 | 6 | Finer chunks after pruning | When zone pruning drops most of a scan's rows, what is left is cut for the cores that pruning left idle. | 1% range 0.64 to 0.87 on NVMe, 0.64 to 0.73 on S3; `docs` 1% range 0.99 to 1.79 (E41). |
 | 7 | Lengths from offsets | `list_length` and `IS NULL` read offsets and validity only. | `array_length(v) > 50` up to 14x V1; `IS NULL` on sparse lists 7.4x (E4). |
 | 8 | Finer partition grid | Byte partitions of a file of few rows are cut on fewer than 8,192 rows. | StatPopGen q09 1.41x and q10 1.78x V1 on NVMe: 20 of 32 partitions were empty (E13). |
-| 9 | Unfiltered `LIMIT` in the scan | The scan reads the first rows only. | `LIMIT 10` 3-72x V1; StatPopGen q01 14x (E5). |
+| 9 | Unfiltered `LIMIT` in the scan | The scan reads the first rows of each file, once. | `LIMIT 10` 3-72x V1; StatPopGen q01 14x (E5). Once per partition instead of once per file: GitHub Archive `LIMIT 10` on S3 1.18x V1 against 0.68 (E48). |
 
 ### 2. The element index
 
@@ -201,6 +202,35 @@ Every scan that reads no list gets upstream's chunks and slots exactly.
 Each fixes one thing V2 did that V1 did not, and none knows about the index. Parts 8 and 9 are
 not list-specific: lists only made them visible, because a list file is large with few rows.
 
+Part 9 has one subtlety. An engine opens a file as a partition per core, and a limit handed to
+each is each partition's first rows: 32 partitions race, and the query ends when one
+finishes. Without a filter every row is output, so the limit is the first rows of the file,
+and the partitions past them return nothing before they plan or read. With the race, a list's
+read-ahead made things worse on real data (every partition asked for a chunk of every leaf in
+the same instant: GitHub Archive `LIMIT 10` 93 ms on S3 against 33 with the index ignored);
+without it the index is one round against two (47 ms against 83).
+
+## Real data
+
+One day of GitHub Archive (5.18M events, 3.2 GB), the shape nothing synthetic here had: 11
+lists inside a struct of about 700 leaves, short, null on 40% of the rows, with elements that
+are structs of barely compressible strings. Ten list queries, ratio to V1 on the list layout,
+geomean of the minimum (E47, E48):
+
+| | NVMe | Simulated S3 |
+| - | ---- | ------------ |
+| V2, list layout | 0.70 | 0.90 |
+| V2, list layout, index ignored | 0.70 | 0.93 before E48's change to `LIMIT`; one row 1.14 against 0.88 |
+| V2, lists in flat row chunks | 0.76 | 0.88 |
+| V1, lists in flat row chunks | 0.74 | 0.85 |
+
+V2 is ahead of V1 on the list layout on every query but one at 1.02. But for this data the
+list layout is not the faster storage under either scan: short sparse lists of wide string
+structs read as fast from flat row chunks (one segment a row group, against offsets and six
+leaf columns), and faster on point reads. The list layout wins where part of a list is
+enough (null counts, filters). That is the writer's decision about when to shred, which this
+work did not touch; StatPopGen's long numeric lists are the opposite case (E1).
+
 ## What depends on what
 
 ```
@@ -239,7 +269,7 @@ not list-specific: lists only made them visible, because a list file is large wi
 | Chunk planner (`execution/chunk.rs`) | 6 | 40 lines: the chunk size follows the rows pruning kept. |
 | Scan driver (`execution/driver.rs`) | 5 | 40 lines: consecutive chunks may share a slot. |
 | Partitioning (`vortex-layout/src/scan/v2/mod.rs`) | 8 | Affects any file under 2M rows that an engine splits by bytes, lists or not. |
-| DataFusion opener | 9 | 12 lines; affects any unfiltered `LIMIT`. |
+| DataFusion opener | 9 | 15 lines; affects any unfiltered `LIMIT`, lists or not. |
 | Pruning, filter and projection planners; chunk budget; `vortex-io`; V1 scan | none | Untouched. |
 
 So three changes reach scans that read no list: the partition grid (8), the `LIMIT` pushdown
@@ -290,7 +320,7 @@ E43's run; #12435 on S3 is one run):
 | --- | ---- | ----- | ----- |
 | PolarSignals q05 on S3 | 1.4x (80 ms against 55) | V2 prunes before asking for filter columns: one extra round. Reads no list. | Scan engine |
 | StatPopGen q03-q05 on NVMe | 6-11% at best run, level at median | Same decode work in both profiles; V2's extra CPU is spread thinly across the engine. | Scan engine |
-| `LIMIT 10` on NVMe | 1.07x, on 1-3 ms queries | V2 lowers the whole file's layout to a plan per query, and every partition reads its first rows. | Scan engine |
+| `LIMIT 10` on NVMe | 0.98 over eleven tables, 1.15-1.29 on four, on 1-3 ms queries | V2 lowers the whole file's layout to a plan per query. | Scan engine |
 | PolarSignals q03 against Lance | Lance 0.60x | The regex is not pushed into the Vortex scan. | DataFusion integration |
 
 ## Trust

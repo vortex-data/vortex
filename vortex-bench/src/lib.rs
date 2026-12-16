@@ -529,6 +529,11 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
         }
         BenchmarkArg::GhArchive => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
+            // Experiment (experiments/list-v2): `VORTEX_BENCH_LIST_LAYOUT=1` writes this suite's
+            // lists with the list layout, which it does not do by default.
+            if std::env::var_os("VORTEX_BENCH_LIST_LAYOUT").is_some_and(|value| value == "1") {
+                enable_unstable_bench_edition();
+            }
             let benchmark = GithubArchiveBenchmark::with_remote_data_dir(remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }

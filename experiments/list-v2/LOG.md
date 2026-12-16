@@ -25,7 +25,8 @@ TPC-H E46). S3 is the simulator with shared bandwidth (E37).
 | one row | 0.76 | 0.70 |
 | 0.1% scattered | 0.66 | 0.69 |
 | 10% scattered | 0.84 | 0.88 |
-| `LIMIT 10` | 1.07 | 0.54 |
+| `LIMIT 10` (E48) | 0.98 | 0.57 |
+| GitHub Archive, one day, 10 list queries (E47, E48) | 0.70 | 0.90 |
 
 The design, each piece with the experiment that shows what it buys:
 
@@ -43,7 +44,8 @@ The design, each piece with the experiment that shows what it buys:
    as many chunks in a slot as make up 16M values (E38b), and cut what zone pruning kept for
    the cores it left idle (E41). Every other scan gets upstream's chunks.
 4. **Small pieces**: lengths and validity answered from offsets alone, an unfiltered `LIMIT`
-   pushed into the scan, byte partitions of small files cut on a finer grid.
+   read once from the first rows of each file (E48), byte partitions of small files cut on a
+   finer grid.
 
 Checks: `cargo test -p vortex-scan --lib` 554 passed and `cargo test -p vortex-layout --lib
 layouts::list` 94 passed; V1 and V2 return the same rows on all 161 queries of the three
@@ -58,8 +60,10 @@ What is left behind V1, and whose it is:
 - PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
   fix in `02f9c19dc`, removed because it breaks an engine invariant.
 - StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
-- `LIMIT 10` on NVMe: 1.07, on queries of 1-3 ms: V2 builds the plan for the whole file, and
-  every partition reads its first rows.
+- `LIMIT 10` on NVMe: 0.98 over eleven tables, 1.15-1.29 on four of them, on queries of
+  1-3 ms: V2 builds the plan for the whole file.
+- On GitHub Archive's short sparse lists of string structs, flat row chunks read as fast as
+  the list layout or faster under either scan (E47). The writer's choice, not the scan's.
 
 ## Machine and commands
 
@@ -2646,6 +2650,115 @@ the index has little to add but the round: 0.96 against 1.02 without it.
 (The first S3 attempt failed in all six runs with "completed without reading from simulated
 S3": this suite reads `<root>/tpch-nested/` as the directory of one scale factor and shape,
 so its root is a link to `.../10/list`, as in E37.)
+
+## E47: real data, one day of GitHub Archive (2026-12-16)
+
+The repository's `gharchive` suite: the 24 hourly files of 2024-10-01, 5,180,762 events,
+2.2 GB of Parquet. The shape nothing synthetic here had: **lists inside structs** (the event
+`payload` is a struct of about 700 leaves holding 11 lists, some three structs down), short
+(4.4M commits in 3.07M pushes, at most 20), null on 40% of the rows, and their elements are
+structs of barely compressible strings (`sha`, `message`, `url`).
+
+Setting up took three tries, kept here for whoever repeats it: the suite's DuckDB conversion
+runs out of memory on this 61 GB machine (in memory at 49 GiB, and on disk with a 28 GB limit
+while it kept insertion order); it went through from a database on disk with
+`preserve_insertion_order=false` and four threads. And the suite does not write the list
+layout, so the first run compared two flat files: `VORTEX_BENCH_LIST_LAYOUT=1` now opts it in,
+and the file then holds 11 list layouts (`/data/bench-ghlist`, 3.20 GB; without, 3.31 GB;
+layout flatbuffer 597,720 bytes against 581,872).
+
+Ten list queries (`gharchive-lists.sql` beside this file, run with
+`VORTEX_BENCH_GHARCHIVE_SQL`): every list, lengths, one leaf, a leaf of a nested struct, a
+0.24% filter on another column, the labels of pull requests (three structs deep), one row
+by key, two sibling lists at 1.6%, `LIMIT 10`, and a count of null lists. V1 and V2 return
+the same rows on the list file and on the flat one (nine equal hashes, and `LIMIT 10`).
+
+NVMe, seven iterations, ratio to V1 on the list layout, minimum (`e47b-*`):
+
+| Query | V1 list, ms | V1 flat | V2 flat | V2 list | V2 list, index ignored |
+| ----- | ----------- | ------- | ------- | ------- | ---------------------- |
+| L0 every list | 46.4 | 0.75 | 0.82 | 0.81 | 0.80 |
+| L1 lengths | 46.2 | 0.77 | 0.81 | 0.82 | 0.82 |
+| L2 one leaf | 55.0 | 0.81 | 0.85 | 0.83 | 0.83 |
+| L3 nested leaf | 65.3 | 0.82 | 0.87 | 0.87 | 0.88 |
+| L4 0.24% filter | 34.5 | 0.61 | 0.69 | 0.57 | 0.55 |
+| L5 labels of PRs | 12.7 | 0.71 | 0.79 | 0.78 | 0.75 |
+| L6 one row | 9.9 | 0.66 | 0.58 | 0.62 | 0.62 |
+| L7 two lists, 1.6% | 49.1 | 0.67 | 0.64 | 0.48 | 0.46 |
+| L8 `LIMIT 10` | 9.0 | 0.51 | 0.49 | **0.67** | 0.45 |
+| L9 null lists | 4.6 | 1.35 | 1.39 | 0.95 | 0.97 |
+| geomean | | 0.74 | 0.76 | 0.72 | 0.69 |
+
+S3, four iterations in two pooled rounds (`e47b-r1-*`, `e47b-r2-*`):
+
+| Query | V1 list, ms | V1 flat | V2 flat | V2 list | V2 list, index ignored |
+| ----- | ----------- | ------- | ------- | ------- | ---------------------- |
+| L0 every list | 358 | 0.95 | 0.96 | 0.98 | 1.08 |
+| L1 lengths | 354 | 0.96 | 0.97 | 0.94 | 1.04 |
+| L2 one leaf | 381 | 0.90 | 0.92 | 0.88 | 0.91 |
+| L3 nested leaf | 411 | 0.84 | 0.87 | 0.89 | 0.94 |
+| L4 0.24% filter | 409 | 1.03 | 1.02 | 0.95 | 1.03 |
+| L5 labels of PRs | 169 | 0.68 | 0.64 | 0.82 | 1.03 |
+| L6 one row | 118 | 0.85 | 0.77 | 0.88 | 1.14 |
+| L7 two lists, 1.6% | 471 | 0.87 | 0.89 | 0.85 | 0.91 |
+| L8 `LIMIT 10` | 79 | 0.30 | 0.35 | **1.18** | 0.42 |
+| L9 null lists | 34 | 1.74 | 1.69 | 1.02 | 1.01 |
+| geomean | | 0.85 | 0.85 | 0.93 | 0.92 |
+
+- **V2 on the list layout is ahead of V1 on it on real data** on both stores, with one
+  exception that is the next entry: `LIMIT 10`, where the index made it 1.18 on S3 and
+  ignoring the index made it 0.42.
+- **The index is worth its round here too** once `LIMIT` is set aside: one row 0.88 against
+  1.14, labels 0.82 against 1.03, full reads 0.94-0.98 against 1.04-1.08.
+- **For this data the list layout is not the faster storage.** Short sparse lists of wide
+  string structs read as fast or faster from flat row chunks under either scan (V1 0.74 on
+  NVMe and 0.85 on S3; the labels 0.64, one row 0.77): a flat chunk is one segment a row
+  group, a shredded list is offsets and six leaf columns. The list layout wins where only
+  part of a list is needed (null counts 0.95-1.02 against 1.35-1.74) and on filters on NVMe
+  (0.48-0.57 against 0.61-0.69). That is the writer's choice of layout, not this branch's
+  question, and it is the opposite of StatPopGen's long numeric lists (E1: flat 1.4-2.0x
+  slower).
+- The suite's own five queries (no list) on the list file: 1.07 of V1 on NVMe, all of it
+  q02 (1.36, `distinct org.id ... limit 100`), which is as slow on the flat file.
+
+## E48: an unfiltered `LIMIT` supplied once a file (2026-12-16)
+
+Why `LIMIT 10` was 93 ms with the index and 33 without (request trace, `tr-gh8-*`): the
+engine opens a file as 32 byte-range partitions and the pushdown (E5) gave each its own
+first ten rows. All 32 raced, and the query ended when the first finished. Without an index a
+partition reads its offsets and then one chunk of each leaf: 105 GETs and about 100 MB a
+query, staggered, so the first partition's elements arrived before the crowd's. With the
+index every partition asks for everything at once: 132 GETs and 152 MB in the same instant,
+sharing the instance's bandwidth, so none finishes early. The same race is why `LIMIT 10`
+was 1.07 of V1 on NVMe (E43): 32 partitions each plan and read.
+
+The race is the waste, with or without an index: without a filter every row is output, so a
+limit is the first rows **of the file**, and the partitions past them have nothing to add.
+The opener now clips a partition's rows to the file's first `limit` rows instead of its own
+(`rows.end.min(limit)` for `rows.end.min(rows.start + limit)`), and a partition left with no
+rows returns before it plans or reads. Three lines in `vortex-datafusion`, a test that two
+byte ranges of a file supply a limit of 3 as 3 and 0, and nothing list-specific.
+
+Ratio to V1, minimum; NVMe seven iterations, S3 four in two pooled rounds (`e48-*`):
+
+| `LIMIT 10` | NVMe before | NVMe now | S3 before | S3 now | S3 now, index ignored |
+| ---------- | ----------- | -------- | --------- | ------ | --------------------- |
+| listbench, 11 tables | 1.07 | 0.98 | 0.54 | 0.57 | 1.07 |
+| `events` | | 0.60 | 0.79 | 0.57 | 1.30 |
+| `deep` | | 0.65 | 0.31 | 0.47 | 1.24 |
+| GitHub Archive L8 | 0.67 | 0.49 | 1.18 | 0.68 (47 ms) | 1.19 (83 ms) |
+| StatPopGen q01 (`LIMIT 1`) | 0.97 | 1.04 | | 0.65 | |
+
+- GitHub Archive `LIMIT 10` on S3 goes from 93 ms to 47, and the index is now what it
+  should be there: one round against two (47 ms against 83).
+- listbench on S3 is where it was (0.57 against 0.54, single queries of 30-60 ms): its
+  chunks compress to a tenth of GitHub Archive's strings, so the race cost little.
+- What is left on NVMe (`short`, `fixed_long`, `heavy_tail`, `structs` at 1.15-1.29 on
+  queries of 1-3 ms) is building the plan for the whole file, as before.
+
+GitHub Archive on the tree with this change (`e48-*`; S3 pooled with E47's rounds for
+everything but L8): V2 on the list layout is **0.70 of V1 on NVMe and 0.90 on S3** (0.86 by
+median), ahead on every query but null counts on S3 (1.02).
 
 ## Solution space, and where each branch stands (2026-12-16)
 
