@@ -43,6 +43,7 @@ use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
 use crate::layouts::list::ListLayout;
+use crate::layouts::repartition::exact_size;
 use crate::plan::physical::ElementIndex;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -78,19 +79,15 @@ pub struct ListLayoutStrategy {
     offsets: Arc<dyn LayoutStrategy>,
     validity: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
-    anchor_elements: u64,
-    max_anchors: usize,
+    anchor_bytes: u64,
 }
 
-/// The element rows between the anchors of the element index a list layout records. A flat
-/// chunk of elements holds about this many rows or more, so finer anchors would name no fewer
-/// chunks.
-pub const ANCHOR_ELEMENTS: u64 = 1 << 16;
-
-/// The most anchors the element index of a list layout holds, which bounds what the index adds
-/// to the footer. A column with more elements than these anchors can space at
-/// [`ANCHOR_ELEMENTS`] spaces them twice as far apart, as often as it takes.
-pub const MAX_ANCHORS: usize = 4096;
+/// The uncompressed bytes of elements between the anchors of the element index a list layout
+/// records. It is the size the file writer cuts the chunks of a leaf column at, so an anchor
+/// names about one chunk of each leaf whatever an element is: a byte, a string, a struct or a
+/// list of any of them. The index costs about five bytes for each of these, next to the layout
+/// of the chunk it names.
+pub const ANCHOR_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {
     /// Routes every child (elements, offsets, validity) and the non-list fallback through
@@ -102,8 +99,12 @@ impl Default for ListLayoutStrategy {
             offsets: Arc::clone(&flat),
             validity: Arc::clone(&flat),
             fallback: flat,
-            anchor_elements: env_or("VORTEX_LIST_ANCHOR_ELEMENTS", ANCHOR_ELEMENTS),
-            max_anchors: env_or("VORTEX_LIST_MAX_ANCHORS", MAX_ANCHORS),
+            // Experiment (experiments/list-v2): `VORTEX_LIST_ANCHOR_ELEMENTS` is the spacing in
+            // elements instead, and `VORTEX_LIST_ANCHOR_BYTES` overrides the one in bytes.
+            anchor_bytes: env_or(
+                "VORTEX_LIST_ANCHOR_ELEMENTS",
+                env_or("VORTEX_LIST_ANCHOR_BYTES", ANCHOR_BYTES),
+            ),
         }
     }
 }
@@ -117,11 +118,10 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 impl ListLayoutStrategy {
-    /// Anchors the element index about every `anchor_elements` element rows, and at most
-    /// `max_anchors` times. No index is written when `max_anchors` is zero.
-    pub fn with_element_index(mut self, anchor_elements: u64, max_anchors: usize) -> Self {
-        self.anchor_elements = anchor_elements.max(1);
-        self.max_anchors = max_anchors;
+    /// Anchors the element index about every `anchor_bytes` uncompressed bytes of elements.
+    /// No index is written when it is zero.
+    pub fn with_element_index(mut self, anchor_bytes: u64) -> Self {
+        self.anchor_bytes = anchor_bytes;
         self
     }
 
@@ -215,7 +215,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             elements_tx,
             offsets_tx,
             validity_tx,
-            Anchors::new(self.anchor_elements, self.max_anchors),
+            Anchors::new(self.anchor_bytes),
         );
 
         // Spawn a writer per child sub-stream, concurrently.
@@ -272,49 +272,42 @@ impl LayoutStrategy for ListLayoutStrategy {
 
 /// The anchors of an element index, recorded as the offsets are written.
 ///
-/// A list is anchored when its offset is the first to reach a multiple of the spacing, so the
-/// anchors are about one spacing of element rows apart however long the lists are. The list
-/// before it is anchored too when it holds a spacing of elements or more, so that the lists
-/// that end before a long list are not read with it. The element rows the index gives for a run
-/// of lists then start less than one spacing before the run's elements and end less than two
-/// after them.
+/// A list is anchored when the elements since the last anchor weigh a spacing of uncompressed
+/// bytes or more. The list before it is anchored too when it alone weighs that much, so that
+/// the lists that end before a heavy list are not read with it. The elements the index gives
+/// for a run of lists then start less than one spacing before the run's elements and end less
+/// than two after them.
 ///
-/// Past the most anchors allowed, the spacing doubles and the anchors that the wider spacing
-/// would not have recorded are dropped.
+/// The spacing is in bytes and not in elements because a reader pays for bytes: 65,536 elements
+/// are a fraction of a chunk of bits and sixty chunks of kilobyte strings, and the elements of
+/// an outer list are lists themselves. An element weighs the average of its chunk.
 struct Anchors {
+    /// The bytes of elements between anchors. No index is recorded when zero.
     spacing: u64,
-    max: usize,
-    anchors: Vec<Anchor>,
-    /// The offset the next anchored list reaches.
-    next: u64,
+    lists: Vec<u64>,
+    elements: Vec<u64>,
+    /// The bytes of elements from the last anchor to the end of the chunks seen so far.
+    since: f64,
     /// The offset of list zero.
     first: u64,
 }
 
-struct Anchor {
-    list: u64,
-    offset: u64,
-    /// The offset of the list before it, or its own if no multiple of the spacing put it here.
-    previous: u64,
-    /// The elements it holds, if it is anchored for holding many, and zero otherwise.
-    long: u64,
-}
-
 impl Anchors {
-    fn new(spacing: u64, max: usize) -> Self {
+    fn new(spacing: u64) -> Self {
         Self {
             spacing,
-            max,
-            anchors: Vec::new(),
-            next: spacing,
+            lists: Vec::new(),
+            elements: Vec::new(),
+            since: 0.0,
             first: 0,
         }
     }
 
-    /// Records the anchors among the lists from `first_list` on, which start at `offsets`.
-    /// `before` is the offset of the list before them.
-    fn extend(&mut self, first_list: u64, before: u64, offsets: &[u64]) {
-        if self.max == 0 {
+    /// Records the anchors among the lists from `first_list` on, which start at `offsets` and
+    /// whose elements weigh `element_bytes` each. `before` is the offset of the list before
+    /// them.
+    fn extend(&mut self, first_list: u64, before: u64, offsets: &[u64], element_bytes: f64) {
+        if self.spacing == 0 {
             return;
         }
         let Some(&last) = offsets.last() else {
@@ -323,54 +316,50 @@ impl Anchors {
         if first_list == 0 {
             self.first = offsets[0];
         }
-        let mut from = 0;
-        while self.next <= last {
-            let at = from + offsets[from..].partition_point(|&offset| offset < self.next);
-            let offset = offsets[at];
-            let previous = if at == 0 { before } else { offsets[at - 1] };
-            let list = first_list + at as u64;
-            if list > 0 && offset - previous >= self.spacing {
-                let long = offset - previous;
-                match self.anchors.last_mut() {
-                    Some(anchor) if anchor.list == list - 1 => anchor.long = long,
-                    _ => self.anchors.push(Anchor {
-                        list: list - 1,
-                        offset: previous,
-                        previous,
-                        long,
-                    }),
-                }
-            }
-            self.anchors.push(Anchor {
-                list,
-                offset,
-                previous,
-                long: 0,
-            });
-            from = at + 1;
-            while self.anchors.len() > self.max {
-                self.spacing *= 2;
-                let spacing = self.spacing;
-                self.anchors.retain(|anchor| {
-                    anchor.offset / spacing > anchor.previous / spacing || anchor.long >= spacing
-                });
-            }
-            self.next = (offset / self.spacing + 1) * self.spacing;
+        if element_bytes <= 0.0 {
+            return;
         }
+        let spacing = self.spacing as f64;
+        // Bytes are counted from the element row `origin`, with `carried` of them before it.
+        let (mut origin, mut carried) = (before, self.since);
+        let mut from = 0;
+        loop {
+            // The first list to start a spacing or more past the last anchor.
+            let rows = ((spacing - carried) / element_bytes).ceil().max(0.0);
+            let target = origin.saturating_add(rows as u64);
+            let at = from + offsets[from..].partition_point(|&offset| offset < target);
+            let Some(&offset) = offsets.get(at) else {
+                break;
+            };
+            let list = first_list + at as u64;
+            let previous = if at == 0 { before } else { offsets[at - 1] };
+            if list > 0
+                && (offset - previous) as f64 * element_bytes >= spacing
+                && self.lists.last() != Some(&(list - 1))
+            {
+                self.lists.push(list - 1);
+                self.elements.push(previous);
+            }
+            self.lists.push(list);
+            self.elements.push(offset);
+            (origin, carried) = (offset, 0.0);
+            from = at + 1;
+        }
+        self.since = carried + (last - origin) as f64 * element_bytes;
     }
 
     /// The index of `list_rows` lists holding `element_rows` elements.
     fn finish(self, list_rows: u64, element_rows: u64) -> VortexResult<Option<ElementIndex>> {
-        if self.max == 0 {
+        if self.spacing == 0 {
             return Ok(None);
         }
         // List zero is always anchored, so that a list with an index is told from one without.
         let mut lists = vec![0];
         let mut elements = vec![self.first.min(element_rows)];
-        for anchor in self.anchors {
-            if anchor.list > 0 {
-                lists.push(anchor.list);
-                elements.push(anchor.offset);
+        for (list, element) in self.lists.into_iter().zip(self.elements) {
+            if list > 0 {
+                lists.push(list);
+                elements.push(element);
             }
         }
         Ok(Some(ElementIndex::try_new(
@@ -414,6 +403,7 @@ async fn transpose_list_column(
     mut anchors: Anchors,
 ) -> VortexResult<Option<ElementIndex>> {
     let mut exec_ctx = session.create_execution_ctx();
+    let by_elements = std::env::var("VORTEX_LIST_ANCHOR_ELEMENTS").is_ok();
     let mut element_base: u64 = 0;
     let mut list_rows: u64 = 0;
     let mut first = true;
@@ -434,7 +424,19 @@ async fn transpose_list_column(
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
         // Every chunk after the first drops its first offset, which the chunk before it holds.
         let first_list = if first { 0 } else { list_rows + 1 };
-        anchors.extend(first_list, element_base, offsets.as_slice::<u64>());
+        // An element weighs the average of its chunk, and nothing when the chunk is empty.
+        let element_bytes = match n_elements {
+            0 => 0.0,
+            // Experiment (experiments/list-v2): space the anchors by elements.
+            _ if by_elements => 1.0,
+            n => exact_size(&elements, &mut exec_ctx)? as f64 / n as f64,
+        };
+        anchors.extend(
+            first_list,
+            element_base,
+            offsets.as_slice::<u64>(),
+            element_bytes,
+        );
         let offsets = offsets.into_array();
         element_base += n_elements;
         list_rows += row_count as u64;
@@ -578,18 +580,17 @@ mod tests {
     use crate::test::new_session;
     use crate::test::read_zone_stats;
 
-    /// However the lists are sized and cut into chunks, every anchor names a list and the
-    /// offset it starts at, there are no more anchors than allowed, and the element rows the
-    /// index gives for any run of lists hold the run's elements and reach less than one spacing
-    /// before them and less than two after.
+    /// However the lists are sized and cut into chunks, and whatever the elements of a chunk
+    /// weigh, every anchor names a list and the offset it starts at, and the elements the index
+    /// gives for any run of lists hold the run's elements and reach less than one spacing of
+    /// bytes before them and less than two after.
     #[vortex_hegel::test(test_cases = 200)]
     fn anchors_bound_the_elements_of_any_lists(tc: TestCase) {
         let short = gs::integers::<u64>().max_value(6);
         let long = gs::integers::<u64>().min_value(20).max_value(200);
         let lengths = tc.draw(gs::vecs(gs::one_of(vec![short.boxed(), long.boxed()])).max_size(64));
         let base = tc.draw(gs::integers::<u64>().max_value(40));
-        let spacing = tc.draw(gs::integers::<u64>().min_value(1).max_value(32));
-        let max = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+        let spacing = tc.draw(gs::integers::<u64>().min_value(1).max_value(64));
         let mut offsets = vec![base];
         for length in &lengths {
             offsets.push(offsets[offsets.len() - 1] + length);
@@ -597,8 +598,10 @@ mod tests {
         let element_rows = offsets[lengths.len()];
 
         // The writer sees the offsets a chunk at a time: the first chunk whole, and every later
-        // one without its first offset.
-        let mut anchors = Anchors::new(spacing, max);
+        // one without its first offset. The elements of each chunk weigh 1, 2 or 4 bytes.
+        // `bytes[row]` is the bytes of the elements before element row `row`.
+        let mut bytes = vec![0u64; usize::try_from(element_rows).unwrap() + 1];
+        let mut anchors = Anchors::new(spacing);
         let mut list = 0;
         while list < lengths.len() || list == 0 {
             let chunk = tc.draw(
@@ -606,23 +609,29 @@ mod tests {
                     .min_value(usize::from(list < lengths.len()))
                     .max_value(lengths.len() - list),
             );
+            let weight = 1u64 << tc.draw(gs::integers::<u32>().max_value(2));
+            let rows = if list == 0 { 0 } else { offsets[list] }..offsets[list + chunk];
+            for row in rows {
+                let row = usize::try_from(row).unwrap();
+                bytes[row + 1] = bytes[row] + weight;
+            }
             if list == 0 {
-                anchors.extend(0, 0, &offsets[..=chunk]);
+                anchors.extend(0, 0, &offsets[..=chunk], weight as f64);
             } else {
-                anchors.extend(list as u64 + 1, offsets[list], &offsets[list + 1..=list + chunk]);
+                let after = &offsets[list + 1..=list + chunk];
+                anchors.extend(list as u64 + 1, offsets[list], after, weight as f64);
             }
             list += chunk;
             if lengths.is_empty() {
                 break;
             }
         }
-        let spacing = anchors.spacing;
         let index = anchors
             .finish(lengths.len() as u64, element_rows)
             .unwrap()
             .unwrap();
+        let bytes = |row: u64| bytes[usize::try_from(row).unwrap()];
 
-        assert!(index.lists().len() <= max + 1, "{index:?}");
         for (&list, &element) in index.lists().iter().zip(index.elements()) {
             assert_eq!(element, offsets[usize::try_from(list).unwrap()], "{index:?}");
         }
@@ -631,11 +640,12 @@ mod tests {
                 let range = index.element_range(start as u64..end as u64);
                 let (first, last) = (offsets[start], offsets[end]);
                 assert!(
-                    range.start <= first && first - range.start < spacing.max(base + 1),
+                    range.start <= first
+                        && bytes(first) - bytes(range.start) < spacing.max(bytes(base) + 1),
                     "{start}..{end} @ {spacing}: {range:?} {index:?}"
                 );
                 assert!(
-                    last <= range.end && range.end - last < 2 * spacing,
+                    last <= range.end && bytes(range.end) - bytes(last) < 2 * spacing,
                     "{start}..{end} @ {spacing}: {range:?} {index:?}"
                 );
             }
