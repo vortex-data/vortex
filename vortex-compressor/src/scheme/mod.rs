@@ -7,6 +7,7 @@
 mod ctx;
 pub use ctx::CompressorContext;
 pub use ctx::MAX_CASCADE;
+pub(crate) use ctx::ReplayMode;
 
 mod encoded;
 pub(crate) mod estimate;

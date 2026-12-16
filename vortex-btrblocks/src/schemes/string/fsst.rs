@@ -28,6 +28,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -35,6 +36,14 @@ use crate::Scheme;
 /// [`crate::CompressionSession`] (alongside `OnPairScheme`); the sample-based selector
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
+///
+/// To seed a table up front, pass the result of [`fsst_train_compressor`] to
+/// `with_initial_state(FSSTScheme.id(), trained)` on [`CascadingCompressor`] or
+/// [`BtrBlocksCompressorBuilder`]. FSST uses this seed for one-shot compression, initial
+/// selection, and replays until a fresh drift challenge trains a better table for the stream.
+///
+/// [`CascadingCompressor`]: vortex_compressor::CascadingCompressor
+/// [`BtrBlocksCompressorBuilder`]: crate::BtrBlocksCompressorBuilder
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FSSTScheme;
 
@@ -77,12 +86,20 @@ impl Scheme for FSSTScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+        let previous = compress_ctx
+            .previous_state()
+            .or_else(|| compress_ctx.initial_state(self.id()));
+        let (fsst, trained) = if let Some(previous) = previous {
+            (fsst_compress(array, previous, exec_ctx)?, None)
+        } else {
+            let trained = fsst_train_compressor(array, exec_ctx)?;
+            let fsst = fsst_compress(array, &trained, exec_ctx)?;
+            (fsst, compress_ctx.is_recording().then_some(trained))
+        };
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -101,7 +118,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let mut encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -126,6 +143,10 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        if let Some(trained) = trained {
+            encoded = encoded.with_state(trained);
+        }
+        Ok(encoded)
     }
 }

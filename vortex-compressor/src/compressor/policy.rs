@@ -5,6 +5,7 @@
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -14,14 +15,19 @@ use vortex_error::vortex_ensure;
 
 use super::CascadingCompressor;
 use super::cascade::Selection;
+use super::plan::CompressionPlan;
+use super::plan::Decision;
 use super::plan::NodeHistory;
+use super::plan::NodeRecorder;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
 use crate::scheme::EstimateVerdict;
+use crate::scheme::ReplayMode;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::StateUpdate;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 
@@ -100,6 +106,9 @@ type ScopeBrand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
 
 /// An isolated compressed candidate produced by [`SchemeSelector::try_scheme`] or
 /// [`SchemeSelector::estimate_and_compress`].
+///
+/// Dropping a `Candidate` without passing it to [`SchemeSelector::accept`] discards its tentative
+/// scheme state and child plan recordings automatically.
 #[derive(Debug)]
 pub struct Candidate<'a> {
     /// Invariant lifetime brand tying this output to one `select` invocation.
@@ -112,6 +121,8 @@ pub struct Candidate<'a> {
     before_nbytes: u64,
     /// Whether this candidate was encoded using previously committed scheme state.
     used_state: bool,
+    /// Isolated plan recording produced while encoding this candidate.
+    recorded: Option<CompressionPlan>,
 }
 
 impl Candidate<'_> {
@@ -146,7 +157,12 @@ impl Candidate<'_> {
 
     /// Marks this candidate as refreshing the node's baseline ratio and resetting its replay count
     /// if accepted (for example, when a replayed plan beats a fresh challenger).
-    pub fn with_baseline_reset(self) -> Self {
+    pub fn with_baseline_reset(mut self) -> Self {
+        if let Some(recorded) = &mut self.recorded
+            && let Some(selected) = &mut recorded.selected
+        {
+            selected.reset_baseline = true;
+        }
         self
     }
 }
@@ -194,8 +210,13 @@ impl<'a> SchemeSelector<'a> {
         exec_ctx: &'a mut ExecutionCtx,
     ) -> Self {
         let eligible_ids = eligible_schemes.iter().map(|s| s.id()).collect();
-        let history = NodeHistory::empty(compress_ctx.chunk_index());
-        let is_root = compress_ctx.cascade_history().is_empty();
+        let (history, is_root) = match compress_ctx.node() {
+            Some(node) => (node.history(compress_ctx.chunk_index()), node.is_root()),
+            None => (
+                NodeHistory::empty(compress_ctx.chunk_index()),
+                compress_ctx.cascade_history().is_empty(),
+            ),
+        };
         Self {
             scope: PhantomData,
             compressor,
@@ -259,12 +280,18 @@ impl<'a> SchemeSelector<'a> {
         let data = ArrayAndStats::new(self.array.clone(), opts);
         let skip_initial_for =
             (!use_state && self.history.last_winner() == Some(scheme_id)).then_some(scheme_id);
+        let attempt_node = self.new_attempt_node();
+        let replay_mode = if use_state {
+            ReplayMode::Replay(scheme_id)
+        } else {
+            ReplayMode::Fresh
+        };
         let attempt_ctx = self
             .compress_ctx
             .clone()
             .with_merged_stats_options(opts)
             .with_skip_initial_for(skip_initial_for)
-            .with_selection_policy(None);
+            .for_attempt(attempt_node.clone(), replay_mode);
 
         let usable =
             match scheme.expected_compression_ratio(&data, attempt_ctx.clone(), self.exec_ctx) {
@@ -289,7 +316,7 @@ impl<'a> SchemeSelector<'a> {
             return Ok(None);
         }
 
-        let (compressed, _state_update) = self.compressor.compress_with_scheme_state(
+        let (compressed, state_update) = self.compressor.compress_with_scheme_state(
             scheme,
             &data,
             &attempt_ctx,
@@ -303,12 +330,28 @@ impl<'a> SchemeSelector<'a> {
             return Ok(None);
         }
 
+        let ratio = compression_ratio(self.before_nbytes, compressed.nbytes());
+        let replanned = !use_state || self.history.last_winner() != Some(scheme_id);
+        let reset_baseline = replanned;
+        drop(attempt_ctx);
+        let recorded = attempt_node.and_then(Arc::into_inner).map(|node| {
+            node.into_attempt_recorded(
+                Decision::Scheme(scheme_id),
+                ratio,
+                use_state,
+                state_update,
+                reset_baseline,
+                replanned,
+            )
+        });
+
         Ok(Some(Candidate {
             scope: PhantomData,
             array: compressed,
             scheme: scheme_id,
             before_nbytes: self.before_nbytes,
             used_state: use_state,
+            recorded,
         }))
     }
 
@@ -338,12 +381,13 @@ impl<'a> SchemeSelector<'a> {
                 acc.merge(s.stats_options())
             });
         let data = ArrayAndStats::new(self.array.clone(), merged_opts);
+        let attempt_node = self.new_attempt_node();
         let attempt_ctx = self
             .compress_ctx
             .clone()
             .with_merged_stats_options(merged_opts)
             .with_skip_initial_for(self.history.last_winner())
-            .with_selection_policy(None);
+            .for_attempt(attempt_node.clone(), ReplayMode::Fresh);
 
         let selected = self.compressor.choose_best_scheme_with_output(
             &candidates,
@@ -360,7 +404,7 @@ impl<'a> SchemeSelector<'a> {
 
         let winner = selected.scheme;
         let winner_estimate = selected.estimate;
-        let Some((compressed, winner_id, _state_update)) =
+        let Some((compressed, winner_id, state_update)) =
             self.compressor.compress_selected_winner(
                 winner,
                 self.default_scheme,
@@ -375,26 +419,62 @@ impl<'a> SchemeSelector<'a> {
             return Ok(None);
         };
 
+        let ratio = compression_ratio(self.before_nbytes, compressed.nbytes());
+        drop(attempt_ctx);
+        let recorded = attempt_node.and_then(Arc::into_inner).map(|node| {
+            node.into_attempt_recorded(
+                Decision::Scheme(winner_id),
+                ratio,
+                false,
+                state_update,
+                true,
+                true,
+            )
+        });
+
         Ok(Some(Candidate {
             scope: PhantomData,
             array: compressed,
             scheme: winner_id,
             before_nbytes: self.before_nbytes,
             used_state: false,
+            recorded,
         }))
     }
 
     /// Commits `candidate` as the winner at this cascade node.
     pub fn accept(self, candidate: Candidate<'a>) -> Selected<'a> {
+        if let (Some(node), Some(recorded)) = (self.compress_ctx.node(), candidate.recorded) {
+            node.set_explicit(recorded);
+        }
         Selected(Selection::Compressed(candidate.array), PhantomData)
     }
 
     /// Leaves the input array uncompressed at this cascade node.
     pub fn unchanged(self) -> Selected<'a> {
+        if let Some(node) = self.compress_ctx.node() {
+            let attempt = node.for_attempt();
+            if let Some(attempt) = Arc::into_inner(attempt) {
+                let recorded = attempt.into_attempt_recorded(
+                    Decision::Unchanged,
+                    1.0,
+                    false,
+                    StateUpdate::Keep,
+                    false,
+                    false,
+                );
+                node.set_explicit(recorded);
+            }
+        }
         Selected(
             Selection::Unchanged(self.array, self.cached_null_count),
             PhantomData,
         )
+    }
+
+    /// Allocates an isolated attempt recorder when this compression is recording into a plan.
+    fn new_attempt_node(&self) -> Option<Arc<NodeRecorder>> {
+        self.compress_ctx.node().map(NodeRecorder::for_attempt)
     }
 }
 

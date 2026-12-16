@@ -177,7 +177,7 @@ pub(crate) enum StateUpdate {
     #[default]
     Keep,
     /// Save a new state value for subsequent replays.
-    Set(#[expect(dead_code, reason = "read when stateful recording lands")] SchemeState),
+    Set(SchemeState),
 }
 
 /// A scheme's encoding, with its children not compressed yet.
