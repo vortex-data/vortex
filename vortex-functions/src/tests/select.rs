@@ -20,6 +20,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
+use vortex_array::dtype::PType::U8;
 use vortex_array::dtype::StructFields;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
@@ -31,6 +32,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::cast;
+use vortex_expr::col;
 use vortex_expr::get_item;
 use vortex_expr::mask;
 use vortex_expr::proto::ExprSerializeProtoExt;
@@ -40,6 +42,7 @@ use vortex_session::VortexSession;
 
 use crate::expr::select;
 use crate::expr::select_exclude;
+use crate::expr::zip_expr;
 use crate::select::FieldSelection;
 use crate::select::Select;
 
@@ -367,4 +370,48 @@ fn get_item_select_rejects_removed_field(#[case] selected: Expression) {
             .apply(&get_item("a", selected))
             .is_err()
     );
+}
+
+/// A struct whose field `a` fails once it is evaluated, read through a `zip` that only batch
+/// execution can see past.
+fn zip_with_failing_field() -> VortexResult<ArrayRef> {
+    // Casting 1000 to `u8` fails, but only once the field is evaluated.
+    let failing = buffer![1000i32]
+        .into_array()
+        .cast(DType::Primitive(U8, Nullability::NonNullable))?;
+    let input = StructArray::from_fields(&[
+        ("a", failing),
+        ("b", buffer![5i32].into_array()),
+        ("m", BoolArray::from_iter([false]).into_array()),
+    ])?;
+    input
+        .into_array()
+        .apply(&zip_expr(col("m"), root(), root()))
+}
+
+/// Batch execution projects the input struct before reading its fields, so a field that the
+/// selection drops is never evaluated. Reading one row must not evaluate it either.
+#[test]
+fn row_read_skips_dropped_field() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let selected = zip_with_failing_field()?.apply(&select(["b"], root()))?;
+
+    let expected = StructArray::from_fields(&[("b", buffer![5i32].into_array())])?.into_array();
+    assert_eq!(
+        selected.execute_scalar(0, &mut ctx)?,
+        expected.execute_scalar(0, &mut ctx)?
+    );
+    assert_arrays_eq!(selected, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn get_item_row_read_skips_other_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let item = zip_with_failing_field()?.apply(&get_item("b", root()))?;
+
+    let expected = buffer![5i32].into_array();
+    assert_eq!(item.execute_scalar(0, &mut ctx)?, 5i32.into());
+    assert_arrays_eq!(item, expected, &mut ctx);
+    Ok(())
 }

@@ -461,7 +461,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
-    use vortex_expr::checked_add;
+    use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::get_item;
     use vortex_expr::lit;
@@ -470,6 +470,7 @@ mod tests {
 
     use super::*;
     use crate::expr::between;
+    use crate::expr::case_when_no_else;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -551,30 +552,6 @@ mod tests {
             declared
         );
 
-        Ok(())
-    }
-
-    /// Batch execution makes a row null when its value is null, without evaluating the bounds.
-    /// Reading one row must not evaluate them either: here the lower bound overflows.
-    #[test]
-    fn null_value_skips_failing_bounds() -> VortexResult<()> {
-        let ctx = &mut SESSION.create_execution_ctx();
-
-        // A constant null value would be folded away before any bound is read.
-        let x = PrimitiveArray::new(buffer![0i32, 0], Validity::AllInvalid).into_array();
-        let lo = PrimitiveArray::from_iter([i32::MAX, i32::MAX]).into_array();
-        let data = StructArray::from_fields(&[("x", x), ("lo", lo)])?.into_array();
-        let expr = between(
-            col("x"),
-            checked_add(col("lo"), lit(1i32)),
-            lit(100i32),
-            NON_STRICT,
-        );
-        let lazy = data.apply(&expr)?;
-
-        let null = Scalar::null(Bool(Nullability::Nullable));
-        assert_eq!(lazy.execute_scalar(0, ctx)?, null);
-        assert_arrays_eq!(lazy, ConstantArray::new(null, 2), ctx);
         Ok(())
     }
 
@@ -739,6 +716,21 @@ mod tests {
         // Row 0 stays false because the upper bound falsifies it on its own.
         assert_eq!(result.opt_bool_vec(ctx), [Some(false), None]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn null_skips_bounds() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let data = BoolArray::from_iter([false, false]).into_array();
+        // Every row of the value is null, but only execution shows it.
+        let value = case_when_no_else(root(), lit(1i32));
+        let lower = cast(value.clone(), PType::I32.into());
+        let lazy = data.apply(&between(value, lower, lit(5i32), NON_STRICT))?;
+
+        let null = Scalar::null(Bool(Nullability::Nullable));
+        assert_eq!(lazy.execute_scalar(0, ctx)?, null);
+        assert_arrays_eq!(lazy, ConstantArray::new(null, 2), ctx);
         Ok(())
     }
 
