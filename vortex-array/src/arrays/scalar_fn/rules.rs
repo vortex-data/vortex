@@ -22,6 +22,7 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
 
@@ -71,6 +72,12 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
         parent: ArrayView<'_, Slice>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        // `SliceGetItemRule` pulls the field access above the slice. Pushing the slice back below
+        // it rewrites the two into each other forever when the struct absorbs neither.
+        if array.scalar_fn().is::<GetItem>() {
+            return Ok(None);
+        }
+
         let range = parent.slice_range();
 
         let children: Vec<_> = array
@@ -109,6 +116,12 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFilterPushdownRule {
         parent: ArrayView<'_, Filter>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        // `FilterGetItemRule` pulls the field access above the filter. Pushing the filter back
+        // below it rewrites the two into each other forever when the struct absorbs neither.
+        if child.scalar_fn().is::<GetItem>() {
+            return Ok(None);
+        }
+
         let nchildren = child
             .iter_children()
             .filter(|c| !c.is::<Constant>())
