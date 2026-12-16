@@ -490,7 +490,7 @@ dependencies = [
  "arrow-data 58.4.2",
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "lz4_flex 0.13.2",
  "zstd 0.13.6",
 ]
@@ -506,7 +506,7 @@ dependencies = [
  "arrow-data 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
- "flatbuffers",
+ "flatbuffers 25.12.19",
  "lz4_flex 0.14.2",
  "zstd 0.14.5",
 ]
@@ -4390,6 +4390,16 @@ name = "flatbuffers"
 version = "25.12.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
+dependencies = [
+ "bitflags",
+ "rustc_version",
+]
+
+[[package]]
+name = "flatbuffers"
+version = "26.12.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b0b29c95a6f9bbe80ede8bc6954f7d58185a9efa2b6de5d37f5fc4234c52a60"
 dependencies = [
  "bitflags",
  "rustc_version",
@@ -11154,7 +11164,7 @@ dependencies = [
  "enum-iterator",
  "fearless_simd",
  "fearless_simd_macros",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "goldenfile",
  "half",
@@ -11758,7 +11768,7 @@ name = "vortex-error"
 version = "0.1.0"
 dependencies = [
  "arrow-schema 60.2.0",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "jiff 1.1.0",
  "object_store 0.14.2",
  "prost 0.14.6",
@@ -11857,7 +11867,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "codspeed-divan-compat",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "itertools 0.14.0",
  "mimalloc",
@@ -11969,7 +11979,7 @@ dependencies = [
  "arbitrary",
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "itertools 0.14.0",
  "libfuzzer-sys",
  "parquet-variant",
@@ -12055,7 +12065,7 @@ name = "vortex-ipc"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "itertools 0.14.0",
  "pin-project-lite",
@@ -12129,7 +12139,7 @@ dependencies = [
  "async-trait",
  "bit-vec 0.10.2",
  "codspeed-divan-compat",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "goldenfile",
  "insta",
@@ -12618,7 +12628,7 @@ dependencies = [
  "crossterm",
  "datafusion 56.0.0",
  "env_logger",
- "flatbuffers",
+ "flatbuffers 26.12.11",
  "futures",
  "fuzzy-matcher",
  "humansize",
