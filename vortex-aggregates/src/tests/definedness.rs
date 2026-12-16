@@ -35,6 +35,8 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::MapDType;
@@ -97,9 +99,9 @@ fn ctx() -> ExecutionCtx {
     SESSION.create_execution_ctx()
 }
 
-/// Minimal u64-backed extension type for exercising `ExtensionStoragePushdown` with definedness.
+/// A u64-backed extension whose storage preserves equality.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct TestU64Ext;
+pub(crate) struct TestU64Ext;
 
 impl ExtVTable for TestU64Ext {
     type Metadata = PType;
@@ -129,6 +131,10 @@ impl ExtVTable for TestU64Ext {
 
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
         DType::Primitive(*metadata, Nullability::NonNullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Eq)
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {

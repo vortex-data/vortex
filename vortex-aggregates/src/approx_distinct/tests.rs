@@ -21,18 +21,22 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::dtype::half::f16;
 use vortex_array::scalar::Scalar;
+use vortex_array::test_harness::DeviceBytes;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -44,6 +48,7 @@ use super::HyperLogLog;
 use super::MAX_PRECISION;
 use super::MIN_PRECISION;
 use super::approx_distinct;
+use crate::tests::TestU64Ext;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -111,10 +116,16 @@ fn chunked_zero_to_thousand() -> ArrayRef {
 }
 
 fn u64_extension(nullability: Nullability) -> ExtDTypeRef {
-    #[expect(clippy::disallowed_methods, reason = "test-only ID")]
-    let id = ExtId::new("test.u64");
-    ForeignExtDType::from_parts(id, vec![], DType::Primitive(PType::U64, nullability))
+    ExtDType::<TestU64Ext>::try_new(PType::U64, nullability)
         .expect("valid extension dtype")
+        .erased()
+}
+
+fn opaque_extension() -> ExtDTypeRef {
+    #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+    let id = ExtId::new("test.opaque");
+    let storage = DType::Primitive(PType::U64, Nullability::Nullable);
+    ForeignExtDType::from_parts(id, vec![], storage).expect("valid extension dtype")
 }
 
 #[test]
@@ -164,6 +175,7 @@ fn test_options_metadata_golden() -> VortexResult<()> {
 #[case::utf8(DType::Utf8(Nullability::Nullable), true)]
 #[case::binary(DType::Binary(Nullability::NonNullable), true)]
 #[case::extension(DType::Extension(u64_extension(Nullability::Nullable)), true)]
+#[case::opaque_extension(DType::Extension(opaque_extension()), false)]
 #[case::decimal(
     DType::Decimal(DecimalDType::new(10, 2), Nullability::NonNullable),
     false
@@ -200,6 +212,56 @@ fn test_dtype_support(#[case] dtype: DType, #[case] supported: bool) {
         Accumulator::try_new(ApproxDistinct, options, dtype).is_ok(),
         supported
     );
+}
+
+fn device_buffer(bytes: ByteBuffer, fail_copy: bool) -> BufferHandle {
+    BufferHandle::new_device(Arc::new(DeviceBytes { bytes, fail_copy }))
+}
+
+#[test]
+fn test_device_primitive_values() -> VortexResult<()> {
+    let values = |fail_copy, validity| {
+        PrimitiveArray::try_from_buffer_handle(
+            device_buffer(ByteBuffer::copy_from([1, 2, 1]), fail_copy),
+            PType::U8,
+            validity,
+        )
+        .map(IntoArray::into_array)
+    };
+    assert_eq!(estimate(&values(false, Validity::NonNullable)?)?, 2);
+    assert!(estimate(&values(true, Validity::NonNullable)?).is_err());
+    assert_eq!(estimate(&values(true, Validity::AllInvalid)?)?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_device_boolean_values_and_validity_return_errors() -> VortexResult<()> {
+    let bits = BoolArray::try_new_from_handle(
+        device_buffer(ByteBuffer::copy_from([0b101]), false),
+        0,
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    assert!(estimate(&bits).is_err());
+    let dict = DictArray::try_new(buffer![0u8, 2, 1].into_array(), bits.clone())?;
+    assert!(estimate(&dict.into_array()).is_err());
+    let masked = PrimitiveArray::try_new(buffer![1u8, 2, 3], Validity::Array(bits))?;
+    assert!(estimate(&masked.into_array()).is_err());
+    Ok(())
+}
+
+#[rstest]
+fn test_device_varbinview_returns_error(#[values(true, false)] device_views: bool) {
+    let mut parts = VarBinViewArray::from_iter_str([LONG]).into_data_parts();
+    if device_views {
+        parts.views = device_buffer(parts.views.unwrap_host(), false);
+    } else {
+        parts.buffers = Arc::from([device_buffer(parts.buffers[0].as_host().clone(), false)]);
+    }
+    let array =
+        VarBinViewArray::new_handle(parts.views, parts.buffers, parts.dtype, parts.validity);
+    assert!(estimate(&array.into_array()).is_err());
 }
 
 // A handful of values almost never share one of 4,096 registers, so these counts are exact.

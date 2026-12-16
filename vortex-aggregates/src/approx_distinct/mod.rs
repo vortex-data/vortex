@@ -117,8 +117,12 @@ impl Display for ApproxDistinctOptions {
 /// floats compare by their bits, so `-0.0` and `0.0` are different values, and so are NaNs with
 /// different payloads.
 ///
-/// Supports null, boolean, primitive, UTF-8, and binary dtypes, and extension dtypes whose storage
-/// is one of these. Decimals, structs, lists, and other nested dtypes are not supported.
+/// Supports null, boolean, primitive, UTF-8, and binary dtypes. Extensions must have supported
+/// storage and declare [storage equality](vortex_array::dtype::Claim::Eq).
+/// Decimals, structs, lists, and other nested dtypes are not supported.
+///
+/// Primitive values can be copied from a device. Validity, boolean, variable-width and encoded
+/// buffers must reside on the host.
 ///
 /// Grouped aggregation is not supported yet: finalizing an array of partial states fails.
 ///
@@ -210,6 +214,17 @@ impl AggregateFnVTable for ApproxDistinct {
         _partial: &Self::Partial,
     ) -> bool {
         false
+    }
+
+    fn try_accumulate(
+        &self,
+        _args: AggregateArgs<'_, Self::Options>,
+        _partial: &mut Self::Partial,
+        batch: &ArrayRef,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        accumulate::ensure_decodable(batch)?;
+        Ok(false)
     }
 
     fn accumulate(

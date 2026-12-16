@@ -9,6 +9,8 @@
 
 use std::ops::BitAnd;
 
+use vortex_array::AnyColumnar;
+use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::BoolArray;
@@ -18,19 +20,21 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::varbinview::BinaryView;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::ToBytes;
 use vortex_array::match_each_native_ptype;
 use vortex_array::match_each_ptype_width;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
@@ -41,7 +45,9 @@ const TRUE_BYTE: u8 = 1;
 
 pub(super) fn is_supported_dtype(dtype: &DType) -> bool {
     match dtype {
-        DType::Extension(extension) => is_supported_dtype(extension.storage_dtype()),
+        DType::Extension(extension) => {
+            dtype.holds(Claim::Eq) && is_supported_dtype(extension.storage_dtype())
+        }
         DType::Null | DType::Bool(_) | DType::Primitive(..) | DType::Utf8(_) | DType::Binary(_) => {
             true
         }
@@ -49,6 +55,23 @@ pub(super) fn is_supported_dtype(dtype: &DType) -> bool {
         // one value several times.
         _ => false,
     }
+}
+
+fn ensure_host(array: &ArrayRef) -> VortexResult<()> {
+    vortex_ensure!(
+        array.is_host(),
+        "approx_distinct requires host buffers for {}",
+        array.encoding_id()
+    );
+    Ok(())
+}
+
+/// Check encoded inputs before CPU execution. Columnar inputs handle their buffers directly.
+pub(super) fn ensure_decodable(array: &ArrayRef) -> VortexResult<()> {
+    if !array.is::<AnyColumnar>() {
+        ensure_host(array)?;
+    }
+    Ok(())
 }
 
 pub(super) fn accumulate_canonical(
@@ -142,6 +165,7 @@ fn accumulate_bool(
     sketch: &mut HyperLogLog,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
+    ensure_host(array.as_ref())?;
     let validity = array.validity()?.execute_mask(array.len(), ctx)?;
     let (true_count, valid_count) = match validity.bit_buffer() {
         AllOr::None => return Ok(()),
@@ -165,8 +189,15 @@ fn accumulate_primitive(
     sketch: &mut HyperLogLog,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-    let values = array.buffer_handle().to_host_sync();
+    let validity = array.validity()?;
+    if let Validity::Array(bits) = &validity {
+        ensure_host(bits)?;
+    }
+    let validity = validity.execute_mask(array.len(), ctx)?;
+    if validity.all_false() {
+        return Ok(());
+    }
+    let values = array.buffer_handle().try_to_host_sync()?;
     match_each_ptype_width!(
         array.ptype(),
         |W| { insert_fixed_width_values::<W>(values, &validity, sketch) },
@@ -182,21 +213,7 @@ fn insert_fixed_width_values<const W: usize>(
 ) {
     let records = Buffer::<[u8; W]>::from_byte_buffer_aligned(values, Alignment::new(W));
     // Floats hash their raw bits, so `-0.0` and `0.0` are distinct, matching `NativePType::is_eq`.
-    match validity {
-        Mask::AllTrue(_) => {
-            for record in records.iter() {
-                sketch.insert(record);
-            }
-        }
-        Mask::AllFalse(_) => {}
-        Mask::Values(mask_values) => {
-            for &(start, end) in mask_values.slices() {
-                for record in &records[start..end] {
-                    sketch.insert(record);
-                }
-            }
-        }
-    }
+    for_each_valid(records.as_slice(), validity, |record| sketch.insert(record));
 }
 
 fn accumulate_varbinview(
@@ -204,41 +221,27 @@ fn accumulate_varbinview(
     sketch: &mut HyperLogLog,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
+    ensure_host(array.as_ref())?;
     let validity = array.validity()?.execute_mask(array.len(), ctx)?;
     if validity.all_false() {
         return Ok(());
     }
-    let buffers = array
-        .data_buffers()
-        .iter()
-        .map(|buffer| buffer.as_host())
-        .collect::<Vec<_>>();
-    let views = array.views();
-    match &validity {
-        Mask::AllTrue(_) => {
-            for view in views.iter() {
-                sketch.insert(view_bytes(view, &buffers));
-            }
-        }
-        Mask::AllFalse(_) => {}
-        Mask::Values(mask_values) => {
-            for &(start, end) in mask_values.slices() {
-                for view in &views[start..end] {
-                    sketch.insert(view_bytes(view, &buffers));
-                }
-            }
-        }
-    }
+    let resolved = array.resolved_views();
+    for_each_valid(resolved.views(), &validity, |view| {
+        sketch.insert(resolved.view_bytes(view));
+    });
     Ok(())
 }
 
-fn view_bytes<'a>(view: &'a BinaryView, buffers: &[&'a Buffer<u8>]) -> &'a [u8] {
-    // Hash the value's bytes, never the view, so a string counts once wherever it is stored.
-    if view.is_inlined() {
-        view.as_inlined().value()
-    } else {
-        let reference = view.as_view();
-        &buffers[reference.buffer_index as usize][reference.as_range()]
+fn for_each_valid<'a, T>(values: &'a [T], validity: &Mask, mut visit: impl FnMut(&'a T)) {
+    match validity.slices() {
+        AllOr::All => values.iter().for_each(visit),
+        AllOr::None => {}
+        AllOr::Some(slices) => {
+            for &(start, end) in slices {
+                values[start..end].iter().for_each(&mut visit);
+            }
+        }
     }
 }
 
@@ -247,6 +250,7 @@ fn accumulate_extension(
     sketch: &mut HyperLogLog,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
+    ensure_decodable(array.storage_array())?;
     let storage = array.storage_array().clone().execute::<Canonical>(ctx)?;
     accumulate_canonical(&storage, sketch, ctx)
 }
