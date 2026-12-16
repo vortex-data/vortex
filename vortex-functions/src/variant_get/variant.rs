@@ -7,6 +7,7 @@ use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -75,6 +76,11 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
         // Raw core storage is the authoritative fallback for paths that are not
         // perfectly represented by the canonical shredded tree.
         let core_validity = array.core_storage().validity()?;
+        let null_result =
+            || ConstantArray::new(Scalar::null(parent.dtype().clone()), array.len()).into_array();
+        if core_validity.definitely_all_null() {
+            return Ok(Some(null_result()));
+        }
         let make_fallback = |ctx: &mut ExecutionCtx| {
             execute_fallback_variant_get(parent.options.clone(), array.core_storage().clone(), ctx)
         };
@@ -107,6 +113,9 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
                     .is_some_and(|dtype| !dtype.is_variant()))
         {
             if is_core_always_null_variant(array.core_storage()) {
+                if typed.validity()?.definitely_all_null() {
+                    return Ok(Some(null_result()));
+                }
                 return execute_fallback_variant_get(
                     VariantGetOptions::new(
                         VariantPath::new(remaining.iter().cloned()),
@@ -244,7 +253,7 @@ fn fill_absent_from_core(
     options: &VariantGetOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if present.all_true() || is_core_always_null_variant(core) {
+    if present.all_true() {
         return Ok(extracted);
     }
 
@@ -530,6 +539,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ListArray;
+    use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -741,6 +751,22 @@ mod tests {
             PrimitiveArray::from_option_iter(expected).into_array(),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_all_invalid_nested_variant_with_no_fallback() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let child = ConstantArray::new(Scalar::variant(variant_object([("c", int(1))])), 3);
+        let nested = MaskedArray::try_new(child.into_array(), Validity::AllInvalid, &mut ctx)?;
+        let path = VariantPath::new([
+            VariantPathElement::field("a"),
+            VariantPathElement::field("c"),
+        ]);
+        let result = execute(shredded_a(nested.into_array())?, path, Some(nullable_i32()))?;
+        assert_eq!(result.dtype(), &nullable_i32());
+        assert_eq!(result.len(), 3);
+        assert!(result.as_constant().is_some_and(|c| c.is_null()));
         Ok(())
     }
 
