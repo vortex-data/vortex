@@ -5,13 +5,17 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::dtype::DType;
 use vortex_array::proto::expr as pb;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 pub(crate) use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_session::VortexSession;
+
+use crate::layouts::variant::contains_variant;
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
 /// session allows unknown plugins.
@@ -78,6 +82,21 @@ pub(crate) fn try_aggregate_fns_from_specs(
         .map(|aggregate_spec| aggregate_fn_from_spec(aggregate_spec, session))
         .collect::<VortexResult<Option<Vec<_>>>>()
         .map(|aggregate_fns| aggregate_fns.map(Arc::from))
+}
+
+/// The dtype of the state that a zone map of a `column_dtype` column stores for `aggregate_fn`,
+/// or `None` if it cannot store one.
+pub(crate) fn zone_map_state_dtype(
+    column_dtype: &DType,
+    aggregate_fn: &AggregateFnRef,
+) -> Option<DType> {
+    // Check the input as well as the partial: an aggregate can summarize Variant storage
+    // with a non-Variant state. Only the column's null count is meaningful for pruning.
+    if !aggregate_fn.is::<NullCount>() && contains_variant(column_dtype) {
+        return None;
+    }
+    aggregate_state_dtype(column_dtype, aggregate_fn)
+        .filter(|state_dtype| !contains_variant(state_dtype))
 }
 
 pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
