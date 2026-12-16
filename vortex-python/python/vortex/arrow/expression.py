@@ -39,11 +39,15 @@ def _schema_for_substrait(schema: pa.Schema) -> pa.Schema:
             fields.append(field.with_type(pa.binary()))
         else:
             fields.append(field)
-    return pa.schema(fields, metadata=schema.metadata)
+    return pa.schema(fields)
 
 
 def _restore_timestamp_units(expr: Expression, schema: pa.Schema) -> None:
-    """Restore the field unit that Arrow normalizes to microseconds in timestamp_tz literals."""
+    """Restore UTC literals to the original Arrow field unit before building a Vortex expression.
+
+    PyArrow encodes seconds and milliseconds as microseconds in Substrait's timestamp_tz.
+    Only the adapter has the original Arrow schema to undo that conversion exactly.
+    """
     if not expr.HasField("scalar_function"):
         return
     args = expr.scalar_function.arguments
