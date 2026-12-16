@@ -64,7 +64,8 @@ type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
 pub enum ZoneMapAggregates {
     /// The default pruning aggregates that have a state for the dtype of the column: a null
     /// count, a NaN count for floating point columns, and a min and max, which are truncated for
-    /// `Utf8` and `Binary` columns.
+    /// `Utf8` and `Binary` columns. Columns containing Variant, including in extension
+    /// storage, support only the null count.
     ///
     /// A column whose dtype none of them has a state for gets no zone map, and the write does not
     /// report it.
@@ -523,6 +524,8 @@ mod tests {
     use rstest::rstest;
     use vortex_aggregates::bounded_max::BoundedMax;
     use vortex_aggregates::bounded_min::BoundedMin;
+    use vortex_aggregates::count::Count;
+    use vortex_aggregates::first::First;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
     use vortex_aggregates::sum::Sum;
@@ -533,6 +536,7 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -542,6 +546,10 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
+    use vortex_array::dtype::proto::dtype as pb;
+    use vortex_array::dtype::proto::dtype::d_type::DtypeType;
+    use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::BufferAllocatorRef;
@@ -560,7 +568,6 @@ mod tests {
     use super::*;
     use crate::LayoutId;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
-    use crate::layouts::file_stats::contains_variant;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
@@ -583,16 +590,77 @@ mod tests {
         StructFields::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)]),
         Nullability::NonNullable,
     ))]
-    fn zone_maps_hold_no_variant_state(#[case] dtype: DType) -> VortexResult<()> {
-        let accumulator = AggregateStatsAccumulator::try_new(
-            &dtype,
-            NonZeroUsize::MIN,
-            &default_zoned_aggregate_fns(&dtype),
-        )?;
-        for aggregate_fn in accumulator.aggregate_fns().iter() {
-            let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
-            assert!(!contains_variant(&state), "{aggregate_fn} keeps a variant");
+    #[case::variant_in_list(DType::List(
+        Arc::new(DType::Variant(Nullability::Nullable)),
+        Nullability::Nullable
+    ))]
+    #[case::variant_in_union(DType::Union(
+        UnionVariants::new(["v"].into(), vec![DType::Variant(Nullability::Nullable)])
+            .vortex_expect("valid union"),
+        Nullability::NonNullable
+    ))]
+    #[case::variant_storage(variant_extension())]
+    fn variant_columns_only_support_null_count(#[case] dtype: DType) {
+        assert_eq!(
+            default_aggregates_with_state(&dtype).as_ref(),
+            &[NullCount.bind(EmptyOptions)]
+        );
+        assert!(zone_map_state_dtype(&dtype, &First.bind(EmptyOptions)).is_none());
+        // Count has a u64 state, so filtering out Variant states alone would let it through.
+        assert!(zone_map_state_dtype(&dtype, &Count.bind(Default::default())).is_none());
+    }
+
+    fn variant_extension() -> DType {
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let storage = pb::DType {
+            dtype_type: Some(DtypeType::Variant(pb::Variant { nullable: true })),
+        };
+        let extension = pb::Extension {
+            id: "test.variant".to_string(),
+            storage_dtype: Some(Box::new(storage)),
+            metadata: None,
+        };
+        DType::from_proto(
+            &pb::DType {
+                dtype_type: Some(DtypeType::Extension(Box::new(extension))),
+            },
+            &session,
+        )
+        .vortex_expect("variant-backed extension")
+    }
+
+    #[rstest]
+    fn variant_zones_count_only_sql_nulls(#[values(false, true)] legacy: bool) -> VortexResult<()> {
+        let mut ctx = LayoutWriterContext::new(ArrayContext::empty());
+        if legacy {
+            ctx = ctx.with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));
         }
+        let sql_null = Scalar::null(DType::Variant(Nullability::Nullable));
+        let variant_null = Scalar::variant(Scalar::null(DType::Null)).into_nullable();
+        let (layout, segments) = write_chunks(
+            ctx,
+            [
+                (
+                    ConstantArray::new(variant_null, 3).into_array(),
+                    Definedness::new_true(3),
+                ),
+                (
+                    ConstantArray::new(sql_null, 2).into_array(),
+                    Definedness::new_true(2),
+                ),
+            ],
+        )?;
+        let counts = if legacy {
+            read_zone_field(&layout, &segments, Stat::NullCount.name())?
+        } else {
+            read_zone_stats(&layout, &segments, &NullCount.bind(EmptyOptions))?
+        };
+        assert_arrays_eq!(
+            counts,
+            PrimitiveArray::from_option_iter([Some(0u64), Some(2)]),
+            &mut VortexSession::empty().create_execution_ctx()
+        );
         Ok(())
     }
 
