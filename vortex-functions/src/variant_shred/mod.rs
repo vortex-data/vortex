@@ -11,6 +11,7 @@ use std::fmt::Formatter;
 
 pub use policy::FixedShredding;
 pub use policy::Reshred;
+pub use policy::VariantShredding;
 pub use policy::VariantShreddingPolicy;
 use prost::Message;
 use vortex_array::ArrayRef;
