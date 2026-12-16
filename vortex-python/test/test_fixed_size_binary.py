@@ -83,7 +83,6 @@ def test_empty_chunked_arrow_round_trip() -> None:
     assert array.to_arrow_array() == arrow
 
 
-@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
 def test_uuid_arrow_import_preserves_extension_type() -> None:
     value = UUID(int=42)
     dtype = pa.uuid()

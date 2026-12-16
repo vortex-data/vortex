@@ -164,11 +164,12 @@ class TestArrowToVortexWithViews:
             [True, False, None], type=pa.bool_()
         )
 
-    def test_view_literals_from_arrow_columns(self) -> None:
+    @pytest.mark.parametrize("data_type", [pa.binary_view(), pa.binary()])
+    def test_view_literals_from_arrow_columns(self, data_type: pa.DataType) -> None:
         table = pa.table(
             {
                 "name": pa.array(["alice", "alice", "bob", None], type=pa.string_view()),
-                "data": pa.array([b"\xff", b"other", b"\xff", b"\xff"], type=pa.binary_view()),
+                "data": pa.array([b"\xff", b"other", b"\xff", b"\xff"], type=data_type),
             }
         )
         expr = (pc.field("name") == table["name"][0]) & (pc.field("data") == table["data"][0])
@@ -318,7 +319,6 @@ def test_substrait_nullable_empty_list() -> None:
     assert result.scalar_at(0).as_py() == []
 
 
-@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
 def test_substrait_null_uuid() -> None:
     literal = Expression.Literal()
     literal.null.uuid.nullability = Type.NULLABILITY_NULLABLE
