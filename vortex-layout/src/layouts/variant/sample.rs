@@ -13,6 +13,7 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
@@ -72,7 +73,7 @@ pub(super) fn policy_input(
     reshred: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<VariantArray>> {
-    if reshred {
+    if reshred && variant.shredded().is_some() {
         return Ok(Some(variant.clone()));
     }
     VariantShred::shreddable_input(variant, ctx)
