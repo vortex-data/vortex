@@ -9,45 +9,57 @@ session dies, start here.
 **Goal.** `vortex.list` scanned by V2 must match or beat `vortex.list` scanned by V1 on DataFusion
 for StatPopGen and PolarSignals, on NVMe and S3. Build a broader list benchmark set alongside.
 
-## Where it stands (2026-12-15, `6f803a1ea`)
+## Where it stands (2026-12-16, after E46)
 
-Ratio to V1 with the list layout, DataFusion, geomean of the minimum (E32, E34, E36):
+`DESIGN.md` beside this file is the design in full. Ratio to V1 with the list layout,
+DataFusion, geomean of the minimum (E43 without narrowing, which is the tree since E44; nested
+TPC-H E46). S3 is the simulator with shared bandwidth (E37).
 
-| Suite | NVMe | Simulated S3, stock | Simulated S3 with shared bandwidth (E37) |
-| ----- | ---- | ------------------- | ---------------------------------------- |
-| PolarSignals SF 1 | 0.82 | 0.81 | 0.82 |
-| StatPopGen SF 100 | 1.01 (0.97 by median) | 0.78 | 0.75 |
-| Nested TPC-H SF 10 (not tuned on) | 0.90 | 1.03 | 0.96 |
-| listbench SF 10, everything | 0.96 | 0.90 | 0.89 |
+| Suite | NVMe | Simulated S3 |
+| ----- | ---- | ------------ |
+| PolarSignals SF 1 | 0.81 | 0.80 |
+| StatPopGen SF 100 | 1.01 | 0.75 |
+| Nested TPC-H SF 10 (not tuned on) | 0.92 | 0.96 (0.99 by median) |
+| listbench SF 10: everything | 0.95 | 0.88 |
+| 1% range | 0.64 | 0.62 |
+| one row | 0.76 | 0.70 |
+| 0.1% scattered | 0.66 | 0.69 |
+| 10% scattered | 0.84 | 0.88 |
+| `LIMIT 10` | 1.07 | 0.54 |
 
-The design, each piece with the experiment that shows what it buys (E36 has the ablation):
+The design, each piece with the experiment that shows what it buys:
 
 1. **Lists are shredded recursively** (`[elements, offsets, validity?]`, global offsets); that
    is the writer's and was already so.
-2. **An element index in the list layout's metadata**: the element row every 65,536 elements,
-   at most 4,096 anchors (about 20 KB) a list. It lets a scan ask for a list's elements in the
-   same round as its offsets, at every nesting level. It changes when bytes are asked for and
-   nothing else; a list without one reads offsets first. Worth 0.78 against 0.95 on StatPopGen
-   on S3 and every shape of listbench there; nothing on NVMe.
-3. **Scans that read lists size their chunks by values** (2M a chunk, 512 rows or more) and
-   run as many chunks in a slot as make up 4M values. Every other scan gets upstream's chunks.
+2. **An element index in the list layout's metadata**, laid on the grid the writer cuts
+   chunks on: at every 1 MiB of the heaviest column beneath the list (through nested lists),
+   the list that starts there and the one before it. About 7 bytes per uncompressed MiB, no
+   cap (E39, E42, E43). It lets a scan ask for exactly the element chunks its lists are in,
+   in the same round as the offsets, at every nesting level. It changes when bytes are asked
+   for and nothing else; a list without one reads offsets first. Worth 0.75 against 0.93 on
+   StatPopGen on S3 and every shape of listbench there; nothing on NVMe. There is no estimate
+   in the reader any more (E44).
+3. **Scans that read lists size their chunks by values** (2M a chunk, 512 rows or more), run
+   as many chunks in a slot as make up 16M values (E38b), and cut what zone pruning kept for
+   the cores it left idle (E41). Every other scan gets upstream's chunks.
 4. **Small pieces**: lengths and validity answered from offsets alone, an unfiltered `LIMIT`
    pushed into the scan, byte partitions of small files cut on a finer grid.
 
-Checks: `cargo test -p vortex-scan --lib` 574 passed (`d68223210`); V1 and V2 return the same
-rows on all 139 listbench queries and 22 nested TPC-H queries. clippy and fmt have not been run.
+Checks: `cargo test -p vortex-scan --lib` 554 passed and `cargo test -p vortex-layout --lib
+layouts::list` 94 passed; V1 and V2 return the same rows on all 161 queries of the three
+suites (E44). clippy and fmt have not been run.
+
+Against #12435 (E39, E42, E45): level on NVMe, and 0.75 against 0.96 on StatPopGen on S3,
+where it pays a round per list level. Its lead on StatPopGen q07 and q08 on NVMe is two
+planning fixes for wide projections that are not list code (E45).
 
 What is left behind V1, and whose it is:
 
-- S3 request sizes on heavy reads (PolarSignals q01/q08, nested TPC-H q12/q13, `structs` full
-  scan) **were the simulator's, not S3's**: measured on real S3 after E36, a 350 MB read takes
-  the same time cut at 4, 8 or 16 MiB, because the instance's bandwidth is shared. With that in
-  the simulator (E37) they are 1.00-1.06.
 - PolarSignals q05 on S3 (1.4; reads no list): a predicate read that costs a round. Measured
   fix in `02f9c19dc`, removed because it breaks an engine invariant.
 - StatPopGen q03-q05 on NVMe: 6-11% behind at the best run, level at the median (E32).
-- `LIMIT 10` on NVMe: 1.09, on queries of 1 ms; the wide nested tables are 1 ms behind V1 in
-  building the plan for the whole file (profile after E36).
+- `LIMIT 10` on NVMe: 1.07, on queries of 1-3 ms: V2 builds the plan for the whole file, and
+  every partition reads its first rows.
 
 ## Machine and commands
 
@@ -2615,7 +2627,27 @@ So nothing in the list design is behind #12435. The two fixes are general, indep
 lists and not this branch's work: they should land on their own from #12435, and when they
 do q07 and q08 improve here by the same 43 ms.
 
-## Solution space, and where each branch stands (2026-12-15)
+## E46: nested TPC-H on the final tree (2026-12-16)
+
+The suite nothing was tuned on (E34), regenerated with the leaf grid (`/data/bench-x1m`,
+2.0 GB) and read by the tree without narrowing. V1 reads the old files. NVMe five iterations
+(`e46-*`), S3 three iterations in two pooled rounds on the simulator with shared bandwidth
+(`e46-r1-*`, `e46-r2-*`). Geomean of 22 queries, ratio to V1, minimum and median:
+
+| | index ignored | final tree | Behind V1 by 5% or more at the minimum |
+| - | ------------- | ---------- | -------------------------------------- |
+| NVMe | 0.93, 0.93 | 0.92, 0.92 | none (q22 1.01, 38 ms) |
+| S3 | 1.02, 1.05 | 0.96, 0.99 | q09 1.05, q13 1.07, q19 1.05, q21 1.05, q22 1.09 |
+
+Where E34 and E37 had it (0.90 on NVMe, 0.96 on S3 with shared bandwidth). Every table's
+payload is one list of one struct per row, so a list read is a read of the whole column and
+the index has little to add but the round: 0.96 against 1.02 without it.
+
+(The first S3 attempt failed in all six runs with "completed without reading from simulated
+S3": this suite reads `<root>/tpch-nested/` as the directory of one scale factor and shape,
+so its root is a link to `.../10/list`, as in E37.)
+
+## Solution space, and where each branch stands (2026-12-16)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
 
@@ -2626,13 +2658,17 @@ Kept up to date so the search is auditable. "Measured" names the experiment.
 | Lists inside row chunks, not shredded (the flat layout) | Rejected, E1: 1.4-2.0x slower than shredded on StatPopGen under V1, 1.9x under V2. |
 | Shredded, global offsets, nothing else (develop today, #12435) | Baseline, E2/E10: two read rounds per list level. Fine on NVMe, a round per level on S3. |
 | Shredded + the average list length as a guess | Superseded, E10-E14: right for even lists read densely, misses 82% of segments on heavy-tailed lists, nothing for scattered rows. |
-| **Shredded + sparse element index in the layout metadata** | **Current**, E15: one round at every depth, no misses; footer +2.6% (StatPopGen) to +18% (events). |
+| **Shredded + sparse element index in the layout metadata** | **Current**, E15: one round at every depth, no misses. Anchors every 65,536 elements until E39; on the grid of the heaviest column's chunks since E42/E43; footer +8% (StatPopGen) to +40% (PolarSignals), 0.005% of the file. |
+| Anchors every 65,536 elements | Superseded, E39: an anchor interval is 1/16 of a chunk of `int8` and 64 MB of 256-float vectors. |
+| Anchors every 1 MiB of elements, greedily | Superseded, E42: anchors land nowhere in particular, so a read between two is two or three chunks. |
+| Anchors on the grid of the list's own elements | Superseded, E43: under a second list a cell of inner lists spreads over many chunks of the leaf. |
+| Anchors thinned against the chunks the element layout really has | Not built. Would make the index exact where the writer dictionary-encodes the heaviest column (PolarSignals' is about three times what its chunks need): saves 20-60 KB a file, ties the list writer to the layouts beneath it. |
 | Index in a segment of its own instead of the footer | Open. Costs a round unless it is in the file's tail read. Only worth it if the footer bytes are the problem (E25 measures how coarse the index can be). |
 | Index derived from the offsets' zone maps (min and max per zone are element bounds) | Rejected on reasoning, though it needs no format change. Its granularity is list rows: a zone of 8,192 StatPopGen lists is 26M elements, 400 anchors' worth, so one variant would read 26 MB of genotypes. And the zone table is a segment: a round at scan start. |
 | Chunk-local lists (every row chunk holds its own offsets and elements) | Not built. The same row-to-element map, paid for with a layout node per chunk and per field (about 30 B each) instead of 5 B an anchor, and with compression windows cut at row chunks. |
 | Lengths instead of offsets (ORC, ListView) | Not built. Needs a prefix sum to find anything, so it needs the same index, and offsets already compress as deltas. |
 | Repetition and definition levels (Parquet, Lance) | Rejected on research: a leaf then needs no separate offsets read, which the index already gives in one round, and assembling from levels costs more CPU than offsets. |
-| Fixed-size lists for constant lengths | Not needed: with equally long lists the index's estimate is exact. |
+| Fixed-size lists for constant lengths | Not needed: the index is exact to the chunk whatever the lengths. |
 
 Other formats reach the same structure by another road: Parquet's offset index (first row of
 each page), ORC's row index (positions every 10,000 rows), Lance's repetition index. All are a
@@ -2644,8 +2680,8 @@ footer so that it costs no read.
 | Option | Status |
 | ------ | ------ |
 | Offsets, then exactly the elements they name | The fallback path; what a file without an index does. |
-| Everything between the anchors around the selection, with the offsets | **Current** for all but short single runs, E15. Not announced by a filter, E28. |
-| The rows one run probably holds, by interpolation | Kept, E17/E26: `LIMIT` on nested columns is 1.2-1.5x without it. Its size threshold is gone (E26). |
+| Everything between the anchors around the selection, with the offsets | **Current** for every selection, E15 and E44. Not announced by a filter, E28. |
+| The rows one run probably holds, by interpolation | Removed, E44. It was needed while the rows between two anchors multiplied with depth (E17/E26); on the leaf grid (E43) it changes no suite and costs one query 15 ms. |
 | Offsets first when the selection is scattered | Rejected, E27/E28: 3-8% on NVMe filters, minus 20% on S3. |
 | Offsets first when the read is heavy | Rejected, E27: PolarSignals' heavy queries gain on S3 by an accident of file layout, StatPopGen loses 15-35%. |
 | The average list length as a guess when there is no index | Deleted, E27: no file lacks the index. |
@@ -2658,7 +2694,9 @@ footer so that it costs no read.
 | ------ | ------ |
 | Chunks sized by leaf values, not rows | Kept, E9: 2M values a chunk, and 512 rows or more (E31). |
 | 2M-value chunks with twice the slots | Best everywhere (E24), but the slots are the shared budget of every scan, and 2M with the budget unchanged loses on S3 (E25). |
-| **Chunks that make up a slot of 4M values share it** | **Current**, E29 for heavy rows (two to a slot), E32 for light ones (`sparse` on S3 2.16x to 0.67x). The budget is untouched. |
+| **Chunks that make up a slot of 16M values share it** | **Current**, E29 for heavy rows, E32 for light ones (`sparse` on S3 2.16x to 0.67x), 16M and not 4M since E38b (StatPopGen on S3 at 16 and 8 cores 0.89 to 0.82). The budget is untouched. |
+| **Chunks cut finer for the cores pruning left idle** | **Current**, E41: 1% ranges 0.87 to 0.64 on NVMe; nothing pruned, nothing changes. |
+| Smaller chunks for every scan (#12435) | Rejected, E39/E40: wins 1% ranges, loses a tenth on full scans and 10% filters. |
 | Sizing by values only scans that read lists | **Current**, E32: every other scan gets upstream's chunks and slots exactly. Applied to all scans it takes V2 on flat data on S3 from 1.26x V1 to 1.10x; the engine owners' call. |
 | A list's read-ahead announced by the filter | Removed, E28: every filtered shape on S3 gains 15-20%. |
 | Withdrawing a filter's unneeded announcements | Removed, E31: worth 8-10% on single rows while lists registered their read-ahead (E24), nothing since they do not (E28). |

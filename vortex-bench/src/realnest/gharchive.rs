@@ -73,11 +73,15 @@ impl Benchmark for GithubArchiveBenchmark {
     /// GitHub Archive queries, numbered from Q0 in `sql/gharchive.sql` file order.
     fn queries(&self) -> anyhow::Result<Vec<(usize, String)>> {
         // `;`-separated; a `;` must not appear in a comment, or it would split a statement in two.
-        let queries_file = workspace_root()
-            .join("vortex-bench")
-            .join("sql")
-            .join("gharchive")
-            .with_extension("sql");
+        // Experiment (experiments/list-v2): `VORTEX_BENCH_GHARCHIVE_SQL` names another file.
+        let queries_file = match std::env::var_os("VORTEX_BENCH_GHARCHIVE_SQL") {
+            Some(path) => PathBuf::from(path),
+            None => workspace_root()
+                .join("vortex-bench")
+                .join("sql")
+                .join("gharchive")
+                .with_extension("sql"),
+        };
         let contents = fs::read_to_string(queries_file)?;
         Ok(contents
             .split_terminator(';')
@@ -149,6 +153,9 @@ impl Benchmark for GithubArchiveBenchmark {
     }
 
     fn expected_row_counts(&self) -> Option<Vec<usize>> {
+        if std::env::var_os("VORTEX_BENCH_GHARCHIVE_SQL").is_some() {
+            return None;
+        }
         Some(vec![1, 2, 100, 10, 82468])
     }
 
