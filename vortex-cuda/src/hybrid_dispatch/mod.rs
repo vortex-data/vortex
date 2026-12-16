@@ -94,16 +94,7 @@ pub(crate) async fn try_gpu_dispatch_optimized(
                 array.encoding_id()
             );
         }
-        DispatchPlan::Standalone | DispatchPlan::Unfused => {
-            trace!(encoding = %array.encoding_id(), "standalone dispatch");
-            ctx.cuda_session()
-                .kernel(&array.encoding_id())
-                .ok_or_else(|| {
-                    vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id())
-                })?
-                .execute(array.clone(), ctx)
-                .await
-        }
+        DispatchPlan::Standalone | DispatchPlan::Unfused => execute_standalone(array, ctx).await,
         DispatchPlan::Fused(plan) => {
             let materialized = plan.materialize(ctx).await?;
             let num_stages = materialized.dispatch_plan.num_stages();
@@ -115,6 +106,19 @@ pub(crate) async fn try_gpu_dispatch_optimized(
             pending_subtrees,
         } => execute_partially_fused(array, plan, pending_subtrees, ctx).await,
     }
+}
+
+async fn execute_standalone(
+    array: &ArrayRef,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
+    let encoding = array.encoding_id();
+    trace!(%encoding, "standalone dispatch");
+    ctx.cuda_session()
+        .kernel(&encoding)
+        .ok_or_else(|| vortex_err!("No CUDA kernel for encoding {encoding:?}"))?
+        .execute(array.clone(), ctx)
+        .await
 }
 
 async fn execute_partially_fused(
