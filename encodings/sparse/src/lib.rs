@@ -64,6 +64,7 @@ use crate::canonical::append_sparse_to_varbin;
 use crate::canonical::append_sparse_to_varbinview;
 use crate::canonical::execute_sparse;
 
+mod arrow;
 mod block;
 mod canonical;
 mod compute;
@@ -90,6 +91,7 @@ use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 pub fn initialize(session: &VortexSession) {
     session.register_array(Sparse, Sparse);
     kernel::initialize(session);
+    arrow::register_arrow_exporters(session);
 
     let aggregate_fns = session.aggregate_fns();
     aggregate_fns.register_aggregate_kernel(
