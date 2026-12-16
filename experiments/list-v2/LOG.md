@@ -2581,6 +2581,40 @@ listbench 137), 148 hashes equal, and the 13 that differ are the eleven `LIMIT 1
 (no `ORDER BY`) and the two sums of doubles over an unnest (`structs` 31, `events` 43), as
 in every earlier check.
 
+## E45: why #12435 leads on StatPopGen q07 and q08 on NVMe (2026-12-16)
+
+The one place #12435 was ahead of this branch (E42: 0.73 and 0.76 of V1 against 0.93 and
+0.92). Both queries are `SELECT *` of one row, or of a 700-bp window, from a file of about
+1,000 columns. Fifteen iterations each, NVMe, minimum and median in ms (`q7-*`, `q7f-*`):
+
+| Build, files | q07 | q08 |
+| ------------ | --- | --- |
+| V1, list layout | 186.0, 189.7 | 191.7, 195.5 |
+| This branch, leaf grid | 173.8, 176.1 | 181.0, 182.8 |
+| This branch, index ignored | 177.8, 179.6 | 183.7, 186.0 |
+| #12435, list layout | 138.8, 139.9 | 147.0, 148.8 |
+| This branch, **no list layout** | 271.6, 273.0 | 278.2, 279.4 |
+| #12435, **no list layout** | 228.3, 230.1 | 233.3, 235.4 |
+| This branch + the two fixes below | **131.0, 132.9** | **137.2, 140.1** |
+
+- **It is not list code.** #12435 is 43 ms ahead on files that hold no list layout at all,
+  the same 35-43 ms it is ahead on the list files. The two branches' bases are 33 upstream
+  commits apart, none in the scan.
+- **It is two planning fixes for wide projections that #12435 carries** beside its list
+  work: `minimal_covering_set` of the projected field paths compared every pair of paths
+  (quadratic in the fields projected, paid by every scan that is planned), and comparing two
+  bound expressions, or checking what a root is bound to, compared the scope's whole struct
+  dtype once per root instead of once (`vortex-array/src/dtype/field.rs`,
+  `expr/bound_expression.rs`).
+- **Confirmed by applying just those two to this tree** (not committed): q07 174 to 131 ms
+  and q08 181 to 137, which is 0.70 and 0.72 of V1 and 6% ahead of #12435. No other
+  StatPopGen query moves by more than the minimum of fifteen iterations differs from the
+  minimum of E43's four (0-7% lower; q10 9%, on iterations that span 227 to 282 ms).
+
+So nothing in the list design is behind #12435. The two fixes are general, independent of
+lists and not this branch's work: they should land on their own from #12435, and when they
+do q07 and q08 improve here by the same 43 ms.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
