@@ -21,7 +21,7 @@ use bindgen::Abi;
 use bindgen::callbacks::ParseCallbacks;
 
 // You can substitute this URL for https://github.com/duckdb/duckdb/releases/download
-// We use own infrastructure for testing pre-release builds
+// We use own infrastructure for testing pre-release and sanitizer builds.
 const DUCKDB_RELEASES_URL: &str = "https://ci-builds.vortex.dev";
 
 const DUCKDB_SOURCE_RELEASE_URL: &str = "https://github.com/duckdb/duckdb/archive/refs/tags";
@@ -232,6 +232,39 @@ enum DuckDBVersion {
     Commit(String),  // Download precompiled libraries from R2, build from source on a miss.
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sanitizer {
+    Address,
+    Thread,
+}
+
+impl Sanitizer {
+    fn from_env() -> Option<Self> {
+        let enabled = env::var("CARGO_CFG_SANITIZE").unwrap_or_default();
+        [Sanitizer::Address, Sanitizer::Thread]
+            .into_iter()
+            .find(|sanitizer| enabled.split(',').any(|name| name == sanitizer.name()))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Sanitizer::Address => "address",
+            Sanitizer::Thread => "thread",
+        }
+    }
+
+    fn flags(self) -> &'static [&'static str] {
+        match self {
+            Sanitizer::Address => &[
+                "-fsanitize=address,undefined",
+                "-fno-sanitize=vptr",
+                "-fno-sanitize-recover=all",
+            ],
+            Sanitizer::Thread => &["-fsanitize=thread"],
+        }
+    }
+}
+
 impl std::fmt::Display for DuckDBVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -362,8 +395,7 @@ fn extract(archive: &Path, dest: &Path) {
     zip::ZipArchive::new(file).unwrap().extract(dest).unwrap();
 }
 
-/// Whether a source path is needed to build against a prebuilt DuckDB: the headers, and the
-/// TPC-H queries duckdb-bench reads.
+/// Whether source path is needed to build against a prebuilt DuckDB
 fn is_prebuilt_source_entry(path: &Path) -> bool {
     let mut components = path.components().map(|c| c.as_os_str());
     match components.next().and_then(|c| c.to_str()) {
@@ -407,7 +439,12 @@ fn extract_prebuilt_source(archive: &Path, dest: &Path) {
 
 /// Download DuckDB library archive from R2 and extract it.
 /// Return false if archive is not available or download failed
-fn download_prebuilt(version: &DuckDBVersion, library_dir: &Path, target: &str) -> bool {
+fn download_prebuilt(
+    version: &DuckDBVersion,
+    library_dir: &Path,
+    target: &str,
+    sanitizer: Option<Sanitizer>,
+) -> bool {
     let (platform, arch) = match target {
         "aarch64-apple-darwin" | "x86_64-apple-darwin" => ("osx", "universal"),
         "x86_64-unknown-linux-gnu" => ("linux", "amd64"),
@@ -422,10 +459,10 @@ fn download_prebuilt(version: &DuckDBVersion, library_dir: &Path, target: &str) 
 
     // This isn't exactly required, but a separate name IMO is better since
     // windows builds require static libs
-    let archive_name = if platform == "windows" {
-        format!("libduckdb-{platform}-{arch}-static.zip")
-    } else {
-        format!("libduckdb-{platform}-{arch}.zip")
+    let archive_name = match sanitizer {
+        Some(sanitizer) => format!("libduckdb-{platform}-{arch}-{}.zip", sanitizer.name()),
+        None if platform == "windows" => format!("libduckdb-{platform}-{arch}-static.zip"),
+        None => format!("libduckdb-{platform}-{arch}.zip"),
     };
     let url = format!("{DUCKDB_RELEASES_URL}/{version}/{archive_name}");
     let archive_path = library_dir.join(&archive_name);
@@ -447,7 +484,7 @@ fn download_prebuilt(version: &DuckDBVersion, library_dir: &Path, target: &str) 
     true
 }
 
-fn build_duckdb(version: &DuckDBVersion, duckdb_repo_dir: &Path) {
+fn build_duckdb(version: &DuckDBVersion, duckdb_repo_dir: &Path, sanitizer: Option<Sanitizer>) {
     if let Err(e) = Command::new("make").arg("--version").output() {
         println!("cargo:error=make is required to build DuckDB: {e}");
         exit(1);
@@ -457,22 +494,23 @@ fn build_duckdb(version: &DuckDBVersion, duckdb_repo_dir: &Path) {
         exit(1);
     }
 
-    println!("cargo:info=Building DuckDB from source (this may take a while)...");
-    let (asan_option, tsan_option) = if env_true("VX_DUCKDB_SAN") {
-        ("0", "1") // DISABLE_SANITIZER=0 enables ASAN, THREADSAN=1 enables TSAN
-    } else {
-        ("1", "0")
+    println!("cargo:info=Building DuckDB from source");
+    let (asan_option, tsan_option) = match sanitizer {
+        Some(Sanitizer::Address) => ("0", "0"),
+        Some(Sanitizer::Thread) => ("1", "1"),
+        None => ("1", "0"),
     };
 
     // If we're building from a commit we need to build some extensions
     // statically, otherwise DuckDB tries to load them from an http endpoint
     // with version 0.0.1 (all non-tagged builds) which doesn't exist.
-    let (static_extensions, link_extensions) = match version {
-        DuckDBVersion::Release(_) => ("parquet", "0"),
+    let (static_extensions, link_extensions) = match (version, sanitizer) {
+        (_, Some(_)) => ("parquet;tpch;tpcds;icu", "1"),
+        (DuckDBVersion::Release(_), None) => ("parquet", "0"),
         // tpch/tpcds/parquet needed for benchmarks
         // icu needed for timestamptz tests
         // httpfs needed for s3 write test
-        DuckDBVersion::Commit(_) => ("parquet;tpch;tpcds;icu;httpfs", "1"),
+        (DuckDBVersion::Commit(_), None) => ("parquet;tpch;tpcds;icu;httpfs", "1"),
     };
 
     let envs = [
@@ -486,11 +524,29 @@ fn build_duckdb(version: &DuckDBVersion, duckdb_repo_dir: &Path) {
         ("LINK_CORE_EXTENSIONS", link_extensions),
     ];
 
-    let output = Command::new("make")
-        .current_dir(duckdb_repo_dir)
-        .envs(envs)
-        .output()
-        .unwrap();
+    let mut make = Command::new("make");
+    make.current_dir(duckdb_repo_dir).envs(envs);
+    if let Some(sanitizer) = sanitizer {
+        make.env("RELEASE_SANITIZER", "1")
+            .env("DISABLE_UBSAN", "1")
+            .env("DISABLE_SHELL", "1")
+            .env("DISABLE_CPP_UNITTESTS", "1")
+            .env(
+                "EXTRA_CMAKE_VARIABLES",
+                // jemalloc allocations aren't accounted by asan
+                "-DBUILD_UNITTESTS=0 -DENABLE_JEMALLOC=0",
+            )
+            .env("CXXFLAGS", sanitizer.flags().join(" "));
+        for (key, compiler) in [("CC", "clang"), ("CXX", "clang++")] {
+            if env::var_os(key).is_none() {
+                make.env(key, compiler);
+            }
+        }
+        if let DuckDBVersion::Release(_) = version {
+            make.env("OVERRIDE_GIT_DESCRIBE", version.to_string());
+        }
+    }
+    let output = make.output().unwrap();
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -506,6 +562,7 @@ fn try_build_duckdb(
     library_dir: &Path,
     version: &DuckDBVersion,
     build_type: &str,
+    sanitizer: Option<Sanitizer>,
 ) {
     let repo_dir = source_dir.join(version.archive_inner_dir_name());
     let library_marker = library_dir.join(BUILD_MARKER);
@@ -513,7 +570,7 @@ fn try_build_duckdb(
         return;
     }
 
-    build_duckdb(version, &repo_dir);
+    build_duckdb(version, &repo_dir, sanitizer);
     clear_dir(library_dir);
 
     let build_src_dir = repo_dir.join("build").join(build_type).join("src");
@@ -534,6 +591,30 @@ fn try_build_duckdb(
         exit(1);
     }
     fs::write(&library_marker, format!("{version}\n{build_type}\n")).unwrap();
+}
+
+fn prepare_source(version: &DuckDBVersion, cache_root: &Path, source_dir: &Path, full: bool) {
+    let source_archive_url = match version {
+        DuckDBVersion::Release(v) => format!("{DUCKDB_SOURCE_RELEASE_URL}/v{v}.zip"),
+        DuckDBVersion::Commit(c) => format!("{DUCKDB_SOURCE_COMMIT_URL}/{c}.zip"),
+    };
+    let extract_marker = source_dir.join(EXTRACT_MARKER);
+    let partial_extract_marker = source_dir.join(PARTIAL_EXTRACT_MARKER);
+    let source_archive_path = cache_root.join(format!("duckdb-source-{version}.zip"));
+    if extract_marker.exists() || (!full && partial_extract_marker.exists()) {
+        drop(fs::remove_file(&source_archive_path));
+        return;
+    }
+    download_url(&source_archive_url, &source_archive_path);
+    clear_dir(source_dir);
+    if full {
+        extract(&source_archive_path, source_dir);
+        fs::write(&extract_marker, version.to_string()).unwrap();
+    } else {
+        extract_prebuilt_source(&source_archive_path, source_dir);
+        fs::write(&partial_extract_marker, version.to_string()).unwrap();
+    }
+    fs::remove_file(&source_archive_path).unwrap();
 }
 
 /// Generate rust functions with bindgen from C sources.
@@ -589,8 +670,12 @@ fn bindgen_c2rust(crate_dir: &Path, duckdb_include_dir: &Path) {
 }
 
 /// Generate libvortex_duckdb.*
-fn compile_cpp(duckdb_include_dir: &Path) {
+fn compile_cpp(duckdb_include_dir: &Path, sanitizer: Option<Sanitizer>) {
     let mut build = cc::Build::new();
+
+    if let Some(sanitizer) = sanitizer {
+        build.flags(sanitizer.flags());
+    }
 
     let has_debuginfo = env::var("DEBUG")
         .map(|v| !matches!(v.as_str(), "false" | "0" | "none" | ""))
@@ -698,7 +783,6 @@ fn vortex_version(crate_dir: &Path) {
 fn main() {
     println!("cargo:rerun-if-changed=cpp/include");
     println!("cargo:rerun-if-env-changed=VX_DUCKDB_DEBUG");
-    println!("cargo:rerun-if-env-changed=VX_DUCKDB_SAN");
     println!("cargo:rerun-if-env-changed=DEBUG");
     println!("cargo:rerun-if-env-changed=CARGO_HTTP_TIMEOUT");
     println!("cargo:rerun-if-env-changed=HTTP_TIMEOUT");
@@ -730,7 +814,7 @@ fn main() {
         );
         bindgen_c2rust(&crate_dir, &duckdb_include_dir);
         cbindgen_rust2c(&crate_dir);
-        compile_cpp(&duckdb_include_dir);
+        compile_cpp(&duckdb_include_dir, Sanitizer::from_env());
         return;
     }
 
@@ -754,38 +838,14 @@ fn main() {
 
     let debug_duckdb = env_true("VX_DUCKDB_DEBUG");
     let build_type = if debug_duckdb { "debug" } else { "release" };
-    let sanitizer_suffix = if env_true("VX_DUCKDB_SAN") {
-        "-san"
-    } else {
-        ""
-    };
+    let sanitizer = Sanitizer::from_env();
+    let sanitizer_suffix = sanitizer.map_or(String::new(), |s| format!("-{}", s.name()));
 
     let source_dir = cache_root.join(format!("duckdb-source-{version}"));
-    let source_archive_url = match &version {
-        DuckDBVersion::Release(v) => format!("{DUCKDB_SOURCE_RELEASE_URL}/v{v}.zip"),
-        DuckDBVersion::Commit(c) => format!("{DUCKDB_SOURCE_COMMIT_URL}/{c}.zip"),
-    };
-
     let inner_dir = source_dir.join(version.archive_inner_dir_name());
     // Only building DuckDB from source needs the whole tree.
     let needs_full_source = debug_duckdb || matches!(version, DuckDBVersion::Commit(_));
-    let extract_marker = source_dir.join(EXTRACT_MARKER);
-    let partial_extract_marker = source_dir.join(PARTIAL_EXTRACT_MARKER);
-    let source_archive_path = cache_root.join(format!("duckdb-source-{version}.zip"));
-    if extract_marker.exists() || (!needs_full_source && partial_extract_marker.exists()) {
-        drop(fs::remove_file(&source_archive_path));
-    } else {
-        download_url(&source_archive_url, &source_archive_path);
-        clear_dir(&source_dir);
-        if needs_full_source {
-            extract(&source_archive_path, &source_dir);
-            fs::write(&extract_marker, version.to_string()).unwrap();
-        } else {
-            extract_prebuilt_source(&source_archive_path, &source_dir);
-            fs::write(&partial_extract_marker, version.to_string()).unwrap();
-        }
-        fs::remove_file(&source_archive_path).unwrap();
-    }
+    prepare_source(&version, &cache_root, &source_dir, needs_full_source);
 
     drop(fs::remove_file(&duckdb_dir));
     drop(fs::remove_dir_all(&duckdb_dir));
@@ -800,34 +860,38 @@ fn main() {
     } else {
         "prebuilt"
     };
-    let prebuilt_library_dir =
-        cache_root.join(format!("duckdb-lib-{version}-{target}-{prebuilt_kind}"));
+    let prebuilt_library_dir = cache_root.join(format!(
+        "duckdb-lib-{version}-{target}-{prebuilt_kind}{sanitizer_suffix}"
+    ));
     let source_library_dir = cache_root.join(format!(
         "duckdb-lib-{version}-{target}-{build_type}{sanitizer_suffix}"
     ));
 
     let library_dir = if debug_duckdb {
-        try_build_duckdb(&source_dir, &source_library_dir, &version, build_type);
+        try_build_duckdb(
+            &source_dir,
+            &source_library_dir,
+            &version,
+            build_type,
+            sanitizer,
+        );
         source_library_dir
+    } else if download_prebuilt(&version, &prebuilt_library_dir, &target, sanitizer) {
+        prebuilt_library_dir
+    } else if matches!(version, DuckDBVersion::Release(_)) && sanitizer.is_none() {
+        println!("cargo:error=DuckDB release {version} not available in R2");
+        exit(1);
     } else {
-        match &version {
-            DuckDBVersion::Release(_) => {
-                if !download_prebuilt(&version, &prebuilt_library_dir, &target) {
-                    println!("cargo:error=DuckDB release {version} not available in R2");
-                    exit(1);
-                }
-                prebuilt_library_dir
-            }
-            DuckDBVersion::Commit(_) => {
-                if download_prebuilt(&version, &prebuilt_library_dir, &target) {
-                    prebuilt_library_dir
-                } else {
-                    println!("cargo:info=DuckDB commit {version} not in R2, building from source");
-                    try_build_duckdb(&source_dir, &source_library_dir, &version, build_type);
-                    source_library_dir
-                }
-            }
-        }
+        println!("cargo:info=DuckDB {version} not in R2, building from source");
+        prepare_source(&version, &cache_root, &source_dir, true);
+        try_build_duckdb(
+            &source_dir,
+            &source_library_dir,
+            &version,
+            build_type,
+            sanitizer,
+        );
+        source_library_dir
     };
 
     let library_dir_str = library_dir.display();
@@ -859,5 +923,5 @@ fn main() {
     let duckdb_include_dir = inner_dir.join("src").join("include");
     bindgen_c2rust(&crate_dir, &duckdb_include_dir);
     cbindgen_rust2c(&crate_dir);
-    compile_cpp(&duckdb_include_dir);
+    compile_cpp(&duckdb_include_dir, sanitizer);
 }
