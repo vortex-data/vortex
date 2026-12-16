@@ -6,9 +6,10 @@ User documentation is on the [docs website](https://docs.vortex.dev/user-guide/d
 
 Install `ninja`, `cmake`, and a C++20 compiler.
 
-- For debug builds, launch `VX_DUCKDB_DEBUG=1 cargo build -p vortex-duckdb`.
-- For ASAN/TSAN builds, launch `VX_DUCKDB_DEBUG=1 VX_DUCKDB_SAN=1 cargo build -p
+- For debug builds, set `VX_DUCKDB_DEBUG=1` before `cargo build -p
   vortex-duckdb`.
+- For sanitizer builds, pass `-Zsanitizer=address` or `-Zsanitizer=thread` in
+  `RUSTFLAGS`.
 - For builds against a custom DuckDB tag or commit, change `build.rs`'s
   `DEFAULT_DUCKDB_VERSION`.
 

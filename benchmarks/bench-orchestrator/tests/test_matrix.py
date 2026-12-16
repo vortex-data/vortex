@@ -47,10 +47,11 @@ REGULAR_IDS = (
 COMPACT_IDS = tuple(
     benchmark_id for benchmark_id in REGULAR_IDS if benchmark_id not in {"polarsignals", "vortex-queries"}
 )
-DEVELOP_IDS = (*REGULAR_IDS[:-1], "tsbs-nvme", "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries")
+FULL_SUITE_IDS = ("tsbs-nvme", "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
+DEVELOP_IDS = (*REGULAR_IDS[:-1], *FULL_SUITE_IDS)
 # TPC-DS SF=10 on NVMe runs in the PR presets and nightly, not on every develop commit.
 PR_IDS = (*REGULAR_IDS[:7], "tpcds-nvme-10", *REGULAR_IDS[7:])
-PR_FULL_IDS = (*PR_IDS[:-1], "tsbs-nvme", "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries")
+PR_FULL_IDS = (*PR_IDS[:-1], *FULL_SUITE_IDS)
 # The benchmark cases each preset runs; a case covering every scan runs as several matrix entries.
 EXPECTED_GROUPS = {
     "develop": DEVELOP_IDS,
@@ -314,6 +315,11 @@ def test_pr_all_is_union_of_pr_compact_and_full() -> None:
         for preset in sources:
             if source := preset.get(benchmark_id):
                 assert cast("set[str]", source["data_formats"]) <= cast("set[str]", group["data_formats"])
+
+
+@pytest.mark.parametrize("preset", ["develop", "pr-full", "pr-all"])
+def test_westermo_runs_on_both_engines_and_formats(preset: str) -> None:
+    assert _group_targets(preset)["westermo"] == DEFAULT_SCANS
 
 
 def test_pr_full_covers_pr() -> None:

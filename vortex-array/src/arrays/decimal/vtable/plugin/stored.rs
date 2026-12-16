@@ -27,6 +27,7 @@ use crate::dtype::DecimalDType;
 use crate::dtype::DecimalType;
 use crate::serde::ArrayChildren;
 use crate::validity::Validity;
+use crate::vtable::deserialize_validity;
 
 /// A `vortex.decimal` node as it is stored, with its parts checked against its dtype and length.
 ///
@@ -81,7 +82,7 @@ impl StoredDecimal {
 
         DecimalData::validate(&values, values_type)?;
 
-        let validity = fixed_width::deserialize_validity(dtype.nullability(), len, children)?;
+        let validity = deserialize_validity(children, 0, dtype.nullability(), len)?;
 
         Ok(Self {
             decimal_dtype,

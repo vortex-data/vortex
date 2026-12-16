@@ -24,6 +24,8 @@ use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::struct_::StructDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::optimizer::ArrayOptimizer;
+use vortex::array::stats::Stat;
+use vortex::array::stats::StatsProvider;
 use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -375,6 +377,18 @@ pub trait CudaExecute: 'static + Send + Sync + Debug {
     /// Returns an error if execution fails on the GPU.
     async fn execute(&self, array: ArrayRef, ctx: &mut CudaExecutionCtx)
     -> VortexResult<Canonical>;
+}
+
+/// Returns the exact valid count when available without executing or reading back a mask.
+pub(crate) fn known_valid_count(validity: &Validity, len: usize) -> Option<usize> {
+    match validity {
+        Validity::NonNullable | Validity::AllValid => Some(len),
+        Validity::AllInvalid => Some(0),
+        Validity::Array(bits) => {
+            let sum = bits.statistics().get(Stat::Sum).as_exact()?;
+            usize::try_from(&sum).ok().filter(|&count| count <= len)
+        }
+    }
 }
 
 pub(crate) async fn execute_validity_cuda(

@@ -100,6 +100,8 @@ pub enum BenchmarkDataset {
     Tsbs,
     #[serde(rename = "vortex")]
     VortexQueries,
+    #[serde(rename = "westermo")]
+    Westermo,
 }
 
 impl BenchmarkDataset {
@@ -121,6 +123,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Job => "job",
             BenchmarkDataset::Tsbs => "tsbs",
             BenchmarkDataset::VortexQueries => "vortex",
+            BenchmarkDataset::Westermo => "westermo",
         }
     }
 }
@@ -157,6 +160,7 @@ impl Display for BenchmarkDataset {
             BenchmarkDataset::Job => write!(f, "job"),
             BenchmarkDataset::Tsbs => write!(f, "tsbs"),
             BenchmarkDataset::VortexQueries => write!(f, "vortex"),
+            BenchmarkDataset::Westermo => write!(f, "westermo"),
         }
     }
 }
@@ -221,6 +225,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::Tsbs => &["cpu"],
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],
+            BenchmarkDataset::Westermo => &["samples"],
         }
     }
 }

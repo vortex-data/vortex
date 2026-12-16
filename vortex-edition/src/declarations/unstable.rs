@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! The `unstable` edition family: experimental components with mutable wire contracts.
+//! The rolling `unstable` edition for experimental components with mutable wire contracts.
+//!
+//! Vortex and third-party plugins share this edition while their formats are under development.
 
 use crate::Edition;
 use crate::EditionDeclaration;
@@ -20,9 +22,8 @@ preview or a plugin edition before freezing; earlier experimental files acquire 
 guarantee.",
 };
 
-/// The shared draft edition. It never freezes, so it has no compatibility guarantee. Its date
-/// records when it was added.
-pub const UNSTABLE: EditionId = EditionId::new("unstable", 2026, 10, 0);
+/// The rolling edition for experimental formats with no compatibility guarantee.
+pub const UNSTABLE: EditionId = EditionId::undated(FAMILY.name);
 
 /// The edition declaration that lets plugins add experimental formats to [`UNSTABLE`].
 ///
@@ -34,7 +35,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         min_library_version: None,
     },
     added: &[
-        EditionMember::array(&"vortex.fixed_size_binary"),
+        EditionMember::array(&"vortex.binned"),
         EditionMember::array(&"vortex.patched.bool"),
         EditionMember::array(&"vortex.patched.float"),
         EditionMember::array(&"vortex.patched.integer"),

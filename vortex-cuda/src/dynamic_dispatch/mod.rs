@@ -423,13 +423,14 @@ impl ScalarOp {
 
     /// Dictionary gather: use current value as index into decoded values
     /// in shared memory (populated by an earlier input stage).
-    pub fn dict(values_smem_byte_offset: u32, output_ptype: PTypeTag) -> Self {
+    pub fn dict(values_smem_byte_offset: u32, values_len: u32, output_ptype: PTypeTag) -> Self {
         Self {
             op_code: ScalarOp_ScalarOpCode_DICT,
             output_ptype,
             params: ScalarParams {
                 dict: ScalarParams_DictParams {
                     values_smem_byte_offset,
+                    values_len,
                 },
             },
         }
@@ -583,6 +584,7 @@ mod tests {
     use vortex::encodings::fastlanes::FoRReferences;
     use vortex::encodings::runend::RunEnd;
     use vortex::encodings::sequence::Sequence;
+    use vortex::encodings::sparse::Sparse;
     use vortex::encodings::zigzag::ZigZag;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
@@ -1818,33 +1820,30 @@ mod tests {
     #[crate::test]
     async fn test_exactly_elements_per_block() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        // Exactly 2048 elements — one full block, no remainder
-        let bit_width: u8 = 6;
-        let len = 2048;
+        let len = ELEMENTS_PER_BLOCK as usize;
         let reference = 1000u32;
-        let max_val = (1u64 << bit_width).saturating_sub(1);
-        let residuals: Vec<u32> = (0..len)
-            .map(|i| (i as u64 % (max_val + 1)) as u32)
-            .collect();
-        let expected: Vec<u32> = residuals.iter().map(|&r| r + reference).collect();
+        let bp = bitpacked_array_u32(6, len, &mut ctx);
+        let array = FoR::try_new(bp.into_array(), reference.into())?.into_array();
+        let expected = PrimitiveArray::from_iter((reference..reference + 64).cycle().take(len));
 
-        let primitive = PrimitiveArray::new(Buffer::from(residuals), NonNullable);
-        let bp = BitPacked::encode(&primitive.into_array(), bit_width, &mut ctx)
-            .vortex_expect("bitpack");
-        let for_arr = FoR::try_new(
-            bp.into_array(),
-            Scalar::primitive(reference, Nullability::NonNullable),
-        )?;
-        let array = for_arr.into_array();
-
+        // Auto prefers the standalone FFOR kernel, so force each path on the same full block.
         let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
-        let canonical = try_gpu_dispatch(&array, &mut cuda_ctx).await?;
-        let result = CanonicalCudaExt::into_host(canonical, cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        let expected_arr = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
-        assert_arrays_eq!(result, expected_arr, &mut ctx);
+        for mode in [
+            CudaDispatchMode::DynDispatchOnly,
+            CudaDispatchMode::StandaloneOnly,
+        ] {
+            cuda_ctx = cuda_ctx.with_dispatch_mode(mode);
+            let actual = try_gpu_dispatch(&array, &mut cuda_ctx).await?;
+            assert!(
+                actual.as_primitive().buffer_handle().is_on_device(),
+                "{mode:?}"
+            );
+            let actual = actual
+                .into_host(cuda_ctx.execution_ctx())
+                .await?
+                .into_array();
+            assert_arrays_eq!(actual, expected, &mut ctx);
+        }
         Ok(())
     }
 
@@ -2221,6 +2220,31 @@ mod tests {
     }
 
     #[crate::test]
+    async fn test_alp_slice_with_sparse_integers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda = CudaSession::create_execution_ctx(&cuda_session())?;
+        let encoded = Sparse::try_new(
+            buffer![2u32, 5, 7].into_array(),
+            PrimitiveArray::from_option_iter([Some(125i64), Some(-250), Some(42)]).into_array(),
+            8,
+            Scalar::null_native::<i64>(),
+            &mut ctx,
+        )?;
+        let alp = ALP::try_new(encoded.into_array(), Exponents { e: 2, f: 0 }, None)?;
+        let slice = alp.into_array().slice(2..6)?;
+        assert!(matches!(
+            DispatchPlan::new(&slice, CudaDispatchMode::Auto)?,
+            DispatchPlan::PartiallyFused { pending_subtrees, .. }
+                if pending_subtrees.len() == 1 && pending_subtrees[0].len() == slice.len()
+        ));
+        let result = try_gpu_dispatch(&slice, &mut cuda).await?;
+        let result = result.into_host(cuda.execution_ctx()).await?.into_array();
+        let expected = PrimitiveArray::from_option_iter([Some(1.25f64), None, None, Some(-2.5)]);
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
     async fn alp_slice_device_patches() -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
         // Regression test for https://github.com/vortex-data/vortex/issues/7838#issuecomment-4452796116.
@@ -2327,6 +2351,39 @@ mod tests {
         let expected_arr = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
         assert_arrays_eq!(result, expected_arr, &mut cpu_ctx);
 
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_checks_codes_before_narrowing() -> VortexResult<()> {
+        let dict = DictArray::try_new(
+            buffer![1u64, 2, 1 << 32, 0].into_array(),
+            buffer![11u64, 22].into_array(),
+        )?;
+        let actual = decode_fused(&dict.into_array()).await?;
+        assert_arrays_eq!(
+            actual,
+            buffer![22u64, 0, 0, 11].into_array(),
+            &mut SESSION.create_execution_ctx()
+        );
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_fused_dict_checks_unbounded_bitpacked_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = buffer![2u32, 3, 2].into_array();
+        let offsets = BitPacked::encode(&buffer![0u32, 1, 0].into_array(), 1, &mut ctx)?;
+        // Code 3 can come from a patch, from the packed bits, or from the FoR reference.
+        for codes in [
+            BitPacked::encode(&codes, 1, &mut ctx)?.into_array(),
+            BitPacked::encode(&codes, 2, &mut ctx)?.into_array(),
+            FoR::try_new(offsets.into_array(), 2u32.into())?.into_array(),
+        ] {
+            let dict = DictArray::try_new(codes, buffer![11u32, 22, 33].into_array())?;
+            let actual = decode_fused(&dict.into_array()).await?;
+            assert_arrays_eq!(actual, buffer![33u32, 0, 33].into_array(), &mut ctx);
+        }
         Ok(())
     }
 
@@ -2791,7 +2848,7 @@ mod tests {
         Ok(())
     }
 
-    /// Dict with nullable codes must fall back to Unfused (not fused).
+    /// Dict with null codes must fall back to Unfused.
     #[test]
     fn test_dict_nullable_codes_rejected() -> VortexResult<()> {
         use vortex::buffer::buffer;
@@ -2803,31 +2860,23 @@ mod tests {
         let plan = DispatchPlan::new(&dict.into_array(), CudaDispatchMode::Auto)?;
         assert!(
             matches!(plan, DispatchPlan::Unfused),
-            "Dict with nullable codes should fall back to Unfused"
+            "Dict with null codes should fall back to Unfused"
         );
         Ok(())
     }
 
-    /// Dict with non-nullable codes but nullable values should still fuse.
+    /// Known-valid codes can fuse even when the dictionary values contain nulls.
+    #[rstest]
+    #[case::non_nullable(NonNullable)]
+    #[case::all_valid(Validity::AllValid)]
     #[crate::test]
-    async fn test_dict_nullable_values_fuses() -> VortexResult<()> {
+    async fn test_dict_nullable_values_fuses(#[case] validity: Validity) -> VortexResult<()> {
         let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
-
-        let codes = PrimitiveArray::new(buffer![0u32, 1, 2, 2, 1, 0], NonNullable);
+        let codes = PrimitiveArray::new(buffer![0u32, 1, 2, 2, 1, 0], validity);
         let values = PrimitiveArray::from_option_iter([Some(10u32), None, Some(30)]);
-        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
-
-        let gpu = dict
-            .clone()
-            .into_array()
-            .execute_cuda(&mut cuda_ctx)
-            .await?
-            .into_host(cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        assert_arrays_eq!(dict, gpu, &mut cpu_ctx);
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+        let gpu = decode_fused(&dict).await?;
+        assert_arrays_eq!(gpu, dict, &mut cpu_ctx);
         Ok(())
     }
 
