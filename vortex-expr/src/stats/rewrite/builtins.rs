@@ -648,6 +648,8 @@ mod tests {
                 ("e_nested", DType::Extension(nested_ext(NonNullable))),
                 ("e_d", DType::Extension(i32_ext(NonNullable))),
                 ("n", nested_struct_dtype()),
+                ("v", DType::Variant(NonNullable)),
+                ("v_nullable", DType::Variant(Nullability::Nullable)),
             ]),
             NonNullable,
         )
@@ -1226,6 +1228,18 @@ mod tests {
     }
 
     #[test]
+    fn forwards_null_count_through_variant_widening() -> VortexResult<()> {
+        let pred = is_not_null(cast(col("v"), DType::Variant(Nullability::Nullable)));
+        let nulls = stat(col("v"), Stat::NullCount);
+        assert_eq!(
+            falsify(&pred)?,
+            bind_opt(Some(eq(nulls.clone(), RowCount.new_expr(EmptyOptions, []))))?
+        );
+        assert_eq!(satisfy(&pred)?, bind_opt(Some(eq(nulls, lit(0u64))))?);
+        Ok(())
+    }
+
+    #[test]
     fn skips_stats_through_fallible_cast() -> VortexResult<()> {
         // Narrowing integer, signed-to-unsigned, float-to-int, and nullable-to-non-nullable casts
         // can fail on unread zones or selected rows.
@@ -1281,16 +1295,17 @@ mod tests {
             None
         );
 
-        // Types without a canonical cast kernel reject outer-nullability casts.
+        let narrow = is_not_null(cast(col("v_nullable"), DType::Variant(NonNullable)));
+        assert_eq!(falsify(&narrow)?, None);
+        assert_eq!(satisfy(&narrow)?, None);
+
+        // Union has no canonical cast kernel, even for widening nullability.
         let union_variants = UnionVariants::new(
             ["i"].into(),
             vec![DType::Primitive(PType::I32, NonNullable)],
         )?;
         let union_scope = DType::Struct(
-            StructFields::from_iter([
-                ("u", DType::Union(union_variants.clone(), NonNullable)),
-                ("v", DType::Variant(NonNullable)),
-            ]),
+            StructFields::from_iter([("u", DType::Union(union_variants.clone(), NonNullable))]),
             NonNullable,
         );
         let union_cast = is_not_null(cast(
@@ -1300,11 +1315,6 @@ mod tests {
         .bind(&union_scope)?;
         assert_eq!(union_cast.falsify(&SESSION)?, None);
         assert_eq!(union_cast.satisfy(&SESSION)?, None);
-
-        let variant_cast = is_not_null(cast(col("v"), DType::Variant(Nullability::Nullable)))
-            .bind(&union_scope)?;
-        assert_eq!(variant_cast.falsify(&SESSION)?, None);
-        assert_eq!(variant_cast.satisfy(&SESSION)?, None);
         Ok(())
     }
 }
