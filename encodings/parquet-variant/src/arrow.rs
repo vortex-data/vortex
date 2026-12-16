@@ -270,7 +270,7 @@ fn prune_shredded_object_struct(
         return Ok(None);
     };
     let nfields = st.names().len();
-    if nfields <= 1 {
+    if nfields == 0 {
         return Ok(None);
     }
 
@@ -307,9 +307,9 @@ fn prune_shredded_object_struct(
             .position(|n| n.as_ref() == "typed_value")
             .map(|j| (j, field_st.unmasked_field(j)));
         let object = tv.filter(|(_, child)| child.dtype().is_struct());
-        // A residual can shadow any field. Only a nested object can still benefit
-        // from pruning, so leave primitive children (including lazy validity) alone.
-        if parent_has_residual && object.is_none() {
+        // A residual can shadow any field, and an object must keep its last field.
+        // In either case only the children of a nested object can be pruned.
+        if (parent_has_residual || nfields == 1) && object.is_none() {
             kept_names.push(name);
             kept_fields.push(field.clone());
             continue;
@@ -2094,10 +2094,9 @@ mod tests {
     }
 
     #[rstest]
-    fn prunes_children_of_a_populated_object(session: VortexSession) -> VortexResult<()> {
-        let json = Arc::new(StringArray::from(vec![Some(
-            r#"{"event":{"a":"one"},"kind":"post"}"#,
-        )])) as ArrowArrayRef;
+    fn prunes_children_of_a_sole_populated_object(session: VortexSession) -> VortexResult<()> {
+        let json =
+            Arc::new(StringArray::from(vec![Some(r#"{"event":{"a":"one"}}"#)])) as ArrowArrayRef;
         let nested = DataType::Struct(
             vec![
                 Field::new("a", DataType::Utf8, true),
@@ -2105,13 +2104,7 @@ mod tests {
             ]
             .into(),
         );
-        let schema = DataType::Struct(
-            vec![
-                Field::new("event", nested, true),
-                Field::new("kind", DataType::Utf8, true),
-            ]
-            .into(),
-        );
+        let schema = DataType::Struct(vec![Field::new("event", nested, true)].into());
         let shredded = shred_variant(&json_to_variant(&json)?, &schema)?;
         let arr = ParquetVariant::from_arrow_variant(&shredded, &session.arrow())?;
         let mut ctx = session.create_execution_ctx();
