@@ -200,6 +200,14 @@ pub fn arrow_value_to_json(array: &dyn ArrowArray, idx: usize) -> serde_json::Va
                 serde_json::Value::String("<timestamp>".to_string())
             }
         }
+        DataType::Decimal32(..) => {
+            let arr = array.as_any().downcast_ref::<Decimal32Array>().unwrap();
+            serde_json::Value::String(arr.value_as_string(idx))
+        }
+        DataType::Decimal64(..) => {
+            let arr = array.as_any().downcast_ref::<Decimal64Array>().unwrap();
+            serde_json::Value::String(arr.value_as_string(idx))
+        }
         DataType::Decimal128(..) => {
             let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
             serde_json::Value::String(arr.value_as_string(idx))

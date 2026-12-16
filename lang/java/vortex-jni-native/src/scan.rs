@@ -46,12 +46,12 @@ use vortex::scan::PartitionStream;
 use vortex::scan::ScanRequest;
 use vortex::scan::selection::Selection;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
-use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 
 use crate::POOL;
 use crate::RUNTIME;
 use crate::arrow_compat::rebase_offsets;
+use crate::arrow_compat::to_java_arrow_schema;
 use crate::data_source::NativeDataSource;
 use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
@@ -274,7 +274,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_arrowSchema(
         let NativeScan::Pending(scan, _) = scan else {
             throw_runtime!("schema unavailable: scan already started");
         };
-        let arrow_schema = session.arrow().to_arrow_schema(scan.dtype())?;
+        let arrow_schema = to_java_arrow_schema(session, scan.dtype())?;
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
         unsafe {
             ptr::write(schema_addr as *mut FFI_ArrowSchema, ffi_schema);
@@ -425,7 +425,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_scanArrow(
         let array_stream = partition.execute()?;
         let dtype = array_stream.dtype().clone();
 
-        let schema = Arc::new(session.arrow().to_arrow_schema(&dtype)?);
+        let schema = Arc::new(to_java_arrow_schema(&session, &dtype)?);
         let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
 
         let handle = RUNTIME.handle();
