@@ -34,7 +34,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 /// others. Session variables rely on this so that encodings registered after a
 /// session is built remain visible to clones of that session.
 pub struct ArcSwapMap<K, V, S = DefaultHashBuilder> {
-    inner: Arc<ArcSwap<HashMap<K, V, S>>>,
+    pub(crate) inner: Arc<ArcSwap<HashMap<K, V, S>>>,
 }
 
 impl<K, V, S: Default> Default for ArcSwapMap<K, V, S> {
