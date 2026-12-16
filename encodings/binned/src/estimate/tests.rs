@@ -113,3 +113,45 @@ fn stratum_with_37_runs_does_not_collapse_rotation() {
     let ints = PrimitiveArray::from_iter((0..n).map(|i| (i % 17) as i32));
     assert!(estimate_int_binned_bpv(ints.as_view(), &mask).is_some());
 }
+
+#[test]
+#[ignore = "requires the pinned January 2024 NYC taxi inputs"]
+fn report_taxi_estimator_error() -> VortexResult<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("TAXI_DIR").expect("test inputs"));
+    let mut ctx = test_session().create_execution_ctx();
+    let mut table = String::from(
+        "## Binned vs Vortex #13308 estimates\n\nBits per value. Positive error means the estimate is too high. Actual size uses the encoded array's nbytes().\n\n| Column | Batch rows | Estimate | Actual | Error |\n| --- | ---: | ---: | ---: | ---: |\n",
+    );
+    for column in ["fare_amount", "tip_amount", "total_amount", "trip_distance"] {
+        let bytes = std::fs::read(dir.join(column)).expect("taxi column");
+        assert_eq!(bytes.len(), 262_144 * 8);
+        let vals: Vec<_> = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
+            .collect();
+        for rows in [262_144, 8192] {
+            let mut estimated = 0.0;
+            let mut actual_bytes = 0u64;
+            let mask = Mask::new_true(rows);
+            for chunk in vals.chunks_exact(rows) {
+                estimated += estimate_learned_f64_bpv(chunk, &mask).expect("estimate");
+                let input = PrimitiveArray::from_iter(chunk.iter().copied());
+                let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+                actual_bytes += encoded.as_array().nbytes();
+            }
+            let est = estimated / (vals.len() / rows) as f64;
+            let actual = (actual_bytes * 8) as f64 / vals.len() as f64;
+            assert!(est.is_finite() && actual > 0.0);
+            table.push_str(&format!(
+                "| {column} | {rows} | {est:.4} | {actual:.4} | {:+.4} |\n",
+                est - actual
+            ));
+        }
+    }
+    println!("{table}");
+    std::fs::write(dir.join("results.md"), table).expect("record measurements");
+    Ok(())
+}
