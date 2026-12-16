@@ -12,6 +12,7 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
@@ -129,6 +130,24 @@ impl AggregateFnVTable for VariantKeys {
 
     fn is_saturated(&self, _: AggregateArgs<'_, EmptyOptions>, state: &Self::Partial) -> bool {
         state.is_none()
+    }
+
+    fn try_accumulate_defined(
+        &self,
+        args: AggregateArgs<'_, EmptyOptions>,
+        state: &mut Self::Partial,
+        batch: &DefinedBatch<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        // Parent nulls contribute no keys. Select visible rows before canonicalization
+        // so a validity wrapper does not hide the storage kernel.
+        let defined = batch.definedness();
+        let visible = defined.present() & defined.defined();
+        if !visible.all_false() {
+            let rows = batch.stored().filter(visible)?.execute::<Columnar>(ctx)?;
+            self.accumulate(args, state, &rows, ctx)?;
+        }
+        Ok(true)
     }
 
     fn accumulate(

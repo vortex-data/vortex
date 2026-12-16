@@ -27,16 +27,11 @@ use arrow_schema::Fields;
 pub use infer::InferredShredding;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
-use vortex_aggregates::variant_keys::KeyFilter;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
@@ -47,35 +42,6 @@ use vortex_error::vortex_err;
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
-
-/// The key statistic must include unsampled fields and fields with Variant null values.
-#[derive(Debug)]
-pub(crate) struct ParquetVariantKeys;
-
-impl DynAggregateKernel for ParquetVariantKeys {
-    fn aggregate(
-        &self,
-        _: &AggregateFnRef,
-        batch: &ArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let storage = batch.as_::<ParquetVariant>();
-        if storage.typed_value().is_some() || storage.value().is_none() {
-            // The binary value alone cannot prove absence on a partially shredded input.
-            return Ok(Some(Scalar::null(DType::Binary(Nullability::Nullable))));
-        }
-        let mut keys = KeyFilter::default();
-        visit_rows(&storage, ctx, |_, value| {
-            if let PqVariant::Object(object) = value {
-                for field in object.iter_try() {
-                    keys.insert(field?.0);
-                }
-            }
-            Ok(())
-        })?;
-        Ok(Some(keys.scalar()))
-    }
-}
 
 /// Shreds the unshredded storage `array` by `schema`.
 ///

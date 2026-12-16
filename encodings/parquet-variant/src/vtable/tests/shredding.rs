@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -17,6 +18,7 @@ use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray as VxStruct;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -499,10 +501,42 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
     Ok(())
 }
 
+#[tokio::test]
+async fn key_statistics_do_not_decode_deeply_nested_arrays() -> VortexResult<()> {
+    let session = file_session()?;
+    // Wrap a Variant null in 129 singleton arrays with two-byte offsets.
+    let mut value = vec![0u8];
+    for _ in 0..129 {
+        let mut array = vec![0x07, 1, 0, 0];
+        array.extend_from_slice(&u16::try_from(value.len())?.to_le_bytes());
+        array.extend(value);
+        value = array;
+    }
+    let input = ParquetVariant::try_new(
+        Validity::NonNullable,
+        VarBinViewArray::from_iter_bin([EMPTY_VARIANT_METADATA_BYTES]).into_array(),
+        Some(VarBinViewArray::from_iter_bin([value]).into_array()),
+        None,
+    )?
+    .into_array();
+    let file = write_file(
+        &session,
+        &input,
+        WriteStrategyBuilder::from_session(&session),
+    )
+    .await?;
+    assert_eq!(file.row_count(), 1);
+    Ok(())
+}
+
 #[rstest]
+#[case::root(false, false)]
+#[case::nested(true, false)]
+#[case::nullable_parent(true, true)]
 #[tokio::test]
 async fn variant_keys_prune_only_zones_missing_the_field(
-    #[values(false, true)] nested: bool,
+    #[case] nested: bool,
+    #[case] nullable: bool,
 ) -> VortexResult<()> {
     let session = file_session()?;
     let first = variants(&session, &[r#"{"kind":"a","early":"yes"}"#])?;
@@ -516,8 +550,14 @@ async fn variant_keys_prune_only_zones_missing_the_field(
         ],
     )?;
     let (input, column) = if nested {
-        let wrap = |payload| -> VortexResult<ArrayRef> {
-            let event = VxStruct::from_fields(&[("payload", payload)])?.into_array();
+        let wrap = |payload: ArrayRef| -> VortexResult<ArrayRef> {
+            let validity = if nullable {
+                Validity::from_iter((0..payload.len()).map(|i| i != 1))
+            } else {
+                Validity::NonNullable
+            };
+            let event = VxStruct::try_from_iter_with_validity([("payload", payload)], validity)?
+                .into_array();
             Ok(VxStruct::from_fields(&[("event", event)])?.into_array())
         };
         (
