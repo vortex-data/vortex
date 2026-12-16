@@ -599,6 +599,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -614,6 +615,7 @@ mod tests {
 
     use super::*;
     use crate::LayoutId;
+    use crate::layouts::compressed::CompressingStrategy;
     use crate::layouts::flat::Flat;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::table::TableStrategy;
@@ -1111,7 +1113,13 @@ mod tests {
         let zone_map = ZoneMapOptions::new(zone_len(2), aggregates);
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            FlatLayoutStrategy::default(),
+            CompressingStrategy::new(
+                FlatLayoutStrategy::default(),
+                // The test session registers built-in encodings but enables no editions.
+                BtrBlocksCompressorBuilder::from_session(&SESSION)
+                    .disable_editions()
+                    .build(),
+            ),
             ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
         );
 

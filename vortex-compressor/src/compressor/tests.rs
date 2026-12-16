@@ -1096,6 +1096,26 @@ fn ratio_tie_between_immediate_and_deferred_favors_immediate() -> VortexResult<(
     Ok(())
 }
 
+#[rstest]
+fn constant_list_respects_encoding_policy(
+    #[values(true, false)] allow_constant: bool,
+) -> VortexResult<()> {
+    let list = Scalar::list(
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        vec![Scalar::from(1i32), Scalar::from(2i32)],
+        Nullability::NonNullable,
+    );
+    let array = ConstantArray::new(list, 3).into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressed = compressor()
+        .with_allow_constant(allow_constant)
+        .compress(&array, &mut ctx)?;
+
+    assert_eq!(compressed.is::<Constant>(), allow_constant);
+    assert_arrays_eq!(compressed, array, &mut ctx);
+    Ok(())
+}
+
 #[test]
 fn all_null_array_compresses_to_constant() -> VortexResult<()> {
     let array = PrimitiveArray::new(

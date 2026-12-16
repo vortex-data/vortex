@@ -12,6 +12,7 @@ use vortex_array::CanonicalValidity;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
@@ -164,7 +165,8 @@ impl Selection {
 impl CascadingCompressor {
     /// Compresses an array using cascading adaptive compression.
     ///
-    /// First canonicalizes and compacts the array, then applies optimal compression schemes.
+    /// Keeps existing constants when allowed. Otherwise, canonicalizes and compacts the array
+    /// before choosing compression schemes.
     ///
     /// # Errors
     ///
@@ -184,6 +186,12 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        // A constant already stores one scalar. Expanding a nested scalar can create
+        // more buffers than a single segment can address, even for one row.
+        if self.allow_constant && array.is::<Constant>() {
+            return Ok(array.clone());
+        }
+
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
