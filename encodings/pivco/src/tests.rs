@@ -218,10 +218,8 @@ fn slices_scalars_and_nested_slices_match_canonical() -> VortexResult<()> {
 
 #[test]
 fn vertical_blocks_share_buffers_and_roundtrip_slices() -> VortexResult<()> {
-    // A flat left child and a right leaf ensure both buffers have data.
-    let tree = PivcoTree::from_bytes(&[1, 2, 0, 1, 2, 3, 0, 4])
-        .map_err(map_pivco_err)?
-        .with_vertical_packing();
+    // A vertical two-bit subtree (0x12) and a right leaf exercise both headers and bodies.
+    let tree = PivcoTree::from_bytes(&[1, 0x12, 0, 1, 2, 3, 0, 4]).map_err(map_pivco_err)?;
     let values = [0, 1, 2, 3, 4].repeat(800);
     let encoded =
         EncodedBytes::encode_with_tree(&values, tree, ByteOptions::ph().with_block_size(1000))
