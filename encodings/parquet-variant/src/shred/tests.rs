@@ -239,6 +239,28 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
 }
 
 #[test]
+fn presence_threshold_is_inclusive() -> VortexResult<()> {
+    let mut rows = vec![r#"{"job":"x"}"#; 40];
+    rows[0] = r#"{"job":"x","edge":"a","rare":"r"}"#;
+    rows[1] = r#"{"job":"x","edge":"b"}"#;
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let policy = InferredShredding::default();
+    let actual = policy.infer_schema(&raw, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(actual, Some(object(&[("edge", utf8()), ("job", utf8())])));
+    let sparse = policy.with_min_presence_percent(1);
+    assert_eq!(
+        sparse.infer_schema(&raw, &mut SESSION.create_execution_ctx())?,
+        Some(object(&[
+            ("edge", utf8()),
+            ("job", utf8()),
+            ("rare", utf8())
+        ]))
+    );
+    Ok(())
+}
+
+#[test]
 fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
     let overrides = object(&[("commit", object(&[("operation", utf8())]))]);
     let policy = InferredShredding::default()
@@ -848,8 +870,8 @@ fn resample_interval_configuration() -> VortexResult<()> {
     let chunk = variants()?.execute::<VariantArray>(&mut SESSION.create_execution_ctx())?;
     let default = InferredShredding::default();
     assert_eq!(default.sample_rows(0, None), Some(1024));
-    assert_eq!(default.sample_rows(999_999, Some(&chunk)), None);
-    assert_eq!(default.sample_rows(1_000_000, Some(&chunk)), Some(1024));
+    assert_eq!(default.sample_rows(65_535, Some(&chunk)), None);
+    assert_eq!(default.sample_rows(65_536, Some(&chunk)), Some(1024));
 
     let clamped = InferredShredding::default().with_resample_interval(0);
     assert_eq!(clamped.sample_rows(0, Some(&chunk)), None);

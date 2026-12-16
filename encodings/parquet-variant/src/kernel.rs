@@ -13,6 +13,7 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
+use arrow_schema::Schema;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -250,6 +251,15 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             && !arrow
                 .from_arrow_field(field)
                 .is_ok_and(|dtype| &dtype == parent.dtype())
+        {
+            return Ok(None);
+        }
+
+        if let Some(field) = &as_type
+            && Schema::new(vec![Arc::clone(field)])
+                .flattened_fields()
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
         {
             return Ok(None);
         }
@@ -632,6 +642,7 @@ mod tests {
         vortex_functions::initialize(&session);
         crate::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         session
     });
 
@@ -997,6 +1008,33 @@ mod tests {
     }
 
     #[test]
+    fn test_variant_get_unshredded_as_fieldless_struct() -> VortexResult<()> {
+        let array =
+            make_unshredded_json_array(vec![Some(r#"{"a": {}}"#), Some(r#"{"a": 1}"#), Some("5")])?;
+        let fieldless =
+            VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::Nullable);
+        let requested = VortexDType::struct_([("a", fieldless)], Nullability::NonNullable);
+
+        let result = execute_variant_get(array, "$", Some(requested))?;
+
+        let expected = VortexStructArray::try_from_iter_with_validity(
+            [(
+                "a",
+                VortexStructArray::try_new(
+                    FieldNames::default(),
+                    Vec::<ArrayRef>::new(),
+                    3,
+                    Validity::from_iter([true, false, false]),
+                )?
+                .into_array(),
+            )],
+            Validity::from_iter([true, true, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
     fn test_variant_get_unshredded_field_as_variant() -> VortexResult<()> {
         let arr = make_unshredded_json_array(vec![
             Some(r#"{"a": "ok"}"#),
@@ -1027,6 +1065,37 @@ mod tests {
         );
         assert_nth_scalar_is_null!(result, 3, &mut ctx);
 
+        Ok(())
+    }
+
+    /// A string does not cast to an enum, so an enum target, alone or in a struct, reads as null.
+    #[rstest]
+    #[case::enum_target(false)]
+    #[case::struct_of_enum_target(true)]
+    fn test_variant_get_unshredded_as_enum(#[case] in_struct: bool) -> VortexResult<()> {
+        let metadata = EnumMetadata::try_new(["enum_0"])?;
+        let enum_dtype = VortexDType::Extension(
+            ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?.erased(),
+        );
+        let dtype = if in_struct {
+            VortexDType::Struct(
+                StructFields::new(FieldNames::from([""]), vec![enum_dtype]),
+                Nullability::Nullable,
+            )
+        } else {
+            enum_dtype
+        };
+        let arr = make_unshredded_json_array(vec![
+            Some(r#""enum_0""#),
+            Some(r#""other""#),
+            Some("1"),
+            None,
+        ])?;
+
+        let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
+
+        let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
