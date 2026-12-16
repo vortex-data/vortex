@@ -46,9 +46,12 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future::BoxFuture;
 use futures::stream;
+use futures::stream::BoxStream;
 use object_store::ObjectMeta;
 use tracing::Instrument;
+use vortex::array::ArrayRef;
 use vortex::dtype::DType;
 use vortex::error::VortexError;
 use vortex::error::VortexExpect;
@@ -270,6 +273,23 @@ fn fold_filter_equalities(
 
 impl FileOpener for VortexOpener {
     fn open(&self, file: PartitionedFile) -> DFResult<FileOpenFuture> {
+        let scan = self.open_scan(file, false)?;
+        Ok(async move {
+            match scan.await? {
+                OpenedScan::Arrow(stream) => Ok(stream),
+                OpenedScan::Vortex(_) => Err(exec_datafusion_err!("Expected an Arrow scan")),
+            }
+        }
+        .boxed())
+    }
+}
+
+impl VortexOpener {
+    fn open_scan(
+        &self,
+        file: PartitionedFile,
+        allow_raw: bool,
+    ) -> DFResult<BoxFuture<'static, DFResult<OpenedScan>>> {
         // Calculate the output schema before replacing partition columns with literals so it
         // retains the table and partition-field metadata declared by the plan.
         let output_schema = Arc::new(
@@ -346,7 +366,7 @@ impl FileOpener for VortexOpener {
             if let Some(file_pruner) = file_pruner.as_mut()
                 && file_pruner.should_prune_initial().await?
             {
-                return Ok(stream::empty().boxed());
+                return Ok(OpenedScan::Arrow(stream::empty().boxed()));
             }
 
             let vxf = opener.open_vortex_file(&file).await?;
@@ -354,7 +374,7 @@ impl FileOpener for VortexOpener {
             // Check if there are rows in this file. If not, we can save
             // ourselves some work and return an empty stream.
             if vxf.row_count() == 0 {
-                return Ok(stream::empty().boxed());
+                return Ok(OpenedScan::Arrow(stream::empty().boxed()));
             }
 
             let this_file_schema = opener.file_physical_schema(&file, &vxf)?;
@@ -474,6 +494,21 @@ impl FileOpener for VortexOpener {
             let residual_filter = residual_filter
                 .map(|expr| reassign_expr_columns(expr, &stream_schema))
                 .transpose()?;
+            // V2 aggregates can keep native encodings for a pure column remap.
+            // Residuals, limits and live file pruning require the Arrow adapters below.
+            let raw_columns = if allow_raw
+                && projection_pushdown
+                && residual_filter.is_none()
+                && limit.is_none()
+                && file_pruner.as_ref().is_none_or(|p| !p.is_watching())
+            {
+                leftover_projection
+                    .iter()
+                    .map(|p| p.expr.downcast_ref::<df_expr::Column>().map(df_expr::Column::index))
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
             let projector = leftover_projection.make_projector(&stream_schema)?;
 
             let byte_range = file
@@ -500,7 +535,7 @@ impl FileOpener for VortexOpener {
             if let Some(filter) = &native_filter
                 && vxf.can_prune_bound_async(filter).await.unwrap_or(false)
             {
-                return Ok(stream::empty().boxed());
+                return Ok(OpenedScan::Arrow(stream::empty().boxed()));
             }
 
             let stream = if scan_v2 {
@@ -517,7 +552,7 @@ impl FileOpener for VortexOpener {
                     // Every partition maps the same byte boundary to the same row boundary.
                     let rows = partition_row_range(bytes, file.object_meta.size, vxf.row_count());
                     if rows.is_empty() {
-                        return Ok(stream::empty().boxed());
+                        return Ok(OpenedScan::Arrow(stream::empty().boxed()));
                     }
                     builder = builder.with_row_range(rows);
                 }
@@ -544,6 +579,9 @@ impl FileOpener for VortexOpener {
                     Some(concurrency) => ScanDriver::new(handle, concurrency, has_output_ordering),
                     None => ScanDriver::with_budget(handle, chunk_budget, has_output_ordering),
                 };
+                if let Some(indices) = raw_columns {
+                    return Ok(OpenedScan::raw(driver.run_prepared(scan, Ok), indices));
+                }
                 Ok(driver.run_prepared(scan, map_batch))
             } else {
                 // Share V1 layout readers across partitions of the same file generation.
@@ -574,7 +612,7 @@ impl FileOpener for VortexOpener {
                         &scan_builder,
                     )?;
                     let Some(rows) = split_aligned_row_range(bytes, splits.as_ref()) else {
-                        return Ok(stream::empty().boxed());
+                        return Ok(OpenedScan::Arrow(stream::empty().boxed()));
                     };
                     scan_builder = scan_builder
                         .with_row_range(rows)
@@ -637,9 +675,9 @@ impl FileOpener for VortexOpener {
             if let Some(file_pruner) = file_pruner
                 && file_pruner.is_watching()
             {
-                Ok(PrunableStream::new(file_pruner, stream).boxed())
+                Ok(OpenedScan::Arrow(PrunableStream::new(file_pruner, stream).boxed()))
             } else {
-                Ok(stream)
+                Ok(OpenedScan::Arrow(stream))
             }
         }
         .in_current_span()
@@ -857,7 +895,61 @@ impl VortexOpener {
         let col_stats = aggregate_stats_to_df(&aggregates, bound_expr.dtype(), &target_arrow_type);
         Ok(Some((split_rows, col_stats)))
     }
+
+    /// Preserve dictionary encodings for aggregates when the scan can run natively.
+    pub(crate) fn open_vortex_chunks(
+        &self,
+        file: PartitionedFile,
+    ) -> DFResult<BoxFuture<'static, DFResult<VortexChunkStream>>> {
+        let scan = self.open_scan(file, true)?;
+        Ok(async move {
+            Ok(match scan.await? {
+                OpenedScan::Arrow(stream) => stream.map_ok(ScanChunk::Arrow).boxed(),
+                OpenedScan::Vortex(stream) => stream,
+            })
+        }
+        .boxed())
+    }
 }
+
+/// Choose the output representation once per file, after adapting the predicate and projection.
+enum OpenedScan {
+    Arrow(BoxStream<'static, DFResult<RecordBatch>>),
+    Vortex(VortexChunkStream),
+}
+
+impl OpenedScan {
+    fn raw(
+        stream: BoxStream<'static, vortex::error::VortexResult<ArrayRef>>,
+        indices: Vec<usize>,
+    ) -> Self {
+        let column_indices: Arc<[usize]> = indices.into();
+        Self::Vortex(
+            stream
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+                .map_ok(move |chunk| ScanChunk::Vortex {
+                    chunk,
+                    column_indices: Arc::clone(&column_indices),
+                })
+                .boxed(),
+        )
+    }
+}
+
+/// A chunk yielded by [`VortexOpener::open_vortex_chunks`].
+pub(crate) enum ScanChunk {
+    /// A raw Vortex struct chunk (still keeping dictionary encodings un-expanded) alongside the
+    /// index mapping from output schema columns to struct fields.
+    Vortex {
+        chunk: ArrayRef,
+        column_indices: Arc<[usize]>,
+    },
+    /// Fallback materialized Arrow [`RecordBatch`] (used when residual filters, limits,
+    /// or non-trivial leftover projections apply).
+    Arrow(RecordBatch),
+}
+
+pub(crate) type VortexChunkStream = BoxStream<'static, DFResult<ScanChunk>>;
 
 /// A file's natural split boundaries plus the precomputed byte each split is assigned to,
 /// enabling [`split_aligned_row_range`] to translate a DataFusion byte range into row
