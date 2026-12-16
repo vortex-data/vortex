@@ -79,9 +79,10 @@ fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option
 
 const ESTIMATE_SAMPLE_TARGET: usize = 2048;
 
-/// Fast estimated bits-per-value for an explicit f64 bin table.
+/// Estimated bits per value for an explicit `f64` bin table.
+/// Returns `None` for a mismatched mask or insufficient valid samples.
 pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
-    if vals.len() < 256 {
+    if vals.len() < 256 || mask.len() != vals.len() || mask.all_false() {
         return None;
     }
     let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
@@ -96,9 +97,10 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
     estimate_explicit(&mut sample, vals.len(), true)
 }
 
-/// Fast estimated bits-per-value for an explicit f32 bin table.
+/// Estimated bits per value for an explicit `f32` bin table.
+/// Returns `None` for a mismatched mask or insufficient valid samples.
 pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
-    if vals.len() < 256 {
+    if vals.len() < 256 || mask.len() != vals.len() || mask.all_false() {
         return None;
     }
     let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
@@ -126,12 +128,13 @@ pub struct IntBinnedEstimate {
 
 /// Estimate integer compression from a sample, trying `Pow2` first when all
 /// sampled values are non-negative. Binary samples need no learned table.
+/// Returns `None` for a mismatched mask or a sample without valid integers.
 pub fn estimate_int_binned_bpv(
     prim: vortex_array::ArrayView<'_, vortex_array::arrays::Primitive>,
     mask: &Mask,
 ) -> Option<IntBinnedEstimate> {
     let n = prim.len();
-    if n == 0 || matches!(mask, Mask::AllFalse(_)) {
+    if mask.len() != n || mask.all_false() {
         return None;
     }
     let ptype = prim.ptype();
