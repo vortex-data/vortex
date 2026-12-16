@@ -6,7 +6,6 @@ dynamic = ["version", "description", "authors"]
 readme = "README.md"
 dependencies = [
     "pyarrow>=25.0.0",
-    "substrait>=0.23.0,<0.29.0",
     "typing-extensions>=4.5.0",
 ]
 requires-python = ">= 3.11"
@@ -89,6 +88,7 @@ dev = [
     "pytest-codspeed>=5.0.3",
     "pytest-xdist>=3.5.0",
     "ray>=2.48",
+    "substrait>=0.23.0,<0.29.0",
     # forced transitive bumps
     "protobuf>=6.33.5",
 ]

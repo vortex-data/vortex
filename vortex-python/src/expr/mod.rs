@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::error::Error;
 use std::ops::Deref;
 
 use prost::Message;
+use pyo3::exceptions::PyNotImplementedError;
 use pyo3::exceptions::PyTypeError;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
@@ -13,6 +15,7 @@ use vortex::aggregate_fn::NumericalAggregateOpts;
 use vortex::dtype::FieldName;
 use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability;
+use vortex::error::VortexError;
 use vortex::expr;
 use vortex::expr::Expression;
 use vortex::expr::ScalarFnExprExt;
@@ -113,6 +116,8 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
     // Serialization
     m.add_function(wrap_pyfunction!(deserialize, &m)?)?;
+    m.add_function(wrap_pyfunction!(_from_substrait, &m)?)?;
+    m.add_function(wrap_pyfunction!(_substrait_literal, &m)?)?;
 
     m.add_class::<PyExpr>()?;
 
@@ -489,6 +494,31 @@ pub fn deserialize(data: &[u8]) -> PyVortexResult<PyExpr> {
     Ok(PyExpr {
         inner: Expression::from_proto(&proto, session())?,
     })
+}
+
+fn substrait_error(error: VortexError) -> PyErr {
+    if let Some(source) = error
+        .source()
+        .and_then(|e| e.downcast_ref::<vortex_substrait::Unsupported>())
+    {
+        PyNotImplementedError::new_err(source.to_string())
+    } else {
+        PyValueError::new_err(error.to_string())
+    }
+}
+
+#[pyfunction]
+fn _from_substrait(py: Python<'_>, data: &[u8]) -> PyResult<Vec<PyExpr>> {
+    let expressions = py
+        .detach(|| vortex_substrait::decode(data))
+        .map_err(substrait_error)?;
+    Ok(expressions.into_iter().map(PyExpr::from).collect())
+}
+
+#[pyfunction]
+fn _substrait_literal(data: &[u8]) -> PyResult<PyExpr> {
+    let scalar = vortex_substrait::decode_literal(data).map_err(substrait_error)?;
+    Ok(PyExpr::from(lit(scalar)))
 }
 
 /// Create an expression that represents a literal value.

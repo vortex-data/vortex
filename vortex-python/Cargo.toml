@@ -65,6 +65,7 @@ vortex = { workspace = true, features = [
 vortex-arrow = { workspace = true }
 vortex-cloud = { workspace = true, features = ["opendal"] }
 vortex-python-abi = { path = "../vortex-python-abi" }
+vortex-substrait = { workspace = true }
 vortex-tui = { workspace = true, optional = true }
 
 [dev-dependencies]

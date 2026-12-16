@@ -39,6 +39,8 @@ UNSIGNED_NULL_CASES: list[UnsignedNullCase] = [
 
 TEMPORAL_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.timestamp("us"), datetime(2024, 1, 2, 3, 4, 5, 6), datetime(2024, 1, 2)),
+    (pa.timestamp("s", tz="UTC"), -1, 1),
+    (pa.timestamp("ms", tz="UTC"), 1, -1),
     (pa.timestamp("us", tz="UTC"), -1, 1),
     (pa.date32(), date(2024, 1, 2), date(2024, 1, 3)),
     (pa.time64("us"), time(3, 4, 5, 6), time(3, 4)),
@@ -198,10 +200,7 @@ class TestArrowToVortexWithViews:
 class TestArrowToVortexTemporal:
     """Temporal literals are built as typed values, since Vortex does not cast integers to them."""
 
-    @pytest.mark.parametrize(
-        ("arrow_type", "value", "other"),
-        [*TEMPORAL_CASES, (pa.timestamp("s", tz="UTC"), -1, 1), (pa.timestamp("ms", tz="UTC"), 1, -1)],
-    )
+    @pytest.mark.parametrize(("arrow_type", "value", "other"), TEMPORAL_CASES)
     def test_equality(self, arrow_type: pa.DataType, value: object, other: object) -> None:
         schema = pa.schema([("col", arrow_type)])
         vortex_expr = arrow_to_vortex(pc.field("col") == pa.scalar(value, type=arrow_type), schema)
