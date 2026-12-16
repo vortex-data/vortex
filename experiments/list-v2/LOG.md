@@ -2772,10 +2772,10 @@ the bytes written (`e49.out`).
 
 | Suite | Index: wall, CPU | No index | No list layout | Index bytes | List layout to flat, file size |
 | ----- | ---------------- | -------- | -------------- | ----------- | ------------------------------ |
-| StatPopGen SF 100 | 9.2 / 8.9 s, 127 s | 8.7 / 8.9 s, 128 s | 6.9 s, 70 s | 83,392 | 1.627 to 1.752 GB (0.93) |
-| PolarSignals SF 1 | 4.6 / 4.5 s, 27 s | 4.5 / 4.5 s, 27 s | 1.3 s, 16 s | 25,032 | 659 to 670 MB (0.98) |
-| GitHub Archive | 21.1 / 20.8 s, 315 s | 21.0 / 21.0 s, 315 s | 20.6 s, 355 s | 3,328 | 3.199 to 3.315 GB (0.96) |
-| listbench SF 10, 11 tables | 96 / 92 s, 2,708 s | 94 s, 2,667 s | 83 s, 2,594 s | 404,032 | 21.07 to 20.91 GB (1.01) |
+| StatPopGen SF 100 | 9.2 / 8.9 s, 127 s | 8.7 / 8.9 s, 128 s | 6.9 / 5.1 s, 70 s | 83,392 | 1.627 to 1.752 GB (0.93) |
+| PolarSignals SF 1 | 4.6 / 4.5 s, 27 s | 4.5 / 4.5 s, 27 s | 1.3 / 1.3 s, 16 s | 25,032 | 659 to 670 MB (0.98) |
+| GitHub Archive | 21.1 / 20.8 s, 315 s | 21.0 / 21.0 s, 315 s | 20.6 / 20.6 s, 355 s | 3,328 | 3.199 to 3.315 GB (0.96) |
+| listbench SF 10, 11 tables | 96 / 92 s, 2,708 s | 94 / 92 s, 2,667 s | 83 / 84 s, 2,594 s | 404,032 | 21.07 to 20.91 GB (1.01) |
 
 - **Recording the index costs nothing that can be measured**: wall and CPU are the same
   with and without it in every suite. Weighing the heaviest column reads the sizes of
@@ -2783,7 +2783,7 @@ the bytes written (`e49.out`).
 - **The index is 0.0001% to 0.005% of the file.** GitHub Archive's 11 lists cost 3.3 KB
   between them: the lists are short and sparse, so few cells of any column are crossed.
 - **The list layout itself costs write time** where lists are heavy: StatPopGen 8.9 s
-  against 6.9 (CPU 127 s against 70), PolarSignals 4.5 s against 1.3. That is the cost of
+  against 5.1-6.9 (CPU 127 s against 70), PolarSignals 4.5 s against 1.3. That is the cost of
   shredding (every leaf through its own repartition, dictionary and compressor), which was
   there before this branch. The files it writes are 2-7% smaller on the three real suites.
 
