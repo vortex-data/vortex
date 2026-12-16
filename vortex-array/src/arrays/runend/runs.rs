@@ -32,49 +32,25 @@ use crate::arrays::runend::RunEndArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
-use crate::matcher::Matcher;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
-
-/// Opt-in conversion of an encoding to an equivalent `RunEnd` or `Constant` array.
-pub type ExecuteRunsFn<V> = fn(ArrayView<'_, V>, &mut ExecutionCtx) -> VortexResult<ArrayRef>;
-
-struct RunsInput;
-
-impl Matcher for RunsInput {
-    type Match<'a> = &'a ArrayRef;
-
-    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is::<RunEnd>()
-            || array.is::<Constant>()
-            || array.is::<Chunked>()
-            || array.is::<Masked>()
-            || array.is::<Dict>()
-            || array.execute_runs_fn().is_some())
-        .then_some(array)
-    }
-}
 
 /// Executes `array` into a [`RunEnd`] or [`Constant`] array when its encoding holds runs,
 /// otherwise executes as usual.
 ///
 /// Encodes dictionary codes and masked-constant validity without comparing logical values,
-/// and preserves runs supplied by encoding hooks. Chunks containing runs become one [`RunEnd`]
+/// and preserves runs supplied by registered kernels. Chunks containing runs become one [`RunEnd`]
 /// with rebased ends and chunked values. Adjacent runs need not have distinct values.
 /// Opt-in because decoding the run form of a masked constant is slower for flat-data callers.
 pub fn execute_runs(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    let array = execute_chunk(array, ctx)?;
+    let array = super::to_runs::execute_chunk(array, ctx)?;
     match array.as_opt::<Chunked>() {
         Some(chunks) => concat_runs(chunks, ctx),
         None => Ok(array),
     }
 }
 
-fn execute_chunk(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    let array = array.execute_until::<RunsInput>(ctx)?;
-    if let Some(encode) = array.execute_runs_fn() {
-        return encode(&array, ctx);
-    }
+pub(super) fn execute_builtin(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     if let Some(dict) = array.as_opt::<Dict>() {
         let codes = execute_runs(dict.codes().clone(), ctx)?;
         if let Some(constant) = codes.as_opt::<Constant>() {
@@ -163,7 +139,7 @@ fn concat_runs(chunks: ArrayView<'_, Chunked>, ctx: &mut ExecutionCtx) -> Vortex
             }
             _ => {}
         }
-        let chunk = execute_chunk(chunk, ctx)?;
+        let chunk = super::to_runs::execute_chunk(chunk, ctx)?;
         if let Some(nested) = chunk.as_opt::<Chunked>() {
             pending.extend(nested.chunks().into_iter().rev());
             continue;

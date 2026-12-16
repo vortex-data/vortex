@@ -730,12 +730,6 @@ impl ArrayRef {
         self.0.data.reduce(self)
     }
 
-    pub(crate) fn execute_runs_fn(
-        &self,
-    ) -> Option<fn(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef>> {
-        self.0.data.execute_runs_fn()
-    }
-
     /// See [`VTable::block_source`].
     pub(crate) fn block_source(
         &self,

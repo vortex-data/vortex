@@ -11,8 +11,9 @@ pub use iter::slice_relative_ends;
 mod array;
 pub mod compress;
 mod runs;
-pub use runs::ExecuteRunsFn;
 pub use runs::execute_runs;
+mod to_runs;
+pub use to_runs::ToRuns;
 pub(crate) mod compute;
 pub mod decompress_bool;
 mod iter;
@@ -37,6 +38,7 @@ use vortex_session::VortexSession;
 pub(crate) fn initialize(session: &VortexSession) {
     kernel::initialize(session);
     rules::register_parent_rules(session);
+    to_runs::initialize(session);
 }
 
 #[cfg(test)]

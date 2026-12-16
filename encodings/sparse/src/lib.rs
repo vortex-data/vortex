@@ -26,7 +26,6 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::runend::ExecuteRunsFn;
 use vortex_array::block::BlockSource;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builders::ArrayBuilder;
@@ -253,10 +252,6 @@ impl VTable for Sparse {
 
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
         SparseSlots::NAMES[idx].to_string()
-    }
-
-    fn execute_runs() -> Option<ExecuteRunsFn<Self>> {
-        Some(runs::execute_runs)
     }
 
     fn block_source(
