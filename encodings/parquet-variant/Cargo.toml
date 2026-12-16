@@ -60,3 +60,8 @@ harness = false
 name = "parquet_variant_probe"
 path = "benches/probe.rs"
 harness = false
+
+[[bench]]
+name = "parquet_variant_shredding"
+path = "benches/shredding.rs"
+harness = false
