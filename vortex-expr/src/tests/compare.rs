@@ -23,6 +23,7 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::Expression;
+use crate::bound;
 use crate::col;
 use crate::compare_with_mode;
 use crate::eq;
@@ -179,13 +180,12 @@ fn test_struct_comparison() {
 
 const CANONICAL: CompareMode = CompareMode::new(FloatOrder::Canonical);
 
-/// A comparison with a literal that has no floats uses the total order, so rewrites that need the
-/// total order still apply to it. A float literal keeps the requested mode.
+/// Only literals whose dtype contains floats retain the requested order.
 #[rstest]
-#[case::integer(Scalar::from(1i32), CompareMode::TOTAL_ORDER)]
-#[case::string(Scalar::from("a"), CompareMode::TOTAL_ORDER)]
+#[case::integer(Scalar::from(1i32), CompareMode::UNSPECIFIED)]
+#[case::string(Scalar::from("a"), CompareMode::UNSPECIFIED)]
 #[case::float(Scalar::from(1.0f64), CANONICAL)]
-#[case::integer_list(int_list_scalar(), CompareMode::TOTAL_ORDER)]
+#[case::integer_list(int_list_scalar(), CompareMode::UNSPECIFIED)]
 fn compare_with_mode_keeps_default_mode_without_floats(
     #[case] value: Scalar,
     #[case] expected: CompareMode,
@@ -202,4 +202,29 @@ fn int_list_scalar() -> Scalar {
         vec![1i32.into()],
         Nullability::NonNullable,
     )
+}
+
+#[test]
+fn unspecified_order_is_checked_when_the_operand_dtype_is_known() -> VortexResult<()> {
+    let predicate = eq(root(), root());
+    for dtype in [PType::I32.into(), DType::Utf8(Nullability::Nullable)] {
+        assert_eq!(
+            predicate.bind(&dtype)?.dtype(),
+            &DType::Bool(dtype.nullability())
+        );
+    }
+
+    let float = DType::Primitive(PType::F64, Nullability::Nullable);
+    let list = DType::List(Arc::new(float.clone()), Nullability::Nullable);
+    for dtype in [float, list] {
+        let err = predicate.bind(&dtype).unwrap_err();
+        assert!(
+            err.to_string().contains("requires an explicit float order"),
+            "{err}"
+        );
+        let operand = root().bind(&dtype)?;
+        assert!(bound::eq(operand.clone(), operand.clone()).is_err());
+        bound::compare_with_mode(CompareOperator::Eq, CANONICAL, operand.clone(), operand)?;
+    }
+    Ok(())
 }
