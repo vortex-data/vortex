@@ -25,6 +25,7 @@ use vortex_array::arrays::Decimal;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
@@ -42,6 +43,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::compare::comparable;
+use vortex_array::scalar_fn::builtin::compare::scalar_cmp;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -382,6 +384,32 @@ impl ScalarFnVTable for Between {
         }
     }
 
+    /// A null value makes both comparisons null, so the row is null without reading its bounds,
+    /// which batch execution does not evaluate for a null value either.
+    fn probe_scalar(
+        &self,
+        options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let value = args.get(0)?;
+        if value.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+
+        let lower = scalar_cmp(&args.get(1)?, &value, options.lower_strict.to_operator())?;
+        let upper = scalar_cmp(&value, &args.get(2)?, options.upper_strict.to_operator())?;
+        // Kleene `AND`: a false comparison decides the row even when the other one is null.
+        let result = match (lower.as_bool().value(), upper.as_bool().value()) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        Ok(match result {
+            Some(result) => Scalar::bool(result, args.dtype().nullability()),
+            None => Scalar::null(args.dtype().clone()),
+        })
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
@@ -445,6 +473,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::test_harness::to_int_indices;
     use vortex_array::validity::Validity;
@@ -749,6 +778,26 @@ mod tests {
             [None, None, None]
         );
 
+        Ok(())
+    }
+
+    /// A null value makes the row null whatever its bounds are, so a row probe must not evaluate
+    /// a bound that batch execution never reads.
+    #[test]
+    fn null_array_skips_failing_bound() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let array = PrimitiveArray::from_option_iter([None::<i32>]).into_array();
+        let failing = buffer![1i32]
+            .into_array()
+            .numeric(buffer![0i32].into_array(), NumericOperator::Div)?;
+        let upper = buffer![5i32].into_array();
+
+        let result = array.between(failing, upper, NON_STRICT)?;
+
+        let expected = ConstantArray::new(Scalar::null(Bool(Nullability::Nullable)), 1);
+        assert!(result.execute_scalar(0, ctx)?.is_null());
+        assert!(result.repeated_probe().execute_scalar(0, ctx)?.is_null());
+        assert_arrays_eq!(result, expected, ctx);
         Ok(())
     }
 
