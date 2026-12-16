@@ -2873,6 +2873,65 @@ CI benchmarks: run 49835913460 (`pr-bench-sql.yml`, preset `pr-all`, benchmarks
 compact, DataFusion and DuckDB, and PolarSignals regular on NVMe; CI has no compact or S3
 entry for PolarSignals.
 
+## E51: CI on the draft PR, and what DuckDB showed (2026-12-16)
+
+CI benchmark runs on #13431 (96-core `c8gd.metal-24xl`; PR / `develop`, where `develop` runs
+these suites on V1 with the list layout; hot = median after the first run).
+
+DataFusion, the bar:
+
+| Suite | Regular | Compact |
+| ----- | ------- | ------- |
+| PolarSignals SF 1, NVMe | 0.76 | not in CI |
+| StatPopGen SF 100, NVMe | 0.97 | 0.96 |
+| StatPopGen SF 100, S3 (real) | 0.73 | 0.78 |
+| Nested TPC-H SF 1, NVMe | 0.94 | 0.95 |
+
+Real S3 lands where the bandwidth-limited simulator put it (0.75).
+
+Un-pinning a suite moves DuckDB to V2 with it, and DuckDB was slower: StatPopGen q06 1.63 and
+q05 1.26 on NVMe, nested TPC-H 1.06 regular and 1.15 compact. Neither cause is in the list scan.
+
+1. **Half the threads.** The DuckDB V2 scan (`vortex-duckdb/src/scan_v2.rs`) hands each thread
+   two parts of a file (`CHUNKS_PER_THREAD = 2`, #11140, tuned on 4 vCPUs). A StatPopGen file
+   is 64 parts, so 32 threads work where V1 uses 64: nothing to see on this 32-core box, 1.6x on
+   96 cores. Locally, parts per thread 2 / 4 / 6 give q06 388 / 702 / 1,009 ms, and CI's V2
+   time (385 ms) is this box's. Rule: a thread takes a second part only while more parts are
+   left than the machine has cores. CI with it (`247aa55f7`): StatPopGen DuckDB 0.99 to 0.88
+   (compact 1.04 to 0.92), S3 0.93 to 0.73 (0.96 to 0.84), q06 385 to 224 ms; nested TPC-H 1.06
+   to 1.02 (1.15 to 1.08); flat TPC-H SF 1 level (1.02 / 0.98, mixed per query). Locally flat
+   TPC-H SF 1 on DuckDB V2 goes 1.04 to 0.98 of V1 (compact 0.97 to 0.92).
+2. **Elements decoded twice.** The DuckDB list exporter exports all of a list's elements in one
+   call. V2 hands them back as one piece per stored chunk; the chunked exporter decodes each
+   piece for its own exporter and then, the range crossing pieces, slices and decodes again
+   (`exporter/chunked.rs`). Counted for nested q06 on compact: pco decodes 113M values on V2,
+   85M on V1, the excess identical slices, and it tracks how often a part crosses a chunk
+   (32K-row chunks 1.7x, 131K 1.33x, 262K 1.11x, 524K 1.06x). Decoding the elements whole
+   first (`RecursiveCanonical`, four lines in `exporter/list.rs`): nested TPC-H compact 1.05 to
+   0.94 of V1 locally, StatPopGen 0.81 to 0.77, compact 0.88 to 0.79.
+
+Also from that run: DataFusion flat TPC-H SF 1 at 1.02, q16 1.08-1.09 in both formats. The
+partition grid is the only change of this branch that touches a flat scan of a file of under
+2.1M rows; locally it makes no difference (0.99-1.01 over two rounds, q16 1.00). Open until the
+grid's own CI run.
+
+Mistake to remember: `git add -A vortex-bench` with a 30 GB untracked data directory beside
+the ignored `data/` wrote a 13 GB temporary pack before I stopped it. Stage paths by name.
+
+### Split out (owner, 2026-12-16: "split those out as separate draft PRs but dont rebase 13431 on them yet")
+
+| PR | Change |
+| -- | ------ |
+| #13441 | DuckDB: a second part per thread only when parts outnumber cores |
+| #13442 | DuckDB: decode a list's elements once when exporting |
+| #13443 | DataFusion: an unfiltered `LIMIT` from the first rows of a file, once |
+| #13444 | Partition grid for a file of few rows |
+| #13445 | `listbench` (all 11 tables; `docs` and `multi_vec` were missing from the dataset's table list and the README) |
+
+Splitting showed the grid commit of #13431 carries a list-scan test
+(`list_layouts_scan_like_any_other`) that fails without the list scan; #13444 leaves it out.
+#13431 is untouched and still holds all of these but #13442 and #13445.
+
 ## Solution space, and where each branch stands (2026-12-16)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
