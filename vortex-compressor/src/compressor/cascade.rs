@@ -182,6 +182,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        let compress_ctx = compress_ctx.with_initial_states(self.initial_states.clone());
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
@@ -628,6 +629,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<EstimateScore> {
+        let compress_ctx = compress_ctx.with_initial_states(self.initial_states.clone());
         super::estimate_compression_ratio_with_sampling(self, scheme, data, compress_ctx, exec_ctx)
     }
 

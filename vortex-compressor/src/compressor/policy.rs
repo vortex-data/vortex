@@ -93,12 +93,17 @@ impl PlanReuseOptions {
     }
 }
 
+/// Invariant lifetime brand tying [`Candidate`], [`Selected`], and [`SchemeSelector`] to a single
+/// [`SelectionPolicy::select`] invocation so candidates cannot escape or be smuggled across nested
+/// child calls.
+type ScopeBrand<'a> = PhantomData<fn(&'a ()) -> &'a ()>;
+
 /// An isolated compressed candidate produced by [`SchemeSelector::try_scheme`] or
 /// [`SchemeSelector::estimate_and_compress`].
 #[derive(Debug)]
 pub struct Candidate<'a> {
-    /// Ties this output to the invocation that borrowed the execution context.
-    scope: PhantomData<&'a ()>,
+    /// Invariant lifetime brand tying this output to one `select` invocation.
+    scope: ScopeBrand<'a>,
     /// Compressed output array.
     array: ArrayRef,
     /// Scheme that produced `array`.
@@ -147,10 +152,12 @@ impl Candidate<'_> {
 }
 
 /// Opaque result returned by [`SchemeSelector::accept`] or [`SchemeSelector::unchanged`].
-pub struct Selected<'a>(pub(super) Selection, PhantomData<&'a ()>);
+pub struct Selected<'a>(pub(super) Selection, ScopeBrand<'a>);
 
 /// Engine handle passed to [`SelectionPolicy::select`] at a single cascade node.
 pub struct SchemeSelector<'a> {
+    /// Invariant brand matching [`Candidate`] and [`Selected`].
+    scope: ScopeBrand<'a>,
     /// Owning compressor.
     compressor: &'a CascadingCompressor,
     /// Eligible schemes matching the canonical array and exclusion rules.
@@ -186,11 +193,11 @@ impl<'a> SchemeSelector<'a> {
         compress_ctx: CompressorContext,
         exec_ctx: &'a mut ExecutionCtx,
     ) -> Self {
-        let compress_ctx = compress_ctx.with_initial_states(compressor.initial_states.clone());
         let eligible_ids = eligible_schemes.iter().map(|s| s.id()).collect();
         let history = NodeHistory::empty(compress_ctx.chunk_index());
         let is_root = compress_ctx.cascade_history().is_empty();
         Self {
+            scope: PhantomData,
             compressor,
             eligible_schemes,
             eligible_ids,
@@ -250,10 +257,13 @@ impl<'a> SchemeSelector<'a> {
 
         let opts = scheme.stats_options();
         let data = ArrayAndStats::new(self.array.clone(), opts);
+        let skip_initial_for =
+            (!use_state && self.history.last_winner() == Some(scheme_id)).then_some(scheme_id);
         let attempt_ctx = self
             .compress_ctx
             .clone()
             .with_merged_stats_options(opts)
+            .with_skip_initial_for(skip_initial_for)
             .with_selection_policy(None);
 
         let usable =
@@ -332,6 +342,7 @@ impl<'a> SchemeSelector<'a> {
             .compress_ctx
             .clone()
             .with_merged_stats_options(merged_opts)
+            .with_skip_initial_for(self.history.last_winner())
             .with_selection_policy(None);
 
         let selected = self.compressor.choose_best_scheme_with_output(
@@ -397,6 +408,22 @@ impl<'a> SchemeSelector<'a> {
 /// fn save(mut selector: SchemeSelector<'_>) -> Candidate<'static> {
 ///     let id = selector.eligible()[0];
 ///     selector.try_scheme(id, true).unwrap().unwrap()
+/// }
+/// ```
+///
+/// The lifetime brand is invariant, so an outer node's candidate cannot be passed to a nested
+/// child's [`SchemeSelector::accept`]:
+///
+/// ```compile_fail
+/// use vortex_compressor::{Candidate, SchemeSelector, Selected};
+/// fn smuggle<'outer, 'inner>(
+///     outer: Candidate<'outer>,
+///     child: SchemeSelector<'inner>,
+/// ) -> Selected<'inner>
+/// where
+///     'outer: 'inner,
+/// {
+///     child.accept(outer)
 /// }
 /// ```
 pub trait SelectionPolicy: Debug + Send + Sync {

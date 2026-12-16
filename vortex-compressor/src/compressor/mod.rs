@@ -15,8 +15,6 @@ mod structural;
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
-
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
 pub use plan::NodeHistory;
@@ -29,6 +27,7 @@ pub use policy::PlanReusePolicy;
 pub use policy::SchemeSelector;
 pub use policy::Selected;
 pub use policy::SelectionPolicy;
+use rustc_hash::FxHashMap;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
@@ -128,18 +127,25 @@ impl CascadingCompressor {
         }
     }
 
-    /// Supplies immutable configuration for a scheme, for example a pretrained FSST compressor.
+    /// Supplies an initial state seed for a scheme, for example a pretrained FSST compressor.
     ///
-    /// All occurrences of `scheme` can read this through
-    /// [`CompressorContext::initial_state`](crate::scheme::CompressorContext::initial_state),
-    /// including samples and one-shot compression. Learned state remains local to each node.
-    pub fn with_initial_state<T: Send + Sync + 'static>(
+    /// Schemes can read this through
+    /// [`CompressorContext::initial_state`](crate::scheme::CompressorContext::initial_state) on
+    /// first use, samples, replays without learned state, and one-shot compression. During a fresh
+    /// drift challenge of the active scheme, its initial state is suppressed so it can retrain on
+    /// the new distribution.
+    pub fn with_initial_state<T: Send + Sync + 'static>(self, scheme: SchemeId, state: T) -> Self {
+        self.with_shared_initial_state(scheme, Arc::new(state))
+    }
+
+    /// Like [`Self::with_initial_state`], sharing an existing [`Arc`] without re-boxing it.
+    pub fn with_shared_initial_state<T: Send + Sync + 'static>(
         mut self,
         scheme: SchemeId,
-        state: T,
+        state: Arc<T>,
     ) -> Self {
         let states = self.initial_states.get_or_insert_with(Arc::default);
-        Arc::make_mut(states).insert(scheme, Arc::new(state));
+        Arc::make_mut(states).insert(scheme, state);
         self
     }
 

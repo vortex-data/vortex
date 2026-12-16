@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
-use vortex_btrblocks::FreshSelectionPolicy;
 use vortex_btrblocks::PlanReuseOptions;
 use vortex_btrblocks::PlanReusePolicy;
 use vortex_btrblocks::SchemeExt;
@@ -62,6 +61,16 @@ struct Compressors {
     full: Arc<dyn CompressorPlugin>,
 }
 
+/// Explicit selection/reuse override configured on [`WriteStrategyBuilder`].
+enum PlanReuseOverride {
+    /// Inherit whatever policy the compressor builder or opaque plugin was configured with.
+    Inherit,
+    /// Disable stateful reuse across the entire tree (`with_plan_reuse(None)`).
+    Disabled,
+    /// Override the BtrBlocks compressor's [`SelectionPolicy`].
+    Policy(Arc<dyn SelectionPolicy>),
+}
+
 impl CompressorConfig {
     /// Splits the configured compressor into the codes and full compressors.
     ///
@@ -70,14 +79,17 @@ impl CompressorConfig {
     /// redundant. The full compressor keeps every scheme, so chunks that `DictStrategy` rejects can
     /// still use integer dictionaries, e.g. for a decimal's most significant part. An opaque
     /// compressor is used as-is for both.
-    fn into_compressors(
-        self,
-        selection_policy_override: Option<Arc<dyn SelectionPolicy>>,
-    ) -> Compressors {
+    fn into_compressors(self, plan_reuse: PlanReuseOverride) -> Compressors {
         match self {
             CompressorConfig::BtrBlocks(mut builder) => {
-                if let Some(policy) = selection_policy_override {
-                    builder = builder.with_selection_policy(policy);
+                match plan_reuse {
+                    PlanReuseOverride::Inherit => {}
+                    PlanReuseOverride::Disabled => {
+                        builder = builder.with_plan_reuse(None);
+                    }
+                    PlanReuseOverride::Policy(policy) => {
+                        builder = builder.with_selection_policy(policy);
+                    }
                 }
                 Compressors {
                     codes: Arc::new(
@@ -150,8 +162,7 @@ pub struct WriteStrategyBuilder {
     field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
-    selection_policy: Option<Arc<dyn SelectionPolicy>>,
-    stateful: bool,
+    plan_reuse: PlanReuseOverride,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
@@ -174,8 +185,7 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
-            selection_policy: None,
-            stateful: true,
+            plan_reuse: PlanReuseOverride::Inherit,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
@@ -330,8 +340,7 @@ impl WriteStrategyBuilder {
     /// An explicit policy allows child policies to retain their own state even when the
     /// root selects afresh. Use [`Self::with_plan_reuse`] with `None` to disable all reuse.
     pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
-        self.stateful = true;
-        self.selection_policy = Some(policy);
+        self.plan_reuse = PlanReuseOverride::Policy(policy);
         self
     }
 
@@ -340,14 +349,11 @@ impl WriteStrategyBuilder {
     /// By default each column uses [`PlanReuseOptions::default`]. Pass `None` to select schemes
     /// independently for each chunk (for both BtrBlocks and opaque compressor plugins).
     pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
-        match options {
-            Some(options) => self.with_selection_policy(Arc::new(PlanReusePolicy::new(options))),
-            None => {
-                self.stateful = false;
-                self.selection_policy = Some(Arc::new(FreshSelectionPolicy));
-                self
-            }
-        }
+        self.plan_reuse = match options {
+            Some(options) => PlanReuseOverride::Policy(Arc::new(PlanReusePolicy::new(options))),
+            None => PlanReuseOverride::Disabled,
+        };
+        self
     }
 
     /// Override the compressor used to probe whether a column is dict-eligible.
@@ -373,18 +379,19 @@ impl WriteStrategyBuilder {
         // 4. coalesce chunks up to a minimum size, then 5. compress each chunk.
         // Dict codes and the chunks DictStrategy rejects get separate pipelines because they use
         // different compressors; see `CompressorConfig::into_compressors`.
-        let compressors = self.compressor.into_compressors(self.selection_policy);
+        let stateful = !matches!(self.plan_reuse, PlanReuseOverride::Disabled);
+        let compressors = self.compressor.into_compressors(self.plan_reuse);
         let codes = coalesce_then_compress(
             buffered.clone(),
             compressors.codes,
-            self.stateful,
+            stateful,
             self.row_block_size,
             self.data_block_target_bytes,
         );
         let fallback = coalesce_then_compress(
             buffered,
             Arc::clone(&compressors.full),
-            self.stateful,
+            stateful,
             self.row_block_size,
             self.data_block_target_bytes,
         );
@@ -393,7 +400,7 @@ impl WriteStrategyBuilder {
         // 2.1. | 3.1. compress stats tables and dict values.
         let compress_then_flat =
             CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor))
-                .with_stateful(self.stateful);
+                .with_stateful(stateful);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {

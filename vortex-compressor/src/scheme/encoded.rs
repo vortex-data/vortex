@@ -178,8 +178,6 @@ pub(crate) enum StateUpdate {
     Keep,
     /// Save a new state value for subsequent replays.
     Set(#[expect(dead_code, reason = "read when stateful recording lands")] SchemeState),
-    /// Clear any previously saved state.
-    Clear,
 }
 
 /// A scheme's encoding, with its children not compressed yet.
@@ -294,8 +292,7 @@ impl Encoded {
     ///
     /// The outer encoding registers no validity of its own: the result keeps this encoding's,
     /// which [`with_validity`](Self::with_validity) on the result would replace. It also preserves
-    /// any inner state update unless replaced with [`with_state`](Self::with_state) or
-    /// [`clear_state`](Self::clear_state).
+    /// any inner state update unless replaced with [`with_state`](Self::with_state).
     pub fn wrap(
         self,
         compress: Vec<Child>,
@@ -332,13 +329,6 @@ impl Encoded {
     /// value; fresh selection starts with no state unless this is called.
     pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
         self.state = StateUpdate::Set(Arc::new(state));
-        self
-    }
-
-    /// Clears this scheme's previously saved state at the current cascade node if this encoding
-    /// wins.
-    pub fn clear_state(mut self) -> Self {
-        self.state = StateUpdate::Clear;
         self
     }
 

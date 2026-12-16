@@ -48,6 +48,10 @@ pub struct CompressorContext {
     /// Caller-provided configuration, also available during estimation.
     initial_states: Option<InitialStates>,
 
+    /// Scheme whose configured initial state is suppressed during a fresh challenge so it trains
+    /// anew against drifted data.
+    skip_initial_for: Option<SchemeId>,
+
     /// Optional per-child [`SelectionPolicy`] attached by the parent scheme's [`Child`].
     ///
     /// [`Child`]: crate::scheme::Child
@@ -66,6 +70,7 @@ impl CompressorContext {
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
             initial_states: None,
+            skip_initial_for: None,
             selection_policy: None,
         }
     }
@@ -73,6 +78,13 @@ impl CompressorContext {
     /// Attaches the current compressor's immutable configuration to this selection.
     pub(crate) fn with_initial_states(mut self, states: Option<InitialStates>) -> Self {
         self.initial_states = states;
+        self
+    }
+
+    /// Suppresses [`Self::initial_state`] for `scheme` while running a fresh challenge so the
+    /// active scheme retrains against drifted data instead of repeating its seed.
+    pub(crate) fn with_skip_initial_for(mut self, scheme: Option<SchemeId>) -> Self {
+        self.skip_initial_for = scheme;
         self
     }
 
@@ -111,10 +123,21 @@ impl CompressorContext {
 
     /// Borrows the value configured by
     /// [`CascadingCompressor::with_initial_state`](crate::CascadingCompressor::with_initial_state).
-    /// Returns `None` when absent or stored under a different type. Clearing learned state
-    /// leaves this configuration intact.
+    ///
+    /// Returns `None` when absent or when suppressed during a fresh drift challenge for the
+    /// active scheme. In debug builds, panics if state was configured for `scheme` under a
+    /// different type `T`.
     pub fn initial_state<T: Send + Sync + 'static>(&self, scheme: SchemeId) -> Option<&T> {
-        self.initial_states.as_ref()?.get(&scheme)?.downcast_ref()
+        if self.skip_initial_for == Some(scheme) {
+            return None;
+        }
+        let state = self.initial_states.as_ref()?.get(&scheme)?;
+        debug_assert!(
+            state.is::<T>(),
+            "scheme {scheme} configured initial state of a different type than requested ({})",
+            std::any::type_name::<T>()
+        );
+        state.downcast_ref()
     }
 
     /// Borrows this scheme's last committed state at the current cascade node.
@@ -200,11 +223,12 @@ impl CompressorContext {
         self
     }
 
-    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
+    /// Returns a fresh root context, preserving sampling, trial mode, and initial states from `self`.
     pub(crate) fn fresh_root(&self) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
+            initial_states: self.initial_states.clone(),
             ..Self::new()
         }
     }
@@ -219,6 +243,7 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
+        self.skip_initial_for = None;
         self.selection_policy = None;
         self.cascade_history.push((id, child_index));
         self
