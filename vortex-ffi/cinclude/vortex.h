@@ -1127,7 +1127,8 @@ void vx_expression_free(const vx_expression *ptr);
 vx_expression *vx_expression_root(void);
 
 /**
- * Return the original zero-based UInt64 row index in a scan, before selection and filtering.
+ * Return the original zero-based UInt64 row index within each partition, before row_range,
+ * selection, and filtering.
  * This expression requires a scan and cannot be evaluated by vx_array_apply.
  */
 vx_expression *vx_expression_row_idx(void);

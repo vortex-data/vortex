@@ -65,7 +65,8 @@ pub unsafe extern "C" fn vx_expression_root() -> *mut vx_expression {
     vx_expression::new(root())
 }
 
-/// Return the original zero-based UInt64 row index in a scan, before selection and filtering.
+/// Return the original zero-based UInt64 row index within each partition, before row_range,
+/// selection, and filtering.
 /// This expression requires a scan and cannot be evaluated by vx_array_apply.
 #[unsafe(no_mangle)]
 pub extern "C" fn vx_expression_row_idx() -> *mut vx_expression {
@@ -419,6 +420,7 @@ mod tests {
     use vortex::array::assert_arrays_eq;
     use vortex::array::validity::Validity;
     use vortex::buffer::buffer;
+    use vortex::dtype::FieldNames;
     use vortex::dtype::Nullability;
     use vortex::error::VortexResult;
     use vortex::scalar::Scalar;
@@ -447,6 +449,7 @@ mod tests {
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_i32;
     use crate::string::vx_view;
+    use crate::tests::assert_error;
     use crate::tests::assert_no_error;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -635,6 +638,63 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn test_empty_pack_and_merge_and_merge_errors() -> VortexResult<()> {
+        let (source, ..) = struct_array();
+        let expected_empty = StructArray::try_new(
+            FieldNames::empty(),
+            Vec::new(),
+            source.len(),
+            Validity::NonNullable,
+        )?;
+        let mut ctx = SESSION.create_execution_ctx();
+        // SAFETY: All non-null arrays have matching lengths and all handles are freed after use.
+        unsafe {
+            let array = vx_array::new(source.into_array());
+
+            let empty_pack = vx_expression_pack(ptr::null(), ptr::null(), 0, false);
+            assert!(!empty_pack.is_null());
+            let mut error = ptr::null_mut();
+            let packed = vx_array_apply(array, empty_pack, &raw mut error);
+            assert_no_error(error);
+            assert_arrays_eq!(vx_array::as_ref(packed), expected_empty, &mut ctx);
+            vx_array_free(packed);
+            vx_expression_free(empty_pack);
+
+            let empty_merge = vx_expression_merge(ptr::null(), 0);
+            assert!(!empty_merge.is_null());
+            let merged = vx_array_apply(array, empty_merge, &raw mut error);
+            assert_no_error(error);
+            assert_arrays_eq!(vx_array::as_ref(merged), expected_empty, &mut ctx);
+            vx_array_free(merged);
+            vx_expression_free(empty_merge);
+
+            let root = vx_expression_root().cast_const();
+            let duplicate_parts = [root, root];
+            let dup_merge = vx_expression_merge(duplicate_parts.as_ptr(), duplicate_parts.len());
+            assert!(!dup_merge.is_null());
+            assert!(vx_array_apply(array, dup_merge, &raw mut error).is_null());
+            assert_error(error);
+            vx_expression_free(dup_merge);
+
+            let nullable_empty = vx_expression_pack(ptr::null(), ptr::null(), 0, true).cast_const();
+            assert!(!nullable_empty.is_null());
+            let nullable_parts = [root, nullable_empty];
+            let nullable_merge = vx_expression_merge(nullable_parts.as_ptr(), nullable_parts.len());
+            assert!(!nullable_merge.is_null());
+            error = ptr::null_mut();
+            assert!(vx_array_apply(array, nullable_merge, &raw mut error).is_null());
+            assert_error(error);
+            vx_expression_free(nullable_merge);
+            vx_expression_free(nullable_empty);
+
+            vx_expression_free(root);
+            vx_array_free(array);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_and_or() {
         let mut ctx = SESSION.create_execution_ctx();
         let col1 = BoolArray::from_iter([true, false, true, true]);
@@ -785,6 +845,12 @@ mod tests {
             assert!(vx_expression_pack(names.as_ptr(), with_null.as_ptr(), 2, false).is_null());
             assert!(vx_expression_merge(ptr::null(), 1).is_null());
             assert!(vx_expression_merge(with_null.as_ptr(), with_null.len()).is_null());
+            let empty_pack = vx_expression_pack(ptr::null(), ptr::null(), 0, false);
+            assert!(!empty_pack.is_null());
+            vx_expression_free(empty_pack);
+            let empty_merge = vx_expression_merge(ptr::null(), 0);
+            assert!(!empty_merge.is_null());
+            vx_expression_free(empty_merge);
             assert!(vx_expression_and(with_null.as_ptr(), with_null.len()).is_null());
             assert!(vx_expression_or(with_null.as_ptr(), with_null.len()).is_null());
 
