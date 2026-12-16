@@ -4,12 +4,12 @@
 use std::ops::Range;
 
 use rstest::rstest;
+use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexResult;
 
 use super::HyperLogLog;
 use super::MAX_PRECISION;
 use super::MIN_PRECISION;
-use vortex_array::test_harness::check_metadata;
 
 const PRECISION: u8 = 12;
 
@@ -178,22 +178,32 @@ fn test_serialize_sparse_layout() -> VortexResult<()> {
     assert_eq!(sketch.serialize(), [1, PRECISION], "empty is a bare header");
 
     sketch.insert_hash(hash_for(PRECISION, 258, 3));
-    // Encoding, precision, then register 258 as a little-endian u32 and its rank.
-    assert_eq!(sketch.serialize(), [1, PRECISION, 2, 1, 0, 0, 3]);
+    // Encoding, precision, then register 258 as a little-endian u16 and its rank.
+    assert_eq!(sketch.serialize(), [1, PRECISION, 2, 1, 3]);
+    Ok(())
+}
+
+#[test]
+fn test_sparse_roundtrip_at_largest_index() -> VortexResult<()> {
+    let mut sketch = HyperLogLog::try_new(MAX_PRECISION)?;
+    sketch.insert_hash(u64::MAX);
+    let bytes = sketch.serialize();
+    assert_eq!(bytes, [1, MAX_PRECISION, 0xff, 0xff, 1]);
+    assert_eq!(HyperLogLog::deserialize(&bytes)?, sketch);
     Ok(())
 }
 
 #[test]
 fn test_serialize_switches_to_dense_once_sparse_is_larger() -> VortexResult<()> {
     let register_count = 1usize << PRECISION;
-    // Sparse costs 5 bytes per occupied register and stays while it is under `2^p` bytes.
-    let largest_sparse = (register_count - 1) / 5;
+    // Each occupied register costs two bytes for the index and one for the rank.
+    let largest_sparse = (register_count - 1) / 3;
     let mut sketch = HyperLogLog::try_new(PRECISION)?;
     for index in 0..largest_sparse {
         sketch.insert_hash(hash_for(PRECISION, index as u64, 1));
     }
     let sparse = sketch.serialize();
-    assert_eq!((sparse[0], sparse.len()), (1, 2 + 5 * largest_sparse));
+    assert_eq!((sparse[0], sparse.len()), (1, 2 + 3 * largest_sparse));
 
     sketch.insert_hash(hash_for(PRECISION, largest_sparse as u64, 1));
     let dense = sketch.serialize();
@@ -214,7 +224,7 @@ fn test_serialization_roundtrip(#[case] distinct_count: i64) -> VortexResult<()>
 #[test]
 fn test_deserialize_accepts_the_largest_rank() -> VortexResult<()> {
     let largest_rank = 64 - MIN_PRECISION + 1;
-    let sketch = HyperLogLog::deserialize(&[1, MIN_PRECISION, 0, 0, 0, 0, largest_rank])?;
+    let sketch = HyperLogLog::deserialize(&[1, MIN_PRECISION, 0, 0, largest_rank])?;
     assert_eq!(sketch.registers[0], largest_rank);
     Ok(())
 }
@@ -228,12 +238,12 @@ fn test_deserialize_accepts_the_largest_rank() -> VortexResult<()> {
 #[case::dense_too_short(vec![0, MIN_PRECISION, 0])]
 #[case::dense_too_long([vec![0, MIN_PRECISION], vec![0; 17]].concat())]
 #[case::dense_rank_above_maximum([vec![0, MIN_PRECISION], vec![0; 15], vec![62]].concat())]
-#[case::sparse_trailing_bytes(vec![1, MIN_PRECISION, 0, 0, 0])]
-#[case::sparse_index_out_of_range(vec![1, MIN_PRECISION, 16, 0, 0, 0, 1])]
-#[case::sparse_rank_zero(vec![1, MIN_PRECISION, 0, 0, 0, 0, 0])]
-#[case::sparse_rank_above_maximum(vec![1, MIN_PRECISION, 0, 0, 0, 0, 62])]
-#[case::sparse_duplicate_index(vec![1, MIN_PRECISION, 3, 0, 0, 0, 1, 3, 0, 0, 0, 2])]
-#[case::sparse_decreasing_index(vec![1, MIN_PRECISION, 4, 0, 0, 0, 1, 3, 0, 0, 0, 1])]
+#[case::sparse_trailing_bytes(vec![1, MIN_PRECISION, 0, 0])]
+#[case::sparse_index_out_of_range(vec![1, MIN_PRECISION, 16, 0, 1])]
+#[case::sparse_rank_zero(vec![1, MIN_PRECISION, 0, 0, 0])]
+#[case::sparse_rank_above_maximum(vec![1, MIN_PRECISION, 0, 0, 62])]
+#[case::sparse_duplicate_index(vec![1, MIN_PRECISION, 3, 0, 1, 3, 0, 2])]
+#[case::sparse_decreasing_index(vec![1, MIN_PRECISION, 4, 0, 1, 3, 0, 1])]
 fn test_deserialize_rejects_malformed(#[case] bytes: Vec<u8>) {
     assert!(
         HyperLogLog::deserialize(&bytes).is_err(),
@@ -244,10 +254,15 @@ fn test_deserialize_rejects_malformed(#[case] bytes: Vec<u8>) {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn test_serialized_bytes_golden() -> VortexResult<()> {
-    // Changing these bytes breaks merging with sketches already written to files.
+    // Exercise the different XXH3 length paths, including inputs spanning multiple blocks.
+    let input: Vec<u8> = (0..=u8::MAX).cycle().take(1025).collect();
+    let mut sparse = HyperLogLog::try_new(PRECISION)?;
+    for len in [0, 1, 3, 4, 8, 9, 16, 17, 128, 129, 240, 241, 1024, 1025] {
+        sparse.insert(&input[..len]);
+    }
     check_metadata(
         "approx_distinct_hll_p12_sparse.partial",
-        &sketch_of(PRECISION, 0..20)?.serialize(),
+        &sparse.serialize(),
     );
     check_metadata(
         "approx_distinct_hll_p12_dense.partial",

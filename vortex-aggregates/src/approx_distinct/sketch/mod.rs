@@ -20,7 +20,7 @@
 //! │ byte 0       │ byte 1        │ bytes 2..                                    │
 //! ├──────────────┼───────────────┼──────────────────────────────────────────────┤
 //! │ encoding     │ precision `p` │ dense:  `2^p` registers, one byte each       │
-//! │ 0 = dense    │               │ sparse: (index: u32 LE, rank: u8) entries,   │
+//! │ 0 = dense    │               │ sparse: (index: u16 LE, rank: u8) entries,   │
 //! │ 1 = sparse   │               │         strictly increasing by index         │
 //! └──────────────┴───────────────┴──────────────────────────────────────────────┘
 //! ```
@@ -37,14 +37,13 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 
 /// The smallest supported precision: 16 registers, about 26% standard error.
 pub const MIN_PRECISION: u8 = 4;
 
 /// The largest supported precision: 65,536 registers (64 KiB), about 0.4% standard error.
 ///
-/// Sketches live in file footers, so this bounds what one column adds to them.
+/// Sparse indices must fit in a `u16`. The serialized sketch adds two header bytes.
 pub const MAX_PRECISION: u8 = 16;
 
 /// `1 / (2 ln 2)`, the limit of the HyperLogLog bias-correction constant as `m` grows.
@@ -56,9 +55,12 @@ const SPARSE_ENCODING: u8 = 1;
 /// Encoding byte plus precision byte.
 const HEADER_LEN: usize = 2;
 
-const SPARSE_ENTRY_LEN: usize = size_of::<u32>() + size_of::<u8>();
+const SPARSE_ENTRY_LEN: usize = size_of::<u16>() + size_of::<u8>();
 
 /// A HyperLogLog sketch with one byte per register.
+///
+/// The serialized format assumes XXH3-64 with seed zero and the default secret.
+/// Sketches can only be merged when they use the same hash and precision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HyperLogLog {
     precision: u8,
@@ -97,7 +99,7 @@ impl HyperLogLog {
 
     /// Records a 64-bit hash in the sketch.
     #[inline]
-    pub fn insert_hash(&mut self, hash: u64) {
+    pub(super) fn insert_hash(&mut self, hash: u64) {
         let index = usize::try_from(hash >> (64 - u32::from(self.precision)))
             .vortex_expect("a register index has at most 16 bits");
         let remaining_bits = hash << self.precision;
@@ -188,7 +190,7 @@ impl HyperLogLog {
         for (index, &register) in self.registers.iter().enumerate() {
             if register != 0 {
                 let index =
-                    u32::try_from(index).vortex_expect("a register index has at most 16 bits");
+                    u16::try_from(index).vortex_expect("a register index has at most 16 bits");
                 bytes.extend_from_slice(&index.to_le_bytes());
                 bytes.push(register);
             }
@@ -235,11 +237,8 @@ impl HyperLogLog {
         );
         let max_rank = self.max_rank();
         let mut previous_index: Option<usize> = None;
-        for &[index_0, index_1, index_2, index_3, rank] in entries {
-            let index = usize::try_from(u32::from_le_bytes([index_0, index_1, index_2, index_3]))
-                .map_err(|_| {
-                vortex_err!("approx_distinct register index does not fit in usize")
-            })?;
+        for &[lo, hi, rank] in entries {
+            let index = usize::from(u16::from_le_bytes([lo, hi]));
             vortex_ensure!(
                 index < self.registers.len(),
                 "approx_distinct register index {index} is out of range for {} registers",
