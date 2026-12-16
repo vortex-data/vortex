@@ -68,10 +68,7 @@ impl ScalarFnProbe<'_, '_> {
         self.execute_inputs(inputs)
     }
 
-    /// Execute the function over inputs already read for this row, one per child slot.
-    ///
-    /// A function that must not read every input decides which ones to read, and calls this to
-    /// compute the row from them.
+    /// Execute function over inputs already read for this row, one per child slot.
     pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
         let array = self.state.array();
         let inputs = inputs

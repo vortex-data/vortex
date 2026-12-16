@@ -405,9 +405,6 @@ impl ScalarFnVTable for Between {
         between_canonical(&arr, &lower, &upper, options, ctx)
     }
 
-    /// A null value makes the row null whatever its bounds are, so batch execution decides it
-    /// without them (see [`short_circuit`]). The row must not read the bounds either, since a
-    /// fallible bound would fail where batch execution succeeds.
     fn probe_scalar(
         &self,
         _options: &Self::Options,
@@ -727,25 +724,18 @@ mod tests {
         Ok(())
     }
 
-    /// A null value makes the row null whatever its bounds are, so reading one row must not
-    /// evaluate a bound that batch execution skips. Here that bound fails to cast the null.
     #[test]
-    fn null_value_skips_bounds() -> VortexResult<()> {
+    fn null_skips_bounds() -> VortexResult<()> {
         let ctx = &mut SESSION.create_execution_ctx();
-        let b = BoolArray::from_iter([false, false]).into_array();
-        let y = PrimitiveArray::from_option_iter([None, Some(1i32)]).into_array();
-        let data = StructArray::from_fields(&[("b", b), ("y", y)])?.into_array();
+        let data = BoolArray::from_iter([false, false]).into_array();
         // Every row of the value is null, but only execution shows it.
-        let value = case_when_no_else(col("b"), lit(1i32));
-        let lower = cast(
-            col("y"),
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        );
+        let value = case_when_no_else(root(), lit(1i32));
+        let lower = cast(value.clone(), PType::I32.into());
         let lazy = data.apply(&between(value, lower, lit(5i32), NON_STRICT))?;
 
         let null = Scalar::null(Bool(Nullability::Nullable));
-        assert_arrays_eq!(lazy.clone(), ConstantArray::new(null.clone(), 2), ctx);
         assert_eq!(lazy.execute_scalar(0, ctx)?, null);
+        assert_arrays_eq!(lazy, ConstantArray::new(null, 2), ctx);
         Ok(())
     }
 
