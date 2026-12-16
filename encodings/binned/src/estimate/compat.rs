@@ -157,11 +157,13 @@ fn candidate_offsets(sample: &[u64]) -> Vec<usize> {
     cuts.sort_unstable();
     cuts.dedup();
     let count = cuts.len().min(MAX_SPLITTERS);
+    // Preserve the learner's rounding when thinning a long splitter list.
+    let stride = cuts.len() as f64 / count as f64;
     let mut edges = Vec::with_capacity(count + 2);
     edges.push(0);
     let mut start = 0;
     for i in 0..count {
-        let cut = cuts[i * cuts.len() / count];
+        let cut = cuts[(i as f64 * stride) as usize];
         let len = sample[start..].partition_point(|&v| v < cut);
         if len > 0 {
             start += len;
