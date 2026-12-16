@@ -15,10 +15,10 @@ use vortex_error::vortex_ensure;
 
 use super::CascadingCompressor;
 use super::cascade::Selection;
+use super::plan::CompressionPlan;
 use super::plan::Decision;
 use super::plan::NodeHistory;
 use super::plan::NodeRecorder;
-use super::plan::RecordedPlan;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -122,7 +122,7 @@ pub struct Candidate<'a> {
     /// Whether this candidate was encoded using previously committed scheme state.
     used_state: bool,
     /// Isolated plan recording produced while encoding this candidate.
-    recorded: Option<RecordedPlan>,
+    recorded: Option<CompressionPlan>,
 }
 
 impl Candidate<'_> {
@@ -159,7 +159,7 @@ impl Candidate<'_> {
     /// if accepted (for example, when a replayed plan beats a fresh challenger).
     pub fn with_baseline_reset(mut self) -> Self {
         if let Some(recorded) = &mut self.recorded
-            && let Some(selected) = &mut recorded.plan.selected
+            && let Some(selected) = &mut recorded.selected
         {
             selected.reset_baseline = true;
         }
