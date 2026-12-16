@@ -92,6 +92,8 @@ use vortex::editions::PREVIEW;
 use vortex::editions::UNSTABLE;
 pub use vortex::error::vortex_panic;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::layout::layouts::zoned::aggregates::bloom_filter;
+use vortex::layout::layouts::zoned::aggregates::bloom_filter::BloomOptions;
 use vortex::session::VortexSession;
 
 /// Tunes mimalloc for benchmarking. Call this first thing in each benchmark binary's `main`.
@@ -138,6 +140,42 @@ pub fn enable_unstable_encodings(session: &VortexSession) {
         .vortex_expect("unstable edition is registered");
 }
 
+const BLOOM_EDITION_FAMILY: EditionFamily = EditionFamily {
+    name: "bench-bloom",
+    origin: "vortex-bench",
+    doc: "The unstable Bloom filter zone-map aggregate, which benchmarks write.",
+};
+
+/// The Bloom filter aggregate, which no other edition holds yet.
+const BLOOM_BENCH: EditionId = EditionId::new("bench-bloom", 2026, 12, 0);
+
+static BLOOM_BENCH_DECLARATION: EditionDeclaration = EditionDeclaration {
+    edition: Edition {
+        id: BLOOM_BENCH,
+        immutable: false,
+        min_library_version: None,
+    },
+    added: &[EditionMember::aggregate(&"vortex.bloom_filter.sbbf")],
+};
+
+/// Lets `session` write Bloom filter zone maps, and prune `column = literal` with the ones it reads.
+///
+/// Only the columns the Parquet conversion opts in get one: see `BLOOM_FILTER_COLUMNS`. A column
+/// with two zone maps is written as `vortex.zoned.v2`, which the unstable edition holds.
+fn enable_bloom_zone_maps(session: &VortexSession) {
+    bloom_filter::register_pruning(session, BloomOptions::default());
+    session
+        .editions()
+        .declare_family(&BLOOM_EDITION_FAMILY)
+        .vortex_expect("bloom edition family is valid");
+    session
+        .register_edition(&BLOOM_BENCH_DECLARATION)
+        .vortex_expect("bloom edition declaration is valid");
+    session
+        .enable_edition(BLOOM_BENCH)
+        .vortex_expect("bloom edition is registered");
+}
+
 pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default().with_tokio();
     vortex_spatial::initialize(&session);
@@ -149,6 +187,7 @@ pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .register_edition(&UNSTABLE_BENCH_DECLARATION)
         .vortex_expect("bench edition declaration is valid");
     enable_unstable_encodings(&session);
+    enable_bloom_zone_maps(&session);
     session
 });
 

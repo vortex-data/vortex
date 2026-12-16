@@ -32,6 +32,7 @@ use vortex_layout::layouts::list::writer::ListLayoutStrategy;
 use vortex_layout::layouts::repartition::RepartitionStrategy;
 use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
+use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_session::VortexSession;
@@ -114,6 +115,7 @@ fn coalesce_then_compress(
 enum FieldWriter {
     Layout(Arc<dyn LayoutStrategy>),
     Variant(Arc<dyn VariantShreddingPolicy>),
+    ZoneMaps(Vec<ZoneMapOptions>),
 }
 
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
@@ -131,6 +133,7 @@ pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
     variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
+    zoned: Option<ZonedLayoutOptions>,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
     column_buffer_bytes: u64,
@@ -153,6 +156,7 @@ impl WriteStrategyBuilder {
                 session,
             )),
             row_block_size: 8192,
+            zoned: None,
             data_block_target_bytes: Some(ONE_MEG),
             dict_max_bytes: DictLayoutConstraints::default().max_bytes,
             column_buffer_bytes: 2 * ONE_MEG,
@@ -234,6 +238,34 @@ impl WriteStrategyBuilder {
     /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
+        self
+    }
+
+    /// Choose the zone maps of each column, instead of one default zone map of
+    /// [`Self::with_row_block_size`] rows.
+    ///
+    /// A column with several zone maps is written as `vortex.zoned.v2`, so the write must permit
+    /// that layout.
+    pub fn with_zoned(mut self, zoned: ZonedLayoutOptions) -> Self {
+        self.zoned = Some(zoned);
+        self
+    }
+
+    /// Write `zone_maps` for the column at `field` in place of the zone maps that
+    /// [`Self::with_zoned`] chooses for it, and write it as every other column otherwise.
+    ///
+    /// Use it to add a zone map that only some columns are worth, such as a Bloom filter for a
+    /// column that queries look up by equality. Like [`Self::with_field_writer`], this replaces a
+    /// previous override at the same path.
+    pub fn with_field_zone_maps(
+        mut self,
+        field: impl Into<FieldPath>,
+        zone_maps: impl IntoIterator<Item = ZoneMapOptions>,
+    ) -> Self {
+        self.field_writers.insert(
+            field.into(),
+            FieldWriter::ZoneMaps(zone_maps.into_iter().collect()),
+        );
         self
     }
 
@@ -372,27 +404,29 @@ impl WriteStrategyBuilder {
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
+        let zoned = self
+            .zoned
+            .unwrap_or_else(|| ZonedLayoutOptions::with_one_default_zone(zone_len));
 
-        // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
-
-        // 1. repartition each column to fixed row counts
-        let repartition = RepartitionStrategy::new(
-            stats,
-            RepartitionWriterOptions {
-                // No minimum block size in bytes
-                block_size_minimum: 0,
-                // Always repartition into 8K row blocks
-                block_len_multiple: self.row_block_size,
-                block_size_target: None,
-                canonicalize: false,
-            },
-        );
-
-        // 0.1. write a column with one value in all rows as one constant chunk, without the
-        // repartition steps that follow
-        let constant = ConstantStrategy::new(repartition, Arc::clone(&flat));
+        // 2. calculate stats for each row group, 1. after repartitioning each column to fixed
+        // row counts, 0.1. unless it holds one value in all rows, which is written as one
+        // constant chunk without the repartition steps.
+        let column = |zoned: ZonedLayoutOptions| {
+            let stats = ZonedStrategy::new(dict.clone(), compress_then_flat.clone(), zoned);
+            let repartition = RepartitionStrategy::new(
+                stats,
+                RepartitionWriterOptions {
+                    // No minimum block size in bytes
+                    block_size_minimum: 0,
+                    // Always repartition into 8K row blocks
+                    block_len_multiple: self.row_block_size,
+                    block_size_target: None,
+                    canonicalize: false,
+                },
+            );
+            ConstantStrategy::new(repartition, Arc::clone(&flat))
+        };
+        let constant = column(zoned.clone());
 
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
@@ -405,6 +439,7 @@ impl WriteStrategyBuilder {
         }
 
         if self.use_list_layout {
+            let compress_then_flat = compress_then_flat.clone();
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
@@ -426,6 +461,10 @@ impl WriteStrategyBuilder {
         for (path, field) in self.field_writers {
             let writer: Arc<dyn LayoutStrategy> = match field {
                 FieldWriter::Layout(writer) => writer,
+                FieldWriter::ZoneMaps(zone_maps) => Arc::new(column(
+                    ZonedLayoutOptions::with_one_default_zone(zone_len)
+                        .with_default_zone_maps(zone_maps),
+                )),
                 FieldWriter::Variant(policy) => Arc::new(
                     table_strategy
                         .child_dispatcher()

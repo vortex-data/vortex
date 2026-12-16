@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +58,8 @@ use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::compressed::CompressingStrategy;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex::layout::layouts::zoned::aggregates::bloom_filter::AdaptiveBloomOptions;
+use vortex::layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_set::HashSet;
 use vortex::utils::parallelism::get_available_parallelism;
@@ -301,6 +304,29 @@ fn is_spatialbench(path: &Path) -> bool {
         .any(|component| component.as_os_str() == "spatialbench")
 }
 
+/// The columns that benchmark queries look up by equality and whose zone min/max cannot prune
+/// those lookups: high-cardinality IDs and hashes whose values are spread over the whole file.
+///
+/// Each gets an adaptive Bloom filter zone map beside its min/max one. Clustered columns (such as
+/// ClickBench's `CounterID`) and low-cardinality ones are left out: min/max or dictionary
+/// encoding already prune those, so a filter would only add metadata. ClickBench's `URLHash` and
+/// `RefererHash` are left out too: their queries also filter on `CounterID` and a date range,
+/// which already prune, so their filters added size without speeding anything up.
+const BLOOM_FILTER_COLUMNS: &[&str] = &[
+    "UserID",   // ClickBench
+    "hostname", // TSBS
+];
+
+/// The zone maps of a column listed in [`BLOOM_FILTER_COLUMNS`]: the default min/max zone map,
+/// and a Bloom filter whose zone length and size the writer chooses from the data.
+fn bloom_filter_zone_maps() -> [ZoneMapOptions; 2] {
+    const ZONE_LEN: NonZeroU32 = NonZeroU32::new(8192).unwrap();
+    [
+        ZoneMapOptions::default_with_zone_len(ZONE_LEN),
+        ZoneMapOptions::adaptive_bloom(ZONE_LEN, AdaptiveBloomOptions::default()),
+    ]
+}
+
 /// Vortex write options for converting `dtype`-shaped data.
 ///
 /// For SpatialBench (`skip_binary_dict`), the geometry blobs are large and
@@ -310,17 +336,21 @@ fn write_options_for(
     dtype: &DType,
     skip_binary_dict: bool,
 ) -> VortexWriteOptions {
-    let binary_fields: Vec<_> = match dtype {
-        DType::Struct(fields, _) if skip_binary_dict => fields
-            .names()
-            .iter()
-            .zip(fields.fields())
-            .filter(|(_, field)| matches!(field, DType::Binary(_)))
-            .map(|(name, _)| name.clone())
-            .collect(),
+    let fields: Vec<_> = match dtype {
+        DType::Struct(fields, _) => fields.names().iter().zip(fields.fields()).collect(),
         _ => Vec::new(),
     };
-    if binary_fields.is_empty() {
+    let binary_fields: Vec<_> = fields
+        .iter()
+        .filter(|(_, field)| skip_binary_dict && matches!(field, DType::Binary(_)))
+        .map(|(name, _)| (*name).clone())
+        .collect();
+    let bloom_fields: Vec<_> = fields
+        .iter()
+        .filter(|(name, _)| BLOOM_FILTER_COLUMNS.contains(&name.as_ref()))
+        .map(|(name, _)| (*name).clone())
+        .collect();
+    if binary_fields.is_empty() && bloom_fields.is_empty() {
         return compaction.apply_options(SESSION.write_options());
     }
 
@@ -332,6 +362,10 @@ fn write_options_for(
     }
     for name in binary_fields {
         builder = builder.with_field_writer(FieldPath::from_name(name), no_dict_layout());
+    }
+    for name in bloom_fields {
+        builder =
+            builder.with_field_zone_maps(FieldPath::from_name(name), bloom_filter_zone_maps());
     }
     SESSION.write_options().with_strategy(builder.build())
 }
