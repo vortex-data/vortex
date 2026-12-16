@@ -136,9 +136,8 @@ impl Default for DictLayoutOptions {
 }
 
 /// A layout strategy that encodes chunk into values and codes, if found
-/// appropriate by the btrblocks compressor. Current implementation only
-/// checks the first [`probe_len`](DictLayoutOptions::probe_len) rows to decide whether to apply
-/// dict layout and encodes chunks into dictionaries. When the dict constraints are hit, a new
+/// appropriate by the btrblocks compressor. The probe checks the leading rows of the column
+/// to decide whether to encode chunks into dictionaries. When the dict constraints are hit, a new
 /// dictionary is created.
 #[derive(Clone)]
 pub struct DictStrategy {
@@ -146,6 +145,7 @@ pub struct DictStrategy {
     values: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
     options: DictLayoutOptions,
+    utf8_probe_len: usize,
     probe_compressor: Arc<dyn CompressorPlugin>,
 }
 
@@ -161,9 +161,16 @@ impl DictStrategy {
             codes: Arc::new(codes),
             values: Arc::new(values),
             fallback: Arc::new(fallback),
+            utf8_probe_len: options.probe_len,
             options,
             probe_compressor,
         }
+    }
+
+    /// Override the leading sample length for UTF-8 columns only.
+    pub fn with_utf8_probe_len(mut self, len: usize) -> Self {
+        self.utf8_probe_len = len;
+        self
     }
 }
 
@@ -189,7 +196,12 @@ impl LayoutStrategy for DictStrategy {
         let dtype = stream.dtype().clone();
 
         // 0. decide if chunks are eligible for dict encoding
-        let (stream, sample) = peek_probe_sample(stream, options.probe_len).await?;
+        let probe_len = if dtype.is_utf8() {
+            self.utf8_probe_len
+        } else {
+            options.probe_len
+        };
+        let (stream, sample) = peek_probe_sample(stream, probe_len).await?;
         let stream = SequentialStreamAdapter::new(dtype.clone(), stream).sendable();
 
         let constraints: DictConstraints = options.constraints.into();
