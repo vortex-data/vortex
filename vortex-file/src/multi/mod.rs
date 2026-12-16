@@ -275,12 +275,16 @@ pub async fn open_cached(
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
+                field_ids: file.field_ids_arc(),
             },
         );
         return Ok(file);
     };
 
     options = options.with_footer(cached.footer.clone());
+    if let Some(field_ids) = cached.field_ids.clone() {
+        options = options.with_field_ids(field_ids);
+    }
     if !wants_metadata {
         return options.open(source).await;
     }
@@ -296,6 +300,7 @@ pub async fn open_cached(
         CachedFile {
             footer: cached.footer,
             metadata: Some(Arc::clone(file.metadata())),
+            field_ids: file.field_ids_arc(),
         },
     );
     Ok(file)
@@ -415,6 +420,7 @@ mod tests {
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: None,
+                field_ids: file.field_ids_arc(),
             },
         );
         let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;
