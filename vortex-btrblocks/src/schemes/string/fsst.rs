@@ -28,6 +28,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -35,6 +36,10 @@ use crate::Scheme;
 /// [`crate::CompressionSession`] (alongside `OnPairScheme`); the sample-based selector
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
+///
+/// To supply a table up front, pass the result of [`fsst_train_compressor`] to
+/// `compressor.with_initial_state(FSSTScheme.id(), trained)`. FSST uses this table
+/// whenever there is no replay state, including during sampling and one-shot compression.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FSSTScheme;
 
@@ -81,7 +86,10 @@ impl Scheme for FSSTScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let (fsst, trained) = if let Some(previous) = compress_ctx.previous_state() {
+        let previous = compress_ctx
+            .previous_state()
+            .or_else(|| compress_ctx.initial_state(self.id()));
+        let (fsst, trained) = if let Some(previous) = previous {
             (fsst_compress(array, previous, exec_ctx)?, None)
         } else {
             let trained = fsst_train_compressor(array, exec_ctx)?;
