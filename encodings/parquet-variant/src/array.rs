@@ -489,19 +489,21 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
 
     // Parquet Variant shredded object fields must be sorted lexicographically by name, as required
     // by the Parquet Variant shredding spec (and checked by `unshred_variant`).
-    let mut pairs: Vec<(FieldName, ArrayRef)> = Vec::with_capacity(struct_array.names().len());
-    for (name, field) in struct_array
-        .names()
-        .iter()
-        .zip(struct_array.iter_unmasked_fields())
-    {
-        pairs.push((
-            FieldName::from(name.as_ref()),
-            parquet_shredded_field_from_logical(field.clone(), mode, ctx)?,
-        ));
+    let indices = struct_array.struct_fields().indices_sorted_by_name();
+    let mut names = Vec::with_capacity(indices.len());
+    let mut fields = Vec::with_capacity(indices.len());
+    for i in indices {
+        let name = &struct_array.names()[i];
+        if names.last() == Some(name) {
+            return Err(vortex_err!("duplicate Parquet Variant object field {name}"));
+        }
+        names.push(name.clone());
+        fields.push(parquet_shredded_field_from_logical(
+            struct_array.unmasked_field(i).clone(),
+            mode,
+            ctx,
+        )?);
     }
-    pairs.sort_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
-    let (names, fields): (Vec<FieldName>, Vec<ArrayRef>) = pairs.into_iter().unzip();
 
     Ok(StructArray::try_new(
         FieldNames::from_iter(names),
@@ -1132,6 +1134,29 @@ mod tests {
                 "row {idx}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicate_shredded_object_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let object = VortexStructArray::try_new(
+            FieldNames::from(["a", "z", "a"]),
+            vec![
+                PrimitiveArray::from_iter([1i32]).into_array(),
+                PrimitiveArray::from_iter([2i32]).into_array(),
+                PrimitiveArray::from_iter([3i32]).into_array(),
+            ],
+            1,
+            Validity::NonNullable,
+        )?;
+        assert_eq!(object.struct_fields().indices_sorted_by_name(), [0, 2, 1]);
+        let err =
+            parquet_typed_value_from_logical_shredded(object.into_array(), &mut ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate Parquet Variant object field a")
+        );
         Ok(())
     }
 
