@@ -24,6 +24,7 @@ use vortex_error::vortex_err;
 use vortex_sequence::Sequence;
 use vortex_sequence::sequence_encode;
 
+use super::delta_stats::delta_stats;
 use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
@@ -100,6 +101,11 @@ impl Scheme for SequenceScheme {
                 // encoding the data.
                 let threshold = best_so_far.and_then(EstimateScore::finite_ratio);
                 if threshold.is_some_and(|t| max_ratio <= t) {
+                    return Ok(EstimateVerdict::Skip);
+                }
+
+                // A change rules out Sequence. A regular sample still needs an exact check.
+                if delta_stats(data).is_some_and(|stats| !stats.possible_sequence) {
                     return Ok(EstimateVerdict::Skip);
                 }
 

@@ -87,6 +87,7 @@ impl CompressionMode {
                     boolean::BoolSparseScheme.id(),
                     boolean::BoolPivcoScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::PiecewiseSequenceScheme.id(),
                     float::FloatRLEScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
@@ -379,6 +380,7 @@ mod tests {
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
     use vortex_array::arrays::Patched;
+    use vortex_array::arrays::PiecewiseSequence;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
@@ -693,15 +695,14 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco` is a member of the `unstable` edition only, so its scheme is used only
-    /// when that edition is enabled, and never by the CUDA preset,
-    /// which cannot decode them.
+    /// These unstable schemes have no CUDA decoder.
     #[rstest]
     #[case::stable(false)]
     #[case::unstable(true)]
-    fn pivco_follows_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    fn unstable_integer_schemes_follow_editions(#[case] unstable: bool) -> VortexResult<()> {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
+        session.arrays().register(PiecewiseSequence);
         vortex_pivco::initialize(&session);
         for family in EDITION_FAMILIES {
             session.editions().declare_family(family)?;
@@ -716,13 +717,17 @@ mod tests {
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
-        let pivco = integer::PivcoScheme.id();
-        let has = |preset: &BtrBlocksCompressorBuilder| {
-            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
-        };
-        assert_eq!(has(&builder), unstable);
-        assert_eq!(has(&builder.clone().with_compact()), unstable);
-        assert!(!has(&builder.only_cuda_compatible()));
+        for id in [
+            integer::PivcoScheme.id(),
+            integer::PiecewiseSequenceScheme.id(),
+        ] {
+            let has = |preset: &BtrBlocksCompressorBuilder| {
+                preset.allowed_schemes().iter().any(|s| s.id() == id)
+            };
+            assert_eq!(has(&builder), unstable);
+            assert_eq!(has(&builder.clone().with_compact()), unstable);
+            assert!(!has(&builder.clone().only_cuda_compatible()));
+        }
         Ok(())
     }
 

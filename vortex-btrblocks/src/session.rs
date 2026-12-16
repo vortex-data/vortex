@@ -71,6 +71,7 @@ impl Default for CompressionSession {
             &integer::IntDictScheme,
             &integer::RunEndScheme,
             &integer::SequenceScheme,
+            &integer::PiecewiseSequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
