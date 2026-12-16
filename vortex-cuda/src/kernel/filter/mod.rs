@@ -21,7 +21,7 @@ use vortex::array::arrays::Filter;
 use vortex::array::arrays::filter::FilterArraySlotsExt;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_decimal_value_type;
-use vortex::array::match_each_native_simd_ptype;
+use vortex::array::match_each_native_ptype;
 use vortex::buffer::Alignment;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -66,7 +66,7 @@ impl CudaExecute for FilterExecutor {
         }
 
         match child.execute_cuda(ctx).await? {
-            Canonical::Primitive(prim) => match_each_native_simd_ptype!(prim.ptype(), |T| {
+            Canonical::Primitive(prim) => match_each_native_ptype!(prim.ptype(), |T| {
                 filter_primitive::<T>(prim, mask, ctx)
             }),
             Canonical::Decimal(decimal) => {
@@ -86,7 +86,8 @@ impl CudaExecute for FilterExecutor {
 /// Copies the selected fixed-width records into an exactly sized device buffer.
 ///
 /// The mask already carries its selected-row count, so sizing the output needs no device
-/// readback. Pass the original bit offset so sliced masks need not be realigned or unpacked.
+/// readback. Upload only the bytes covering the mask slice and keep its bit offset within
+/// the first byte.
 fn filter_fixed_width<T: FilterElement + Debug + Send + Sync>(
     input: BufferHandle,
     mask: Mask,
@@ -99,7 +100,7 @@ fn filter_fixed_width<T: FilterElement + Debug + Send + Sync>(
     );
 
     let output_len = mask.true_count();
-    let (offset, len, flags) = mask.into_bit_buffer().into_inner();
+    let (offset, len, flags) = mask.into_bit_buffer().shrink_offset().into_inner();
 
     let d_flags = ctx.copy_to_device(flags.as_slice())?;
 
