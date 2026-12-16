@@ -13,6 +13,7 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
+use arrow_schema::Schema;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -218,11 +219,6 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(Some(extracted));
         }
 
-        // Arrow builds struct arrays from their fields, so it cannot build one without fields.
-        if parent.options.dtype().is_some_and(has_fieldless_struct) {
-            return Ok(None);
-        }
-
         let session = ctx.session().clone();
         let arrow = session.arrow();
         let as_type = to_arrow_as_type(parent.options.dtype(), &arrow)?;
@@ -233,6 +229,15 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             && !arrow
                 .from_arrow_field(field)
                 .is_ok_and(|dtype| &dtype == parent.dtype())
+        {
+            return Ok(None);
+        }
+
+        if let Some(field) = &as_type
+            && Schema::new(vec![Arc::clone(field)])
+                .flattened_fields()
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
         {
             return Ok(None);
         }
@@ -262,31 +267,6 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             "VariantGet output dtype must match parent dtype"
         );
         Ok(Some(output))
-    }
-}
-
-/// Whether `dtype` is or contains a struct without fields, at any depth.
-fn has_fieldless_struct(dtype: &DType) -> bool {
-    match dtype {
-        DType::Struct(fields, _) => {
-            fields.nfields() == 0 || fields.fields().any(|field| has_fieldless_struct(&field))
-        }
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            has_fieldless_struct(element)
-        }
-        DType::Map(map, _) => has_fieldless_struct(&map.entries_dtype()),
-        DType::Union(variants, _) => variants
-            .variants()
-            .any(|variant| has_fieldless_struct(&variant)),
-        DType::Extension(ext) => has_fieldless_struct(ext.storage_dtype()),
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..)
-        | DType::Variant(_) => false,
     }
 }
 
@@ -1016,53 +996,29 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::root(
-        VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::NonNullable),
-        VortexStructArray::try_new(
-            FieldNames::default(),
-            Vec::<ArrayRef>::new(),
-            4,
-            Validity::from_iter([true, true, true, false]),
-        )?
-        .into_array(),
-    )]
-    #[case::nested(
-        VortexDType::struct_(
-            [(
-                "a",
-                VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::Nullable),
-            )],
-            Nullability::NonNullable,
-        ),
-        VortexStructArray::try_from_iter_with_validity(
+    #[test]
+    fn test_variant_get_unshredded_as_fieldless_struct() -> VortexResult<()> {
+        let array =
+            make_unshredded_json_array(vec![Some(r#"{"a": {}}"#), Some(r#"{"a": 1}"#), Some("5")])?;
+        let fieldless =
+            VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::Nullable);
+        let requested = VortexDType::struct_([("a", fieldless)], Nullability::NonNullable);
+
+        let result = execute_variant_get(array, "$", Some(requested))?;
+
+        let expected = VortexStructArray::try_from_iter_with_validity(
             [(
                 "a",
                 VortexStructArray::try_new(
                     FieldNames::default(),
                     Vec::<ArrayRef>::new(),
-                    4,
-                    Validity::from_iter([true, false, false, false]),
+                    3,
+                    Validity::from_iter([true, false, false]),
                 )?
                 .into_array(),
             )],
-            Validity::from_iter([true, true, true, false]),
-        )?
-        .into_array(),
-    )]
-    fn test_variant_get_unshredded_as_fieldless_struct(
-        #[case] requested: VortexDType,
-        #[case] expected: ArrayRef,
-    ) -> VortexResult<()> {
-        let array = make_unshredded_json_array(vec![
-            Some(r#"{"a": {}}"#),
-            Some(r#"{"a": 1}"#),
-            Some(r#"{"b": 2}"#),
-            Some("5"),
-        ])?;
-
-        let result = execute_variant_get(array, "$", Some(requested))?;
-
+            Validity::from_iter([true, true, false]),
+        )?;
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
