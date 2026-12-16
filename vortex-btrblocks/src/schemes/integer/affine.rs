@@ -438,8 +438,8 @@ mod tests {
     use vortex_edition::EDITION_FAMILIES;
     use vortex_edition::EditionSession;
     use vortex_edition::EditionSessionExt;
+    use vortex_edition::UNSTABLE;
     use vortex_edition::declarations::core::CORE_2026_08_3;
-    use vortex_edition::declarations::unstable::UNSTABLE;
     use vortex_error::VortexResult;
     use vortex_fastlanes::Affine;
     use vortex_fastlanes::AffineArraySlotsExt;

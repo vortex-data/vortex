@@ -57,6 +57,8 @@ impl Default for CompressionSession {
         let schemes: Vec<&'static dyn Scheme> = vec![
             &boolean::BoolRunEndScheme,
             &boolean::BoolSparseScheme,
+            // Only where the `unstable` edition permits `vortex.pivco`.
+            &boolean::BoolPivcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////
             // Integer schemes.
             ////////////////////////////////////////////////////////////////////////////////////
@@ -71,8 +73,9 @@ impl Default for CompressionSession {
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
-            // Affine requires `fastlanes.affine` (`UNSTABLE`); excluded in CUDA mode.
             &integer::AffineScheme,
+            // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
+            &integer::PivcoScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////

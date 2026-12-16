@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Exports Vortex arrays as Arrow device arrays backed by CUDA buffers.
+
 use std::mem;
 use std::mem::size_of;
 use std::ptr;
@@ -83,15 +85,16 @@ use crate::arrow::arrow_schema_for_array;
 use crate::arrow::cuda_decimal_value_type;
 use crate::arrow::list_view::export_device_list_view;
 use crate::arrow::offsets::read_offset_summary;
-use crate::cub::exclusive_sum_i32;
 use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
 use crate::device_buffer::cuda_aligned_bitmap_view;
 use crate::executor::CudaArrayExt;
 use crate::executor::execute_validity_cuda;
+use crate::executor::known_valid_count;
 use crate::kernel::DecodedVarBin;
 use crate::kernel::decode_fsst_varbin;
 use crate::kernel::decode_onpair_varbin;
 use crate::kernel::widen_decimal_values;
+use crate::prefix_scan::exclusive_sum_i32;
 use crate::stream::zero_padding;
 
 const BITMAP_THREADS_PER_BLOCK: u32 = 256;
@@ -617,7 +620,7 @@ async fn export_binary_buffers(
         len,
         ctx,
     )?;
-    let offsets = exclusive_sum_i32(&scan_input, len + 1, ctx)?;
+    let offsets = exclusive_sum_i32(&scan_input, ctx)?;
     let [status, total] = read_offset_summary(&offsets, summary, ctx).await?;
     // Both view references and offsets must be valid before gather dereferences them.
     check_binary_status(status)?;
@@ -757,6 +760,9 @@ pub(super) async fn export_arrow_validity_buffer(
         return Ok((None, 0));
     }
 
+    // A decoder may already know the number of set bits. Read it before
+    // materialization replaces the bitmap, avoiding a GPU reduction and readback.
+    let valid_count = known_valid_count(&validity, len);
     // Validity is exported separately from the array data. Decode it here so Arrow
     // gets a device-resident validity buffer alongside the array it belongs to.
     let validity = execute_validity_cuda(validity, len, ctx).await?;
@@ -782,7 +788,10 @@ pub(super) async fn export_arrow_validity_buffer(
             let bitmap = ctx.ensure_on_device(bits)?;
             let bitmap = export_arrow_bitmap(&bitmap, meta.offset(), len, arrow_offset, ctx)?;
             // Keep nullable exports self-describing for consumers that require exact null counts.
-            let null_count = count_arrow_validity_nulls(&bitmap, len, arrow_offset, ctx)?;
+            let null_count = match valid_count {
+                Some(valid) => i64::try_from(len - valid)?,
+                None => count_arrow_validity_nulls(&bitmap, len, arrow_offset, ctx)?,
+            };
             Ok((Some(bitmap), null_count))
         }
     }
@@ -1421,6 +1430,8 @@ mod tests {
     use vortex::array::assert_arrays_eq;
     use vortex::array::buffer::BufferHandle;
     use vortex::array::optimizer::ArrayOptimizer;
+    use vortex::array::stats::Precision;
+    use vortex::array::stats::Stat;
     use vortex::array::validity::Validity;
     use vortex::arrow::ArrowSessionExt;
     use vortex::arrow::ExecuteArrowExt;
@@ -1440,11 +1451,13 @@ mod tests {
     use vortex::encodings::fsst::FSSTArrayExt;
     use vortex::encodings::fsst::fsst_compress;
     use vortex::encodings::fsst::fsst_train_compressor;
+    use vortex::encodings::sparse::Sparse;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::error::vortex_bail;
     use vortex::error::vortex_err;
     use vortex::extension::datetime::TimeUnit;
+    use vortex::scalar::Scalar;
     use vortex::session::VortexSession;
     use vortex::temporal::arrays::TemporalArray;
 
@@ -1992,6 +2005,52 @@ mod tests {
         );
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::null_fill(None, Validity::from_iter([true, false, true]), [true, false, false, true, false])]
+    #[case::valid_fill(Some(0u8), Validity::from_iter([true, false, true]), [true, true, false, true, true])]
+    #[case::all_valid_patches(None, Validity::AllValid, [true, false, true, true, false])]
+    #[case::all_null_patches(Some(0u8), Validity::AllInvalid, [false, true, false, false, true])]
+    #[case::same_as_fill(None, Validity::AllInvalid, [false; 5])]
+    #[crate::test]
+    async fn test_export_dictionary_with_sparse_codes(
+        #[case] fill: Option<u8>,
+        #[case] patch_validity: Validity,
+        #[case] expected: [bool; 5],
+    ) -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        // The preserved dictionary exports the codes' logical validity separately. Device
+        // indices prevent a CPU fallback from hiding a missing sparse bitmap decoder.
+        let indices = PrimitiveArray::from_buffer_handle(
+            ctx.copy_to_device(&[0u8, 2, 3])?,
+            PType::U8,
+            Validity::NonNullable,
+        );
+        let fill = match fill {
+            Some(value) => Scalar::primitive(value, Nullability::Nullable),
+            None => Scalar::null_native::<u8>(),
+        };
+        let codes = Sparse::try_new(
+            indices.into_array(),
+            PrimitiveArray::new(Buffer::from(vec![1u8; 3]), patch_validity).into_array(),
+            expected.len(),
+            fill,
+            ctx.execution_ctx(),
+        )?;
+        let values = PrimitiveArray::from_iter([42i32, 99]).into_array();
+        let dict = DictArray::try_new(codes.into_array(), values)?.into_array();
+        let mut exported = dict.export_device_array(&mut ctx).await?;
+        assert!(!exported.array.dictionary.is_null());
+        assert_eq!(
+            BitBuffer::new(
+                private_data_buffer_bytes(&exported.array, 0)?,
+                expected.len()
+            ),
+            BitBuffer::from_iter(expected)
+        );
+        unsafe { release_exported_array(&raw mut exported.array) };
         Ok(())
     }
 
@@ -2724,6 +2783,15 @@ mod tests {
         DType::Binary(Nullability::NonNullable),
     )]
     #[case::empty(vec![], DType::Utf8(Nullability::NonNullable))]
+    // Cross multiple scan tiles with a ragged tail and a row pattern that shifts at tile boundaries.
+    #[case::large_ragged_binary(
+        [Some(&b"\xff"[..]), None, Some(&b""[..]), Some(&b"longer binary value"[..]), Some(&b"ab"[..])]
+            .into_iter()
+            .cycle()
+            .take(131_075)
+            .collect(),
+        DType::Binary(Nullability::Nullable),
+    )]
     #[crate::test]
     async fn test_export_fsst_varbin_contents(
         #[case] values: Vec<Option<&'static [u8]>>,
@@ -3228,6 +3296,38 @@ mod tests {
         assert_eq!(exported.array.device_type, ARROW_DEVICE_CUDA);
 
         unsafe { release_exported_array(&raw mut exported.array.array) };
+        Ok(())
+    }
+
+    /// Checks that rebuilding list offsets preserves the distinction between null and empty rows.
+    ///
+    /// Both rows contribute zero children and therefore have identical start and end offsets.
+    /// Only the exported parent's validity bitmap distinguishes them.
+    #[crate::test]
+    async fn test_export_device_list_view_rebuild_preserves_parent_nulls() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let array = ListViewArray::new(
+            primitive_i32_on_device([10, 11, 12, 13, 14], &mut ctx).await?,
+            primitive_i32_on_device([3, 0, 2, 1], &mut ctx).await?,
+            primitive_i32_on_device([2, 0, 0, 2], &mut ctx).await?,
+            Validity::from_iter([true, false, true, true]),
+            ctx.execution_ctx(),
+        )
+        .into_array();
+        let mut exported = array.export_device_array(&mut ctx).await?;
+        let parent = &exported.array;
+        assert_eq!(exported.device_type, ARROW_DEVICE_CUDA);
+        assert_eq!(parent.length, 4);
+        assert_eq!(parent.null_count, 1);
+        assert_eq!(
+            private_data_buffer_bytes(parent, 0)?.as_ref()[0] & 0b1111,
+            0b1101
+        );
+        assert_eq!(private_data_buffer_i32_values(parent, 1)?, [0, 2, 2, 2, 4]);
+        assert_eq!(parent.n_children, 1);
+        let child = unsafe { &**parent.children };
+        assert_eq!(private_data_buffer_i32_values(child, 1)?, [13, 14, 11, 12]);
+        unsafe { release_exported_array(&raw mut exported.array) };
         Ok(())
     }
 
@@ -3938,6 +4038,42 @@ mod tests {
         let bytes = assert_bitmap_padding(&buffer, (len + arrow_offset).div_ceil(8), true)?;
         assert!(bytes.iter().all(|byte| *byte == 0));
 
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_export_sparse_patch_counts() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let mask = BoolArray::from_iter([true, false, false]).into_array();
+        mask.statistics().set(Stat::Sum, Precision::exact(1u64));
+        let values = PrimitiveArray::new(Buffer::from(vec![8i32, 0, 0]), Validity::Array(mask));
+        let sparse = Sparse::try_new(
+            Buffer::from(vec![0u32, 2, 4]).into_array(),
+            values.into_array(),
+            6,
+            Scalar::primitive(5i32, Nullability::Nullable),
+            ctx.execution_ctx(),
+        )?
+        .into_array();
+
+        let decoded = sparse.clone().execute_cuda(&mut ctx).await?.into_array();
+        // The valid count must be available without reading back the device bitmap.
+        assert_eq!(decoded.valid_count(ctx.execution_ctx())?, 4);
+        let mut full = assert_nullable_export(
+            decoded,
+            2,
+            2,
+            &[true, true, false, true, false, true],
+            &mut ctx,
+        )
+        .await?;
+        unsafe { release_exported_array(&raw mut full.array) };
+
+        // The second null patch is outside this slice.
+        let mut slice =
+            assert_nullable_export(sparse.slice(0..3)?, 2, 1, &[true, true, false], &mut ctx)
+                .await?;
+        unsafe { release_exported_array(&raw mut slice.array) };
         Ok(())
     }
 

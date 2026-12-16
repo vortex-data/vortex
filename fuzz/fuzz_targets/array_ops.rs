@@ -2,30 +2,16 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #![no_main]
-#![expect(clippy::unwrap_used)]
-
-use std::str::FromStr;
 
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
-use tracing::level_filters::LevelFilter;
 use vortex_error::vortex_panic;
 use vortex_fuzz::array::FuzzArrayAction;
 use vortex_fuzz::array::run_fuzz_action;
+use vortex_fuzz::init_tracing;
 
 fuzz_target!(
-    init: {
-        let fmt = tracing_subscriber::fmt::format()
-            .with_ansi(false) // Colour output is messed up in raw logs
-            .without_time() // We run fuzzer in CI which prepends timestamps
-            .compact();
-        let level = std::env::var("RUST_LOG").map(
-            |v| LevelFilter::from_str(v.as_str()).unwrap()).unwrap_or(LevelFilter::INFO);
-        tracing_subscriber::fmt()
-            .event_format(fmt)
-            .with_max_level(level)
-            .init();
-    },
+    init: init_tracing(),
     |fuzz_action: FuzzArrayAction| -> Corpus {
     match run_fuzz_action(fuzz_action) {
         Ok(true) => Corpus::Keep,

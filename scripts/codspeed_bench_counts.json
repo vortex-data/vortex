@@ -85,7 +85,7 @@
   },
   "vortex-arrow": {
     "null_buffer": 2,
-    "to_arrow": 140
+    "to_arrow": 145
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -108,7 +108,7 @@
     "lane_kernels": 7
   },
   "vortex-datafusion": {
-    "nested_schema": 2
+    "nested_schema": 4
   },
   "vortex-datetime-parts": {
     "date_time_parts_decode": 3,
@@ -199,6 +199,9 @@
     "pco_decode": 1,
     "scalar": 4
   },
+  "vortex-pivco": {
+    "pivco": 4
+  },
   "vortex-row": {
     "row_encode": 5
   },
@@ -231,5 +234,9 @@
   },
   "vortex-zigzag": {
     "zigzag_decode": 1
+  },
+  "vortex-zstd": {
+    "filter_zstd": 2,
+    "take_zstd": 2
   }
 }

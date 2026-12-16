@@ -48,6 +48,21 @@ use crate::kernel::patches::types::slice_device_patches;
 #[derive(Debug)]
 pub(crate) struct BitPackedExecutor;
 
+/// Whether every possible unpacked code fits the dictionary, even for arbitrary packed bytes.
+/// Patches can replace a code with a value outside the packed range.
+pub(crate) fn bitpacked_codes_fit_dictionary(codes: &ArrayRef, dictionary_len: u32) -> bool {
+    let Some(packed) = codes.as_opt::<BitPacked>() else {
+        return false;
+    };
+    let BitWidthsView::Global(width) = packed.bit_widths() else {
+        return false;
+    };
+    packed.patches().is_none()
+        && 1u32
+            .checked_shl(u32::from(width))
+            .is_some_and(|n| n <= dictionary_len)
+}
+
 /// Build the packed buffer view for decoding `Slice(BitPacked)`.
 ///
 /// Bit-unpack kernels decode full FastLanes chunks, so the packed buffer is

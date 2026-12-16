@@ -3,16 +3,19 @@
 
 //! This module defines the default layout strategy for a Vortex file.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::integer::AffineScheme;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
@@ -40,8 +43,7 @@ const ONE_MEG: u64 = 1 << 20;
 /// How the compressor was configured on [`WriteStrategyBuilder`].
 enum CompressorConfig {
     /// A [`BtrBlocksCompressorBuilder`] that [`WriteStrategyBuilder::build`] will finalize.
-    /// `IntDictScheme` is automatically excluded when compressing dictionary codes to prevent
-    /// recursive dictionary encoding.
+    /// Dictionary codes use a restricted set of schemes, as in the dictionary probe.
     BtrBlocks(BtrBlocksCompressorBuilder),
     /// An opaque compressor used as-is for both data and stats compression.
     Opaque(Arc<dyn CompressorPlugin>),
@@ -59,18 +61,17 @@ struct Compressors {
 impl CompressorConfig {
     /// Splits the configured compressor into the codes and full compressors.
     ///
-    /// The codes compressor excludes `IntDictScheme` because `DictStrategy` already
-    /// dictionary-encoded the column, and dictionary-encoding its integer codes again would be
-    /// redundant. The full compressor keeps every scheme, so chunks that `DictStrategy` rejects can
-    /// still use integer dictionaries, e.g. for a decimal's most significant part. An opaque
-    /// compressor is used as-is for both.
+    /// The codes compressor excludes `IntDictScheme` to prevent recursive dictionary encoding.
+    /// It also excludes `AffineScheme`, matching the dictionary probe's ancestor exclusions.
+    /// The layout writes codes separately, so the compressor cannot see the dictionary ancestor
+    /// that the probe used to estimate their size. An opaque compressor is used as-is for both.
     fn into_compressors(self) -> Compressors {
         match self {
             CompressorConfig::BtrBlocks(builder) => Compressors {
                 codes: Arc::new(
                     builder
                         .clone()
-                        .exclude_schemes([IntDictScheme.id()])
+                        .exclude_schemes([IntDictScheme.id(), AffineScheme.id()])
                         .build(),
                 ),
                 full: Arc::new(builder.build()),
@@ -108,6 +109,12 @@ fn coalesce_then_compress(
     )
 }
 
+/// A field can replace its entire writer or just customize the table's Variant policy.
+enum FieldWriter {
+    Layout(Arc<dyn LayoutStrategy>),
+    Variant(Arc<dyn VariantShreddingPolicy>),
+}
+
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
 /// file.
 ///
@@ -121,11 +128,12 @@ fn coalesce_then_compress(
 /// layouts.
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
+    variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     dict_max_bytes: usize,
     column_buffer_bytes: u64,
-    field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
+    field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
@@ -139,6 +147,7 @@ impl WriteStrategyBuilder {
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
     pub fn from_session(session: &VortexSession) -> Self {
         Self {
+            variant_shredding: None,
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
                 session,
             )),
@@ -155,10 +164,73 @@ impl WriteStrategyBuilder {
         }
     }
 
+    /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
+    /// By default the writer preserves the shredding supplied by the input.
+    ///
+    /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
+    /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For
+    /// example, to shred a `kind` string field across Variant columns:
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding(FixedShredding::new(schema))
+    ///     .build();
+    /// # }
+    /// ```
+    pub fn with_variant_shredding(mut self, policy: impl VariantShreddingPolicy) -> Self {
+        self.variant_shredding = Some(Arc::new(policy));
+        self
+    }
+
+    /// Overrides the default shredding policy beneath a named field in the table.
+    /// The table dispatcher resolves the column before sampling. A policy sees only that
+    /// column's values, so its schema is relative to each document. Other columns keep the
+    /// default policy. Compression and layout settings are inherited from this builder.
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_array::field_path;
+    /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding_for(field_path!(event.payload), FixedShredding::new(schema))
+    ///     .build();
+    /// # }
+    /// ```
+    ///
+    /// Like [`Self::with_field_writer`], this replaces a previous override at the same path.
+    ///
+    /// # Panics
+    ///
+    /// Building panics on empty paths or when one override is an ancestor of another.
+    pub fn with_variant_shredding_for(
+        mut self,
+        field: impl Into<FieldPath>,
+        policy: impl VariantShreddingPolicy,
+    ) -> Self {
+        self.field_writers
+            .insert(field.into(), FieldWriter::Variant(Arc::new(policy)));
+        self
+    }
+
     /// Override the row block size used for row repartitioning and zoned statistics.
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
+    ///
+    /// The metadata of a zoned layout stores its zone length as a `u32`, so a row block of more
+    /// rows is written with zones of `u32::MAX` rows. A write that permits only the legacy
+    /// `vortex.stats` layout writes one zone per row block, and fails at a block that is longer
+    /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
         self
@@ -203,7 +275,8 @@ impl WriteStrategyBuilder {
         field: impl Into<FieldPath>,
         writer: Arc<dyn LayoutStrategy>,
     ) -> Self {
-        self.field_writers.insert(field.into(), writer);
+        self.field_writers
+            .insert(field.into(), FieldWriter::Layout(writer));
         self
     }
 
@@ -297,16 +370,11 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
+        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
         // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(
-            dict,
-            compress_then_flat.clone(),
-            ZonedLayoutOptions {
-                block_size: row_block_size,
-                ..Default::default()
-            },
-        );
+        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
 
         // 1. repartition each column to fixed row counts
         let repartition = RepartitionStrategy::new(
@@ -328,23 +396,19 @@ impl WriteStrategyBuilder {
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
 
-        // Take any field overrides from the builder and apply them to the final strategy.
         let mut table_strategy =
-            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant))
-                .with_field_writers(self.field_writers);
+            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
+
+        if let Some(policy) = self.variant_shredding {
+            table_strategy = table_strategy.with_variant_shredding(policy);
+        }
 
         if self.use_list_layout {
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
-                    let zoned = ZonedStrategy::new(
-                        list_layout,
-                        compress_then_flat.clone(),
-                        ZonedLayoutOptions {
-                            block_size: row_block_size,
-                            ..Default::default()
-                        },
-                    );
+                    let zoned =
+                        ZonedStrategy::new(list_layout, compress_then_flat.clone(), zoned.clone());
                     Arc::new(RepartitionStrategy::new(
                         zoned,
                         RepartitionWriterOptions {
@@ -358,6 +422,17 @@ impl WriteStrategyBuilder {
             );
         }
 
+        for (path, field) in self.field_writers {
+            let writer: Arc<dyn LayoutStrategy> = match field {
+                FieldWriter::Layout(writer) => writer,
+                FieldWriter::Variant(policy) => Arc::new(
+                    table_strategy
+                        .child_dispatcher()
+                        .with_variant_shredding(policy),
+                ),
+            };
+            table_strategy = table_strategy.with_field_writer(path, writer);
+        }
         Arc::new(table_strategy)
     }
 }

@@ -132,6 +132,16 @@ impl<K: Eq + Hash, V, S: BuildHasher> ArcSwapMap<K, V, S> {
         });
     }
 
+    /// Insert all entries in a single update. The last value for each key wins.
+    pub fn insert_many(&self, entries: &[(K, V)])
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        self.modify(|map| map.extend(entries.iter().cloned()));
+    }
+
     /// Retain only the entries specified by the predicate.
     pub fn retain(&self, f: impl Fn(&K, &V) -> bool)
     where

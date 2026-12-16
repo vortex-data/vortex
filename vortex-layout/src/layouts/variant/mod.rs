@@ -14,6 +14,9 @@
 //! lead to unreadable files in the future.
 
 mod reader;
+mod sample;
+#[cfg(test)]
+mod tests;
 pub mod writer;
 
 use std::any::Any;
@@ -60,6 +63,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::layout_children;
+use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::columnar::ColumnarReader;
 use crate::layouts::columnar::Columns;
 use crate::layouts::columnar::validate_child_rows;
@@ -112,10 +117,7 @@ impl VariantData {
             dtype.is_variant(),
             "Variant layout requires a Variant dtype, found {dtype}"
         );
-        let metadata = VariantLayoutMetadata {
-            complete,
-            shredded_is_masked: complete && dtype.is_nullable() && shredded.is_nullable(),
-        };
+        let metadata = VariantLayoutMetadata { complete };
         let storage = OnceLock::from(storage_dtype(dtype, shredded));
         Ok(Self {
             storage_dtype: Arc::new(storage),
@@ -123,15 +125,11 @@ impl VariantData {
         })
     }
 
-    fn deserialize(dtype: &DType, metadata: &VariantLayoutMetadata) -> VortexResult<Self> {
-        vortex_ensure!(
-            !metadata.shredded_is_masked || (metadata.complete && dtype.is_nullable()),
-            "shredded_is_masked requires a complete nullable Variant layout"
-        );
-        Ok(Self {
+    fn deserialize(metadata: &VariantLayoutMetadata) -> Self {
+        Self {
             storage_dtype: Arc::new(OnceLock::new()),
             metadata: metadata.clone(),
-        })
+        }
     }
 
     /// The Variant, as an expression over the stored struct.
@@ -141,7 +139,14 @@ impl VariantData {
             .get()
             .ok_or_else(|| vortex_err!("Variant layout shredded dtype has not been loaded"))?;
         let mut options = VariantPackOptions::new(self.metadata.complete);
-        if self.metadata.shredded_is_masked {
+        let fields = storage.as_struct_fields();
+        let core_nullable = fields
+            .field_by_index(0)
+            .is_some_and(|dtype| dtype.is_nullable());
+        let shredded_nullable = fields
+            .field_by_index(1)
+            .is_some_and(|dtype| dtype.is_nullable());
+        if self.metadata.complete && core_nullable && shredded_nullable {
             options = options.with_masked_shredded();
         }
         VariantPack
@@ -155,16 +160,19 @@ impl VariantData {
 
 /// Serialized metadata of `vortex.variant`.
 ///
-/// Its two required children are core, then shredded. Its single segment holds the shredded
-/// child's [`DType`] serialized as a FlatBuffer (`vortex.dtype.DType`).
+/// The layout has two required children, `core` (unshredded / residual Variant values) followed by
+/// `shredded` (typed columns extracted from the Variant), and a single segment holding the
+/// `shredded` child's [`DType`] as a FlatBuffer (`vortex.dtype.DType`).
+///
+/// When `complete` is `true`, `core` holds no residual values for any path in `shredded`, and when
+/// both the Variant and `shredded` are nullable every SQL-null row in `core` is also null in
+/// `shredded`, so typed extractions can read `shredded` directly without touching `core`.
 #[derive(Clone, prost::Message)]
 pub struct VariantLayoutMetadata {
-    /// Whether the shredded child holds every value it could hold.
+    /// Whether `core` holds no residual values for any path in `shredded` (and, when both the
+    /// Variant and `shredded` are nullable, `shredded` already carries `core`'s SQL nulls).
     #[prost(bool, tag = "1")]
     complete: bool,
-    /// Whether every SQL-null core row is also null in the shredded child.
-    #[prost(bool, tag = "2")]
-    shredded_is_masked: bool,
 }
 
 /// Layout vtable for a shredded Variant.
@@ -257,33 +265,56 @@ impl VTable for Variant {
 }
 
 impl VariantLayout {
-    /// Reuse the two child layouts produced by the ordinary struct writer.
-    fn from_storage(
+    /// Combine the core and shredded columns of consecutive storage writers in row order.
+    fn from_storage<'a>(
         dtype: DType,
         shredded: DType,
         shredded_dtype_segment: SegmentId,
-        storage: &LayoutRef,
+        storage: impl ExactSizeIterator<Item = &'a LayoutRef>,
         complete: bool,
     ) -> VortexResult<Self> {
-        let data = VariantData::try_new(&dtype, shredded, complete)?;
-        let storage = storage
-            .as_opt::<Struct>()
-            .ok_or_else(|| vortex_err!("Variant storage writer must produce a struct layout"))?;
+        let data = VariantData::try_new(&dtype, shredded.clone(), complete)?;
         let expected_storage = data
             .storage_dtype
             .get()
             .vortex_expect("VariantData::try_new initializes storage_dtype");
-        vortex_ensure_eq!(
-            storage.dtype(),
-            expected_storage,
-            "Variant storage columns have unexpected names or dtypes"
-        );
+        let mut parts = storage.map(|layout| {
+            let part = layout.as_opt::<Struct>().ok_or_else(|| {
+                vortex_err!("Variant storage writer must produce a struct layout")
+            })?;
+            vortex_ensure_eq!(
+                part.dtype(),
+                expected_storage,
+                "Variant storage columns have unexpected names or dtypes"
+            );
+            Ok(part)
+        });
+        let first = parts
+            .next()
+            .ok_or_else(|| vortex_err!("Variant layout needs at least one storage layout"))??;
+        let mut rows = first.row_count();
+        let children = if parts.len() == 0 {
+            Arc::clone(first.children())
+        } else {
+            let mut cores = vec![first.children().child(0, &dtype)?];
+            let mut typed = vec![first.children().child(1, &shredded)?];
+            for part in parts {
+                let part = part?;
+                rows += part.row_count();
+                cores.push(part.children().child(0, &dtype)?);
+                typed.push(part.children().child(1, &shredded)?);
+            }
+            layout_children(vec![
+                ChunkedLayout::from_chunks(dtype.clone(), cores),
+                ChunkedLayout::from_chunks(shredded, typed),
+            ])
+        };
         Ok(LayoutParts::new(
             Variant,
             dtype,
-            storage.row_count(),
+            rows,
             vec![shredded_dtype_segment],
-            Arc::clone(storage.children()),
+            children,
             data,
         )
         .into_typed())
@@ -330,13 +361,6 @@ impl VariantLayout {
             .await;
         let shredded = DType::from_flatbuffer(FlatBuffer::align_from(buffer), session)
             .map_err(|e| vortex_err!("invalid shredded dtype in Variant layout: {e}"))?;
-        vortex_ensure!(
-            !self.data().metadata.shredded_is_masked
-                || (self.data().metadata.complete
-                    && self.dtype().is_nullable()
-                    && shredded.is_nullable()),
-            "shredded_is_masked requires a complete nullable Variant layout with a nullable shredded child"
-        );
         let storage = storage_dtype(self.dtype(), shredded);
         Ok(self.data().storage_dtype.get_or_init(|| storage))
     }
@@ -396,7 +420,7 @@ impl LayoutPlugin for Variant {
         validate_child_rows(&parts, 2)?;
         let metadata = VariantLayoutMetadata::decode(parts.metadata)
             .map_err(|e| vortex_err!("invalid Variant layout metadata: {e}"))?;
-        let data = VariantData::deserialize(parts.dtype, &metadata)?;
+        let data = VariantData::deserialize(&metadata);
         Ok(parts.into_layout(self, data))
     }
 

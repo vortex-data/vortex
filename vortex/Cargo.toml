@@ -23,6 +23,7 @@ vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
+vortex-binned = { workspace = true }
 vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-bytebool = { workspace = true }
@@ -45,6 +46,7 @@ vortex-mask = { workspace = true }
 vortex-metrics = { workspace = true }
 vortex-parquet-variant = { workspace = true, optional = true }
 vortex-pco = { workspace = true }
+vortex-pivco = { workspace = true }
 vortex-scan = { workspace = true }
 vortex-sequence = { workspace = true }
 vortex-session = { workspace = true }
