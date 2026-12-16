@@ -30,8 +30,8 @@ use crate::arrow::prepare_variant_for_export_with_mode;
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
 
-/// Default unshredded rows written before re-sampling to pick up schema drift.
-const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
+/// Reconsider the schema at each large input chunk while amortizing inference on small batches.
+const DEFAULT_RESAMPLE_INTERVAL: u64 = 65_536;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
@@ -39,7 +39,7 @@ const DEFAULT_RESAMPLE_INTERVAL: u64 = 1_000_000;
 /// Explicit overrides take priority over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) unshredded rows, the writer
-/// re-samples to adapt to schema drift while keeping per-chunk overhead at zero.
+/// re-samples to adapt to schema drift. Small batches share the same decision.
 #[derive(Clone, Debug)]
 pub struct InferredShredding {
     overrides: Option<DType>,
@@ -59,7 +59,7 @@ impl Default for InferredShredding {
             max_sampled_rows: 1024,
             max_depth: 4,
             max_fields: 64,
-            min_presence_percent: 1,
+            min_presence_percent: 5,
             resample_interval: Some(DEFAULT_RESAMPLE_INTERVAL),
         }
     }
@@ -114,14 +114,14 @@ impl InferredShredding {
     }
 
     /// Shreds a field only if at least `percent` percent of the sampled rows have it. The
-    /// default is 1.
+    /// default is 5. Pin important sparse fields with [`Self::with_overrides`].
     pub fn with_min_presence_percent(mut self, percent: usize) -> Self {
         self.min_presence_percent = percent.min(100);
         self
     }
 
     /// Re-samples after at least `rows` unshredded rows have been written under the active schema.
-    /// The default is 1,000,000.
+    /// The default is 65,536.
     pub fn with_resample_interval(mut self, rows: u64) -> Self {
         self.resample_interval = Some(rows.max(1));
         self
