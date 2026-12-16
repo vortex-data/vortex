@@ -1750,3 +1750,29 @@ async fn nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls() -> Vort
     assert_eq!(store.requests() - before, 4);
     Ok(())
 }
+
+/// A scan that pruning drops nothing of is cut as usual. One that keeps a small part is cut
+/// into a chunk for each core its pruned rows left idle, and never finer than its finest
+/// chunk or coarser than its usual one.
+#[test]
+fn a_pruned_scan_is_cut_for_the_cores_it_left_idle() {
+    let chunks = 512..=8_192;
+    assert_eq!(
+        pruned_chunk_rows(chunks.clone(), 100_000, 100_000, 32),
+        8_192
+    );
+    // 1% kept: 31.68 cores idle, rounded up to 32, each given 1,000 / 32 = 31 rows or more.
+    assert_eq!(pruned_chunk_rows(chunks.clone(), 100_000, 1_000, 32), 512);
+    // A quarter kept: 24 cores idle, 25,000 / 24 = 1,041 rows, cut at 1,024.
+    assert_eq!(
+        pruned_chunk_rows(chunks.clone(), 100_000, 25_000, 32),
+        1_024
+    );
+    // Almost all kept: one core idle, so one chunk would do, and the usual chunk is smaller.
+    assert_eq!(pruned_chunk_rows(chunks, 100_000, 99_000, 32), 8_192);
+    // A scan of light rows has one chunk size.
+    assert_eq!(
+        pruned_chunk_rows(65_536..=65_536, 100_000, 1_000, 32),
+        65_536
+    );
+}

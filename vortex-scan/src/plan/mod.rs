@@ -23,10 +23,12 @@ pub mod partition;
 mod slots;
 mod typed;
 mod vtable;
+mod weight;
 
 pub use builtins::Concat;
 pub use builtins::ConcatData;
 pub use builtins::ConcatPlan;
+pub use builtins::ElementIndex;
 pub use builtins::Eval;
 pub use builtins::EvalData;
 pub use builtins::EvalPlan;
@@ -69,6 +71,7 @@ pub use typed::PlanParts;
 pub use typed::PlanRef;
 pub use vtable::PlanId;
 pub use vtable::PlanVTable;
+pub use weight::values_per_row;
 
 #[cfg(test)]
 mod tests;
