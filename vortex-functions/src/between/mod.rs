@@ -410,12 +410,8 @@ impl ScalarFnVTable for Between {
         _options: &Self::Options,
         args: &mut ScalarFnProbe<'_, '_>,
     ) -> VortexResult<Scalar> {
-        // Like `short_circuit`, a null value makes the row null without evaluating the bounds,
-        // which can fail on rows that no result depends on.
-        if args.get(0)?.is_null() {
-            return Ok(Scalar::null(args.dtype().clone()));
-        }
-        args.probe_all()
+        // Batch execution skips the bounds of a null value, which can fail on that row.
+        args.execute_row()
     }
 
     fn execute_step(

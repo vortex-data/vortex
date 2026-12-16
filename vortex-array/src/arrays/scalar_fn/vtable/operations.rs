@@ -13,6 +13,7 @@ use crate::RepeatedArrayProbe;
 use crate::array::ArrayView;
 use crate::array::OperationsVTable;
 use crate::arrays::ConstantArray;
+use crate::arrays::ScalarFnArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
 use crate::columnar::Columnar;
@@ -52,9 +53,29 @@ impl ScalarFnProbe<'_, '_> {
         value.cast(self.dtype())
     }
 
-    /// Read every input and apply the function to them as constants, the default
-    /// [`probe_scalar`](crate::scalar_fn::ScalarFnVTable::probe_scalar).
-    pub fn probe_all(&mut self) -> VortexResult<Scalar> {
+    /// Execute the function over this row as batch execution would: each input is a one-row
+    /// slice that the function's [`execute_step`] executes only if it needs it.
+    ///
+    /// Functions whose batch kernels skip inputs that do not decide the row, such as `Between`
+    /// with a null value, read through this instead of [`probe_all`](Self::probe_all), which
+    /// evaluates every input first and can fail on one that no result depends on.
+    ///
+    /// [`execute_step`]: crate::scalar_fn::ScalarFnVTable::execute_step
+    pub fn execute_row(&mut self) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        let row = self.index..self.index + 1;
+        let inputs = array
+            .iter_children()
+            .map(|child| child.slice(row.clone()))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let row = ScalarFnArray::try_new_with_len(array.scalar_fn().clone(), inputs, 1)?;
+        match row.into_array().execute::<Columnar>(self.ctx)? {
+            Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, self.ctx),
+            Columnar::Constant(constant) => Ok(constant.scalar().clone()),
+        }
+    }
+
+    pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
         let array = self.state.array();
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
