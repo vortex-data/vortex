@@ -10,6 +10,7 @@
 //! same logical type.
 
 mod chunked;
+mod dict;
 mod masked;
 #[cfg(test)]
 mod runs_tests;
@@ -35,6 +36,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -96,6 +98,7 @@ pub(super) fn register_run_end_exporters(session: &ArrowSession) {
     session.register_encoding_exporter(kind, Constant.id(), export_constant);
     session.register_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
     session.register_encoding_exporter(kind, Masked.id(), masked::export_masked);
+    session.register_encoding_exporter(kind, Dict.id(), dict::export_dict);
 }
 
 /// Export `array` flat, then cast it to run-end. The fallback when no exporter accepts it.
