@@ -6,6 +6,7 @@
 mod binned;
 mod bitpacking;
 mod delta;
+mod delta_stats;
 mod elias_fano;
 mod for_;
 mod pivco;
