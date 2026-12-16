@@ -15,10 +15,11 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
 
 unique_ptr<FunctionData> copy_to_bind(ClientContext &,
-                                      CopyFunctionBindInput &,
+                                      CopyFunctionBindInput &input,
                                       const vector<Identifier> &names,
                                       const vector<LogicalType> &types) {
     vector<const char *> ffi_names(names.size());
@@ -33,11 +34,27 @@ unique_ptr<FunctionData> copy_to_bind(ClientContext &,
         ffi_types[i] = reinterpret_cast<duckdb_logical_type>(const_cast<LogicalType *>(&types[i]));
     }
 
+    const auto edition_option = input.info.options.find("edition");
+    string edition;
+    const char *ffi_edition = nullptr;
+    if (edition_option != input.info.options.end()) {
+        const auto &values = edition_option->second;
+        if (values.size() != 1 || values[0].IsNull() || values[0].type() != LogicalType::VARCHAR) {
+            throw BinderException("Vortex COPY requires EDITION to be a single edition name");
+        }
+        edition = values[0].GetValue<string>();
+        if (edition.find('\0') != string::npos) {
+            throw BinderException("Vortex COPY EDITION cannot contain a NUL byte");
+        }
+        ffi_edition = edition.c_str();
+    }
+
     duckdb_vx_error error_out = nullptr;
     const duckdb_vx_data ffi_bind_data = duckdb_copy_function_copy_to_bind(ffi_names.data(),
                                                                            ffi_names.size(),
                                                                            ffi_types.data(),
                                                                            ffi_types.size(),
+                                                                           ffi_edition,
                                                                            &error_out);
     if (error_out) {
         throw BinderException(IntoErrString(error_out));

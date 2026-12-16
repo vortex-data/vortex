@@ -31,7 +31,6 @@ jobs:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      # The corpus download only needs python3, so it runs while the toolchain is set up.
       - parallel:
           - uses: ./.github/actions/setup-prebuild
             with:
@@ -40,21 +39,15 @@ jobs:
               components: clippy, rustfmt, llvm-tools
               enable-sccache: ${{ github.repository == 'vortex-data/vortex' && 'true' || 'false' }}
           - name: Download corpus from R2
-            shell: bash
             env:
               AWS_ACCESS_KEY_ID: ${{ secrets.R2_FUZZ_ACCESS_KEY_ID }}
               AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_FUZZ_SECRET_ACCESS_KEY }}
               AWS_REGION: "us-east-1"
               AWS_ENDPOINT_URL: "https://01e9655179bbec953276890b183039bc.r2.cloudflarestorage.com"
-            run: .github/scripts/fuzz/coverage-corpus.sh
-
-      # setup-prebuild installs llvm-tools.
-      - name: Ensure llvm-tools are installed
-        run: .github/scripts/fuzz/check-llvm-tools.sh
+            run: .github/scripts/fuzz/restore-corpus.sh
 
       - uses: ./.github/actions/setup-fuzz-linker
 
-      # The CI images include cargo-fuzz.
       - name: Install cargo-fuzz
         if: github.repository != 'vortex-data/vortex'
         uses: taiki-e/cache-cargo-install-action@66c9585ef5ca780ee69399975a5e911f47905995

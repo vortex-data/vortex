@@ -29,7 +29,6 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::arrays::Constant;
-use vortex_array::arrays::Null;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -57,9 +56,9 @@ use crate::fixed_size_bytes::is_fixed_size_bytes;
 /// Compute whether an array is sorted in non-decreasing order.
 ///
 /// Nulls sort before valid values. Empty arrays and arrays of length 1 are sorted.
-/// Returns `false` for struct, list, and fixed-size list arrays, except fixed-size lists of
-/// non-nullable `u8`. Those lists and fixed-size binary arrays are ordered lexicographically by
-/// unsigned byte.
+/// Returns `false` for struct, list, extension, and fixed-size list arrays of length 2 or more,
+/// whatever their encoding, except fixed-size lists of non-nullable `u8`. Those lists and
+/// fixed-size binary arrays are ordered lexicographically by unsigned byte.
 pub fn is_sorted(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     is_sorted_impl(array, false, ctx)
 }
@@ -89,19 +88,27 @@ fn is_sorted_impl(array: &ArrayRef, strict: bool, ctx: &mut ExecutionCtx) -> Vor
         return Ok(value);
     }
 
-    // Constant and null arrays are always sorted, but not strict sorted.
-    if array.is::<Constant>() || array.is::<Null>() {
+    // Arrays of the null dtype hold only nulls, so they are sorted, but not strict sorted.
+    if matches!(array.dtype(), DType::Null) {
         let result = !strict;
         cache_is_sorted(array, strict, result);
         return Ok(result);
     }
 
-    // Unsupported dtypes, such as structs and lists, are reported as unsorted.
+    // Unsupported dtypes, such as structs, lists and extensions, are reported as unsorted whatever
+    // their encoding, so that the verdict does not depend on how the values are encoded.
     if IsSorted
         .return_dtype(&IsSortedOptions { strict }, array.dtype())
         .is_none()
     {
         return Ok(false);
+    }
+
+    // Constant arrays are always sorted, but not strict sorted.
+    if array.is::<Constant>() {
+        let result = !strict;
+        cache_is_sorted(array, strict, result);
+        return Ok(result);
     }
 
     // Compute using Accumulator<IsSorted>.
@@ -691,6 +698,7 @@ mod tests {
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::runend::RunEnd;
     use vortex_array::assert_arrays_eq;
@@ -1083,6 +1091,37 @@ mod tests {
 
         assert!(!is_sorted(&flat, &mut ctx)?);
         assert!(!is_sorted(&chunked, &mut ctx)?);
+        Ok(())
+    }
+
+    /// Sortedness depends on the values and dtype, not on the encoding.
+    #[rstest]
+    #[case::constant_struct(true)]
+    #[case::chunked_null(false)]
+    fn sortedness_ignores_encoding(#[case] is_struct: bool) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let (canonical, encoded) = if is_struct {
+            let canonical =
+                StructArray::from_fields(&[("a", buffer![1i32, 1, 1].into_array())])?.into_array();
+            let constant = ConstantArray::new(canonical.execute_scalar(0, &mut ctx)?, 3);
+            (canonical, constant.into_array())
+        } else {
+            let chunks = vec![
+                NullArray::new(2).into_array(),
+                NullArray::new(1).into_array(),
+            ];
+            let chunked = ChunkedArray::try_new(chunks, DType::Null)?;
+            (NullArray::new(3).into_array(), chunked.into_array())
+        };
+
+        assert_eq!(
+            is_sorted(&encoded, &mut ctx)?,
+            is_sorted(&canonical, &mut ctx)?
+        );
+        assert_eq!(
+            is_strict_sorted(&encoded, &mut ctx)?,
+            is_strict_sorted(&canonical, &mut ctx)?
+        );
         Ok(())
     }
 

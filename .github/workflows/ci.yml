@@ -589,8 +589,9 @@ jobs:
       # The CI images include flatc and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
+          # Runs on the CI images too so flatc bumps work before images are rebuilt;
+          # setup-flatc is a no-op when the installed version already matches.
           - uses: ./.github/actions/setup-flatc
-            if: github.repository != 'vortex-data/vortex'
           - name: Install Ninja for CMake integration tests
             if: github.repository != 'vortex-data/vortex'
             run: |
@@ -801,7 +802,7 @@ jobs:
           command: >-
             CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='-A warnings --cfg getrandom_backend="unsupported"'
             cargo hack check --profile ci --locked --ignore-private --target wasm32-unknown-unknown
-            --exclude vortex --exclude vortex-cuda --exclude vortex-cub --exclude vortex-nvcomp
+            --exclude vortex --exclude vortex-cuda --exclude vortex-nvcomp
             --exclude vortex-datafusion --exclude vortex-duckdb --exclude vortex-tui --exclude vortex-zstd
             --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda --exclude vortex-sqllogictest
             --exclude vortex-parquet-variant

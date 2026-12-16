@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -23,8 +24,10 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
+use vortex_expr::and;
 use vortex_expr::gt;
 use vortex_expr::lit;
+use vortex_expr::lt;
 use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_mask::Mask;
@@ -444,16 +447,17 @@ fn legacy_stats_rewrite_to_zoned_over_converted_zones() -> VortexResult<()> {
         .as_opt::<Zoned>()
         .ok_or_else(|| vortex_err!("legacy stats predicate did not become a pruning plan"))?;
     assert!(pruning.is_pruning());
-    assert_eq!(pruning.zone_len(), 3);
+    let zone_map = &pruning.zone_maps()[0];
+    assert_eq!(zone_map.zone_len(), 3);
     assert_eq!(
-        pruning
+        zone_map
             .aggregate_fns()
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
         vec![max.to_string()]
     );
-    let zones = pruning.zones_plan()?;
+    let zones = pruning.zones_plan(0)?;
     assert!(zones.is::<Pack>());
     assert_eq!(zones.dtype(), &zones_dtype);
     Ok(())
@@ -540,7 +544,7 @@ fn legacy_stats_over_zoned_are_dropped() -> VortexResult<()> {
         .as_opt::<Zoned>()
         .ok_or_else(|| vortex_err!("predicate over legacy stats did not become a pruning plan"))?;
     assert!(pruning.is_pruning());
-    assert!(PlanRef::ptr_eq(&pruning.zones_plan()?, &zones));
+    assert!(PlanRef::ptr_eq(&pruning.zones_plan(0)?, &zones));
     Ok(())
 }
 
@@ -605,5 +609,141 @@ fn legacy_stats_parent_rewrites_validate_output_shape() -> VortexResult<()> {
     let parent = EvalPlan::try_new(falsifier, legacy.clone().into_plan())?.into_plan();
     let error = LegacyStats::reduce_parent(&legacy, &parent, 0, &SESSION).unwrap_err();
     assert!(error.to_string().contains("changed row count"), "{error}");
+    Ok(())
+}
+
+/// The min aggregate, and the zone table dtype of a min over `dtype`.
+fn min_zones_dtype(dtype: &DType) -> VortexResult<(AggregateFnRef, DType)> {
+    let min = Min.bind(NumericalAggregateOpts::skip_nans());
+    let min_dtype = min
+        .state_dtype(dtype)
+        .ok_or_else(|| vortex_err!("min does not support {dtype}"))?;
+    let zones_dtype = DType::Struct(
+        StructFields::from_iter([(min.to_string(), min_dtype.as_nullable())]),
+        Nullability::NonNullable,
+    );
+    Ok((min, zones_dtype))
+}
+
+/// A zoned layout over 5 rows of `dtype`: the max of 3-row zones and the min of 2-row zones.
+fn zone_maps_layout(dtype: &DType) -> VortexResult<LayoutRef> {
+    let (max, max_zones) = max_zones_dtype(dtype)?;
+    let (min, min_zones) = min_zones_dtype(dtype)?;
+    let zone_len = |len| NonZeroUsize::new(len).ok_or_else(|| vortex_err!("zone length is zero"));
+    Ok(ZonedLayout::try_new_with_zone_maps(
+        flat(5, dtype.clone(), 0),
+        [
+            (flat(2, max_zones, 1), zone_len(3)?, vec![max].into()),
+            (flat(3, min_zones, 2), zone_len(2)?, vec![min].into()),
+        ],
+    )?
+    .into_layout())
+}
+
+#[test]
+fn zoned_plan_exposes_data_and_every_zone_map() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+
+    let plan = make_plan(zone_maps_layout(&dtype)?)?;
+
+    assert!(plan.is::<Zoned>());
+    insta::assert_snapshot!(plan.display_tree(), @"
+    root: vortex.plan.zoned(i32, rows=5)
+      data: vortex.plan.filter(i32, rows=5)
+        child: vortex.plan.segment_scan(i32, rows=5)
+      zones_0: vortex.plan.filter({vortex.max()=i32?}, rows=2)
+        child: vortex.plan.segment_scan({vortex.max()=i32?}, rows=2)
+      zones_1: vortex.plan.filter({vortex.min()=i32?}, rows=3)
+        child: vortex.plan.segment_scan({vortex.min()=i32?}, rows=3)
+    ");
+    // Read as data, the zone tables are dropped.
+    assert!(optimize(plan, &SESSION)?.is::<Filter>());
+    Ok(())
+}
+
+/// A zone map without statistics is left out of the plan, so the slot of a later zone map is not
+/// its child index in the layout. The plan still prunes with the table and the zone length of the
+/// zone map it kept.
+#[test]
+fn zoned_plan_leaves_out_zone_maps_without_statistics() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let empty = DType::Struct(StructFields::empty(), Nullability::NonNullable);
+    let (min, min_zones) = min_zones_dtype(&dtype)?;
+    let zone_len = |len| NonZeroUsize::new(len).ok_or_else(|| vortex_err!("zone length is zero"));
+    let layout = ZonedLayout::try_new_with_zone_maps(
+        flat(5, dtype.clone(), 0),
+        [
+            (flat(2, empty, 1), zone_len(3)?, Vec::new().into()),
+            (flat(3, min_zones, 2), zone_len(2)?, vec![min].into()),
+        ],
+    )?
+    .into_layout();
+
+    let plan = make_plan(layout)?;
+
+    insta::assert_snapshot!(plan.display_tree(), @"
+    root: vortex.plan.zoned(i32, rows=5)
+      data: vortex.plan.filter(i32, rows=5)
+        child: vortex.plan.segment_scan(i32, rows=5)
+      zones: vortex.plan.filter({vortex.min()=i32?}, rows=3)
+        child: vortex.plan.segment_scan({vortex.min()=i32?}, rows=3)
+    ");
+    let falsifier = lt(root(), lit(5_i32))
+        .bind(&dtype)?
+        .falsify(&SESSION)?
+        .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
+    let pruning = optimize(EvalPlan::try_new(falsifier, plan)?.into_plan(), &SESSION)?;
+    let pruning = pruning
+        .as_opt::<Zoned>()
+        .ok_or_else(|| vortex_err!("predicate did not become one pruning plan"))?;
+    assert_eq!(pruning.zone_maps()[0].zone_len(), 2);
+    assert_eq!(pruning.zones_plan(0)?.row_count(), 3);
+    Ok(())
+}
+
+/// A predicate that reads the max and the min is proven over both zone maps, and a row is pruned
+/// if either prunes it.
+#[test]
+fn zone_maps_predicate_prunes_with_every_zone_map() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let plan = make_plan(zone_maps_layout(&dtype)?)?;
+    let falsifier = and(gt(root(), lit(5_i32)), lt(root(), lit(9_i32)))
+        .bind(&dtype)?
+        .falsify(&SESSION)?
+        .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
+
+    let pruning = optimize(EvalPlan::try_new(falsifier, plan)?.into_plan(), &SESSION)?;
+
+    insta::assert_snapshot!(pruning.display_tree(), @"
+    root: vortex.plan.eval(bool?, rows=5) expr=($.0 or $.1)
+      child: vortex.plan.pack({0=bool?, 1=bool?}, rows=5)
+        0: vortex.plan.zoned(bool?, rows=5) prune=((stat($, vortex.max()) <= 5i32) or (stat($, vortex.min()) >= 9i32))
+          zones: vortex.plan.filter({vortex.max()=i32?}, rows=2)
+            child: vortex.plan.segment_scan({vortex.max()=i32?}, rows=2)
+        1: vortex.plan.zoned(bool?, rows=5) prune=((stat($, vortex.max()) <= 5i32) or (stat($, vortex.min()) >= 9i32))
+          zones: vortex.plan.filter({vortex.min()=i32?}, rows=3)
+            child: vortex.plan.segment_scan({vortex.min()=i32?}, rows=3)
+    ");
+    Ok(())
+}
+
+/// A predicate that reads only the max leaves out the zone map that stores only the min, so its
+/// table is never read.
+#[test]
+fn zone_maps_predicate_skips_zone_maps_without_its_statistic() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let plan = make_plan(zone_maps_layout(&dtype)?)?;
+    let falsifier = gt(root(), lit(5_i32))
+        .bind(&dtype)?
+        .falsify(&SESSION)?
+        .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
+
+    let pruning = optimize(EvalPlan::try_new(falsifier, plan)?.into_plan(), &SESSION)?;
+
+    let pruning = pruning
+        .as_opt::<Zoned>()
+        .ok_or_else(|| vortex_err!("predicate did not become one pruning plan"))?;
+    assert!(pruning.is_pruning());
+    assert_eq!(pruning.zone_maps()[0].zone_len(), 3);
     Ok(())
 }

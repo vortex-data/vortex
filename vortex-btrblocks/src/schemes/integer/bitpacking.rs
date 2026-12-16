@@ -20,6 +20,7 @@ use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedArray;
+use vortex_fastlanes::BitPackedArrayExt;
 use vortex_fastlanes::BitPackedDataParts;
 use vortex_fastlanes::BitWidths;
 use vortex_fastlanes::bitpack_compress::bit_width_histogram;
@@ -126,6 +127,16 @@ impl BitPackingScheme {
             return Ok(None);
         };
 
+        // A `Patched` array whose patches replace most rows only moves the values into its
+        // compressed patch children, where another scheme on the input does better.
+        if self.patched
+            && packed
+                .patches()
+                .is_some_and(|patches| patches.num_patches() * 2 > packed.len())
+        {
+            return Ok(None);
+        }
+
         let packed_stats = packed.statistics().to_owned();
         let ptype = packed.dtype().as_ptype();
         let BitPackedDataParts {
@@ -137,12 +148,14 @@ impl BitPackingScheme {
             validity,
         } = BitPacked::into_parts(packed);
 
-        let (compress, bit_width) = match bit_widths {
+        let (mut compress, bit_width) = match bit_widths {
             BitWidths::Global(bw) => (Vec::new(), Some(bw)),
             BitWidths::Blocked(block_offsets) => (vec![Child::new(self, 0, block_offsets)], None),
         };
-        let (patches, keep) =
+        let (patches, children) =
             KeptPatches::new(self, 1, data.array(), patches, self.patched, exec_ctx)?;
+        compress.extend(children.compress);
+        let keep = children.keep;
 
         Ok(Some(
             Encoded::new(compress, keep, move |children, _| {
@@ -212,8 +225,11 @@ impl Scheme for BitPackingScheme {
         }
     }
 
-    /// Children: block offsets=0 in v2 mode.
+    /// Children: block offsets=0 in v2 mode; patch values=1 with a `Patched` array.
     fn num_children(&self) -> usize {
+        if self.patched {
+            return 2;
+        }
         match self.mode {
             BitPackingSchemeMode::V1 => 0,
             BitPackingSchemeMode::V2 => 1,
@@ -236,7 +252,7 @@ impl Scheme for BitPackingScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: block offsets=0 in v2 mode; patches, kept, from 1 on.
+    /// Children: block offsets=0 in v2 mode; patches from 1 on.
     fn encode(
         &self,
         data: &ArrayAndStats,

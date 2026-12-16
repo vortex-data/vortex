@@ -54,6 +54,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use super::cache::CacheScope;
 use super::cache::FileCache;
+use super::cache::FooterPrefix;
 use super::opener::NaturalSplits;
 use super::opener::VortexOpener;
 use crate::VortexTableOptions;
@@ -225,6 +226,7 @@ pub struct VortexSource {
     dynamic_filters: Arc<DashMap<DynamicFilterKey, DynamicFilterParts>>,
     pub(crate) expression_converter: Arc<dyn ExpressionConverter>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
+    footer_prefix: Option<FooterPrefix>,
     pub(crate) ordered: bool,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
     scan_metrics: ScanMetrics,
@@ -303,6 +305,7 @@ impl VortexSource {
             dynamic_filters: Arc::new(DashMap::default()),
             expression_converter,
             vortex_reader_factory: None,
+            footer_prefix: None,
             vx_metrics_registry,
             scan_metrics,
             file_metadata_cache: None,
@@ -380,6 +383,11 @@ impl VortexSource {
     /// Overrides the metadata cache used to reuse Vortex footers across scans.
     pub fn with_file_metadata_cache(mut self, file_metadata_cache: Arc<FileMetadataCache>) -> Self {
         self.file_metadata_cache = Some(file_metadata_cache);
+        self
+    }
+
+    pub(crate) fn with_footer_prefix(mut self, footer_prefix: FooterPrefix) -> Self {
+        self.footer_prefix = Some(footer_prefix);
         self
     }
 
@@ -487,11 +495,21 @@ impl VortexSource {
 
         let (vortex_reader_factory, cache_scope) = match &self.vortex_reader_factory {
             Some(factory) => (Arc::clone(factory), CacheScope::reader_factory(factory)),
-            None => (
-                Arc::new(DefaultVortexReaderFactory::new(Arc::clone(&object_store)))
-                    as Arc<dyn VortexReaderFactory>,
-                CacheScope::object_store(&object_store),
-            ),
+            None => {
+                let default_factory = match &self.footer_prefix {
+                    Some(footer_prefix) if footer_prefix.matches_view(&object_store) => {
+                        DefaultVortexReaderFactory::new_with_footer_prefix(
+                            Arc::clone(&object_store),
+                            footer_prefix.clone(),
+                        )
+                    }
+                    _ => DefaultVortexReaderFactory::new(Arc::clone(&object_store)),
+                };
+                (
+                    Arc::new(default_factory) as Arc<dyn VortexReaderFactory>,
+                    CacheScope::object_store(&object_store),
+                )
+            }
         };
 
         let caches = if let Some(entry) = self.store_caches.get(&base_config.object_store_url)
