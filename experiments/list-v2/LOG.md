@@ -2787,6 +2787,41 @@ the bytes written (`e49.out`).
   shredding (every leaf through its own repartition, dictionary and compressor), which was
   there before this branch. The files it writes are 2-7% smaller on the three real suites.
 
+## E50: what the index reads beyond offsets-first on scattered filters (2026-12-16)
+
+Asked whether the index is optimal. Every request of five `k = 7` (0.1%, scattered) queries was
+traced on simulated S3 (shared bandwidth), V2 on the `x1m` files with the index and with
+`VORTEX_LIST_INDEX=off`, three iterations and the warm-up totalled (`/data/logs/opt-*.tsv`).
+One run each, so the times are indicative only.
+
+| Query | Index: GETs, MB | Offsets first: GETs, MB | Bytes | Min ms, index / off |
+| ----- | --------------- | ----------------------- | ----- | ------------------- |
+| `docs` (q903) | 590, 3,759 | 1,278, 2,960 | 1.27x | 775 / 661 |
+| `multi_vec` (q1003) | 996, 1,247 | 954, 997 | 1.25x | 429 / 462 |
+| `heavy_tail` (q203) | 1,407, 2,639 | 1,689, 2,351 | 1.12x | 564 / 517 |
+| `short` (q3) | 1,746, 4,602 | 2,049, 4,575 | 1.01x | 909 / 953 |
+| `strings` (q503) | 787, 2,651 | 1,494, 2,654 | 1.00x | 586 / 601 |
+
+- The anchors are where the writer is predicted to cut the heaviest column, not where it did.
+  Where the prediction is exact or the lists are short the index reads what offsets-first
+  reads, in fewer requests. Where elements are variable-width strings (`docs`) or the lists are
+  long and uneven (`heavy_tail`), a run's bounds take in up to a chunk on either side: 12-27%
+  more bytes, and the two slowest cases here.
+- `multi_vec` reads 25% more and its leaf chunks are on the grid exactly; which column the
+  extra bytes belong to was not looked up.
+- So the index is within a bounded constant of the least a read needs (a chunk either side of
+  a run), not at it. Anchors at the real chunk boundaries would close this and the threefold
+  over-fineness on dictionary-encoded strings. The boundaries are known only once the element
+  writer finishes, and under a second list they are in inner-list rows, so the outer writer
+  would have to keep every offset or be told the cuts as they happen. Not built.
+
+Against #12435 at `96a6505ab` (the build measured in E39 and E45): its list source asks the
+scan to compile the elements over exact rows once the offsets arrive (`Cx::compile`), where
+this branch's list source runs a scan of its own and passes its reads on. The index and that
+mechanism are independent: the index decides when bytes are asked for, deferred compilation
+who runs the element pipelines. Reading ahead on top of `Cx::compile` has not been built.
+
+
 ## Solution space, and where each branch stands (2026-12-16)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.
