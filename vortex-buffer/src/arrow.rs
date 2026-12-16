@@ -8,8 +8,9 @@ use vortex_error::vortex_panic;
 use crate::Alignment;
 use crate::Buffer;
 use crate::ByteBuffer;
+use crate::ByteRepr;
 
-impl<T: ArrowNativeType> Buffer<T> {
+impl<T: ArrowNativeType + ByteRepr> Buffer<T> {
     /// Converts the buffer zero-copy into a `arrow_buffer::Buffer`.
     pub fn into_arrow_scalar_buffer(self) -> arrow_buffer::ScalarBuffer<T> {
         if self.is_empty() {

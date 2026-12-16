@@ -8,6 +8,7 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ops::RangeBounds;
 use std::ptr::NonNull;
@@ -24,6 +25,7 @@ use crate::BufferAllocatorRef;
 use crate::BufferBacking;
 use crate::BufferMut;
 use crate::ByteBuffer;
+use crate::ByteRepr;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
@@ -127,7 +129,10 @@ impl<T> Buffer<T> {
         }
     }
 
-    fn from_bytes(bytes: Bytes, alignment: Alignment) -> Self {
+    fn from_bytes(bytes: Bytes, alignment: Alignment) -> Self
+    where
+        T: ByteRepr,
+    {
         let length = bytes.len() / size_of::<T>();
         if length == 0 {
             return Self::empty_aligned(alignment);
@@ -211,12 +216,28 @@ impl<T> Buffer<T> {
     }
 
     /// Create a new zeroed `Buffer` with the given value.
-    pub fn zeroed(len: usize) -> Self {
+    ///
+    /// Types with validity niches such as [`std::num::NonZeroU8`] or `bool` do not implement
+    /// [`ByteRepr`] and are rejected at compile time:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::num::NonZeroU8;
+    /// use vortex_buffer::Buffer;
+    ///
+    /// let _ = Buffer::<NonZeroU8>::zeroed(1);
+    /// ```
+    pub fn zeroed(len: usize) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_aligned(len, Alignment::of::<T>())
     }
 
     /// Create a new zeroed `Buffer` with the provided allocator.
-    pub fn zeroed_in(len: usize, allocator: BufferAllocatorRef) -> Self {
+    pub fn zeroed_in(len: usize, allocator: BufferAllocatorRef) -> Self
+    where
+        T: ByteRepr,
+    {
         BufferMut::zeroed_in(len, allocator).freeze()
     }
 
@@ -226,7 +247,10 @@ impl<T> Buffer<T> {
     /// `alignment`. Use [`zeroed_preferred_aligned`] to control the over-alignment.
     ///
     /// [`zeroed_preferred_aligned`]: Self::zeroed_preferred_aligned
-    pub fn zeroed_aligned(len: usize, alignment: Alignment) -> Self {
+    pub fn zeroed_aligned(len: usize, alignment: Alignment) -> Self
+    where
+        T: ByteRepr,
+    {
         Self::zeroed_preferred_aligned(len, alignment, Some(Alignment::DEFAULT_ALIGNMENT))
     }
 
@@ -238,7 +262,10 @@ impl<T> Buffer<T> {
         len: usize,
         alignment: Alignment,
         preferred_alignment: Option<Alignment>,
-    ) -> Self {
+    ) -> Self
+    where
+        T: ByteRepr,
+    {
         BufferMut::zeroed_preferred_aligned(len, alignment, preferred_alignment).freeze()
     }
 
@@ -281,11 +308,23 @@ impl<T> Buffer<T> {
 
     /// Create a `Buffer<T>` zero-copy from a `ByteBuffer`.
     ///
+    /// Element types that do not accept arbitrary byte patterns (such as `bool`) are rejected at
+    /// compile time:
+    ///
+    /// ```compile_fail,E0277
+    /// use vortex_buffer::{Buffer, ByteBuffer};
+    ///
+    /// let _ = Buffer::<bool>::from_byte_buffer(ByteBuffer::copy_from([2u8]));
+    /// ```
+    ///
     /// ## Panics
     ///
     /// Panics if the buffer is not aligned to the size of `T`, or the length is not a multiple of
     /// the size of `T`.
-    pub fn from_byte_buffer(buffer: ByteBuffer) -> Self {
+    pub fn from_byte_buffer(buffer: ByteBuffer) -> Self
+    where
+        T: ByteRepr,
+    {
         // TODO(ngates): should this preserve the current alignment of the buffer?
         Self::from_byte_buffer_aligned(buffer, Alignment::of::<T>())
     }
@@ -299,7 +338,10 @@ impl<T> Buffer<T> {
     /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty buffers) if
     /// the buffer is not aligned to the given alignment or its length is not a multiple of the
     /// size of `T`.
-    pub fn from_byte_buffer_aligned(buffer: ByteBuffer, alignment: Alignment) -> Self {
+    pub fn from_byte_buffer_aligned(buffer: ByteBuffer, alignment: Alignment) -> Self
+    where
+        T: ByteRepr,
+    {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             incompatible_scalar_alignment(alignment, Alignment::of::<T>());
@@ -330,7 +372,10 @@ impl<T> Buffer<T> {
     /// Panics if the given alignment is not aligned to that of `T`, or (for non-empty inputs) if
     /// the buffer is not aligned to the given alignment or its length is not a multiple of the
     /// size of `T`.
-    pub fn from_bytes_aligned(bytes: Bytes, alignment: Alignment) -> Self {
+    pub fn from_bytes_aligned(bytes: Bytes, alignment: Alignment) -> Self
+    where
+        T: ByteRepr,
+    {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             incompatible_scalar_alignment(alignment, Alignment::of::<T>());
@@ -443,10 +488,33 @@ impl<T> Buffer<T> {
     }
 
     /// Return a view over the buffer as an opaque byte slice.
+    ///
+    /// Types with padding or interior mutability do not implement [`ByteRepr`] and cannot be
+    /// exposed as `&[u8]`:
+    ///
+    /// ```compile_fail,E0277
+    /// use vortex_buffer::Buffer;
+    ///
+    /// let buf = Buffer::from(vec![(1u8, 2u32)]);
+    /// let _ = buf.as_bytes();
+    /// ```
+    ///
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use vortex_buffer::BufferMut;
+    ///
+    /// let mut buf = BufferMut::with_capacity(1);
+    /// buf.push(Cell::new(1u8));
+    /// let _ = buf.freeze().as_bytes();
+    /// ```
     #[allow(clippy::inline_always)]
     #[inline(always)]
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: the element range is initialized and remains live through backing.
+    pub fn as_bytes(&self) -> &[u8]
+    where
+        T: ByteRepr,
+    {
+        // SAFETY: `T: ByteRepr` guarantees all element bytes are initialized with no padding or
+        // `UnsafeCell`, and the element range remains live through `backing`.
         unsafe {
             std::slice::from_raw_parts(self.ptr.as_ptr().cast(), size_of_val(self.as_slice()))
         }
@@ -605,7 +673,10 @@ impl<T> Buffer<T> {
     }
 
     /// Returns the underlying bytes without copying.
-    pub fn into_bytes(self) -> Bytes {
+    pub fn into_bytes(self) -> Bytes
+    where
+        T: ByteRepr,
+    {
         if let Some(backing) = self.backing.as_ref()
             && let BufferBacking::Bytes(bytes) = backing.as_ref()
         {
@@ -623,17 +694,21 @@ impl<T> Buffer<T> {
             return bytes.slice(offset..offset + length);
         }
         match self.backing {
-            Some(backing) => Bytes::from_owner(BufferBytesOwner {
+            Some(backing) => Bytes::from_owner(BufferBytesOwner::<T> {
                 ptr: self.ptr.cast(),
                 length: self.length * size_of::<T>(),
                 backing,
+                _marker: PhantomData,
             }),
             None => Bytes::new(),
         }
     }
 
     /// Return the ByteBuffer for this `Buffer<T>`.
-    pub fn into_byte_buffer(self) -> ByteBuffer {
+    pub fn into_byte_buffer(self) -> ByteBuffer
+    where
+        T: ByteRepr,
+    {
         ByteBuffer {
             ptr: self.ptr.cast(),
             length: self.length * size_of::<T>(),
@@ -924,20 +999,23 @@ impl Buf for ByteBuffer {
     }
 }
 
-struct BufferBytesOwner {
+struct BufferBytesOwner<T> {
     ptr: NonNull<u8>,
     length: usize,
     backing: Arc<BufferBacking>,
+    _marker: PhantomData<T>,
 }
 
-// SAFETY: the owner exposes immutable initialized bytes and keeps their backing live.
-unsafe impl Send for BufferBytesOwner {}
-unsafe impl Sync for BufferBytesOwner {}
+// SAFETY: `T: ByteRepr` guarantees `T: Send + Sync`, initialized bytes with no padding, and no
+// interior mutability; `backing` keeps the storage live.
+unsafe impl<T: ByteRepr> Send for BufferBytesOwner<T> {}
+// SAFETY: see the `Send` implementation above.
+unsafe impl<T: ByteRepr> Sync for BufferBytesOwner<T> {}
 
-impl AsRef<[u8]> for BufferBytesOwner {
+impl<T: ByteRepr> AsRef<[u8]> for BufferBytesOwner<T> {
     fn as_ref(&self) -> &[u8] {
         let _ = &self.backing;
-        // SAFETY: ptr and length came from a live Buffer.
+        // SAFETY: `ptr` and `length` came from a live `Buffer<T>` where `T: ByteRepr`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.length) }
     }
 }
