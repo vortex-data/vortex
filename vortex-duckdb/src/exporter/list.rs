@@ -7,6 +7,8 @@ use std::sync::Arc;
 use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use vortex::array::ExecutionCtx;
+use vortex::array::IntoArray;
+use vortex::array::RecursiveCanonical;
 use vortex::array::arrays::ListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::list::ListDataParts;
@@ -70,8 +72,15 @@ pub(crate) fn new_exporter(
             // We have no cached the vector yet, so create a new DuckDB vector for the elements.
             let elements_type: LogicalType = elements.dtype().try_into()?;
             let mut duckdb_elements = Vector::with_capacity(&elements_type, num_elements);
-            let elements_exporter =
-                new_array_exporter_with_flatten(elements.clone(), cache, ctx, true)?;
+            // The elements are exported whole and flat, so they are decoded whole first. An
+            // exporter of chunked elements decodes each chunk for the ranges inside it, and a
+            // range across chunks, as this one is, a second time.
+            let flat = elements
+                .clone()
+                .execute::<RecursiveCanonical>(ctx)?
+                .0
+                .into_array();
+            let elements_exporter = new_array_exporter_with_flatten(flat, cache, ctx, true)?;
 
             if num_elements != 0 {
                 elements_exporter.export(0, num_elements, &mut duckdb_elements, ctx)?;
@@ -145,7 +154,6 @@ impl<O: IntegerPType> ColumnExporter for ListExporter<O> {
 #[cfg(test)]
 mod tests {
     use num_traits::AsPrimitive;
-    use vortex::array::IntoArray as _;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::ChunkedArray;
     use vortex::array::arrays::StructArray;
