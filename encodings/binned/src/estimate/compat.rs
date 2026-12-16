@@ -168,6 +168,8 @@ fn candidate_offsets(sample: &[u64]) -> Vec<usize> {
             edges.push(start);
         }
     }
-    edges.push(sample.len());
+    if start < sample.len() {
+        edges.push(sample.len());
+    }
     edges
 }
