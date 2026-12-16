@@ -81,8 +81,6 @@ jobs:
           git ls-files lang/cpp vortex-cuda vortex-duckdb vortex-ffi \
             | grep -E '\.(cpp|hpp|cu|cuh|h)$' \
             | grep -v 'arrow/reference/arrow_c_device\.h$' \
-            | grep -v 'kernels/src/bit_unpack_.*\.cu$' \
-            | grep -v 'kernels/src/bit_unpack_.*_lanes\.cuh$' \
             | xargs clang-format --dry-run --Werror --style=file
 
       # Use uvx for ruff to avoid building the Rust extension (saves ~4.5 min)

@@ -28,7 +28,6 @@ fn main() {
     // https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts
     let profile = env::var("PROFILE").unwrap();
 
-    // Source directory for kernels (hand-written and generated .cu/.cuh files)
     let kernels_src = Path::new(&manifest_dir).join("kernels/src");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     // Keep different architecture selections isolated across build trees.
@@ -50,17 +49,12 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
 
-    // Regenerate bit_unpack kernels only when the generator changes
     println!(
         "cargo:rerun-if-changed={}",
         Path::new(&manifest_dir)
             .join("src/bit_unpack_gen.rs")
             .display()
     );
-    generate_unpack::<u8>(&kernels_src, 32).expect("Failed to generate unpack for u8");
-    generate_unpack::<u16>(&kernels_src, 32).expect("Failed to generate unpack for u16");
-    generate_unpack::<u32>(&kernels_src, 32).expect("Failed to generate unpack for u32");
-    generate_unpack::<u64>(&kernels_src, 16).expect("Failed to generate unpack for u64");
 
     generate_arrow_device_array_bindings(Path::new(&manifest_dir), &out_dir);
     generate_dynamic_dispatch_bindings(&kernels_src, &out_dir);
@@ -74,7 +68,24 @@ fn main() {
     }
 
     std::fs::create_dir_all(&kernels_gen).expect("Failed to create kernel output directory");
-    let mut kernel_files = Vec::new();
+    // Use this build's generated sources rather than scanning a potentially reused OUT_DIR.
+    let mut kernel_sources = vec![
+        generate_unpack::<u8>(&kernels_gen, 32).expect("Failed to generate unpack for u8"),
+        generate_unpack::<u16>(&kernels_gen, 32).expect("Failed to generate unpack for u16"),
+        generate_unpack::<u32>(&kernels_gen, 32).expect("Failed to generate unpack for u32"),
+        generate_unpack::<u64>(&kernels_gen, 16).expect("Failed to generate unpack for u64"),
+    ];
+    for entry in std::fs::read_dir(&kernels_src).expect("Failed to read kernel source directory") {
+        let path = entry.expect("Failed to read kernel source entry").path();
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if matches!(extension, Some("cu" | "cuh" | "h")) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+        if extension == Some("cu") {
+            kernel_sources.push(path);
+        }
+    }
+
     let row_offsets: &[&str] = &["arrow_binary", "arrow_offsets", "prefix_scan"];
     // Load the scan, input preparation and validation together on first use.
     let source = kernels_gen.join("row_offsets.cu");
@@ -85,43 +96,20 @@ fn main() {
     std::fs::write(&source, includes).expect("Failed to write row offsets translation unit");
     let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &source, &profile)
         .expect("Failed to compile row offsets image");
-    kernel_files.push((kernel, row_offsets));
-    if let Ok(entries) = std::fs::read_dir(&kernels_src) {
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let is_generated = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("bit_unpack_"));
+    let mut kernel_files = vec![(kernel, row_offsets)];
 
-            match path.extension().and_then(|e| e.to_str()) {
-                // Only watch hand-written .cuh/.h files, not generated ones
-                // (generated files are rebuilt when cuda_kernel_generator changes)
-                Some("cuh") | Some("h") if !is_generated => {
-                    println!("cargo:rerun-if-changed={}", path.display());
-                }
-                Some("cu") => {
-                    // Only watch hand-written .cu files, not generated ones
-                    // (generated files are rebuilt when cuda_kernel_generator changes)
-                    if !is_generated {
-                        println!("cargo:rerun-if-changed={}", path.display());
-                    }
-                    let name = path
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default();
-                    if row_offsets.contains(&name) {
-                        continue;
-                    }
-                    let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &path, &profile)
-                        .map_err(|e| {
-                            format!("Failed to compile CUDA kernel {}: {}", path.display(), e)
-                        })
-                        .unwrap();
-                    kernel_files.push((kernel, &[]));
-                }
-                _ => {}
-            }
+    for path in kernel_sources {
+        let name = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if row_offsets.contains(&name) {
+            continue;
         }
+        let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &path, &profile)
+            .map_err(|e| format!("Failed to compile CUDA kernel {}: {}", path.display(), e))
+            .unwrap();
+        kernel_files.push((kernel, &[]));
     }
 
     kernel_files.sort();
@@ -177,7 +165,7 @@ fn generate_unpack<T: FastLanes>(output_dir: &Path, thread_count: usize) -> io::
     generate_cuda_unpack_lanes::<T>(&mut cuh_file)?;
 
     // Generate the standalone kernels (.cu) — includes the lanes header,
-    // adds _device template + __global__ wrappers. Compiled to its own PTX.
+    // adds _device template + __global__ wrappers. Compiled to its own fatbin.
     let cu_path = output_dir.join(format!("bit_unpack_{}.cu", T::T));
     let mut cu_file = File::create(&cu_path)?;
     generate_cuda_unpack_kernels::<T>(&mut cu_file, thread_count)?;
@@ -240,6 +228,8 @@ fn nvcc_compile_kernel(
         .arg("--fatbin")
         .arg("--include-path")
         .arg(include_dir)
+        .arg("--include-path")
+        .arg(output_dir)
         .arg(cu_path)
         .arg("-o")
         .arg(&fatbin_path);

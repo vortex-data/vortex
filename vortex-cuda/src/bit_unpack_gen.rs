@@ -299,7 +299,7 @@ fn generate_global_kernel(
 /// This produces a `.cuh` file that is included by `bit_unpack.cuh` (and
 /// transitively by `dynamic_dispatch.cu`). It contains only `__device__`
 /// functions — no `__global__` kernels — so that `dynamic_dispatch.cu` does
-/// not pull in the 129 standalone bit-unpack kernel entry points.
+/// not pull in the standalone bit-unpack kernel entry points.
 pub fn generate_cuda_unpack_lanes<T: FastLanes>(output: &mut impl Write) -> io::Result<()> {
     let bits = T::T;
 
@@ -354,7 +354,7 @@ __device__ void _bit_unpack_{bits}_lane(const uint{bits}_t *__restrict in, uint{
 
 /// Generate the standalone kernel file: `_device` template + `__global__` wrappers.
 ///
-/// This produces a `.cu` file that is compiled to PTX on its own. It includes
+/// This produces a `.cu` file that is compiled to its own fatbin. It includes
 /// the corresponding `_lanes.cuh` header for the lane decoders.
 pub fn generate_cuda_unpack_kernels<T: FastLanes>(
     output: &mut impl Write,
