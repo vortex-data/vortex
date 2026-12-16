@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 use std::task::ready;
+use std::vec::IntoIter;
 
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -19,8 +20,6 @@ use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::stream::ArrayStream;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
-use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::messages::ArrayMetadataFn;
@@ -45,19 +44,9 @@ impl<R: AsyncRead + Unpin> AsyncIPCReader<R> {
     pub async fn try_new(read: R, session: &VortexSession) -> VortexResult<Self> {
         let mut reader = AsyncMessageReader::new(read);
 
-        let dtype = match reader.next().await.transpose()? {
-            Some(msg) => match msg {
-                DecoderMessage::DType(dtype) => dtype,
-                msg => {
-                    vortex_bail!("Expected DType message, got {:?}", msg);
-                }
-            },
-            None => vortex_bail!("Expected DType message, got EOF"),
-        };
+        let dtype = DecoderMessage::decode_dtype(reader.next().await.transpose()?, session)?;
 
-        let dtype = DType::from_flatbuffer(dtype, session)?;
-
-        Ok(AsyncIPCReader {
+        Ok(Self {
             stream_metadata: reader.take_custom_metadata(),
             reader,
             dtype,
@@ -93,31 +82,10 @@ impl<R: AsyncRead> Stream for AsyncIPCReader<R> {
     ) -> Poll<Option<Self::Item>> {
         let this = self.project();
 
-        match ready!(this.reader.poll_next(cx)) {
-            None => Poll::Ready(None),
-            Some(msg) => match msg {
-                Ok(DecoderMessage::Array((array_parts, ctx, row_count))) => Poll::Ready(Some(
-                    array_parts
-                        .decode(this.dtype, row_count, &ctx, this.session)
-                        .and_then(|array| {
-                            if array.dtype() != this.dtype {
-                                Err(vortex_err!(
-                                    "Array data type mismatch: expected {:?}, got {:?}",
-                                    this.dtype,
-                                    array.dtype()
-                                ))
-                            } else {
-                                Ok(array)
-                            }
-                        }),
-                )),
-                Ok(msg) => Poll::Ready(Some(Err(vortex_err!(
-                    "Expected Array message, got {:?}",
-                    msg
-                )))),
-                Err(e) => Poll::Ready(Some(Err(e))),
-            },
-        }
+        let message = ready!(this.reader.poll_next(cx));
+        Poll::Ready(message.map(|result| {
+            result.and_then(|msg| msg.decode_array(this.dtype, this.session))
+        }))
     }
 }
 
@@ -141,7 +109,7 @@ pub trait ArrayStreamIPC {
             stream: Box::pin(self),
             array_metadata: Box::new(array_metadata),
             encoder: MessageEncoder::new(session.clone()),
-            buffers: vec![],
+            buffers: IntoIter::default(),
             state: StreamState::Init(stream_metadata),
         }
     }
@@ -189,7 +157,7 @@ pub struct ArrayStreamIPCBytes {
     stream: Pin<Box<dyn ArrayStream + 'static>>,
     array_metadata: ArrayMetadataFn,
     encoder: MessageEncoder,
-    buffers: Vec<Bytes>,
+    buffers: IntoIter<Bytes>,
     state: StreamState,
 }
 
@@ -214,59 +182,37 @@ impl Stream for ArrayStreamIPCBytes {
     ) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
 
-        match this.state {
-            StreamState::Done => return Poll::Ready(None),
-            StreamState::Init(ref metadata) => {
-                match this.encoder.encode_with_metadata(
-                    EncoderMessage::DType(this.stream.dtype()),
-                    metadata.as_ref(),
-                ) {
-                    Ok(buffers) => {
-                        this.buffers.extend(buffers);
-                        this.state = StreamState::Streaming;
-                    }
-                    Err(e) => {
+        loop {
+            if let Some(buffer) = this.buffers.next() {
+                return Poll::Ready(Some(Ok(buffer)));
+            }
+            let buffers = match this.state {
+                StreamState::Done => return Poll::Ready(None),
+                StreamState::Init(ref metadata) => {
+                    let result = this.encoder.encode_with_metadata(
+                        EncoderMessage::DType(this.stream.dtype()),
+                        metadata.as_ref(),
+                    );
+                    let buffers = result.map_err(|err| {
                         this.state = StreamState::Done;
-                        return Poll::Ready(Some(Err(
-                            e.with_context("Failed to encode DType message")
-                        )));
-                    }
+                        err.with_context("Failed to encode DType message")
+                    })?;
+                    this.state = StreamState::Streaming;
+                    buffers
                 }
-            }
-            StreamState::Streaming => {}
-        }
-
-        // Try to flush any buffers we have
-        if !this.buffers.is_empty() {
-            return Poll::Ready(Some(Ok(this.buffers.remove(0))));
-        }
-
-        // Or else try to serialize the next array
-        match ready!(this.stream.poll_next_unpin(cx)) {
-            None => {
-                this.state = StreamState::Done;
-                return Poll::Ready(None);
-            }
-            Some(chunk) => match chunk.and_then(|chunk| {
-                let metadata = (this.array_metadata)(&chunk);
-                this.encoder
-                    .encode_with_metadata(EncoderMessage::Array(&chunk), metadata.as_ref())
-            }) {
-                Ok(buffers) => {
-                    this.buffers.extend(buffers);
+                StreamState::Streaming => {
+                    let Some(chunk) = ready!(this.stream.poll_next_unpin(cx)) else {
+                        this.state = StreamState::Done;
+                        return Poll::Ready(None);
+                    };
+                    let chunk = chunk?;
+                    let metadata = (this.array_metadata)(&chunk);
+                    this.encoder
+                        .encode_with_metadata(EncoderMessage::Array(&chunk), metadata.as_ref())?
                 }
-                Err(e) => return Poll::Ready(Some(Err(e))),
-            },
+            };
+            this.buffers = buffers.into_iter();
         }
-
-        // Try to flush any buffers we have again
-        if !this.buffers.is_empty() {
-            return Poll::Ready(Some(Ok(this.buffers.remove(0))));
-        }
-
-        // Otherwise, we're done
-        this.state = StreamState::Done;
-        Poll::Ready(None)
     }
 }
 
@@ -293,6 +239,7 @@ mod test {
     use vortex_array::stream::ArrayStreamExt;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
+    use vortex_error::vortex_bail;
 
     use super::*;
     use crate::iterator::ArrayIteratorIPC;

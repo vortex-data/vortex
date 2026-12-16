@@ -9,6 +9,8 @@ use bytes::Buf;
 use flatbuffers::root;
 use flatbuffers::root_unchecked;
 use vortex_array::ArrayId;
+use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_array::serde::SerializedArray;
 use vortex_buffer::AlignedBuf;
@@ -18,6 +20,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::flatbuffers::message as fb;
@@ -34,6 +37,30 @@ pub enum DecoderMessage {
     Array((SerializedArray, ReadContext, usize)),
     Buffer(ByteBuffer),
     DType(FlatBuffer),
+}
+
+impl DecoderMessage {
+    pub(crate) fn decode_dtype(
+        first: Option<Self>,
+        session: &VortexSession,
+    ) -> VortexResult<DType> {
+        match first {
+            Some(Self::DType(dtype)) => DType::from_flatbuffer(dtype, session),
+            Some(other) => vortex_bail!("Expected DType message, got {:?}", other),
+            None => vortex_bail!("Expected DType message, got EOF"),
+        }
+    }
+
+    pub(crate) fn decode_array(
+        self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        match self {
+            Self::Array((parts, ctx, row_count)) => parts.decode(dtype, row_count, &ctx, session),
+            other => vortex_bail!("Expected Array message, got {:?}", other),
+        }
+    }
 }
 
 #[derive(Default)]

@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use bytes::Bytes;
-use bytes::BytesMut;
 use flatbuffers::FlatBufferBuilder;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayRef;
@@ -26,17 +25,12 @@ pub enum EncoderMessage<'a> {
 }
 
 pub struct MessageEncoder {
-    /// A reusable buffer of zeros used for padding.
-    zeros: Bytes,
     session: VortexSession,
 }
 
 impl MessageEncoder {
     pub fn new(session: VortexSession) -> Self {
-        Self {
-            session,
-            zeros: BytesMut::zeroed(u16::MAX as usize).freeze(),
-        }
+        Self { session }
     }
 
     /// Encode an IPC message for writing to a byte stream.
@@ -52,18 +46,10 @@ impl MessageEncoder {
         message: EncoderMessage<'_>,
         metadata: Option<&CustomMetadata>,
     ) -> VortexResult<Vec<Bytes>> {
-        let mut buffers = vec![];
-
-        // We'll push one buffer as a placeholder for the flatbuffer message length, and one
-        // for the flatbuffer itself.
-        buffers.push(self.zeros.clone());
-        buffers.push(self.zeros.clone());
-
-        // We initialize the flatbuffer builder with a 4-byte vector that we will use to store
-        // the flatbuffer length into. By passing this vector into the FlatBufferBuilder, the
-        // flatbuffers internal alignment mechanisms will handle everything else for us.
-        // TODO(ngates): again, this a ton of padding...
-        let mut fbb = FlatBufferBuilder::from_vec(vec![0u8; 4]);
+        // Reserve the first two slots for the length prefix and header.
+        let mut buffers = Vec::with_capacity(3);
+        buffers.extend([Bytes::new(), Bytes::new()]);
+        let mut fbb = FlatBufferBuilder::with_capacity(4);
 
         let (header, body_len) = match message {
             EncoderMessage::Array(array) => {
