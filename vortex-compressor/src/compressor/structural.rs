@@ -183,14 +183,15 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems =
-            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let compressed_elems = self.compress_with_ctx(
+            list_array.elements(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
+        let offset_ctx = compress_ctx.list_metadata(root_list_children::OFFSETS);
         let list_offsets_primitive = list_array
             .offsets()
             .clone()
@@ -224,14 +225,15 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let compressed_elems = self.compress_with_ctx(
+            list_view.elements(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
+        let offset_ctx = compress_ctx.list_metadata(root_list_children::OFFSETS);
         let list_view_offsets_primitive = list_view
             .offsets()
             .clone()
@@ -243,9 +245,7 @@ impl CascadingCompressor {
             exec_ctx,
         )?;
 
-        let sizes_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
+        let sizes_ctx = compress_ctx.list_metadata(root_list_children::SIZES);
         let list_view_sizes_primitive = list_view
             .sizes()
             .clone()

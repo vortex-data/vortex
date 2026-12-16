@@ -57,6 +57,7 @@ use vortex_binned::Binned;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
+use vortex_compressor::PlanReuseOptions;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::CompressorContext;
 use vortex_compressor::scheme::EstimateVerdict;
@@ -76,6 +77,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
+use vortex_fsst::FSST;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
@@ -1105,5 +1107,29 @@ fn binned_numeric_selection() -> VortexResult<()> {
         assert_eq!(binned.data().is_pow2_table(), pow2);
         assert_arrays_eq!(encoded, input, &mut ctx);
     }
+    Ok(())
+}
+
+#[test]
+fn test_fsst_reuses_trained_symbol_table_in_stateful_compressor() -> VortexResult<()> {
+    let options = PlanReuseOptions::default()
+        .with_max_ratio_deviation(0.99)?
+        .with_challenge_after(None);
+    let compressor = CascadingCompressor::new(vec![&FSSTScheme]).with_plan_reuse(Some(options));
+    let mut stateful = compressor.stateful().expect("plan reuse enabled");
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let first = stateful.compress(&unique_prose(4096, 1), &mut ctx)?;
+    let next = unique_prose(4096, 2);
+    let replayed = stateful.compress(&next, &mut ctx)?;
+    let independent = compressor.compress(&next, &mut ctx)?;
+    assert_arrays_eq!(replayed, next, &mut ctx);
+
+    let first = first.as_opt::<FSST>().unwrap();
+    let replayed = replayed.as_opt::<FSST>().unwrap();
+    let independent = independent.as_opt::<FSST>().unwrap();
+    assert_ne!(first.symbols(), independent.symbols());
+    assert_eq!(replayed.symbols(), first.symbols());
+    assert_eq!(replayed.symbol_lengths(), first.symbol_lengths());
     Ok(())
 }

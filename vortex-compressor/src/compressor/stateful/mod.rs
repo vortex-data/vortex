@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Stateful per-column compression API with deterministic concurrent snapshots.
+//! Stateful per-column compression with deterministic concurrent snapshots.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -14,6 +14,10 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use super::CascadingCompressor;
+use super::plan::CompressionPlan;
+use super::plan::Decision;
+use super::plan::NodeRecorder;
+use super::plan::RecordedPlan;
 use super::plan::StreamHistory;
 use super::policy::SelectionPolicy;
 use crate::scheme::SchemeExt;
@@ -27,13 +31,13 @@ static NEXT_COMPRESSOR_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A stateful compressor for a single independent sequence of chunks (such as one column).
 ///
-/// Create a separate `StatefulCompressor` for each independent sequence of chunks. Call
-/// [`Self::compress`] for sequential compression, or [`Self::snapshot`] and [`Self::commit`] to
-/// compress a window of chunks concurrently against one immutable snapshot and apply their updates
-/// deterministically in input order.
+/// Create a separate `StatefulCompressor` for each independent sequence of chunks. It owns its
+/// compressor configuration, active [`SelectionPolicy`], learned cascade plans, and per-scheme
+/// state (such as trained FSST symbol tables).
 ///
-/// This initial API layer delegates to fresh selection for every chunk without retaining plans or
-/// scheme state yet.
+/// Call [`Self::compress`] for sequential compression, or [`Self::snapshot`] and [`Self::commit`]
+/// to compress a window of chunks concurrently against one immutable snapshot and apply their
+/// updates deterministically in input order.
 #[derive(Debug)]
 pub struct StatefulCompressor {
     /// Unique ID for validating that committed updates belong to this instance.
@@ -42,6 +46,8 @@ pub struct StatefulCompressor {
     compressor: Arc<CascadingCompressor>,
     /// Number of chunks committed so far.
     chunks_committed: u64,
+    /// Last committed plan and per-scheme state tree, if any chunk established one.
+    plan: Option<Arc<CompressionPlan>>,
 }
 
 impl CascadingCompressor {
@@ -55,6 +61,7 @@ impl CascadingCompressor {
             id: NEXT_COMPRESSOR_ID.fetch_add(1, Ordering::Relaxed),
             compressor: Arc::new(self.clone()),
             chunks_committed: 0,
+            plan: None,
         })
     }
 
@@ -65,6 +72,7 @@ impl CascadingCompressor {
             id: NEXT_COMPRESSOR_ID.fetch_add(1, Ordering::Relaxed),
             compressor: Arc::new(self.clone().with_selection_policy(policy)),
             chunks_committed: 0,
+            plan: None,
         }
     }
 }
@@ -78,8 +86,14 @@ impl StatefulCompressor {
     ///
     /// Returns an error if canonicalization or compression fails.
     pub fn compress(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let output = self.compressor.compress(array, ctx)?;
-        self.chunks_committed = self.chunks_committed.saturating_add(1);
+        let (output, recorded) = self.compressor.compress_recording(
+            array,
+            self.plan.clone(),
+            self.chunks_committed,
+            0,
+            ctx,
+        )?;
+        self.apply([recorded]);
         Ok(output)
     }
 
@@ -93,6 +107,7 @@ impl StatefulCompressor {
         CompressorSnapshot {
             compressor_id: self.id,
             compressor: Arc::clone(&self.compressor),
+            plan: self.plan.clone(),
             base_chunk_index: self.chunks_committed,
             max_chunks: self.max_snapshot_chunks(),
         }
@@ -134,15 +149,34 @@ impl StatefulCompressor {
             );
         }
 
-        self.chunks_committed = self
-            .chunks_committed
-            .saturating_add(u64::try_from(updates.len()).unwrap_or(u64::MAX));
+        self.apply(updates.into_iter().map(|update| update.recorded));
         Ok(())
     }
 
     /// Returns a read-only summary of committed progress.
     pub fn history(&self) -> StreamHistory {
-        StreamHistory::new(self.chunks_committed)
+        StreamHistory::new(self.chunks_committed, self.plan.as_deref())
+    }
+
+    /// Whether a chunk has established a reusable plan.
+    #[cfg(test)]
+    pub(crate) fn has_plan(&self) -> bool {
+        self.plan.is_some()
+    }
+
+    /// Applies committed recordings from one or more chunks in offset order.
+    fn apply(&mut self, updates: impl IntoIterator<Item = RecordedPlan>) {
+        for recorded in updates {
+            self.chunks_committed = self.chunks_committed.saturating_add(1);
+            if !matches!(recorded.plan.root_decision(), Some(Decision::Scheme(_))) {
+                continue;
+            }
+            if let Some(current) = &mut self.plan {
+                Arc::make_mut(current).merge(recorded.plan, recorded.replanned);
+            } else {
+                self.plan = Some(Arc::new(recorded.plan));
+            }
+        }
     }
 
     /// Computes the recommended chunk limit for the next snapshot window.
@@ -186,6 +220,8 @@ pub struct CompressorSnapshot {
     compressor_id: u64,
     /// Fixed compressor configuration shared by this snapshot.
     compressor: Arc<CascadingCompressor>,
+    /// Committed plan snapshot shared read-only by all chunks in this window.
+    plan: Option<Arc<CompressionPlan>>,
     /// Committed chunk count when this snapshot was taken.
     base_chunk_index: u64,
     /// Recommended maximum number of chunks to compress against this snapshot.
@@ -212,11 +248,21 @@ impl CompressorSnapshot {
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(ArrayRef, CompressionUpdate)> {
-        let output = self.compressor.compress(array, ctx)?;
+        let chunk_index = self
+            .base_chunk_index
+            .saturating_add(u64::try_from(offset).unwrap_or(u64::MAX));
+        let (output, recorded) = self.compressor.compress_recording(
+            array,
+            self.plan.clone(),
+            chunk_index,
+            offset,
+            ctx,
+        )?;
         let update = CompressionUpdate {
             compressor_id: self.compressor_id,
             base_chunk_index: self.base_chunk_index,
             offset,
+            recorded,
         };
         Ok((output, update))
     }
@@ -232,6 +278,28 @@ pub struct CompressionUpdate {
     base_chunk_index: u64,
     /// Zero-based chunk offset within the snapshot window.
     offset: usize,
+    /// Recorded cascade plan and scheme-state updates for this chunk.
+    recorded: RecordedPlan,
+}
+
+impl CascadingCompressor {
+    /// Compresses `array` while recording decisions and scheme state into an isolated root
+    /// [`NodeRecorder`].
+    pub(super) fn compress_recording(
+        &self,
+        array: &ArrayRef,
+        snapshot: Option<Arc<CompressionPlan>>,
+        chunk_index: u64,
+        replays_offset: usize,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, RecordedPlan)> {
+        let root = Arc::new(NodeRecorder::new_root(snapshot, replays_offset));
+        let compressed = self.compress_in_node(array, Arc::clone(&root), chunk_index, exec_ctx)?;
+        let recorded = Arc::into_inner(root)
+            .map(NodeRecorder::into_recorded)
+            .unwrap_or_default();
+        Ok((compressed, recorded))
+    }
 }
 
 #[cfg(test)]

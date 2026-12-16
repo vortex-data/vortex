@@ -77,12 +77,17 @@ impl Scheme for FSSTScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+        let (fsst, trained) = if let Some(previous) = compress_ctx.previous_state() {
+            (fsst_compress(array, previous, exec_ctx)?, None)
+        } else {
+            let trained = fsst_train_compressor(array, exec_ctx)?;
+            let fsst = fsst_compress(array, &trained, exec_ctx)?;
+            (fsst, compress_ctx.is_recording().then_some(trained))
+        };
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -101,7 +106,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let mut encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -126,6 +131,10 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        if let Some(trained) = trained {
+            encoded = encoded.with_state(trained);
+        }
+        Ok(encoded)
     }
 }
