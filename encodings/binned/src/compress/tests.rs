@@ -297,7 +297,8 @@ fn pow2_checks_the_entire_signed_input_and_ignores_null_payloads() -> VortexResu
 
     values[16_383] = -1;
     let negative = PrimitiveArray::from_iter(values.iter().copied());
-    assert!(Binned::encode_pow2(negative.as_view(), &mut ctx).is_err());
+    let err = Binned::encode_pow2(negative.as_view(), &mut ctx).unwrap_err();
+    assert!(err.to_string().contains("non-negative signed integers"));
     let validity = Validity::from_iter(values.iter().map(|&x| x >= 0));
     let nullable = PrimitiveArray::new(Buffer::from(values), validity);
     let encoded = Binned::encode_pow2(nullable.as_view(), &mut ctx)?;
@@ -312,8 +313,18 @@ fn pow2_accepts_only_nonnegative_i64_values() -> VortexResult<()> {
     let encoded = Binned::encode_pow2(input.as_view(), &mut ctx)?;
     assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
 
+    // The all-valid path borrows the i64 buffer. The nullable path must check
+    // valid lanes even when a more negative value is hidden behind a null.
     let negative = PrimitiveArray::from_iter([0_i64, 1, i64::MIN]);
-    assert!(Binned::encode_pow2(negative.as_view(), &mut ctx).is_err());
+    let mixed = PrimitiveArray::new(
+        Buffer::from(vec![i64::MIN, -1, i64::MAX]),
+        Validity::from_iter([false, true, true]),
+    );
+    for (array, expected) in [(negative, i64::MIN), (mixed, -1)] {
+        let err = Binned::encode_pow2(array.as_view(), &mut ctx).unwrap_err();
+        let message = format!("non-negative signed integers, got {expected}");
+        assert!(err.to_string().contains(&message));
+    }
     Ok(())
 }
 
