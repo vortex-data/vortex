@@ -6,6 +6,9 @@ pub mod tracer;
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::TreeNode;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -13,9 +16,12 @@ use datafusion::datasource::provider::DefaultTableFactory;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
+use datafusion_common::Result as DFResult;
+use datafusion_physical_plan::ExecutionPlan;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
@@ -26,6 +32,38 @@ use vortex_bench::SESSION;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexFormatFactory;
 use vortex_datafusion::VortexTableOptions;
+use vortex_datafusion::VortexTopKLateMaterializationExec;
+
+#[derive(Debug)]
+struct VortexTopKPushdown;
+
+impl PhysicalOptimizerRule for VortexTopKPushdown {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if std::env::var_os("VORTEX_DISABLE_TOPK_LATE_MAT").is_some() {
+            return Ok(plan);
+        }
+        Ok(plan
+            .transform_up(|node| {
+                if let Some(fused) = VortexTopKLateMaterializationExec::try_from_plan(&node)? {
+                    return Ok(Transformed::yes(fused));
+                }
+                Ok(Transformed::no(node))
+            })?
+            .data)
+    }
+
+    fn name(&self) -> &str {
+        "vortex_top_k_late_materialization"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
 
 /// The file metadata cache budget, large enough to hold the footers of every benchmark dataset.
 ///
@@ -53,7 +91,8 @@ pub fn get_session_context() -> SessionContext {
     let mut session_state_builder = SessionStateBuilder::new()
         .with_config(SessionConfig::from_env().expect("shouldn't fail"))
         .with_runtime_env(rt)
-        .with_default_features();
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(VortexTopKPushdown));
 
     if let Some(table_factories) = session_state_builder.table_factories() {
         table_factories.insert(
