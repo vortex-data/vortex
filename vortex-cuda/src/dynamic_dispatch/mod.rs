@@ -168,7 +168,10 @@ pub fn dispatch_kernel(
                 len == output_len,
                 "Filter output length must be {output_len}"
             );
-            (input_len, Some(if delta { "filter_delta" } else { "filter" }))
+            (
+                input_len,
+                Some(if delta { "filter_delta" } else { "filter" }),
+            )
         }
     };
     let ranges = u32::try_from(input_len.div_ceil(ELEMENTS_PER_BLOCK as usize))?;

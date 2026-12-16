@@ -20,6 +20,7 @@ use vortex::buffer::BitBuffer;
 use vortex::dtype::half::f16;
 use vortex::dtype::i256;
 use vortex::error::VortexError;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -77,7 +78,8 @@ impl PackedMask {
         Self {
             data,
             bytes: bytes as u64,
-            shift: (bit_offset % 32) as u32,
+            shift: u32::try_from(bit_offset % 32)
+                .vortex_expect("bit offset within a word fits in u32"),
             _padding: 0,
         }
     }

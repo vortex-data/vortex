@@ -53,6 +53,7 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 
 use crate::dynamic_dispatch::plan_builder::DispatchPlan;
+use crate::dynamic_dispatch::plan_builder::FusedPlan;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaDispatchMode;
 use crate::executor::CudaExecutionCtx;
@@ -112,23 +113,30 @@ pub(crate) async fn try_gpu_dispatch_optimized(
         DispatchPlan::PartiallyFused {
             plan,
             pending_subtrees,
-        } => {
-            let mut subtree_buffers = Vec::with_capacity(pending_subtrees.len());
-
-            // TODO(0ax1): execute subtrees concurrently using separate CUDA streams.
-            for subtree in &pending_subtrees {
-                let canonical = subtree.clone().execute_cuda(ctx).await?;
-                let buffer = canonical.into_primitive().into_data_parts().buffer;
-                subtree_buffers.push(buffer);
-            }
-
-            let num_subtrees = subtree_buffers.len();
-            let materialized = plan.materialize_with_subtrees(subtree_buffers, ctx).await?;
-            let num_stages = materialized.dispatch_plan.num_stages();
-            trace!(encoding = %array.encoding_id(), num_stages, num_subtrees, "partially-fused dispatch");
-            materialized.execute(array.len(), ctx)
-        }
+        } => execute_partially_fused(array, plan, pending_subtrees, ctx).await,
     }
+}
+
+async fn execute_partially_fused(
+    array: &ArrayRef,
+    plan: FusedPlan,
+    pending_subtrees: Vec<ArrayRef>,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
+    let num_subtrees = pending_subtrees.len();
+    let mut subtree_buffers = Vec::with_capacity(num_subtrees);
+
+    // TODO(0ax1): execute subtrees concurrently using separate CUDA streams.
+    for subtree in pending_subtrees {
+        let canonical = subtree.execute_cuda(ctx).await?;
+        let buffer = canonical.into_primitive().into_data_parts().buffer;
+        subtree_buffers.push(buffer);
+    }
+
+    let materialized = plan.materialize_with_subtrees(subtree_buffers, ctx).await?;
+    let num_stages = materialized.dispatch_plan.num_stages();
+    trace!(encoding = %array.encoding_id(), num_stages, num_subtrees, "partially-fused dispatch");
+    materialized.execute(array.len(), ctx)
 }
 
 #[cfg(test)]
