@@ -34,7 +34,7 @@ else:
 from ._lib import dtype as _dtype
 from ._lib import expr as _expr
 from ._lib.arrays import Array
-from ._lib.scalar import Scalar
+from ._lib.scalar import Scalar, scalar
 
 ExtensionTypes = dict[int, str]
 TypeVariations = dict[int, str]
@@ -235,7 +235,11 @@ def _list_element_type(types: list[_dtype.DType]) -> _dtype.DType:
 
 
 def _uuid_dtype(nullable: bool) -> _dtype.DType:
-    return _dtype.DType.from_arrow(pa.uuid(), non_nullable=not nullable)
+    if hasattr(pa, "uuid"):
+        return _dtype.DType.from_arrow(pa.uuid(), non_nullable=not nullable)
+    if nullable:
+        raise NotImplementedError("Nullable UUID literals require PyArrow 18 or newer")
+    return scalar(UUID(int=0)).dtype
 
 
 def _temporal_scalar(value: int, arrow_type: pa.DataType) -> Scalar:

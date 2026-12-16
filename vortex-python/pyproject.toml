@@ -5,7 +5,7 @@ name = "vortex-data"
 dynamic = ["version", "description", "authors"]
 readme = "README.md"
 dependencies = [
-    "pyarrow>=25.0.0",
+    "pyarrow>=17.0.0",
     "substrait>=0.23.0,<0.29.0",
     "typing-extensions>=4.5.0",
 ]

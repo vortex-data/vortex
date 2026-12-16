@@ -177,6 +177,14 @@ class TestArrowToVortexWithViews:
         result = vx.array(table).apply(predicate).to_arrow_array(combine_chunks=True)
         assert result == pa.array([True, False, False, None])
 
+    def test_mixed_view_and_python_literals_on_one_field(self) -> None:
+        table = pa.table({"name": pa.array(["alice", "bob", "carol", None], type=pa.string_view())})
+        name = pc.field("name")
+        expr = (name == table["name"][0]) | (name == "bob")
+        predicate = arrow_to_vortex(expr, table.schema)
+        result = vx.array(table).apply(predicate).to_arrow_array(combine_chunks=True)
+        assert result == pa.array([True, True, False, None])
+
     def test_null_literal_expression(self) -> None:
         schema = pa.schema([("id", pa.int64())])
         expr = pc.field("id") == pa.scalar(None, type=pa.int64())
@@ -319,6 +327,7 @@ def test_substrait_nullable_empty_list() -> None:
     assert result.scalar_at(0).as_py() == []
 
 
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
 def test_substrait_null_uuid() -> None:
     literal = Expression.Literal()
     literal.null.uuid.nullability = Type.NULLABILITY_NULLABLE
