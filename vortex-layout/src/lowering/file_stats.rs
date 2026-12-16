@@ -133,16 +133,18 @@ fn eval_expression_stats_plan<'a>(
             // A whole-file probe needs the coarsest map. A split benefits from
             // the narrowest covering zones, even when the file also has a 1-row map.
             let full = rows == (0..row_count);
-            let target = if full {
-                zone_maps.iter().map(|z| z.zone_len()).max()
-            } else {
-                zone_maps.iter().map(|z| z.zone_len()).min()
-            };
+            // Some legacy v1 files contain zero-width maps. They cover no rows.
+            let readable = zone_maps
+                .iter()
+                .enumerate()
+                .filter(|(_, z)| z.is_readable());
+            let widths = readable.clone().map(|(_, z)| z.zone_len());
+            let target = if full { widths.max() } else { widths.min() };
             let Some(target) = target else {
                 return Ok(None);
             };
             let mut combined = AggregateStats::default();
-            for (index, spec) in zone_maps.iter().enumerate() {
+            for (index, spec) in readable {
                 let width = spec.zone_len() as u64;
                 if spec.zone_len() != target && !(full && width >= row_count) {
                     continue;
@@ -520,9 +522,9 @@ async fn read_zone_table_stats(
         let mut acc = aggregate_fn.accumulator(column_dtype)?;
         for row in 0..num_zones {
             let partial = field.execute_scalar(row, &mut ctx)?;
-            if !partial.is_null() {
-                acc.combine_partials(&partial.cast(&state_dtype)?)?;
-            }
+            // Null is an aggregate-specific state. For Sum it records overflow,
+            // so skipping it would return a sum over just the remaining zones.
+            acc.combine_partials(&partial.cast(&state_dtype)?)?;
         }
         stats.push(AggregateStat::from_accumulator(aggregate_fn.clone(), &acc)?);
     }
