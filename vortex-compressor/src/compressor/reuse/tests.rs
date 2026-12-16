@@ -142,6 +142,39 @@ fn skipped_challenge_stays_due_until_comparison() -> VortexResult<()> {
 }
 
 #[test]
+fn skipped_challenge_stays_due_within_a_wave() -> VortexResult<()> {
+    let _lock = LOCK.lock();
+    let compressor = compressor();
+    let input = low_cardinality(0);
+    for validity in [Validity::NonNullable, Validity::AllInvalid] {
+        let constant = PrimitiveArray::new(Buffer::<i64>::full(5, 4096), validity).into_array();
+        for order in [[0, 1], [1, 0]] {
+            let reuse = PlanReuse::try_new(PlanReuseOptions {
+                challenge_after: Some(1),
+                ..PlanReuseOptions::default()
+            })?;
+            assert!(compress_counting(&compressor, &input, &reuse)?.1 > 0);
+            assert_eq!(compress_counting(&compressor, &input, &reuse)?.1, 0);
+            let mut wave = reuse.begin_wave();
+            assert_eq!(wave.chunk_limit(16), 1);
+            // Even if the caller reserves beyond the recommended limit, the first
+            // eligible chunk must compare against the plan.
+            let chunks = [wave.next_chunk(), wave.next_chunk()];
+            for index in order {
+                let array = [&constant, &input][index];
+                let (output, estimates) = compress_counting(&compressor, array, &chunks[index])?;
+                assert_arrays_eq!(output, array.clone(), &mut SESSION.create_execution_ctx());
+                assert_eq!(estimates > 0, index == 1);
+            }
+            wave.commit(&reuse, chunks);
+            assert_eq!(compress_counting(&compressor, &input, &reuse)?.1, 0);
+            assert!(compress_counting(&compressor, &input, &reuse)?.1 > 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn detached_waves_preserve_challenge_cadence() -> VortexResult<()> {
     let _lock = LOCK.lock();
     let compressor = compressor();
@@ -157,13 +190,13 @@ fn detached_waves_preserve_challenge_cadence() -> VortexResult<()> {
     assert!(estimates0 > 0);
     wave0.commit(&reuse, [chunk0]);
 
-    // Process chunks 1..40 in 16-chunk detached waves and verify challenges fire every 9 chunks
+    // Process chunks 1..40 in waves of up to 16 chunks and verify challenges fire every 9 chunks
     // (chunks 9, 18, 27, 36), matching `challenge_after: Some(8)`.
     let mut challenged = Vec::new();
     let mut idx = 1usize;
     while idx < 40 {
-        let wave_end = (idx + 16).min(40);
         let mut wave_state = reuse.begin_wave();
+        let wave_end = (idx + wave_state.chunk_limit(16)).min(40);
         let wave: Vec<_> = (idx..wave_end)
             .map(|i| (i, wave_state.next_chunk()))
             .collect();

@@ -152,17 +152,24 @@ pub struct PlanReuseWave {
 }
 
 impl PlanReuseWave {
+    /// Bound a wave by the next periodic comparison, including the chunk that owes it.
+    /// Until commit we cannot tell whether that chunk will skip selection. Ending the wave
+    /// there avoids scheduling redundant comparisons on later chunks. If every chunk
+    /// challenges, there is no benefit to splitting the wave.
+    pub fn chunk_limit(&self, maximum: usize) -> usize {
+        match (&self.snapshot, self.options.challenge_after) {
+            (Some(entry), Some(limit)) if limit > 0 => {
+                maximum.min(limit.saturating_sub(entry.replays).saturating_add(1))
+            }
+            _ => maximum,
+        }
+    }
+
     /// Reserves the step for the next chunk in stream order within this wave and returns a
-    /// detached [`PlanReuse`] for compressing that chunk concurrently.
+    /// detached [`PlanReuse`] for compressing that chunk concurrently. A due comparison stays
+    /// due for every further reservation until a completed comparison or replacement commits.
     pub fn next_chunk(&mut self) -> PlanReuse {
         let step = step_from_cached(&mut self.snapshot, self.options);
-        // Space out reservations within this wave. Only a completed comparison
-        // resets the shared counter at commit, since a constant can skip selection.
-        if matches!(step, Step::Challenge(_))
-            && let Some(entry) = &mut self.snapshot
-        {
-            entry.replays = 0;
-        }
         PlanReuse {
             options: self.options,
             state: Mutex::new(PlanReuseMode::Detached {
@@ -274,10 +281,11 @@ impl PlanReuse {
         }
     }
 
-    /// Snapshots the current plan to begin a fixed-size wave of concurrent chunk compressions.
+    /// Snapshots the current plan to begin a wave of concurrent chunk compressions.
     ///
-    /// Reserve each chunk in the wave with [`PlanReuseWave::next_chunk`] and apply all updates in
-    /// chunk order with [`PlanReuseWave::commit`] before beginning the next wave.
+    /// Choose the wave size with [`PlanReuseWave::chunk_limit`]. Reserve each chunk with
+    /// [`PlanReuseWave::next_chunk`] and apply all updates in chunk order with
+    /// [`PlanReuseWave::commit`] before beginning the next wave.
     #[doc(hidden)]
     pub fn begin_wave(&self) -> PlanReuseWave {
         let snapshot = match &*self.state.lock() {
