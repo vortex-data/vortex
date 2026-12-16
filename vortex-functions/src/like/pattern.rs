@@ -13,6 +13,10 @@
 //! of characters (including across newlines), `_` matches exactly one character, and `\` escapes
 //! the next character.
 
+use std::sync::OnceLock;
+
+use memchr::memchr;
+use memchr::memchr2;
 use memchr::memchr3;
 use memchr::memmem::Finder;
 use regex::bytes::Regex;
@@ -38,6 +42,20 @@ pub(crate) enum LikePattern {
     IStartsWithAscii(Vec<u8>),
     /// Suffix comparison ignoring ASCII case (ILIKE over ASCII-only data).
     IEndsWithAscii(Vec<u8>),
+    /// Substring comparison ignoring ASCII case via SIMD `memchr2` on the rarest byte.
+    ///
+    /// When `has_s` or `has_k` is true, haystacks containing the exact UTF-8 bytes of U+017F
+    /// (`ſ`, `C5 BF`) or U+212A (`K`, `E2 84 AA`) lazily compile and delegate to the Unicode regex.
+    IContainsAscii {
+        needle: Vec<u8>,
+        rare_idx: usize,
+        rare_lo: u8,
+        rare_hi: u8,
+        has_s: bool,
+        has_k: bool,
+        raw_pattern: String,
+        fallback: OnceLock<Regex>,
+    },
     /// Everything else: the LIKE pattern translated to an anchored regex.
     Regex(Regex),
 }
@@ -67,13 +85,48 @@ impl LikePattern {
         };
 
         if case_insensitive {
-            if ascii_haystack && pattern.is_ascii() {
-                if let Some(literal) = unescape(pattern) {
-                    return Ok(Self::IEqAscii(literal));
-                } else if let Some(prefix) = prefix() {
-                    return Ok(Self::IStartsWithAscii(prefix));
-                } else if let Some(suffix) = suffix() {
-                    return Ok(Self::IEndsWithAscii(suffix));
+            if pattern.is_ascii() {
+                if ascii_haystack {
+                    if let Some(literal) = unescape(pattern) {
+                        return Ok(Self::IEqAscii(literal));
+                    } else if let Some(prefix) = prefix() {
+                        return Ok(Self::IStartsWithAscii(prefix));
+                    } else if let Some(suffix) = suffix() {
+                        return Ok(Self::IEndsWithAscii(suffix));
+                    }
+                }
+                if let Some(infix) = infix() {
+                    if infix.is_empty() {
+                        return Ok(Self::IContainsAscii {
+                            needle: infix,
+                            rare_idx: 0,
+                            rare_lo: 0,
+                            rare_hi: 0,
+                            has_s: false,
+                            has_k: false,
+                            raw_pattern: String::new(),
+                            fallback: OnceLock::new(),
+                        });
+                    }
+                    let (rare_idx, rare_lo, rare_hi) = pick_rarest_ascii_byte(&infix);
+                    let has_s =
+                        !ascii_haystack && infix.iter().any(|b| b.eq_ignore_ascii_case(&b's'));
+                    let has_k =
+                        !ascii_haystack && infix.iter().any(|b| b.eq_ignore_ascii_case(&b'k'));
+                    return Ok(Self::IContainsAscii {
+                        needle: infix,
+                        rare_idx,
+                        rare_lo,
+                        rare_hi,
+                        has_s,
+                        has_k,
+                        raw_pattern: if has_s || has_k {
+                            pattern.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        fallback: OnceLock::new(),
+                    });
                 }
             }
             return Ok(Self::Regex(regex_like(pattern, true)?));
@@ -117,9 +170,98 @@ impl LikePattern {
                 needle.len() <= haystack.len()
                     && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
             }
+            Self::IContainsAscii {
+                needle,
+                rare_idx,
+                rare_lo,
+                rare_hi,
+                has_s,
+                has_k,
+                raw_pattern,
+                fallback,
+            } => {
+                if needle.is_empty() {
+                    return true;
+                }
+                let has_special_fold = (*has_s
+                    && memchr(0xBF, haystack).is_some()
+                    && haystack.windows(2).any(|w| w == [0xC5, 0xBF]))
+                    || (*has_k
+                        && memchr(0xAA, haystack).is_some()
+                        && haystack.windows(3).any(|w| w == [0xE2, 0x84, 0xAA]));
+                if has_special_fold {
+                    let re = fallback.get_or_init(|| {
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "ASCII LIKE pattern always produces a valid case-insensitive regex"
+                        )]
+                        regex_like(raw_pattern, true).expect("ASCII LIKE pattern regex")
+                    });
+                    return re.is_match(haystack);
+                }
+                icontains_ascii(haystack, needle, *rare_idx, *rare_lo, *rare_hi)
+            }
             Self::Regex(regex) => regex.is_match(haystack),
         }
     }
+}
+
+/// Returns the index and lowercase/uppercase pair of the rarest ASCII byte in `needle`.
+fn pick_rarest_ascii_byte(needle: &[u8]) -> (usize, u8, u8) {
+    // Approximate English/code byte frequency ranks (lower = rarer).
+    const fn rank(b: u8) -> u8 {
+        match b.to_ascii_lowercase() {
+            b' ' | b'e' => 250,
+            b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 200,
+            b'h' | b'l' | b'd' | b'c' | b'u' => 140,
+            b'm' | b'p' | b'f' | b'g' | b'w' | b'y' | b'b' => 90,
+            b'v' | b'k' | b'x' | b'j' | b'q' | b'z' => 30,
+            b'0'..=b'9' => 50,
+            _ => 40,
+        }
+    }
+    let mut best_idx = 0;
+    let mut best_rank = u8::MAX;
+    for (idx, &b) in needle.iter().enumerate() {
+        let r = rank(b);
+        if r < best_rank {
+            best_rank = r;
+            best_idx = idx;
+        }
+    }
+    let b = needle[best_idx];
+    (best_idx, b.to_ascii_lowercase(), b.to_ascii_uppercase())
+}
+
+#[inline]
+fn icontains_ascii(
+    haystack: &[u8],
+    needle: &[u8],
+    rare_idx: usize,
+    rare_lo: u8,
+    rare_hi: u8,
+) -> bool {
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return false;
+    }
+    let end_offset = nlen - 1 - rare_idx;
+    let mut search = &haystack[rare_idx..haystack.len() - end_offset];
+    let mut base = 0usize;
+    while let Some(pos) = if rare_lo == rare_hi {
+        memchr(rare_lo, search)
+    } else {
+        memchr2(rare_lo, rare_hi, search)
+    } {
+        let start = base + pos;
+        if haystack[start..start + nlen].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        let step = pos + 1;
+        base += step;
+        search = &search[step..];
+    }
+    false
 }
 
 /// Returns the bytes `pattern` matches if it has no unescaped wildcards.
