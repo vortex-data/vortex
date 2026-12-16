@@ -75,6 +75,8 @@ use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::FIELD_IDS_METADATA_KEY;
+use crate::FieldIds;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
@@ -106,6 +108,7 @@ pub struct VortexWriteOptions {
     write_legacy_statistics: bool,
     metadata: HashMap<String, ByteBuffer>,
     deferred_metadata: DeferredMetadata,
+    field_ids: Option<FieldIds>,
 }
 
 /// Extension trait for constructing [`VortexWriteOptions`] from a session.
@@ -131,6 +134,7 @@ impl VortexWriteOptions {
             write_legacy_statistics: true,
             metadata: HashMap::default(),
             deferred_metadata: DeferredMetadata::default(),
+            field_ids: None,
         }
     }
 
@@ -232,6 +236,15 @@ impl VortexWriteOptions {
     /// [`Stat`](vortex_array::stats::Stat), aggregates without one are not recorded.
     pub fn include_nested_statistics(mut self) -> Self {
         self.write_nested_statistics = true;
+        self
+    }
+
+    /// Attach standardized schema [`FieldIds`] to this file.
+    ///
+    /// Stored under the reserved [`FIELD_IDS_METADATA_KEY`] postscript metadata segment and
+    /// validated against the stream's [`DType`] before any data is written.
+    pub fn with_field_ids(mut self, field_ids: FieldIds) -> Self {
+        self.field_ids = Some(field_ids);
         self
     }
 
@@ -390,6 +403,14 @@ impl VortexWriteOptions {
         if enforce_editions {
             validate_dtype_editions(&self.session, &dtype)?;
         }
+        let encoded_field_ids = self
+            .field_ids
+            .as_ref()
+            .map(|ids| {
+                ids.validate_for_dtype(&dtype)?;
+                ids.to_bytes()
+            })
+            .transpose()?;
 
         let (mut ptr, eof) = SequenceId::root().split();
 
@@ -475,6 +496,10 @@ impl VortexWriteOptions {
         let mut metadata = self.metadata;
         metadata.extend(self.deferred_metadata.take());
         validate_metadata_segments(&metadata)?;
+        if let Some(encoded_field_ids) = encoded_field_ids {
+            metadata.insert(FIELD_IDS_METADATA_KEY.to_owned(), encoded_field_ids);
+            validate_metadata_segments_total(&metadata)?;
+        }
 
         // Assemble the Footer object now that we have all the segments.
         let statistics = if omit_statistics {
@@ -701,6 +726,16 @@ fn new_layout_context(session: &VortexSession, enforce_editions: bool) -> Layout
 }
 
 fn validate_metadata_segments(metadata: &HashMap<String, ByteBuffer>) -> VortexResult<()> {
+    if metadata.contains_key(FIELD_IDS_METADATA_KEY) {
+        vortex_bail!(
+            "Metadata key `{FIELD_IDS_METADATA_KEY}` is reserved for Vortex field IDs; use \
+             `VortexWriteOptions::with_field_ids` instead"
+        );
+    }
+    validate_metadata_segments_total(metadata)
+}
+
+fn validate_metadata_segments_total(metadata: &HashMap<String, ByteBuffer>) -> VortexResult<()> {
     if metadata.len() > MAX_METADATA_SEGMENTS {
         vortex_bail!(
             "Vortex files may contain at most {} metadata segments; got {} metadata segments. Metadata keys must be non-empty and at most {} bytes",
