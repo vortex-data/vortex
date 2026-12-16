@@ -52,7 +52,9 @@ impl ScalarFnProbe<'_, '_> {
         value.cast(self.dtype())
     }
 
-    pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
+    /// Read every input and apply the function to them as constants, the default
+    /// [`probe_scalar`](crate::scalar_fn::ScalarFnVTable::probe_scalar).
+    pub fn probe_all(&mut self) -> VortexResult<Scalar> {
         let array = self.state.array();
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {

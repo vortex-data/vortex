@@ -25,6 +25,7 @@ use vortex_array::arrays::Decimal;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
@@ -404,6 +405,19 @@ impl ScalarFnVTable for Between {
         between_canonical(&arr, &lower, &upper, options, ctx)
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        // Like `short_circuit`, a null value makes the row null without evaluating the bounds,
+        // which can fail on rows that no result depends on.
+        if args.get(0)?.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+        args.probe_all()
+    }
+
     fn execute_step(
         &self,
         options: &Self::Options,
@@ -451,6 +465,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
+    use vortex_expr::checked_add;
     use vortex_expr::col;
     use vortex_expr::get_item;
     use vortex_expr::lit;
@@ -540,6 +555,30 @@ mod tests {
             declared
         );
 
+        Ok(())
+    }
+
+    /// Batch execution makes a row null when its value is null, without evaluating the bounds.
+    /// Reading one row must not evaluate them either: here the lower bound overflows.
+    #[test]
+    fn null_value_skips_failing_bounds() -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+
+        // A constant null value would be folded away before any bound is read.
+        let x = PrimitiveArray::new(buffer![0i32, 0], Validity::AllInvalid).into_array();
+        let lo = PrimitiveArray::from_iter([i32::MAX, i32::MAX]).into_array();
+        let data = StructArray::from_fields(&[("x", x), ("lo", lo)])?.into_array();
+        let expr = between(
+            col("x"),
+            checked_add(col("lo"), lit(1i32)),
+            lit(100i32),
+            NON_STRICT,
+        );
+        let lazy = data.apply(&expr)?;
+
+        let null = Scalar::null(Bool(Nullability::Nullable));
+        assert_eq!(lazy.execute_scalar(0, ctx)?, null);
+        assert_arrays_eq!(lazy, ConstantArray::new(null, 2), ctx);
         Ok(())
     }
 
