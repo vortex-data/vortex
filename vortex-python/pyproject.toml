@@ -68,6 +68,7 @@ module-name = "vortex._lib"
 features = ["pyo3/extension-module"]
 compatibility = "manylinux2014"
 include = [
+    "python/vortex/arrow/expression_schema.pb",
     { path = "rust-toolchain.toml", format = "sdist" },
     { path = "README.md", format = "sdist" },
     { path = "python/vortex/py.typed", format = "sdist" },

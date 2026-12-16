@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-from typing import overload
+from functools import cache
+from importlib.resources import files
+from typing import TYPE_CHECKING, cast, overload
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from substrait.proto import (
-    ExtendedExpression,
-)
+from google.protobuf import any_pb2, empty_pb2
+from google.protobuf.descriptor_pb2 import FileDescriptorSet
+from google.protobuf.descriptor_pool import DescriptorPool
+from google.protobuf.message import Message
+from google.protobuf.message_factory import GetMessageClass
+
+if TYPE_CHECKING:
+    from substrait.extended_expression_pb2 import ExtendedExpression
 
 from vortex._lib.expr import Expr
 
@@ -44,10 +51,23 @@ def _schema_for_substrait(schema: pa.Schema) -> pa.Schema:
     return pa.schema(fields)
 
 
+@cache
+def _arrow_expression_class() -> type[Message]:
+    # PyArrow emits URI-based extensions. A newer installed Substrait schema
+    # treats their fields as unknown, even when ParseFromString succeeds.
+    pool = DescriptorPool()
+    for dependency in (any_pb2.DESCRIPTOR, empty_pb2.DESCRIPTOR):
+        pool.AddSerializedFile(dependency.serialized_pb)
+    schema = files(__package__).joinpath("expression_schema.pb").read_bytes()
+    for descriptor in FileDescriptorSet.FromString(schema).file:
+        pool.Add(descriptor)
+    return GetMessageClass(pool.FindMessageTypeByName("substrait.ExtendedExpression"))
+
+
 def arrow_to_vortex(arrow_expression: pc.Expression, schema: pa.Schema) -> Expr:
     compat_schema = _schema_for_substrait(schema)
-    substrait_object = ExtendedExpression()
-    substrait_object.ParseFromString(bytes(arrow_expression.to_substrait(compat_schema)))
+    payload = bytes(arrow_expression.to_substrait(compat_schema))
+    substrait_object = cast("ExtendedExpression", _arrow_expression_class().FromString(payload))
 
     expressions = extended_expression(substrait_object)
 

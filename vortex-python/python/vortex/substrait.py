@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+from __future__ import annotations
+
 import operator
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
@@ -16,19 +18,6 @@ if TYPE_CHECKING:
         SimpleExtensionURI,  # ty: ignore[deprecated]
     )
     from substrait.type_pb2 import NamedStruct, Type
-else:
-    try:
-        # substrait >= 0.27
-        from substrait.algebra_pb2 import Expression, FunctionArgument
-        from substrait.extended_expression_pb2 import ExpressionReference, ExtendedExpression
-        from substrait.extensions.extensions_pb2 import SimpleExtensionDeclaration, SimpleExtensionURI
-        from substrait.type_pb2 import NamedStruct, Type
-    except ImportError:
-        # substrait < 0.27
-        from substrait.gen.proto.algebra_pb2 import Expression, FunctionArgument
-        from substrait.gen.proto.extended_expression_pb2 import ExpressionReference, ExtendedExpression
-        from substrait.gen.proto.extensions.extensions_pb2 import SimpleExtensionDeclaration, SimpleExtensionURI
-        from substrait.gen.proto.type_pb2 import NamedStruct, Type
 
 from ._lib import dtype as _dtype
 from ._lib import expr as _expr
