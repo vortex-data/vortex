@@ -94,7 +94,7 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
 ///
 /// An array is constant IFF at least one of the following conditions apply:
 /// 1. It has at least one element (**Note** - an empty array isn't constant).
-/// 2. It's encoded as a [`ConstantArray`](vortex_array::arrays::ConstantArray) or [`NullArray`](vortex_array::arrays::NullArray)
+/// 2. It's encoded as a [`ConstantArray`] or [`NullArray`](vortex_array::arrays::NullArray)
 /// 3. Has an exact statistic attached to it, saying its constant.
 /// 4. Is all invalid.
 /// 5. Is all valid AND has minimum and maximum statistics that are equal.
