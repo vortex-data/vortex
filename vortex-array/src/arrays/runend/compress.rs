@@ -7,6 +7,8 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_buffer::buffer;
+use vortex_compute::lane_kernels::IndexedSourceExt;
+use vortex_compute::lane_kernels::LaneZip;
 use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
 use vortex_error::VortexExpect;
@@ -130,58 +132,55 @@ fn runend_encode_nullable_primitive<T: NativePType>(
     elements: &[T],
     element_validity: BitBuffer,
 ) -> (Buffer<u64>, PrimitiveArray) {
-    let mut ends = BufferMut::empty();
-    let mut values = BufferMut::empty();
-    let mut validity = BitBufferMut::with_capacity(values.capacity());
-
     if elements.is_empty() {
         return (
-            ends.freeze(),
+            Buffer::empty(),
             PrimitiveArray::new(
-                values,
-                Validity::Array(BoolArray::from(validity.freeze()).into_array()),
+                Buffer::<T>::empty(),
+                Validity::Array(BoolArray::from(BitBuffer::new_unset(0)).into_array()),
             ),
         );
     }
 
-    // Run-end encode the values
-    let mut prev = element_validity.value(0).then(|| elements[0]);
-    let mut end = 1;
-    for e in elements
-        .iter()
-        .zip(element_validity.iter())
-        .map(|(&e, is_valid)| is_valid.then_some(e))
-        .skip(1)
-    {
-        if e != prev {
-            ends.push(end);
-            match prev {
-                None => {
-                    validity.append(false);
-                    values.push(T::default());
-                }
-                Some(p) => {
-                    validity.append(true);
-                    values.push(p);
-                }
-            }
-        }
-        prev = e;
-        end += 1;
-    }
-    ends.push(end);
-
-    match prev {
-        None => {
-            validity.append(false);
-            values.push(T::default());
-        }
-        Some(p) => {
-            validity.append(true);
-            values.push(p);
-        }
+    let pairs = elements.len() - 1;
+    let mut transitions = BufferMut::<u64>::zeroed(pairs.div_ceil(64));
+    LaneZip::new(&elements[..pairs], &elements[1..])
+        .map_bits_into(transitions.as_mut_slice(), |(a, b)| a != b);
+    let previous = element_validity.slice(..pairs);
+    let next = element_validity.slice(1..);
+    let mut runs = 1;
+    for (word, (a, b)) in transitions.as_mut_slice().iter_mut().zip(
+        previous
+            .chunks()
+            .iter_padded()
+            .zip(next.chunks().iter_padded()),
+    ) {
+        *word = (a ^ b) | (*word & a & b);
+        runs += word.count_ones() as usize;
     }
 
+    let mut ends = BufferMut::with_capacity(runs);
+    let mut values = BufferMut::with_capacity(runs);
+    let mut validity = BitBufferMut::with_capacity(runs);
+    for (block, &word) in transitions.as_slice().iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            let end = block * 64 + word.trailing_zeros() as usize + 1;
+            ends.push(end as u64);
+            let valid = element_validity.value(end - 1);
+            validity.append(valid);
+            values.push(if valid {
+                elements[end - 1]
+            } else {
+                T::default()
+            });
+            word &= word - 1;
+        }
+    }
+    ends.push(elements.len() as u64);
+    let valid = element_validity.value(pairs);
+    validity.append(valid);
+    values.push(if valid { elements[pairs] } else { T::default() });
     (
         ends.freeze(),
         PrimitiveArray::new(values, Validity::from(validity.freeze())),
