@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
-
 use std::fmt::Display;
 
 use binned::EncodedBinned;
@@ -28,6 +22,7 @@ use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -39,10 +34,6 @@ use crate::Binned;
 use crate::BinnedArray;
 use crate::BinnedData;
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
-
-/// Maximum extra bits/value tolerated to auto-promote `PHA` -> `OP-PHA` for `bin_ids` so range
-/// predicates (`<`, `<=`, `>`, `>=`) can execute via `vortex.pivco` spine-walking.
-const OP_PHA_PROMOTE_MAX_PENALTY_BPV: f64 = 0.02;
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -99,8 +90,7 @@ pub(crate) fn sample_values<T: Copy>(
         })
 }
 
-/// Chooses `OP-PHA` when its estimated cost is within `OP_PHA_PROMOTE_MAX_PENALTY_BPV`
-/// (`0.02 bpv`) of `PHA`, otherwise chooses `PHA`.
+/// Prefer the ordered tree for range predicates when it costs at most 0.02 extra bits per value.
 fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
     let n = syms.len();
     if n == 0 {
@@ -121,7 +111,8 @@ fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
     let op_bits = vortex_pivco::estimate_byte_compressed_bits(&counts, sn, block_size, op_opts)
         .map(|(b, _)| b)
         .unwrap_or(usize::MAX);
-    let penalty_bits = (OP_PHA_PROMOTE_MAX_PENALTY_BPV * (sn as f64)).round() as usize;
+    // One extra bit per 50 sampled values, rounded to the nearest bit.
+    let penalty_bits = (sn + 25) / 50;
     if op_bits <= pha_bits.saturating_add(penalty_bits) {
         op_opts
     } else {
@@ -194,18 +185,25 @@ fn encode_masked<T: Copy>(
     }
 }
 
-fn trailing_zeros<T: Copy>(vals: &[T], mask: &Mask, limit: u8, bits: impl Fn(T) -> u64) -> u8 {
-    let mut tz = limit;
-    let all_valid = mask.all_true();
-    for (i, &x) in vals.iter().enumerate() {
-        if all_valid || mask.value(i) {
-            tz = tz.min(bits(x).trailing_zeros() as u8);
-            if tz == 0 {
-                break;
-            }
+pub(super) fn common_trailing_zeros(bits: impl Iterator<Item = u64>, limit: u8) -> u8 {
+    let mut tz = u32::from(limit);
+    for value in bits {
+        tz = tz.min(value.trailing_zeros());
+        if tz == 0 {
+            break;
         }
     }
-    tz
+    u8::try_from(tz).vortex_expect("trailing zeros are bounded by the mantissa width")
+}
+
+fn trailing_zeros<T: Copy>(vals: &[T], mask: &Mask, limit: u8, bits: impl Fn(T) -> u64) -> u8 {
+    let all_valid = mask.all_true();
+    let valid = vals
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| all_valid || mask.value(*i))
+        .map(|(_, &x)| bits(x));
+    common_trailing_zeros(valid, limit)
 }
 
 fn encode_f64_learned(vals: &[f64], mask: &Mask, block_size: usize) -> EncodedBinned {
@@ -413,13 +411,8 @@ impl Binned {
             PType::F32 => encode_f32_learned(array.as_slice::<f32>(), &mask, block_size),
             PType::F16 => encode_f16_learned(array.as_slice::<f16>(), &mask, block_size),
             ptype => vortex_array::match_each_integer_ptype!(ptype, |I| {
-                let bias = if ptype.is_signed_int() {
-                    1i128 << (ptype.bit_width() - 1)
-                } else {
-                    0
-                };
                 encode_masked(array.as_slice::<I>(), &mask, block_size, 0, |x| {
-                    (i128::from(x) + bias) as u64
+                    u64::from(x.abs_diff(I::MIN))
                 })
             }),
         };

@@ -54,23 +54,25 @@ fn binary_estimate_preserves_dictionary_cost() {
 #[test]
 fn select_bins_for_unsigned_and_signed_samples() {
     let n = 12_000usize;
-    let i16_signed: Vec<i16> = (0..n)
+    let i16_signed: Vec<i16> = (0i16..)
+        .take(n)
         .map(|i| match i % 3 {
-            0 => -10_000 + (i % 64) as i16,
+            0 => -10_000 + i % 64,
             1 => 0,
-            _ => 10_000 + (i % 64) as i16,
+            _ => 10_000 + i % 64,
         })
         .collect();
     let prim_i16 = PrimitiveArray::new(Buffer::from(i16_signed), Validity::NonNullable);
     // Strategy estimator picks Pow2 on a power-of-2 geometric u32 column and Explicit on negative i16.
-    let geom_u32: Vec<u32> = (0..n)
+    let geom_u32: Vec<u32> = (0u32..)
+        .take(n)
         .map(|i| {
-            let bucket = (i % 10) as u32;
+            let bucket = i % 10;
             if bucket < 5 {
                 0
             } else {
                 let shift = bucket - 4;
-                (1u32 << shift) + (((i / 10) as u32) & ((1u32 << shift) - 1))
+                (1u32 << shift) + ((i / 10) & ((1u32 << shift) - 1))
             }
         })
         .collect();
@@ -107,10 +109,10 @@ fn stratum_with_37_runs_does_not_collapse_rotation() {
     let n = 75_776usize;
     let stratum = 37 * 16;
     let mask = Mask::from_iter((0..n).map(|i| i % stratum >= 16));
-    let floats: Vec<f64> = (0..n).map(|i| (i % 17) as f64).collect();
+    let floats: Vec<f64> = (0..17).cycle().take(n).map(f64::from).collect();
     assert!(estimate_learned_f64_bpv(&floats, &mask).is_some());
 
-    let ints = PrimitiveArray::from_iter((0..n).map(|i| (i % 17) as i32));
+    let ints = PrimitiveArray::from_iter((0..17i32).cycle().take(n));
     assert!(estimate_int_binned_bpv(ints.as_view(), &mask).is_some());
 }
 

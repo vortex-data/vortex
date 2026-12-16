@@ -239,7 +239,8 @@ fn test_binned_i64_u64_compare_take_filter() -> VortexResult<()> {
     }
 
     // Sparse Take (1%) with unsorted + duplicate indices
-    let take_idx: Vec<u32> = (0..200).map(|i| ((i * 97) % n) as u32).collect();
+    let rows = u32::try_from(n)?;
+    let take_idx: Vec<u32> = (0..200).map(|i| (i * 97) % rows).collect();
     let take_arr = PrimitiveArray::new(Buffer::from(take_idx), Validity::NonNullable).into_array();
     let actual_take = enc_i64.as_array().take(take_arr.clone())?;
     let expected_take = prim_i64.as_array().take(take_arr)?;

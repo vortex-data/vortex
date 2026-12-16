@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
-
 use binned::BinStats;
 use binned::BinnedIntStrategy;
 use binned::f32_to_ordered_quant;
@@ -16,6 +10,7 @@ use vortex_mask::Mask;
 use vortex_pivco::ByteOptions;
 
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
+use crate::compress::common_trailing_zeros;
 use crate::compress::sample_values;
 
 // Repeated floating-point values can save a full mantissa per occurrence.
@@ -70,11 +65,7 @@ pub fn estimate_learned_f64_bpv(vals: &[f64], mask: &Mask) -> Option<f64> {
         return None;
     }
     let values = sample_values(vals, mask, FLOAT_SAMPLE_TARGET);
-    let tz = values
-        .clone()
-        .map(|x| x.to_bits().trailing_zeros())
-        .min()?
-        .min(52) as u8;
+    let tz = common_trailing_zeros(values.clone().map(f64::to_bits), binned::MAX_TZ_F64);
     let mut sample: Vec<_> = values
         .map(|x| f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz)))
         .collect();
@@ -88,11 +79,10 @@ pub fn estimate_learned_f32_bpv(vals: &[f32], mask: &Mask) -> Option<f64> {
         return None;
     }
     let values = sample_values(vals, mask, FLOAT_SAMPLE_TARGET);
-    let tz = values
-        .clone()
-        .map(|x| x.to_bits().trailing_zeros())
-        .min()?
-        .min(23) as u8;
+    let tz = common_trailing_zeros(
+        values.clone().map(|x| u64::from(x.to_bits())),
+        binned::MAX_TZ_F32,
+    );
     let mut sample: Vec<_> = values
         .map(|x| f32_to_ordered_quant(x, tz, u32::MAX >> tz, 1 << (31 - tz)))
         .collect();
@@ -125,15 +115,13 @@ pub fn estimate_int_binned_bpv(
     if !ptype.is_int() {
         return None;
     }
-    // Bias signed values into their natural sort order. Subtract the same
-    // bias to recover non-negative inputs for the implicit Pow2 histogram.
-    let bias = if ptype.is_signed_int() {
-        1u64 << (ptype.bit_width() - 1)
-    } else {
-        0
-    };
-    let mut sample_ordered = vortex_array::match_each_integer_ptype!(ptype, |I| {
-        sample_integers(prim.as_slice::<I>(), mask, bias)
+    // Distance from the type minimum preserves order, including at i64::MIN.
+    // Subtract the ordered zero to recover nonnegative values for Pow2.
+    let (mut sample_ordered, bias) = vortex_array::match_each_integer_ptype!(ptype, |I| {
+        let sample: Vec<_> = sample_values(prim.as_slice::<I>(), mask, INTEGER_SAMPLE_TARGET)
+            .map(|x| u64::from(x.abs_diff(I::MIN)))
+            .collect();
+        (sample, u64::from(I::MIN.abs_diff(0)))
     });
     if sample_ordered.is_empty() {
         return None;
@@ -185,12 +173,6 @@ pub fn estimate_int_binned_bpv(
         bpv,
         dict_bpv: dict_bpv(distinct),
     })
-}
-
-fn sample_integers<T: Copy + Into<i128>>(values: &[T], mask: &Mask, bias: u64) -> Vec<u64> {
-    sample_values(values, mask, INTEGER_SAMPLE_TARGET)
-        .map(|x| (x.into() + i128::from(bias)) as u64)
-        .collect()
 }
 
 #[cfg(test)]
