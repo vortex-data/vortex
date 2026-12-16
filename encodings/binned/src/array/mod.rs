@@ -31,6 +31,7 @@ use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityVTable;
 use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
+use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -518,7 +519,15 @@ impl BinnedData {
         let first = start / self.block_size;
         let end = (self.offset + range.end).div_ceil(self.block_size);
         if self.max_ebits() > 0 {
-            data.raw_lane_offsets = self.raw_lane_offsets.slice(first * 16..end * 16 + 4);
+            let range = first * 16..end * 16 + 4;
+            // The next block begins 16 bytes later, even in a more strongly aligned buffer.
+            data.raw_lane_offsets = match self.raw_lane_offsets.as_host_opt() {
+                Some(host) => {
+                    let alignment = host.alignment().min(Alignment::new(16));
+                    BufferHandle::new_host(host.slice_with_alignment(range, alignment))
+                }
+                None => self.raw_lane_offsets.slice(range),
+            };
         }
         data.offset = start % self.block_size;
         let ids = first * self.block_size..end.saturating_mul(self.block_size).min(ids_len);
