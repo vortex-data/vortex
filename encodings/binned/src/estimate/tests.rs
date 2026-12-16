@@ -115,6 +115,37 @@ fn stratum_with_37_runs_does_not_collapse_rotation() {
 }
 
 #[test]
+fn repeated_prices_keep_zero_width_bins_in_float_estimates() -> VortexResult<()> {
+    // More prices than the old quantile budget, but each fits in its own bin.
+    // Missing a price puts it in a gap spanning most of the mantissa.
+    let mut ctx = test_session().create_execution_ctx();
+    for n in [8192, 32_768] {
+        let cents = (0..96u16).map(|i| 100 + i * 37 % 96).cycle().take(n);
+        let prices: Vec<_> = cents.clone().map(|v| f64::from(v) / 100.0).collect();
+        let mask = Mask::new_true(n);
+        let estimate = estimate_learned_f64_bpv(&prices, &mask).expect("valid prices");
+        let input = PrimitiveArray::from_iter(prices.iter().copied());
+        let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+        let actual = (encoded.as_array().nbytes() * 8) as f64 / n as f64;
+        assert!(
+            (estimate - actual).abs() < 1.0,
+            "estimated {estimate} vs {actual}"
+        );
+
+        let prices: Vec<_> = cents.map(|v| f32::from(v) / 100.0).collect();
+        let estimate = estimate_learned_f32_bpv(&prices, &mask).expect("valid prices");
+        let input = PrimitiveArray::from_iter(prices);
+        let encoded = Binned::encode(input.as_view(), &mut ctx)?;
+        let actual = (encoded.as_array().nbytes() * 8) as f64 / n as f64;
+        assert!(
+            (estimate - actual).abs() < 1.0,
+            "estimated {estimate} vs {actual}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires the pinned January 2024 NYC taxi inputs"]
 fn report_taxi_estimator_error() -> VortexResult<()> {
     let dir = std::path::PathBuf::from(std::env::var_os("TAXI_DIR").expect("test inputs"));
