@@ -73,6 +73,7 @@ impl Default for CompressionSession {
             &integer::SequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
+            &integer::AffineScheme,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
             &integer::PivcoScheme,
             #[cfg(feature = "pco")]

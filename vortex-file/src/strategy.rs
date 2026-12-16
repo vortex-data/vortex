@@ -10,6 +10,7 @@ use std::sync::Arc;
 use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
+use vortex_btrblocks::schemes::integer::AffineScheme;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
@@ -42,8 +43,7 @@ const ONE_MEG: u64 = 1 << 20;
 /// How the compressor was configured on [`WriteStrategyBuilder`].
 enum CompressorConfig {
     /// A [`BtrBlocksCompressorBuilder`] that [`WriteStrategyBuilder::build`] will finalize.
-    /// `IntDictScheme` is automatically excluded when compressing dictionary codes to prevent
-    /// recursive dictionary encoding.
+    /// Dictionary codes use a restricted set of schemes, as in the dictionary probe.
     BtrBlocks(BtrBlocksCompressorBuilder),
     /// An opaque compressor used as-is for both data and stats compression.
     Opaque(Arc<dyn CompressorPlugin>),
@@ -61,18 +61,17 @@ struct Compressors {
 impl CompressorConfig {
     /// Splits the configured compressor into the codes and full compressors.
     ///
-    /// The codes compressor excludes `IntDictScheme` because `DictStrategy` already
-    /// dictionary-encoded the column, and dictionary-encoding its integer codes again would be
-    /// redundant. The full compressor keeps every scheme, so chunks that `DictStrategy` rejects can
-    /// still use integer dictionaries, e.g. for a decimal's most significant part. An opaque
-    /// compressor is used as-is for both.
+    /// The codes compressor excludes `IntDictScheme` to prevent recursive dictionary encoding.
+    /// It also excludes `AffineScheme`, matching the dictionary probe's ancestor exclusions.
+    /// The layout writes codes separately, so the compressor cannot see the dictionary ancestor
+    /// that the probe used to estimate their size. An opaque compressor is used as-is for both.
     fn into_compressors(self) -> Compressors {
         match self {
             CompressorConfig::BtrBlocks(builder) => Compressors {
                 codes: Arc::new(
                     builder
                         .clone()
-                        .exclude_schemes([IntDictScheme.id()])
+                        .exclude_schemes([IntDictScheme.id(), AffineScheme.id()])
                         .build(),
                 ),
                 full: Arc::new(builder.build()),

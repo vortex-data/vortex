@@ -214,13 +214,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_180 } else { 70_116 }
+    if cfg!(feature = "zstd") { 53_332 } else { 53_268 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_276
+        53_084
     )
 )]
 #[tokio::test]
@@ -2315,12 +2315,9 @@ async fn test_into_tokio_array_stream() -> VortexResult<()> {
 
 #[tokio::test]
 async fn test_array_stream_no_double_dict_encode() -> VortexResult<()> {
-    let num_vals = 2048;
-    // Alternating and far apart, so neither runs nor bit widths pack them tighter than a
-    // dictionary.
-    let array =
-        PrimitiveArray::from_iter((0..num_vals).map(|i| [1_000_000_000i64, 2_000_000_000][i % 2]))
-            .into_array();
+    // Wide, coprime gaps keep both bit packing and Affine from matching the dictionary.
+    let values = [1_000_000_000i64, 2_000_000_000, 1_333_333_333];
+    let array = PrimitiveArray::from_iter(values.into_iter().cycle().take(2048)).into_array();
     let mut buf = Vec::new();
     SESSION
         .write_options()
