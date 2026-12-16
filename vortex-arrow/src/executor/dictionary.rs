@@ -14,6 +14,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
@@ -22,9 +23,12 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::masked::MaskedArrayExt;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
@@ -32,8 +36,10 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::matcher::Matcher;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskExpr;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferMut;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
@@ -48,15 +54,34 @@ use crate::ExecuteArrowExt;
 use crate::executor::primitive::canonical_primitive_to_arrow;
 
 /// Matches the encodings [`to_arrow_dictionary`] joins into an Arrow dictionary without decoding:
-/// dictionaries, constants, and chunks of them.
+/// dictionaries, constants, masked constants, and chunks of them.
 struct ArrowDictExportable;
 
 impl Matcher for ArrowDictExportable {
     type Match<'a> = &'a ArrayRef;
 
     fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
-        (array.is::<Dict>() || array.is::<Constant>() || array.is::<Chunked>()).then_some(array)
+        (array.is::<Dict>()
+            || array.is::<Constant>()
+            || array.is::<Chunked>()
+            || masked_constant(array).is_some())
+        .then_some(array)
     }
+}
+
+fn masked_constant(array: &ArrayRef) -> Option<(ArrayView<'_, Constant>, Validity)> {
+    if !array.is::<Masked>() && !ExactScalarFn::<MaskExpr>::matches(array) {
+        return None;
+    }
+    let constant = array.nth_child(0)?.as_opt::<Constant>()?;
+    let validity = if constant.scalar().is_null() {
+        Validity::AllInvalid
+    } else if let Some(masked) = array.as_opt::<Masked>() {
+        masked.masked_validity()
+    } else {
+        Validity::Array(array.nth_child(1)?.clone())
+    };
+    Some((constant, validity))
 }
 
 pub(super) fn to_arrow_dictionary(
@@ -131,6 +156,15 @@ where
             pending[start..].reverse();
             continue;
         }
+        let leaf = if let Some((constant, validity)) = masked_constant(&leaf) {
+            DictArray::try_new(
+                PrimitiveArray::new(Buffer::<K::Native>::zeroed(leaf.len()), validity).into_array(),
+                ConstantArray::new(constant.scalar().clone(), 1).into_array(),
+            )?
+            .into_array()
+        } else {
+            leaf
+        };
         let leaf_values = if let Some(dict) = leaf.as_opt::<Dict>() {
             Some(dict.values().len())
         } else {
