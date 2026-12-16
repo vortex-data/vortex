@@ -12447,6 +12447,9 @@ dependencies = [
 name = "vortex-sparse"
 version = "0.1.0"
 dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-cast 60.2.0",
+ "arrow-schema 60.2.0",
  "codspeed-divan-compat",
  "itertools 0.14.0",
  "mimalloc",
