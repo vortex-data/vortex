@@ -285,6 +285,17 @@ impl VortexWriteOptions {
         validate_metadata_segments(&self.metadata)
     }
 
+    /// Check that any configured [`FieldIds`] match `dtype`'s slot count.
+    ///
+    /// [`Self::write`] performs the same check before writing any bytes, but callers that create
+    /// or truncate the sink first can use this to reject mismatched field IDs early.
+    pub fn validate_field_ids(&self, dtype: &DType) -> VortexResult<()> {
+        if let Some(field_ids) = &self.field_ids {
+            field_ids.validate_for_dtype(dtype)?;
+        }
+        Ok(())
+    }
+
     /// Check that the enabled editions permit every edition-gated dtype nested in `dtype`.
     ///
     /// [`Self::write`] performs the same check before it writes any bytes, but callers that open or

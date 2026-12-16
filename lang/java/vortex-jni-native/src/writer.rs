@@ -50,6 +50,7 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::file::DeferredMetadata;
+use vortex::file::FieldIds;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
@@ -323,13 +324,17 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
         let properties: HashMap<String, String> = extract_properties(env, &options)?;
         let metadata = extract_metadata(env, &metadata)?;
         let resolved = resolve_store(&file_path, &properties)?;
-        let write_options =
+        let mut write_options =
             session_write_options(session, compact).with_metadata_segments(metadata);
+        if let Some(field_ids) = FieldIds::from_arrow_schema(arrow_schema.as_ref())? {
+            write_options = write_options.with_field_ids(field_ids);
+        }
         // The same checks run inside `write`, but only once the write task is under way, where
         // they would surface as an opaque send failure on the first batch. Creating the file
         // also truncates any existing one, so reject the schema before opening it.
         write_options.validate_metadata()?;
         write_options.validate_dtype(&write_schema)?;
+        write_options.validate_field_ids(&write_schema)?;
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {
@@ -392,11 +397,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
         let metadata = extract_metadata(env, &metadata)?;
         let vm = env.get_java_vm()?;
         let writable = Arc::new(env.new_global_ref(&writable)?);
-        let write_options =
+        let mut write_options =
             session_write_options(session, compact).with_metadata_segments(metadata);
+        if let Some(field_ids) = FieldIds::from_arrow_schema(arrow_schema.as_ref())? {
+            write_options = write_options.with_field_ids(field_ids);
+        }
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
         write_options.validate_dtype(&write_schema)?;
+        write_options.validate_field_ids(&write_schema)?;
 
         let writer = NativeWriter::start(
             session,

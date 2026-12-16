@@ -68,6 +68,44 @@ the intervening file contents.
 :end-before: [postscript]
 :::
 
+### Reserved Metadata: Field IDs (`vortex:field_ids`)
+
+Table formats such as Apache Iceberg and Delta Lake identify columns across schema evolutions
+using stable integer field IDs rather than column names. Vortex standardizes an optional
+postscript metadata segment under the reserved key `vortex:field_ids` so all engines can read and
+write field IDs in one canonical format without modifying `DType` or breaking `DType` DAG
+deduplication.
+
+The `vortex:field_ids` payload assigns an optional little-endian `i32` field ID to each container
+slot of the file's root `DType` in depth-first pre-order:
+
+* `Struct`: for each field `i`, emit one slot for field `i`, then recurse into field `i`'s dtype.
+* `List` / `FixedSizeList`: emit one slot for the element, then recurse into the element dtype.
+* `Map`: emit one slot for the key and recurse into the key dtype, then emit one slot for the
+  value and recurse into the value dtype.
+* `Union`: for each variant `i`, emit one slot for variant `i`, then recurse into variant `i`'s
+  dtype.
+* `Extension`: recurse into its storage dtype (emitting no slot for the extension wrapper itself).
+* Leaf dtypes emit zero slots.
+
+Binary layout (little-endian):
+
+```text
+Offset   Size               Field
+0        1                  version: u8 = 1
+1        1                  flags: u8
+                              bit 0 (0x01): has_validity_bitmap (0 = all slots present)
+                              bits 1..7: reserved (must be 0)
+2        4                  slot_count: u32, must equal the root DType's container slot count
+6        bitmap_len         validity_bitmap: [u8; ceil(slot_count / 8)] iff flags & 0x01 != 0
+                              bit i (LSB-first) is 1 iff slot i has a field ID;
+                              unused trailing padding bits must be 0
+6 + bm   4 * slot_count     ids: [i32; slot_count] (0 when the corresponding validity bit is 0)
+```
+
+All present field IDs must be globally unique within the file. Writers omit the `vortex:field_ids`
+segment when no field IDs are configured, and readers that do not need field IDs ignore it.
+
 ## Data Type
 
 Both viewed arrays and viewed layouts require an external `DType` to instantiate them. This helps us to avoid
