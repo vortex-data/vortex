@@ -3,13 +3,14 @@
 
 //! Export arrays to Arrow run-end encoded types without expanding their logical values.
 //!
-//! Encoding exporters handle RunEnd, Constant, Chunked, Masked and Bool arrays; unsupported
+//! Encoding exporters handle RunEnd, Constant, Chunked, Masked, Dict and Bool arrays; unsupported
 //! inputs fall back to a flat export cast to run-end. Vortex slices retain absolute run ends.
 //! Adjusting before narrowing to Arrow's requested integer width keeps small slices exportable even
 //! when their source indices are large. The values field retains extension metadata so imports
 //! recover the same logical type.
 
 mod chunked;
+mod dict;
 mod masked;
 #[cfg(test)]
 mod runs_tests;
@@ -36,6 +37,7 @@ use vortex_array::arrays::Bool;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -102,6 +104,7 @@ pub(super) fn register_run_end_exporters(session: &ArrowSession) {
     session.register_encoding_exporter(kind, Constant.id(), export_constant);
     session.register_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
     session.register_encoding_exporter(kind, Masked.id(), masked::export_masked);
+    session.register_encoding_exporter(kind, Dict.id(), dict::export_dict);
     session.register_encoding_exporter(kind, Bool.id(), export_bool);
 }
 
