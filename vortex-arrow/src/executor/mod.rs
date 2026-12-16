@@ -25,6 +25,7 @@ mod fixed_size_list;
 mod list;
 mod list_view;
 mod map;
+mod masked_dictionary;
 pub mod null;
 pub mod primitive;
 mod run_end;
@@ -88,6 +89,7 @@ use crate::session::ArrowSessionExt;
 pub(crate) fn register_builtin_encoding_exporters(session: &ArrowSession) {
     run_end::register_run_end_exporters(session);
     dictionary::register_dictionary_exporters(session);
+    masked_dictionary::register_masked_dictionary_exporter(session);
 }
 
 /// Execution of a Vortex array into an Arrow array, for every type that implements [`IntoArray`].
