@@ -28,6 +28,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::optimizer::kernels::ArrayKernelsExt;
 use vortex::array::patches::Patches;
 use vortex::array::validity::Validity;
+use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::encodings::alp::ALP;
 use vortex::encodings::alp::ALPArrayExt;
@@ -87,6 +88,7 @@ use super::ptype_to_tag;
 use super::tag_to_ptype;
 use crate::CudaBufferExt;
 use crate::CudaExecutionCtx;
+use crate::canonical::validity_into_host;
 use crate::executor::CudaDispatchMode;
 use crate::filter::FilterOffsets;
 use crate::kernel::bitpacked_codes_fit_dictionary;
@@ -348,6 +350,8 @@ impl PlanPatches {
 /// pointer to its codes and the offset from its record to the dictionary in the packed plan.
 enum StageOp {
     Ready(ScalarOp),
+    /// The kernel only widens values. Check the input validity before emitting this cast.
+    CheckedCast(ScalarOp, Validity, usize),
     Alp {
         f: f64,
         e: f64,
@@ -383,14 +387,14 @@ impl StageOp {
         size_of::<ScalarOp>()
             + match self {
                 Self::AlpRd { .. } => size_of::<AlpRdDictionary>(),
-                Self::Ready(_) | Self::Alp { .. } | Self::Delta { .. } => 0,
+                Self::Ready(_) | Self::CheckedCast(..) | Self::Alp { .. } | Self::Delta { .. } => 0,
             }
     }
 
     /// Type used to size the stage's shared-memory output before materialization.
     fn output_ptype(&self) -> PTypeTag {
         match self {
-            Self::Ready(op) => op.output_ptype,
+            Self::Ready(op) | Self::CheckedCast(op, ..) => op.output_ptype,
             Self::Alp { output_ptype, .. }
             | Self::AlpRd { output_ptype, .. }
             | Self::Delta { output_ptype, .. } => *output_ptype,
@@ -407,6 +411,12 @@ impl StageOp {
     ) -> VortexResult<()> {
         let op = match self {
             Self::Ready(op) => op,
+            Self::CheckedCast(op, validity, len) => {
+                validity_into_host(validity, ctx.execution_ctx())
+                    .await?
+                    .cast_nullability(Nullability::NonNullable, len, ctx.execution_ctx())?;
+                op
+            }
             Self::Alp {
                 f,
                 e,
@@ -1328,6 +1338,7 @@ impl FusedPlan {
         ))
     }
 
+    /// Widen values in the kernel, validating the cast input if it loses nullability.
     fn walk_cast(
         &mut self,
         array: ArrayRef,
@@ -1335,14 +1346,19 @@ impl FusedPlan {
     ) -> VortexResult<Stage> {
         let cast = array.as_::<ScalarFn>();
         let input = cast.child_at(0);
-        // Selection must precede any cast that could fail on a null row.
-        if self.filter.is_some() && !array.dtype().is_nullable() && !known_non_null(input) {
-            vortex_bail!("Cannot fuse a filter across a cast that requires null validation");
-        }
         let target_ptype = ptype_to_tag(cast.scalar_fn().as_::<Cast>().as_ptype());
-        let pipeline = self.walk(input.clone(), pending_subtrees)?;
-        // LOAD/BITUNPACK directly widen into the output type without an additional cast op.
-        Ok(pipeline.then(ScalarOp::cast(target_ptype)))
+        let op = ScalarOp::cast(target_ptype);
+        let op = if input.dtype().is_nullable() && !array.dtype().is_nullable() {
+            let validity = input.validity()?;
+            // Selection must precede any cast that could fail on a null row.
+            if self.filter.is_some() && !validity.definitely_no_nulls() {
+                vortex_bail!("Cannot fuse a filter across a cast that requires null validation");
+            }
+            StageOp::CheckedCast(op, validity, input.len())
+        } else {
+            StageOp::Ready(op)
+        };
+        Ok(self.walk(input.clone(), pending_subtrees)?.then(op))
     }
 
     /// Widen → decode the narrower child at the output width, then fix the high bits.
@@ -1453,7 +1469,6 @@ mod tests {
     use vortex::buffer::ByteBuffer;
     use vortex::buffer::buffer;
     use vortex::dtype::DType;
-    use vortex::dtype::Nullability;
 
     use super::*;
     use crate::dynamic_dispatch::ScalarOp_ScalarOpCode_DICT;
@@ -1524,23 +1539,6 @@ mod tests {
             FusedPlan::smem_stage_bytes(&stage, len, output_elem_bytes),
             expected_bytes
         );
-    }
-
-    /// Keep selection before a potentially fallible cast whether the mask keeps or drops the null.
-    #[rstest]
-    #[case::keep_null([0, 2])]
-    #[case::drop_null([1, 3])]
-    fn test_filter_stays_before_non_nullable_cast(#[case] rows: [usize; 2]) -> VortexResult<()> {
-        let values =
-            PrimitiveArray::from_option_iter([None, Some(1u8), Some(2), Some(3)]).into_array();
-        let target = DType::Primitive(PType::I16, Nullability::NonNullable);
-        let mask = Mask::from_indices(values.len(), rows);
-        let original = values.cast(target.clone())?.filter(mask.clone())?;
-        let optimized = values.filter(mask)?.cast(target)?;
-        let mode = CudaDispatchMode::Auto;
-        let plan = DispatchPlan::new(&optimized, mode)?.prefer_fused_filter(&original, mode)?;
-        assert!(matches!(plan, DispatchPlan::PartiallyFused { .. }));
-        Ok(())
     }
 
     /// Missing patch offsets on dictionary codes must not displace the partially fused plan.

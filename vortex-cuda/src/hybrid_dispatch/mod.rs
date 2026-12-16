@@ -108,6 +108,7 @@ pub(crate) async fn try_gpu_dispatch_optimized(
     }
 }
 
+/// Execute the optimized array with its registered CUDA kernel.
 async fn execute_standalone(
     array: &ArrayRef,
     ctx: &mut CudaExecutionCtx,
@@ -121,6 +122,7 @@ async fn execute_standalone(
         .await
 }
 
+/// Decode unfused subtrees into the input buffers for the remaining fused stages.
 async fn execute_partially_fused(
     array: &ArrayRef,
     plan: FusedPlan,
@@ -154,7 +156,6 @@ mod tests {
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::extension::ExtensionArrayExt;
     use vortex::array::assert_arrays_eq;
-    use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::patches::Patches;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
@@ -174,10 +175,10 @@ mod tests {
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
 
-    use super::DispatchPlan;
     use super::try_gpu_dispatch;
     use crate::CanonicalCudaExt;
     use crate::executor::CudaArrayExt;
+    use crate::executor::tests::counting_ctx;
     use crate::session::CudaSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -333,22 +334,17 @@ mod tests {
     /// Filter(FoR(BP), mask) — compact the selected rows as FoR+BP decodes.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
-        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
-        let data: Vec<u32> = (0..2048).map(|i| i % 128).collect();
+        // A single tile needs no prefix kernel, so only the fused decode should launch.
+        let data: Vec<u32> = (0..1024).map(|i| i % 128).collect();
         let expected = PrimitiveArray::from_iter(data.iter().step_by(2).map(|v| v + 100));
         let mask = Mask::from_iter((0..data.len()).map(|i| i % 2 == 0));
         let filtered = for_bp(data, 100).filter(mask)?;
-        let optimized = filtered.optimize_ctx(ctx.execution_ctx())?;
-        let mode = ctx.dispatch_mode();
-        let plan = DispatchPlan::new(&optimized, mode)?.prefer_fused_filter(&filtered, mode)?;
-        assert!(matches!(plan, DispatchPlan::Fused(_)));
+        let (mut ctx, launches) = counting_ctx(true, expected.len())?;
 
-        let gpu = filtered
-            .execute_cuda(&mut ctx)
-            .await?
-            .into_host(ctx.execution_ctx())
-            .await?
-            .into_array();
+        let gpu = filtered.execute_cuda(&mut ctx).await?;
+        assert_eq!(launches(), 1);
+        assert!(gpu.as_primitive().buffer_handle().is_on_device());
+        let gpu = gpu.into_host(ctx.execution_ctx()).await?.into_array();
         assert_arrays_eq!(gpu, expected, ctx.execution_ctx());
         Ok(())
     }

@@ -507,7 +507,7 @@ impl CudaArrayExt for ArrayRef {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -531,6 +531,7 @@ mod tests {
     use vortex_cuda_driver::sys::CUevent_flags;
 
     use crate::CanonicalCudaExt;
+    use crate::CudaExecutionCtx;
     use crate::CudaKernelEvents;
     use crate::CudaSession;
     use crate::LaunchStrategy;
@@ -539,6 +540,7 @@ mod tests {
     #[derive(Debug)]
     struct CountLaunches {
         record: bool,
+        expected_len: usize,
         calls: AtomicUsize,
     }
 
@@ -548,11 +550,26 @@ mod tests {
         }
 
         fn on_complete(&self, events: &CudaKernelEvents, len: usize) -> VortexResult<()> {
-            assert_eq!(len, 1);
+            assert_eq!(len, self.expected_len);
             events.duration()?;
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    /// Count recorded launches and check that each reports the expected number of rows.
+    pub(crate) fn counting_ctx(
+        record: bool,
+        expected_len: usize,
+    ) -> VortexResult<(CudaExecutionCtx, impl Fn() -> usize)> {
+        let strategy = Arc::new(CountLaunches {
+            record,
+            expected_len,
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+        let ctx = ctx.with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        Ok((ctx, move || strategy.calls.load(Ordering::Relaxed)))
     }
 
     #[rstest]
@@ -563,12 +580,7 @@ mod tests {
         #[case] record: bool,
         #[case] expected_callbacks: usize,
     ) -> VortexResult<()> {
-        let strategy = Arc::new(CountLaunches {
-            record,
-            calls: AtomicUsize::new(0),
-        });
-        let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?
-            .with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        let (mut ctx, launches) = counting_ctx(record, 1)?;
         let mut ran_external = false;
         ctx.launch_external(1, || {
             ran_external = true;
@@ -586,7 +598,7 @@ mod tests {
             .clone_dtoh(&output)
             .map_err(|e| vortex_err!("Failed to read kernel output: {e}"))?;
         assert_eq!(values, [42]);
-        assert_eq!(strategy.calls.load(Ordering::Relaxed), expected_callbacks);
+        assert_eq!(launches(), expected_callbacks);
         Ok(())
     }
 

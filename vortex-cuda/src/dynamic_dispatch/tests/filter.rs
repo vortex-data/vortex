@@ -8,6 +8,8 @@ use vortex::encodings::fastlanes::Delta;
 use vortex::mask::Mask;
 
 use super::*;
+use crate::executor::CudaArrayExt;
+use crate::executor::execute_validity_cuda;
 
 /// Checks the fused result and verifies that `Auto` also fuses compressed inputs.
 async fn assert_fused_filter(
@@ -115,6 +117,36 @@ async fn test_nullable_fused_filter(#[case] compressed: bool) -> VortexResult<()
         .into_array();
     let expected = PrimitiveArray::from_option_iter(values.step_by(2));
     assert_arrays_eq!(gpu, expected, ctx.execution_ctx());
+    Ok(())
+}
+
+/// A non-nullable cast must reject only the nulls that survive filter pushdown.
+#[crate::test]
+async fn test_filter_stays_before_non_nullable_cast() -> VortexResult<()> {
+    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+    // Keep both buffers on the device so CPU fallback cannot mask a dispatch error.
+    let validity = Validity::from_iter([false, true, true, true]);
+    let values = PrimitiveArray::from_buffer_handle(
+        ctx.copy_to_device(&[0u8, 1, 2, 3])?,
+        PType::U8,
+        execute_validity_cuda(validity, 4, &mut ctx).await?,
+    );
+    let cast = values
+        .into_array()
+        .cast(DType::Primitive(PType::I16, Nullability::NonNullable))?;
+
+    let keep_null = cast.filter(Mask::from_indices(cast.len(), [0, 2]))?;
+    let err = keep_null.execute_cuda(&mut ctx).await.unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid values to non-nullable type"),
+        "{message}"
+    );
+
+    let drop_null = cast.filter(Mask::from_indices(cast.len(), [1, 3]))?;
+    let gpu = drop_null.execute_cuda(&mut ctx).await?;
+    let actual = gpu.into_host(ctx.execution_ctx()).await?.into_array();
+    assert_arrays_eq!(actual, buffer![1i16, 3].into_array(), ctx.execution_ctx());
     Ok(())
 }
 
