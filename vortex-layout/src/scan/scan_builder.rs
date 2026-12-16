@@ -396,21 +396,18 @@ impl<A: 'static + Send> ScanBuilder<A> {
         // Compute the row splits of the scan.
         let splits =
             if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref()) {
-                Splits::Ranges(ranges)
+                Splits::ranges(ranges)
             } else if let Some(boundaries) = self.natural_splits {
                 // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(boundaries)
+                Splits::natural(boundaries)
             } else {
                 let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
                 let split_range = self
                     .row_range
                     .clone()
                     .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
+                self.split_by
+                    .prepare_splits(layout_reader.as_ref(), &split_range, &field_mask)?
             };
 
         Ok(RepeatedScan::new(
@@ -490,10 +487,10 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     let builder = builder.take().vortex_expect("polled after completion");
                     let handle = builder.session.handle();
                     // IMPORTANT: Building the stream can synchronously walk the layout and
-                    // register I/O for every split. Keep it with preparation in this CPU
-                    // task: poll_next must only wait for and poll an already-constructed stream.
-                    // This also keeps construction errors on the Preparing -> Error path rather
-                    // than running construction on the caller's executor.
+                    // register I/O for the initial split window. Keep it with preparation in this
+                    // CPU task: poll_next must only wait for and poll an already-constructed
+                    // stream. This also keeps construction errors on the Preparing -> Error path
+                    // rather than running construction on the caller's executor.
                     let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
                     self.state = LazyScanState::Preparing(task);
                 }

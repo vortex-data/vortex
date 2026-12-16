@@ -18,7 +18,6 @@ use futures::ready;
 use futures::stream;
 use futures::stream::BoxStream;
 use itertools::Either;
-use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
 use vortex_array::iter::ArrayIterator;
@@ -46,6 +45,7 @@ use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanRecorder;
 use crate::scan::metrics::ScanUsage;
+use crate::scan::splits::SplitRanges;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
@@ -64,7 +64,7 @@ pub struct RepeatedScan<A> {
     /// Optionally read a subset of the rows in the file.
     row_range: Option<Range<u64>>,
     /// The selection mask to apply to the selected row range.
-    selection: Selection,
+    selection: Arc<Selection>,
     /// The natural splits of the file.
     splits: Splits,
     /// How many splits to make progress on at once.
@@ -175,7 +175,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             filter,
             ordered,
             row_range,
-            selection,
+            selection: Arc::new(selection),
             splits,
             concurrency,
             map_fn,
@@ -200,8 +200,8 @@ impl<A: 'static + Send> RepeatedScan<A> {
         })
     }
 
-    fn split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
-        let selection_range: Option<Range<u64>> = match &self.selection {
+    fn split_ranges(&self, row_range: Option<Range<u64>>) -> SplitRanges {
+        let selection_range: Option<Range<u64>> = match self.selection.as_ref() {
             Selection::IncludeByIndex(buf) if !buf.is_empty() => {
                 Some(buf[0]..buf[buf.len() - 1] + 1)
             }
@@ -213,59 +213,19 @@ impl<A: 'static + Send> RepeatedScan<A> {
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
         let row_range = intersect_ranges(row_range.as_ref(), selection_range);
 
-        match &self.splits {
-            Splits::Natural(vec) => {
-                debug_assert!(vec.is_sorted());
-                let splits_iter = match row_range {
-                    None => Either::Left(vec.iter().copied()),
-                    Some(range) => {
-                        if range.is_empty() {
-                            return Vec::new();
-                        }
-                        let lo = vec.partition_point(|&x| x <= range.start);
-                        let hi = vec.partition_point(|&x| x < range.end);
-                        Either::Right(
-                            iter::once(range.start)
-                                .chain(vec[lo..hi].iter().copied())
-                                .chain(iter::once(range.end)),
-                        )
-                    }
-                };
-
-                splits_iter
-                    .tuple_windows()
-                    .map(|(start, end)| start..end)
-                    .collect()
-            }
-            Splits::Ranges(ranges) => match row_range {
-                None => ranges.to_vec(),
-                Some(range) => {
-                    if range.is_empty() {
-                        return Vec::new();
-                    }
-                    ranges
-                        .iter()
-                        .filter_map(move |r| {
-                            let start = cmp::max(r.start, range.start);
-                            let end = cmp::min(r.end, range.end);
-                            (start < end).then_some(start..end)
-                        })
-                        .collect()
-                }
-            },
-        }
+        self.splits.iter_ranges(row_range)
     }
 
     /// The non-empty row masks of the splits within `row_range`, in split order.
     fn split_masks(&self, row_range: Option<Range<u64>>) -> impl Iterator<Item = RowMask> + '_ {
         self.split_ranges(row_range)
-            .into_iter()
             .filter_map(|range| selected_mask(&self.selection, &range))
     }
 
     /// Execute the scan over `row_range` as a stream of the mapped split arrays.
     ///
-    /// The stream ends after yielding its first error.
+    /// Split tasks are constructed lazily as the stream is polled, so per-split construction
+    /// errors are yielded by the stream. The stream ends after yielding its first error.
     pub fn execute_stream(
         &self,
         row_range: Option<Range<u64>>,
@@ -279,7 +239,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             return Ok(stream::empty().boxed());
         }
         let ctx = self.task_context();
-        let mut ranges = self.split_ranges(row_range).into_iter();
+        let mut ranges = self.split_ranges(row_range);
         let first_mask = ranges
             .by_ref()
             .find_map(|range| selected_mask(&self.selection, &range));
@@ -300,7 +260,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             // map function needs the trimmed arrays, so it runs in a second stage of CPU tasks.
             Some(limit) if ctx.filter.is_some() => {
                 let gate = limit.clone();
-                let selection = self.selection.clone();
+                let selection = Arc::clone(&self.selection);
                 let split_handle = handle.clone();
                 let tasks = stream::iter(
                     iter::once(Either::Left(first_mask)).chain(ranges.map(Either::Right)),
@@ -308,7 +268,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 .take_while(move |_| future::ready(!gate.is_exhausted()))
                 .map(move |split| {
                     let ctx = Arc::clone(&ctx);
-                    let selection = selection.clone();
+                    let selection = Arc::clone(&selection);
                     split_handle.spawn_nested(move |handle| async move {
                         let task = handle
                             .spawn_cpu(move || {
@@ -339,29 +299,77 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 buffer(mapped, ordered, concurrency)
             }
             limit => {
-                // Build eagerly to register I/O up front. Without a filter, selected row counts
-                // are exact, so a limit can also be reserved here in split order.
-                let mut tasks = Vec::new();
-                for row_mask in iter::once(first_mask)
-                    .chain(ranges.filter_map(|range| selected_mask(&self.selection, &range)))
-                {
-                    let row_mask = match &limit {
-                        Some(limit) if limit.is_exhausted() => break,
-                        Some(limit) => RowMask::new(
-                            row_mask.row_range().start,
-                            limit.limit(row_mask.mask().clone()),
-                        ),
-                        None => row_mask,
-                    };
-                    tasks.push(map_split(split_exec(&ctx, row_mask)?, map_fn));
+                // Without a filter, selected row counts are exact, so any limit is reserved
+                // lazily in split order. Pre-build up to one concurrency window of tasks so their
+                // segment reads register up front for coalescing, and build remaining splits
+                // lazily off the poller so huge row counts stay bounded to O(concurrency).
+                let selection = Arc::clone(&self.selection);
+                let mut pending_first = Some(first_mask);
+                let mut masks = iter::from_fn(move || {
+                    loop {
+                        if limit.as_ref().is_some_and(RowLimit::is_exhausted) {
+                            return None;
+                        }
+                        let row_mask = match pending_first.take() {
+                            Some(mask) => mask,
+                            None => {
+                                let range = ranges.next()?;
+                                let Some(mask) = selected_mask(&selection, &range) else {
+                                    continue;
+                                };
+                                mask
+                            }
+                        };
+                        let row_mask = match &limit {
+                            Some(limit) => {
+                                let mask = limit.limit(row_mask.mask().clone());
+                                if mask.all_false() {
+                                    return None;
+                                }
+                                RowMask::new(row_mask.row_range().start, mask)
+                            }
+                            None => row_mask,
+                        };
+                        return Some(row_mask);
+                    }
+                });
+
+                let mut initial_tasks = Vec::with_capacity(concurrency.min(64));
+                let mut construction_failed = false;
+                for row_mask in masks.by_ref().take(concurrency) {
+                    match split_exec(&ctx, row_mask) {
+                        Ok(task) => initial_tasks.push(map_split(task, map_fn)),
+                        Err(err) => {
+                            initial_tasks.push(future::ready(Err(err)).boxed());
+                            construction_failed = true;
+                            break;
+                        }
+                    }
                 }
-                buffer(
-                    stream::iter(tasks).map(move |task| handle.spawn(task)),
-                    ordered,
-                    concurrency,
+
+                let map_fn = Arc::clone(map_fn);
+                let remaining = (!construction_failed)
+                    .then_some(masks)
+                    .into_iter()
+                    .flatten()
+                    .map(Either::Right);
+                let tasks = stream::iter(
+                    initial_tasks.into_iter().map(Either::Left).chain(remaining),
                 )
-                .filter_map(|array| future::ready(array.transpose()))
-                .boxed()
+                .map(move |split| match split {
+                    Either::Left(task) => handle.spawn(task),
+                    Either::Right(row_mask) => {
+                        let ctx = Arc::clone(&ctx);
+                        let map_fn = Arc::clone(&map_fn);
+                        handle.spawn_nested(move |handle| async move {
+                            let task = handle.spawn_cpu(move || split_exec(&ctx, row_mask)).await?;
+                            task.await?.map(|array| map_fn(array)).transpose()
+                        })
+                    }
+                });
+                buffer(tasks, ordered, concurrency)
+                    .filter_map(|array| future::ready(array.transpose()))
+                    .boxed()
             }
         };
 
@@ -503,22 +511,44 @@ fn can_prune_conjuncts(filter: &FilterExpr, reader: &dyn LayoutReader) -> Vortex
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::ops::Range;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::task::Poll;
 
     use futures::FutureExt;
     use futures::StreamExt;
+    use futures::TryStreamExt;
     use futures::stream;
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::MaskFuture;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldMask;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
+    use vortex_expr::BoundExpression;
+    use vortex_io::runtime::tokio::TokioRuntime;
+    use vortex_mask::Mask;
 
     use super::SplitConcurrency;
     use super::limit_rows;
     use super::stop_on_error;
+    use crate::ArrayFuture;
+    use crate::LayoutReader;
+    use crate::RowSplits;
+    use crate::SplitRange;
     use crate::scan::limit::RowLimit;
+    use crate::scan::scan_builder::ScanBuilder;
+    use crate::scan::split_by::SplitBy;
+    use crate::scan::test::session_with_handle;
 
     #[test]
     fn split_cap_handles_oversized_per_worker_concurrency() {
@@ -580,5 +610,184 @@ mod tests {
 
         assert!(matches!(stream.next().now_or_never(), Some(Some(Err(_)))));
         assert!(matches!(stream.next().now_or_never(), Some(None)));
+    }
+
+    struct CountingEmptyStructReader {
+        name: Arc<str>,
+        dtype: DType,
+        row_count: u64,
+        fail_at_start: Option<u64>,
+        projection_calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingEmptyStructReader {
+        fn new(
+            row_count: u64,
+            fail_at_start: Option<u64>,
+            projection_calls: Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                name: Arc::from("counting-empty-struct"),
+                dtype: DType::Struct(StructFields::empty(), Nullability::NonNullable),
+                row_count,
+                fail_at_start,
+                projection_calls,
+            }
+        }
+    }
+
+    impl LayoutReader for CountingEmptyStructReader {
+        fn name(&self) -> &Arc<str> {
+            &self.name
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn dtype(&self) -> &DType {
+            &self.dtype
+        }
+
+        fn row_count(&self) -> u64 {
+            self.row_count
+        }
+
+        fn register_splits(
+            &self,
+            _field_mask: &[FieldMask],
+            split_range: &SplitRange,
+            splits: &mut RowSplits,
+        ) -> VortexResult<()> {
+            splits.push(split_range.root_row_range().end);
+            Ok(())
+        }
+
+        fn pruning_evaluation(
+            &self,
+            _: &Range<u64>,
+            _: &BoundExpression,
+            mask: Mask,
+        ) -> VortexResult<MaskFuture> {
+            Ok(MaskFuture::ready(mask))
+        }
+
+        fn filter_evaluation(
+            &self,
+            _: &Range<u64>,
+            _: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<MaskFuture> {
+            Ok(mask)
+        }
+
+        fn projection_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            _: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<ArrayFuture> {
+            self.projection_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_at_start == Some(row_range.start) {
+                vortex_bail!("split construction failed at {}", row_range.start);
+            }
+            Ok(Box::pin(async move {
+                let mask = mask.await?;
+                Ok(StructArray::try_new_with_dtype(
+                    vec![],
+                    StructFields::empty(),
+                    mask.true_count(),
+                    Validity::NonNullable,
+                )?
+                .into_array())
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn huge_scan_bounds_constructed_split_tasks() -> VortexResult<()> {
+        const HUGE_ROWS: u64 = 850_000_000_000;
+        let session = session_with_handle(TokioRuntime::current());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(CountingEmptyStructReader::new(
+            HUGE_ROWS,
+            None,
+            Arc::clone(&calls),
+        ));
+
+        let batches: Vec<_> = ScanBuilder::new(session.clone(), Arc::clone(&reader) as _)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(2))
+            .prepare()?
+            .execute_stream(None)?
+            .take(3)
+            .try_collect()
+            .await?;
+        assert_eq!(batches.len(), 3);
+        let constructed = calls.load(Ordering::Relaxed);
+        assert!(
+            constructed <= 6,
+            "expected bounded lazy split construction, got {constructed}"
+        );
+
+        calls.store(0, Ordering::Relaxed);
+        let batches: Vec<_> = ScanBuilder::new(session.clone(), Arc::clone(&reader) as _)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(2))
+            .with_limit(250_000)
+            .prepare()?
+            .execute_stream(None)?
+            .try_collect()
+            .await?;
+        let lens: Vec<_> = batches.iter().map(|array| array.len()).collect();
+        assert_eq!(lens, vec![100_000, 100_000, 50_000]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        calls.store(0, Ordering::Relaxed);
+        let batches: Vec<_> = ScanBuilder::new(session, reader)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(2))
+            .with_limit(5)
+            .prepare()?
+            .execute_stream(None)?
+            .try_collect()
+            .await?;
+        let lens: Vec<_> = batches.iter().map(|array| array.len()).collect();
+        assert_eq!(lens, vec![5]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::beyond_initial_window(1)]
+    #[case::within_initial_window(4)]
+    #[tokio::test]
+    async fn split_construction_error_streams_consistently(
+        #[case] max_in_flight: usize,
+    ) -> VortexResult<()> {
+        let session = session_with_handle(TokioRuntime::current());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(CountingEmptyStructReader::new(
+            4,
+            Some(2),
+            Arc::clone(&calls),
+        ));
+
+        let mut stream = ScanBuilder::new(session, reader)
+            .with_split_by(SplitBy::RowCount(1))
+            .with_some_max_splits_in_flight(NonZeroUsize::new(max_in_flight))
+            .prepare()?
+            .execute_stream(None)?;
+
+        assert_eq!(stream.next().await.transpose()?.map(|a| a.len()), Some(1));
+        assert_eq!(stream.next().await.transpose()?.map(|a| a.len()), Some(1));
+        let err = stream
+            .next()
+            .await
+            .expect("expected error on third split")
+            .expect_err("third split should fail");
+        assert!(err.to_string().contains("failed at 2"), "{err}");
+        assert!(stream.next().await.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        Ok(())
     }
 }

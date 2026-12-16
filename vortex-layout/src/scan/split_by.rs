@@ -14,6 +14,7 @@ use crate::LayoutReader;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::scan::IDEAL_SPLIT_SIZE;
+use crate::scan::splits::Splits;
 
 /// The default `max_rows` for [`SplitBy::LayoutSubSplitting`]: chunk-boundary spans wider than
 /// this are sub-divided into multiple row-range splits so that a file with few, large chunks can
@@ -90,22 +91,9 @@ impl SplitBy {
         Ok(match *self {
             SplitBy::Layout => layout_boundaries(layout_reader, row_range, field_mask)?,
             SplitBy::LayoutSubSplitting { max_rows } => {
-                let (boundaries, soft) = register_boundaries(
-                    layout_reader,
-                    row_range,
-                    field_mask,
-                    BoundaryMode::WithSoftMarks,
-                )?
-                .into_sorted_deduped_with_soft();
-                subdivide_large_spans(
-                    merge_small_spans(
-                        boundaries,
-                        &soft,
-                        DEFAULT_MIN_SPLIT_ROWS.min(max_rows),
-                        max_rows,
-                    ),
-                    max_rows,
-                )
+                let merged =
+                    merged_layout_boundaries(layout_reader, row_range, field_mask, max_rows)?;
+                subdivide_large_spans(merged, max_rows)
             }
             SplitBy::RowCount(n) => row_range
                 .clone()
@@ -114,6 +102,53 @@ impl SplitBy {
                 .collect(),
         })
     }
+
+    /// Compute lazy split definitions for the given layout without materializing subdivided spans
+    /// or fixed-step row-count vectors up front.
+    pub(crate) fn prepare_splits(
+        &self,
+        layout_reader: &dyn LayoutReader,
+        row_range: &Range<u64>,
+        field_mask: &[FieldMask],
+    ) -> VortexResult<Splits> {
+        self.validate()?;
+        Ok(match *self {
+            SplitBy::Layout => {
+                Splits::natural(layout_boundaries(layout_reader, row_range, field_mask)?.into())
+            }
+            SplitBy::LayoutSubSplitting { max_rows } => {
+                let merged =
+                    merged_layout_boundaries(layout_reader, row_range, field_mask, max_rows)?;
+                Splits::subdivided(merged.into(), max_rows)
+            }
+            SplitBy::RowCount(n) => {
+                Splits::row_count(row_range.clone(), u64::try_from(n).unwrap_or(u64::MAX))
+            }
+        })
+    }
+}
+
+/// The sorted, deduplicated chunk boundaries with short soft spans merged, ready for either eager
+/// or lazy sub-division at `max_rows`.
+fn merged_layout_boundaries(
+    layout_reader: &dyn LayoutReader,
+    row_range: &Range<u64>,
+    field_mask: &[FieldMask],
+    max_rows: u64,
+) -> VortexResult<Vec<u64>> {
+    let (boundaries, soft) = register_boundaries(
+        layout_reader,
+        row_range,
+        field_mask,
+        BoundaryMode::WithSoftMarks,
+    )?
+    .into_sorted_deduped_with_soft();
+    Ok(merge_small_spans(
+        boundaries,
+        &soft,
+        DEFAULT_MIN_SPLIT_ROWS.min(max_rows),
+        max_rows,
+    ))
 }
 
 /// The sorted, deduplicated chunk boundaries the layout registers within `row_range`, bracketed
@@ -203,6 +238,18 @@ fn merge_small_spans(boundaries: Vec<u64>, soft: &[u64], min_span: u64, max_span
     out
 }
 
+/// Compute the even sub-split step size for a span wider than `max_span`.
+pub(crate) fn sub_split_size(span: u64, max_span: u64) -> u64 {
+    debug_assert!(span > max_span, "span must exceed max_span");
+    debug_assert!(max_span > 0, "max_span must be non-zero");
+    // Number of sub-ranges so that each is <= max_span. `span > max_span` and
+    // `max_span >= 1` guarantee `sub_count >= 2`.
+    let sub_count = span.div_ceil(max_span);
+    // Even sub-range size (rounded up); the last sub-range absorbs any remainder and is
+    // bounded by `hi`. Inserted points `lo + k*sub_size` are strictly in `(lo, hi)`.
+    span.div_ceil(sub_count)
+}
+
 /// Sub-divide any gap between adjacent split boundaries that is wider than `max_span` into evenly
 /// sized row-range sub-splits.
 ///
@@ -232,12 +279,7 @@ fn subdivide_large_spans(boundaries: Vec<u64>, max_span: u64) -> Vec<u64> {
 
         let span = hi - lo;
         if span > max_span {
-            // Number of sub-ranges so that each is <= max_span. `span > max_span` and
-            // `max_span >= 1` guarantee `sub_count >= 2`.
-            let sub_count = span.div_ceil(max_span);
-            // Even sub-range size (rounded up); the last sub-range absorbs any remainder and is
-            // bounded by `hi`. Inserted points `lo + k*sub_size` are strictly in `(lo, hi)`.
-            let sub_size = span.div_ceil(sub_count);
+            let sub_size = sub_split_size(span, max_span);
             let mut point = lo + sub_size;
             while point < hi {
                 out.push(point);
