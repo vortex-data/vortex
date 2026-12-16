@@ -63,9 +63,33 @@ impl ScalarFnProbe<'_, '_> {
             {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
-            inputs.push(ConstantArray::new(value, 1).into_array());
+            inputs.push(value);
         }
 
+        self.execute_row(inputs)
+    }
+
+    /// Execute the function over this row's input values, one per child slot in slot order.
+    ///
+    /// A [`probe_scalar`] implementation calls this once it has read the inputs this row needs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inputs` does not hold exactly one value per child slot.
+    ///
+    /// [`probe_scalar`]: crate::scalar_fn::ScalarFnVTable::probe_scalar
+    pub fn execute_row(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        assert_eq!(
+            inputs.len(),
+            array.child_count(),
+            "{} takes one input per child slot",
+            array.scalar_fn()
+        );
+        let inputs = inputs
+            .into_iter()
+            .map(|value| ConstantArray::new(value, 1).into_array())
+            .collect();
         let args = VecExecutionArgs::new(inputs, 1);
         let result = array.scalar_fn().execute(&args, self.ctx)?;
         match result.execute::<Columnar>(self.ctx)? {

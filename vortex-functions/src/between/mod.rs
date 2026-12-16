@@ -25,6 +25,7 @@ use vortex_array::arrays::Decimal;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DType::Bool;
@@ -415,6 +416,22 @@ impl ScalarFnVTable for Between {
             .map(ScalarFnExecutionResult::done)
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        // A null value makes both comparisons null, so the bounds cannot decide this row. Read
+        // them only when they can, as `short_circuit` does for an all-null array.
+        let value = args.get(0)?;
+        if value.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+        let lower = args.get(1)?;
+        let upper = args.get(2)?;
+        args.execute_row(vec![value, lower, upper])
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         false // NULL AND false = false
     }
@@ -445,6 +462,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::test_harness::to_int_indices;
     use vortex_array::validity::Validity;
@@ -911,6 +929,27 @@ mod tests {
         );
         let proto = expr.serialize_proto()?;
         assert_eq!(Expression::from_proto(&proto, &SESSION)?, expr);
+        Ok(())
+    }
+
+    /// A null value decides the row, so reading a row must not evaluate a bound that fails, just
+    /// as batch execution of an all-null array does not.
+    #[rstest]
+    #[case::null_upper(Scalar::null(DType::Primitive(PType::U8, Nullability::Nullable)))]
+    #[case::valid_upper(Scalar::from(5u8))]
+    fn null_value_skips_failing_bound(#[case] upper: Scalar) -> VortexResult<()> {
+        let ctx = &mut SESSION.create_execution_ctx();
+        let zeros = PrimitiveArray::from_option_iter([Some(0u8), Some(0)]).into_array();
+        let failing_lower = zeros.numeric(zeros.clone(), NumericOperator::Div)?;
+        let array = PrimitiveArray::from_option_iter([None::<u8>, None]).into_array();
+        let upper = ConstantArray::new(upper, 2).into_array();
+        let lazy = Between::try_new(array, failing_lower, upper, NON_STRICT)?.into_array();
+
+        let expected = BoolArray::from_iter([None::<bool>, None]);
+        assert_arrays_eq!(lazy, expected, ctx);
+        for row in 0..lazy.len() {
+            assert!(lazy.execute_scalar(row, ctx)?.is_null());
+        }
         Ok(())
     }
 }
