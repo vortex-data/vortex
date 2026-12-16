@@ -131,7 +131,7 @@ impl VerifiedLayout {
                 self.layout_ctx.clone(),
                 layouts.clone(),
                 allow_unknown,
-                session.clone(),
+                session.downgrade(),
             )
         };
 
@@ -317,6 +317,8 @@ mod tests {
     use std::any::Any;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
@@ -331,6 +333,7 @@ mod tests {
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_session::SessionVar;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
     use vortex_session::registry::ReadContext;
@@ -755,6 +758,81 @@ mod tests {
             assert_eq!(child.row_count(), 131_072);
             assert_eq!(child.segment_ids(), vec![shared_seg]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn viewed_layout_cached_in_session_var_breaks_cycle_and_errors_after_session_drop()
+    -> VortexResult<()> {
+        #[derive(Debug)]
+        struct CachedLayoutVar {
+            _layout: LayoutRef,
+            alive: Arc<AtomicUsize>,
+        }
+
+        impl Drop for CachedLayoutVar {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        impl SessionVar for CachedLayoutVar {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let col_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let struct_dtype = DType::Struct(
+            StructFields::from_iter([("a", col_dtype.clone())]),
+            Nullability::NonNullable,
+        );
+        let array_ctx = ReadContext::new(ArrayContext::empty().to_ids());
+        let child = FlatLayout::new(4, col_dtype, SegmentId::from(0), array_ctx.clone());
+        let root =
+            StructLayout::new(4, struct_dtype.clone(), vec![child.into_layout()]).into_layout();
+
+        let layout_ctx = LayoutContext::empty();
+        let fb = root
+            .flatbuffer_writer(&layout_ctx, &SESSION)
+            .write_flatbuffer_bytes()?;
+
+        let alive = Arc::new(AtomicUsize::new(1));
+        let lazy_layout = {
+            let session = VortexSession::empty().with::<LayoutSession>();
+            let deserialized = layout_from_flatbuffer(
+                fb,
+                &struct_dtype,
+                &ReadContext::new(layout_ctx.to_ids()),
+                &array_ctx,
+                &session,
+            )?;
+            session.register(CachedLayoutVar {
+                _layout: Arc::clone(&deserialized),
+                alive: Arc::clone(&alive),
+            });
+            deserialized
+        };
+
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            0,
+            "session holding a viewed LayoutRef must drop immediately"
+        );
+
+        let Err(err) = lazy_layout.slot(StructLayout::field_slot(0)) else {
+            panic!("materializing a lazy child after session drop must fail");
+        };
+        assert!(
+            err.to_string().starts_with(
+                "Cannot deserialize child layout 'vortex.flat': the VortexSession that parsed this layout has been dropped"
+            ),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

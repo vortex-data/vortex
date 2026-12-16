@@ -35,8 +35,9 @@ use vortex_error::vortex_err;
 use vortex_io::segments::SegmentLocation;
 use vortex_layout::LayoutId;
 use vortex_layout::LayoutRef;
-use vortex_layout::layout_from_flatbuffer_with_options;
+use vortex_layout::VerifiedLayout;
 use vortex_session::VortexSession;
+use vortex_session::WeakVortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::flatbuffers::footer as fb;
@@ -55,10 +56,19 @@ pub(crate) const MAX_METADATA_KEY_BYTES: usize = 64;
 /// User-defined metadata segment locators stored as `(key, locator)` pairs.
 pub(crate) type MetadataSegments = Arc<[(String, SegmentSpec)]>;
 
+/// Verified layout flatbuffer alongside a weak handle to the session that deserialized
+/// [`Footer::root_layout`], enabling [`Footer::rebind_session`] without I/O or re-verification.
+#[derive(Debug, Clone)]
+struct SerializedLayout {
+    verified: VerifiedLayout,
+    session: WeakVortexSession,
+}
+
 /// Captures the layout information of a Vortex file.
 #[derive(Debug, Clone)]
 pub struct Footer {
     root_layout: LayoutRef,
+    serialized_layout: Option<Arc<SerializedLayout>>,
     segments: Arc<[SegmentSpec]>,
     statistics: Option<FileStatistics>,
     metadata: Arc<[(String, SegmentSpec)]>,
@@ -86,6 +96,7 @@ impl Footer {
     ) -> Self {
         Self {
             root_layout,
+            serialized_layout: None,
             segments_with_metadata: Arc::clone(&segments),
             segments_end: segments_end(&segments),
             segments,
@@ -137,10 +148,9 @@ impl Footer {
             .collect();
         let array_read_ctx = ReadContext::new(array_ids);
 
-        let root_layout = layout_from_flatbuffer_with_options(
-            layout_bytes,
+        let verified_layout = VerifiedLayout::try_new(layout_bytes, layout_read_ctx)?;
+        let root_layout = verified_layout.deserialize(
             &dtype,
-            &layout_read_ctx,
             &array_read_ctx,
             session,
             session.allows_unknown(),
@@ -162,6 +172,10 @@ impl Footer {
 
         Ok(Self {
             root_layout,
+            serialized_layout: Some(Arc::new(SerializedLayout {
+                verified: verified_layout,
+                session: session.downgrade(),
+            })),
             segments_end: segments_end(&segments_with_metadata),
             segments_with_metadata,
             segments,
@@ -170,6 +184,33 @@ impl Footer {
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
         })
+    }
+
+    /// Returns a footer whose lazy root layout is bound to `session`.
+    ///
+    /// When the footer is already bound to `session` (or holds an in-memory layout), this clones
+    /// cheaply and retains any cached child layouts. Otherwise, the root layout is re-deserialized
+    /// from the verified flatbuffer under `session` without I/O or re-verification.
+    pub(crate) fn rebind_session(&self, session: &VortexSession) -> VortexResult<Self> {
+        let Some(serialized) = &self.serialized_layout else {
+            return Ok(self.clone());
+        };
+        if serialized.session.ptr_eq(session) {
+            return Ok(self.clone());
+        }
+        let root_layout = serialized.verified.deserialize(
+            self.root_layout.dtype(),
+            &self.array_read_ctx,
+            session,
+            session.allows_unknown(),
+        )?;
+        let mut rebound = self.clone();
+        rebound.root_layout = root_layout;
+        rebound.serialized_layout = Some(Arc::new(SerializedLayout {
+            verified: serialized.verified.clone(),
+            session: session.downgrade(),
+        }));
+        Ok(rebound)
     }
 
     /// Returns the root [`LayoutRef`] of the file.

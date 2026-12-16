@@ -1006,10 +1006,21 @@ mod tests {
         }
     }
 
-    fn export_partition_with_tracked_session()
-    -> (FFI_ArrowArrayStream, Arc<AtomicUsize>, NamedTempFile) {
+    fn export_partition_with_tracked_session() -> (
+        FFI_ArrowArrayStream,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        NamedTempFile,
+    ) {
         unsafe {
-            let source_session = vx_session_new();
+            let source_alive = Arc::new(AtomicUsize::new(1));
+            let source_alive_ref = Arc::clone(&source_alive);
+            let source_session = vx_session_new_with(|session| {
+                drop(session.get_or_insert_with(|| {
+                    SessionLifetimeGuard(Arc::new(DropCounter(source_alive_ref)))
+                }));
+                session
+            });
             let (sample, _) = write_sample(source_session);
             let path = vx_view::from_str(sample.path().to_str().unwrap());
             let ds_options = vx_data_source_options {
@@ -1028,17 +1039,16 @@ mod tests {
             assert_no_error(error);
             assert!(!partition.is_null());
 
-            // Attach the lifetime guard to a separate session used only for Arrow export, so
-            // freeing it leaves the exported stream as the sole owner.
-            let alive = Arc::new(AtomicUsize::new(1));
-            let alive_ref = Arc::clone(&alive);
-            let export_session =
-                vx_session_new_with(|session| {
-                    drop(session.get_or_insert_with(|| {
-                        SessionLifetimeGuard(Arc::new(DropCounter(alive_ref)))
-                    }));
-                    session
-                });
+            // Attach a separate guard to the export session too, proving the exported stream
+            // retains its own export session handle and releases both sessions on disposal.
+            let export_alive = Arc::new(AtomicUsize::new(1));
+            let export_alive_ref = Arc::clone(&export_alive);
+            let export_session = vx_session_new_with(|session| {
+                drop(session.get_or_insert_with(|| {
+                    SessionLifetimeGuard(Arc::new(DropCounter(export_alive_ref)))
+                }));
+                session
+            });
 
             let mut stream = FFI_ArrowArrayStream::empty();
             let rc =
@@ -1051,22 +1061,32 @@ mod tests {
             vx_data_source_free(ds);
             vx_session_free(source_session);
 
-            (stream, alive, sample)
+            (stream, source_alive, export_alive, sample)
         }
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_partition_scan_arrow_retains_session_until_early_disposal() {
-        let (stream, alive, _sample) = export_partition_with_tracked_session();
+        let (stream, source_alive, export_alive, _sample) = export_partition_with_tracked_session();
         assert_eq!(
-            alive.load(Ordering::SeqCst),
+            source_alive.load(Ordering::SeqCst),
+            1,
+            "exported Arrow stream must keep the source session alive before any poll"
+        );
+        assert_eq!(
+            export_alive.load(Ordering::SeqCst),
             1,
             "exported Arrow stream must own a session handle before any poll"
         );
         drop(stream);
         assert_eq!(
-            alive.load(Ordering::SeqCst),
+            source_alive.load(Ordering::SeqCst),
+            0,
+            "disposing the exported Arrow stream must release the source session without leaking"
+        );
+        assert_eq!(
+            export_alive.load(Ordering::SeqCst),
             0,
             "disposing the exported Arrow stream must release its session handle"
         );

@@ -9,6 +9,7 @@ use std::fmt::Formatter;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use arc_swap::ArcSwap;
 use arc_swap::Guard;
@@ -81,6 +82,13 @@ impl<K, V, S> ArcSwapMap<K, V, S> {
     /// rather than be stored in a long-lived data structure.
     pub(crate) fn load(&self) -> Guard<Arc<HashMap<K, V, S>>> {
         self.inner.load()
+    }
+
+    /// Return a non-owning weak handle to the shared map cell.
+    pub(crate) fn downgrade(&self) -> WeakArcSwapMap<K, V, S> {
+        WeakArcSwapMap {
+            inner: Arc::downgrade(&self.inner),
+        }
     }
 
     /// Replace the map with the result of applying `f` to a private copy.
@@ -197,6 +205,36 @@ impl<K: Eq + Hash + Clone, T: Clone, S: BuildHasher + Clone> ArcSwapMap<K, Arc<[
     /// absent.
     pub fn push(&self, key: K, value: T) {
         self.extend(key, &[value]);
+    }
+}
+
+/// A non-owning handle to an [`ArcSwapMap`] that upgrades while any strong handle exists.
+pub(crate) struct WeakArcSwapMap<K, V, S = DefaultHashBuilder> {
+    inner: Weak<ArcSwap<HashMap<K, V, S>>>,
+}
+
+impl<K, V, S> Clone for WeakArcSwapMap<K, V, S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Weak::clone(&self.inner),
+        }
+    }
+}
+
+impl<K, V, S> WeakArcSwapMap<K, V, S> {
+    /// Attempt to upgrade this weak handle to a strong [`ArcSwapMap`].
+    pub(crate) fn upgrade(&self) -> Option<ArcSwapMap<K, V, S>> {
+        self.inner.upgrade().map(|inner| ArcSwapMap { inner })
+    }
+
+    /// Return the number of strong handles to the underlying map cell.
+    pub(crate) fn strong_count(&self) -> usize {
+        self.inner.strong_count()
+    }
+
+    /// Return whether this weak handle refers to the same map cell as `strong`.
+    pub(crate) fn ptr_eq(&self, strong: &ArcSwapMap<K, V, S>) -> bool {
+        std::ptr::eq(self.inner.as_ptr(), Arc::as_ptr(&strong.inner))
     }
 }
 

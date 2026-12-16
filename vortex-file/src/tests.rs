@@ -162,6 +162,8 @@ use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
+use crate::multi::MultiFileSession;
+use crate::multi::open_cached;
 use crate::v2::ScanDriver;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -4724,5 +4726,101 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+fn fresh_multi_file_session() -> VortexSession {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>()
+        .with::<MultiFileSession>();
+    crate::register_default_encodings(&session);
+    crate::enable_all_registered_array_encodings(&session);
+    session
+}
+
+#[tokio::test]
+async fn test_open_cached_drops_session_without_arc_cycle() -> VortexResult<()> {
+    let expected = StructArray::from_fields(&[
+        ("id", PrimitiveArray::from_iter(0i32..256).into_array()),
+        ("label", VarBinArray::from(vec!["row"; 256]).into_array()),
+    ])?
+    .into_array();
+
+    let weak = {
+        let session = fresh_multi_file_session();
+        let weak = session.downgrade();
+
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut buf, expected.clone().to_array_stream())
+            .await?;
+        let bytes = buf.freeze();
+
+        let file =
+            open_cached(&session, Some("data.vortex"), Arc::new(bytes), None, &|o| o).await?;
+        let actual = file.scan()?.into_array_stream()?.read_all().await?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+        weak
+    };
+
+    assert!(
+        weak.upgrade().is_none(),
+        "VortexSession must drop immediately after its MultiFileSession caches a footer"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_with_footer_rebinds_across_dropped_session() -> VortexResult<()> {
+    let expected = StructArray::from_fields(&[
+        ("id", PrimitiveArray::from_iter(0i32..64).into_array()),
+        ("label", VarBinArray::from(vec!["v"; 64]).into_array()),
+    ])?
+    .into_array();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, expected.clone().to_array_stream())
+        .await?;
+    let bytes = buf.freeze();
+
+    // Open with Session A without materializing lazy child layouts, keep only the Footer, and
+    // drop Session A.
+    let (footer, weak_a) = {
+        let session_a = fresh_multi_file_session();
+        let weak_a = session_a.downgrade();
+        let file = session_a.open_options().open_buffer(bytes.clone())?;
+        (file.footer().clone(), weak_a)
+    };
+    assert!(
+        weak_a.upgrade().is_none(),
+        "Session A must drop while its Footer is still held"
+    );
+
+    // Open & scan with Session B via both `open_buffer` and `open` using the cached Footer.
+    let session_b = fresh_multi_file_session();
+    let from_buf = session_b
+        .open_options()
+        .with_footer(footer.clone())
+        .open_buffer(bytes.clone())?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(from_buf, expected, &mut session_b.create_execution_ctx());
+
+    let from_read = session_b
+        .open_options()
+        .with_footer(footer)
+        .open(Arc::new(bytes))
+        .await?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(from_read, expected, &mut session_b.create_execution_ctx());
     Ok(())
 }

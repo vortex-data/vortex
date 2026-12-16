@@ -48,6 +48,7 @@ use crate::IdHasher;
 use crate::SessionExt;
 use crate::SessionVar;
 use crate::UnknownPluginPolicy;
+use crate::arc_swap_map::WeakArcSwapMap;
 
 /// A [`SessionVar`] that can be stored in a [`VortexSession`].
 ///
@@ -66,6 +67,9 @@ type SessionVars = HashMap<TypeId, Arc<dyn VortexSessionVar>, IdHashBuilder>;
 
 /// The shared, copy-on-write store that publishes [`SessionVars`] snapshots.
 type SharedSessionVars = ArcSwapMap<TypeId, Arc<dyn VortexSessionVar>, IdHashBuilder>;
+
+/// A non-owning handle to a [`SharedSessionVars`] store.
+type WeakSharedSessionVars = WeakArcSwapMap<TypeId, Arc<dyn VortexSessionVar>, IdHashBuilder>;
 
 /// A reference to a session variable of type `V`, returned by [`SessionExt::get`] and
 /// [`SessionExt::get_opt`].
@@ -185,6 +189,40 @@ impl VortexSession {
             allow_unknown: true,
         });
     }
+
+    /// Creates a non-owning [`WeakVortexSession`] handle to this session.
+    pub fn downgrade(&self) -> WeakVortexSession {
+        WeakVortexSession(self.0.downgrade())
+    }
+}
+
+/// A non-owning reference to a [`VortexSession`].
+///
+/// Use [`VortexSession::downgrade`] to hold a reference back to a session from data that may be
+/// cached inside a [`SessionVar`] without creating an [`Arc`] reference cycle.
+#[derive(Clone)]
+pub struct WeakVortexSession(WeakSharedSessionVars);
+
+impl Debug for WeakVortexSession {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakVortexSession")
+            .field("alive", &(self.0.strong_count() > 0))
+            .finish()
+    }
+}
+
+impl WeakVortexSession {
+    /// Attempts to upgrade this handle to a strong [`VortexSession`].
+    ///
+    /// Returns `None` if all strong handles to the session have been dropped.
+    pub fn upgrade(&self) -> Option<VortexSession> {
+        self.0.upgrade().map(VortexSession)
+    }
+
+    /// Returns whether this handle refers to the same session as `session`.
+    pub fn ptr_eq(&self, session: &VortexSession) -> bool {
+        self.0.ptr_eq(&session.0)
+    }
 }
 
 impl SessionExt for VortexSession {
@@ -230,10 +268,14 @@ mod tests {
     use std::any::Any;
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
+    use std::sync::Arc;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::thread;
 
     use super::VortexSession;
+    use super::WeakVortexSession;
     use crate::SessionExt;
     use crate::SessionVar;
 
@@ -506,5 +548,65 @@ mod tests {
             assert_eq!(winner.get::<Counter>().count, expected);
             assert_eq!(session.get::<Counter>().count, expected);
         }
+    }
+
+    #[test]
+    fn weak_session_upgrades_while_alive_and_breaks_session_var_cycles() {
+        #[derive(Debug)]
+        struct DropCounter(Arc<AtomicUsize>);
+
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Debug)]
+        struct SelfRefVar {
+            weak: WeakVortexSession,
+            _drop_counter: DropCounter,
+        }
+
+        impl SessionVar for SelfRefVar {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let alive = Arc::new(AtomicUsize::new(1));
+        let session = VortexSession::empty().with_some(Counter { count: 42 });
+        let weak = session.downgrade();
+        session.register(SelfRefVar {
+            weak: weak.clone(),
+            _drop_counter: DropCounter(Arc::clone(&alive)),
+        });
+
+        // Formatting a session containing a `WeakVortexSession` must not recurse.
+        let debug = format!("{session:?}");
+        assert!(debug.contains("alive: true"), "unexpected debug: {debug}");
+
+        let upgraded = weak.upgrade().expect("session is still alive");
+        assert!(weak.ptr_eq(&session));
+        assert!(weak.ptr_eq(&upgraded));
+        assert!(!weak.ptr_eq(&VortexSession::empty()));
+        assert_eq!(upgraded.get::<Counter>().count, 42);
+        let stored_var = upgraded
+            .get_opt::<SelfRefVar>()
+            .expect("SelfRefVar registered");
+        let re_upgraded = stored_var.weak.upgrade().expect("session is still alive");
+        assert_eq!(re_upgraded.get::<Counter>().count, 42);
+        drop(re_upgraded);
+        drop(stored_var);
+        drop(upgraded);
+        drop(session);
+
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+        assert!(!weak.ptr_eq(&VortexSession::empty()));
+        assert!(format!("{weak:?}").contains("alive: false"));
     }
 }

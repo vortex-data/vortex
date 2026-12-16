@@ -3549,4 +3549,61 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_metadata_cache_survives_dropped_originating_session() -> anyhow::Result<()> {
+        let ctx = TestSessionContext::default();
+        let state = ctx.session.state();
+        let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let path = Path::from("cross_session.vortex");
+        let batch = record_batch!(("a", Int32, vec![Some(10), Some(20), Some(30)]))?;
+        ctx.write_arrow_batch(path.clone(), &batch).await?;
+        let meta = ctx.store.head(&path).await?;
+
+        // Populate `FileMetadataCache` via `infer_schema` (leaving child layouts lazy) using
+        // a temporary `VortexSession`, then drop that session.
+        let first_weak = {
+            let first_session = VortexSession::default();
+            let weak = first_session.downgrade();
+            let inferred = crate::VortexFormat::new(first_session)
+                .infer_schema(&state, &ctx.store, std::slice::from_ref(&meta))
+                .await?;
+            assert_eq!(inferred.field(0).name(), "a");
+            weak
+        };
+        assert!(
+            first_weak.upgrade().is_none(),
+            "originating session must drop even while its footer stays in FileMetadataCache"
+        );
+        let cached_entry = cache
+            .get(&path)
+            .ok_or_else(|| anyhow::anyhow!("expected cached metadata entry"))?;
+
+        // Opening for scan with a new session reuses the cached footer without re-reading it
+        // from storage, rebinding the lazy layout to the new session automatically.
+        let source = VortexSource::new(TableSchema::from(batch.schema()), VortexSession::default())
+            .with_file_metadata_cache(Arc::clone(&cache));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .build();
+        let batches = source
+            .create_file_opener(Arc::clone(&ctx.store), &config, 0)?
+            .open(PartitionedFile::from(meta.clone()))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(concat_batches(&batch.schema(), &batches)?, batch);
+        assert!(total_bytes_read(&source) < meta.size);
+
+        let after_entry = cache
+            .get(&path)
+            .ok_or_else(|| anyhow::anyhow!("expected cached metadata entry after scan"))?;
+        assert!(
+            Arc::ptr_eq(&cached_entry.file_metadata, &after_entry.file_metadata),
+            "scan must reuse the existing cached footer entry across sessions"
+        );
+        Ok(())
+    }
 }

@@ -29,6 +29,7 @@ use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ForeignExtDType;
 use crate::dtype::flatbuffers as fb;
 use crate::dtype::session::DTypeSessionExt;
+use crate::dtype::session::ExtDTypeRegistry;
 use crate::flatbuffers::FlatBuffer;
 use crate::flatbuffers::FlatBufferInterner;
 use crate::flatbuffers::FlatBufferRoot;
@@ -38,23 +39,56 @@ use crate::flatbuffers::dtype as fbd;
 mod verify;
 
 /// A lazily evaluated DType, parsed on access from an underlying flatbuffer.
+///
+/// Captures only the acyclic [`ExtDTypeRegistry`] handle and unknown-extension flag rather than
+/// the full [`VortexSession`], avoiding an [`Arc`] cycle when a `DType` (or `Footer`) is cached
+/// inside a session variable and keeping lazy field parsing valid after the session is dropped.
 #[derive(Debug, Clone)]
 pub(crate) struct ViewedDType {
     /// Underlying flatbuffer
     flatbuffer: FlatBuffer,
     /// Location of the dtype data inside the underlying buffer
     flatbuffer_loc: usize,
-    /// The Vortex session used to resolve extensions
-    session: VortexSession,
+    /// Extension dtype registry shared with the session's [`DTypeSession`].
+    dtypes: ExtDTypeRegistry,
+    /// Whether unknown extension IDs deserialize as foreign placeholders.
+    allow_unknown: bool,
 }
 
 impl ViewedDType {
-    /// Create a [`ViewedDType`] from a buffer and a flatbuffer location
-    fn from_fb_loc(location: usize, buffer: FlatBuffer, session: VortexSession) -> Self {
+    /// Create a [`ViewedDType`] from a buffer, flatbuffer location, and session.
+    #[cfg(test)]
+    fn from_fb_loc(location: usize, buffer: FlatBuffer, session: &VortexSession) -> Self {
+        Self::from_parts(
+            location,
+            buffer,
+            session.dtypes().registry().clone(),
+            session.allows_unknown(),
+        )
+    }
+
+    /// Create a [`ViewedDType`] from pre-extracted session registry state.
+    pub(super) fn from_parts(
+        location: usize,
+        buffer: FlatBuffer,
+        dtypes: ExtDTypeRegistry,
+        allow_unknown: bool,
+    ) -> Self {
         Self {
             flatbuffer: buffer,
             flatbuffer_loc: location,
-            session,
+            dtypes,
+            allow_unknown,
+        }
+    }
+
+    /// Create a child view into the same flatbuffer and extension registry at `location`.
+    fn with_loc(&self, location: usize) -> Self {
+        Self {
+            flatbuffer: self.flatbuffer.clone(),
+            flatbuffer_loc: location,
+            dtypes: self.dtypes.clone(),
+            allow_unknown: self.allow_unknown,
         }
     }
 
@@ -62,20 +96,11 @@ impl ViewedDType {
     fn flatbuffer(&self) -> fbd::DType<'_> {
         unsafe { fbd::DType::follow(self.flatbuffer.as_ref(), self.flatbuffer_loc) }
     }
-
-    /// Returns the underlying shared buffer
-    fn buffer(&self) -> &FlatBuffer {
-        &self.flatbuffer
-    }
 }
 
 impl StructFields {
-    /// Creates a new instance from a flatbuffer-defined object and its underlying buffer.
-    fn from_fb(
-        fb_struct: fbd::Struct_<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
-    ) -> VortexResult<Self> {
+    /// Creates a new instance from a flatbuffer-defined object and its parent view.
+    fn from_fb(fb_struct: fbd::Struct_<'_>, parent: &ViewedDType) -> VortexResult<Self> {
         let names: FieldNames = fb_struct
             .names()
             .ok_or_else(|| vortex_err!("failed to parse struct names from flatbuffer"))?
@@ -86,13 +111,7 @@ impl StructFields {
             .dtypes()
             .ok_or_else(|| vortex_err!("failed to parse struct dtypes from flatbuffer"))?
             .iter()
-            .map(|dt| {
-                FieldDType::from(ViewedDType::from_fb_loc(
-                    dt._tab.loc(),
-                    buffer.clone(),
-                    session.clone(),
-                ))
-            })
+            .map(|dt| FieldDType::from(parent.with_loc(dt._tab.loc())))
             .collect::<Vec<_>>();
 
         if names.len() != dtypes.len() {
@@ -108,12 +127,8 @@ impl StructFields {
 }
 
 impl UnionVariants {
-    /// Creates a new instance from a flatbuffer-defined object and its underlying buffer.
-    fn from_fb(
-        fb_union: fbd::Union<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
-    ) -> VortexResult<Self> {
+    /// Creates a new instance from a flatbuffer-defined object and its parent view.
+    fn from_fb(fb_union: fbd::Union<'_>, parent: &ViewedDType) -> VortexResult<Self> {
         let names = fb_union
             .names()
             .ok_or_else(|| vortex_err!("failed to parse union names from flatbuffer"))?
@@ -124,13 +139,7 @@ impl UnionVariants {
             .dtypes()
             .ok_or_else(|| vortex_err!("failed to parse union dtypes from flatbuffer"))?
             .iter()
-            .map(|dt| {
-                FieldDType::from(ViewedDType::from_fb_loc(
-                    dt._tab.loc(),
-                    buffer.clone(),
-                    session.clone(),
-                ))
-            })
+            .map(|dt| FieldDType::from(parent.with_loc(dt._tab.loc())))
             .collect::<Vec<_>>();
 
         let type_ids: Vec<u8> = fb_union
@@ -145,12 +154,8 @@ impl UnionVariants {
 }
 
 impl MapDType {
-    /// Creates a map dtype from a flatbuffer-defined object and its underlying buffer.
-    fn from_fb(
-        fb_map: fbd::Map<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
-    ) -> VortexResult<Self> {
+    /// Creates a map dtype from a flatbuffer-defined object and its parent view.
+    fn from_fb(fb_map: fbd::Map<'_>, parent: &ViewedDType) -> VortexResult<Self> {
         let key = fb_map
             .key_type()
             .ok_or_else(|| vortex_err!("failed to parse map key type from flatbuffer"))?;
@@ -159,12 +164,8 @@ impl MapDType {
             .ok_or_else(|| vortex_err!("failed to parse map value type from flatbuffer"))?;
 
         MapDType::try_from_fields(
-            FieldDType::from(ViewedDType::from_fb_loc(
-                key._tab.loc(),
-                buffer.clone(),
-                session.clone(),
-            )),
-            FieldDType::from(ViewedDType::from_fb_loc(value._tab.loc(), buffer, session)),
+            FieldDType::from(parent.with_loc(key._tab.loc())),
+            FieldDType::from(parent.with_loc(value._tab.loc())),
             fb_map.keys_sorted(),
         )
     }
@@ -175,11 +176,13 @@ impl DType {
     ///
     /// The whole buffer is verified up front, so lazily parsed fields never fail to parse.
     pub fn from_flatbuffer(buffer: FlatBuffer, session: &VortexSession) -> VortexResult<Self> {
-        verify::verify_dtype(&buffer, session)
+        let dtypes = session.dtypes().registry().clone();
+        let allow_unknown = session.allows_unknown();
+        verify::verify_dtype(&buffer, &dtypes, allow_unknown)
             .map_err(|e| e.with_context("invalid DType flatbuffer"))?;
         // SAFETY: `verify_dtype` ran the flatbuffers verifier on `buffer`.
         let fb_loc = unsafe { root_unchecked::<fbd::DType>(&buffer) }._tab.loc();
-        let view = ViewedDType::from_fb_loc(fb_loc, buffer, session.clone());
+        let view = ViewedDType::from_parts(fb_loc, buffer, dtypes, allow_unknown);
         Self::try_from(view)
     }
 }
@@ -244,11 +247,7 @@ impl TryFrom<ViewedDType> for DType {
                 let list_element = fb_list.element_type().ok_or_else(|| {
                     vortex_err!("failed to parse list element type from flatbuffer")
                 })?;
-                let element_dtype = Self::try_from(ViewedDType::from_fb_loc(
-                    list_element._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                ))?;
+                let element_dtype = Self::try_from(vfdt.with_loc(list_element._tab.loc()))?;
                 Ok(Self::List(
                     Arc::new(element_dtype),
                     fb_list.nullable().into(),
@@ -262,11 +261,7 @@ impl TryFrom<ViewedDType> for DType {
                 let list_element = fb_fixed_size_list.element_type().ok_or_else(|| {
                     vortex_err!("failed to parse list element type from flatbuffer")
                 })?;
-                let element_dtype = Self::try_from(ViewedDType::from_fb_loc(
-                    list_element._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                ))?;
+                let element_dtype = Self::try_from(vfdt.with_loc(list_element._tab.loc()))?;
                 Ok(Self::FixedSizeList(
                     Arc::new(element_dtype),
                     fb_fixed_size_list.size(),
@@ -277,15 +272,14 @@ impl TryFrom<ViewedDType> for DType {
                 let fb_map = fb
                     .type__as_map()
                     .ok_or_else(|| vortex_err!("failed to parse map from flatbuffer"))?;
-                let map = MapDType::from_fb(fb_map, vfdt.buffer().clone(), vfdt.session.clone())?;
+                let map = MapDType::from_fb(fb_map, &vfdt)?;
                 Ok(Self::Map(map, fb_map.nullable().into()))
             }
             fb::Type::Struct_ => {
                 let fb_struct = fb
                     .type__as_struct_()
                     .ok_or_else(|| vortex_err!("failed to parse struct from flatbuffer"))?;
-                let struct_dtype =
-                    StructFields::from_fb(fb_struct, vfdt.buffer().clone(), vfdt.session.clone())?;
+                let struct_dtype = StructFields::from_fb(fb_struct, &vfdt)?;
 
                 Ok(Self::Struct(struct_dtype, fb_struct.nullable().into()))
             }
@@ -293,8 +287,7 @@ impl TryFrom<ViewedDType> for DType {
                 let fb_union = fb
                     .type__as_union()
                     .ok_or_else(|| vortex_err!("failed to parse union from flatbuffer"))?;
-                let variants =
-                    UnionVariants::from_fb(fb_union, vfdt.buffer().clone(), vfdt.session.clone())?;
+                let variants = UnionVariants::from_fb(fb_union, &vfdt)?;
                 Ok(Self::Union(variants, fb_union.nullable().into()))
             }
             fb::Type::Variant => {
@@ -315,11 +308,7 @@ impl TryFrom<ViewedDType> for DType {
                 let storage_dtype = fb_ext.storage_dtype().ok_or_else(|| {
                     vortex_err!("storage_dtype must be present on DType fbs message")
                 })?;
-                let storage_view = ViewedDType::from_fb_loc(
-                    storage_dtype._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                );
+                let storage_view = vfdt.with_loc(storage_dtype._tab.loc());
                 let storage_dtype = DType::try_from(storage_view)
                     .map_err(|e| e.with_context("failed to create DType from fbs message"))?;
 
@@ -329,9 +318,9 @@ impl TryFrom<ViewedDType> for DType {
                         vortex_err!("failed to parse extension metadata from flatbuffer")
                     })?
                     .bytes();
-                let ext_dtype = if let Some(vtable) = vfdt.session.dtypes().registry().get(&id) {
+                let ext_dtype = if let Some(vtable) = vfdt.dtypes.get(&id) {
                     vtable.deserialize(metadata, storage_dtype)?
-                } else if vfdt.session.allows_unknown() {
+                } else if vfdt.allow_unknown {
                     ForeignExtDType::from_parts(id, metadata.to_vec(), storage_dtype)?
                 } else {
                     return Err(vortex_err!("No such DType extension ID: {}", id));
@@ -648,6 +637,11 @@ impl TryFrom<fb::PType> for PType {
 
 #[cfg(test)]
 mod test {
+    use std::any::Any;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use flatbuffers::FlatBufferBuilder;
     use flatbuffers::WIPOffset;
     use flatbuffers::root;
@@ -657,20 +651,31 @@ mod test {
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_session::SessionVar;
+    use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
     use vortex_utils::aliases::hash_set::HashSet;
 
+    use crate::EmptyMetadata;
     use crate::dtype::DType;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
+    use crate::dtype::extension::ExtDType;
+    use crate::dtype::extension::ExtId;
+    use crate::dtype::extension::ExtVTable;
+    use crate::dtype::extension::ForeignExtDType;
     use crate::dtype::flatbuffers as fb;
     use crate::dtype::generate::draw_dtype;
     use crate::dtype::nullability::Nullability;
     use crate::dtype::serde::flatbuffers::ViewedDType;
+    use crate::dtype::session::DTypeSession;
+    use crate::dtype::session::DTypeSessionExt;
     use crate::dtype::test::SESSION;
     use crate::flatbuffers::FlatBuffer;
     use crate::flatbuffers::WriteFlatBuffer;
     use crate::flatbuffers::WriteFlatBufferExt;
+    use crate::scalar::ScalarValue;
 
     fn roundtrip_dtype(dtype: DType) {
         let bytes = dtype.write_flatbuffer_bytes().unwrap();
@@ -678,7 +683,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            &SESSION,
         );
 
         let deserialized = DType::try_from(view).unwrap();
@@ -820,7 +825,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            &SESSION,
         );
 
         let deserialized = DType::try_from(view).unwrap();
@@ -865,7 +870,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            &SESSION,
         );
 
         let viewed = DType::try_from(view).unwrap();
@@ -908,7 +913,7 @@ mod test {
         let buffer = FlatBuffer::align_from(ByteBuffer::from(vec).slice(start..end));
 
         let root_fb = root::<fb::DType>(&buffer).unwrap();
-        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, SESSION.clone());
+        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, &SESSION);
 
         let result = DType::try_from(view);
         assert!(result.is_err());
@@ -964,7 +969,7 @@ mod test {
         let buffer = FlatBuffer::align_from(ByteBuffer::from(vec).slice(start..end));
 
         let root_fb = root::<fb::DType>(&buffer).unwrap();
-        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, SESSION.clone());
+        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, &SESSION);
 
         let result = DType::try_from(view);
         assert!(result.is_err());
@@ -1276,5 +1281,130 @@ mod test {
             err.to_string()
                 .contains("flatbuffer Primitive ptype must be a known PType, got 11")
         }));
+    }
+
+    #[test]
+    fn viewed_dtype_does_not_retain_session_and_parses_after_session_drop() -> VortexResult<()> {
+        #[derive(Debug)]
+        struct CachedDTypeVar {
+            _dtype: DType,
+            alive: Arc<AtomicUsize>,
+        }
+
+        impl Drop for CachedDTypeVar {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        impl SessionVar for CachedDTypeVar {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let expected = DType::Struct(
+            StructFields::from_iter([
+                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("b", DType::Utf8(Nullability::Nullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let bytes = expected.write_flatbuffer_bytes()?;
+
+        let alive = Arc::new(AtomicUsize::new(1));
+        let parsed = {
+            let session = VortexSession::empty().with::<DTypeSession>();
+            let parsed = DType::from_flatbuffer(FlatBuffer::from(bytes), &session)?;
+            // Storing the viewed DType inside a `SessionVar` must not create a reference cycle.
+            session.register(CachedDTypeVar {
+                _dtype: parsed.clone(),
+                alive: Arc::clone(&alive),
+            });
+            parsed
+        };
+
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            0,
+            "session holding a viewed DType must drop immediately"
+        );
+        // Lazy field parsing and equality still succeed after the session has been dropped.
+        assert_eq!(parsed, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn viewed_dtype_observes_post_parse_extension_registration() -> VortexResult<()> {
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+        struct LateExt;
+
+        impl ExtVTable for LateExt {
+            type Metadata = EmptyMetadata;
+            type StoredMetadata = EmptyMetadata;
+            type NativeValue<'a> = &'a ScalarValue;
+
+            fn id(&self) -> ExtId {
+                static ID: CachedId = CachedId::new("vortex.test.late_ext");
+                *ID
+            }
+
+            fn serialize_metadata(&self, _metadata: &Self::Metadata) -> VortexResult<Vec<u8>> {
+                Ok(Vec::new())
+            }
+
+            fn deserialize_metadata(&self, _metadata: &[u8]) -> VortexResult<Self::StoredMetadata> {
+                Ok(EmptyMetadata)
+            }
+
+            fn metadata_from_storage(
+                &self,
+                stored_metadata: Self::StoredMetadata,
+                _storage_dtype: &DType,
+            ) -> VortexResult<Self::Metadata> {
+                Ok(stored_metadata)
+            }
+
+            fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+                DType::Primitive(PType::I32, Nullability::NonNullable)
+            }
+
+            fn unpack_native<'a>(
+                _ext_dtype: &'a ExtDType<Self>,
+                storage_value: &'a ScalarValue,
+            ) -> VortexResult<Self::NativeValue<'a>> {
+                Ok(storage_value)
+            }
+        }
+
+        let ext = ExtDType::<LateExt>::try_new(EmptyMetadata, Nullability::NonNullable)?;
+        let expected = DType::Struct(
+            StructFields::from_iter([("ext", DType::Extension(ext.erased()))]),
+            Nullability::NonNullable,
+        );
+        let bytes = expected.write_flatbuffer_bytes()?;
+
+        // Parse on an empty session with `allow_unknown` before `DTypeSession` is initialized.
+        let session = VortexSession::empty();
+        session.allow_unknown();
+        let parsed = DType::from_flatbuffer(FlatBuffer::from(bytes), &session)?;
+
+        // Register the extension dtype after parsing, before lazy field access.
+        session.dtypes().register(LateExt);
+        let field = parsed
+            .as_struct_fields_opt()
+            .vortex_expect("struct dtype")
+            .field_by_index(0)
+            .vortex_expect("ext field");
+        let DType::Extension(resolved) = field else {
+            panic!("expected extension dtype, got {field:?}");
+        };
+        assert!(!resolved.is::<ForeignExtDType>());
+        assert!(resolved.is::<LateExt>());
+        Ok(())
     }
 }

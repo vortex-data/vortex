@@ -261,7 +261,7 @@ impl VortexOpenOptions {
         let mut opts = self.with_initial_read_size(0);
 
         let footer = match opts.footer.take() {
-            Some(footer) => footer,
+            Some(footer) => footer.rebind_session(&opts.session)?,
             None => block_on(opts.read_footer(&buffer))?.footer,
         };
         footer.validate_file_size(buffer.len() as u64)?;
@@ -299,6 +299,7 @@ impl VortexOpenOptions {
             footer,
             initial_segments,
         } = if let Some(footer) = self.footer {
+            let footer = footer.rebind_session(&self.session)?;
             if let Some(file_size) = self.file_size {
                 footer.validate_file_size(file_size)?;
             }

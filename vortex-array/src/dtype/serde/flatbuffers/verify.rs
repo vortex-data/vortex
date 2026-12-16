@@ -8,7 +8,6 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
-use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use super::ViewedDType;
@@ -18,16 +17,22 @@ use crate::dtype::FieldNames;
 use crate::dtype::PType;
 use crate::dtype::UnionVariants;
 use crate::dtype::flatbuffers as fb;
+use crate::dtype::session::ExtDTypeRegistry;
 use crate::flatbuffers::FlatBuffer;
 use crate::flatbuffers::dtype as fbd;
 
 /// Verifies `buffer` with the `flatbuffers` verifier, then checks that every `DType` table in it
 /// describes a valid [`DType`].
-pub(super) fn verify_dtype(buffer: &FlatBuffer, session: &VortexSession) -> VortexResult<()> {
+pub(super) fn verify_dtype(
+    buffer: &FlatBuffer,
+    dtypes: &ExtDTypeRegistry,
+    allow_unknown: bool,
+) -> VortexResult<()> {
     let root = flatbuffers::root::<fbd::DType>(buffer)?;
     DTypeVerifier {
         buffer,
-        session,
+        dtypes,
+        allow_unknown,
         verified: HashSet::default(),
     }
     .verify(root)
@@ -35,7 +40,8 @@ pub(super) fn verify_dtype(buffer: &FlatBuffer, session: &VortexSession) -> Vort
 
 struct DTypeVerifier<'a> {
     buffer: &'a FlatBuffer,
-    session: &'a VortexSession,
+    dtypes: &'a ExtDTypeRegistry,
+    allow_unknown: bool,
     /// Tables already verified. Equal subtrees are interned, so one table can have many parents.
     verified: HashSet<usize>,
 }
@@ -129,10 +135,11 @@ impl DTypeVerifier<'_> {
     }
 
     fn parse(&self, dtype: fbd::DType<'_>) -> VortexResult<DType> {
-        DType::try_from(ViewedDType::from_fb_loc(
+        DType::try_from(ViewedDType::from_parts(
             dtype._tab.loc(),
             self.buffer.clone(),
-            self.session.clone(),
+            self.dtypes.clone(),
+            self.allow_unknown,
         ))
     }
 }
