@@ -30,6 +30,8 @@ use vortex_session::VortexSession;
 use crate::Sparse;
 use crate::SparseExt;
 
+mod dictionary;
+
 /// Register the Sparse Arrow exporters with `session`.
 pub(crate) fn register_arrow_exporters(session: &VortexSession) {
     session.arrow().register_encoding_exporter(
@@ -37,6 +39,7 @@ pub(crate) fn register_arrow_exporters(session: &VortexSession) {
         Sparse.id(),
         export_sparse_runs,
     );
+    dictionary::register(session);
 }
 
 /// Export a [`Sparse`] array to the run-end `data_type`, with one run per gap between patches
@@ -138,7 +141,7 @@ mod tests {
 
     use crate::Sparse;
 
-    fn session() -> VortexSession {
+    pub(super) fn session() -> VortexSession {
         let session = VortexSession::empty();
         crate::initialize(&session);
         session
@@ -153,7 +156,7 @@ mod tests {
 
     /// A 9-row Utf8 sparse array with patches at 0, 2, 3 and 8 (the one at 2 is null), and its
     /// expected values.
-    fn sparse_utf8(
+    pub(super) fn sparse_utf8(
         fill: Option<&'static str>,
         offset: u64,
         session: &VortexSession,
