@@ -569,8 +569,7 @@ mod tests {
     }
 
     /// The fills the nested fill_null kernels of this crate declare. A fill whose nested
-    /// nullability differs from the input's is not declared: fill_null would return the dtype of
-    /// the fill rather than the declared return dtype.
+    /// nullability differs from the input's is not declared.
     #[rstest]
     #[case::struct_(DType::struct_([("a", i32_dtype())], Nullability::Nullable), None, true)]
     #[case::list(list(i32_dtype(), Nullability::Nullable), None, true)]

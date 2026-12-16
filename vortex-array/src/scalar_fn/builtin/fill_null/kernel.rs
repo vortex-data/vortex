@@ -71,8 +71,8 @@ pub trait FillNullKernel: VTable {
 
 /// Returns whether `fill` is a fill dtype for `input`: the input dtype with any nullability.
 ///
-/// fill_null returns a nullable `input` with the nullability of `fill`, but a fill with other
-/// nested nullabilities would return its own dtype, and no kernel fills a null input.
+/// fill_null returns a nullable `input` with the nullability of `fill`. Kernels declare only fills
+/// that match the input below the top level, and no kernel fills a null input.
 pub fn fill_dtype_matches(input: &DType, fill: &DType) -> bool {
     !matches!(input, DType::Null)
         && (fill.is_nullable() || input.has_non_nullable_form())
@@ -108,32 +108,38 @@ pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Opti
         return Ok(Some(array.clone()));
     }
 
+    // The fill can differ from the input in nested nullability, so cast to the declared dtype
+    // rather than to the fill's.
+    let dtype = FillNullExpr::output_dtype(array.dtype(), fill_value.dtype())?;
+
     // If the array has no nulls, fill_null is a no-op (just cast for nullability).
     if matches!(array.validity()?, Validity::AllValid) {
-        return array.clone().cast(fill_value.dtype().clone()).map(Some);
+        return array.clone().cast(dtype).map(Some);
     }
 
     // If all values are null, replace the entire array with the fill value.
     if array.validity()?.definitely_all_null() {
         return Ok(Some(
-            ConstantArray::new(fill_value.clone(), array.len()).into_array(),
+            ConstantArray::new(fill_value.cast(&dtype)?, array.len()).into_array(),
         ));
     }
 
     Ok(None)
 }
 
-/// Fill null on a [`ConstantArray`] by replacing null scalars with the fill value,
-/// or casting non-null scalars to the fill value's dtype.
+/// Fill null on a [`ConstantArray`] by replacing null scalars with the fill value. The result
+/// has the declared dtype of fill_null: the input's dtype with the fill value's nullability.
 pub(crate) fn fill_null_constant(
     array: ArrayView<Constant>,
     fill_value: &Scalar,
 ) -> VortexResult<ArrayRef> {
+    let dtype = FillNullExpr::output_dtype(array.dtype(), fill_value.dtype())?;
     let scalar = if array.scalar().is_null() {
-        fill_value.clone()
+        fill_value
     } else {
-        array.scalar().cast(fill_value.dtype())?
-    };
+        array.scalar()
+    }
+    .cast(&dtype)?;
     Ok(ConstantArray::new(scalar, array.len()).into_array())
 }
 
