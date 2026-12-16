@@ -2336,6 +2336,144 @@ listbench 0.79). Peak memory does not move with the slot (StatPopGen 8.0-8.1 GB 
 2M-value chunks to a slot. StatPopGen at 16 cores per query: q02 1.04 to 0.83, q05 1.44 to
 0.84, q09 1.06 to 0.87.
 
+## E41: chunks cut finer when pruning leaves few rows (2026-12-16)
+
+A 1% range was one or two chunks, so one or two cores decoded it (E29, E40, and #12435's lead
+in E39). Smaller chunks for every scan cost a tenth on full scans and half-selective filters.
+The planner of a scan's chunks is made after zone pruning and knows the rows it kept, so the
+chunk size can follow them.
+
+First rule: cut what pruning kept into a chunk for each core, down to a floor of 65,536 leaf
+values (`FINE_CHUNK_VALUES`) and 512 rows. `base` is `VORTEX_SCAN_FINE_VALUES=0`. NVMe, ratio to
+V1, minimum (`e41-*`):
+
+| | base | first rule |
+| - | ---- | ---------- |
+| 1% range | 0.86 | **0.63** |
+| everything | 0.97 | 0.98 |
+| filter 1% | 0.69 | 0.74 |
+| filter 50% | 0.85 | **0.92** |
+| PolarSignals | 0.82 | 0.84 |
+| PolarSignals q01, q03 | 1.01, 1.03 | **1.13, 1.29** |
+
+It cut every filtered scan finer, also one whose filter prunes nothing: an engine splits a
+file into a part per core, a part that keeps all its rows has a few chunks, and the rule cut
+them into 32. A part cannot see the other parts. What it can see is the share of its own rows
+that pruning dropped, and a filter that drops most of one part has usually dropped most of the
+others. Second rule (`chunk_rows` in `execution/chunk.rs`): the cores left idle are
+`cores * pruned / rows`, and the kept rows are cut into a chunk for each of those. Nothing
+pruned, nothing changes. NVMe (`e41b-*`):
+
+| | base | second rule |
+| - | ---- | ----------- |
+| 1% range | 0.87 | **0.64** |
+| everything | 0.95 | 0.94 |
+| one row | 0.71 | 0.74 |
+| filter 1% | 0.70 | 0.70 |
+| filter 50% | 0.83 | 0.84 |
+| `LIMIT 10` | 1.15 | 1.16 |
+| PolarSignals | 0.82 | 0.81 |
+| PolarSignals q01, q03 | 0.97, 0.98 | 0.97, 0.98 |
+| StatPopGen | 1.01 | 1.01 |
+
+On S3 (E42, where every V2 configuration has the rule) 1% ranges are 0.64 against 0.73 before.
+`docs` 1% range went from 1.80 to 1.02 and `strings` from 1.25 to 0.69.
+
+`SLOT_VALUES` is 16M from here on (E38b).
+
+## E42: anchors on the grid chunks are cut on (2026-12-16)
+
+E39 showed that where anchors sit matters as much as how far apart they are. The writer cuts
+every column into chunks of a multiple of 8,192 rows, and a column of one width into chunks of
+one power of two of rows: `int64` 131,072, `float32` 262,144, dictionary codes 524,288, short
+strings 65,536, 400-byte strings 8,192 (read from the layouts of the listbench files).
+
+New rule (`Anchors` in the list writer; same wire format, same reader). The element rows are
+laid on a grid of cells, a cell being the power of two of rows whose bytes in the heaviest
+column come nearest 1 MiB. At every grid point two lists are anchored: the first to start at
+or after it, and the list before that one when it holds the point. Then the elements the
+index gives for a run of lists start less than one cell before the run's and end at most one
+cell after, where the greedy rule gave one and two spacings, and when chunks start on grid
+points they are exactly the chunks that hold the run's elements. The second anchor of a pair
+costs two bytes (a list delta of one), and it subsumes the old rule for a list longer than a
+spacing. The heaviest column of struct elements is the heaviest field (the weighting that was
+a no-op in E39).
+
+`g1m` is the grid at 1 MiB, `g1mx` the same without narrowing, `h1m` E39's greedy spacing,
+`g64k` a fixed grid of 65,536 elements. Every V2 configuration has E41's chunk rule and 16M
+slots. NVMe one run (`e42-*`), S3 two runs pooled (`e42-r1-*`, `e42-r2-*`), `rk` one. Ratio to
+V1 with the list layout, minimum.
+
+| NVMe | old | noindex | rk | h1m | g1m | g1mx |
+| ---- | --- | ------- | -- | --- | --- | ---- |
+| PolarSignals | 0.80 | 0.81 | 0.82 | 0.80 | 0.79 | 0.80 |
+| StatPopGen | 0.99 | 0.99 | 0.97 | 1.00 | 0.99 | 0.99 |
+| everything | 0.96 | 0.95 | 1.03 | 1.02 | 0.96 | 0.97 |
+| 1% range | 0.65 | 0.63 | 0.72 | 0.63 | 0.65 | 0.64 |
+| one row | 0.76 | 0.79 | 0.76 | 0.74 | 0.76 | 0.76 |
+| filter 1% | 0.77 | 0.64 | 0.71 | 0.70 | **0.65** | 0.68 |
+| filter 50% | 0.83 | 0.81 | 0.93 | 0.82 | 0.82 | 0.84 |
+| `LIMIT 10` | 1.15 | 1.09 | 1.04 | 1.13 | 1.13 | 1.11 |
+
+| S3 | old | noindex | rk | h1m | g1m | g1mx |
+| -- | --- | ------- | -- | --- | --- | ---- |
+| PolarSignals | 0.80 | 0.84 | 0.85 | 0.80 | 0.79 | 0.79 |
+| StatPopGen | 0.75 | 0.92 | 0.96 | 0.75 | 0.75 | 0.74 |
+| everything | 0.89 | 0.97 | 1.18 | 0.89 | 0.88 | 0.89 |
+| 1% range | 0.65 | 0.85 | 0.92 | 0.64 | 0.64 | 0.63 |
+| one row | 0.73 | 0.98 | 0.98 | 0.71 | 0.70 | 0.70 |
+| filter 1% | 0.82 | 0.72 | 0.96 | 0.75 | **0.69** | 0.70 |
+| filter 50% | 0.88 | 0.91 | 1.21 | 0.87 | 0.87 | 0.86 |
+| `LIMIT 10` | 0.55 | 0.97 | 1.01 | 0.57 | 0.53 | 0.59 |
+
+Single queries (S3, minimum):
+
+| Query | noindex | h1m | g1m | g1mx |
+| ----- | ------- | --- | --- | ---- |
+| `heavy_tail` filter 1% (q203) | 0.46 | 0.68 | **0.47** | 0.46 |
+| `multi_vec` filter 1% (q1003) | 0.39 | 0.43 | **0.32** | 0.36 |
+| `deep` filter 1% (q703) | 0.69 | 0.60 | 0.62 | 0.64 |
+| `docs` filter 1% (q903) | 0.75 | 0.93 | 0.90 | 0.89 |
+| `events` `LIMIT 10` (q809) | 0.98 | 0.67 | 0.77 | **1.12** |
+| `multi_vec` `LIMIT 10` (q1009) | 0.94 | 0.48 | 0.39 | 0.42 |
+
+Layout flatbuffer bytes: no index / old / greedy / grid.
+
+| File | no index | old | h1m | g1m |
+| ---- | -------- | --- | --- | --- |
+| `short` | 246,760 | 263,944 | 281,136 | 291,192 |
+| `fixed_long` | 55,936 | 71,568 | 71,816 | 71,568 |
+| `heavy_tail` | 185,560 | 199,760 | 207,296 | 228,920 |
+| `structs` | 477,992 | 511,136 | 659,592 | 594,936 |
+| `deep` | 71,808 | 98,952 | 108,080 | 104,104 |
+| `events` | 120,080 | 154,248 | 178,024 | 160,248 |
+| PolarSignals | 62.1K | 70,360 | 107,816 | 84,616 |
+| StatPopGen | 1,014K | 1,052,352 | 1,140,928 | 1,097,840 |
+
+- **Reading ahead no longer costs bytes that offsets-first does not read**, where chunks
+  start on grid points: `heavy_tail` q203 0.68 to 0.47 against 0.46 without an index, and the
+  filter 1% shape is ahead of no index on S3 (0.69 against 0.72) and level on NVMe. With this
+  the index is ahead of no index on every shape on S3 and level with it on NVMe.
+- **`docs` q903 still reads more than no index**, and it is not the index. The request trace
+  (`tr-q903-*`) shows no index reading 985 MB of the 1,603 MB file and the grid 1,255 MB, and
+  the 270 MB between them are 274 pieces of one chunk (0.87 MB) each, lying between two
+  chunks that are needed. The filter keeps 0.1% of the rows, about one a chunk, so a third of
+  the chunks hold none. With an index the reads of a scan chunk are requested together and
+  the object store's coalescer, which joins reads less than 1 MiB apart, reads through those
+  gaps: there is no gap of one chunk in the grid's trace. Without an index the same reads are
+  requested as each list's offsets arrive and are not joined: gaps of one chunk are the
+  median. So this is the coalescer doing what it is set to do, on a simulator that charges
+  for the bytes.
+- **Narrowing is still needed where lists are nested and uneven**: `events` `LIMIT 10` 0.77
+  with it, 1.12 without. Its trace: 153 MB a query with narrowing, 198 MB without, 127 MB
+  with no index (32 partitions each read their first rows). The grid is laid on the rows of
+  the list's own elements, and beneath a second list those do not start on the chunks of the
+  column that is cut most. E43 lays the grid on that column's rows.
+- **#12435 is not ahead through newer `develop`**: V1 built from its branch is level with V1
+  here (PolarSignals 0.99, StatPopGen 0.99), so its lead on StatPopGen q07 and q08 on NVMe
+  (0.73 and 0.76 against 0.93 and 0.92) is its own. Both are `SELECT *` of a few rows and take
+  140-190 ms. Not yet explained.
+
 ## Solution space, and where each branch stands (2026-12-15)
 
 Kept up to date so the search is auditable. "Measured" names the experiment.

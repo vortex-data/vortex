@@ -20,9 +20,11 @@ use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListDataParts;
 use vortex_array::arrays::listview::list_from_list_view;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -272,22 +274,23 @@ impl LayoutStrategy for ListLayoutStrategy {
 
 /// The anchors of an element index, recorded as the offsets are written.
 ///
-/// A list is anchored when the elements since the last anchor weigh a spacing of uncompressed
-/// bytes or more. The list before it is anchored too when it alone weighs that much, so that
-/// the lists that end before a heavy list are not read with it. The elements the index gives
-/// for a run of lists then start less than one spacing before the run's elements and end less
-/// than two after them.
+/// The rows of the heaviest column the elements are written as (see [`heaviest_column`]) are
+/// laid on a grid, and at every grid point two lists are anchored: the first whose rows of
+/// that column start at or after it, and the list before that one when it holds the point. So
+/// the elements the index gives for a run of lists lie in the grid cells that hold the run's
+/// rows of the column: they start less than one cell before them and end at most one cell
+/// after.
 ///
-/// The spacing is in bytes and not in elements because a reader pays for bytes: 65,536 elements
-/// are a fraction of a chunk of bits and sixty chunks of kilobyte strings, and the elements of
-/// an outer list are lists themselves. An element weighs the average of its chunk.
+/// A cell is a power of two of rows: the one whose bytes come nearest the bytes a column is
+/// cut into chunks at. A column of values of one width is cut into chunks of that many rows, so
+/// its chunks start on grid points and the index names exactly the chunks that hold a run's
+/// elements, however many lists lie between the run and the column. Lighter columns are cut
+/// into more rows, a multiple of the cell.
 struct Anchors {
-    /// The bytes of elements between anchors. No index is recorded when zero.
+    /// The bytes of the heaviest column in a grid cell. No index is recorded when zero.
     spacing: u64,
     lists: Vec<u64>,
     elements: Vec<u64>,
-    /// The bytes of elements from the last anchor to the end of the chunks seen so far.
-    since: f64,
     /// The offset of list zero.
     first: u64,
 }
@@ -298,54 +301,63 @@ impl Anchors {
             spacing,
             lists: Vec::new(),
             elements: Vec::new(),
-            since: 0.0,
             first: 0,
         }
     }
 
-    /// Records the anchors among the lists from `first_list` on, which start at `offsets` and
-    /// whose elements weigh `element_bytes` each. `before` is the offset of the list before
-    /// them.
-    fn extend(&mut self, first_list: u64, before: u64, offsets: &[u64], element_bytes: f64) {
-        if self.spacing == 0 {
-            return;
+    /// The rows of a grid cell for a column whose rows are `row_bytes` each.
+    fn cell(&self, row_bytes: f64) -> u64 {
+        if self.spacing == 0 || row_bytes <= 0.0 {
+            return 0;
         }
+        let rows = (self.spacing as f64 / row_bytes).max(1.0);
+        1 << (rows.log2().round() as u32).min(62)
+    }
+
+    /// Records the anchors among the lists from `first_list` on, which start at `offsets`.
+    /// `before` is the offset of the list before them. `position` gives the row of the grid's
+    /// column an offset stands at, and a cell of the grid is `cell` of those rows.
+    fn extend(
+        &mut self,
+        first_list: u64,
+        before: u64,
+        offsets: &[u64],
+        cell: u64,
+        position: impl Fn(u64) -> u64,
+    ) {
         let Some(&last) = offsets.last() else {
             return;
         };
         if first_list == 0 {
             self.first = offsets[0];
         }
-        if element_bytes <= 0.0 {
+        if cell == 0 {
             return;
         }
-        let spacing = self.spacing as f64;
-        // Bytes are counted from the element row `origin`, with `carried` of them before it.
-        let (mut origin, mut carried) = (before, self.since);
+        let last = position(last);
         let mut from = 0;
-        loop {
-            // The first list to start a spacing or more past the last anchor.
-            let rows = ((spacing - carried) / element_bytes).ceil().max(0.0);
-            let target = origin.saturating_add(rows as u64);
-            let at = from + offsets[from..].partition_point(|&offset| offset < target);
-            let Some(&offset) = offsets.get(at) else {
-                break;
-            };
-            let list = first_list + at as u64;
-            let previous = if at == 0 { before } else { offsets[at - 1] };
-            if list > 0
-                && (offset - previous) as f64 * element_bytes >= spacing
-                && self.lists.last() != Some(&(list - 1))
-            {
-                self.lists.push(list - 1);
-                self.elements.push(previous);
+        // The first grid point past the list before.
+        let mut point = (position(before) / cell + 1).saturating_mul(cell);
+        while point <= last {
+            // The first list to start at or after the point.
+            let at = from + offsets[from..].partition_point(|&offset| position(offset) < point);
+            let (list, offset) = (first_list + at as u64, offsets[at]);
+            let start = position(offset);
+            if start > point && list > 0 {
+                let previous = if at == 0 { before } else { offsets[at - 1] };
+                self.push(list - 1, previous);
             }
-            self.lists.push(list);
-            self.elements.push(offset);
-            (origin, carried) = (offset, 0.0);
-            from = at + 1;
+            self.push(list, offset);
+            from = at;
+            point = (start / cell + 1).saturating_mul(cell);
         }
-        self.since = carried + (last - origin) as f64 * element_bytes;
+    }
+
+    fn push(&mut self, list: u64, element: u64) {
+        if self.lists.last() != Some(&list) {
+            self.lists.push(list);
+            self.elements.push(element);
+        }
     }
 
     /// The index of `list_rows` lists holding `element_rows` elements.
@@ -405,6 +417,8 @@ async fn transpose_list_column(
     let mut exec_ctx = session.create_execution_ctx();
     let by_elements = std::env::var("VORTEX_LIST_ANCHOR_ELEMENTS").is_ok();
     let mut element_base: u64 = 0;
+    // The rows of the grid's column written before this chunk.
+    let mut column_base: u64 = 0;
     let mut list_rows: u64 = 0;
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
@@ -424,19 +438,25 @@ async fn transpose_list_column(
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
         // Every chunk after the first drops its first offset, which the chunk before it holds.
         let first_list = if first { 0 } else { list_rows + 1 };
-        // An element weighs the average of its chunk, and nothing when the chunk is empty.
-        let element_bytes = match n_elements {
-            0 => 0.0,
-            // Experiment (experiments/list-v2): space the anchors by elements.
-            _ if by_elements => 1.0,
-            n => exact_size(&elements, &mut exec_ctx)? as f64 / n as f64,
+        // Experiment (experiments/list-v2): a grid of so many elements.
+        let column = if by_elements {
+            Heaviest::own(n_elements, n_elements)
+        } else {
+            heaviest_column(&elements, &mut exec_ctx)?
+        };
+        let cell = match column.rows {
+            0 => 0,
+            _ if by_elements => anchors.spacing,
+            rows => anchors.cell(column.bytes as f64 / rows as f64),
         };
         anchors.extend(
             first_list,
             element_base,
             offsets.as_slice::<u64>(),
-            element_bytes,
+            cell,
+            |offset| column_base + column.start(offset - element_base),
         );
+        column_base += column.rows;
         let offsets = offsets.into_array();
         element_base += n_elements;
         list_rows += row_count as u64;
@@ -478,6 +498,85 @@ async fn transpose_list_column(
         }
     }
     anchors.finish(list_rows, element_base)
+}
+
+/// The heaviest column some elements are written as.
+struct Heaviest {
+    /// Its uncompressed bytes.
+    bytes: u64,
+    /// Its rows.
+    rows: u64,
+    /// The rows of the column before each of the elements, and after the last of them. `None`
+    /// when the column has a row for each element.
+    starts: Option<Vec<u64>>,
+}
+
+impl Heaviest {
+    /// A column of `bytes` with a row for each of `rows` elements.
+    fn own(bytes: u64, rows: u64) -> Self {
+        Self {
+            bytes,
+            rows,
+            starts: None,
+        }
+    }
+
+    /// The rows of the column before the element `element`.
+    fn start(&self, element: u64) -> u64 {
+        match &self.starts {
+            Some(starts) => starts[element as usize],
+            None => element,
+        }
+    }
+}
+
+/// The heaviest column `elements` is written as, by uncompressed bytes: the elements
+/// themselves, the heaviest column of a field when they are structs, whose fields are written
+/// as columns of their own, and the heavier of the offsets and the heaviest column of the
+/// elements when they are lists.
+///
+/// An anchor is for finding chunks, and every column is cut into chunks by its own bytes. So
+/// the anchors of a list are laid on the rows of the column beneath it that is cut most often:
+/// not on a struct, whose bytes no chunk holds together, and not on the lists of a nested
+/// list, whose elements are what is cut.
+fn heaviest_column(elements: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Heaviest> {
+    let rows = elements.len() as u64;
+    match elements.dtype() {
+        DType::Struct(..) => {
+            let fields = elements.clone().execute::<StructArray>(ctx)?;
+            let mut heaviest = Heaviest::own(0, rows);
+            for field in fields.iter_unmasked_fields() {
+                let column = heaviest_column(field, ctx)?;
+                if column.bytes > heaviest.bytes {
+                    heaviest = column;
+                }
+            }
+            Ok(heaviest)
+        }
+        DType::List(..) => {
+            let ListDataParts {
+                elements, offsets, ..
+            } = canonicalize_to_list(elements.clone(), ctx)?.into_data_parts();
+            let own = Heaviest::own(exact_size(&offsets, ctx)?, rows);
+            let column = heaviest_column(&elements, ctx)?;
+            if column.bytes <= own.bytes {
+                return Ok(own);
+            }
+            let offsets = offsets
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(ctx)?;
+            let starts = offsets
+                .as_slice::<u64>()
+                .iter()
+                .map(|&offset| column.start(offset))
+                .collect();
+            Ok(Heaviest {
+                starts: Some(starts),
+                ..column
+            })
+        }
+        _ => Ok(Heaviest::own(exact_size(elements, ctx)?, rows)),
+    }
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
@@ -580,28 +679,41 @@ mod tests {
     use crate::test::new_session;
     use crate::test::read_zone_stats;
 
-    /// However the lists are sized and cut into chunks, and whatever the elements of a chunk
-    /// weigh, every anchor names a list and the offset it starts at, and the elements the index
-    /// gives for any run of lists hold the run's elements and reach less than one spacing of
-    /// bytes before them and less than two after.
+    /// However the lists are sized and cut into chunks, and however many rows of the grid's
+    /// column an element holds, every anchor names a list and the offset it starts at, and the
+    /// elements the index gives for any run of lists hold the run's elements and lie in the
+    /// grid cells that hold their rows of the column: but for the cell that starts where the
+    /// run ends, which is read when an empty list starts there before the run's end.
     #[vortex_hegel::test(test_cases = 200)]
     fn anchors_bound_the_elements_of_any_lists(tc: TestCase) {
         let short = gs::integers::<u64>().max_value(6);
         let long = gs::integers::<u64>().min_value(20).max_value(200);
         let lengths = tc.draw(gs::vecs(gs::one_of(vec![short.boxed(), long.boxed()])).max_size(64));
         let base = tc.draw(gs::integers::<u64>().max_value(40));
-        let spacing = tc.draw(gs::integers::<u64>().min_value(1).max_value(64));
+        let cell = 1u64 << tc.draw(gs::integers::<u32>().max_value(6));
         let mut offsets = vec![base];
         for length in &lengths {
             offsets.push(offsets[offsets.len() - 1] + length);
         }
         let element_rows = offsets[lengths.len()];
+        // The rows of the column before each element: one an element, or as many as the
+        // lists the elements are hold.
+        let nested = tc.draw(gs::booleans());
+        let mut starts = vec![0u64];
+        for _ in 0..element_rows {
+            let rows = if nested {
+                tc.draw(gs::integers::<u64>().max_value(9))
+            } else {
+                1
+            };
+            starts.push(starts[starts.len() - 1] + rows);
+        }
+        let position = |offset: u64| starts[usize::try_from(offset).unwrap()];
 
         // The writer sees the offsets a chunk at a time: the first chunk whole, and every later
-        // one without its first offset. The elements of each chunk weigh 1, 2 or 4 bytes.
-        // `bytes[row]` is the bytes of the elements before element row `row`.
-        let mut bytes = vec![0u64; usize::try_from(element_rows).unwrap() + 1];
-        let mut anchors = Anchors::new(spacing);
+        // one without its first offset. A chunk of a lighter column has a grid of larger cells,
+        // whose points are points of the smallest cell's grid too.
+        let mut anchors = Anchors::new(1);
         let mut list = 0;
         while list < lengths.len() || list == 0 {
             let chunk = tc.draw(
@@ -609,17 +721,12 @@ mod tests {
                     .min_value(usize::from(list < lengths.len()))
                     .max_value(lengths.len() - list),
             );
-            let weight = 1u64 << tc.draw(gs::integers::<u32>().max_value(2));
-            let rows = if list == 0 { 0 } else { offsets[list] }..offsets[list + chunk];
-            for row in rows {
-                let row = usize::try_from(row).unwrap();
-                bytes[row + 1] = bytes[row] + weight;
-            }
+            let cell = cell << tc.draw(gs::integers::<u32>().max_value(2));
             if list == 0 {
-                anchors.extend(0, 0, &offsets[..=chunk], weight as f64);
+                anchors.extend(0, 0, &offsets[..=chunk], cell, position);
             } else {
                 let after = &offsets[list + 1..=list + chunk];
-                anchors.extend(list as u64 + 1, offsets[list], after, weight as f64);
+                anchors.extend(list as u64 + 1, offsets[list], after, cell, position);
             }
             list += chunk;
             if lengths.is_empty() {
@@ -630,7 +737,8 @@ mod tests {
             .finish(lengths.len() as u64, element_rows)
             .unwrap()
             .unwrap();
-        let bytes = |row: u64| bytes[usize::try_from(row).unwrap()];
+        // The largest cell a chunk was given.
+        let widest = cell << 2;
 
         for (&list, &element) in index.lists().iter().zip(index.elements()) {
             assert_eq!(element, offsets[usize::try_from(list).unwrap()], "{index:?}");
@@ -641,12 +749,39 @@ mod tests {
                 let (first, last) = (offsets[start], offsets[end]);
                 assert!(
                     range.start <= first
-                        && bytes(first) - bytes(range.start) < spacing.max(bytes(base) + 1),
-                    "{start}..{end} @ {spacing}: {range:?} {index:?}"
+                        && position(range.start) >= position(first) / widest * widest,
+                    "{start}..{end} @ {cell}: {range:?} {index:?}"
                 );
                 assert!(
-                    last <= range.end && bytes(range.end) - bytes(last) < 2 * spacing,
-                    "{start}..{end} @ {spacing}: {range:?} {index:?}"
+                    last <= range.end
+                        && position(range.end) <= (position(last) / widest + 1) * widest,
+                    "{start}..{end} @ {cell}: {range:?} {index:?}"
+                );
+            }
+        }
+    }
+
+    /// Lists of one length whose elements are of one width: the index names exactly the grid
+    /// cells, which are the chunks the elements are cut into, that hold a run's elements.
+    #[test]
+    fn anchors_of_even_lists_name_whole_cells() {
+        let (length, cell, lists) = (3u64, 16u64, 100u64);
+        let offsets: Vec<u64> = (0..=lists).map(|list| list * length).collect();
+        let mut anchors = Anchors::new(1);
+        anchors.extend(0, 0, &offsets[..=40], cell, |offset| offset);
+        anchors.extend(41, offsets[40], &offsets[41..], cell, |offset| offset);
+        let index = anchors.finish(lists, lists * length).unwrap().unwrap();
+        for start in 0..lists {
+            for end in start + 1..=lists {
+                let range = index.element_range(start..end);
+                let (first, last) = (start * length, end * length);
+                assert!(
+                    first / cell * cell <= range.start && range.start <= first,
+                    "{start}..{end}: {range:?}"
+                );
+                assert!(
+                    last <= range.end && range.end <= last.div_ceil(cell) * cell,
+                    "{start}..{end}: {range:?}"
                 );
             }
         }

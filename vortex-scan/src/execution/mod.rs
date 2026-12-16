@@ -42,6 +42,8 @@ pub(crate) use self::chunk::FILTERED_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::MAX_ROWS_PER_CHUNK;
 pub(crate) use self::chunk::ROW_BLOCK_SIZE;
 #[cfg(test)]
+pub(crate) use self::chunk::pruned_chunk_rows;
+#[cfg(test)]
 pub(crate) use self::chunk::row_chunks;
 pub(crate) use self::chunk::rows_per_chunk;
 #[cfg(test)]
@@ -87,6 +89,9 @@ pub struct PreparedScan {
     pub(crate) values: ValueCache,
     /// The rows of one chunk, the unit of work a chunk planner emits.
     pub(crate) chunk_rows: usize,
+    /// The rows of the smallest chunk the scan cuts when pruning leaves it few rows: the same
+    /// as `chunk_rows` unless the rows are heavy.
+    pub(crate) fine_chunk_rows: usize,
     /// How many chunks make up what one of a driver's slots carries: one, unless the rows are
     /// so heavy that a chunk is cut smaller than a slot's worth of them.
     pub(crate) chunks_per_slot: usize,

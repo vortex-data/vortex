@@ -203,7 +203,7 @@ impl ScanBuilder {
         // values, `off` to size none, `noshare` to keep every chunk in a slot of its own.
         let weigh = std::env::var("VORTEX_SCAN_WEIGH").ok();
         let weigh = weigh.as_deref();
-        let (chunk_rows, chunks_per_slot) = if (lists || weigh == Some("all"))
+        let (chunk_rows, chunks_per_slot, fine_chunk_rows) = if (lists || weigh == Some("all"))
             && weigh != Some("off")
         {
             let rows_holding = |values: f64| {
@@ -220,15 +220,24 @@ impl ScanBuilder {
             } else {
                 slot_rows / chunk_rows
             };
-            (chunk_rows, share)
+            // Experiment (experiments/list-v2): `VORTEX_SCAN_FINE_VALUES` is the fewest values
+            // of a chunk of a scan that pruning left little of; 0 never cuts finer.
+            let fine_values = knob("VORTEX_SCAN_FINE_VALUES", FINE_CHUNK_VALUES);
+            let fine_rows = if fine_values > 0.0 {
+                chunk_rows.min(rows_holding(fine_values))
+            } else {
+                chunk_rows
+            };
+            (chunk_rows, share, fine_rows)
         } else {
-            (chunk_rows, 1)
+            (chunk_rows, 1, chunk_rows)
         };
         // Experiment knob (experiments/list-v2): override the chunk size.
         let chunk_rows = std::env::var("VORTEX_SCAN_CHUNK_ROWS")
             .ok()
             .and_then(|rows| rows.parse().ok())
             .unwrap_or(chunk_rows);
+        let fine_chunk_rows = fine_chunk_rows.min(chunk_rows);
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
@@ -242,6 +251,7 @@ impl ScanBuilder {
             row_offset: self.row_offset,
             values,
             chunk_rows,
+            fine_chunk_rows,
             chunks_per_slot,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
         })
@@ -252,8 +262,14 @@ impl ScanBuilder {
 /// a scan of heavy rows is cut for the cores (experiments/list-v2, E16 and E24).
 const CHUNK_VALUES: f64 = 2_097_152.0;
 /// The leaf values one of a driver's slots aims to carry. A slot's reads are in flight
-/// together, so on object storage this is what bounds the throughput of a scan (E11, E16).
-const SLOT_VALUES: f64 = 4_194_304.0;
+/// together, so on object storage this is what bounds the throughput of a scan (E11, E16). A
+/// driver has four slots a core, so with fewer cores a slot has to carry more for the same
+/// bytes in flight: 4M values were enough at 32 cores and held scans back at 16 and 8 (E38).
+const SLOT_VALUES: f64 = 16_777_216.0;
+/// The fewest leaf values of a chunk of a scan that pruning left little of. Such a scan cuts
+/// its chunks finer, down to this, so that the rows it keeps spread over the cores; below it a
+/// chunk's fixed cost, compiling its plan, outweighs what it decodes.
+const FINE_CHUNK_VALUES: f64 = 65_536.0;
 /// The fewest rows of a chunk, however much each row weighs. A chunk compiles its plan and sets
 /// up its filter whatever its rows, a cost by column, so a filter that keeps few rows of a
 /// table of heavy ones pays it once for every chunk it looks at (experiments/list-v2, E31).
