@@ -160,10 +160,7 @@ impl InferredShredding {
         let sample = if array.len() <= rows {
             array.clone()
         } else {
-            // A sorted prefix can miss fields present in the rest of the chunk.
-            let indices =
-                (0..rows).map(|i| ((i as u128 * array.len() as u128) / rows as u128) as usize);
-            array.filter(Mask::from_indices(array.len(), indices))?
+            array.filter(Mask::new_true(array.len()).sample_evenly(rows))?
         };
         let mut chunks = Vec::new();
         collect_shreddable_chunks(sample, &mut chunks, ctx)?;
