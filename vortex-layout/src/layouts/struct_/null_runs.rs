@@ -28,6 +28,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_io::Backpressure;
@@ -78,8 +79,12 @@ fn merged_run(
     let children = chunk
         .iter_unmasked_fields()
         .map(|field| {
-            let field = normalize_field(field.clone(), &hidden, ctx)?;
-            let scalar = field.execute_scalar(0, ctx)?;
+            let scalar = if field.is_host() {
+                normalize_field(field.clone(), &hidden, ctx)?.execute_scalar(0, ctx)?
+            } else {
+                // The null parent hides every value, so we can skip reading device memory.
+                Scalar::default_value(field.dtype())
+            };
             Ok(ConstantArray::new(scalar, len).into_array())
         })
         .collect::<VortexResult<Vec<_>>>()?;
@@ -166,6 +171,7 @@ mod tests {
     use futures::StreamExt;
     use futures::TryStreamExt;
     use futures::stream;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ConstantArray;
@@ -213,18 +219,39 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ready_batches_need_no_reservation_and_pending_uses_device_lengths() -> VortexResult<()> {
+    fn null_struct_with_device_field() -> VortexResult<ArrayRef> {
         let device = BufferHandle::new_device(Arc::new(DeviceBytes {
             bytes: ByteBuffer::copy_from([1u8, 2, 3]),
             fail_copy: true,
         }));
         let values = PrimitiveArray::from_buffer_handle(device, PType::U8, Validity::NonNullable);
-        let batch = StructArray::try_from_iter_with_validity(
+        StructArray::try_from_iter_with_validity(
             [("value", values.into_array())],
             Validity::AllInvalid,
-        )?
-        .into_array();
+        )
+        .map(IntoArray::into_array)
+    }
+
+    #[tokio::test]
+    async fn flushes_null_run_at_eof_without_reading_device_fields() -> VortexResult<()> {
+        let batch = null_struct_with_device_field()?;
+        let dtype = batch.dtype().clone();
+        let mut ptr = SequenceId::root();
+        let chunks = [batch.clone(), batch]
+            .map(|array| Ok(SequentialChunk::fully_defined(ptr.advance(), array)));
+        let input = SequentialStreamAdapter::new(dtype.clone(), stream::iter(chunks)).sendable();
+        let mut output = coalesce_null_structs(input, &Backpressure::new(), &SESSION);
+        let merged = output.try_next().await?.expect("one merged batch");
+        assert_eq!(merged.array().dtype(), &dtype);
+        assert_eq!(merged.array().len(), 6);
+        assert!(merged.array().validity()?.definitely_all_null());
+        assert!(output.try_next().await?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_batches_need_no_reservation_and_pending_uses_device_lengths() -> VortexResult<()> {
+        let batch = null_struct_with_device_field()?;
         let budget = Backpressure::new();
         let observed = budget.clone();
         let mut ptr = SequenceId::root();
