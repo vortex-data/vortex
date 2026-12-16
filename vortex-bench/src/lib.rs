@@ -19,6 +19,7 @@ use clickbench::Flavor;
 use fineweb::FinewebBenchmark;
 use itertools::Itertools;
 use job::JobBenchmark;
+use listbench::ListBenchmark;
 use polarsignals::PolarSignalsBenchmark;
 use public_bi::PBIDataset;
 use public_bi::PublicBiBenchmark;
@@ -54,6 +55,7 @@ pub mod display;
 pub mod downloadable_dataset;
 pub mod fineweb;
 pub mod job;
+pub mod listbench;
 pub mod measurements;
 pub mod memory;
 pub mod output;
@@ -433,6 +435,8 @@ pub enum BenchmarkArg {
     Job,
     #[clap(name = "polarsignals")]
     PolarSignals,
+    #[clap(name = "listbench")]
+    ListBench,
     #[clap(name = "public-bi")]
     PublicBi,
     #[clap(name = "spatialbench")]
@@ -528,6 +532,13 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
         BenchmarkArg::Job => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
             let benchmark = JobBenchmark::with_remote_data_dir(remote_data_dir)?;
+            Ok(Box::new(benchmark) as _)
+        }
+        BenchmarkArg::ListBench => {
+            enable_unstable_bench_edition();
+            let scale_factor = opts.get_as::<f64>(SCALE_FACTOR_KEY).unwrap_or(1.0);
+            let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
+            let benchmark = ListBenchmark::new(scale_factor, opts.get("tables"), remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
         BenchmarkArg::PolarSignals => {
