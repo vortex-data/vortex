@@ -30,8 +30,8 @@ fn main() {
     divan::main();
 }
 
-// Sized to keep the CodSpeed simulation under 1ms per benchmark.
-const N: usize = 15_000;
+// Size for the 64-byte UTF-8 case to stay under CodSpeed's 1 ms budget.
+const N: usize = 4_096;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     VortexSession::empty()
