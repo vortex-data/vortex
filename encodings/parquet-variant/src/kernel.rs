@@ -615,6 +615,7 @@ mod tests {
         vortex_functions::initialize(&session);
         crate::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         session
     });
 
@@ -1010,6 +1011,37 @@ mod tests {
         );
         assert_nth_scalar_is_null!(result, 3, &mut ctx);
 
+        Ok(())
+    }
+
+    /// A string does not cast to an enum, so an enum target, alone or in a struct, reads as null.
+    #[rstest]
+    #[case::enum_target(false)]
+    #[case::struct_of_enum_target(true)]
+    fn test_variant_get_unshredded_as_enum(#[case] in_struct: bool) -> VortexResult<()> {
+        let metadata = EnumMetadata::try_new(["enum_0"])?;
+        let enum_dtype = VortexDType::Extension(
+            ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?.erased(),
+        );
+        let dtype = if in_struct {
+            VortexDType::Struct(
+                StructFields::new(FieldNames::from([""]), vec![enum_dtype]),
+                Nullability::Nullable,
+            )
+        } else {
+            enum_dtype
+        };
+        let arr = make_unshredded_json_array(vec![
+            Some(r#""enum_0""#),
+            Some(r#""other""#),
+            Some("1"),
+            None,
+        ])?;
+
+        let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
+
+        let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
