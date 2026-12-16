@@ -148,7 +148,8 @@ struct FilterOffsets {
     packed_filter::Mask mask;
     const uint64_t *levels;
 
-    /// One warp cooperates on each tile. The planner limits filtered inputs to UINT32_MAX rows.
+    /// Returns the tile's first output index. All lanes in the warp must request the same tile.
+    /// The planner limits filtered inputs to UINT32_MAX rows, so the index fits in 32 bits.
     __device__ uint32_t tile_start(unsigned tile, unsigned num_tiles) const {
         if (num_tiles == 1 || tile >= num_tiles) {
             // Single tiles need no scratch; the last block may have an inactive second warp.
@@ -177,6 +178,8 @@ struct FilterWord {
 static_assert(BLOCK_SIZE * sizeof(FilterWord) == FILTER_SHARED_BYTES);
 static_assert(BLOCK_SIZE * 32 == ELEMENTS_PER_BLOCK);
 
+/// Publishes mask words and output offsets for the block's input range in shared memory.
+/// All threads must participate and receive the same result: true if any row is selected.
 __device__ inline bool
 prepare_filter(const FilterOffsets &filter, FilterWord *words, uint64_t start, uint64_t len) {
     constexpr unsigned tile_rows = packed_filter::WARP_TILE_ROWS;
@@ -188,7 +191,6 @@ prepare_filter(const FilterOffsets &filter, FilterWord *words, uint64_t start, u
     const unsigned count = __popc(bits);
     const unsigned before = warp_scan::inclusive_scan_warp<warp_scan::WARP>(count) - count;
     words[threadIdx.x] = {bits, base + before};
-    // Publish both warps' ranks and skip the range only if the entire block is empty.
     return __syncthreads_or(bits != 0);
 }
 
@@ -201,6 +203,8 @@ struct StageOutput {
     T *data;
     const FilterWord *words = nullptr;
 
+    /// Returns false for a masked-out row. Otherwise replaces `row` with its destination index.
+    /// Unfiltered stages keep the original index.
     __device__ bool map_row(uint64_t &row) const {
         if constexpr (MODE == StoreMode::Filtered) {
             const auto word = words[(row % ELEMENTS_PER_BLOCK) / 32];
@@ -213,6 +217,7 @@ struct StageOutput {
         return true;
     }
 
+    /// Writes every dependency row to shared memory but only selected output rows to global memory.
     __device__ void store(uint64_t row, T value) const {
         if constexpr (MODE == StoreMode::Shared) {
             data[row] = value;
@@ -1064,6 +1069,10 @@ dynamic_dispatch(T *__restrict output, uint64_t array_len, const uint8_t *__rest
 // correct on the unsigned representation. The one place where signedness
 // matters is load_element(), which dispatches on the per-op PTypeTag to
 // sign-extend or zero-extend when widening a narrow source to T.
+
+/// Generates the decode entry points for one output width. Both `_filter` and `_filter_delta`
+/// take the selected row count and read the input length from the output stage. `_filter_delta`
+/// also supports delta decoding in dependency stages and the output stage.
 #define GENERATE_KERNEL(suffix, Type)                                                                        \
     extern "C" __global__ void __launch_bounds__(BLOCK_SIZE, 32)                                             \
         dynamic_dispatch_##suffix(Type *__restrict output,                                                   \

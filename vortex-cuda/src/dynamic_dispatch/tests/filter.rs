@@ -9,6 +9,7 @@ use vortex::mask::Mask;
 
 use super::*;
 
+/// Checks the fused result and verifies that `Auto` also fuses compressed inputs.
 async fn assert_fused_filter(
     child: ArrayRef,
     mask: Mask,
@@ -27,6 +28,7 @@ async fn assert_fused_filter(
     Ok(())
 }
 
+/// Both prefix strategies must preserve row order across empty tiles and a partial final tile.
 #[rstest]
 #[case::bounded(1024, false)]
 #[case::hierarchical_delta(1026, true)]
@@ -88,6 +90,7 @@ async fn test_filter_grid_stride() -> VortexResult<()> {
     Ok(())
 }
 
+/// Forced dispatch must compact validity and values in the same order, even without decoding.
 #[rstest]
 #[case::primitive(false)]
 #[case::for_bitpacked(true)]
@@ -115,6 +118,7 @@ async fn test_nullable_fused_filter(#[case] compressed: bool) -> VortexResult<()
     Ok(())
 }
 
+/// The input slice and mask have independent offsets when selecting BitPacked patches.
 #[crate::test]
 async fn test_filter_sliced_bitpacked_with_offset_mask() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -134,6 +138,7 @@ async fn test_filter_sliced_bitpacked_with_offset_mask() -> VortexResult<()> {
     assert_fused_filter(child, mask, expected).await
 }
 
+/// ALP exceptions must overwrite the selected rows at their compacted positions.
 #[crate::test]
 async fn test_filter_alp_patches() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -153,6 +158,7 @@ async fn test_filter_alp_patches() -> VortexResult<()> {
     assert_fused_filter(alp.into_array(), mask, expected).await
 }
 
+/// A second stream must see the uploaded mask, tile counts and ALP-RD patches before decoding.
 #[crate::test]
 async fn test_filter_alp_rd_across_streams() -> VortexResult<()> {
     let sample = [0.1f64, 0.2, 0.3];
@@ -185,6 +191,7 @@ async fn test_filter_alp_rd_across_streams() -> VortexResult<()> {
     Ok(())
 }
 
+/// Filtering the output must not compact the `u32` dictionary before the `u8` codes index it.
 #[crate::test]
 async fn test_filter_mixed_width_dict() -> VortexResult<()> {
     let codes = PrimitiveArray::from_iter([3u8, 1, 0, 2, 1, 3, 0, 2]);

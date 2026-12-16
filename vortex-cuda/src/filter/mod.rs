@@ -62,7 +62,7 @@ struct PackedMask {
 unsafe impl DeviceRepr for PackedMask {}
 
 impl PackedMask {
-    /// Include the first word's leading bytes so shifted masks retain aligned loads.
+    /// Returns the mask's byte range, including leading bytes needed for aligned word loads.
     fn window(mask_bytes: usize, bit_offset: usize, len: usize) -> VortexResult<Range<usize>> {
         let end_bit = bit_offset
             .checked_add(len)
@@ -72,6 +72,7 @@ impl PackedMask {
         Ok(bit_offset / 32 * 4..end_byte)
     }
 
+    /// Describes the device window from [`Self::window`] using the original mask's bit offset.
     fn new(data: u64, bytes: usize, bit_offset: usize) -> Self {
         Self {
             data,
@@ -320,6 +321,7 @@ impl FilterPlan {
 }
 
 impl FilterTiles {
+    /// Sizes the tile grid and scratch for either raw counts or a hierarchy of prefixes.
     fn new(len: usize, mode: TileMode) -> VortexResult<Self> {
         let rows_per_tile = match mode {
             TileMode::BlockScan => ROWS_PER_TILE,
@@ -339,6 +341,7 @@ impl FilterTiles {
         })
     }
 
+    /// Allocates device scratch only when the filter spans multiple tiles.
     fn allocate(&self, ctx: &CudaExecutionCtx) -> VortexResult<FilterScratch> {
         let levels = (self.scratch_entries != 0)
             .then(|| ctx.device_alloc::<u64>(self.scratch_entries))
@@ -346,6 +349,7 @@ impl FilterTiles {
         Ok(FilterScratch { levels })
     }
 
+    /// Validates scratch and guards its writes on `stream`. Returns zero if no scratch is needed.
     fn track_scratch<'a>(
         &self,
         scratch: &'a mut FilterScratch,

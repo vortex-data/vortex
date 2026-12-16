@@ -235,6 +235,7 @@ fn is_dyn_dispatch_widen_compatible(array: &ArrayRef) -> bool {
     }
 }
 
+/// Returns whether the dtype or validity proves there are no nulls without executing the array.
 fn known_non_null(array: &ArrayRef) -> bool {
     !array.dtype().is_nullable() || array.validity().is_ok_and(|v| v.definitely_no_nulls())
 }
@@ -309,7 +310,7 @@ struct PlanPatches {
 }
 
 impl PlanPatches {
-    /// CUDA requires chunk offsets to locate patches without searching the indices.
+    /// Rejects patches without the chunk offsets CUDA needs to avoid searching the indices.
     fn try_new(
         patches: Option<Patches>,
         range: Option<Range<usize>>,
@@ -1525,6 +1526,7 @@ mod tests {
         );
     }
 
+    /// Keep selection before a potentially fallible cast whether the mask keeps or drops the null.
     #[rstest]
     #[case::keep_null([0, 2])]
     #[case::drop_null([1, 3])]
@@ -1541,6 +1543,7 @@ mod tests {
         Ok(())
     }
 
+    /// Missing patch offsets on dictionary codes must not displace the partially fused plan.
     #[test]
     fn test_filter_without_chunk_offsets() -> VortexResult<()> {
         let mut ctx = PLAN_SESSION.create_execution_ctx();
