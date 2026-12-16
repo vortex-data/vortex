@@ -10,9 +10,6 @@ use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::Constant;
-use vortex_array::arrays::Struct;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_error::VortexResult;
@@ -24,7 +21,6 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
-use crate::layouts::variant::contains_variant;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -56,17 +52,6 @@ where
 
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        // An oversized Variant zone is stored as a single row of constant partials.
-        // Canonicalizing its fields would expand the runs past the buffer index limit.
-        if chunk.len() == 1
-            && let Some(row) = chunk.as_opt::<Struct>()
-            && contains_variant(chunk.dtype())
-            && row
-                .iter_unmasked_fields()
-                .all(|field| field.is::<Constant>())
-        {
-            return Ok(chunk.clone());
-        }
         self.compress(chunk, ctx)
     }
 }

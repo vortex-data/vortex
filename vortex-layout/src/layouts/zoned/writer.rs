@@ -547,7 +547,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
-    use vortex_btrblocks::BtrBlocksCompressor;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -1063,7 +1063,10 @@ mod tests {
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             CompressingStrategy::new(
                 FlatLayoutStrategy::default(),
-                BtrBlocksCompressor::from_session(&SESSION),
+                // The test session registers built-in encodings but enables no editions.
+                BtrBlocksCompressorBuilder::from_session(&SESSION)
+                    .disable_editions()
+                    .build(),
             ),
             ZonedLayoutOptions::default().with_default_zone_maps([zone_map]),
         );
