@@ -10,6 +10,7 @@ use vortex_buffer::filter::FILTER_CHUNK_LEN;
 
 use crate::FL_CHUNK_SIZE;
 
+pub(crate) mod aggregate;
 mod between;
 mod cast;
 mod compare;
