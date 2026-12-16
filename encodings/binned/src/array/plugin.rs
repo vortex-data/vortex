@@ -61,31 +61,38 @@ pub struct BinnedMetadata {
     /// `0` instead of explicit `lowers`/`ebits` (valid only for integer dtypes with `tz == 0`).
     #[prost(bool, tag = "8")]
     pub pow2_table: bool,
+    /// IDs retained after the logical end to complete the last residual block.
+    #[prost(uint32, tag = "9")]
+    pub trailing_ids: u32,
+}
+
+// The ID child includes rows outside the logical slice to complete the edge blocks.
+const PHYSICAL_IDS: u64 = 1;
+
+fn id_features(offset: u32, trailing_ids: u32) -> u64 {
+    if offset == 0 && trailing_ids == 0 {
+        0
+    } else {
+        PHYSICAL_IDS
+    }
 }
 
 impl BinnedData {
-    fn to_metadata(&self, has_validity: bool) -> BinnedMetadata {
-        match &self.bin_table {
-            BinTable::Pow2 { .. } => BinnedMetadata {
-                offset: self.offset as u32,
-                block_size: self.block_size as u32,
-                tz: 0,
-                lowers: Vec::new(),
-                ebits: Vec::new(),
-                has_validity,
-                features: 0,
-                pow2_table: true,
-            },
-            BinTable::Explicit { lowers, ebits, .. } => BinnedMetadata {
-                offset: self.offset as u32,
-                block_size: self.block_size as u32,
-                tz: u32::from(self.tz),
-                lowers: lowers.to_vec(),
-                ebits: ebits.to_vec(),
-                has_validity,
-                features: 0,
-                pow2_table: false,
-            },
+    fn to_metadata(&self, has_validity: bool, trailing_ids: u32) -> BinnedMetadata {
+        let (lowers, ebits) = match &self.bin_table {
+            BinTable::Pow2 { .. } => (Vec::new(), Vec::new()),
+            BinTable::Explicit { lowers, ebits, .. } => (lowers.to_vec(), ebits.to_vec()),
+        };
+        BinnedMetadata {
+            offset: self.offset as u32,
+            block_size: self.block_size as u32,
+            tz: u32::from(self.tz),
+            lowers,
+            ebits,
+            has_validity,
+            features: id_features(self.offset as u32, trailing_ids),
+            trailing_ids,
+            pow2_table: self.is_pow2_table(),
         }
     }
 }
@@ -104,7 +111,8 @@ impl ArrayPlugin for Binned {
             .as_opt::<Binned>()
             .ok_or_else(|| vortex_err!("Binned plugin cannot serialize {}", array.encoding_id()))?;
         let data = view.data();
-        let meta = data.to_metadata(view.validity_child().is_some());
+        let trailing = view.bin_ids().len() - data.offset() - view.len();
+        let meta = data.to_metadata(view.validity_child().is_some(), u32::try_from(trailing)?);
         Ok(Some(ArraySerialization::new(
             binned_id(),
             meta.encode_to_vec(),
@@ -146,8 +154,8 @@ impl ArrayPlugin for Binned {
         let meta = BinnedMetadata::decode(metadata)?;
         vortex_ensure_eq!(
             meta.features,
-            0,
-            "BinnedArray has unsupported feature bits {:#x}",
+            id_features(meta.offset, meta.trailing_ids),
+            "BinnedArray has unsupported or inconsistent feature bits {:#x}",
             meta.features
         );
         vortex_ensure!(
@@ -163,17 +171,6 @@ impl ArrayPlugin for Binned {
 
         let tz =
             u8::try_from(meta.tz).map_err(|_| vortex_err!("Binned tz {} overflows u8", meta.tz))?;
-        let bin_ids = children.get(
-            0,
-            &DType::Primitive(PType::U8, Nullability::NonNullable),
-            len,
-        )?;
-        let validity = if meta.has_validity {
-            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
-        } else {
-            Validity::from(dtype.nullability())
-        };
-
         let data = if meta.pow2_table {
             vortex_ensure!(
                 dtype.as_ptype().is_int(),
@@ -187,7 +184,8 @@ impl ArrayPlugin for Binned {
             let max_ebits = if buffers[1].is_empty() {
                 0
             } else {
-                (dtype.as_ptype().bit_width() as u8).saturating_sub(1)
+                // The leading one is implicit and signed inputs are nonnegative.
+                dtype.as_ptype().bit_width() as u8 - 1 - u8::from(dtype.is_signed_int())
             };
             BinnedData::try_new_pow2(
                 meta.offset as usize,
@@ -206,6 +204,30 @@ impl ArrayPlugin for Binned {
                 buffers[0].clone(),
                 buffers[1].clone(),
             )?
+        };
+        data.validate_buffers(len)?;
+        let end = data
+            .offset()
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Binned row range overflow"))?;
+        let ids_len = end
+            .checked_add(meta.trailing_ids as usize)
+            .ok_or_else(|| vortex_err!("Binned ID count overflow"))?;
+        vortex_ensure!(
+            ids_len.div_ceil(data.block_size()) == end.div_ceil(data.block_size())
+                && (len != 0 || ids_len == 0),
+            "Binned IDs must cover the logical rows without extra blocks"
+        );
+
+        let bin_ids = children.get(
+            0,
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            ids_len,
+        )?;
+        let validity = if meta.has_validity {
+            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
+        } else {
+            Validity::from(dtype.nullability())
         };
         Ok(Binned::try_new(dtype.clone(), len, data, bin_ids, validity)?.into_array())
     }

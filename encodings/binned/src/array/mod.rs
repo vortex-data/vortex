@@ -7,6 +7,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::Array;
@@ -30,12 +31,12 @@ use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityVTable;
 use vortex_array::vtable::child_to_validity;
 use vortex_array::vtable::validity_to_child;
+use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
-use vortex_pivco::Pivco;
 use vortex_session::registry::CachedId;
 
 use crate::decompress::decode_binned;
@@ -78,7 +79,7 @@ pub type BinnedArray = Array<Binned>;
 /// Child slots of a [`BinnedArray`].
 #[array_slots(Binned)]
 pub struct BinnedSlots {
-    /// Non-nullable `u8` bin symbol child (typically [`Pivco`]).
+    /// Non-nullable byte IDs for the complete blocks covering the logical rows.
     #[slot(0)]
     pub bin_ids: ArrayRef,
     /// Optional validity bitmap child (`None` for `NonNullable` and `AllValid`).
@@ -156,8 +157,9 @@ impl BinnedData {
         raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
-            block_size > 0 && u32::try_from(block_size).is_ok(),
-            "Binned block_size must fit a nonzero u32"
+            (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
+            "Binned block_size {block_size} must be in 1..={}",
+            vortex_pivco::MAX_BYTE_BLOCK_SIZE
         );
         vortex_ensure!(
             offset < block_size,
@@ -205,8 +207,9 @@ impl BinnedData {
         raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
-            block_size > 0 && u32::try_from(block_size).is_ok(),
-            "Binned block_size must fit a nonzero u32"
+            (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
+            "Binned block_size {block_size} must be in 1..={}",
+            vortex_pivco::MAX_BYTE_BLOCK_SIZE
         );
         vortex_ensure!(
             offset < block_size,
@@ -292,6 +295,10 @@ impl BinnedData {
     #[inline]
     pub fn raw_bits(&self) -> &BufferHandle {
         &self.raw_bits
+    }
+
+    pub(crate) fn is_on_host(&self) -> bool {
+        self.raw_lane_offsets.is_on_host() && self.raw_bits.is_on_host()
     }
 
     /// Checks that the offsets and residual bytes cover the blocks of a view.
@@ -396,10 +403,16 @@ impl VTable for Binned {
             &DType::Primitive(PType::U8, Nullability::NonNullable),
             "BinnedArray bin_ids must be non-nullable u8"
         );
-        vortex_ensure_eq!(
-            slots_view.bin_ids.len(),
-            len,
-            "BinnedArray bin_ids length must match array length"
+        let ids_len = slots_view.bin_ids.len();
+        let end = data
+            .offset
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Binned row range overflow"))?;
+        vortex_ensure!(
+            end <= ids_len
+                && ids_len.div_ceil(data.block_size) == end.div_ceil(data.block_size)
+                && (len != 0 || ids_len == 0),
+            "Binned IDs must cover the logical rows without extra blocks"
         );
         if let Some(validity_child) = slots_view.validity_child {
             vortex_ensure!(
@@ -407,24 +420,6 @@ impl VTable for Binned {
                 "Non-nullable BinnedArray cannot have a validity child"
             );
             vortex_ensure_eq!(validity_child.len(), len);
-        }
-        vortex_ensure!(
-            data.offset == 0 || data.max_ebits() == 0 || slots_view.bin_ids.is::<Pivco>(),
-            "Offset residuals require Pivco bin IDs"
-        );
-        if let Some(pb) = slots_view.bin_ids.as_opt::<Pivco>()
-            && len > 0
-        {
-            vortex_ensure_eq!(
-                pb.data().block_size(),
-                data.block_size,
-                "BinnedArray block_size mismatch with Pivco child"
-            );
-            vortex_ensure_eq!(
-                pb.data().offset(),
-                data.offset,
-                "BinnedArray offset mismatch with Pivco child"
-            );
         }
         data.validate_buffers(len)
     }
@@ -506,5 +501,36 @@ impl Binned {
             data,
             smallvec![Some(bin_ids), validity_to_child(&validity, len)],
         ))
+    }
+}
+
+impl BinnedData {
+    /// Slice the lane offsets and return the matching range of physical IDs.
+    /// The first and last blocks must keep every ID, including the final partial quad.
+    pub(crate) fn sliced(&self, range: Range<usize>, ids_len: usize) -> (Self, Range<usize>) {
+        let mut data = self.clone();
+        if range.is_empty() {
+            data.offset = 0;
+            data.raw_lane_offsets = data.raw_lane_offsets.slice(0..0);
+            data.raw_bits = data.raw_bits.slice(0..0);
+            return (data, 0..0);
+        }
+        let start = self.offset + range.start;
+        let first = start / self.block_size;
+        let end = (self.offset + range.end).div_ceil(self.block_size);
+        if self.max_ebits() > 0 {
+            let range = first * 16..end * 16 + 4;
+            // The next block begins 16 bytes later, even in a more strongly aligned buffer.
+            data.raw_lane_offsets = match self.raw_lane_offsets.as_host_opt() {
+                Some(host) => {
+                    let alignment = host.alignment().min(Alignment::new(16));
+                    BufferHandle::new_host(host.slice_with_alignment(range, alignment))
+                }
+                None => self.raw_lane_offsets.slice(range),
+            };
+        }
+        data.offset = start % self.block_size;
+        let ids = first * self.block_size..end.saturating_mul(self.block_size).min(ids_len);
+        (data, ids)
     }
 }
