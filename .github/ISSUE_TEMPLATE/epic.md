@@ -7,7 +7,13 @@ labels: epic
 
 <!--
 Write a epic issue spanning multiple tracking issues / work streams.
+Fully AI-generated epics will be closed.
+
 In your own words, explain the goal these tracking issues share.
+
+Short tracking issues are welcomed, so if you were planning on prompting an
+agent to write this, simply write the prompt here. A maintainer will let you
+know if more information is needed.
 
 Attach the related tracking issues as GitHub sub-issues and keep individual
 changes and PRs in the tracking issues.

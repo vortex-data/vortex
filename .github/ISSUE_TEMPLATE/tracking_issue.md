@@ -11,6 +11,10 @@ Fully AI-generated tracking issues will be closed.
 
 In your own words, explain what needs to change and why.
 
+Short tracking issues are welcomed, so if you were planning on prompting an
+agent to write this, simply write the prompt here. A maintainer will let you
+know if more information is needed.
+
 Please add sections for open questions or implementation history (or anything
 else applicable) when useful.
 -->
