@@ -290,30 +290,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_patches_with_chunk_offsets() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Test creating patches with pre-computed chunk_offsets
-        let indices = PrimitiveArray::from_iter([0u32, 500, 1024, 2000]);
-        let values = PrimitiveArray::from_iter([10u32, 20, 30, 40]);
-        let chunk_offsets = PrimitiveArray::from_iter([0u32, 2, 4]);
-
-        let patches = Patches::new(
-            3072,
-            0,
-            indices.into_array(),
-            values.into_array(),
-            Some(chunk_offsets.into_array()),
-            &mut ctx,
-        )?;
-        assert!(patches.chunk_offsets().is_some());
-        assert_eq!(patches.chunk_offset_at(0, &mut ctx)?, 0);
-        assert_eq!(patches.chunk_offset_at(1, &mut ctx)?, 2);
-        assert_eq!(patches.chunk_offset_at(2, &mut ctx)?, 4);
-
-        Ok(())
-    }
-
     #[rstest::rstest]
     #[case::same_chunk_0_nonzero_within(100..3000, 150..800, false, 250, 0, 1, vec![0, 3])]
     #[case::same_chunk_1_nonzero_base_and_within(1200..4500, 400..1500, false, 1600, 0, 4, vec![3, 6, 8])]

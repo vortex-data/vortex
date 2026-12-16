@@ -3,7 +3,8 @@
 
 import operator
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 import pyarrow as pa
 from google.protobuf.internal.containers import RepeatedCompositeFieldContainer
@@ -33,7 +34,7 @@ else:
 from ._lib import dtype as _dtype
 from ._lib import expr as _expr
 from ._lib.arrays import Array
-from ._lib.scalar import Scalar
+from ._lib.scalar import Scalar, scalar
 
 ExtensionTypes = dict[int, str]
 TypeVariations = dict[int, str]
@@ -59,60 +60,98 @@ def _literal_value(
     *,
     extension_types: ExtensionTypes,
     type_variations: TypeVariations,
+    force_nullable: bool = False,
 ) -> tuple[_dtype.DType, object]:
     """The dtype and the Python value of a Substrait literal."""
-    # https://github.com/substrait-io/substrait/blob/main/proto/substrait/algebra.proto#L890
+    nullable = force_nullable or substrait_object.nullable
     match substrait_object.WhichOneof("literal_type"):
         case "boolean":
-            return (_dtype.bool_(nullable=False), substrait_object.boolean)
+            return (_dtype.bool_(nullable=nullable), substrait_object.boolean)
         case "i8":
-            return (_dtype.int_(8, nullable=False), substrait_object.i8)
+            return (_dtype.int_(8, nullable=nullable), substrait_object.i8)
         case "i16":
-            return (_dtype.int_(16, nullable=False), substrait_object.i16)
+            return (_dtype.int_(16, nullable=nullable), substrait_object.i16)
         case "i32":
-            return (_dtype.int_(32, nullable=False), substrait_object.i32)
+            return (_dtype.int_(32, nullable=nullable), substrait_object.i32)
         case "i64":
-            return (_dtype.int_(64, nullable=False), substrait_object.i64)
+            return (_dtype.int_(64, nullable=nullable), substrait_object.i64)
         case "fp32":
-            return (_dtype.float_(32, nullable=False), substrait_object.fp32)
+            return (_dtype.float_(32, nullable=nullable), substrait_object.fp32)
         case "fp64":
-            return (_dtype.float_(64, nullable=False), substrait_object.fp64)
+            return (_dtype.float_(64, nullable=nullable), substrait_object.fp64)
         case "decimal":
             substrait_decimal = substrait_object.decimal
             return (
-                _dtype.decimal(precision=substrait_decimal.precision, scale=substrait_decimal.scale, nullable=False),
+                _dtype.decimal(
+                    precision=substrait_decimal.precision,
+                    scale=substrait_decimal.scale,
+                    nullable=nullable,
+                ),
                 int.from_bytes(substrait_decimal.value, byteorder="little", signed=True),
             )
         case "string":
-            return (_dtype.utf8(nullable=False), substrait_object.string)
+            return (_dtype.utf8(nullable=nullable), substrait_object.string)
+        case "fixed_char":
+            if not substrait_object.fixed_char:
+                raise ValueError("Substrait fixed_char must contain at least one character")
+            return (_dtype.utf8(nullable=nullable), substrait_object.fixed_char)
+        case "var_char":
+            text = substrait_object.var_char
+            if text.length < 1 or len(text.value) > text.length:
+                raise ValueError("Invalid Substrait var_char length")
+            return (_dtype.utf8(nullable=nullable), text.value)
+        case "uuid":
+            # Substrait stores the 16 UUID bytes in network order.
+            if len(substrait_object.uuid) != 16:
+                raise ValueError("Substrait UUID literals must contain 16 bytes")
+            return (_uuid_dtype(nullable), UUID(bytes=substrait_object.uuid))
         case "binary":
-            return (_dtype.binary(nullable=False), substrait_object.binary)
+            return (_dtype.binary(nullable=nullable), substrait_object.binary)
         case "fixed_binary":
             value = substrait_object.fixed_binary
-            return (_dtype.fixed_size_binary(len(value)), value)
+            return (_dtype.fixed_size_binary(len(value), nullable=nullable), value)
         case "timestamp":
             # The unit here is from the substrait definition
             return (
-                _dtype.timestamp(unit="us", nullable=False),
+                _dtype.timestamp(unit="us", nullable=nullable),
                 _temporal_scalar(substrait_object.timestamp, pa.timestamp("us")),
             )
         case "precision_timestamp":
             unit = _precision_to_unit("precision_timestamp", substrait_object.precision_timestamp.precision)
             return (
-                _dtype.timestamp(unit=unit, nullable=False),
+                _dtype.timestamp(unit=unit, nullable=nullable),
                 _temporal_scalar(substrait_object.precision_timestamp.value, pa.timestamp(unit)),
+            )
+        case "timestamp_tz":
+            # Substrait represents instants in UTC, in microseconds unless precision is given.
+            return (
+                _dtype.timestamp(unit="us", tz="UTC", nullable=nullable),
+                _temporal_scalar(substrait_object.timestamp_tz, pa.timestamp("us", tz="UTC")),
+            )
+        case "precision_timestamp_tz":
+            timestamp = substrait_object.precision_timestamp_tz
+            unit = _precision_to_unit("precision_timestamp_tz", timestamp.precision)
+            return (
+                _dtype.timestamp(unit=unit, tz="UTC", nullable=nullable),
+                _temporal_scalar(timestamp.value, pa.timestamp(unit, tz="UTC")),
             )
         case "date":
             # The unit here is from the substrait definition
-            return (_dtype.date(unit="days", nullable=False), _temporal_scalar(substrait_object.date, pa.date32()))
+            return (
+                _dtype.date(unit="days", nullable=nullable),
+                _temporal_scalar(substrait_object.date, pa.date32()),
+            )
         case "time":
             # The unit here is from the substrait definition
-            return (_dtype.time(unit="us", nullable=False), _temporal_scalar(substrait_object.time, pa.time64("us")))
+            return (
+                _dtype.time(unit="us", nullable=nullable),
+                _temporal_scalar(substrait_object.time, pa.time64("us")),
+            )
         case "precision_time":
             unit = _precision_to_unit("precision_time", substrait_object.precision_time.precision)
             arrow_type = pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit)
             return (
-                _dtype.time(unit=unit, nullable=False),
+                _dtype.time(unit=unit, nullable=nullable),
                 _temporal_scalar(substrait_object.precision_time.value, arrow_type),
             )
         case "null":
@@ -125,30 +164,44 @@ def _literal_value(
                 ),
                 None,
             )
+        case "list":
+            items = substrait_object.list.values
+            if not items:
+                raise ValueError("Use empty_list to specify the element type of an empty Substrait list")
+            # A typed null makes the element type nullable regardless of its position.
+            element_nullable = any(
+                item.HasField("null") or item.nullable or item.empty_list.nullability == Type.NULLABILITY_NULLABLE
+                for item in items
+            )
+            members = [
+                _literal_value(
+                    item,
+                    extension_types=extension_types,
+                    type_variations=type_variations,
+                    force_nullable=element_nullable,
+                )
+                for item in items
+            ]
+            element = _list_element_type([dtype for dtype, _ in members])
+            return (_dtype.list_(element, nullable=nullable), [value for _, value in members])
+        case "empty_list":
+            # The element type and the list's own nullability live on Type.List.
+            dtype = _type_to_dtype(
+                Type(list=substrait_object.empty_list),
+                force_nullable=force_nullable,
+                extension_types=extension_types,
+                type_variations=type_variations,
+            )
+            return (dtype, [])
         case "interval_year_to_month":
             raise NotImplementedError
         case "interval_day_to_second":
             raise NotImplementedError
         case "interval_compound":
             raise NotImplementedError
-        case "fixed_char":
-            raise NotImplementedError
-        case "var_char":
-            raise NotImplementedError
-        case "precision_timestamp_tz":
-            raise NotImplementedError
         case "struct":
             raise NotImplementedError
         case "map":
-            raise NotImplementedError
-        case "timestamp_tz":
-            raise NotImplementedError
-        case "uuid":
-            raise NotImplementedError
-        case "list":
-            raise NotImplementedError
-        case "empty_list":
-            # substrait_object.empty_list is a Type which needs to be converted
             raise NotImplementedError
         case "empty_map":
             # substrait_object.empty_map is a Type which needs to be converted
@@ -157,6 +210,36 @@ def _literal_value(
             raise NotImplementedError
         case literal_type:
             raise ValueError(f"unknown literal_type {literal_type}")
+
+
+def _list_element_type(types: list[_dtype.DType]) -> _dtype.DType:
+    first = types[0]
+    if all(dtype == first for dtype in types):
+        return first
+
+    # Empty lists declare the child type while populated lists infer it from values.
+    # Merge the nullable flags at every depth, keeping the leaf types strict.
+    def merge(fields: list["pa.Field[Any]"]) -> "pa.Field[Any]":
+        nullable = any(field.nullable for field in fields)
+        dtype = fields[0].type
+        list_types = (pa.ListType, pa.LargeListType, pa.ListViewType, pa.LargeListViewType)
+        children = [field.type.value_field for field in fields if isinstance(field.type, list_types)]
+        if len(children) == len(fields):
+            dtype = pa.list_(merge(children))
+        elif any(field.type != dtype for field in fields):
+            raise ValueError("Substrait list elements must share a type")
+        return pa.field("item", dtype, nullable=nullable)
+
+    field = merge([pa.field("item", dtype.to_arrow_type(), nullable=dtype.is_nullable()) for dtype in types])
+    return _dtype.DType.from_arrow(field.type, non_nullable=not field.nullable)
+
+
+def _uuid_dtype(nullable: bool) -> _dtype.DType:
+    if hasattr(pa, "uuid"):
+        return _dtype.DType.from_arrow(pa.uuid(), non_nullable=not nullable)
+    if nullable:
+        raise NotImplementedError("Nullable UUID literals require PyArrow 18 or newer")
+    return scalar(UUID(int=0)).dtype
 
 
 def _temporal_scalar(value: int, arrow_type: pa.DataType) -> Scalar:
@@ -224,6 +307,16 @@ def _type_to_dtype(
             )
         case "string":
             return _dtype.utf8(nullable=_nullability(substrait_type.string.nullability, force_nullable=force_nullable))
+        case "fixed_char":
+            return _dtype.utf8(
+                nullable=_nullability(substrait_type.fixed_char.nullability, force_nullable=force_nullable),
+            )
+        case "varchar":
+            return _dtype.utf8(
+                nullable=_nullability(substrait_type.varchar.nullability, force_nullable=force_nullable),
+            )
+        case "uuid":
+            return _uuid_dtype(_nullability(substrait_type.uuid.nullability, force_nullable=force_nullable))
         case "binary":
             return _dtype.binary(
                 nullable=_nullability(substrait_type.binary.nullability, force_nullable=force_nullable)

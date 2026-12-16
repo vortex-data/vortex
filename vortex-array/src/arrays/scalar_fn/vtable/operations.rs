@@ -63,10 +63,18 @@ impl ScalarFnProbe<'_, '_> {
             {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
-            inputs.push(ConstantArray::new(value, 1).into_array());
+            inputs.push(value);
         }
-
         self.execute_inputs(inputs)
+    }
+
+    /// Execute function over inputs already read for this row, one per child slot.
+    pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
+        let inputs = inputs
+            .into_iter()
+            .map(|value| ConstantArray::new(value, 1).into_array())
+            .collect();
+        self.execute_arrays(inputs)
     }
 
     /// Execute the function over this row of its inputs, which stay lazy.
@@ -81,11 +89,11 @@ impl ScalarFnProbe<'_, '_> {
             .iter_children()
             .map(|child| child.slice(row.clone()))
             .collect::<VortexResult<Vec<_>>>()?;
-        self.execute_inputs(inputs)
+        self.execute_arrays(inputs)
     }
 
     /// Execute the function over one-row inputs and read the resulting row.
-    fn execute_inputs(&mut self, inputs: Vec<ArrayRef>) -> VortexResult<Scalar> {
+    fn execute_arrays(&mut self, inputs: Vec<ArrayRef>) -> VortexResult<Scalar> {
         let args = VecExecutionArgs::new(inputs, 1);
         let result = self.state.array().scalar_fn().execute(&args, self.ctx)?;
         match result.execute::<Columnar>(self.ctx)? {

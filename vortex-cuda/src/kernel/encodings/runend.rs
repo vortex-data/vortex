@@ -78,14 +78,25 @@ impl CudaExecute for RunEndExecutor {
             )));
         }
 
-        if values.validity()?.definitely_all_null() {
-            return ConstantArray::new(Scalar::null(values.dtype().clone()), output_len)
+        let all_null = |ctx: &mut CudaExecutionCtx| {
+            ConstantArray::new(Scalar::null(array.dtype().clone()), output_len)
                 .into_array()
-                .execute::<Canonical>(ctx.execution_ctx());
+                .execute::<Canonical>(ctx.execution_ctx())
+        };
+        if values.validity()?.definitely_all_null() {
+            return all_null(ctx);
         }
 
+        // Executing the values can resolve array-backed validity to AllInvalid.
+        let values = values
+            .execute_cuda(ctx)
+            .await?
+            .into_primitive()
+            .into_data_parts();
+        if values.validity.definitely_all_null() {
+            return all_null(ctx);
+        }
         let ends = ends.execute_cuda(ctx).await?.into_primitive();
-        let values = values.execute_cuda(ctx).await?.into_primitive();
 
         match_each_native_ptype!(values_ptype, |V| {
             match_each_unsigned_integer_ptype!(ends_ptype, |E| {
@@ -97,7 +108,7 @@ impl CudaExecute for RunEndExecutor {
 
 async fn decode_runend_typed<V: DeviceRepr + NativePType, E: DeviceRepr + NativePType>(
     ends: PrimitiveArray,
-    values: PrimitiveArray,
+    values: PrimitiveDataParts,
     offset: usize,
     output_len: usize,
     ctx: &mut CudaExecutionCtx,
@@ -113,8 +124,7 @@ async fn decode_runend_typed<V: DeviceRepr + NativePType, E: DeviceRepr + Native
         ptype: value_ptype,
         buffer: values_buffer,
         validity: values_validity,
-        ..
-    } = values.into_data_parts();
+    } = values;
 
     let PrimitiveDataParts {
         buffer: ends_buffer,
@@ -146,11 +156,6 @@ async fn decode_runend_typed<V: DeviceRepr + NativePType, E: DeviceRepr + Native
     })?;
 
     let output_validity = match values_validity {
-        Validity::NonNullable => Validity::NonNullable,
-        Validity::AllValid => Validity::AllValid,
-        Validity::AllInvalid => {
-            unreachable!("AllInvalid should be handled by RunEndExecutor::execute")
-        }
         Validity::Array(validity) => {
             // Expand the per-run validity bitmap through the same run mapping as the values.
             let validity_bools = validity.execute_cuda(ctx).await?.into_bool();
@@ -189,6 +194,7 @@ async fn decode_runend_typed<V: DeviceRepr + NativePType, E: DeviceRepr + Native
                     .into_array(),
             )
         }
+        validity => validity,
     };
 
     let output_device = CudaDeviceBuffer::new(output_slice)?;
@@ -212,6 +218,7 @@ mod tests {
     use vortex::buffer::Buffer;
     use vortex::encodings::runend::RunEnd;
     use vortex::encodings::runend::RunEndArray;
+    use vortex::encodings::sparse::Sparse;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
@@ -374,6 +381,46 @@ mod tests {
 
         assert_arrays_eq!(runend_array, gpu_result, &mut ctx);
 
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_cuda_runend_all_null_sparse_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+
+        let indices = Buffer::from(vec![1u8]).into_array();
+        let patches = PrimitiveArray::new(Buffer::from(vec![0i32]), Validity::AllInvalid);
+        let values = Sparse::try_new(
+            indices,
+            patches.into_array(),
+            3,
+            Scalar::null_native::<i32>(),
+            &mut ctx,
+        )?;
+        let ends = Buffer::from(vec![2u64, 5, 6]).into_array();
+        let runend = RunEnd::try_new(ends, values.into_array(), &mut ctx)?;
+
+        let values = runend.values();
+        assert!(matches!(values.validity()?, Validity::Array(_)));
+        let decoded = values
+            .clone()
+            .execute_cuda(&mut cuda_ctx)
+            .await?
+            .into_primitive();
+        assert!(matches!(decoded.validity()?, Validity::AllInvalid));
+
+        let result = RunEndExecutor
+            .execute(runend.into_array(), &mut cuda_ctx)
+            .await?
+            .into_host(cuda_ctx.execution_ctx())
+            .await?
+            .into_array();
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_option_iter([None::<i32>; 6]),
+            &mut ctx
+        );
         Ok(())
     }
 

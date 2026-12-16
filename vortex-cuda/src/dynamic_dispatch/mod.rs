@@ -1820,33 +1820,30 @@ mod tests {
     #[crate::test]
     async fn test_exactly_elements_per_block() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        // Exactly 2048 elements — one full block, no remainder
-        let bit_width: u8 = 6;
-        let len = 2048;
+        let len = ELEMENTS_PER_BLOCK as usize;
         let reference = 1000u32;
-        let max_val = (1u64 << bit_width).saturating_sub(1);
-        let residuals: Vec<u32> = (0..len)
-            .map(|i| (i as u64 % (max_val + 1)) as u32)
-            .collect();
-        let expected: Vec<u32> = residuals.iter().map(|&r| r + reference).collect();
+        let bp = bitpacked_array_u32(6, len, &mut ctx);
+        let array = FoR::try_new(bp.into_array(), reference.into())?.into_array();
+        let expected = PrimitiveArray::from_iter((reference..reference + 64).cycle().take(len));
 
-        let primitive = PrimitiveArray::new(Buffer::from(residuals), NonNullable);
-        let bp = BitPacked::encode(&primitive.into_array(), bit_width, &mut ctx)
-            .vortex_expect("bitpack");
-        let for_arr = FoR::try_new(
-            bp.into_array(),
-            Scalar::primitive(reference, Nullability::NonNullable),
-        )?;
-        let array = for_arr.into_array();
-
+        // Auto prefers the standalone FFOR kernel, so force each path on the same full block.
         let mut cuda_ctx = CudaSession::create_execution_ctx(&cuda_session())?;
-        let canonical = try_gpu_dispatch(&array, &mut cuda_ctx).await?;
-        let result = CanonicalCudaExt::into_host(canonical, cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        let expected_arr = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
-        assert_arrays_eq!(result, expected_arr, &mut ctx);
+        for mode in [
+            CudaDispatchMode::DynDispatchOnly,
+            CudaDispatchMode::StandaloneOnly,
+        ] {
+            cuda_ctx = cuda_ctx.with_dispatch_mode(mode);
+            let actual = try_gpu_dispatch(&array, &mut cuda_ctx).await?;
+            assert!(
+                actual.as_primitive().buffer_handle().is_on_device(),
+                "{mode:?}"
+            );
+            let actual = actual
+                .into_host(cuda_ctx.execution_ctx())
+                .await?
+                .into_array();
+            assert_arrays_eq!(actual, expected, &mut ctx);
+        }
         Ok(())
     }
 
