@@ -2769,20 +2769,24 @@ mod tests {
              Some(&b"short"[..]),
              Some(&b"this value is stored out of line in the heap"[..])],
         DType::Utf8(Nullability::NonNullable),
+        &[DictionaryExport::Preserve],
     )]
     #[case::partial_nulls(
         vec![Some(&b"alpha"[..]), None, Some(&b"gamma"[..]), None, Some(&b"epsilon"[..])],
         DType::Utf8(Nullability::Nullable),
+        &[DictionaryExport::Preserve, DictionaryExport::Decode],
     )]
     #[case::all_nulls(
         vec![None, None, None, None, None],
         DType::Binary(Nullability::Nullable),
+        &[DictionaryExport::Preserve],
     )]
     #[case::all_empty(
         vec![Some(&b""[..]), Some(&b""[..]), Some(&b""[..])],
         DType::Binary(Nullability::NonNullable),
+        &[DictionaryExport::Preserve],
     )]
-    #[case::empty(vec![], DType::Utf8(Nullability::NonNullable))]
+    #[case::empty(vec![], DType::Utf8(Nullability::NonNullable), &[DictionaryExport::Preserve])]
     // Cross multiple scan tiles with a ragged tail and a row pattern that shifts at tile boundaries.
     #[case::large_ragged_binary(
         [Some(&b"\xff"[..]), None, Some(&b""[..]), Some(&b"longer binary value"[..]), Some(&b"ab"[..])]
@@ -2791,16 +2795,16 @@ mod tests {
             .take(131_075)
             .collect(),
         DType::Binary(Nullability::Nullable),
+        &[DictionaryExport::Preserve],
     )]
     #[crate::test]
     async fn test_export_fsst_varbin_contents(
         #[case] values: Vec<Option<&'static [u8]>>,
         #[case] dtype: DType,
-        #[values(DictionaryExport::Preserve, DictionaryExport::Decode)] policy: DictionaryExport,
+        #[case] policies: &[DictionaryExport],
     ) -> VortexResult<()> {
         // Reject standalone FSST execution to catch eager canonicalization before direct export.
         let mut ctx = cuda_ctx_with_varbin_layout(VarBinExportLayout::VarBin)?
-            .with_dictionary_export(policy)
             .with_dispatch_mode(CudaDispatchMode::DynDispatchOnly);
         let fsst = fsst_array_from(&values, dtype.clone(), &mut ctx)?;
         // CUDA FSST needs a host symbol table. Upload codes and lengths to prevent CPU fallback.
@@ -2818,19 +2822,23 @@ mod tests {
             assert!(fsst.clone().execute_cuda(&mut ctx).await.is_err());
         }
 
-        let mut exported = fsst.export_device_array_with_schema(&mut ctx).await?;
         let expected_data_type = if matches!(dtype, DType::Utf8(_)) {
             DataType::Utf8
         } else {
             DataType::Binary
         };
-        assert_eq!(
-            Field::try_from(&exported.schema)?,
-            Field::new("", expected_data_type, dtype.is_nullable())
-        );
-        assert_varbin_contents(&exported.array.array, &values)?;
+        let expected_field = Field::new("", expected_data_type, dtype.is_nullable());
+        for &policy in policies {
+            ctx = ctx.with_dictionary_export(policy);
+            let mut exported = fsst
+                .clone()
+                .export_device_array_with_schema(&mut ctx)
+                .await?;
+            assert_eq!(Field::try_from(&exported.schema)?, expected_field);
+            assert_varbin_contents(&exported.array.array, &values)?;
 
-        unsafe { release_exported_array(&raw mut exported.array.array) };
+            unsafe { release_exported_array(&raw mut exported.array.array) };
+        }
         Ok(())
     }
 
