@@ -250,7 +250,7 @@ fn fold_filter_equalities(
             return projection;
         };
         let identical_when_equal = match &dtype {
-            DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) => true,
+            DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) | DType::FixedSizeBinary(..) => true,
             DType::Primitive(ptype, _) => ptype.is_int(),
             _ => false,
         };
@@ -1040,6 +1040,7 @@ mod tests {
     use vortex::encodings::parquet_variant::ParquetVariant;
     use vortex::expr::byte_length;
     use vortex::expr::eq;
+    use vortex::expr::fill_null;
     use vortex::expr::get_item;
     use vortex::expr::gt;
     use vortex::expr::lit as vx_lit;
@@ -1054,6 +1055,7 @@ mod tests {
     use vortex::layout::scan::metrics::ScanMetrics;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::metrics::MetricValue;
+    use vortex::scalar::Scalar;
     use vortex::scalar_fn::ScalarFnVTable;
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -2976,7 +2978,26 @@ mod tests {
         let folded = fold_filter_equalities(projection(lowered()), &[filter], &scope());
 
         // The literal takes the nullable dtype of the expression it replaces.
-        let literal = vx_lit(vortex::scalar::Scalar::utf8("a", Nullability::Nullable));
+        let literal = vx_lit(Scalar::utf8("a", Nullability::Nullable));
+        assert_eq!(folded, projection(literal));
+    }
+
+    #[rstest]
+    #[case::nonzero_width(&[0x80, 0xff], &[0, 0])]
+    #[case::zero_width(&[], &[])]
+    fn test_fold_filter_equalities_fixed_size_binary(#[case] bytes: &[u8], #[case] fill: &[u8]) {
+        let value = Scalar::fixed_size_binary(bytes.to_vec(), Nullability::NonNullable);
+        let fill = Scalar::fixed_size_binary(fill.to_vec(), Nullability::NonNullable);
+        let scope = DType::Struct(
+            StructFields::from_iter([("key", value.dtype().as_nullable())]),
+            Nullability::NonNullable,
+        );
+        let expr = fill_null(get_item("key", root()), vx_lit(fill));
+        let literal = vx_lit(value);
+        let filter = eq(expr.clone(), literal.clone());
+
+        let folded = fold_filter_equalities(projection(expr), &[filter], &scope);
+
         assert_eq!(folded, projection(literal));
     }
 

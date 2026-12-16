@@ -32,6 +32,7 @@ use tpcds::TpcDsBenchmark;
 use tpch::benchmark::TpcHBenchmark;
 use tpch_nested::Shape;
 use tpch_nested::TpcHNestedBenchmark;
+use tsbs::TsbsBenchmark;
 pub use utils::file::*;
 pub use utils::logging::*;
 use vortex::compressor::BtrBlocksCompressorBuilder;
@@ -43,6 +44,7 @@ use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::spatialbench::SpatialBenchBenchmark;
 use crate::vortex_queries::VortexBenchmark;
+use crate::westermo::WestermoBenchmark;
 
 pub mod appian;
 pub mod benchmark;
@@ -69,10 +71,13 @@ pub mod statpopgen;
 pub mod tpcds;
 pub mod tpch;
 pub mod tpch_nested;
+pub mod tsbs;
+pub mod tsmbench;
 pub mod utils;
 pub mod v3;
 pub mod vector_dataset;
 pub mod vortex_queries;
+pub mod westermo;
 
 pub use benchmark::Benchmark;
 pub use benchmark::TableSpec;
@@ -80,13 +85,13 @@ pub use datasets::BenchmarkDataset;
 pub use output::BenchmarkOutput;
 pub use output::create_output_writer;
 use vortex::VortexSessionDefault;
-use vortex::editions::DEFAULT_PREVIEW_EDITION;
 use vortex::editions::Edition;
 use vortex::editions::EditionDeclaration;
 use vortex::editions::EditionFamily;
 use vortex::editions::EditionId;
 use vortex::editions::EditionMember;
 use vortex::editions::EditionSessionExt;
+use vortex::editions::PREVIEW;
 use vortex::editions::UNSTABLE;
 pub use vortex::error::vortex_panic;
 use vortex::io::session::RuntimeSessionExt;
@@ -123,15 +128,14 @@ static UNSTABLE_BENCH_DECLARATION: EditionDeclaration = EditionDeclaration {
     added: &[EditionMember::layout(&"vortex.list")],
 };
 
-/// Enables the editions holding encodings not yet in `core` on `session`: the newest `preview`
-/// edition ([`DEFAULT_PREVIEW_EDITION`]) and [`UNSTABLE`]. Its compressor may then also choose
-/// those encodings.
+/// Enables [`PREVIEW`] and [`UNSTABLE`] so the compressor can choose encodings awaiting
+/// adoption into `core`.
 ///
 /// Every benchmark session calls this, so benchmarks measure Vortex files written with them.
 pub fn enable_unstable_encodings(session: &VortexSession) {
     session
-        .enable_edition(DEFAULT_PREVIEW_EDITION)
-        .vortex_expect("default preview edition is registered");
+        .enable_edition(PREVIEW)
+        .vortex_expect("preview edition is registered");
     session
         .enable_edition(UNSTABLE)
         .vortex_expect("unstable edition is registered");
@@ -458,6 +462,8 @@ pub enum BenchmarkArg {
     TpcDS,
     #[clap(name = "tpch-nested")]
     TpcHNested,
+    #[clap(name = "tsm-bench")]
+    TsmBench,
     #[clap(name = "statpopgen")]
     StatPopGen,
     #[clap(name = "fineweb")]
@@ -474,8 +480,10 @@ pub enum BenchmarkArg {
     PublicBi,
     #[clap(name = "spatialbench")]
     SpatialBench,
+    Tsbs,
     #[clap(name = "vortex")]
     VortexQueries,
+    Westermo,
 }
 
 /// Default scale factor for TPC-related benchmarks
@@ -557,6 +565,9 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = GithubArchiveBenchmark::with_remote_data_dir(remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::TsmBench => Ok(Box::new(tsmbench::TsmBench::new(
+            opts.get(REMOTE_DATA_KEY),
+        )?)),
         BenchmarkArg::Job => {
             let remote_data_dir = opts.get_as::<String>(REMOTE_DATA_KEY);
             let benchmark = JobBenchmark::with_remote_data_dir(remote_data_dir)?;
@@ -590,6 +601,8 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
             let benchmark = SpatialBenchBenchmark::new(scale_factor.to_string(), remote_data_dir)?;
             Ok(Box::new(benchmark) as _)
         }
+        BenchmarkArg::Tsbs => Ok(Box::new(TsbsBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
+        BenchmarkArg::Westermo => Ok(Box::new(WestermoBenchmark::new(opts.get(REMOTE_DATA_KEY))?)),
         BenchmarkArg::VortexQueries => {
             let mut benchmark = VortexBenchmark::new()?;
             if let Some(query) = opts.get("query") {

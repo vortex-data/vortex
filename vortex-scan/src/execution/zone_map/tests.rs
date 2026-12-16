@@ -32,14 +32,19 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
+use vortex_array::memory::BufferAllocatorRef;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
@@ -62,6 +67,8 @@ use vortex_expr::stats::all_null;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_expr::stats::stat;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::in_list;
+use vortex_functions::expr::in_list_of_with_mode;
 use vortex_functions::expr::is_null;
 use vortex_mask::Mask;
 
@@ -552,6 +559,191 @@ fn zone_map_of(
         .collect();
     let array = StructArray::from_fields(&fields)?;
     ZoneMap::try_new(column_dtype, array, aggregate_fns, zone_len, row_count)
+}
+
+/// The falsifier of `root() IN list`, optionally after optimization prepares the list as a
+/// set.
+fn in_list_falsifier(
+    dtype: &DType,
+    list: Scalar,
+    optimized: bool,
+) -> VortexResult<BoundExpression> {
+    let mut expr = in_list(root(), lit(list)).bind(dtype)?;
+    if optimized {
+        expr = expr.optimize_recursive()?;
+    }
+    Ok(expr
+        .falsify(&SESSION)?
+        .vortex_expect("constant IN list has a falsifier"))
+}
+
+/// `value` as a scalar of `dtype`, so that each dtype orders values as integers.
+fn ordered_scalar(dtype: &DType, value: i64) -> Scalar {
+    match dtype {
+        DType::Utf8(_) => Scalar::utf8(format!("{value:04}"), Nullability::Nullable),
+        _ => Scalar::from(Some(i32::try_from(value).vortex_expect("value fits i32"))),
+    }
+}
+
+fn ordered_array(
+    dtype: &DType,
+    values: impl IntoIterator<Item = Option<i64>>,
+) -> VortexResult<ArrayRef> {
+    let mut builder = builder_with_capacity_in(dtype, 0, BufferAllocatorRef::static_ref());
+    for value in values {
+        builder.append_scalar(&value.map_or_else(
+            || Scalar::null(dtype.clone()),
+            |value| ordered_scalar(dtype, value),
+        ))?;
+    }
+    Ok(builder.finish())
+}
+
+/// Above 16 members, a zone between two members is pruned. The list also holds a duplicate
+/// and a null.
+#[rstest]
+fn large_in_list_prunes_gaps_between_members(
+    #[values(
+        DType::Primitive(PType::I32, Nullability::Nullable),
+        DType::Utf8(Nullability::Nullable)
+    )]
+    dtype: DType,
+    #[values(false, true)] optimized: bool,
+) -> VortexResult<()> {
+    let list = Scalar::list(
+        Arc::new(dtype.clone()),
+        (1..=20)
+            .rev()
+            .chain([10])
+            .map(|value| ordered_scalar(&dtype, value * 10))
+            .chain([Scalar::null(dtype.clone())])
+            .collect(),
+        Nullability::NonNullable,
+    );
+    // Zones below the members, on the first, in a gap, around a middle member, on the last,
+    // above the members, and without stats.
+    let mins = ordered_array(
+        &dtype,
+        [
+            Some(0),
+            Some(10),
+            Some(11),
+            Some(95),
+            Some(200),
+            Some(201),
+            None,
+        ],
+    )?;
+    let maxs = ordered_array(
+        &dtype,
+        [
+            Some(5),
+            Some(10),
+            Some(19),
+            Some(105),
+            Some(200),
+            Some(300),
+            None,
+        ],
+    )?;
+    let zone_map = zone_map_of(
+        dtype.clone(),
+        &[(Stat::Min, mins), (Stat::Max, maxs)],
+        4,
+        28,
+    )?;
+    let proof = in_list_falsifier(&dtype, list, optimized)?;
+    assert_arrays_eq!(
+        zone_map.prune(&proof, &SESSION)?.into_array(),
+        BoolArray::from_iter([true, false, true, false, false, true, false]),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+/// Above 16 members, a float order other than the total order prunes only by the list's
+/// bounds.
+#[test]
+fn large_float_in_list_without_total_order_prunes_by_bounds() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    let members = (0..20)
+        .map(|value| Scalar::from(Some(f64::from(value * 10))))
+        .collect();
+    let expr = in_list_of_with_mode(
+        root(),
+        dtype.clone(),
+        members,
+        CompareMode::new(FloatOrder::Canonical),
+    )?;
+    let proof = falsify(&expr, dtype.clone());
+    let zone_map = zone_map_of(
+        dtype,
+        &[
+            (
+                Stat::Min,
+                PrimitiveArray::from_option_iter([Some(11.0f64), Some(200.0), Some(-5.0)])
+                    .into_array(),
+            ),
+            (
+                Stat::Max,
+                PrimitiveArray::from_option_iter([Some(19.0f64), Some(300.0), Some(-1.0)])
+                    .into_array(),
+            ),
+            (
+                Stat::NaNCount,
+                PrimitiveArray::new(buffer![0u64, 0, 0], Validity::AllValid).into_array(),
+            ),
+        ],
+        4,
+        12,
+    )?;
+    assert_arrays_eq!(
+        zone_map.prune(&proof, &SESSION)?.into_array(),
+        BoolArray::from_iter([false, true, true]),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[rstest]
+fn large_float_in_list_preserves_nan_and_signed_zero(
+    #[values(false, true)] optimized: bool,
+    #[values(false, true)] nan_stats: bool,
+) -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    let list = Scalar::list(
+        Arc::new(dtype.clone()),
+        (10..30)
+            .map(|value| Scalar::from(Some(f64::from(value))))
+            .chain([Some(-0.0f64).into(), Some(f64::NAN).into()])
+            .collect(),
+        Nullability::NonNullable,
+    );
+    let bounds =
+        PrimitiveArray::from_option_iter([Some(5.0f64), Some(5.0), Some(-0.0), Some(0.0), None])
+            .into_array();
+    let mut stats = vec![(Stat::Min, bounds.clone()), (Stat::Max, bounds)];
+    if nan_stats {
+        stats.push((
+            Stat::NaNCount,
+            PrimitiveArray::new(buffer![1u64, 0, 0, 0, 0], Validity::AllValid).into_array(),
+        ));
+    }
+    let zone_map = zone_map_of(dtype.clone(), &stats, 4, 20)?;
+    let proof = in_list_falsifier(&dtype, list, optimized)?;
+    // Zone zero holds a matching NaN outside its finite extrema, so it must never be
+    // pruned.
+    let expected = if nan_stats {
+        [false, true, false, true, false]
+    } else {
+        [false; 5]
+    };
+    assert_arrays_eq!(
+        zone_map.prune(&proof, &SESSION)?.into_array(),
+        BoolArray::from_iter(expected),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
 }
 
 #[test]

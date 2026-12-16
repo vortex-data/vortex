@@ -714,8 +714,8 @@ pub fn variant_pack(core: Expression, shredded: Expression, complete: bool) -> E
     VariantPack.new_expr(VariantPackOptions::new(complete), [core, shredded])
 }
 
-/// Creates an expression that shreds the unshredded Variant `child` by `schema`, keeping the
-/// values it holds.
+/// Shreds the Variant `child` by `schema`, replacing any previous shredding.
+/// A root Variant schema folds the typed columns back into storage.
 pub fn variant_shred(child: Expression, schema: DType) -> Expression {
     VariantShred.new_expr(VariantShredOptions::new(schema), vec![child])
 }

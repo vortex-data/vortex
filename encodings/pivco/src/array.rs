@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use pivco::ByteDecoder;
 use pivco::ByteOptions;
+use pivco::BytePredicate;
 use pivco::BytesView;
 use pivco::EncodedBytes;
 use pivco::MAX_BYTE_BLOCK_SIZE;
@@ -32,8 +33,11 @@ use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
+use vortex_array::arrays::Bool;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
@@ -345,9 +349,15 @@ impl PivcoData {
         validity: &Validity,
     ) -> VortexResult<()> {
         vortex_ensure!(
-            matches!(dtype, DType::Primitive(PType::U8, _)),
-            "PivcoArray requires a u8 dtype, got {dtype}"
+            matches!(dtype, DType::Primitive(PType::U8, _) | DType::Bool(_)),
+            "PivcoArray requires a u8 or bool dtype, got {dtype}"
         );
+        if matches!(dtype, DType::Bool(_)) {
+            vortex_ensure!(
+                self.tree.rank_to_sym().iter().all(|&s| s <= 1),
+                "Bool PivcoArray tree must only contain symbols 0 and 1"
+            );
+        }
         vortex_ensure_eq!(dtype.nullability(), validity.nullability());
         if let Some(validity_len) = validity.maybe_len() {
             vortex_ensure_eq!(
@@ -507,28 +517,64 @@ impl PivcoData {
     pub(crate) fn get(&self, index: usize) -> VortexResult<u8> {
         let pos = self.offset + index;
         let block = pos / self.block_size;
+        self.with_block(block, |wire, len, raw| {
+            let idx = pos % self.block_size;
+            if raw {
+                return wire
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"));
+            }
+            decode_symbol_at(&self.tree, wire, len, idx).map_err(map_pivco_err)
+        })
+    }
+
+    /// Visit one physical block without scanning offsets for the rest of the column.
+    pub fn with_decoded_block<R>(
+        &self,
+        block: usize,
+        f: impl FnOnce(&[u8]) -> VortexResult<R>,
+    ) -> VortexResult<R> {
+        self.with_block(block, |wire, len, raw| {
+            if raw {
+                return f(wire);
+            }
+            let mut decoder = ByteDecoder::for_tree(&self.tree, self.block_size);
+            f(decoder
+                .decode_block_slice(&self.tree, wire, len)
+                .map_err(map_pivco_err)?)
+        })
+    }
+
+    fn with_block<R>(
+        &self,
+        block: usize,
+        f: impl FnOnce(&[u8], usize, bool) -> VortexResult<R>,
+    ) -> VortexResult<R> {
         let num_blocks = self.num_blocks();
-        vortex_ensure!(block < num_blocks, "PivcoArray index {index} out of bounds");
+        vortex_ensure!(block < num_blocks, "PivcoArray block {block} out of bounds");
         let offsets = self.block_offsets.try_to_host_sync()?;
         let payload = self.payload.try_to_host_sync()?;
         let lo = le_u32_at(offsets.as_slice(), block)?;
-        let hi = le_u32_at(offsets.as_slice(), block + 1)?;
+        let hi = le_u32_entry(offsets.as_slice(), block + 1)?;
+        let raw = hi & RAW_BLOCK_BIT != 0;
+        let end = usize::try_from(hi & BLOCK_OFFSET_MASK)?;
         let wire = payload
             .as_slice()
-            .get(lo..hi)
+            .get(lo..end)
             .ok_or_else(|| vortex_err!("PivcoArray block {block} out of payload bounds"))?;
-        if le_u32_entry(offsets.as_slice(), block + 1)? & RAW_BLOCK_BIT != 0 {
-            return wire
-                .get(pos % self.block_size)
-                .copied()
-                .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"));
-        }
-        let block_len = if block + 1 == num_blocks {
+        let len = if block + 1 == num_blocks {
             self.last_block_len
         } else {
             self.block_size
         };
-        decode_symbol_at(&self.tree, wire, block_len, pos % self.block_size).map_err(map_pivco_err)
+        let wire = if raw {
+            wire.get(..len)
+                .ok_or_else(|| vortex_err!("PivcoArray raw block {block} is too short"))?
+        } else {
+            wire
+        };
+        f(wire, len, raw)
     }
 
     /// Decodes the array's `len` bytes.
@@ -555,6 +601,63 @@ impl PivcoData {
                 )
             }
             .map_err(map_pivco_err)
+        })?;
+        Ok(PrimitiveArray::new(out.freeze(), validity))
+    }
+
+    /// Decodes a `DType::Bool` array straight into a packed [`BitBuffer`] via `Eq(1)` spine
+    /// evaluation, avoiding an intermediate 1-byte-per-bool buffer.
+    pub(crate) fn decompress_bool(
+        &self,
+        len: usize,
+        validity: Validity,
+    ) -> VortexResult<BoolArray> {
+        let bits = self
+            .evaluate_predicate(len, BytePredicate::Eq(1))?
+            .ok_or_else(|| vortex_err!("PivcoArray failed to evaluate bool Eq(1) predicate"))?;
+        Ok(BoolArray::new(bits, validity))
+    }
+
+    /// Decodes the array's `len` bytes block by block and maps each byte through `map` straight
+    /// into a `Buffer<T>`, avoiding a full-length intermediate `u8` buffer.
+    pub(crate) fn decompress_mapped<T: vortex_array::dtype::NativePType>(
+        &self,
+        len: usize,
+        validity: Validity,
+        ctx: &mut ExecutionCtx,
+        mut map: impl FnMut(u8) -> T,
+    ) -> VortexResult<PrimitiveArray> {
+        if len == 0 {
+            return Ok(PrimitiveArray::new(Buffer::<T>::empty(), validity));
+        }
+        let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
+        let start = self.offset;
+        let end = self.offset + len;
+        self.with_view(|view| {
+            let block_size = view.block_size();
+            let first_block = start / block_size;
+            let end_block = end.div_ceil(block_size);
+            let mut decoder = ByteDecoder::for_tree(&self.tree, block_size);
+            for block in first_block..end_block {
+                let block_start = block * block_size;
+                let block_len = view.block_len(block);
+                let lo = start.saturating_sub(block_start);
+                let hi = (end - block_start).min(block_len);
+                let slice = if view.block_is_raw(block) {
+                    &view.block_payload(block)[lo..hi]
+                } else {
+                    let decoded = decoder
+                        .decode_block_slice(
+                            view.block_tree(block),
+                            view.block_payload(block),
+                            block_len,
+                        )
+                        .map_err(map_pivco_err)?;
+                    &decoded[lo..hi]
+                };
+                out.extend(slice.iter().map(|&b| map(b)));
+            }
+            Ok(())
         })?;
         Ok(PrimitiveArray::new(out.freeze(), validity))
     }
@@ -592,6 +695,112 @@ impl PivcoData {
                 .slice(4 * first_block..4 * (end_block + 1)),
             self.payload.clone(),
         )
+    }
+
+    /// Decodes each block into a reusable L1-resident scratch slice and invokes `f(block_idx, bytes)`.
+    pub fn for_each_block<F>(&self, len: usize, mut f: F) -> VortexResult<()>
+    where
+        F: FnMut(usize, &[u8]),
+    {
+        self.for_each_selected_block(len, |_, _, _| true, |b, _, bytes| f(b, bytes))
+    }
+
+    /// Decodes only blocks for which `should_decode(block_idx, elem_start, block_len)` returns
+    /// `true`, passing the reusable L1-resident scratch slice to `f(block_idx, elem_start, bytes)`.
+    pub fn for_each_selected_block<P, F>(
+        &self,
+        len: usize,
+        should_decode: P,
+        mut f: F,
+    ) -> VortexResult<()>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(usize, usize, &[u8]),
+    {
+        self.try_for_each_selected_block(len, should_decode, |block, start, bytes| {
+            f(block, start, bytes);
+            Ok(())
+        })
+    }
+
+    /// Visits selected physical blocks, stopping at the first callback or decoding error.
+    /// The predicate receives the block index, physical start and row count. The callback
+    /// receives the same index and start with all bytes of the block, including sliced edges.
+    pub fn try_for_each_selected_block<P, F>(
+        &self,
+        len: usize,
+        mut should_decode: P,
+        mut f: F,
+    ) -> VortexResult<()>
+    where
+        P: FnMut(usize, usize, usize) -> bool,
+        F: FnMut(usize, usize, &[u8]) -> VortexResult<()>,
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        self.with_view(|view| {
+            let mut decoder: Option<ByteDecoder> = None;
+            let num_blocks = view.num_blocks();
+            let mut elem_start = 0usize;
+            for block in 0..num_blocks {
+                let blen = view.block_len(block);
+                if should_decode(block, elem_start, blen) {
+                    let slice = if view.block_is_raw(block) {
+                        &view.block_payload(block)[..blen]
+                    } else {
+                        let dec = decoder.get_or_insert_with(|| {
+                            ByteDecoder::for_tree(self.tree.as_ref(), self.block_size)
+                        });
+                        dec.decode_block_slice(
+                            view.block_tree(block),
+                            view.block_payload(block),
+                            blen,
+                        )
+                        .map_err(map_pivco_err)?
+                    };
+                    f(block, elem_start, slice)?;
+                }
+                elem_start += blen;
+            }
+            Ok(())
+        })
+    }
+
+    /// Evaluates `(Lt(target), Eq(target))` via spine-walking on an order-preserving tree.
+    pub fn eval_lt_eq(
+        &self,
+        len: usize,
+        target: u8,
+    ) -> VortexResult<Option<(BitBuffer, BitBuffer)>> {
+        if !self.tree.is_order_preserving() {
+            return Ok(None);
+        }
+        let lt = self.evaluate_predicate(len, BytePredicate::Lt(target))?;
+        let eq = self.evaluate_predicate(len, BytePredicate::Eq(target))?;
+        Ok(lt.zip(eq))
+    }
+
+    /// Evaluates `pred` over the array's `len` bytes by walking only each block's tree spine,
+    /// returning `None` when the tree cannot answer it (an ordering predicate on a Huffman tree).
+    pub(crate) fn evaluate_predicate(
+        &self,
+        len: usize,
+        pred: BytePredicate,
+    ) -> VortexResult<Option<BitBuffer>> {
+        let ordering = !matches!(pred, BytePredicate::Eq(_) | BytePredicate::NotEq(_));
+        if ordering && !self.tree.is_order_preserving() {
+            return Ok(None);
+        }
+        if len == 0 {
+            return Ok(Some(BitBuffer::new(ByteBuffer::empty(), 0)));
+        }
+        let bits = self.with_view(|view| view.evaluate_predicate(pred).map_err(map_pivco_err))?;
+        Ok(Some(BitBuffer::new_with_offset(
+            ByteBuffer::from(bits),
+            len,
+            self.offset,
+        )))
     }
 }
 
@@ -697,6 +906,106 @@ impl Pivco {
         out.statistics().inherit_from(array.statistics());
         Ok(out)
     }
+
+    /// Encodes a [`BoolArray`] with adaptive skewed-bitmap coding (`PHA`).
+    pub fn encode_bool(
+        array: ArrayView<'_, Bool>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<PivcoArray> {
+        Self::encode_bool_with_options(
+            array,
+            ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE),
+            ctx,
+        )
+    }
+
+    /// Encodes a [`BoolArray`] with explicit [`ByteOptions`].
+    ///
+    /// A `block_size` of `0` selects [`DEFAULT_BLOCK_SIZE`]. `segment_blocks` is ignored: the
+    /// array is always coded with a single tree. Null slots are filled with the majority valid bit.
+    pub fn encode_bool_with_options(
+        array: ArrayView<'_, Bool>,
+        opts: ByteOptions,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<PivcoArray> {
+        let dtype = array.dtype().clone();
+        vortex_ensure!(
+            matches!(dtype, DType::Bool(_)),
+            "Pivco::encode_bool requires a bool dtype, got {dtype}"
+        );
+        let block_size = if opts.block_size == 0 {
+            DEFAULT_BLOCK_SIZE
+        } else {
+            opts.block_size
+        };
+        let opts = opts.with_block_size(block_size).with_segment_blocks(0);
+        let len = array.len();
+        let validity = array.validity()?;
+        let bits = array.to_bit_buffer();
+
+        let input: Vec<u8> = match validity.execute_mask(len, ctx)? {
+            Mask::AllTrue(_) => unpack_bits_to_bytes(&bits),
+            Mask::AllFalse(_) => vec![0u8; len],
+            Mask::Values(mask) => {
+                let valid = mask.bit_buffer();
+                let mut bytes = unpack_bits_to_bytes(&bits);
+                let valid_true = (&bits & valid).true_count();
+                let fill = u8::from(valid_true > valid.true_count() / 2);
+                select_valid(&mut bytes, valid, fill);
+                bytes
+            }
+        };
+
+        let encoded = EncodedBytes::encode(&input, opts).map_err(map_pivco_err)?;
+        let tree = Arc::new(encoded.tree().clone());
+        let data = if len == 0 {
+            let tree_bytes: Arc<[u8]> = Arc::from(tree.to_bytes());
+            PivcoData::empty(block_size, tree, tree_bytes)
+        } else {
+            let num_blocks = encoded.num_blocks();
+            PivcoData::try_new(
+                block_size,
+                0,
+                len - (num_blocks - 1) * block_size,
+                tree,
+                BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                    encoded.block_offsets_le(),
+                    Alignment::of::<u32>(),
+                )),
+                BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                    encoded.payload(),
+                    Alignment::of::<u32>(),
+                )),
+            )?
+        };
+        let out = Self::try_new(dtype, len, data, validity)?;
+        out.statistics().inherit_from(array.statistics());
+        Ok(out)
+    }
+}
+
+/// Unpacks a [`BitBuffer`] into `{0, 1}` bytes, 64 bits per word using [`BYTE_MASKS`].
+fn unpack_bits_to_bytes(bits: &BitBuffer) -> Vec<u8> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut out = vec![0u8; bits.len()];
+    let mut words = bits.chunks().iter_padded();
+    let (chunks, tail) = out.as_chunks_mut::<64>();
+    for (chunk, word) in chunks.iter_mut().zip(&mut words) {
+        if word == 0 {
+            continue;
+        }
+        let (groups, _) = chunk.as_chunks_mut::<8>();
+        for (k, group) in groups.iter_mut().enumerate() {
+            *group = (BYTE_MASKS[((word >> (8 * k)) & 0xFF) as usize] & ONES).to_le_bytes();
+        }
+    }
+    if let Some(word) = words.next() {
+        for (k, group) in tail.chunks_mut(8).enumerate() {
+            let bytes = (BYTE_MASKS[((word >> (8 * k)) & 0xFF) as usize] & ONES).to_le_bytes();
+            group.copy_from_slice(&bytes[..group.len()]);
+        }
+    }
+    out
 }
 
 /// Spreads each bit of a byte over a whole byte of a `u64`: bit `i` set gives byte `i` all ones.
@@ -847,6 +1156,10 @@ impl VTable for Pivco {
         require_validity!(array, PivcoSlots::VALIDITY_CHILD);
         let view = array.as_view();
         let validity = Self::validity(view)?;
+        if matches!(view.dtype(), DType::Bool(_)) {
+            let decoded = view.data().decompress_bool(view.len(), validity)?;
+            return Ok(ExecutionResult::done(decoded.into_array()));
+        }
         let decoded = view.data().decompress(view.len(), validity, ctx)?;
         Ok(ExecutionResult::done(decoded.into_array()))
     }
@@ -876,6 +1189,9 @@ impl OperationsVTable<Pivco> for Pivco {
             );
         }
         let value = array.data().get(index)?;
+        if matches!(array.dtype(), DType::Bool(_)) {
+            return Ok(Scalar::bool(value != 0, array.dtype().nullability()));
+        }
         Ok(Scalar::primitive(value, array.dtype().nullability()))
     }
 }

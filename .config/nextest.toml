@@ -5,3 +5,4 @@ slow-timeout = { period = "30s", terminate-after = 5 }
 # may run for many minutes. Stop one only after 30 minutes.
 [profile.hegel-nightly]
 slow-timeout = { period = "60s", terminate-after = 30 }
+junit = { path = "junit.xml" }

@@ -196,6 +196,15 @@ pub(crate) fn logical_shredded_from_parquet_typed_value(
     logical_shredded_with_residual(metadata, typed_value, ctx).map(|(shredded, _)| shredded)
 }
 
+/// Expose the offsets and element wrappers of a shredded list, including
+/// lists read back as views or chunked arrays.
+pub(crate) fn shredded_list(typed: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
+    match typed.as_opt::<List>() {
+        Some(list) => Ok(list.into_owned()),
+        None => list_from_list_view(typed.execute::<ListViewArray>(ctx)?, ctx),
+    }
+}
+
 /// Converts a Parquet `typed_value` tree and reports whether any nested field carries non-null
 /// residual `value` bytes that still reference `metadata`.
 fn logical_shredded_with_residual(
@@ -206,10 +215,7 @@ fn logical_shredded_with_residual(
     if typed_value.dtype().is_list() {
         // Lists keep their offsets and validity. Each element reads its row's metadata, so the
         // elements are taken from a `ListArray` whose offsets map elements to rows.
-        let list_array = match typed_value.as_opt::<List>() {
-            Some(list_array) => list_array.into_owned(),
-            None => list_from_list_view(typed_value.execute::<ListViewArray>(ctx)?, ctx)?,
-        };
+        let list_array = shredded_list(typed_value, ctx)?;
 
         // A sliced list keeps elements that no row uses. Remove them, so that each element
         // has the metadata of a row and no work is done for unused elements.
@@ -456,15 +462,8 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    // A shredded list read from a file can be chunked, lazy or a list view, which hides its
-    // elements.
-    let shredded = if shredded.dtype().is_list() && !shredded.is::<List>() {
-        let list_view = shredded.execute::<ListViewArray>(ctx)?;
-        list_from_list_view(list_view, ctx)?.into_array()
-    } else {
-        shredded
-    };
-    if let Some(list_array) = shredded.as_opt::<List>() {
+    if shredded.dtype().is_list() {
+        let list_array = shredded_list(shredded, ctx)?;
         let elements =
             parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
         return Ok(ListArray::try_new(

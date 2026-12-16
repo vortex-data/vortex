@@ -6,23 +6,36 @@ use std::sync::LazyLock;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use arrow_schema::DataType;
+use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantBuilderExt;
 use parquet_variant::VariantDecimal4;
+use parquet_variant::VariantDecimal8;
+use parquet_variant::VariantDecimal16;
+use parquet_variant::VariantMetadata;
+use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::json_to_variant;
+use parquet_variant_compute::shred_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::dtype::StructFields;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -34,8 +47,10 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_session::VortexSession;
 
+use super::shred;
 use crate::InferredShredding;
 use crate::ParquetVariant;
+use crate::ParquetVariantArraySlotsExt;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -60,11 +75,12 @@ fn utf8() -> DType {
     DType::Utf8(Nullability::Nullable)
 }
 
+fn list(element: DType) -> DType {
+    DType::List(Arc::new(element), Nullability::Nullable)
+}
+
 fn object(fields: &[(&str, DType)]) -> DType {
-    DType::Struct(
-        StructFields::from_iter(fields.iter().map(|(name, dtype)| (*name, dtype.clone()))),
-        Nullability::Nullable,
-    )
+    DType::struct_(fields.iter().cloned(), Nullability::Nullable)
 }
 
 fn shred_into(array: ArrayRef, dtype: DType) -> VortexResult<ArrayRef> {
@@ -84,18 +100,30 @@ fn shredded() -> VortexResult<ArrayRef> {
     shred_into(variants()?, dtype)
 }
 
-/// The names of the fields of the shredded child of `array`.
-fn shredded_names(array: ArrayRef) -> VortexResult<Vec<String>> {
-    let shredded = array
-        .execute::<VariantArray>(&mut SESSION.create_execution_ctx())?
+fn shredded_names(array: ArrayRef) -> VortexResult<FieldNames> {
+    let variant = array.execute::<VariantArray>(&mut SESSION.create_execution_ctx())?;
+    let shredded = variant
+        .shredded()
+        .ok_or_else(|| vortex_err!("not shredded"))?;
+    Ok(shredded.dtype().as_struct_fields().names().clone())
+}
+
+fn typed_field(array: &ArrayRef, name: &str) -> VortexResult<ArrayRef> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let variant = array.as_::<Variant>();
+    let object = variant
         .shredded()
         .ok_or_else(|| vortex_err!("not shredded"))?
-        .dtype()
-        .clone();
-    let DType::Struct(fields, _) = shredded else {
-        return Err(vortex_err!("shredded as {shredded}"));
-    };
-    Ok(fields.names().iter().map(|name| name.to_string()).collect())
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
+    let field = object
+        .unmasked_field_by_name(name)?
+        .clone()
+        .execute::<VariantArray>(&mut ctx)?;
+    field
+        .shredded()
+        .cloned()
+        .ok_or_else(|| vortex_err!("{name} is not shredded"))
 }
 
 fn get(array: ArrayRef, path: &[&str], dtype: DType) -> VortexResult<ArrayRef> {
@@ -114,6 +142,77 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
             ("commit", object(&[("collection", utf8())])),
             ("kind", utf8()),
         ]))
+    );
+    Ok(())
+}
+
+#[test]
+fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"longer than an inline view","nested":{"short":"x"}}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let nested = object(&[("short", utf8())]);
+    let storage = shred(
+        raw,
+        &object(&[("a", utf8()), ("nested", nested.clone())]),
+        &mut ctx,
+    )?;
+    // A valid unsorted dictionary can contain duplicates. Extending it to
+    // unshred these fields would renumber IDs. Inference needs only the views.
+    let dictionary = [1, 2, 0, 1, 2, b'x', b'x'];
+    assert_eq!(VariantMetadata::try_new(&dictionary)?.len(), 2);
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        VarBinViewArray::from_iter_bin([dictionary]).into_array(),
+        None,
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?
+    .into_array();
+    let policy = InferredShredding::default().with_max_fields(1);
+    assert_eq!(
+        policy.infer_schema(&input, &mut ctx)?,
+        Some(object(&[("nested", nested)]))
+    );
+    assert_eq!(
+        policy.with_max_depth(1).infer_schema(&input, &mut ctx)?,
+        Some(object(&[("a", utf8())]))
+    );
+    Ok(())
+}
+
+#[test]
+fn inference_combines_typed_and_residual_observations() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"event":{"name":"a","code":"x"},"mixed":"text"}"#),
+        Some(r#"{"event":{"name":"b"},"mixed":7}"#),
+        None,
+        Some(r#"{"event":{"name":"c","code":"z"},"mixed":null}"#),
+        Some(r#"{"event":{"name":"d"}}"#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let event = object(&[("code", utf8()), ("name", utf8())]);
+    let schema = object(&[("event", event.clone()), ("mixed", utf8())]);
+    let other = object(&[("event", object(&[("name", utf8())]))]);
+    let sample = ChunkedArray::from_iter([
+        shred_into(raw.slice(0..3)?, schema)?,
+        shred_into(raw.slice(3..4)?, other.clone())?,
+        raw.slice(4..5)?,
+    ])
+    .into_array();
+    // code occurs once in a column and once in a residual, among four non-SQL-null rows.
+    let policy = InferredShredding::default().with_min_presence_percent(50);
+    assert_eq!(
+        policy.infer_schema(&sample, &mut ctx)?,
+        Some(object(&[("event", event)]))
+    );
+    assert_eq!(
+        policy
+            .with_min_presence_percent(51)
+            .infer_schema(&sample, &mut ctx)?,
+        Some(other)
     );
     Ok(())
 }
@@ -140,11 +239,7 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
 
 #[test]
 fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
-    let nullable = Nullability::Nullable;
-    let overrides = DType::struct_(
-        [("commit", DType::struct_([("operation", utf8())], nullable))],
-        nullable,
-    );
+    let overrides = object(&[("commit", object(&[("operation", utf8())]))]);
     let policy = InferredShredding::default()
         .with_overrides(overrides.clone())
         .with_excluded_paths([VariantPath::field("kind")])
@@ -183,7 +278,11 @@ fn infers_and_shreds_boolean_integer_and_float_scalars() -> VortexResult<()> {
     ]);
     let schema = InferredShredding::default().infer_schema(&array, &mut ctx)?;
     assert_eq!(schema, Some(expected.clone()));
-    let shredded = shred_into(array.clone(), expected)?;
+    let shredded = shred_into(array.clone(), expected.clone())?;
+    assert_eq!(
+        InferredShredding::default().infer_schema(&shredded, &mut ctx)?,
+        Some(expected)
+    );
     for (name, dtype) in [
         ("ok", DType::Bool(nullable)),
         ("count", DType::Primitive(PType::I64, nullable)),
@@ -215,49 +314,164 @@ fn mixed_widths_stay_in_residual_beside_typed_fields() -> VortexResult<()> {
     ]);
     let schema = InferredShredding::default().infer_schema(&raw, &mut ctx)?;
     assert_eq!(schema, Some(expected.clone()));
+    // The first count is typed I8 while the second count is in the residual
+    // as I16. Both widths must contribute to the decision.
+    let first = shred_into(
+        raw.slice(0..1)?,
+        object(&[("count", DType::Primitive(PType::I8, Nullability::Nullable))]),
+    )?;
+    let mixed = ChunkedArray::from_iter([first, raw.slice(1..2)?]).into_array();
+    assert_eq!(
+        InferredShredding::default().infer_schema(&mixed, &mut ctx)?,
+        Some(expected.clone())
+    );
     assert_arrays_eq!(shred_into(raw.clone(), expected)?, raw, &mut ctx);
     Ok(())
 }
 
+#[rstest]
+#[case::bool(DType::Bool(Nullability::Nullable), DataType::Boolean)]
+#[case::i8(DType::Primitive(PType::I8, Nullability::Nullable), DataType::Int8)]
+#[case::i16(DType::Primitive(PType::I16, Nullability::Nullable), DataType::Int16)]
+#[case::i32(DType::Primitive(PType::I32, Nullability::Nullable), DataType::Int32)]
+#[case::i64(DType::Primitive(PType::I64, Nullability::Nullable), DataType::Int64)]
+#[case::f32(DType::Primitive(PType::F32, Nullability::Nullable), DataType::Float32)]
+#[case::f64(DType::Primitive(PType::F64, Nullability::Nullable), DataType::Float64)]
+fn scalar_shredding_matches_arrow(
+    #[case] dtype: DType,
+    #[case] arrow_type: DataType,
+) -> VortexResult<()> {
+    let mut builder = VariantArrayBuilder::new(11);
+    for value in [
+        PqVariant::Int8(-2),
+        PqVariant::Int64(3),
+        PqVariant::Int16(128),
+        PqVariant::Int64(1_i64 << 40),
+        PqVariant::Decimal4(VariantDecimal4::try_new(45, 1)?),
+        PqVariant::Float(1.5),
+        PqVariant::Double(2.5),
+        PqVariant::BooleanTrue,
+        PqVariant::BooleanFalse,
+        PqVariant::Null,
+    ] {
+        builder.append_variant(value);
+    }
+    builder.append_null();
+    assert_shredding_matches_arrow(&builder.build(), dtype, &arrow_type)
+}
+
 #[test]
-fn integer_shredding_preserves_widths_and_scale_zero_decimals() -> VortexResult<()> {
-    let mut builder = VariantArrayBuilder::new(3);
-    builder.append_variant(PqVariant::Int64(1_i64 << 40));
-    builder.append_variant(PqVariant::Int8(2));
-    builder.append_variant(PqVariant::Decimal4(VariantDecimal4::try_new(3, 0)?));
-    let raw = ParquetVariant::from_arrow_variant(&builder.build(), &SESSION.arrow())?;
-    let schema = DType::Primitive(PType::I64, Nullability::Nullable);
-    let result = shred_into(raw.clone(), schema)?;
+fn integer_shredding_preserves_decimals_at_root_and_in_lists() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let variant = result.clone().execute::<VariantArray>(&mut ctx)?;
-    let typed = variant
-        .shredded()
-        .ok_or_else(|| vortex_err!("missing typed integers"))?;
-    assert!(typed.is_valid(0, &mut ctx)?);
-    assert!(typed.is_invalid(1, &mut ctx)?);
-    assert!(typed.is_invalid(2, &mut ctx)?);
-    assert_arrays_eq!(result, raw, &mut ctx);
+    let integer = DType::Primitive(PType::I64, Nullability::Nullable);
+    let decimals = [
+        PqVariant::Decimal4(VariantDecimal4::try_new(4, 0)?),
+        PqVariant::Decimal8(VariantDecimal8::try_new(5, 0)?),
+        PqVariant::Decimal16(VariantDecimal16::try_new(6, 0)?),
+    ];
+    let mut rows = VariantArrayBuilder::new(4);
+    let mut lists = VariantArrayBuilder::new(2);
+    lists.new_list().with_value(1_i64).finish();
+    let mut items = lists.new_list();
+    rows.append_variant(PqVariant::Int64(1));
+    for decimal in decimals {
+        items.append_value(decimal.clone());
+        rows.append_variant(decimal);
+    }
+    items.finish();
+    for (input, target) in [
+        (rows.build(), integer.clone()),
+        (lists.build(), list(integer)),
+    ] {
+        let raw = ParquetVariant::from_arrow_variant(&input, &SESSION.arrow())?;
+        let shredded = shred_into(raw.clone(), target)?;
+        assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    }
     Ok(())
 }
 
 #[test]
-fn infers_the_fields_in_the_most_rows() -> VortexResult<()> {
-    let policy = InferredShredding::default().with_max_fields(1);
-    assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
+fn decimal_fallback_keeps_integer_siblings_and_existing_residuals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    rows.new_object()
+        .with_field("n", 3_i8)
+        .with_field("other", 1_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", VariantDecimal4::try_new(4, 0)?)
+        .with_field("other", 2_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", "text")
+        .with_field("other", 3_i8)
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let integer = DType::Primitive(PType::I8, Nullability::Nullable);
+    let target = object(&[("n", integer.clone()), ("other", integer)]);
+    let shredded = shred_into(raw.clone(), target)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "n")?,
+        PrimitiveArray::from_option_iter([Some(3_i8), None, None]),
+        &mut ctx
+    );
+    assert!(typed_field(&shredded, "other")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
     Ok(())
 }
 
 #[test]
-fn infers_fields_that_enough_rows_have() -> VortexResult<()> {
-    // `commit.collection` is in two rows of four.
-    let policy = InferredShredding::default().with_min_presence_percent(75);
-    assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
+fn nested_integer_conversions_match_arrow() -> VortexResult<()> {
+    // Arrow can widen the first count and leave the second in residual storage
+    // without dropping the typed label on either row.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"count":1,"label":"small","extra":true}"#,
+        r#"{"count":70000,"label":"large"}"#,
+    ]));
+    let dtype = object(&[
+        ("count", DType::Primitive(PType::I16, Nullability::Nullable)),
+        ("label", utf8()),
+    ]);
+    let arrow_type = super::shredding_type(&dtype)?;
+    assert_shredding_matches_arrow(&json_to_variant(&json)?, dtype, &arrow_type)
+}
+
+fn assert_shredding_matches_arrow(
+    input: &ArrowVariantArray,
+    dtype: DType,
+    arrow_type: &DataType,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = ParquetVariant::from_arrow_variant(input, &SESSION.arrow())?;
+    let actual = shred_into(raw, dtype)?.execute::<VariantArray>(&mut ctx)?;
+    let expected =
+        ParquetVariant::from_arrow_variant(&shred_variant(input, arrow_type)?, &SESSION.arrow())?
+            .execute::<VariantArray>(&mut ctx)?;
+    assert_arrays_eq!(
+        actual
+            .shredded()
+            .ok_or_else(|| vortex_err!("missing typed values"))?
+            .clone(),
+        expected
+            .shredded()
+            .ok_or_else(|| vortex_err!("missing Arrow typed values"))?
+            .clone(),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        actual.core_storage().clone(),
+        expected.core_storage().clone(),
+        &mut ctx
+    );
     Ok(())
 }
 
-#[test]
-fn infers_fields_no_deeper_than_the_depth() -> VortexResult<()> {
-    let policy = InferredShredding::default().with_max_depth(1);
+// Of the inferred fields, only `kind` occurs in all four rows. `commit.collection` occurs twice.
+#[rstest]
+#[case::field_budget(InferredShredding::default().with_max_fields(1))]
+#[case::presence(InferredShredding::default().with_min_presence_percent(75))]
+#[case::depth(InferredShredding::default().with_max_depth(1))]
+fn inference_limits_select_only_kind(#[case] policy: InferredShredding) -> VortexResult<()> {
     assert_eq!(inferred(&policy)?, Some(object(&[("kind", utf8())])));
     Ok(())
 }
@@ -310,40 +524,258 @@ fn rejects_unsupported_leaf_types(#[case] leaf: DType) -> VortexResult<()> {
 }
 
 #[test]
-fn does_not_shred_a_shredded_variant() -> VortexResult<()> {
-    assert!(shred_into(shredded()?, object(&[("kind", utf8())])).is_err());
+fn plain_target_is_idempotent_and_nested_variant_remains_unsupported() -> VortexResult<()> {
+    let raw = variants()?;
+    let plain = shred_into(raw.clone(), raw.dtype().clone())?;
+    assert!(plain.as_::<Variant>().shredded().is_none());
+    assert_arrays_eq!(plain, raw, &mut SESSION.create_execution_ctx());
+    let nested = object(&[("kind", raw.dtype().clone())]);
+    assert!(shred_into(shredded()?, nested).is_err());
+    Ok(())
+}
+
+#[test]
+fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // The first row has no residual after shredding kind. Adding extra must
+    // leave it missing there and extract it from the second row.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"one"}"#,
+        r#"{"kind":"two","extra":"x"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let narrow = object(&[("kind", utf8())]);
+    let wide = object(&[("extra", utf8()), ("kind", utf8())]);
+    let first = shred_into(raw.clone(), narrow.clone())?;
+    let kind = typed_field(&first, "kind")?;
+    let added = shred_into(first, wide.clone())?;
+    assert_eq!(shredded_names(added.clone())?, ["extra", "kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&added, "kind")?));
+    assert_arrays_eq!(
+        typed_field(&added, "extra")?,
+        get(raw.clone(), &["extra"], utf8())?,
+        &mut ctx
+    );
+    assert_arrays_eq!(added, raw, &mut ctx);
+
+    let same = shred_into(added, wide)?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&same, "kind")?));
+    let dropped = shred_into(same, narrow)?;
+    assert_eq!(shredded_names(dropped.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&dropped, "kind")?));
+    assert_arrays_eq!(shred_into(dropped, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let both = object(&[("kind", utf8()), ("extra", utf8())]);
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"event","extra":"payload"}"#,
+        r#"{"kind":"other","extra":"data","z":{"id":1}}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let storage = shred(raw.clone(), &both, &mut ctx)?;
+
+    // Only the residual supplied dictionary entries. The first dictionary is
+    // empty and the second already assigns IDs to z and id.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{}"#,
+        r#"{"z":{"id":1}}"#,
+    ]));
+    let core = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let core = core.as_::<ParquetVariant>();
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        core.metadata().clone(),
+        core.value().cloned(),
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?
+    .into_array()
+    .execute::<VariantArray>(&mut ctx)?
+    .into_array();
+    let kind = typed_field(&input, "kind")?;
+    let result = shred_into(input, object(&[("kind", utf8())]))?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&result, "kind")?));
+    assert_arrays_eq!(
+        get(result.clone(), &["extra"], utf8())?,
+        get(raw.clone(), &["extra"], utf8())?,
+        &mut ctx
+    );
+    assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unshreds_root_list_keys_into_their_owning_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"[{"a":"first"},null,{"a":"second"}]"#,
+        "[]",
+        r#"[{"b":"third"}]"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let schema = list(object(&[("a", utf8()), ("b", utf8())]));
+    let storage = shred(raw.clone(), &schema, &mut ctx)?;
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        VarBinViewArray::from_iter_bin([EMPTY_VARIANT_METADATA_BYTES; 3]).into_array(),
+        None,
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let plain = shred_into(input.into_array(), raw.dtype().clone())?;
+    let metadata = plain
+        .as_::<Variant>()
+        .core_storage()
+        .as_::<ParquetVariant>()
+        .metadata()
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    let views = metadata.resolved_views();
+    for (row, expected) in [vec!["a"], vec![], vec!["b"]].iter().enumerate() {
+        let dict = VariantMetadata::try_new(views.bytes(row))?;
+        assert_eq!(&dict.iter().collect::<Vec<_>>(), expected);
+    }
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn demotes_nested_lists_without_renumbering_residual_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"event","items":[[],[{"key":"x"}]],"z":{"id":1}}"#,
+        r#"{"kind":"empty","items":[null,[]]}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let items = list(list(object(&[("key", utf8())])));
+    let schema = object(&[("kind", utf8()), ("items", items)]);
+    let storage = shred(raw.clone(), &schema, &mut ctx)?;
+    let residual: ArrowArrayRef =
+        Arc::new(StringArray::from_iter_values([r#"{"z":{"id":1}}"#, "{}"]));
+    let core = ParquetVariant::from_arrow_variant(&json_to_variant(&residual)?, &SESSION.arrow())?;
+    let core = core.as_::<ParquetVariant>();
+    let input = ParquetVariant::try_new(
+        storage.validity()?,
+        core.metadata().clone(),
+        core.value().cloned(),
+        storage.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let result = shred_into(input.into_array(), object(&[("kind", utf8())]))?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let first = shredded()?;
+    let kind = typed_field(&first, "kind")?;
+    let target = object(&[("kind", utf8()), ("mixed", utf8())]);
+    let second = shred_into(first, target.clone())?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&second, "kind")?));
+    assert_eq!(shredded_names(second.clone())?, ["kind", "mixed"]);
+    assert_arrays_eq!(second, raw, &mut ctx);
+
+    // Reapplying the schema must retain the integer in the mixed field's residual.
+    let again = shred_into(second, target)?;
+    let plain = shred_into(again, DType::Variant(Nullability::Nullable))?;
+    assert!(plain.as_::<Variant>().shredded().is_none());
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unifies_shadowed_fields_with_missing_typed_field_ids() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"first"}"#,
+        r#"{"a":"second","b":"typed"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8())]))?;
+    let second = shred(raw.slice(1..2)?, &object(&[("b", utf8())]), &mut ctx)?;
+    // The residual dictionary only knows a. Unioning the two schemas shadows
+    // a and forces b back into that same dictionary during unification.
+    let residual_json: ArrowArrayRef =
+        Arc::new(StringArray::from_iter_values([r#"{"a":"second"}"#]));
+    let residual =
+        ParquetVariant::from_arrow_variant(&json_to_variant(&residual_json)?, &SESSION.arrow())?;
+    let residual = residual.as_::<ParquetVariant>();
+    let second = ParquetVariant::try_new(
+        second.validity()?,
+        residual.metadata().clone(),
+        residual.value().cloned(),
+        second.as_::<ParquetVariant>().typed_value().cloned(),
+    )?;
+    let chunks = ChunkedArray::from_iter([first, second.into_array()])
+        .into_array()
+        .execute::<VariantArray>(&mut ctx)?;
+    let plain = shred_into(chunks.into_array(), raw.dtype().clone())?;
+    assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn reshreds_padded_fields_from_different_chunks() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = variants()?;
+    let target = object(&[("kind", utf8())]);
+    // Only the first row has kind in the typed tree. The same path is in the
+    // residual of both a differently shredded chunk and a raw chunk.
+    let chunks = ChunkedArray::from_iter([
+        shred_into(raw.slice(0..1)?, target.clone())?,
+        shred_into(raw.slice(1..3)?, object(&[("mixed", utf8())]))?,
+        raw.slice(3..4)?,
+    ])
+    .into_array();
+    let policy = InferredShredding::default().with_min_presence_percent(100);
+    assert_eq!(
+        policy.infer_schema(&chunks, &mut ctx)?,
+        Some(target.clone())
+    );
+
+    let result = shred_into(chunks, target)?;
+    assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert!(typed_field(&result, "kind")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(result, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn reshredding_preserves_sql_null_variant_null_and_missing_fields() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some("null"),
+        Some("{}"),
+        Some(r#"{"a":null}"#),
+        Some(r#"{"a":["one",null,3],"b":"two"}"#),
+        Some(r#""scalar""#),
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.clone(), object(&[("a", list(utf8()))]))?;
+    let second = shred_into(first, object(&[("b", utf8())]))?;
+    let plain = shred_into(second, DType::Variant(Nullability::NonNullable))?;
+    assert_arrays_eq!(plain, raw, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
 #[rstest]
-#[case::shredded(&["kind"])]
-#[case::nested(&["commit", "collection"])]
-#[case::residual(&["mixed"])]
-#[case::residual_nested(&["commit", "rev"])]
-#[case::missing(&["nope"])]
-fn shredding_keeps_the_strings(#[case] path: &[&str]) -> VortexResult<()> {
-    let expected = get(variants()?, path, utf8())?
-        .execute::<VarBinViewArray>(&mut SESSION.create_execution_ctx())?;
-    assert_arrays_eq!(
-        get(shredded()?, path, utf8())?,
-        expected,
-        &mut SESSION.create_execution_ctx()
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::residual(&["time_us"])]
-#[case::residual_nested(&["commit", "rev"])]
-fn shredding_keeps_the_integers(#[case] path: &[&str]) -> VortexResult<()> {
-    let int64 = DType::Primitive(PType::I64, Nullability::Nullable);
-    let expected = get(variants()?, path, int64.clone())?
-        .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())?;
-    assert_arrays_eq!(
-        get(shredded()?, path, int64)?,
-        expected,
-        &mut SESSION.create_execution_ctx()
-    );
+#[case::shredded(&["kind"], utf8())]
+#[case::nested(&["commit", "collection"], utf8())]
+#[case::residual_string(&["mixed"], utf8())]
+#[case::nested_string(&["commit", "rev"], utf8())]
+#[case::missing(&["nope"], utf8())]
+#[case::residual_integer(&["time_us"], DType::Primitive(PType::I64, Nullability::Nullable))]
+#[case::nested_integer(&["commit", "rev"], DType::Primitive(PType::I64, Nullability::Nullable))]
+fn shredding_preserves_extraction(#[case] path: &[&str], #[case] dtype: DType) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = get(variants()?, path, dtype.clone())?.execute::<Canonical>(&mut ctx)?;
+    assert_arrays_eq!(get(shredded()?, path, dtype)?, expected, &mut ctx);
     Ok(())
 }
 

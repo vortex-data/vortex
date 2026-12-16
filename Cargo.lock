@@ -1451,6 +1451,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "binned"
+version = "0.1.0-unstable.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40cba30bcb1354e8b4a1cf65269e53ae026634eadea7d3381ba2b2bb860028e5"
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8112,9 +8118,9 @@ dependencies = [
 
 [[package]]
 name = "pivco"
-version = "0.1.0-unstable.4"
+version = "0.1.0-unstable.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4f5d74c86bd9ed0dcf17cb182e57c64c25c0f33400d398168c6cdee5f684792"
+checksum = "8c47f45c73b8d81c0f5fb2f389d285ba962f38cf7b9a7b0784f01febd83c2a9b"
 dependencies = [
  "num-traits",
 ]
@@ -11076,6 +11082,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11232,6 +11239,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-decimal-byte-parts",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-fsst",
@@ -11241,6 +11249,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-scan",
  "vortex-session",
+ "vortex-sparse",
  "vortex-temporal",
  "vortex-zstd",
 ]
@@ -11323,6 +11332,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vortex-binned"
+version = "0.1.0"
+dependencies = [
+ "binned",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-pivco",
+ "vortex-session",
+]
+
+[[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
 dependencies = [
@@ -11351,6 +11372,7 @@ dependencies = [
  "vortex-onpair",
  "vortex-parquet-variant",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-sequence",
  "vortex-session",
  "vortex-sparse",
@@ -11493,17 +11515,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-cub"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "libloading",
- "paste",
- "vortex-array",
- "vortex-cuda-macros",
-]
-
-[[package]]
 name = "vortex-cuda"
 version = "0.1.0"
 dependencies = [
@@ -11530,7 +11541,6 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-arrow",
- "vortex-cub",
  "vortex-cuda",
  "vortex-cuda-driver",
  "vortex-cuda-macros",
@@ -11831,6 +11841,7 @@ dependencies = [
  "object_store 0.14.2",
  "paste",
  "rand 0.10.4",
+ "roaring",
  "rstest",
  "tempfile",
  "tracing",
@@ -11889,6 +11900,7 @@ dependencies = [
  "vortex-metrics",
  "vortex-onpair",
  "vortex-pco",
+ "vortex-pivco",
  "vortex-scan",
  "vortex-sequence",
  "vortex-session",
@@ -11971,6 +11983,7 @@ dependencies = [
  "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.4",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -11981,6 +11994,7 @@ dependencies = [
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-cuda",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-file",
@@ -12245,6 +12259,7 @@ dependencies = [
  "vortex-arrow",
  "vortex-buffer",
  "vortex-edition",
+ "vortex-enum",
  "vortex-error",
  "vortex-expr",
  "vortex-file",
@@ -12291,6 +12306,7 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-functions",
  "vortex-mask",
  "vortex-session",
 ]
@@ -12362,9 +12378,11 @@ dependencies = [
  "vortex-buffer",
  "vortex-error",
  "vortex-hegel",
+ "vortex-json",
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+ "vortex-tensor",
 ]
 
 [[package]]
@@ -12701,7 +12719,9 @@ dependencies = [
 name = "vortex-zstd"
 version = "0.1.0"
 dependencies = [
+ "codspeed-divan-compat",
  "itertools 0.14.0",
+ "mimalloc",
  "num-traits",
  "prost 0.14.6",
  "rstest",

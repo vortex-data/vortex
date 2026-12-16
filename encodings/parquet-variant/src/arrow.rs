@@ -79,6 +79,7 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::array::parquet_typed_value_from_logical_shredded_with_mode;
 use crate::builder::StorageBuilder;
 use crate::extract::find_object_field_conflicts;
+use crate::shred::prepare_unshredding;
 
 /// Arrow canonical extension name for Parquet Variant storage.
 const PARQUET_VARIANT_ARROW_EXTENSION_NAME: &str = "arrow.parquet.variant";
@@ -235,12 +236,12 @@ fn is_shadowed_residual_error(err: &ArrowError) -> bool {
 
 /// Merges the `typed_value` of Parquet Variant storage into its `value`, giving storage with the
 /// same rows and no `typed_value`.
-fn unshred_storage<T: ParquetVariantArrayExt>(
-    parquet_array: &T,
-    options: &ArrowExportOptions,
+fn unshred_storage(
+    parquet_array: ArrayView<'_, ParquetVariant>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
+    let prepared = prepare_unshredding(parquet_array, None, ctx)?;
+    let arrow_variant = prepared.to_arrow(&ArrowExportOptions::default(), ctx)?;
     let unshredded = unshred_variant(&arrow_variant)?;
     if parquet_array.as_ref().dtype().is_nullable() {
         ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())
@@ -273,18 +274,26 @@ fn is_non_empty_chunked(array: &ArrayRef) -> bool {
         .is_some_and(|chunked| chunked.nchunks() > 0)
 }
 
-/// Executes the Variant `array` down to one Parquet Variant storage array, attaching
+/// Executes the Variant `input` down to one Parquet Variant storage array, attaching
 /// `typed_value` as its shredded child.
 pub(crate) fn prepare_variant_for_export_with_mode(
-    array: ArrayRef,
+    input: ArrayRef,
     typed_value: Option<ArrayRef>,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
+    let array = input
+        .clone()
+        .execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();
+        // A storage encoding can canonicalize to a Variant over itself.
+        vortex_ensure!(
+            !ArrayRef::ptr_eq(&input, &core),
+            "cannot export Variant with {} core storage to Arrow",
+            core.encoding_id()
+        );
         let Some(shredded) = variant.shredded() else {
             return prepare_variant_for_export_with_mode(core, typed_value, mode, ctx);
         };
@@ -386,11 +395,7 @@ fn prepare_chunked_variant_for_export(
     let mut storage = StorageBuilder::new(array.dtype());
     for chunk in chunks {
         let chunk = if unshred && chunk.as_::<ParquetVariant>().typed_value().is_some() {
-            unshred_storage(
-                &chunk.as_::<ParquetVariant>(),
-                &ArrowExportOptions::default(),
-                ctx,
-            )?
+            unshred_storage(chunk.as_::<ParquetVariant>(), ctx)?
         } else {
             chunk
         };
@@ -420,26 +425,23 @@ fn attach_typed_value(
             mode == PrepareMode::Unify,
             "cannot export Variant with conflicting chunk shredding to Arrow; call unify_variant_shredding first"
         );
-        unshred_storage(
-            &storage.as_::<ParquetVariant>(),
-            &ArrowExportOptions::default(),
-            ctx,
-        )?
+        unshred_storage(storage.as_::<ParquetVariant>(), ctx)?
     } else {
         storage
     };
     let storage = storage.as_::<ParquetVariant>();
-    let (value, typed_value) = match mode {
-        PrepareMode::ExportUnshredded => (storage.value().cloned(), typed_value),
+    let metadata = storage.metadata().clone();
+    let (metadata, value, typed_value) = match mode {
+        PrepareMode::ExportUnshredded => (metadata, storage.value().cloned(), typed_value),
         PrepareMode::ExportShredded => {
             ensure_no_shadowed_residual_rows(&storage, &typed_value, ctx)?;
-            (storage.value().cloned(), typed_value)
+            (metadata, storage.value().cloned(), typed_value)
         }
         PrepareMode::Unify => resolve_shadowed_residual_rows(&storage, typed_value, ctx)?,
     };
     ParquetVariant::try_new(
         ParquetVariantArrayExt::parquet_variant_validity(&storage),
-        storage.metadata().clone(),
+        metadata,
         value,
         Some(typed_value),
     )
@@ -468,17 +470,21 @@ fn resolve_shadowed_residual_rows(
     storage: &ArrayView<'_, ParquetVariant>,
     typed_value: ArrayRef,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<(Option<ArrayRef>, ArrayRef)> {
+) -> VortexResult<(ArrayRef, Option<ArrayRef>, ArrayRef)> {
     let Some(value) = storage.value().cloned() else {
-        return Ok((None, typed_value));
+        return Ok((storage.metadata().clone(), None, typed_value));
     };
     let Some((shredded_fields, residual_valid, residual, row_metadata, conflict_rows)) =
         shadowed_residual_conflicts(storage, &typed_value, ctx)?
     else {
-        return Ok((Some(value), typed_value));
+        return Ok((storage.metadata().clone(), Some(value), typed_value));
     };
     if conflict_rows.is_empty() {
-        return Ok((Some(residual.into_array()), typed_value));
+        return Ok((
+            storage.metadata().clone(),
+            Some(residual.into_array()),
+            typed_value,
+        ));
     }
 
     let len = value.len();
@@ -494,9 +500,14 @@ fn resolve_shadowed_residual_rows(
         None,
         Some(typed_value.filter(conflict_mask.clone())?),
     )?;
-    let unshredded = unshred_storage(&typed_only, &ArrowExportOptions::default(), ctx)?;
+    let unshredded = unshred_storage(typed_only.as_view(), ctx)?;
+    let unshredded = unshredded.as_::<ParquetVariant>();
+    let completed = unshredded
+        .metadata()
+        .clone()
+        .execute::<VarBinViewArray>(ctx)?;
+    let completed_views = completed.resolved_views();
     let unshredded_value = unshredded
-        .as_::<ParquetVariant>()
         .value()
         .ok_or_else(|| vortex_err!("unshredded Variant storage must have a value child"))?
         .clone()
@@ -506,7 +517,7 @@ fn resolve_shadowed_residual_rows(
     let mut merged = Vec::with_capacity(conflict_rows.len());
     for (conflict_idx, &row) in conflict_rows.iter().enumerate() {
         let bytes = merge_shadowed_row(
-            metadata_views.bytes(row),
+            completed_views.bytes(conflict_idx),
             residual_views.bytes(row),
             unshredded_views.bytes(conflict_idx),
             &shredded_fields,
@@ -530,7 +541,20 @@ fn resolve_shadowed_residual_rows(
         .mask((!&conflict_mask).into_array())?
         .optimize_ctx(ctx)?;
 
-    Ok((Some(updated_value), updated_typed_value))
+    // A merged object can reference IDs appended while unshredding its typed fields.
+    let mut conflicts = conflict_rows.iter().copied().enumerate().peekable();
+    let updated_metadata = VarBinViewArray::from_iter_bin((0..len).map(|row| {
+        if let Some((idx, _)) = conflicts.next_if(|(_, r)| *r == row) {
+            completed_views.bytes(idx)
+        } else {
+            metadata_views.bytes(row)
+        }
+    }));
+    Ok((
+        updated_metadata.into_array(),
+        Some(updated_value),
+        updated_typed_value,
+    ))
 }
 
 #[expect(clippy::type_complexity)]

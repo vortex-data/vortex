@@ -122,7 +122,7 @@ impl TableDispatch for ListDispatch {
 /// Custom rules can be prepended with [`with_dispatcher`][Self::with_dispatcher] or replaced
 /// wholesale with [`with_dispatchers`][Self::with_dispatchers].
 pub struct TableStrategy {
-    /// Schema policy for unshredded Variant columns, cleared inside a Variant's stored struct.
+    /// Schema policy for Variant columns, cleared inside a Variant's stored struct.
     variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     /// A set of field-path overrides, e.g. to force one column to be compact-compressed. Keys are
     /// paths relative to the level this dispatcher sits at.
@@ -402,6 +402,7 @@ impl LayoutStrategy for TableStrategy {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::task::Poll;
@@ -693,6 +694,7 @@ mod tests {
         .into_array();
 
         let row_block_size = NonZeroUsize::new(4).vortex_expect("4 is non-zero");
+        let zone_len = NonZeroU32::new(4).vortex_expect("4 is non-zero");
         let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
         let stats = Arc::clone(&flat);
         let chunked: Arc<dyn LayoutStrategy> =
@@ -702,10 +704,7 @@ mod tests {
                 let zoned = ZonedStrategy::new(
                     list_layout,
                     Arc::clone(&stats),
-                    ZonedLayoutOptions {
-                        block_size: row_block_size,
-                        ..Default::default()
-                    },
+                    ZonedLayoutOptions::with_one_default_zone(zone_len),
                 );
                 Arc::new(RepartitionStrategy::new(
                     zoned,

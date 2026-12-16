@@ -3,6 +3,7 @@
 
 //! This module defines the default layout strategy for a Vortex file.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -165,7 +166,8 @@ impl WriteStrategyBuilder {
     }
 
     /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
-    /// By default the writer preserves the shredding supplied by the input.
+    /// By default the writer preserves the shredding supplied by the input. A policy can opt
+    /// into replacing it through [`Reshred`](vortex_functions::variant_shred::Reshred).
     ///
     /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
     /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For
@@ -226,6 +228,11 @@ impl WriteStrategyBuilder {
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
+    ///
+    /// The metadata of a zoned layout stores its zone length as a `u32`, so a row block of more
+    /// rows is written with zones of `u32::MAX` rows. A write that permits only the legacy
+    /// `vortex.stats` layout writes one zone per row block, and fails at a block that is longer
+    /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
         self
@@ -365,16 +372,11 @@ impl WriteStrategyBuilder {
         );
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
+        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
         // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(
-            dict,
-            compress_then_flat.clone(),
-            ZonedLayoutOptions {
-                block_size: row_block_size,
-                ..Default::default()
-            },
-        );
+        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
 
         // 1. repartition each column to fixed row counts
         let repartition = RepartitionStrategy::new(
@@ -407,14 +409,8 @@ impl WriteStrategyBuilder {
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
-                    let zoned = ZonedStrategy::new(
-                        list_layout,
-                        compress_then_flat.clone(),
-                        ZonedLayoutOptions {
-                            block_size: row_block_size,
-                            ..Default::default()
-                        },
-                    );
+                    let zoned =
+                        ZonedStrategy::new(list_layout, compress_then_flat.clone(), zoned.clone());
                     Arc::new(RepartitionStrategy::new(
                         zoned,
                         RepartitionWriterOptions {

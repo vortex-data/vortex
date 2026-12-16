@@ -3,6 +3,9 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -e
 
+SANITIZER=none
+[[ "$TARGET" != file_corruption* ]] || SANITIZER=address
+
 mkdir -p "$WORK_DIR"
 out="$WORK_DIR/status.md"
 fix_state=done
@@ -44,7 +47,7 @@ The crash input \`$CRASH_FILE\` no longer crashes the \`$TARGET\` fuzz target at
 commit.
 
 \`\`\`bash
-cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET \\
+cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=$SANITIZER $TARGET \\
   <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB \\
   --corruption-files=fuzz/corruption_files
 \`\`\`
@@ -100,7 +103,8 @@ fi
   echo
   echo "$detail"
   echo
-  echo "$RUN_LINK · started $STARTED_AT ·" \
+  echo "[Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT]($RUN_URL) ·" \
+    "started $STARTED_AT ·" \
     "finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
   echo "<!-- fuzzer-fix-state: $fix_state -->"
