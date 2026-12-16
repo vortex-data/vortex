@@ -7,16 +7,14 @@
     clippy::cast_possible_truncation
 )]
 
-mod compat;
-
+use binned::BinStats;
+use binned::BinnedIntStrategy;
 use binned::f32_to_ordered_quant;
 use binned::f64_to_ordered_quant;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_mask::Mask;
 use vortex_pivco::ByteOptions;
 
-use self::compat::BinStats;
-pub use self::compat::BinnedIntStrategy;
 use crate::DEFAULT_BINNED_BLOCK_SIZE;
 use crate::compress::sample_values;
 

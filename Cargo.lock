@@ -1452,9 +1452,9 @@ dependencies = [
 
 [[package]]
 name = "binned"
-version = "0.1.0-unstable.2"
+version = "0.1.0-unstable.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40cba30bcb1354e8b4a1cf65269e53ae026634eadea7d3381ba2b2bb860028e5"
+checksum = "c2c5aa9767b9451312860fe2461274572c42020f942aa0791826558926c54c7f"
 
 [[package]]
 name = "bit-vec"
@@ -11114,6 +11114,7 @@ dependencies = [
  "prost 0.14.6",
  "rand 0.10.4",
  "rstest",
+ "twox-hash",
  "vortex-array",
  "vortex-buffer",
  "vortex-compute",
@@ -11340,11 +11341,13 @@ name = "vortex-binned"
 version = "0.1.0"
 dependencies = [
  "binned",
+ "hegeltest",
  "prost 0.14.6",
  "rand 0.10.4",
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-pivco",
  "vortex-session",
