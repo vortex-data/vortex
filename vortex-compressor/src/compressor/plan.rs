@@ -309,3 +309,6 @@ mod tests {
         assert_eq!(ratio_within(ratio, baseline, 0.1), expected);
     }
 }
+
+#[cfg(test)]
+mod behavior;
