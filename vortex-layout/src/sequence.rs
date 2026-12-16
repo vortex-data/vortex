@@ -7,15 +7,11 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Weak;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 
 use futures::Stream;
 use futures::StreamExt;
-use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::definedness::Definedness;
@@ -24,6 +20,8 @@ use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
+
+mod linked_list;
 
 /// A hierarchical sequence identifier that exists within a shared universe.
 ///
@@ -45,7 +43,7 @@ use vortex_error::vortex_ensure_eq;
 /// recursively created sequence IDs.
 pub struct SequenceId {
     id: Vec<usize>,
-    position: Arc<Mutex<Position>>,
+    entry: linked_list::Entry,
 }
 
 impl PartialEq for SequenceId {
@@ -89,7 +87,7 @@ impl SequenceId {
     pub fn root() -> SequencePointer {
         SequencePointer(SequenceId {
             id: vec![0],
-            position: Default::default(),
+            entry: linked_list::Entry::new(),
         })
     }
 
@@ -131,45 +129,7 @@ impl SequenceId {
     ///
     /// Hold this ID until the ordered operation finishes to keep later callers waiting.
     pub async fn collapse(&mut self) {
-        WaitSequenceFuture(self).await;
-    }
-}
-
-impl Drop for SequenceId {
-    fn drop(&mut self) {
-        // Take locks in sequence order. If a predecessor finishes before its lock is acquired,
-        // retry with the new predecessor. A waiter can proceed only when it becomes the head.
-        loop {
-            let mut current = self.position.lock();
-            let Some(previous) = current.previous.as_ref().and_then(Weak::upgrade) else {
-                let wake = current.next.take().and_then(|next| {
-                    let mut next = next.lock();
-                    next.previous = None;
-                    next.waiter.take()
-                });
-                drop(current);
-                if let Some(waker) = wake {
-                    waker.wake();
-                }
-                return;
-            };
-            drop(current);
-
-            let mut links = previous.lock();
-            if links
-                .next
-                .as_ref()
-                .is_none_or(|next| !Arc::ptr_eq(next, &self.position))
-            {
-                continue;
-            }
-            let mut current = self.position.lock();
-            if let Some(next) = &current.next {
-                next.lock().previous = current.previous.clone();
-            }
-            links.next = current.next.take();
-            return;
-        }
+        self.entry.wait_until_head().await;
     }
 }
 
@@ -205,21 +165,9 @@ impl SequencePointer {
 
         // increment x.y.z -> x.y.(z + 1)
         *next_id.last_mut().vortex_expect("non-empty sequence ID") += 1;
-        let position = {
-            let mut current = self.0.position.lock();
-            let position = Arc::new(Mutex::new(Position {
-                previous: Some(Arc::downgrade(&self.0.position)),
-                next: current.next.clone(),
-                waiter: None,
-            }));
-            if let Some(next) = current.next.replace(Arc::clone(&position)) {
-                next.lock().previous = Some(Arc::downgrade(&position));
-            }
-            position
-        };
         let next_sibling = SequenceId {
             id: next_id,
-            position,
+            entry: self.0.entry.insert_after(),
         };
         mem::replace(&mut self.0, next_sibling)
     }
@@ -231,37 +179,6 @@ impl SequencePointer {
     /// create additional siblings from this pointer.
     pub fn downgrade(self) -> SequenceId {
         self.0
-    }
-}
-
-// Advancing inserts a successor immediately after this position. Descending preserves the
-// position. Independent branches can therefore update their disjoint neighbours concurrently.
-#[derive(Default)]
-struct Position {
-    previous: Option<Weak<Mutex<Position>>>,
-    next: Option<Arc<Mutex<Position>>>,
-    waiter: Option<Waker>,
-}
-
-struct WaitSequenceFuture<'a>(&'a mut SequenceId);
-
-impl Future for WaitSequenceFuture<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut position = self.0.position.lock();
-        if position.previous.is_none() {
-            return Poll::Ready(());
-        }
-        position.waiter = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-/// If the future itself is dropped, we don't want to orphan the waker
-impl Drop for WaitSequenceFuture<'_> {
-    fn drop(&mut self) {
-        self.0.position.lock().waiter = None;
     }
 }
 
@@ -433,6 +350,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::FutureExt;
+    use parking_lot::Mutex;
     use vortex_array::IntoArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_error::VortexResult;
@@ -453,7 +371,7 @@ mod tests {
                 let mut left = pointer.advance();
                 let unused = pointer.advance();
                 let mut right = pointer.downgrade();
-                // Cancelling this wait must leave the position usable with a different waker.
+                // A cancelled wait must leave the position usable.
                 assert!(right.collapse().now_or_never().is_none());
                 drop(unused);
                 left.collapse().await;
