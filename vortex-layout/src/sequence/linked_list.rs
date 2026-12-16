@@ -94,18 +94,23 @@ impl Future for WaitUntilHead<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let waker = cx.waker().clone();
         let mut node = self.0.lock();
         if node.previous.is_none() {
             return Poll::Ready(());
         }
-        node.waiter = Some(cx.waker().clone());
+        // Dropping a waker can unlink our predecessor and lock this node again.
+        let previous = node.waiter.replace(waker);
+        drop(node);
+        drop(previous);
         Poll::Pending
     }
 }
 
 impl Drop for WaitUntilHead<'_> {
     fn drop(&mut self) {
-        self.0.lock().waiter = None;
+        let waiter = self.0.lock().waiter.take();
+        drop(waiter);
     }
 }
 
@@ -119,7 +124,51 @@ mod tests {
     use std::task::Wake;
     use std::task::Waker;
 
+    use parking_lot::Mutex;
+
     use super::Entry;
+    use super::Node;
+
+    // A waker can own the preceding entry. Its destructor would lock this node again.
+    struct CheckUnlocked {
+        node: Arc<Mutex<Node>>,
+        unlocked_drops: Arc<AtomicUsize>,
+    }
+
+    impl Wake for CheckUnlocked {
+        fn wake(self: Arc<Self>) {
+            panic!("the predecessor is still live");
+        }
+    }
+
+    impl Drop for CheckUnlocked {
+        fn drop(&mut self) {
+            if self.node.try_lock().is_some() {
+                self.unlocked_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_and_cancellation_drop_wakers_outside_the_lock() {
+        let mut left = Entry::new();
+        let mut right = left.insert_after();
+        let node = Arc::clone(&right.0);
+        let unlocked_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut wait = pin!(right.wait_until_head());
+            // The second poll replaces the first waker. Cancelling drops the second.
+            for _ in 0..2 {
+                let waker = Waker::from(Arc::new(CheckUnlocked {
+                    node: Arc::clone(&node),
+                    unlocked_drops: Arc::clone(&unlocked_drops),
+                }));
+                let mut cx = Context::from_waker(&waker);
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert_eq!(unlocked_drops.load(Ordering::Relaxed), 2);
+    }
 
     #[derive(Default)]
     struct CountingWaker(AtomicUsize);
