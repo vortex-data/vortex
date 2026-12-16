@@ -359,6 +359,7 @@ class Run:
                 # author joining the team list.
                 answered = (
                     item.author_team
+                    and not item.draft
                     and not (item.kind == "issue" and FUZZER_LABEL in item.labels)
                     and any(not e.team for e in item.events)
                 )

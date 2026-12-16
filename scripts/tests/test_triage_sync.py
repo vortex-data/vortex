@@ -414,6 +414,34 @@ def test_item_whose_author_joins_the_team_is_no_longer_tracked():
     assert "No longer tracked" in card_text(fake, 6)
 
 
+def test_draft_pr_only_gets_slack_notifications_while_ready():
+    fake = FakeSlack()
+    comments = [event(ago(hours=2))]
+    draft = item(7, kind="pr", draft=True, events=comments)
+    assert run(fake, [draft], pings=True) == []
+    assert fake.top(state.ITEM_EVENT) == []
+    assert overview_replies(fake) == []
+
+    ready = item(7, kind="pr", events=[*comments, event(iso(NOW), kind="ready")])
+    assert run(fake, [ready], NOW + HOUR, pings=True) == []
+    thread = fake.root(7)["ts"]
+    assert len(item_reminders(fake, 7)) == 1
+
+    next_day = NOW + timedelta(days=1)
+    activity = [*ready.events[1:], event(iso(next_day))]
+    back_to_draft = item(7, kind="pr", draft=True, events=activity)
+    assert run(fake, [back_to_draft], next_day, pings=True) == []
+    assert payload(fake, 7)["status"] == "untracked"
+    assert len(fake.bot_replies(thread)) == 1
+    assert "issues/7|" not in json.dumps(fake.messages[overview_ts(fake)])
+
+    again = item(7, kind="pr", events=[*activity, event(iso(next_day + HOUR), kind="ready")])
+    assert run(fake, [again], next_day + HOUR, pings=True) == []
+    assert fake.root(7)["ts"] == thread
+    assert payload(fake, 7)["status"] == "open"
+    assert len(item_reminders(fake, 7)) == 2
+
+
 def test_fuzzer_issues_are_ignored_and_existing_roots_become_untracked():
     fake = FakeSlack()
     fuzzer_bot = item(7, author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"], created=ago(days=1))
