@@ -9,14 +9,19 @@ use futures::future::BoxFuture;
 use futures::future::try_join_all;
 use tracing::trace;
 use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
+use vortex_expr::bound::is_not_null;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -244,10 +249,61 @@ impl LayoutReader for ZonedReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        // TODO(ngates): there are some projection expressions that we may also be able to
-        //  short-circuit with statistics.
-        self.data_child()?
-            .projection_evaluation(row_range, expr, mask)
+        let data = self.data_child()?;
+        // Do not add a zone table read to ordinary column scans. For computed nullable
+        // projections, a proof that IS NOT NULL cannot match gives the result directly.
+        if expr.is_root() || !expr.dtype().is_nullable() || mask.peek().is_some_and(Mask::all_false)
+        {
+            return data.projection_evaluation(row_range, expr, mask);
+        }
+        let predicate = is_not_null(expr.clone());
+        let pruning: Vec<_> = self
+            .pruning
+            .iter()
+            .filter_map(|state| Some((state.zone_len(), state.pruning_futures(&predicate)?)))
+            .collect();
+        if pruning.is_empty() {
+            return data.projection_evaluation(row_range, expr, mask);
+        }
+
+        let data = Arc::clone(data);
+        let rows = row_range.clone();
+        let expr = expr.clone();
+        Ok(Box::pin(async move {
+            let selected = mask.await?;
+            let mut read = selected.clone();
+            for (zone_len, futures) in pruning {
+                if read.all_false() {
+                    break;
+                }
+                let pruned = futures.result.await?.mask()?;
+                if !pruned.all_false() {
+                    read = &read & &kept_rows(&pruned, zone_len, &rows)?;
+                }
+            }
+            let count = selected.true_count();
+            if read.all_false() {
+                let null = Scalar::null(expr.dtype().clone());
+                return Ok(ConstantArray::new(null, count).into_array());
+            }
+
+            // Register data reads only once the zone maps have narrowed the selection.
+            let result = data
+                .projection_evaluation(&rows, &expr, MaskFuture::ready(read.clone()))?
+                .await?;
+            if read.true_count() == count {
+                return Ok(result);
+            }
+
+            // Restore the selected but skipped rows as nulls, in selection order.
+            let mut positions = 0u64..;
+            let indices = selected
+                .iter()
+                .zip(read.iter())
+                .filter(|(selected, _)| *selected)
+                .map(|(_, read)| if read { positions.next() } else { None });
+            result.take(PrimitiveArray::from_option_iter(indices).into_array())
+        }))
     }
 }
 
@@ -422,7 +478,43 @@ mod test {
     }
 
     #[test]
-    fn test_default_zoned_null_count_pruning_mask() {
+    fn projection_skips_null_zones_and_preserves_selected_positions() -> VortexResult<()> {
+        let (segments, layout) = nullable_layout();
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let data = layout.slot(0)?.vortex_expect("data");
+            let first_segment = data.slot(0)?.vortex_expect("first chunk").segment_ids()[0];
+            let source = Arc::new(FailOnceZoneSource {
+                inner: segments,
+                target: first_segment,
+                calls: AtomicUsize::new(0),
+            });
+            let reader = layout.new_reader(
+                "".into(),
+                Arc::clone(&source) as Arc<dyn SegmentSource>,
+                &session,
+                &Default::default(),
+            )?;
+            let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+            let expr = vortex_expr::cast(root(), dtype).bind(reader.dtype())?;
+            let mut ctx = session.create_execution_ctx();
+            let skipped = reader
+                .projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?
+                .await?;
+            let nulls = PrimitiveArray::from_option_iter([None::<i64>; 3]).into_array();
+            assert_arrays_eq!(skipped, nulls, &mut ctx);
+            let mask = Mask::from_iter([true, false, true, false, true, true, false]);
+            let result = reader
+                .projection_evaluation(&(1..8), &expr, MaskFuture::ready(mask))?
+                .await?;
+            let expected = PrimitiveArray::from_option_iter([None, Some(1i64), Some(3), None]);
+            assert_arrays_eq!(result, expected.into_array(), &mut ctx);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+            Ok(())
+        })
+    }
+
+    fn nullable_layout() -> (Arc<dyn SegmentSource>, LayoutRef) {
         let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
         let (ptr, eof) = SequenceId::root().split();
@@ -457,7 +549,12 @@ mod test {
                 .await
         })
         .unwrap();
+        (segments, layout)
+    }
 
+    #[test]
+    fn test_default_zoned_null_count_pruning_mask() {
+        let (segments, layout) = nullable_layout();
         block_on(|handle| async {
             let row_count = layout.row_count();
             let session = session_with_handle(handle);
