@@ -13,9 +13,6 @@ mod decompress;
 mod estimate;
 mod ops;
 
-/// Rows per Binned block in Vortex. Smaller blocks limit how many
-/// bin IDs a point read or sparse gather has to decompress.
-pub const DEFAULT_BINNED_BLOCK_SIZE: usize = 2_048;
 pub use array::BinTable;
 pub use array::Binned;
 pub use array::BinnedArray;
@@ -41,6 +38,10 @@ use vortex_array::scalar_fn::ScalarFnVTable as _;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt as _;
+
+/// Default rows per block for new Binned arrays. Readers use the stored size.
+/// Smaller blocks limit how many bin IDs a point read or sparse gather must decode.
+pub const DEFAULT_BINNED_BLOCK_SIZE: usize = 2_048;
 
 /// Registers the `vortex.binned` encoding plugin, slice rule, and filter/take/compare kernels.
 /// Register the Pivco child encoding separately with `vortex_pivco::initialize`.

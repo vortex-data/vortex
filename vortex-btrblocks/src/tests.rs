@@ -1092,6 +1092,10 @@ fn binned_numeric_selection() -> VortexResult<()> {
             }
         })
         .collect::<Vec<_>>();
+    // Four decode blocks still fall below the 16,384-row threshold for table learning.
+    let short_skewed = PrimitiveArray::from_iter(values[..8_192].iter().copied()).into_array();
+    let compressed = compressor.compress(&short_skewed, &mut ctx)?;
+    assert!(compressed.is::<Primitive>());
     let floats = PrimitiveArray::from_iter(values.iter().map(|&v| f64::from(v) * 0.5)).into_array();
     let positive = PrimitiveArray::from_iter(values.iter().copied()).into_array();
     // A negative outside the estimator's stride still rules out Pow2.
