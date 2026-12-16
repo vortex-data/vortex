@@ -75,6 +75,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(all_non_null::AllNonNull);
     aggregate_fns.register(all_nan::AllNan);
     aggregate_fns.register(all_null::AllNull);
+    aggregate_fns.register(approx_distinct::ApproxDistinct);
     aggregate_fns.register(bounded_max::BoundedMax);
     aggregate_fns.register(bounded_min::BoundedMin);
     aggregate_fns.register(count::Count);
