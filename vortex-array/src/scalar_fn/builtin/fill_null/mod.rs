@@ -312,6 +312,7 @@ fn fill_null_canonical(
     if !FillNull::supports_dtype(arr.dtype()) {
         vortex_bail!("fill_null is not supported for {} arrays", arr.dtype());
     }
+    let fill_value = &result_fill(arr.dtype(), fill_value)?;
     match canonical {
         CanonicalView::Bool(a) => <Bool as FillNullKernel>::fill_null(a, fill_value, ctx)?
             .ok_or_else(|| vortex_err!("FillNullKernel for BoolArray returned None")),
