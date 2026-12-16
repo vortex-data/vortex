@@ -11,8 +11,19 @@ use vortex_mask::Mask;
 use crate::Binned;
 use crate::BinnedIntStrategy;
 use crate::estimate_int_binned_bpv;
+use crate::estimate_learned_f32_bpv;
 use crate::estimate_learned_f64_bpv;
 use crate::test_session;
+
+#[test]
+fn reject_mismatched_sample_masks() {
+    let integers = PrimitiveArray::from_iter(0..256i32);
+    for mask in [Mask::from_iter([true, false]), Mask::new_true(257)] {
+        assert!(estimate_int_binned_bpv(integers.as_view(), &mask).is_none());
+        assert!(estimate_learned_f32_bpv(&[1.0; 256], &mask).is_none());
+        assert!(estimate_learned_f64_bpv(&[1.0; 256], &mask).is_none());
+    }
+}
 
 #[test]
 fn sample_periodic_values_outside_the_first_run() {
