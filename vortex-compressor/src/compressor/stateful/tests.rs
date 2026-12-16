@@ -624,9 +624,12 @@ fn later_field_replacements_survive_earlier_replans() -> VortexResult<()> {
         OrderedScheme::B.id(),
         OrderedScheme::C.id(),
     ]));
-    let compressor =
-        CascadingCompressor::new(vec![&OrderedScheme::A, &OrderedScheme::B, &OrderedScheme::C])
-            .with_selection_policy(policy);
+    let compressor = CascadingCompressor::new(vec![
+        &OrderedScheme::A,
+        &OrderedScheme::B,
+        &OrderedScheme::C,
+    ])
+    .with_selection_policy(policy);
     let mut stateful = compressor.stateful().expect("stateful");
     let mut ctx = SESSION.create_execution_ctx();
     let input = |tag: i64| {

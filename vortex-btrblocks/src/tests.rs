@@ -1143,8 +1143,8 @@ fn test_fsst_uses_pretrained_table_on_first_chunk_and_one_shot() -> VortexResult
     let trained = fsst_train_compressor(&unique_prose(4096, 1), &mut ctx)?;
     let input = unique_prose(4096, 2);
     let expected = fsst_compress(&input, &trained, &mut ctx)?;
-    let compressor = CascadingCompressor::new(vec![&FSSTScheme])
-        .with_initial_state(FSSTScheme.id(), trained);
+    let compressor =
+        CascadingCompressor::new(vec![&FSSTScheme]).with_initial_state(FSSTScheme.id(), trained);
     let mut stateful = compressor.stateful().expect("plan reuse enabled");
 
     for output in [
@@ -1156,5 +1156,55 @@ fn test_fsst_uses_pretrained_table_on_first_chunk_and_one_shot() -> VortexResult
         assert_eq!(fsst.symbols(), expected.symbols());
         assert_eq!(fsst.symbol_lengths(), expected.symbol_lengths());
     }
+    Ok(())
+}
+
+#[test]
+fn test_fsst_retrains_pretrained_table_on_drift_challenge() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let trained = fsst_train_compressor(&unique_prose(4096, 1), &mut ctx)?;
+    let prose = unique_prose(4096, 2);
+    let expected_seed = fsst_compress(&prose, &trained, &mut ctx)?;
+
+    let drifted = |offset: usize| {
+        VarBinViewArray::from_iter_str((0..4096).map(|i| {
+            format!(
+                "HTTPS://EXAMPLE.ORG/V1/TENANT/{:06}/EVENT_PAYLOAD_ALPHA_BETA_GAMMA_{:08}",
+                offset + i,
+                (offset + i) * 17
+            )
+        }))
+        .into_array()
+    };
+
+    let options = PlanReuseOptions::default().with_challenge_after(Some(1));
+    let compressor = BtrBlocksCompressorBuilder::empty()
+        .with_new_scheme(&FSSTScheme)
+        .with_initial_state(FSSTScheme.id(), trained)
+        .with_plan_reuse(Some(options))
+        .build();
+    let mut stateful = compressor.stateful().expect("plan reuse enabled");
+
+    // Chunk 0 uses the configured initial table.
+    let chunk0 = stateful.compress(&prose, &mut ctx)?;
+    assert_arrays_eq!(chunk0, prose, &mut ctx);
+    let chunk0_fsst = chunk0.as_::<FSST>();
+    assert_eq!(chunk0_fsst.symbols(), expected_seed.symbols());
+    assert_eq!(chunk0_fsst.symbol_lengths(), expected_seed.symbol_lengths());
+
+    // Chunk 1 drifts sharply and triggers a fresh challenge that retrains FSST.
+    let drift1 = drifted(0);
+    let chunk1 = stateful.compress(&drift1, &mut ctx)?;
+    assert_arrays_eq!(chunk1, drift1, &mut ctx);
+    let chunk1_fsst = chunk1.as_::<FSST>();
+    assert_ne!(chunk1_fsst.symbols(), expected_seed.symbols());
+
+    // Chunk 2 replays the newly trained table instead of falling back to the stale seed.
+    let drift2 = drifted(4096);
+    let chunk2 = stateful.compress(&drift2, &mut ctx)?;
+    assert_arrays_eq!(chunk2, drift2, &mut ctx);
+    let chunk2_fsst = chunk2.as_::<FSST>();
+    assert_eq!(chunk2_fsst.symbols(), chunk1_fsst.symbols());
+    assert_eq!(chunk2_fsst.symbol_lengths(), chunk1_fsst.symbol_lengths());
     Ok(())
 }

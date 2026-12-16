@@ -37,9 +37,13 @@ use crate::SchemeExt;
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
 ///
-/// To supply a table up front, pass the result of [`fsst_train_compressor`] to
-/// `compressor.with_initial_state(FSSTScheme.id(), trained)`. FSST uses this table
-/// whenever there is no replay state, including during sampling and one-shot compression.
+/// To seed a table up front, pass the result of [`fsst_train_compressor`] to
+/// `with_initial_state(FSSTScheme.id(), trained)` on [`CascadingCompressor`] or
+/// [`BtrBlocksCompressorBuilder`]. FSST uses this seed for one-shot compression, initial
+/// selection, and replays until a fresh drift challenge trains a better table for the stream.
+///
+/// [`CascadingCompressor`]: vortex_compressor::CascadingCompressor
+/// [`BtrBlocksCompressorBuilder`]: crate::BtrBlocksCompressorBuilder
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FSSTScheme;
 
