@@ -12,6 +12,7 @@
 //! `[0, 1, 0, 1]` (least-significant bit first). The filter writes `[20, 40]` and leaves any
 //! remaining output slots untouched.
 
+use vortex::dtype::half::f16;
 use vortex::dtype::i256;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
@@ -63,6 +64,7 @@ impl FilterElement for u32 {}
 impl FilterElement for i32 {}
 impl FilterElement for u64 {}
 impl FilterElement for i64 {}
+impl FilterElement for f16 {}
 impl FilterElement for f32 {}
 impl FilterElement for f64 {}
 impl FilterElement for i128 {}
