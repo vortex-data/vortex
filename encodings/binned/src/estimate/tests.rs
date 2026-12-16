@@ -145,13 +145,76 @@ fn repeated_prices_keep_zero_width_bins_in_float_estimates() -> VortexResult<()>
     Ok(())
 }
 
+mod previous {
+    use super::super::BinStats;
+    use super::super::ByteOptions;
+    use super::super::DEFAULT_BINNED_BLOCK_SIZE;
+    use super::super::Mask;
+    use super::super::f64_to_ordered_quant;
+    use super::super::sample_values;
+    const ESTIMATE_SAMPLE_TARGET: usize = 2048;
+    // Bound the cost of evaluating each candidate. BinStats scores the full sample.
+    const TRAINING_QUANTILES: usize = 32;
+
+    fn estimate_explicit(sample: &mut [u64], n: usize, ordered_tree: bool) -> Option<f64> {
+        let stats = BinStats::learned(sample, n, &mut [0; TRAINING_QUANTILES])?;
+        estimate_bpv(&stats, sample.len(), n, ordered_tree)
+    }
+
+    fn estimate_bpv(
+        stats: &BinStats,
+        sample_len: usize,
+        n: usize,
+        ordered_tree: bool,
+    ) -> Option<f64> {
+        let estimate = |opts: ByteOptions| {
+            vortex_pivco::estimate_byte_compressed_bits(
+                &stats.counts,
+                sample_len,
+                DEFAULT_BINNED_BLOCK_SIZE,
+                opts.with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
+            )
+            .ok()
+            .map(|(bits, _)| bits)
+        };
+        let mut bits = estimate(ByteOptions::pha())?;
+        if ordered_tree {
+            bits = bits.min(estimate(ByteOptions::op_pha())?);
+        }
+        let overhead =
+            (stats.explicit_bins * 9 + n.div_ceil(DEFAULT_BINNED_BLOCK_SIZE) * 16 + 32) * 8;
+        Some(
+            (bits as f64 + stats.residual_bits as f64) / sample_len as f64
+                + overhead as f64 / n as f64,
+        )
+    }
+
+    /// Estimated bits per value for an explicit `f64` bin table.
+    /// Returns `None` for a mismatched mask or insufficient valid samples.
+    pub(super) fn baseline(vals: &[f64], mask: &Mask) -> Option<f64> {
+        if vals.len() < 256 || mask.len() != vals.len() || mask.all_false() {
+            return None;
+        }
+        let values = sample_values(vals, mask, ESTIMATE_SAMPLE_TARGET);
+        let tz = values
+            .clone()
+            .map(|x| x.to_bits().trailing_zeros())
+            .min()?
+            .min(52) as u8;
+        let mut sample: Vec<_> = values
+            .map(|x| f64_to_ordered_quant(x, tz, u64::MAX >> tz, 1 << (63 - tz)))
+            .collect();
+        estimate_explicit(&mut sample, vals.len(), true)
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned January 2024 NYC taxi inputs"]
 fn report_taxi_estimator_error() -> VortexResult<()> {
     let dir = std::path::PathBuf::from(std::env::var_os("TAXI_DIR").expect("test inputs"));
     let mut ctx = test_session().create_execution_ctx();
     let mut table = String::from(
-        "## Binned vs Vortex #13308 estimates\n\nBits per value. Positive error means the estimate is too high. Actual size uses the encoded array's nbytes().\n\n| Column | Batch rows | Estimate | Actual | Error | Mean absolute error | Worst absolute error |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        "## Binned vs Vortex #13308 estimates\n\nBits per value. Positive error means the estimate is too high. Actual size uses the encoded array's nbytes().\n\n| Column | Batch rows | Estimate | Actual | Error | Previous MAE | New MAE | Worst absolute error |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     );
     for column in ["fare_amount", "tip_amount", "total_amount", "trip_distance"] {
         let bytes = std::fs::read(dir.join(column)).expect("taxi column");
@@ -163,9 +226,10 @@ fn report_taxi_estimator_error() -> VortexResult<()> {
             .copied()
             .map(f64::from_le_bytes)
             .collect();
-        for rows in [262_144, 8192] {
+        for rows in [262_144, 65_536, 16_384, 8192] {
             let mut estimated = 0.0;
             let mut actual_bytes = 0u64;
+            let mut before = 0.0;
             let mut absolute = 0.0;
             let mut worst = 0.0f64;
             let mask = Mask::new_true(rows);
@@ -177,15 +241,19 @@ fn report_taxi_estimator_error() -> VortexResult<()> {
                 let size = encoded.as_array().nbytes();
                 actual_bytes += size;
                 let error = (estimate - (size * 8) as f64 / rows as f64).abs();
+                before += (previous::baseline(chunk, &mask).expect("baseline")
+                    - (size * 8) as f64 / rows as f64)
+                    .abs();
                 absolute += error;
                 worst = worst.max(error);
             }
+            let old_mae = before / (vals.len() / rows) as f64;
             let mae = absolute / (vals.len() / rows) as f64;
             let est = estimated / (vals.len() / rows) as f64;
             let actual = (actual_bytes * 8) as f64 / vals.len() as f64;
             assert!(est.is_finite() && actual > 0.0);
             table.push_str(&format!(
-                "| {column} | {rows} | {est:.4} | {actual:.4} | {:+.4} | {mae:.4} | {worst:.4} |\n",
+                "| {column} | {rows} | {est:.4} | {actual:.4} | {:+.4} | {old_mae:.4} | {mae:.4} | {worst:.4} |\n",
                 est - actual
             ));
         }
