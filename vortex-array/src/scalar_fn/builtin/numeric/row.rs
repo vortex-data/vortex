@@ -52,11 +52,10 @@ pub(super) fn probe_numeric_primitive<T: CheckedArithmetic + Into<PValue>>(
     args: &mut ScalarFnProbe<'_, '_>,
     op: NumericOperator,
 ) -> VortexResult<Scalar> {
-    let Some(lhs) = args.get(0)?.as_primitive().typed_value::<T>() else {
-        return Ok(Scalar::null(args.dtype().clone()));
-    };
-
-    let Some(rhs) = args.get(1)?.as_primitive().typed_value::<T>() else {
+    // A null skips the arithmetic, but evaluating either operand can still fail.
+    let lhs = args.get(0)?.as_primitive().typed_value::<T>();
+    let rhs = args.get(1)?.as_primitive().typed_value::<T>();
+    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
         return Ok(Scalar::null(args.dtype().clone()));
     };
 
