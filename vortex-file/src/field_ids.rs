@@ -223,6 +223,47 @@ impl FieldIds {
         Ok(field_ids)
     }
 
+    /// Builds a [`FieldIds`] from raw pre-order `ids` and an optional LSB-first validity bitmask
+    /// validated against `dtype`.
+    ///
+    /// When `validity` is `Some`, its length must be `ids.len().div_ceil(8)` and unused trailing
+    /// bits must be 0. When `validity` is `None`, every entry in `ids` is present.
+    pub fn from_raw_parts(
+        dtype: &DType,
+        ids: &[i32],
+        validity: Option<&[u8]>,
+    ) -> VortexResult<Self> {
+        let slot_count = ids.len();
+        if let Some(bitmap) = validity {
+            let expected_len = slot_count.div_ceil(8);
+            vortex_ensure_eq!(
+                bitmap.len(),
+                expected_len,
+                "FieldIds validity bitmap length ({}) does not match expected length ({expected_len})",
+                bitmap.len()
+            );
+            if !slot_count.is_multiple_of(8) {
+                let trailing_mask = !((1u8 << (slot_count % 8)) - 1);
+                let last_byte = bitmap[expected_len - 1];
+                vortex_ensure!(
+                    last_byte & trailing_mask == 0,
+                    "FieldIds validity bitmap has non-zero trailing padding bits"
+                );
+            }
+        }
+        let slots: Arc<[Option<FieldId>]> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &raw)| {
+                let is_valid = validity.is_none_or(|bm| ((bm[idx / 8] >> (idx % 8)) & 1) != 0);
+                is_valid.then_some(FieldId::new(raw))
+            })
+            .collect();
+        let field_ids = Self::from_slots_unchecked(slots)?;
+        field_ids.validate_for_dtype(dtype)?;
+        Ok(field_ids)
+    }
+
     /// Builds a [`FieldIds`] from `(path, id)` pairs resolved against `dtype`.
     ///
     /// Unmentioned slots default to `None`. Fails if any path does not exist in `dtype`, is

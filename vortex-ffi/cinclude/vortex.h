@@ -927,6 +927,32 @@ const vx_data_source *vx_data_source_clone(const vx_data_source *ptr);
 const vx_dtype *vx_data_source_dtype(const vx_data_source *ds);
 
 /**
+ * Returns true if the data source's first file carries standardized `vortex:field_ids` metadata.
+ */
+bool vx_data_source_has_field_ids(const vx_data_source *ds);
+
+/**
+ * Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
+ */
+size_t vx_data_source_field_ids_len(const vx_data_source *ds);
+
+/**
+ * Copies the data source's pre-order field IDs into caller-provided buffers.
+ *
+ * `len` must equal `vx_data_source_field_ids_len(ds)`. When `len > 0`, `ids_out` must point to a
+ * buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is non-NULL
+ * and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first validity
+ * bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
+ *
+ * Returns `false` if `ds` is NULL, has no field IDs, `len` does not match, or `ids_out` is NULL
+ * when `len > 0`.
+ */
+bool vx_data_source_get_field_ids(const vx_data_source *ds,
+                                  int32_t *ids_out,
+                                  uint8_t *validity_out,
+                                  size_t len);
+
+/**
  * Write data source's row count estimate into "row_count".
  */
 void vx_data_source_get_row_count(const vx_data_source *ds, vx_estimate *row_count);
@@ -1792,6 +1818,24 @@ int vx_session_enable_edition(const vx_session *session, vx_view name, vx_error 
  */
 vx_array_sink *
 vx_array_sink_open_file(const vx_session *session, vx_view path, const vx_dtype *dtype, vx_error **error_out);
+
+/**
+ * Opens a writable array stream with standardized pre-order `vortex:field_ids` metadata.
+ *
+ * `field_ids` points to `field_ids_len` `int32_t` values aligned with the canonical DFS pre-order
+ * container walk of `dtype` (may be NULL only when `field_ids_len == 0`). When `validity` is
+ * non-NULL, it points to `ceil(field_ids_len / 8)` LSB-first bitmask bytes where bit `i` is 1 iff
+ * slot `i` has a field ID (trailing padding bits must be 0); when NULL, every slot is present.
+ *
+ * The field ID buffers are copied before this function returns.
+ */
+vx_array_sink *vx_array_sink_open_file_with_field_ids(const vx_session *session,
+                                                      vx_view path,
+                                                      const vx_dtype *dtype,
+                                                      const int32_t *field_ids,
+                                                      const uint8_t *validity,
+                                                      size_t field_ids_len,
+                                                      vx_error **error_out);
 
 /**
  * Push an array into a file sink.

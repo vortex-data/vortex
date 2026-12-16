@@ -274,7 +274,7 @@ pub unsafe extern "C" fn vx_data_source_scan(
         let data_source = vx_data_source::try_as_ref(data_source)?;
         let request = scan_request(options)?;
         RUNTIME.block_on(async {
-            let scan = data_source.scan(request).await?;
+            let scan = data_source.inner.scan(request).await?;
             if !estimate.is_null() {
                 write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
                     &mut *estimate
