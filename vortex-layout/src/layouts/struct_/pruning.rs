@@ -36,7 +36,11 @@ fn unmask(
     parent_validity: &BoundExpression,
     in_filter_connectives: bool,
 ) -> VortexResult<Transformed<BoundExpression>> {
-    if expr.is::<Mask>() && expr.child(1) == parent_validity {
+    // IS NOT NULL(mask(x, valid)) optimizes to IS NOT NULL(x) AND valid.
+    // Dropping the parent guard can only add candidates in a positive filter.
+    let guarded =
+        in_filter_connectives && matches!(expr.as_opt::<Boolean>(), Some(BooleanOperator::And));
+    if (expr.is::<Mask>() || guarded) && expr.child(1) == parent_validity {
         let inner = unmask(
             expr.child(0).clone(),
             parent_validity,
@@ -248,6 +252,14 @@ mod tests {
     #[case::between_unmasks_compared_input_only(
         inclusive_between(parent_masked_x(), lit(0i64), parent_masked_x()),
         inclusive_between(get_item("x", root()), lit(0i64), parent_masked_x())
+    )]
+    #[case::optimized_not_null(
+        and(is_not_null(get_item("x", root())), is_not_null(root())),
+        is_not_null(get_item("x", root()))
+    )]
+    #[case::negated_guard(
+        not(and(is_not_null(get_item("x", root())), is_not_null(root()))),
+        not(and(is_not_null(get_item("x", root())), is_not_null(root())))
     )]
     #[case::positive_not_null(is_not_null(parent_masked_x()), is_not_null(get_item("x", root())))]
     #[case::negated_not_null(
