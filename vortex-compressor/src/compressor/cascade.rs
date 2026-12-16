@@ -3,6 +3,8 @@
 
 //! Core cascading compression flow.
 
+use vortex_aggregates::is_constant::is_constant;
+use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -13,6 +15,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
@@ -250,6 +253,28 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        // Structs, lists, and maps bypass scheme selection. Check for repeated rows
+        // here so they can share a dictionary just like fixed-size lists.
+        if self.allow_constant
+            && !compress_ctx.is_sample()
+            && array.len() > 1
+            && array.dtype().is_nested()
+            && supports_is_constant(array.dtype())
+        {
+            let input = array.clone().into_array();
+            if input.all_valid(exec_ctx)? && is_constant(&input, exec_ctx)? {
+                let before_nbytes = exact_uncompressed_size(&input, exec_ctx)?;
+                let row = input.copy_row(0, exec_ctx)?;
+                let compressed =
+                    self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+                let repeated = DictArray::repeat(compressed, input.len())?.into_array();
+
+                if repeated.nbytes() < before_nbytes {
+                    return Ok(repeated);
+                }
+            }
+        }
+
         match array {
             Canonical::Null(null_array) => Ok(null_array.into_array()),
             leaf @ (Canonical::Bool(_)
@@ -296,7 +321,10 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
-                if list_view_array.is_zero_copy_to_list() || list_view_array.elements().is_empty() {
+                if list_view_array.len() == 1
+                    || list_view_array.is_zero_copy_to_list()
+                    || list_view_array.elements().is_empty()
+                {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)
                 } else {
@@ -463,6 +491,7 @@ impl CascadingCompressor {
         // Compare valid values directly so even nullable constants avoid distinct-value counting.
         if self.allow_constant
             && !compress_ctx.is_sample()
+            && !array.dtype().is_nested()
             && constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
         {
             let compressed = constant::compress_as_constant(

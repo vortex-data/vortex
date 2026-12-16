@@ -11,16 +11,19 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
 use crate::array_slots;
+use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
@@ -308,6 +311,18 @@ impl DictOwnedExt for Array<Dict> {
 }
 
 impl Array<Dict> {
+    /// Repeats a single row `len` times while keeping its value in array form.
+    ///
+    /// Returns an error if `row` contains anything other than one row.
+    pub fn repeat(row: ArrayRef, len: usize) -> VortexResult<Self> {
+        vortex_ensure_eq!(row.len(), 1);
+
+        // NB: 0.54.0 (core2025.10.0) readers reject nested RunEnd values. Their
+        // FixedSizeList take also computes element offsets in the code type, so even
+        // a dictionary with one value needs wide codes when the list exceeds 255 items.
+        Self::try_new(ConstantArray::new(0u64, len).into_array(), row)
+    }
+
     /// Build a new `DictArray` from its components, `codes` and `values`.
     pub fn new(codes: ArrayRef, values: ArrayRef) -> Self {
         Self::try_new(codes, values).vortex_expect("DictArray new")

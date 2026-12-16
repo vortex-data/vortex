@@ -28,6 +28,7 @@ use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
+mod copy;
 mod data_ref;
 pub use data_ref::*;
 mod erased;

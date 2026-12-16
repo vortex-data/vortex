@@ -1552,9 +1552,10 @@ impl ExtVTable for BytesExtension {
     }
 
     fn unpack_native<'a>(
-        _dtype: &'a ExtDType<Self>,
+        dtype: &'a ExtDType<Self>,
         value: &'a ScalarValue,
     ) -> VortexResult<&'a ScalarValue> {
+        vortex_ensure!(*dtype.metadata() != u8::MAX, "unexpected scalar access");
         Ok(value)
     }
 }
@@ -1693,16 +1694,82 @@ fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
     Ok(())
 }
 
-/// The constant check on a fixed-size list compares its elements with the compare function, which
-/// has no fixed-size binary kernel, so the compressor skips the check instead of failing.
 #[test]
-fn fsl_of_fixed_size_binary_skips_constant_check() -> VortexResult<()> {
-    let mut exec_ctx = SESSION.create_execution_ctx();
-    let elements = FixedSizeBinaryArray::from_iter([b"ab"; 6], 2).into_array();
-    let fsl = FixedSizeListArray::new(elements, 2, Validity::NonNullable, 3).into_array();
+fn wide_constant_fsl_uses_one_dictionary_row() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter((0..16_384u32).cycle().take(4 * 16_384));
+    let input = FixedSizeListArray::try_new(values.into_array(), 16_384, Validity::NonNullable, 4)?
+        .into_array();
 
-    let compressed = compressor().compress(&fsl, &mut exec_ctx)?;
-    assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    let dict = compressed.as_::<Dict>();
+    assert_eq!(dict.values().len(), 1);
+    assert_eq!(dict.codes().as_constant(), Some(&Scalar::from(0u64)));
+    assert!(compressed.nbytes() < input.nbytes());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn zero_byte_fsl_keeps_its_dense_encoding() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = FixedSizeListArray::try_new(
+        NullArray::new(200_000).into_array(),
+        100_000,
+        Validity::NonNullable,
+        2,
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_eq!(compressed.nbytes(), 0);
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn constant_fsl_of_fixed_size_binary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = FixedSizeBinaryArray::from_iter([[7u8; 16]; 24], 16).into_array();
+    let input = FixedSizeListArray::try_new(elements, 8, Validity::NonNullable, 3)?.into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn fsl_of_union_skips_constant_detection() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let child = buffer![1i32, 1].into_array();
+    let elements = UnionArray::try_new(
+        buffer![0u8, 0].into_array(),
+        UnionVariants::try_new(["a"].into(), vec![child.dtype().clone()], vec![0])?,
+        vec![child],
+    )?;
+    let input = FixedSizeListArray::try_new(elements.into_array(), 1, Validity::NonNullable, 2)?
+        .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn constant_extension_never_reads_a_nested_scalar() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = PrimitiveArray::from_iter((0..16u64).cycle().take(64));
+    let storage = FixedSizeListArray::try_new(values.into_array(), 16, Validity::NonNullable, 4)?;
+    let dtype = ExtDType::<BytesExtension>::try_new(u8::MAX, Nullability::NonNullable)?.erased();
+    let input = ExtensionArray::try_new(dtype, storage.into_array())?.into_array();
+    assert!(input.execute_scalar(0, &mut ctx).is_err());
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    assert_eq!(compressed.as_::<Dict>().values().len(), 1);
     Ok(())
 }
 
