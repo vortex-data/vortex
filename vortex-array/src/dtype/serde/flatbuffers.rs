@@ -1194,7 +1194,7 @@ mod test {
     /// below lazily parsed fields.
     #[vortex_hegel::test(test_cases = 500)]
     fn nested_corruption_fails_up_front(tc: TestCase) {
-        let (corrupt, message) =
+        let (corrupt, _) =
             CORRUPTIONS[tc.draw(gs::integers::<usize>().max_value(CORRUPTIONS.len() - 1))];
         let mut fbb = FlatBufferBuilder::new();
         let mut dtype = corrupt(&mut fbb);
