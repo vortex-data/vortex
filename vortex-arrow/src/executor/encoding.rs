@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+//! Export through the encoding exporters of an [`ArrowSession`](crate::ArrowSession).
+
+use arrow_array::Array as _;
+use arrow_schema::DataType;
+use vortex_array::AnyCanonical;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionConfig;
+use vortex_array::ExecutionCtx;
+use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure_eq;
+use vortex_session::SessionExt;
+
+use crate::ArrowExport;
+use crate::ArrowExportOptions;
+use crate::ArrowTypeKind;
+use crate::session::ArrowSessionExt;
+
+/// Export `array` through the session's encoding exporters for the kind of `data_type`,
+/// stepping execution until one accepts or the array is canonical.
+pub(super) fn export_by_encoding(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    if array.is_empty() {
+        return Ok(ArrowExport::Unsupported(array));
+    }
+    let Some(exporters) = ctx
+        .session()
+        .arrow()
+        .encoding_exporters(ArrowTypeKind::of(data_type))
+    else {
+        return Ok(ArrowExport::Unsupported(array));
+    };
+
+    let len = array.len();
+    let max_iterations = ctx.session().get::<ExecutionConfig>().max_iterations;
+    let mut current = array;
+    for _ in 0..max_iterations {
+        for exporter in exporters.iter() {
+            if exporter.encoding != current.encoding_id() {
+                continue;
+            }
+            match (exporter.export)(current, data_type, options, ctx)? {
+                ArrowExport::Exported(arrow) => {
+                    vortex_ensure_eq!(
+                        arrow.len(),
+                        len,
+                        "Arrow array length does not match Vortex array length after conversion to {:?}",
+                        arrow
+                    );
+                    return Ok(ArrowExport::Exported(arrow));
+                }
+                ArrowExport::Unsupported(array) => current = array,
+            }
+        }
+        if current.is::<AnyCanonical>() {
+            return Ok(ArrowExport::Unsupported(current));
+        }
+        current = current.execute::<ArrayRef>(ctx)?;
+    }
+    vortex_bail!(
+        "Exceeded maximum iterations ({max_iterations}) while exporting {} to {data_type}",
+        current.encoding_id()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::ArrayRef as ArrowArrayRef;
+    use arrow_array::BooleanArray;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use vortex_array::ArrayRef;
+    use vortex_array::ArrayVTable;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::SliceArray;
+    use vortex_array::scalar::Scalar;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::ArrowEncodingExportFn;
+    use crate::ArrowExport;
+    use crate::ArrowExportOptions;
+    use crate::ArrowSessionExt;
+    use crate::ArrowTypeKind;
+    use crate::ExecuteArrowExt;
+
+    /// Exports a constant of length 3 as all false, the marker these tests look for.
+    fn false_if_len_3(
+        array: ArrayRef,
+        _: &DataType,
+        _: &ArrowExportOptions,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrowExport> {
+        if array.len() != 3 {
+            return Ok(ArrowExport::Unsupported(array));
+        }
+        Ok(ArrowExport::Exported(Arc::new(BooleanArray::from(vec![
+            false;
+            3
+        ]))))
+    }
+
+    fn pass(
+        array: ArrayRef,
+        _: &DataType,
+        _: &ArrowExportOptions,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrowExport> {
+        Ok(ArrowExport::Unsupported(array))
+    }
+
+    fn wrong_len(
+        _: ArrayRef,
+        _: &DataType,
+        _: &ArrowExportOptions,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrowExport> {
+        Ok(ArrowExport::Exported(Arc::new(BooleanArray::from(vec![
+            false,
+        ]))))
+    }
+
+    fn session_with(exporters: &[ArrowEncodingExportFn]) -> VortexSession {
+        let session = VortexSession::empty();
+        for export in exporters {
+            session.arrow().register_encoding_exporter(
+                ArrowTypeKind::of(&DataType::Boolean),
+                Constant.id(),
+                *export,
+            );
+        }
+        session
+    }
+
+    fn export(array: ArrayRef, session: &VortexSession) -> VortexResult<ArrowArrayRef> {
+        let field = Field::new("b", DataType::Boolean, false);
+        array.execute_arrow(Some(&field), &mut session.create_execution_ctx())
+    }
+
+    fn true_count(arrow: &ArrowArrayRef) -> usize {
+        arrow.as_boolean().true_count()
+    }
+
+    #[test]
+    fn exporter_sees_matching_encoding() -> VortexResult<()> {
+        let session = session_with(&[false_if_len_3]);
+
+        let marked = export(
+            ConstantArray::new(Scalar::from(true), 3).into_array(),
+            &session,
+        )?;
+        assert_eq!(true_count(&marked), 0);
+
+        let constant = export(
+            ConstantArray::new(Scalar::from(true), 4).into_array(),
+            &session,
+        )?;
+        assert_eq!(true_count(&constant), 4);
+
+        let canonical = export(
+            BoolArray::from_iter([true, true, true]).into_array(),
+            &session,
+        )?;
+        assert_eq!(true_count(&canonical), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn exporter_sees_stepped_array() -> VortexResult<()> {
+        let session = session_with(&[false_if_len_3]);
+        let constant = ConstantArray::new(Scalar::from(true), 5).into_array();
+        let sliced = SliceArray::new(constant, 1..4).into_array();
+        assert_eq!(true_count(&export(sliced, &session)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn exporters_run_in_registration_order() -> VortexResult<()> {
+        let constant = ConstantArray::new(Scalar::from(true), 3).into_array();
+
+        let session = session_with(&[pass, false_if_len_3]);
+        assert_eq!(true_count(&export(constant.clone(), &session)?), 0);
+
+        let session = session_with(&[false_if_len_3, wrong_len]);
+        assert_eq!(true_count(&export(constant, &session)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_length_errors() {
+        let session = session_with(&[wrong_len]);
+        let constant = ConstantArray::new(Scalar::from(true), 3).into_array();
+        assert!(export(constant, &session).is_err());
+    }
+}
