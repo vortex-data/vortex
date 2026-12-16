@@ -344,50 +344,53 @@ impl LayoutStrategy for CompressingStrategy {
         let backpressure = ctx.backpressure().clone();
 
         let handle = session.handle();
-        let spawn_chunk = move |chunk: VortexResult<SequentialChunk>,
-                                snapshot: Option<(Arc<dyn CompressorSnapshotPlugin>, usize)>| {
-            let compressor = Arc::clone(&compressor);
-            let stats = Arc::clone(&stats);
-            let session = compute_session.clone();
-            let backpressure = backpressure.clone();
+        let spawn_chunk =
+            move |chunk: VortexResult<SequentialChunk>,
+                  snapshot: Option<(Arc<dyn CompressorSnapshotPlugin>, usize)>| {
+                let compressor = Arc::clone(&compressor);
+                let stats = Arc::clone(&stats);
+                let session = compute_session.clone();
+                let backpressure = backpressure.clone();
 
-            // Count the input as pending until its compressed output is counted.
-            let input_reservation = chunk
-                .as_ref()
-                .ok()
-                .map(|chunk| backpressure.reserve_pending(chunk.array().nbytes()));
+                // Count the input as pending until its compressed output is counted.
+                let input_reservation = chunk
+                    .as_ref()
+                    .ok()
+                    .map(|chunk| backpressure.reserve_pending(chunk.array().nbytes()));
 
-            handle.spawn_cpu(move || {
-                let (sequence_id, chunk, defined) = chunk?.into_parts();
-                let mut ctx = session.create_execution_ctx();
-                // Compute the stats for the chunk prior to compression. The exact
-                // uncompressed size is measured once here and cached for the compressor.
-                for &stat in stats.iter() {
-                    vortex_aggregates::compute_stat(&chunk, stat, &mut ctx)?;
-                }
-                let uncompressed_size = if UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
-                    u64::try_from(uncompressed_size_in_bytes(&chunk, &mut ctx)?)
-                        .map_err(|e| vortex_err!("chunk size does not fit in u64: {e}"))?
-                } else {
-                    chunk.nbytes()
-                };
-
-                let (compressed, update) = match snapshot {
-                    Some((snapshot, offset)) => {
-                        let (compressed, update) = snapshot.compress(offset, &chunk, &mut ctx)?;
-                        (compressed, Some(update))
+                handle.spawn_cpu(move || {
+                    let (sequence_id, chunk, defined) = chunk?.into_parts();
+                    let mut ctx = session.create_execution_ctx();
+                    // Compute the stats for the chunk prior to compression. The exact
+                    // uncompressed size is measured once here and cached for the compressor.
+                    for &stat in stats.iter() {
+                        vortex_aggregates::compute_stat(&chunk, stat, &mut ctx)?;
                     }
-                    None => (compressor.compress_chunk(&chunk, &mut ctx)?, None),
-                };
-                let compressed_size = compressed.nbytes();
-                backpressure.record_ratio(uncompressed_size, compressed_size);
+                    let uncompressed_size =
+                        if UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
+                            u64::try_from(uncompressed_size_in_bytes(&chunk, &mut ctx)?)
+                                .map_err(|e| vortex_err!("chunk size does not fit in u64: {e}"))?
+                        } else {
+                            chunk.nbytes()
+                        };
 
-                let output_reservation = backpressure.reserve_buffered(compressed_size);
-                drop(input_reservation);
-                let chunk = SequentialChunk::try_new(sequence_id, compressed, defined)?;
-                Ok::<_, VortexError>((chunk, update, output_reservation))
-            })
-        };
+                    let (compressed, update) = match snapshot {
+                        Some((snapshot, offset)) => {
+                            let (compressed, update) =
+                                snapshot.compress(offset, &chunk, &mut ctx)?;
+                            (compressed, Some(update))
+                        }
+                        None => (compressor.compress_chunk(&chunk, &mut ctx)?, None),
+                    };
+                    let compressed_size = compressed.nbytes();
+                    backpressure.record_ratio(uncompressed_size, compressed_size);
+
+                    let output_reservation = backpressure.reserve_buffered(compressed_size);
+                    drop(input_reservation);
+                    let chunk = SequentialChunk::try_new(sequence_id, compressed, defined)?;
+                    Ok::<_, VortexError>((chunk, update, output_reservation))
+                })
+            };
 
         let compression = if self.stateful {
             let (slot, turn) = ctx
