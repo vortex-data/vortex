@@ -3,6 +3,8 @@
 
 //! Core cascading compression flow.
 
+use std::sync::Arc;
+
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -36,6 +38,9 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
+use super::policy::SchemeSelector;
+use super::policy::SelectionPolicy;
+use super::select::WinnerEstimate;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -43,8 +48,8 @@ use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::StateUpdate;
 use crate::stats::ArrayAndStats;
-use crate::stats::GenerateStatsOptions;
 use crate::trace;
 
 /// A complete compressed output that a scheme produced while estimating its ratio.
@@ -52,12 +57,14 @@ use crate::trace;
 /// An estimate callback may store one in its [`ArrayAndStats`]. Its size is a measurement, while
 /// the winning scheme was picked on an estimate, so the compressor keeps the trial output
 /// whenever it is smaller than what the winner actually produced.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TrialOutput {
     /// The scheme that produced the output.
     pub(crate) scheme: SchemeId,
     /// The compressed array.
     pub(crate) array: ArrayRef,
+    /// Proposed scheme-state change associated with `array`.
+    pub(crate) state: StateUpdate,
 }
 
 /// Default scheme for `FixedSizeList` that keeps the list dense and compresses its elements and
@@ -144,21 +151,12 @@ impl Scheme for ExtensionStorageScheme {
 }
 
 /// The outcome of [`CascadingCompressor::choose_and_compress`].
-enum Selection {
+pub(super) enum Selection {
     /// A scheme, or the compressor's own empty, null or constant handling, produced a new array.
     Compressed(ArrayRef),
     /// Nothing beat the input, which is handed back as it was, with its null count when the
     /// statistics generated while choosing a scheme already hold it.
     Unchanged(ArrayRef, Option<u32>),
-}
-
-impl Selection {
-    /// Hands back the input of an evaluation that nothing beat, keeping the null count its
-    /// statistics found.
-    fn unchanged(data: ArrayAndStats) -> Self {
-        let null_count = data.cached_null_count();
-        Selection::Unchanged(data.into_array(), null_count)
-    }
 }
 
 impl CascadingCompressor {
@@ -184,6 +182,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        let compress_ctx = compress_ctx.with_initial_states(self.initial_states.clone());
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
@@ -219,6 +218,19 @@ impl CascadingCompressor {
         child_index: usize,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        self.compress_child_with_policy(child, parent_ctx, parent_id, child_index, None, exec_ctx)
+    }
+
+    /// Like [`Self::compress_child`], with an optional per-child [`SelectionPolicy`] override.
+    pub(super) fn compress_child_with_policy(
+        &self,
+        child: &ArrayRef,
+        parent_ctx: &CompressorContext,
+        parent_id: SchemeId,
+        child_index: usize,
+        selection_policy: Option<Arc<dyn SelectionPolicy>>,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         if parent_ctx.finished_cascading() {
             trace::cascade_exhausted(parent_id, child_index);
             if !child.is_canonical() {
@@ -235,7 +247,8 @@ impl CascadingCompressor {
 
         let child_ctx = parent_ctx
             .clone()
-            .descend_with_scheme(parent_id, child_index);
+            .descend_with_scheme(parent_id, child_index)
+            .with_selection_policy(selection_policy);
         self.compress_canonical(compact, child_ctx, exec_ctx)
     }
 
@@ -481,40 +494,49 @@ impl CascadingCompressor {
         // A scheme competes against the bytes the rows reference, not dead bytes in the buffers.
         let before_nbytes = exact_uncompressed_size(&array, exec_ctx)?;
 
-        let merged_opts = eligible_schemes
-            .iter()
-            .fold(GenerateStatsOptions::default(), |acc, s| {
-                acc.merge(s.stats_options())
-            });
-        let compress_ctx = compress_ctx.with_merged_stats_options(merged_opts);
-
-        let data = ArrayAndStats::new(array, merged_opts);
-
         if eligible_schemes.is_empty() {
-            return Ok(Selection::unchanged(data));
+            return Ok(Selection::Unchanged(array, None));
         }
 
-        let Some(selected) = self.choose_best_scheme_with_output(
-            &eligible_schemes,
-            &data,
-            compress_ctx.clone(),
+        let policy = compress_ctx
+            .selection_policy()
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.selection_policy));
+        let selector = SchemeSelector::new(
+            self,
+            eligible_schemes,
+            default_scheme,
+            array,
+            before_nbytes,
+            compress_ctx,
             exec_ctx,
-        )?
-        else {
-            return Ok(Selection::unchanged(data));
-        };
-        let winner = selected.scheme;
-        let winner_estimate = selected.estimate;
+        );
+        Ok(policy.select(selector)?.0)
+    }
 
+    /// Encodes `data` with the estimated `winner`, reconciles any cached [`TrialOutput`], and
+    /// checks the acceptance condition.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn compress_selected_winner(
+        &self,
+        winner: &'static dyn Scheme,
+        default_scheme: Option<&'static dyn Scheme>,
+        data: &ArrayAndStats,
+        before_nbytes: u64,
+        winner_estimate: WinnerEstimate,
+        selected_output: Option<TrialOutput>,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<(ArrayRef, SchemeId, StateUpdate)>> {
         // Run the winning scheme's `encode` and compress the children it registers, unless an
         // estimate already produced its complete output. On failure, emit an ERROR event carrying
         // the scheme name and cascade history before propagating.
         let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let compressed = match selected.output {
-            Some(compressed) => compressed,
+        let (compressed, state) = match selected_output {
+            Some(output) => (output.array, output.state),
             None => {
-                let error_ctx = trace::enabled_error_context(&compress_ctx);
-                self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
+                let error_ctx = trace::enabled_error_context(compress_ctx);
+                self.compress_with_scheme_state(winner, data, compress_ctx, exec_ctx)
                     .inspect_err(|err| {
                         // NB: this is the only way we can tell which scheme panicked / bailed on
                         // their data, especially for third-party schemes where the error site may
@@ -530,16 +552,18 @@ impl CascadingCompressor {
         };
 
         // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
-        let compressed = match data.get::<TrialOutput>() {
-            Some(trial) if trial.array.nbytes() < compressed.nbytes() => trial.array.clone(),
-            _ => compressed,
+        let (compressed, winner_id, state) = match data.get::<TrialOutput>() {
+            Some(trial) if trial.array.nbytes() < compressed.nbytes() => {
+                (trial.array.clone(), trial.scheme, trial.state.clone())
+            }
+            _ => (compressed, winner.id(), state),
         };
 
         let after_nbytes = compressed.nbytes();
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
-            || default_scheme.is_some_and(|default| winner.id() == default.id());
+            || default_scheme.is_some_and(|default| winner_id == default.id());
 
         trace::record_winner_compress_result(
             after_nbytes,
@@ -548,11 +572,7 @@ impl CascadingCompressor {
             accepted,
         );
 
-        if accepted {
-            Ok(Selection::Compressed(compressed))
-        } else {
-            Ok(Selection::unchanged(data))
-        }
+        Ok(accepted.then_some((compressed, winner_id, state)))
     }
 }
 
@@ -609,6 +629,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<EstimateScore> {
+        let compress_ctx = compress_ctx.with_initial_states(self.initial_states.clone());
         super::estimate_compression_ratio_with_sampling(self, scheme, data, compress_ctx, exec_ctx)
     }
 
@@ -620,6 +641,7 @@ impl CascadingCompressor {
     /// # Errors
     ///
     /// Returns an error if encoding or compressing a child fails.
+    #[cfg(test)]
     pub(crate) fn compress_with_scheme(
         &self,
         scheme: &dyn Scheme,
@@ -627,18 +649,31 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        self.compress_with_scheme_state(scheme, data, compress_ctx, exec_ctx)
+            .map(|(array, _)| array)
+    }
+
+    /// Like [`Self::compress_with_scheme`], also returning the scheme's proposed [`StateUpdate`].
+    pub(crate) fn compress_with_scheme_state(
+        &self,
+        scheme: &dyn Scheme,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, StateUpdate)> {
         if let Some(trial) = data.get::<TrialOutput>()
             && trial.scheme == scheme.id()
         {
-            return Ok(trial.array.clone());
+            return Ok((trial.array.clone(), trial.state.clone()));
         }
         let encoded = scheme.encode(data, compress_ctx, exec_ctx)?;
         if encoded.is_uses_compress() {
             // The scheme compresses its children, and any validity it stores, itself.
             #[expect(deprecated, reason = "the fallback for schemes not yet on `encode`")]
-            return scheme.compress(self, data, compress_ctx.clone(), exec_ctx);
+            let array = scheme.compress(self, data, compress_ctx.clone(), exec_ctx)?;
+            return Ok((array, StateUpdate::Keep));
         }
-        self.compress_encoded(scheme.id(), encoded, compress_ctx, exec_ctx)
+        self.compress_encoded_with_state(scheme.id(), encoded, compress_ctx, exec_ctx)
     }
 }
 

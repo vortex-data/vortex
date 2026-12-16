@@ -68,7 +68,20 @@ pub mod scheme;
 pub mod stats;
 
 mod compressor;
+pub use compressor::Candidate;
 pub use compressor::CascadingCompressor;
+pub use compressor::CompressionBatch;
+pub use compressor::CompressionJob;
+pub use compressor::FreshSelectionPolicy;
+pub use compressor::NodeHistory;
+pub use compressor::OrderedPolicy;
+pub use compressor::PlanReuseOptions;
+pub use compressor::PlanReusePolicy;
+pub use compressor::SchemeSelector;
+pub use compressor::Selected;
+pub use compressor::SelectionPolicy;
+pub use compressor::StatefulCompressor;
+pub use compressor::StreamHistory;
 pub use compressor::sample_aligned_chunks;
 
 mod trace;

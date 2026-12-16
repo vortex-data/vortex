@@ -195,8 +195,14 @@ pub mod compressor {
     pub use vortex_btrblocks::BtrBlocksCompressorBuilder;
     pub use vortex_btrblocks::CompressionSession;
     pub use vortex_btrblocks::CompressionSessionExt;
+    pub use vortex_btrblocks::FreshSelectionPolicy;
+    pub use vortex_btrblocks::OrderedPolicy;
+    pub use vortex_btrblocks::PlanReuseOptions;
+    pub use vortex_btrblocks::PlanReusePolicy;
     pub use vortex_btrblocks::Scheme;
     pub use vortex_btrblocks::SchemeId;
+    pub use vortex_btrblocks::SelectionPolicy;
+    pub use vortex_btrblocks::StatefulCompressor;
 }
 
 /// Vortex editions: versioned sets of serialized components.
