@@ -20,6 +20,7 @@ use vortex_array::arrays::StructArray as VxStruct;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -31,6 +32,7 @@ use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
@@ -114,6 +116,48 @@ async fn assert_variant_rows(file: &VortexFile, expected: &ArrayRef) -> VortexRe
         );
     }
     Ok(())
+}
+
+#[rstest]
+#[case::fixed(false)]
+#[case::lookahead(true)]
+#[tokio::test]
+async fn shreds_a_deferred_take_inside_canonical_storage(
+    #[case] lookahead: bool,
+) -> VortexResult<()> {
+    let session = file_session()?;
+    let raw = variants(&session, &WRITER_ROWS)?;
+    // Narrowing can fail, so the optimizer must defer the take even though these indices fit.
+    let indices = buffer![2u32, 1]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let taken = VariantArray::try_new(raw.take(indices)?, None)?.into_array();
+    let builder = WriteStrategyBuilder::from_session(&session);
+    let (input, builder, expected) = if lookahead {
+        // The first row alone has no fields to infer.
+        let first = variants(&session, &["{}"])?;
+        (
+            ChunkedArray::from_iter([first, taken]).into_array(),
+            builder.with_variant_shredding(InferredShredding::default()),
+            variants(&session, &["{}", WRITER_ROWS[2], WRITER_ROWS[1]])?,
+        )
+    } else {
+        (
+            taken,
+            builder.with_variant_shredding(FixedShredding::new(kind_schema())),
+            variants(&session, &[WRITER_ROWS[2], WRITER_ROWS[1]])?,
+        )
+    };
+    let file = write_file(&session, &input, builder).await?;
+    let layout = file.footer().layout();
+    assert!(layout.is::<VariantLayoutEncoding>());
+    assert!(
+        shredded_fields(&file, layout)
+            .await?
+            .iter()
+            .any(|name| name.as_ref() == "kind")
+    );
+    assert_variant_rows(&file, &expected).await
 }
 
 #[tokio::test]

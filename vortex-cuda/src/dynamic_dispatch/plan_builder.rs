@@ -163,9 +163,16 @@ fn is_dyn_dispatch_compatible(array: &ArrayRef) -> bool {
         return is_dyn_dispatch_widen_compatible(array);
     }
     if id == Slice.id() {
+        let slice = array.as_::<Slice>();
+        let child = slice.child();
+        // Deferring an incompatible slice in walk_slice would make a root slice
+        // its own pending subtree.
+        if child.is::<ALPRD>() {
+            return is_alprd_compatible(child);
+        }
         // Let the sparse executor materialize just this range, even when a fused
         // parent (such as ALP) pushes a slice down to its encoded child.
-        return !array.as_::<Slice>().child().is::<Sparse>();
+        return !child.is::<Sparse>();
     }
     (id == FoR.id() && array.as_::<FoR>().references().is_global())
         || id == Delta.id()
@@ -922,9 +929,6 @@ impl FusedPlan {
 
         // ALP-RD only has a slice kernel, which would slice the patches on the host.
         if child.encoding_id() == ALPRD.id() {
-            if !is_alprd_compatible(&child) {
-                return self.push_subtree(array, pending_subtrees);
-            }
             let range = slice_arr.data().slice_range().clone();
             return self.walk_alprd(child, Some(range), pending_subtrees);
         }

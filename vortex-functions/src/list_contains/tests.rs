@@ -1298,11 +1298,11 @@ fn test_validity_reduction_and_null_list_optimization() -> VortexResult<()> {
     assert_eq!(expr.validity()?, bound::lit(true));
 
     let null_list = Scalar::null(DType::List(Arc::new(dtype.clone()), Nullability::Nullable));
-    let null_expr = bound(list_contains(lit(null_list.clone()), root()))?;
+    let null_expr = bound(list_contains(lit(null_list), root()))?;
     assert_eq!(null_expr.validity()?, bound::lit(false));
     assert_eq!(
-        null_expr.optimize()?.child(0).as_opt::<Literal>(),
-        Some(&null_list)
+        null_expr.optimize()?.as_opt::<Literal>(),
+        Some(&Scalar::null(DType::Bool(Nullability::Nullable)))
     );
     Ok(())
 }
@@ -1324,6 +1324,44 @@ fn test_constant_empty_list_does_not_evaluate_needle() -> VortexResult<()> {
         BoolArray::from_iter([false, false]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn test_constant_null_list_skips_needle_only_for_list_contains() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needles = buffer![i32::MAX, 1].into_array();
+    let overflowing = checked_add(root(), root());
+    let null_list = Scalar::null(DType::List(
+        Arc::new(needles.dtype().clone()),
+        Nullability::Nullable,
+    ));
+    let expected = Scalar::null(DType::Bool(Nullability::Nullable));
+
+    let contains = list_contains(lit(null_list.clone()), overflowing.clone());
+    let result = needles.clone().apply(&contains)?;
+    assert_arrays_eq!(result, ConstantArray::new(expected.clone(), 2), &mut ctx);
+    assert_eq!(result.execute_scalar(0, &mut ctx)?, expected);
+    let mut probe = result.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, &mut ctx)?, expected);
+
+    let result = needles.apply(&in_list(overflowing, lit(null_list)))?;
+    let mut probe = result.repeated_probe();
+    assert_eq!(probe.execute_scalar(1, &mut ctx)?, expected);
+    for err in [
+        result
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .expect_err("batch"),
+        result
+            .execute_scalar(0, &mut ctx)
+            .expect_err("one-off probe"),
+        probe
+            .execute_scalar(0, &mut ctx)
+            .expect_err("repeated probe"),
+    ] {
+        assert!(err.to_string().contains("overflow"), "{err}");
+    }
     Ok(())
 }
 

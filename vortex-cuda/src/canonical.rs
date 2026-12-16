@@ -53,7 +53,7 @@ async fn child_into_host(child: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
 /// A child that CUDA execution left encoded, such as a validity mask that is still a lazy `take`
 /// through device-resident dictionary codes or a run-end encoded mask, can only be executed on
 /// the host once all of its buffers are there.
-fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
+pub(crate) fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
     Box::pin(async move {
         if array.is_host() {
             return Ok(array);

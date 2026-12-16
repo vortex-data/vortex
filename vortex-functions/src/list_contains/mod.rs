@@ -461,16 +461,25 @@ fn execute_membership(
     compute_list_contains(&list_array, &value_array, options, ctx)
 }
 
-/// A constant list and a constant needle fold to their constant answer, in expression and
-/// array trees alike. Otherwise a constant list becomes a [`PreparedSet`], so that every
-/// batch, and every part of the needle that the set is pushed into, looks up its needles in
-/// one shared set rather than preparing the list again.
+/// Reduces membership in a constant list in both expression and array trees.
+///
+/// 1. For a null list, `list_contains` skips the needle. SQL `IN` evaluates the needle
+///    because it can fail even when the result is null.
+/// 2. If the needle is also constant, every row has the same answer. For example, `2 IN (1, 2, 3)`
+///    folds to `true`. Scalar equality compares float bits, so comparisons that need float
+///    normalization use the lookup in case 3 instead.
+/// 3. When the needle varies by row and the list is non-null, all batches and chunks share
+///    one [`PreparedSet`]. For example, `x IN (1, 2, 3)` looks up each row's value of `x` in it.
 fn reduce_membership<T: ReduceNode>(
     options: &MembershipOptions,
     node: &T,
     list: T,
     needle: T,
 ) -> VortexResult<Option<T>> {
+    if !options.sql_null_semantics && list.as_constant().is_some_and(Scalar::is_null) {
+        return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
+    }
+
     if let Some(needle) = needle.as_constant()
         && let Some(list) = constant_list_node(&list)
         && FloatNormalization::try_new(options.compare_mode, needle.dtype())?.is_identity()
