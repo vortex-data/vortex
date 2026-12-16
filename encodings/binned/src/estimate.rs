@@ -117,10 +117,7 @@ pub fn estimate_int_binned_bpv(
     }
     // Distance from the type minimum preserves order, including at i64::MIN.
     let mut sample_ordered = vortex_array::match_each_integer_ptype!(ptype, |I| {
-        sample_values(prim.as_slice::<I>(), mask, INTEGER_SAMPLE_TARGET)
-            .map(|x| x.abs_diff(I::MIN))
-            .map(u64::from)
-            .collect::<Vec<_>>()
+        sample_integers(prim.as_slice::<I>(), mask, |x| x.abs_diff(I::MIN))
     });
     if sample_ordered.is_empty() {
         return None;
@@ -178,6 +175,16 @@ pub fn estimate_int_binned_bpv(
         bpv,
         dict_bpv: dict_bpv(distinct),
     })
+}
+
+fn sample_integers<T: Copy, Q: Into<u64>>(
+    values: &[T],
+    mask: &Mask,
+    ordered: impl Fn(T) -> Q,
+) -> Vec<u64> {
+    sample_values(values, mask, INTEGER_SAMPLE_TARGET)
+        .map(|x| ordered(x).into())
+        .collect()
 }
 
 #[cfg(test)]
