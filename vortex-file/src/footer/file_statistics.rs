@@ -15,8 +15,16 @@ use flatbuffers::WIPOffset;
 use itertools::Itertools;
 use prost::encoding::decode_varint;
 use prost::encoding::encode_varint;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_max::make_bounded_max_partial_dtype;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::is_constant::make_is_constant_partial_dtype;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::flatbuffers::FlatBufferRoot;
@@ -34,6 +42,7 @@ use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
+use vortex_layout::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -382,9 +391,9 @@ fn aggregate_fn_from_spec(
     vortex_aggregates::resolve_aggregate_fn(id, options, session)
 }
 
-/// Reads one entry's partial states, one per spec in `set`, from `partials`.
+/// Reads one partial per spec in `set`.
 ///
-/// `set`'s spec indices must already be checked against `aggregate_fns`.
+/// The caller has already checked the indices in `set` against `aggregate_fns`.
 fn aggregate_stats_from_partials(
     set: &[u16],
     aggregate_fns: &[Option<AggregateFnRef>],
@@ -393,24 +402,94 @@ fn aggregate_stats_from_partials(
     session: &VortexSession,
 ) -> VortexResult<AggregateStats> {
     let mut aggregates = Vec::with_capacity(set.len());
+
     for &spec in set {
-        // Read the partial even for an unknown aggregate, to stay in step with the stream.
+        // Even an unknown aggregate occupies a slot in the stream.
         let bytes = partials.next_partial()?;
-        let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
+
+        let Some(aggregate) = &aggregate_fns[usize::from(spec)] else {
             continue;
         };
-        let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
-            vortex_err!("aggregate {aggregate_fn} does not support field dtype {dtype}")
-        })?;
-        let partial = ScalarValue::from_proto_bytes(bytes, &partial_dtype, session)?;
-        let partial = Scalar::try_new(partial_dtype, partial)?;
-        aggregates.push(AggregateStat::try_from_partial(
-            aggregate_fn.clone(),
-            partial,
-            dtype,
-        )?);
+
+        if let Some(stat) = decode_stat(aggregate, dtype, bytes, session)? {
+            aggregates.push(stat);
+        }
     }
+
     Ok(AggregateStats::new(aggregates))
+}
+
+/// Decodes one aggregate state and returns `None` for a valid but obsolete statistic.
+///
+/// Older writers compared or hashed storage values even when the logical type lacked the
+/// required claim. The reader still validates those states so that it reports malformed
+/// statistics to the footer deserializer.
+fn decode_stat(
+    aggregate: &AggregateFnRef,
+    dtype: &DType,
+    bytes: &[u8],
+    session: &VortexSession,
+) -> VortexResult<Option<AggregateStat>> {
+    if let Some(partial_dtype) = obsolete_partial_dtype(aggregate, dtype) {
+        decode_partial(bytes, partial_dtype, session)?;
+        return Ok(None);
+    }
+
+    // Reconstruct obsolete Bloom filters on their storage type so that the aggregate checks
+    // the block count against the options in the footer.
+    let obsolete_filter = aggregate.is::<BloomFilter>() && !dtype.holds(Claim::Eq);
+    let mut input_dtype = dtype;
+
+    if obsolete_filter {
+        while let DType::Extension(extension) = input_dtype {
+            input_dtype = extension.storage_dtype();
+        }
+    }
+
+    let partial_dtype = aggregate
+        .state_dtype(input_dtype)
+        .ok_or_else(|| vortex_err!("aggregate {aggregate} does not support field dtype {dtype}"))?;
+    let partial = decode_partial(bytes, partial_dtype, session)?;
+    let stat = AggregateStat::try_from_partial(aggregate.clone(), partial, input_dtype)?;
+
+    Ok((!obsolete_filter).then_some(stat))
+}
+
+fn decode_partial(bytes: &[u8], dtype: DType, session: &VortexSession) -> VortexResult<Scalar> {
+    let value = ScalarValue::from_proto_bytes(bytes, &dtype, session)?;
+
+    Scalar::try_new(dtype, value)
+}
+
+/// Recovers the schema of an obsolete bound or constancy state.
+///
+/// Older writers compared storage values and built the state schema from the logical dtype.
+/// A missing claim alone would also hide errors for aggregates that those writers never supported.
+fn obsolete_partial_dtype(aggregate: &AggregateFnRef, dtype: &DType) -> Option<DType> {
+    if aggregate.is::<IsConstant>() && !dtype.holds(Claim::Eq) && !dtype.is_variant() {
+        return Some(make_is_constant_partial_dtype(dtype));
+    }
+
+    // Lists inherit the ordering requirement from their innermost element.
+    let mut element = dtype;
+
+    while let Some(child) = element.as_any_size_list_element_opt() {
+        element = child;
+    }
+
+    if !element.is_extension() || element.holds(Claim::Ord) {
+        return None;
+    }
+
+    if aggregate.is::<BoundedMax>() {
+        return Some(make_bounded_max_partial_dtype(dtype));
+    }
+
+    if aggregate.is::<Min>() || aggregate.is::<Max>() || aggregate.is::<BoundedMin>() {
+        return Some(dtype.as_nullable());
+    }
+
+    None
 }
 
 /// Reads the length-prefixed partial states of `FileStatistics.partials` in order.
@@ -589,31 +668,44 @@ mod tests {
 
     use flatbuffers::FlatBufferBuilder;
     use rstest::rstest;
-    use vortex_aggregates::bounded_max::BoundedMax;
     use vortex_aggregates::bounded_max::BoundedMaxOptions;
-    use vortex_aggregates::max::Max;
-    use vortex_aggregates::min::Min;
+    use vortex_aggregates::bounded_min::BoundedMinOptions;
     use vortex_aggregates::null_count::NullCount;
+    use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
+    use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
+    use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBufferMut;
+    use vortex_error::vortex_bail;
+    use vortex_json::Json;
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::layouts::zoned::aggregates::bloom_filter::BloomOptions;
+    use vortex_layout::segments::SegmentId;
+    use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::Footer;
+    use crate::footer::DeserializeStep;
+    use crate::footer::SegmentSpec;
 
     /// Reading statistics back resolves their aggregate functions through the session.
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
         vortex_aggregates::initialize(&session);
+        session.aggregate_fns().register(BloomFilter);
         session
     });
 
@@ -872,26 +964,214 @@ mod tests {
         fbb.finished_data().to_vec()
     }
 
+    fn json_dtype() -> VortexResult<DType> {
+        let json = ExtDType::<Json>::try_new(EmptyMetadata, Nullability::Nullable)?;
+
+        Ok(DType::Extension(json.erased()))
+    }
+
+    /// Round-trips the full footer because the deserializer drops all statistics on a decode error.
+    fn round_trip_footer(dtype: DType, stats: AggregateStats) -> VortexResult<Footer> {
+        let session = VortexSession::empty();
+        let statistics = FileStatistics::new_with_dtype(
+            Arc::new([stats]),
+            Arc::new([AggregateStats::default()]),
+            &dtype,
+        );
+        let layout = FlatLayout::new(3, dtype.clone(), SegmentId::from(0), ReadContext::new([]))
+            .into_layout();
+        let segments = Arc::new([SegmentSpec {
+            offset: 0,
+            length: 0,
+            alignment: Alignment::none(),
+        }]);
+        let footer = Footer::new(layout, segments, Some(statistics), ReadContext::new([]));
+
+        let buffers = footer
+            .into_serializer(&session)
+            .exclude_dtype()
+            .serialize()?;
+        let mut bytes = ByteBufferMut::empty();
+
+        for buffer in buffers {
+            bytes.extend_from_slice(&buffer);
+        }
+
+        let size = u64::try_from(bytes.len())?;
+        let mut reader = Footer::deserializer(bytes.freeze(), session)
+            .with_dtype(dtype)
+            .with_size(size);
+
+        let DeserializeStep::Done(footer) = reader.deserialize()? else {
+            vortex_bail!("expected the complete footer in one buffer");
+        };
+
+        Ok(footer)
+    }
+
     fn read_raw(bytes: &[u8], file_dtype: &DType) -> VortexResult<FileStatistics> {
         let fb = flatbuffers::root::<fb::FileStatistics>(bytes).vortex_expect("valid flatbuffer");
         FileStatistics::from_flatbuffer(&fb, file_dtype, &SESSION)
     }
 
+    fn encode_partial(partial: &Scalar) -> Vec<u8> {
+        let bytes = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
+        let mut prefixed = Vec::new();
+
+        encode_varint(bytes.len() as u64, &mut prefixed);
+        prefixed.extend(bytes);
+
+        prefixed
+    }
+
     /// The options of `min` and its partial state for `value`, length-prefixed as in `partials`.
     fn min_spec_and_partial(value: i32) -> VortexResult<(Vec<u8>, Vec<u8>)> {
         let known = min(value);
-        let options = known
-            .aggregate_fn()
-            .options()
-            .serialize()?
-            .vortex_expect("serializable options");
-        let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(
-            known.partial().vortex_expect("has a partial").value(),
+        let options = known.aggregate_fn().serialize_options()?;
+        let partial = known.partial().vortex_expect("min has a partial state");
+
+        Ok((options, encode_partial(partial)))
+    }
+
+    /// Reads a single length-prefixed partial, including states the current writer rejects.
+    fn read_single_stat(
+        column: &DType,
+        id: &str,
+        options: &[u8],
+        partial: &[u8],
+    ) -> VortexResult<FileStatistics> {
+        let dtype = DType::struct_([("col", column.clone())], Nullability::NonNullable);
+        let bytes = raw_file_stats(&[(id, options)], &[&[0]], &[0], partial);
+
+        read_raw(&bytes, &dtype)
+    }
+
+    /// Appends the null count so that the reader must consume every obsolete state to reach it.
+    #[track_caller]
+    fn assert_only_null_count_survives(
+        column: DType,
+        mut stats: Vec<AggregateStat>,
+    ) -> VortexResult<()> {
+        let file_dtype = DType::struct_([("col", column.clone())], Nullability::NonNullable);
+        stats.push(null_count(1, &column));
+
+        let footer = round_trip_footer(file_dtype, AggregateStats::new(stats))?;
+        let (stats, dtype) = footer
+            .statistics()
+            .expect("the footer still contains statistics")
+            .get_by_path(&FieldPath::from_name("col"))
+            .expect("col still has a null count");
+
+        assert_eq!(dtype, &column);
+        assert_eq!(stats.iter().count(), 1);
+        assert_eq!(
+            value(stats, &NullCount.bind(EmptyOptions)),
+            Precision::exact(ScalarValue::from(1u64))
         );
-        let mut prefixed = Vec::new();
-        encode_varint(partial.len() as u64, &mut prefixed);
-        prefixed.extend_from_slice(&partial);
-        Ok((options, prefixed))
+
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_json_statistics_preserve_the_following_null_count() -> VortexResult<()> {
+        // The footer stores only the scalar value. UTF-8 accumulators produce the same partial
+        // bytes as the old JSON writer, including the struct states for BoundedMax and IsConstant.
+        let rows = VarBinViewArray::from_iter_str(["1", "1"]).into_array();
+        let max_bytes = NonZeroUsize::new(4).expect("non-zero");
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut stats = Vec::new();
+
+        for aggregate in [
+            min_fn(),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+            BoundedMin.bind(BoundedMinOptions { max_bytes }),
+            BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+            IsConstant.bind(EmptyOptions),
+        ] {
+            let mut accumulator = aggregate.accumulator(rows.dtype())?;
+            accumulator.accumulate(&rows, &mut ctx)?;
+            let partial = accumulator.flush()?;
+            assert!(!partial.is_null());
+
+            let stat = AggregateStat::try_from_partial(aggregate, partial, rows.dtype())?;
+            stats.push(stat);
+        }
+
+        assert_only_null_count_survives(json_dtype()?, stats)
+    }
+
+    #[test]
+    fn obsolete_list_bound_preserves_the_following_null_count() -> VortexResult<()> {
+        let column = DType::List(Arc::new(json_dtype()?), Nullability::Nullable);
+        let bound = Scalar::list(
+            DType::Utf8(Nullability::Nullable),
+            vec![Scalar::from("1").into_nullable()],
+            Nullability::Nullable,
+        );
+        let min = stat(min_fn(), bound.clone(), bound.dtype());
+
+        assert_only_null_count_survives(column, vec![min])
+    }
+
+    #[rstest]
+    #[case::utf8(DType::Utf8(Nullability::NonNullable))]
+    #[case::json(json_dtype()?)]
+    fn unsupported_sum_is_rejected(#[case] dtype: DType) -> VortexResult<()> {
+        let options = NumericalAggregateOpts::skip_nans().serialize();
+        let partial = encode_partial(&Scalar::from(7i32));
+
+        let error = read_single_stat(&dtype, "vortex.sum", &options, &partial)
+            .expect_err("sum requires a numeric field");
+
+        assert!(
+            error.to_string().contains("does not support field dtype"),
+            "unexpected error: {error}"
+        );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::min(min_fn())]
+    #[case::is_constant(IsConstant.bind(EmptyOptions))]
+    #[case::bounded_max(BoundedMax.bind(BoundedMaxOptions {
+        max_bytes: NonZeroUsize::new(4).expect("non-zero"),
+    }))]
+    fn obsolete_statistics_require_valid_partials(
+        #[case] aggregate: AggregateFnRef,
+    ) -> VortexResult<()> {
+        let json = json_dtype()?;
+        let id = aggregate.id();
+        let options = aggregate.serialize_options()?;
+
+        // The length prefix is valid, but the single byte is an incomplete protobuf varint.
+        let invalid_partial = [1, 0xff];
+
+        assert!(read_single_stat(&json, id.as_str(), &options, &invalid_partial).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_bloom_filter_validates_its_block_count() -> VortexResult<()> {
+        let json = json_dtype()?;
+        let filter = BloomFilter.bind(BloomOptions::default());
+        let valid = filter
+            .accumulator(json.as_extension().storage_dtype())?
+            .flush()?;
+        let one_block = Scalar::binary(vec![0u8; 32], Nullability::NonNullable);
+
+        let options = filter.serialize_options()?;
+        let read_filter = |partial: &Scalar| {
+            let bytes = encode_partial(partial);
+
+            read_single_stat(&json, "vortex.bloom_filter.sbbf", &options, &bytes)
+        };
+
+        assert!(read_filter(&valid)?.get(0).0.is_empty());
+        assert!(read_filter(&one_block).is_err());
+
+        Ok(())
     }
 
     #[test]
