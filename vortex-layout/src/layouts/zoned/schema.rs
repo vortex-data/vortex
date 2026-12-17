@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -90,9 +91,12 @@ pub(crate) fn zone_map_state_dtype(
     column_dtype: &DType,
     aggregate_fn: &AggregateFnRef,
 ) -> Option<DType> {
-    // Check the input as well as the partial: an aggregate can summarize Variant storage
-    // with a non-Variant state. Only the column's null count is meaningful for pruning.
-    if !aggregate_fn.is::<NullCount>() && contains_variant(column_dtype) {
+    // A Variant leaf, including a field of a struct, can store a binary key filter.
+    // The enclosing container can only summarize its own null count.
+    if !aggregate_fn.is::<NullCount>()
+        && !(column_dtype.is_variant() && aggregate_fn.is::<VariantKeys>())
+        && contains_variant(column_dtype)
+    {
         return None;
     }
     aggregate_state_dtype(column_dtype, aggregate_fn)
