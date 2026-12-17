@@ -56,6 +56,7 @@ use vortex_expr::Expression;
 use vortex_expr::bound;
 use vortex_expr::checked_add;
 use vortex_expr::col;
+use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
@@ -1324,6 +1325,33 @@ fn test_constant_empty_list_does_not_evaluate_needle() -> VortexResult<()> {
         BoolArray::from_iter([false, false]),
         &mut ctx
     );
+    Ok(())
+}
+
+/// A list of only null elements matches no needle, but still evaluates the needle, as a list of
+/// any element type does.
+#[test]
+fn test_constant_null_element_list_evaluates_needle() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needles = buffer![i32::MAX, 1].into_array();
+    let overflowing = checked_add(root(), root());
+    let fallible_bool = eq(overflowing.clone(), lit(0i32));
+    let bool_element = DType::Bool(Nullability::Nullable);
+    let bool_set = Scalar::list(
+        Arc::new(bool_element.clone()),
+        vec![Scalar::null(bool_element)],
+        Nullability::NonNullable,
+    );
+
+    for expr in [
+        list_contains(lit(i32_set(vec![None])), overflowing),
+        list_contains(lit(bool_set.clone()), fallible_bool.clone()),
+        in_list(fallible_bool, lit(bool_set)),
+    ] {
+        let result = needles.clone().apply(&expr)?;
+        assert!(result.clone().execute::<Canonical>(&mut ctx).is_err());
+        assert!(result.execute_scalar(0, &mut ctx).is_err());
+    }
     Ok(())
 }
 
