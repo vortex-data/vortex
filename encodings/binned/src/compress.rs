@@ -281,7 +281,10 @@ fn widen_pow2<T: IntegerPType + TryInto<u64> + Into<i128>>(
         if T::PTYPE.is_signed_int() {
             nonnegative(input.iter().copied().min().unwrap_or_default())?;
         }
-        return Ok(input.iter().copied().map(|x| x.into() as u64).collect());
+        // IntegerPType is at most 64 bits, and the minimum check ruled out negatives.
+        #[expect(clippy::cast_possible_truncation)]
+        let values = input.iter().copied().map(|x| x.into() as u64).collect();
+        return Ok(values);
     }
 
     let mut values = Vec::with_capacity(input.len());
