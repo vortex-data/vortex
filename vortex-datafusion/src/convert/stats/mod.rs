@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Converts Vortex statistics into DataFusion column statistics.
+//!
+//! DataFusion can use bounds to prune rows or infer a distinct count. Each bound must apply to
+//! the logical column and account for every value that DataFusion compares.
+
 use datafusion_common::ColumnStatistics;
 use datafusion_common::ScalarValue;
 use datafusion_common::stats::Precision;
+use vortex::array::scalar_fn::builtin::operators::contains_float;
 use vortex::array::stats::StatsSet;
+use vortex::dtype::Claim;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::expr::stats::Precision as VortexPrecision;
 use vortex::expr::stats::Stat;
-use vortex::extension::datetime::AnyTemporal;
 use vortex::scalar::Scalar;
+use vortex::scalar::ScalarValue as VortexScalarValue;
 
 use crate::PrecisionExt;
 use crate::convert::TryToDataFusion;
@@ -46,8 +53,8 @@ pub(crate) fn stats_set_to_df(
     })
 }
 
-/// Read one NaN-skipping statistic (min, max or sum) and convert it to DataFusion, or `Absent` if it
-/// does not apply to `dtype`, cannot be represented, or the column may hold NaN.
+/// Vortex skips NaNs when computing min, max, and sum. Only export these statistics when
+/// the column is known to contain no NaNs.
 fn scalar_stat_to_df(
     stats_set: &StatsSet,
     stat: Stat,
@@ -57,21 +64,45 @@ fn scalar_stat_to_df(
         return VortexPrecision::Absent;
     }
 
-    stats_set.get(stat).and_then(|stat_value| {
-        Scalar::try_new(stat.dtype(dtype)?, Some(stat_value))
-            .ok()?
-            .try_to_df()
-            .ok()
+    scalar_stat(stat, stats_set.get(stat), dtype).and_then(|scalar| scalar.try_to_df().ok())
+}
+
+/// Rebuilds a stored statistic using the column's logical dtype.
+///
+/// Returns `Absent` if the column lacks a [required claim](Stat::has_required_claims) or the
+/// stored value cannot represent the statistic.
+pub(crate) fn scalar_stat(
+    stat: Stat,
+    value: VortexPrecision<VortexScalarValue>,
+    dtype: &DType,
+) -> VortexPrecision<Scalar> {
+    if !stat.has_required_claims(dtype) {
+        return VortexPrecision::Absent;
+    }
+
+    value.and_then(|value| {
+        let stat_dtype = stat.dtype(dtype)?;
+
+        Scalar::try_new(stat_dtype, Some(value)).ok()
     })
 }
 
-/// Whether `stats_set` proves the column holds no NaN.
+/// Returns whether the column is known to contain no NaNs.
+///
+/// Only primitive floats support [`Stat::NaNCount`]. For nested types and extensions that contain
+/// floats, the column statistics cannot rule out NaNs.
 pub(crate) fn is_nan_free(stats_set: &StatsSet, dtype: &DType) -> bool {
-    !dtype.is_float()
-        || stats_set.get_as::<u64>(Stat::NaNCount, &PType::U64.into()) == VortexPrecision::Exact(0)
+    if !dtype.is_float() {
+        return !contains_float(dtype);
+    }
+
+    stats_set.get_as::<u64>(Stat::NaNCount, &PType::U64.into()) == VortexPrecision::Exact(0)
 }
 
-/// Infer a singleton from exact bounds, excluding nulls and, for floats, NaNs.
+/// Infers one distinct value from an exact constancy flag or matching bounds.
+///
+/// The flag requires [`Claim::Eq`]. Inferring constancy from bounds also requires [`Claim::Ord`]
+/// and proof that the column contains no nulls or NaNs.
 pub(crate) fn constant_distinct_count(
     stats_set: &StatsSet,
     dtype: &DType,
@@ -79,31 +110,26 @@ pub(crate) fn constant_distinct_count(
     min: &Precision<ScalarValue>,
     max: &Precision<ScalarValue>,
 ) -> Precision<usize> {
-    match stats_set
+    if !Stat::IsConstant.has_required_claims(dtype) {
+        return Precision::Absent;
+    }
+
+    let is_constant = stats_set
         .get_as::<bool>(Stat::IsConstant, &DType::Bool(Nullability::NonNullable))
-        .as_exact()
-    {
+        .as_exact();
+
+    match is_constant {
         Some(true) => return Precision::Exact(1),
         Some(false) => return Precision::Absent,
         None => {}
     }
 
-    // TODO: Replace this inference with IsConstant once file statistics aggregate and persist it.
-    let supports_bounds = match dtype {
-        DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..)
-        | DType::Decimal(..) => true,
-        DType::Extension(ext) => ext.metadata_opt::<AnyTemporal>().is_some(),
-        _ => false,
-    };
-    if !supports_bounds || *null_count != Precision::Exact(0) {
+    // TODO(connor): Remove the fallback once file statistics include `IsConstant`.
+    if !dtype.holds(Claim::Ord) || *null_count != Precision::Exact(0) {
         return Precision::Absent;
     }
 
-    // Float extrema skip NaNs, so equal extrema alone cannot prove a constant.
+    // Both [7.0, NaN] and [7.0, 7.0] have a minimum and maximum of 7.0.
     if !is_nan_free(stats_set, dtype) {
         return Precision::Absent;
     }
@@ -113,6 +139,7 @@ pub(crate) fn constant_distinct_count(
         (VortexPrecision::Exact(min), VortexPrecision::Exact(max)) if min == max => {}
         _ => return Precision::Absent,
     }
+
     match (min, max) {
         (Precision::Exact(min), Precision::Exact(max)) if !min.is_null() && min == max => {
             Precision::Exact(1)
