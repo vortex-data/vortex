@@ -598,11 +598,12 @@ async fn scan_ids(plan: Arc<dyn ExecutionPlan>) -> anyhow::Result<Vec<i32>> {
 }
 
 #[rstest]
-#[case::uuid(ExtensionFilterType::Uuid)]
-#[case::json(ExtensionFilterType::Json)]
+#[case::uuid(ExtensionFilterType::Uuid, PushedDown::Yes)]
+#[case::json(ExtensionFilterType::Json, PushedDown::No)]
 #[tokio::test]
-async fn test_extension_comparison_literals_are_pushed_down(
+async fn test_extension_comparison_literal_pushdown(
     #[case] extension_type: ExtensionFilterType,
+    #[case] expected: PushedDown,
     #[values(false, true)] reverse_operands: bool,
 ) -> anyhow::Result<()> {
     let fixture = ExtensionFilterFixture::new(extension_type)?;
@@ -617,6 +618,12 @@ async fn test_extension_comparison_literals_are_pushed_down(
         .source()
         .await?
         .try_pushdown_filters(vec![filter], &ConfigOptions::new())?;
+    if matches!(expected, PushedDown::No) {
+        assert!(matches!(pushed.filters.as_slice(), [PushedDown::No]));
+        assert!(pushed.updated_node.is_none());
+        return Ok(());
+    }
+
     assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
     let source = pushed
         .updated_node
@@ -921,8 +928,8 @@ async fn test_build_rejects_map_values_missing_from_source(
     Ok(())
 }
 
-/// A comparison on an extension field of a plain struct pushes down like one on a column. Through
-/// extension storage, the plugin that exports the field keeps the comparison in DataFusion.
+/// Equality needs a claim even on a nested field. A plugin that exports the parent also
+/// keeps the comparison in DataFusion.
 #[rstest]
 #[case::plain(Parent::Plain, true)]
 #[case::extension(Parent::Extension, false)]
@@ -933,6 +940,7 @@ async fn test_nested_extension_comparison_pushdown(
     #[values(ExtensionFilterType::Uuid, ExtensionFilterType::Json)]
     extension_type: ExtensionFilterType,
 ) -> anyhow::Result<()> {
+    let pushed_down = pushed_down && matches!(extension_type, ExtensionFilterType::Uuid);
     let fixture = ExtensionFilterFixture::new(extension_type)?;
     let batch = fixture.nested_batch(parent)?;
     let predicate: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(

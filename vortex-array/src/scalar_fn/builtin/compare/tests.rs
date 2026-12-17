@@ -14,12 +14,14 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
+use crate::EmptyMetadata;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::DictArray;
+use crate::arrays::Extension;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
@@ -41,6 +43,10 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+use crate::extension::tests::ClaimsEq;
+use crate::extension::tests::DivisibleInt;
+use crate::extension::tests::Divisor;
+use crate::extension::tests::Opaque;
 use crate::extension::tests::extension_dtype;
 use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
@@ -50,6 +56,7 @@ use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::compare::Compare;
+use crate::scalar_fn::builtin::compare::CompareKernel;
 use crate::scalar_fn::builtin::compare::CompareOptions;
 use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
@@ -60,6 +67,119 @@ use crate::scalar_fn::builtin::operators::FloatOrder;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn opaque_array(values: impl IntoIterator<Item = i64>) -> VortexResult<ExtensionArray> {
+    let storage = PrimitiveArray::from_iter(values).into_array();
+    ExtensionArray::try_from_storage::<Opaque>(EmptyMetadata, storage)
+}
+
+fn opaque_constant(storage: Scalar) -> ArrayRef {
+    let value = Scalar::extension::<Opaque>(EmptyMetadata, storage);
+    ConstantArray::new(value, 2).into_array()
+}
+
+fn equality_only_array(values: [i64; 2]) -> VortexResult<ExtensionArray> {
+    let storage = PrimitiveArray::from_iter(values).into_array();
+    ExtensionArray::try_from_storage::<ClaimsEq>(EmptyMetadata, storage)
+}
+
+#[rstest]
+#[case::missing_eq(opaque_array([1, 2])?, CompareOperator::Eq)]
+#[case::missing_ord(equality_only_array([1, 2])?, CompareOperator::Lt)]
+fn test_extension_kernel_declines_missing_claim(
+    #[case] lhs: ExtensionArray,
+    #[case] operator: CompareOperator,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let rhs = lhs.clone().into_array();
+    let dtypes = [lhs.dtype().clone(), rhs.dtype().clone()];
+
+    assert!(!Compare.supports(&|_, _| false, &operator.into(), &dtypes));
+    let result = <Extension as CompareKernel>::compare(lhs.as_view(), &rhs, operator, &mut ctx)?;
+    assert!(result.is_none());
+
+    Ok(())
+}
+
+#[rstest]
+#[case::array(opaque_array([1, 2])?.into_array())]
+#[case::constant(opaque_constant(1i64.into()))]
+#[case::null_constant(opaque_constant(None::<i64>.into()))]
+#[case::empty(opaque_array([])?.into_array())]
+#[case::nested(
+    StructArray::from_fields(&[("field", opaque_array([1, 2])?.into_array())])?.into_array()
+)]
+fn test_execute_compare_rejects_opaque_before_dispatch(
+    #[case] array: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let error = super::execute_compare(
+        &array,
+        &array,
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        &mut ctx,
+    )
+    .expect_err("comparison requires Eq before checking the values");
+    let expected = format!(
+        "= requires the Eq claim, but {} does not hold it",
+        array.dtype()
+    );
+
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn test_scalar_cmp_rejects_opaque() {
+    let scalar = Scalar::extension::<Opaque>(EmptyMetadata, 1i64.into());
+    let error = scalar_cmp(&scalar, &scalar, CompareOperator::Lt)
+        .expect_err("scalar comparison requires Ord");
+    let expected = format!(
+        "< requires the Ord claim, but {} does not hold it",
+        scalar.dtype()
+    );
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+}
+
+#[test]
+fn test_extension_kernel_accepts_equality_without_ordering() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = equality_only_array([1, 2])?;
+    let rhs = equality_only_array([1, 3])?.into_array();
+
+    let result =
+        <Extension as CompareKernel>::compare(lhs.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?
+            .expect("Eq is sufficient for equality");
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false]), &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_execute_compare_accepts_ordered_extension() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = ExtensionArray::try_from_storage::<DivisibleInt>(
+        Divisor(3),
+        buffer![3u64, 9].into_array(),
+    )?;
+    let rhs = ExtensionArray::try_from_storage::<DivisibleInt>(
+        Divisor(3),
+        buffer![6u64, 9].into_array(),
+    )?;
+
+    let result = super::execute_compare(
+        &lhs.into_array(),
+        &rhs.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false]), &mut ctx);
+
+    Ok(())
+}
 
 #[test]
 fn test_bool_basic_comparisons() {
