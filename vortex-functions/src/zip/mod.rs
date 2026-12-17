@@ -471,6 +471,7 @@ mod tests {
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
     use vortex_array::builders::VarBinViewBuilder;
+    use vortex_array::builders::VariantBuilder;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -912,16 +913,14 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let zipped = Mask::from_iter(mask.iter().copied())
             .into_array()
-            .zip(if_true.into_array(), if_false.into_array())?
-            .execute::<Canonical>(&mut ctx)?
-            .into_array();
+            .zip(if_true.into_array(), if_false.into_array())?;
 
         assert_eq!(zipped.dtype(), &nullable);
-        assert_eq!(zipped.len(), len);
-        for (i, selected) in mask.into_iter().enumerate() {
-            let expected = value(if selected { 1 } else { 2 }).cast(&nullable)?;
-            assert_eq!(zipped.execute_scalar(i, &mut ctx)?, expected);
+        let mut expected = VariantBuilder::new(Nullability::Nullable);
+        for selected in mask {
+            expected.append_scalar(&value(if selected { 1 } else { 2 }))?;
         }
+        assert_arrays_eq!(zipped, expected.finish_into_variant()?, &mut ctx);
         Ok(())
     }
 
