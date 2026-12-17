@@ -286,9 +286,11 @@ impl<V: AggregateFnVTable> DynAccumulator for Accumulator<V> {
 
         ensure_batch_dtype_compatible(&self.dtypes.dtype, batch.dtype())?;
 
-        // Legacy stats bridge: an aggregate still cached under a legacy `Stat` slot consumes that
-        // exact stat before kernel dispatch or decode, and otherwise caches its result there.
-        let Some(stat) = Stat::from_aggregate_fn(&self.aggregate_fn) else {
+        // Caching requires a separate partial for this batch. Accumulate directly into the
+        // running state when the logical dtype cannot use the statistic.
+        let Some(stat) = Stat::from_aggregate_fn(&self.aggregate_fn)
+            .filter(|stat| stat.has_required_claims(batch.dtype()))
+        else {
             return self.accumulate_batch(batch, ctx);
         };
 

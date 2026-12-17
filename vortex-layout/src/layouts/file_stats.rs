@@ -11,8 +11,10 @@ use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::is_constant::IsConstant;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
+use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
@@ -29,6 +31,7 @@ use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
@@ -48,6 +51,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
+use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -355,6 +359,30 @@ fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
         })
 }
 
+/// Returns the state dtype if a file or zone writer can compute this statistic for the column.
+///
+/// Readers may still need the state dtype to decode a statistic that writers now omit.
+pub(super) fn writable_stat_dtype(dtype: &DType, aggregate: &AggregateFnRef) -> Option<DType> {
+    let claim = if aggregate.is::<Min>()
+        || aggregate.is::<Max>()
+        || aggregate.is::<MinMax>()
+        || aggregate.is::<BoundedMin>()
+        || aggregate.is::<BoundedMax>()
+    {
+        Some(Claim::Ord)
+    } else if aggregate.is::<IsConstant>() || aggregate.is::<BloomFilter>() {
+        Some(Claim::Eq)
+    } else {
+        None
+    };
+    if claim.is_some_and(|claim| !dtype.holds(claim)) {
+        return None;
+    }
+
+    aggregate.return_dtype(dtype)?;
+    aggregate.state_dtype(dtype)
+}
+
 /// Accumulates write-time statistics for a single file column.
 struct StatsAccumulator {
     aggregates: Vec<(AggregateFnRef, AccumulatorRef)>,
@@ -400,9 +428,7 @@ impl StatsAccumulator {
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if aggregate_fn.return_dtype(&acc_dtype).is_none()
-                || aggregate_fn.state_dtype(&acc_dtype).is_none()
-            {
+            if writable_stat_dtype(&acc_dtype, aggregate_fn).is_none() {
                 continue;
             }
 
@@ -1012,12 +1038,16 @@ mod tests {
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::vortex_panic;
+    use vortex_session::registry::CachedId;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
@@ -1121,6 +1151,27 @@ mod tests {
         assert!(fns.iter().any(|f| f.is::<Min>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMax>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMin>()));
+    }
+
+    #[test]
+    fn default_bounds_require_logical_order() -> VortexResult<()> {
+        let timestamp = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
+        let opaque = ForeignExtDType::from_parts(
+            *CachedId::new("test.opaque"),
+            vec![],
+            timestamp.storage_dtype().clone(),
+        )?;
+
+        for (extension, ordered) in [(timestamp, true), (opaque, false)] {
+            let dtype = DType::Extension(extension);
+            let stats = StatsAccumulator::new(&dtype, None, &|_| true);
+
+            assert_eq!(stats.aggregates.iter().any(|(f, _)| f.is::<Min>()), ordered);
+            assert_eq!(stats.aggregates.iter().any(|(f, _)| f.is::<Max>()), ordered);
+            assert!(stats.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+        }
+
+        Ok(())
     }
 
     #[test]

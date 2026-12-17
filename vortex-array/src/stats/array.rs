@@ -238,15 +238,19 @@ impl StatsSetRef<'_> {
         self.array_stats.read(|stats| f(&mut stats.iter()))
     }
 
-    /// Returns the value of `stat` by either fetching it from cache if it exists and is [`Precision::Exact`], or falling back to
-    /// computation. The underlying compute kernels will cache the computed stat in the latter case.
+    /// Returns an exact cached statistic or computes it on the host.
     ///
-    /// For arrays with device-resident buffers, returns `None` unless the requested statistic
-    /// is already cached as exact.
+    /// Returns `None` if the logical dtype lacks a [required claim](Stat::has_required_claims).
+    /// Arrays with device-resident buffers can only supply an exact cached value.
     pub fn compute_stat(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<Scalar>> {
-        // If it's already computed and exact, we can return it.
-        if let Precision::Exact(s) = self.get(stat) {
-            return Ok(Some(s));
+        // The typed getter treats an unsupported statistic as absent. Computing it on a
+        // cache miss could still produce a storage bound for an unordered extension.
+        if !stat.has_required_claims(self.dyn_array_ref.dtype()) {
+            return Ok(None);
+        }
+
+        if let Precision::Exact(value) = self.get(stat) {
+            return Ok(Some(value));
         }
 
         if !self.dyn_array_ref.is_host() {
@@ -300,8 +304,11 @@ impl StatsSetRef<'_> {
             })
     }
 
+    /// Caches `value` if the array's dtype holds the [required claims](Stat::has_required_claims).
     pub fn set(&self, stat: Stat, value: Precision<ScalarValue>) {
-        self.array_stats.set(stat, value);
+        if stat.has_required_claims(self.dyn_array_ref.dtype()) {
+            self.array_stats.set(stat, value);
+        }
     }
 
     pub fn clear(&self, stat: Stat) {
@@ -344,6 +351,11 @@ impl StatsSetRef<'_> {
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
     fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> Option<bool> {
+        // Reading the raw boolean bypasses the typed getter's claim check.
+        if !stat.has_required_claims(self.dyn_array_ref.dtype()) {
+            return None;
+        }
+
         // Bind the cached value first, so the read lock is released before any computation.
         let cached = self.array_stats.read(|stats| stats.get_bool(stat));
         if let Precision::Exact(value) = cached {

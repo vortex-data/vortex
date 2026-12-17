@@ -350,6 +350,10 @@ fn aggregates_from_array_stats(
         stats_set
             .iter()
             .filter_map(|(stat, value)| {
+                if !stat.has_required_claims(dtype) {
+                    return None;
+                }
+
                 let aggregate_fn = vortex_aggregates::stat_aggregate_fn(*stat)?;
                 let stat_dtype = stat.dtype(dtype)?;
                 let value = value

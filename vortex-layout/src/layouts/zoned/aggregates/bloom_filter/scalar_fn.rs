@@ -21,6 +21,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::varbinview::VarBinViewArrayExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::kernel::SupportsFn;
@@ -55,6 +56,10 @@ use crate::layouts::zoned::aggregates::bloom_filter::is_bloom_valid_dtype;
 
 #[derive(Clone, Debug)]
 pub(super) struct BloomContains;
+
+fn supports_lookup(dtype: &DType) -> bool {
+    dtype.holds(Claim::Eq) && is_bloom_valid_dtype(dtype)
+}
 
 impl ScalarFnVTable for BloomContains {
     type Options = BloomOptions;
@@ -93,7 +98,7 @@ impl ScalarFnVTable for BloomContains {
         );
 
         vortex_ensure!(
-            is_bloom_valid_dtype(&args[1]),
+            supports_lookup(&args[1]),
             "bloom filter needle value type is unsupported"
         );
 
@@ -106,13 +111,9 @@ impl ScalarFnVTable for BloomContains {
         _options: &Self::Options,
         args: &[DType],
     ) -> bool {
-        matches!(args, [DType::Binary(_), needle] if is_bloom_valid_dtype(needle))
+        matches!(args, [DType::Binary(_), needle] if supports_lookup(needle))
     }
 
-    // Execution can only fail for one of the following three reasons:
-    // 1. The needle is not a constant/literal.
-    // 2. The mask is invalid.
-    // 3. A `BloomFilter` fails to deserialize.
     fn execute(
         &self,
         options: &Self::Options,
@@ -121,9 +122,15 @@ impl ScalarFnVTable for BloomContains {
     ) -> VortexResult<ArrayRef> {
         let filters = args.get(0)?.execute::<VarBinViewArray>(ctx)?;
 
-        // For now, a bloom filter can execute only when the needle is a literal,
-        // so anything other than a constant here is unexpected.
         let needle_array = args.get(1)?;
+
+        // TODO(connor): Require `Claim::Hash` for Bloom filter insertion and lookup.
+        // `Eq` alone does not guarantee that logically equal values hash to the same bits.
+        needle_array
+            .dtype()
+            .require_claim(Claim::Eq, "bloom_contains")?;
+
+        // The Bloom filter rewrite only accepts literal needles.
         let needle = needle_array
             .as_constant()
             .ok_or_else(|| vortex_err!("bloom filter needle must be a constant"))?;
@@ -274,9 +281,8 @@ impl StatsRewriteRule for BloomEqRewrite {
             return Ok(None);
         };
 
-        // Nulls are not stored in Bloom filters, so it is not possible to determine
-        // if it is present or not, so the answer is inconclusive.
-        if !is_bloom_valid_dtype(column.dtype()) || literal.as_::<Literal>().is_null() {
+        // Bloom filters omit nulls, so a null literal cannot prove inequality.
+        if literal.as_::<Literal>().is_null() || !supports_lookup(column.dtype()) {
             return Ok(None);
         }
 
@@ -316,6 +322,7 @@ mod tests {
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
@@ -331,6 +338,7 @@ mod tests {
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
     use vortex_expr::stats::rewrite::StatsRewriteRule;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use super::BloomContains;
     use super::BloomOptions;
@@ -353,6 +361,27 @@ mod tests {
             partial.insert_scalar(value)?;
         }
         Ok(partial.serialize().as_slice().to_vec())
+    }
+
+    #[test]
+    fn bloom_lookup_requires_logical_equality() -> VortexResult<()> {
+        let storage = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let opaque = DType::Extension(ForeignExtDType::from_parts(
+            *CachedId::new("test.opaque"),
+            vec![],
+            storage.clone(),
+        )?);
+        let filter = DType::Binary(Nullability::NonNullable);
+        let options = BloomOptions::default();
+
+        BloomContains.return_dtype(&options, &[filter.clone(), storage])?;
+        assert!(
+            BloomContains
+                .return_dtype(&options, &[filter, opaque])
+                .is_err()
+        );
+
+        Ok(())
     }
 
     #[test]

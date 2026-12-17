@@ -79,6 +79,10 @@ pub(crate) fn legacy_stats_to_aggregates(
     let mut aggregate_fns = Vec::with_capacity(stats.len());
     let mut elements = Vec::with_capacity(stats.len());
     for stat in stats {
+        if !stat.has_required_claims(column_dtype) {
+            continue;
+        }
+
         let Some(aggregate_fn) = stat_aggregate_fn(*stat) else {
             continue;
         };
@@ -112,6 +116,9 @@ mod tests {
     use rstest::rstest;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ForeignExtDType;
+    use vortex_error::VortexResult;
+    use vortex_session::registry::CachedId;
     use vortex_temporal::datetime::Date;
     use vortex_temporal::datetime::TimeUnit;
     use vortex_temporal::datetime::Timestamp;
@@ -152,6 +159,27 @@ mod tests {
 
         assert!(stored.len() >= 3, "max, min and null count are stored");
         assert_eq!(aggregate_fns.as_ref(), stored);
+    }
+
+    #[test]
+    fn opaque_zones_keep_null_counts_but_not_storage_bounds() -> VortexResult<()> {
+        let dtype = DType::Extension(ForeignExtDType::from_parts(
+            *CachedId::new("test.opaque"),
+            vec![],
+            DType::Utf8(Nullability::Nullable),
+        )?);
+        let table = legacy_stats_table_dtype(&dtype, PRUNING_STATS);
+        assert!(table.as_struct_fields().field(Stat::Min.name()).is_some());
+
+        let (aggregates, _) = legacy_stats_to_aggregates(&dtype, &table, PRUNING_STATS);
+
+        assert_eq!(aggregates.len(), 1);
+        assert_eq!(
+            Some(&aggregates[0]),
+            stat_aggregate_fn(Stat::NullCount).as_ref()
+        );
+
+        Ok(())
     }
 
     #[test]

@@ -62,6 +62,7 @@ impl LegacyStatsAccumulator {
         };
         let builders = stats
             .iter()
+            .filter(|stat| stat.has_required_claims(dtype))
             .filter_map(|&stat| {
                 stat.dtype(dtype)
                     .map(|stat_dtype| legacy_stats_builder(stat, &stat_dtype.as_nullable()))
