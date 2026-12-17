@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream;
 use smallvec::SmallVec;
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::is_constant::is_constant;
 use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_array::ArrayRef;
@@ -19,6 +20,7 @@ use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::RepeatedArray;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -41,10 +43,9 @@ use crate::sequence::SequentialStreamExt;
 /// constant column, each block compresses to the same constant, so these splits only add chunks,
 /// segments and zone maps that have no use.
 ///
-/// This strategy keeps a scalar for flat values and nulls, or one owned row for nested
-/// values. At EOF it writes the run with the `constant` strategy. On a mismatch it replays
-/// the run before the remaining chunks through `child`. A [`DictArray`] repeats a nested
-/// row without materializing a scalar for each element.
+/// This strategy keeps a scalar for flat values and nulls, or one row for nested values.
+/// At EOF it writes a nested row once as the values of a [`DictArray`]. On a mismatch it
+/// replays the prefix as a [`RepeatedArray`] through `child` before the remaining chunks.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -84,35 +85,38 @@ struct ConstantRun {
 
 enum RunValue {
     Scalar(Scalar),
-    /// One valid nested row, independent of the first chunk's buffers.
+    /// One valid nested row. A slice may retain buffers from the first chunk.
     Row(ArrayRef),
 }
 
 impl RunValue {
-    fn first(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+    fn from_chunk(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Self>> {
         if chunk.dtype().is_nested() {
-            if chunk.is_invalid(0, ctx)? {
-                return Ok(Self::Scalar(Scalar::null(chunk.dtype().clone())));
+            let Some(row) = constant_row(chunk, ctx)? else {
+                return Ok(None);
+            };
+            if row.is_invalid(0, ctx)? {
+                return Ok(Some(Self::Scalar(Scalar::null(chunk.dtype().clone()))));
             }
 
-            return Ok(Self::Row(chunk.copy_row(0, ctx)?));
+            return Ok(Some(Self::Row(row)));
         }
 
-        Ok(Self::Scalar(Self::scalar(chunk, ctx)?))
-    }
-
-    fn scalar(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
-        match chunk.as_constant() {
-            Some(scalar) => Ok(scalar.clone()),
-            None => chunk.execute_scalar(0, ctx),
+        if !is_constant(chunk, ctx)? {
+            return Ok(None);
         }
+        let value = match chunk.as_constant() {
+            Some(scalar) => scalar.clone(),
+            None => chunk.execute_scalar(0, ctx)?,
+        };
+        Ok(Some(Self::Scalar(value)))
     }
 
-    fn matches(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-        match self {
-            Self::Scalar(value) if value.is_null() => chunk.is_invalid(0, ctx),
-            Self::Scalar(value) => Ok(*value == Self::scalar(chunk, ctx)?),
-            Self::Row(row) => all_non_distinct(row, &chunk.slice(0..1)?, ctx),
+    fn matches(&self, other: &Self, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Ok(a == b),
+            (Self::Row(a), Self::Row(b)) => all_non_distinct(a, b, ctx),
+            _ => Ok(false),
         }
     }
 }
@@ -129,14 +133,21 @@ impl ConstantRun {
         }
     }
 
-    fn into_item(self) -> VortexResult<SequentialChunk> {
+    fn replay(self) -> VortexResult<SequentialChunk> {
+        self.into_item(|row, len| Ok(RepeatedArray::try_new(row, len)?.into_array()))
+    }
+
+    fn into_item(
+        self,
+        repeat_row: impl FnOnce(ArrayRef, usize) -> VortexResult<ArrayRef>,
+    ) -> VortexResult<SequentialChunk> {
         let defined = match self.defined.as_slice() {
             [defined] => defined.clone(),
             _ => Definedness::concat(self.defined.iter())?,
         };
         let array = match self.value {
             RunValue::Scalar(value) => ConstantArray::new(value, defined.len()).into_array(),
-            RunValue::Row(row) => DictArray::repeat(row, defined.len())?.into_array(),
+            RunValue::Row(row) => repeat_row(row, defined.len())?,
         };
 
         SequentialChunk::try_new(self.sequence_id, array, defined)
@@ -174,20 +185,20 @@ impl LayoutStrategy for ConstantStrategy {
                 continue;
             }
 
-            if !is_constant(&chunk, &mut exec_ctx)? {
+            let Some(value) = RunValue::from_chunk(&chunk, &mut exec_ctx)? else {
                 mismatch = Some((sequence_id, chunk, defined));
                 break;
-            }
+            };
 
             match run.as_mut() {
                 None => {
                     run = Some(ConstantRun {
                         sequence_id,
-                        value: RunValue::first(&chunk, &mut exec_ctx)?,
+                        value,
                         defined: SmallVec::from_buf([defined]),
                     });
                 }
-                Some(current) if current.value.matches(&chunk, &mut exec_ctx)? => {
+                Some(current) if current.value.matches(&value, &mut exec_ctx)? => {
                     // Replacing the sequence ID drops the earlier one.
                     current.extend(sequence_id, defined);
                 }
@@ -202,21 +213,22 @@ impl LayoutStrategy for ConstantStrategy {
 
         let Some((sequence_id, chunk, defined)) = mismatch else {
             // The stream ended, and all of its rows hold the same value.
-            let Some(mut run) = run else {
+            let Some(run) = run else {
                 return self
                     .child
                     .write_stream(ctx, segment_sink, stream, eof, session)
                     .await;
             };
 
-            if let RunValue::Row(row) = &mut run.value
-                && let Some(compressor) = &self.compressor
-            {
-                *row = compressor.compress_chunk(row, &mut exec_ctx)?;
-            }
-
+            let item = run.into_item(|row, len| {
+                let row = match &self.compressor {
+                    Some(compressor) => compressor.compress_chunk(&row, &mut exec_ctx)?,
+                    None => row,
+                };
+                Ok(DictArray::repeat(row, len)?.into_array())
+            })?;
             let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
+                SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)])).sendable();
 
             return self
                 .constant
@@ -227,7 +239,7 @@ impl LayoutStrategy for ConstantStrategy {
         // The column is not constant. The child gets the rows read so far, then the rest of the
         // stream.
         let prefix = run
-            .map(ConstantRun::into_item)
+            .map(ConstantRun::replay)
             .into_iter()
             .chain([SequentialChunk::try_new(sequence_id, chunk, defined)]);
         let replayed =
@@ -251,14 +263,14 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
-    use vortex_array::arrays::Dict;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Repeated;
     use vortex_array::arrays::StructArray;
-    use vortex_array::arrays::dict::DictArraySlotsExt;
+    use vortex_array::arrays::repeated::RepeatedArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
@@ -290,7 +302,7 @@ mod tests {
     const BLOCK_LEN: usize = 8192;
 
     #[test]
-    fn nested_prefix_replays_one_row_with_wide_codes() -> VortexResult<()> {
+    fn nested_prefix_replays_one_repeated_row() -> VortexResult<()> {
         let mut sequence = SequenceId::root();
         let row = FixedSizeListArray::try_new(repeated(42, 2), 2, Validity::NonNullable, 1)?;
         let mut run = ConstantRun {
@@ -300,14 +312,13 @@ mod tests {
         };
         run.extend(sequence.advance(), Definedness::new_true(2));
 
-        let (id, array, defined) = run.into_item()?.into_parts();
+        let (id, array, defined) = run.replay()?.into_parts();
         let mut expected = SequenceId::root();
         drop(expected.advance());
         assert_eq!(id, expected.advance());
         assert_eq!(defined, Definedness::new_true(BLOCK_LEN + 2));
-        let dict = array.as_::<Dict>();
-        assert_eq!(dict.codes().as_constant(), Some(&Scalar::from(0u64)));
-        assert_eq!(dict.values().len(), 1);
+        assert_eq!(array.len(), BLOCK_LEN + 2);
+        assert_eq!(array.as_::<Repeated>().child().len(), 1);
         Ok(())
     }
 
@@ -333,7 +344,7 @@ mod tests {
             Definedness::try_new(Mask::new_true(2), Mask::from_iter([true, false]))?,
         );
 
-        let (_, array, defined) = run.into_item()?.into_parts();
+        let (_, array, defined) = run.replay()?.into_parts();
         assert_eq!(array.len(), 8);
         assert_eq!(
             defined,

@@ -27,6 +27,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::stream::ArrayStreamExt;
+use vortex_array::test_harness::FixedSizeListProbes;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
@@ -37,6 +38,7 @@ use vortex_edition::declarations::core::CORE_2025_10_0;
 use vortex_error::VortexResult;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::session::LayoutSession;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use super::SESSION;
@@ -60,6 +62,16 @@ async fn round_trip(
     expected: &ArrayRef,
     max_bytes: usize,
 ) -> VortexResult<()> {
+    let actual = write_and_read(session, input, max_bytes).await?;
+    assert_arrays_eq!(&actual, expected, &mut session.create_execution_ctx());
+    Ok(())
+}
+
+async fn write_and_read(
+    session: &VortexSession,
+    input: &ArrayRef,
+    max_bytes: usize,
+) -> VortexResult<ArrayRef> {
     let mut bytes = ByteBufferMut::empty();
     session
         .write_options()
@@ -68,9 +80,7 @@ async fn round_trip(
     assert!(bytes.len() < max_bytes, "file was {} bytes", bytes.len());
 
     let file = session.open_options().open_buffer(bytes)?;
-    let actual = file.scan()?.into_array_stream()?.read_all().await?;
-    assert_arrays_eq!(&actual, expected, &mut session.create_execution_ctx());
-    Ok(())
+    file.scan()?.into_array_stream()?.read_all().await
 }
 
 #[tokio::test]
@@ -91,7 +101,34 @@ async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
     let batch = lists(elements.into_array(), 16_384)?;
     let input = chunks(vec![batch.clone(), batch])?;
 
-    round_trip(&session, &input, &input, 64 * 1024).await
+    let probes = session.get::<FixedSizeListProbes>();
+    let actual = write_and_read(&session, &input, 64 * 1024).await?;
+    assert_eq!(probes.count(), 0);
+    let rewritten = write_and_read(&session, &actual, 64 * 1024).await?;
+    assert_eq!(probes.count(), 0);
+    let mut ctx = session.create_execution_ctx();
+    assert_arrays_eq!(&actual, &input, &mut ctx);
+    assert_arrays_eq!(&rewritten, &input, &mut ctx);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wide_mismatched_lists_replay_without_scalar_probes() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    crate::enable_all_registered_array_encodings(&session);
+    let probes = session.get::<FixedSizeListProbes>();
+    let elements = PrimitiveArray::from_iter((0..16_384u32).cycle().take(2 * 16_384));
+    let batch = lists(elements.into_array(), 16_384)?;
+    let different = lists(PrimitiveArray::from_iter(1..=16_384u32).into_array(), 16_384)?;
+    let input = chunks(vec![batch.clone(), batch.clone(), different, batch])?;
+
+    let actual = write_and_read(&session, &input, input.nbytes()).await?;
+    assert_eq!(probes.count(), 0);
+    assert_arrays_eq!(&actual, &input, &mut session.create_execution_ctx());
+    Ok(())
 }
 
 #[tokio::test]
