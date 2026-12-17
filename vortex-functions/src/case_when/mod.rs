@@ -444,7 +444,7 @@ impl ScalarFnVTable for CaseWhen {
 ///
 /// `else_mask` selects the rows that no branch matched. Every branch and the ELSE value
 /// are cast to `output_dtype`, the dtype that `return_dtype` reports.
-fn merge_case_branches(
+pub(crate) fn merge_case_branches(
     branches: &[(Mask, ArrayRef)],
     else_mask: &Mask,
     else_value: &ArrayRef,
