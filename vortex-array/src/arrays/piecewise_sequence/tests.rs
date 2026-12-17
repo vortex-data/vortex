@@ -298,7 +298,12 @@ fn malformed_lengths_fail_before_expansion() -> VortexResult<()> {
             2,
         )?;
         let mut ctx = SESSION.create_execution_ctx();
-        assert!(array.into_array().execute::<PrimitiveArray>(&mut ctx).is_err());
+        assert!(
+            array
+                .into_array()
+                .execute::<PrimitiveArray>(&mut ctx)
+                .is_err()
+        );
     }
     Ok(())
 }

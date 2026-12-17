@@ -103,7 +103,9 @@ pub(super) fn scalar_at(
         multiplier.as_primitive().pvalue(),
     ) {
         let offset = u64::try_from(index - located.start)?;
-        return Ok(Scalar::from(super::vtable::signed_value(start, step, offset)));
+        return Ok(Scalar::from(super::vtable::signed_value(
+            start, step, offset,
+        )));
     }
     let start = unsigned_scalar_usize(&start)?;
     let multiplier = unsigned_scalar_usize(&multiplier)?;
