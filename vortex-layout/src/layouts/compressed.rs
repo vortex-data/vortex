@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,6 +15,10 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::CompressionUpdate;
+use vortex_btrblocks::CompressorSnapshot;
+use vortex_btrblocks::StatefulCompressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -28,16 +35,76 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A boxed compressor function from arrays into compressed arrays.
+/// Opaque per-chunk state update produced by a [`CompressorSnapshotPlugin`] and committed via
+/// [`StatefulCompressorPlugin::commit`].
+pub struct CompressorUpdate(Box<dyn Any + Send>);
+
+impl fmt::Debug for CompressorUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompressorUpdate").finish_non_exhaustive()
+    }
+}
+
+impl CompressorUpdate {
+    /// Wraps a plugin-specific state update.
+    pub fn new<T: Send + 'static>(update: T) -> Self {
+        Self(Box::new(update))
+    }
+
+    /// Downcasts a plugin-specific state update, returning an error on type mismatch.
+    pub fn downcast<T: Send + 'static>(self) -> VortexResult<T> {
+        self.0
+            .downcast::<T>()
+            .map(|update| *update)
+            .map_err(|_| vortex_err!("compressor update type mismatch"))
+    }
+}
+
+/// Immutable snapshot of a [`StatefulCompressorPlugin`] for compressing chunks concurrently.
+pub trait CompressorSnapshotPlugin: Send + Sync + 'static {
+    /// Recommended maximum number of chunks to compress against this snapshot before committing.
+    fn max_chunks(&self) -> NonZeroUsize;
+
+    /// Compresses the chunk at zero-based `offset` within this snapshot window.
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)>;
+}
+
+/// A stateful per-column compressor supporting deterministic concurrent snapshots.
+pub trait StatefulCompressorPlugin: Send + 'static {
+    /// Freezes an immutable snapshot for compressing chunks concurrently.
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin>;
+
+    /// Commits updates produced by the latest [`Self::snapshot`] in contiguous offset order.
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()>;
+}
+
+/// A boxed compressor factory from arrays into compressed arrays.
 ///
-/// API consumers are free to implement this trait to provide new plugin compressors.
+/// Stateless plugins only implement [`Self::compress_chunk`]. Plugins that reuse compression
+/// decisions or trained state across chunks of a column can also implement [`Self::stateful`].
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates a stateful compressor for a single logical column, if supported and enabled.
+    ///
+    /// Returning `None` compresses every chunk independently through [`Self::compress_chunk`].
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        None
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.as_ref().stateful()
     }
 }
 
@@ -50,9 +117,56 @@ where
     }
 }
 
+impl CompressorSnapshotPlugin for CompressorSnapshot {
+    fn max_chunks(&self) -> NonZeroUsize {
+        self.max_chunks()
+    }
+
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)> {
+        let (output, update) = self.compress(offset, chunk, ctx)?;
+        Ok((output, CompressorUpdate::new(update)))
+    }
+}
+
+impl StatefulCompressorPlugin for StatefulCompressor {
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin> {
+        Arc::new(self.snapshot())
+    }
+
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()> {
+        let updates = updates
+            .into_iter()
+            .map(CompressorUpdate::downcast::<CompressionUpdate>)
+            .collect::<VortexResult<Vec<_>>>()?;
+        self.commit(updates)
+    }
+}
+
+impl CompressorPlugin for CascadingCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
+    }
+}
+
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.0
+            .stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
     }
 }
 
@@ -70,6 +184,7 @@ pub struct CompressingStrategy {
     compressor: Arc<dyn CompressorPlugin>,
     stats: Arc<[Stat]>,
     concurrency: usize,
+    stateful: bool,
 }
 
 impl CompressingStrategy {
@@ -80,6 +195,7 @@ impl CompressingStrategy {
             compressor: Arc::new(compressor),
             stats: Stat::all().collect(),
             concurrency: get_available_parallelism().unwrap_or(1),
+            stateful: true,
         }
     }
 
@@ -88,6 +204,16 @@ impl CompressingStrategy {
     /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Configures whether the strategy creates a stateful per-column compressor via
+    /// [`CompressorPlugin::stateful`] when supported by the compressor.
+    ///
+    /// Defaults to `true`. Pass `false` to compress every chunk independently via
+    /// [`CompressorPlugin::compress_chunk`].
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
         self
     }
 

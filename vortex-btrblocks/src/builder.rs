@@ -3,6 +3,7 @@
 
 //! Builder for configuring `BtrBlocksCompressor` instances.
 
+use std::fmt;
 use std::sync::Arc;
 
 use vortex_array::ArrayId;
@@ -22,9 +23,12 @@ use crate::BtrBlocksCompressor;
 use crate::CascadingCompressor;
 use crate::ChildPolicy;
 use crate::CompressionSessionExt;
+use crate::PlanReuseOptions;
+use crate::PlanReusePolicy;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::SchemeId;
+use crate::SelectionPolicy;
 use crate::allowed_ids::AllowedIds;
 use crate::schemes::binary;
 use crate::schemes::boolean;
@@ -159,6 +163,21 @@ impl CompressionMode {
     }
 }
 
+/// Applies a configured initial state to a [`CascadingCompressor`] without requiring `T: Clone`.
+#[derive(Clone)]
+struct InitialStateEntry {
+    scheme: SchemeId,
+    apply: Arc<dyn Fn(CascadingCompressor) -> CascadingCompressor + Send + Sync>,
+}
+
+impl fmt::Debug for InitialStateEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitialStateEntry")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Builder for creating configured [`BtrBlocksCompressor`] instances.
 ///
 /// [`from_session`](Self::from_session) starts from the schemes registered in the session's
@@ -195,6 +214,8 @@ pub struct BtrBlocksCompressorBuilder {
     pub(crate) allowed: AllowedIds,
     mode: CompressionMode,
     child_policy: Option<Arc<dyn ChildPolicy>>,
+    selection_policy: Option<Arc<dyn SelectionPolicy>>,
+    initial_states: Vec<InitialStateEntry>,
 }
 
 impl BtrBlocksCompressorBuilder {
@@ -207,6 +228,8 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::from_session(session),
             mode: CompressionMode::Default,
             child_policy: None,
+            selection_policy: Some(Arc::new(PlanReusePolicy::default())),
+            initial_states: Vec::new(),
         }
     }
 
@@ -220,6 +243,8 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::all(),
             mode: CompressionMode::All,
             child_policy: None,
+            selection_policy: Some(Arc::new(PlanReusePolicy::default())),
+            initial_states: Vec::new(),
         }
     }
 
@@ -292,6 +317,44 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
+    /// Sets the [`SelectionPolicy`] used to choose schemes and reuse decisions/state across
+    /// chunks.
+    ///
+    /// Defaults to [`PlanReusePolicy::default`].
+    pub fn with_selection_policy(mut self, policy: Arc<dyn SelectionPolicy>) -> Self {
+        self.selection_policy = Some(policy);
+        self
+    }
+
+    /// Configures [`PlanReusePolicy`], or disables reuse for the entire tree with `None`.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.selection_policy = options
+            .map(|options| Arc::new(PlanReusePolicy::new(options)) as Arc<dyn SelectionPolicy>);
+        self
+    }
+
+    /// Supplies an initial state seed for a scheme, such as a pretrained FSST compressor.
+    ///
+    /// Forwarded to [`CascadingCompressor::with_initial_state`].
+    pub fn with_initial_state<T: Send + Sync + 'static>(self, scheme: SchemeId, state: T) -> Self {
+        self.with_shared_initial_state(scheme, Arc::new(state))
+    }
+
+    /// Like [`Self::with_initial_state`], sharing an existing [`Arc`] without re-boxing it.
+    pub fn with_shared_initial_state<T: Send + Sync + 'static>(
+        mut self,
+        scheme: SchemeId,
+        state: Arc<T>,
+    ) -> Self {
+        self.initial_states.push(InitialStateEntry {
+            scheme,
+            apply: Arc::new(move |compressor| {
+                compressor.with_shared_initial_state(scheme, Arc::clone(&state))
+            }),
+        });
+        self
+    }
+
     /// Builds the configured [`BtrBlocksCompressor`] from the schemes that its preset does not
     /// exclude and whose produced serialized IDs are all allowed.
     pub fn build(self) -> BtrBlocksCompressor {
@@ -299,15 +362,22 @@ impl BtrBlocksCompressorBuilder {
         let allow_constant = allowed(&Constant.id());
         let allow_masked = allowed(&Masked.id());
 
-        // The child policy and built-in allowlist apply to the Variant storage compressor too.
+        // The policies, initial states, and built-in allowlist apply to Variant storage too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
                 .with_allow_masked(allow_masked);
-            match &self.child_policy {
+            let compressor = match &self.child_policy {
                 Some(policy) => compressor.with_child_policy(Arc::clone(policy)),
                 None => compressor,
-            }
+            };
+            let compressor = match &self.selection_policy {
+                Some(policy) => compressor.with_selection_policy(Arc::clone(policy)),
+                None => compressor.with_plan_reuse(None),
+            };
+            self.initial_states
+                .iter()
+                .fold(compressor, |compressor, entry| (entry.apply)(compressor))
         };
 
         let compressor = configure(CascadingCompressor::new(
