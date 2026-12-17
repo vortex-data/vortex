@@ -245,12 +245,15 @@ mod tests {
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+    use vortex_array::arrays::Chunked;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::PiecewiseSequenceArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VxStruct;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
+    use vortex_array::arrays::chunked::ChunkedArrayExt;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
@@ -999,7 +1002,7 @@ mod tests {
         let wrapped =
             VariantArray::try_new(core.into_array(), typed.shredded().cloned())?.into_array();
         let input = ChunkedArray::from_iter([wrapped.slice(0..2)?, wrapped.slice(2..4)?]);
-        let indices = PrimitiveArray::from_option_iter([
+        let nullable = PrimitiveArray::from_option_iter([
             Some(3u64),
             Some(0),
             None,
@@ -1008,17 +1011,31 @@ mod tests {
             Some(3),
         ])
         .into_array();
-        let taken = input
-            .into_array()
-            .take(indices.clone())?
-            .execute::<VariantArray>(&mut ctx)?;
-        // The final reorder can leave a lazy take over the merged storage.
-        let core = taken
-            .core_storage()
-            .clone()
-            .execute::<VariantArray>(&mut ctx)?;
-        assert!(core.core_storage().is::<ParquetVariant>());
-        assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+        let pieces = PiecewiseSequenceArray::try_new(
+            buffer![0u64, 2, 1, 3].into_array(),
+            ConstantArray::new(1u64, 4).into_array(),
+            ConstantArray::new(1u64, 4).into_array(),
+            4,
+        )?
+        .into_array();
+        for indices in [nullable, pieces] {
+            let taken = input
+                .take(indices.clone())?
+                .execute::<VariantArray>(&mut ctx)?;
+            // The final reorder can leave a lazy take over the merged storage.
+            let core = taken
+                .core_storage()
+                .clone()
+                .execute::<VariantArray>(&mut ctx)?;
+            assert!(core.core_storage().is::<ParquetVariant>());
+            // Compatible physical columns should grow with source chunks, not output runs.
+            for child in taken.as_ref().depth_first_traversal() {
+                if let Some(chunks) = child.as_opt::<Chunked>() {
+                    assert!(chunks.nchunks() <= input.nchunks());
+                }
+            }
+            assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+        }
         Ok(())
     }
 
