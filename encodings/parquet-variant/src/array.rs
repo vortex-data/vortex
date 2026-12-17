@@ -200,7 +200,9 @@ pub(crate) fn logical_shredded_from_parquet_typed_value(
 /// lists read back as views or chunked arrays.
 pub(crate) fn shredded_list(typed: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
     match typed.as_opt::<List>() {
-        Some(list) => Ok(list.into_owned()),
+        // Slices can retain unused elements. Every element we visit must
+        // belong to a row so its residual IDs use the correct dictionary.
+        Some(list) => list.reset_offsets(false, ctx),
         None => list_from_list_view(typed.execute::<ListViewArray>(ctx)?, ctx),
     }
 }
@@ -217,9 +219,6 @@ fn logical_shredded_with_residual(
         // elements are taken from a `ListArray` whose offsets map elements to rows.
         let list_array = shredded_list(typed_value, ctx)?;
 
-        // A sliced list keeps elements that no row uses. Remove them, so that each element
-        // has the metadata of a row and no work is done for unused elements.
-        let list_array = list_array.reset_offsets(false, ctx)?;
         let elements = list_array.elements().clone();
         let element_metadata =
             element_metadata(metadata, list_array.offsets(), elements.len(), ctx)?;

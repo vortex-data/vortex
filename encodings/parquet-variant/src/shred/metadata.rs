@@ -3,9 +3,8 @@
 
 //! Complete object dictionaries before passing them to Arrow's read-only unshredder.
 
-use parquet_variant::MetadataBuilder;
+use parquet_variant::VARIANT_SPEC_VERSION;
 use parquet_variant::VariantMetadata;
-use parquet_variant::WritableMetadataBuilder;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -27,7 +26,6 @@ use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_error::VortexResult;
-use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
@@ -95,23 +93,15 @@ fn extend_metadata<'a, I: Iterator<Item = &'a str>>(
             continue;
         }
         let dict = VariantMetadata::try_new(views.bytes(row))?;
-        let mut missing = names(row)
+        let mut missing: Vec<_> = names(row)
             .filter(|name| dict.get_entry(name).is_none())
-            .peekable();
-        if missing.peek().is_none() {
+            .collect();
+        if missing.is_empty() {
             continue;
         }
-
-        // Residual objects refer to existing entries by position. Append new
-        // names only, and never let the builder silently deduplicate old IDs.
-        let mut builder = WritableMetadataBuilder::from_iter(dict.iter());
-        vortex_ensure!(
-            builder.num_field_names() == dict.len(),
-            "cannot extend Variant metadata with duplicate field names"
-        );
-        builder.extend(missing);
-        builder.finish();
-        updates.push((row, builder.into_inner()));
+        missing.sort_unstable();
+        missing.dedup();
+        updates.push((row, append_names(&dict, &missing)?));
     }
     if updates.is_empty() {
         return Ok(original.clone());
@@ -127,6 +117,34 @@ fn extend_metadata<'a, I: Iterator<Item = &'a str>>(
         }))
         .into_array(),
     )
+}
+
+/// Residuals reference dictionary slots by index. Arrow's writable builder
+/// deduplicates names, which would shift IDs in a valid unsorted dictionary.
+/// Write the original slots verbatim, followed by the new names.
+fn append_names(dict: &VariantMetadata<'_>, missing: &[&str]) -> VortexResult<Vec<u8>> {
+    let mut names = dict.iter_try().collect::<Result<Vec<_>, _>>()?;
+    names.extend_from_slice(missing);
+    let count = u32::try_from(names.len())?;
+    let size = u32::try_from(names.iter().map(|name| name.len()).sum::<usize>())?;
+    // Parquet uses the same little-endian width for the count and every byte offset.
+    let width = (u32::BITS - count.max(size).leading_zeros())
+        .div_ceil(8)
+        .max(1) as usize;
+    let sorted = names.windows(2).all(|pair| pair[0] < pair[1]);
+    let mut bytes = Vec::with_capacity(1 + (names.len() + 2) * width + size as usize);
+    bytes.push(VARIANT_SPEC_VERSION | (u8::from(sorted) << 4) | (u8::try_from(width - 1)? << 6));
+    bytes.extend_from_slice(&count.to_le_bytes()[..width]);
+    let mut offset = 0u32;
+    bytes.extend_from_slice(&offset.to_le_bytes()[..width]);
+    for name in &names {
+        offset += u32::try_from(name.len())?;
+        bytes.extend_from_slice(&offset.to_le_bytes()[..width]);
+    }
+    for name in names {
+        bytes.extend_from_slice(name.as_bytes());
+    }
+    Ok(bytes)
 }
 
 /// A nested Variant's wrapper stores bytes but no dictionary. Reserve names in
@@ -318,4 +336,22 @@ fn collect_list_fields(
         *present = Mask::from_iter(counts.windows(2).map(|pair| pair[0] != pair[1])) & &valid;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use parquet_variant::VariantMetadata;
+    use vortex_error::VortexResult;
+
+    use super::append_names;
+
+    #[test]
+    fn extending_duplicate_names_widens_offsets() -> VortexResult<()> {
+        let dict = VariantMetadata::try_new(&[1, 2, 0, 1, 2, b'x', b'x'])?;
+        let long = "y".repeat(254);
+        let bytes = append_names(&dict, &[&long])?;
+        let extended = VariantMetadata::try_new(&bytes)?.with_full_validation()?;
+        assert_eq!(extended.iter().collect::<Vec<_>>(), ["x", "x", &long]);
+        Ok(())
+    }
 }

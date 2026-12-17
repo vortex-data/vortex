@@ -24,11 +24,13 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -36,6 +38,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
 use vortex_error::VortexResult;
@@ -156,12 +159,12 @@ fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResul
     let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
     let nested = object(&[("short", utf8())]);
     let storage = shred(
-        raw,
+        raw.clone(),
         &object(&[("a", utf8()), ("nested", nested.clone())]),
         &mut ctx,
     )?;
-    // A valid unsorted dictionary can contain duplicates. Extending it to
-    // unshred these fields would renumber IDs. Inference needs only the views.
+    // A valid unsorted dictionary can contain duplicates. Inference needs
+    // only the views, and rewriting must preserve both original slots.
     let dictionary = [1, 2, 0, 1, 2, b'x', b'x'];
     assert_eq!(VariantMetadata::try_new(&dictionary)?.len(), 2);
     let input = ParquetVariant::try_new(
@@ -180,6 +183,21 @@ fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResul
         policy.with_max_depth(1).infer_schema(&input, &mut ctx)?,
         Some(object(&[("a", utf8())]))
     );
+    let plain = shred_into(input, raw.dtype().clone())?;
+    let metadata = plain
+        .as_::<Variant>()
+        .core_storage()
+        .as_::<ParquetVariant>()
+        .metadata()
+        .clone()
+        .execute::<VarBinViewArray>(&mut ctx)?;
+    let views = metadata.resolved_views();
+    let dict = VariantMetadata::try_new(views.bytes(0))?.with_full_validation()?;
+    assert_eq!(
+        dict.iter().collect::<Vec<_>>(),
+        ["x", "x", "a", "nested", "short"]
+    );
+    assert_arrays_eq!(plain, raw, &mut ctx);
     Ok(())
 }
 
@@ -220,21 +238,25 @@ fn inference_combines_typed_and_residual_observations() -> VortexResult<()> {
 
 #[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
-    // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
-    let policy = InferredShredding::default().with_max_sampled_rows(1);
+    // Rows 0 and 2 see both `commit.rev` and `mixed` as strings. A prefix misses both.
+    let policy = InferredShredding::default().with_max_sampled_rows(2);
     let mut ctx = SESSION.create_execution_ctx();
-    let canonical = variants()?.execute::<VariantArray>(&mut ctx)?.into_array();
-    assert_eq!(
-        policy.infer_schema(&canonical, &mut ctx)?,
-        Some(object(&[
-            ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
-            ("kind", utf8()),
-            (
-                "time_us",
-                DType::Primitive(PType::I8, Nullability::Nullable)
-            ),
-        ]))
-    );
+    let raw = variants()?;
+    let canonical = raw.clone().execute::<VariantArray>(&mut ctx)?.into_array();
+    for input in [raw, canonical] {
+        assert_eq!(
+            policy.infer_schema(&input, &mut ctx)?,
+            Some(object(&[
+                ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
+                ("kind", utf8()),
+                ("mixed", utf8()),
+                (
+                    "time_us",
+                    DType::Primitive(PType::I8, Nullability::Nullable)
+                ),
+            ]))
+        );
+    }
     Ok(())
 }
 
@@ -691,6 +713,39 @@ fn nested_chunks_share_field_ids_across_siblings() -> VortexResult<()> {
     let expected =
         ParquetVariant::from_arrow_variant(&json_to_variant(&expected)?, &SESSION.arrow())?;
     assert_arrays_eq!(plain, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unshreds_sliced_list_without_reading_unused_residuals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"[{"a":"x"}]"#,
+        r#"[{"a":"y","z":1}]"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let input = shred_into(raw.clone(), list(object(&[("a", utf8())])))?;
+    let variant = input.as_::<Variant>();
+    let lists = crate::array::shredded_list(
+        variant
+            .shredded()
+            .ok_or_else(|| vortex_err!("missing list"))?
+            .clone(),
+        &mut ctx,
+    )?;
+    // Keep the second element in storage. Its residual refers to z, absent from row 0.
+    let first = ListArray::try_new(
+        lists.elements().clone(),
+        lists.offsets().slice(0..2)?,
+        Validity::AllValid,
+        &mut ctx,
+    )?;
+    let sliced = VariantArray::try_new(
+        variant.core_storage().slice(0..1)?,
+        Some(first.into_array()),
+    )?;
+    let plain = shred_into(sliced.into_array(), raw.dtype().clone())?;
+    assert_arrays_eq!(plain, raw.slice(0..1)?, &mut ctx);
     Ok(())
 }
 
