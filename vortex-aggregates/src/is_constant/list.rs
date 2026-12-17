@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Constant detection for lists and fixed-size lists.
+//! Detects constant lists and fixed-size lists.
 //!
-//! Lists of equal size can share one comparison across all adjacent pairs when their elements
-//! are packed together. Other views need a separate comparison for each list.
+//! Packed lists of equal length are identical if shifting the elements by one list leaves
+//! every overlapping pair equal. List views with gaps or overlaps require separate comparisons.
 
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -41,8 +41,8 @@ pub(super) fn check_listview_constant(
         return packed_lists_equal(&array.elements().slice(start..end)?, size, ctx);
     }
 
-    // Views can overlap or leave gaps, so only the elements in each view participate.
     let first = array.list_elements_at(0, ctx)?;
+
     for i in 1..array.len() {
         if !all_non_distinct(&first, &array.list_elements_at(i, ctx)?, ctx)? {
             return Ok(false);
@@ -52,6 +52,8 @@ pub(super) fn check_listview_constant(
     Ok(true)
 }
 
+/// Compares adjacent lists in a packed array of elements.
+///
 /// `elements` must contain only complete, consecutive lists of `size` elements each.
 pub(super) fn packed_lists_equal(
     elements: &ArrayRef,
@@ -62,7 +64,7 @@ pub(super) fn packed_lists_equal(
         return Ok(true);
     }
 
-    // A mismatch here saves decoding the rest of the batch.
+    // If the first two lists differ, the remaining elements can stay encoded.
     let first = elements.slice(0..size)?;
     let second = elements.slice(size..2 * size)?;
     let equal = all_non_distinct(&first, &second, ctx)?;
@@ -70,8 +72,8 @@ pub(super) fn packed_lists_equal(
         return Ok(equal);
     }
 
-    // Decode the overlapping slices once. A recursive decode would run casts on values that
-    // `all_non_distinct` skips because their parent is null.
+    // Decode the shared range once, but leave its children lazy. Recursive decoding could run
+    // casts on fields that `all_non_distinct` skips because their parent struct is null.
     let rest = elements
         .slice(size..elements.len())?
         .execute::<Canonical>(ctx)?

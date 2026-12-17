@@ -11,7 +11,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
 
@@ -311,15 +310,20 @@ impl DictOwnedExt for Array<Dict> {
 }
 
 impl Array<Dict> {
-    /// Repeats `row` zero or more times without converting it to a scalar.
+    /// Repeats `row` in a dictionary without converting it to a scalar.
     ///
-    /// Returns an error if `row` contains anything other than one row.
+    /// # Errors
+    ///
+    /// `row` must contain exactly one row, even when `len` is zero.
     pub fn repeat(row: ArrayRef, len: usize) -> VortexResult<Self> {
-        vortex_ensure_eq!(row.len(), 1);
+        vortex_ensure!(
+            row.len() == 1,
+            "Expected exactly one dictionary value, got {}",
+            row.len()
+        );
 
-        // NB: Vortex 0.54.0 only supports primitive and boolean run-end values. Its fixed-size
-        // list take kernel expands dictionary codes into element indices of the same type, so
-        // even code 0 for a list of 16,384 elements needs indices through 16,383.
+        // Older readers use the code type to index elements within a fixed-size list.
+        // A `u8` can store code zero but cannot index more than 256 elements.
         Self::try_new(ConstantArray::new(0u64, len).into_array(), row)
     }
 
@@ -384,7 +388,7 @@ impl Array<Dict> {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::sync::LazyLock;
 
     use prost::Message;
@@ -429,6 +433,7 @@ mod test {
     #[test]
     fn repeat_requires_one_row_even_for_empty_output() -> VortexResult<()> {
         let values = buffer![1u32, 2].into_array();
+
         assert!(DictArray::repeat(values.slice(0..0)?, 0).is_err());
         assert!(DictArray::repeat(values.clone(), 0).is_err());
         assert!(DictArray::repeat(values.slice(0..1)?, 0)?.is_empty());

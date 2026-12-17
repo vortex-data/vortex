@@ -124,7 +124,7 @@ impl VTable for Repeated {
             return Ok(());
         }
         let child = array.child().clone().execute::<Canonical>(ctx)?;
-        // A nested child appends its children repeated, which a builder keeps as one chunk each.
+        // Repeating each child lets the builder append one chunk per child instead of one per copy.
         if let Some(repeated) = repeat_nested(child.clone(), array.len())? {
             return repeated.append_to_builder(builder, ctx);
         }
@@ -145,6 +145,8 @@ impl VTable for Repeated {
                 Canonical::empty(array.dtype()).into_array(),
             ));
         }
+
+        // A single nested row can contain arbitrarily many elements. Keep its children as arrays.
         if array.child().len() == 1 && !array.dtype().is_nested() {
             let scalar = array.child().execute_scalar(0, ctx)?;
             return Ok(ExecutionResult::done(
@@ -190,12 +192,10 @@ impl VTable for Repeated {
     }
 }
 
-/// Repeats a nested canonical `child` to `len` rows by repeating its children, without copying
-/// any values.
+/// Repeats a nested array to `len` rows without copying its values.
 ///
-/// A canonical array is canonical at the top level only, so the result keeps its children as
-/// `Repeated` arrays. Returns `None` for a child whose values are its own buffers, which must be
-/// copied.
+/// Only the outer array needs to be canonical. Its children can remain lazy [`RepeatedArray`]s.
+/// Returns `None` for leaf arrays that store their values in buffers.
 fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>> {
     let repeat = |array: &ArrayRef| -> VortexResult<ArrayRef> {
         Ok(RepeatedArray::try_new(array.clone(), len)?.into_array())
@@ -256,9 +256,10 @@ fn repeat_views(array: ListViewArray, len: usize) -> VortexResult<ListViewArray>
     let sizes = RepeatedArray::try_new(array.sizes().clone(), len)?;
     let validity = repeat_validity(array.listview_validity(), len)?;
 
-    // SAFETY: Repetition preserves the non-nullable integer dtypes and their relative widths.
-    // Offsets, sizes, and any validity bitmap repeat to `len` in lockstep. Every pair, including
-    // those for null views, has the same in-bounds sum over the original elements.
+    // SAFETY: Repetition preserves the non-nullable integer types and their widths. The offsets,
+    // sizes, and any validity bitmap all repeat to `len` rows. Each pair comes from one source
+    // row, so `offset + size` still fits the index type and stays within the original elements,
+    // even for a null view.
     Ok(unsafe {
         ListViewArray::new_unchecked(
             array.elements().clone(),

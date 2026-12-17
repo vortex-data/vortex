@@ -46,8 +46,10 @@ pub mod fusion;
 #[cfg(not(codspeed))]
 pub mod trace;
 
-/// Counts fixed-size list scalar reads on all workers sharing a test session.
-/// Register the counter with `session.get::<FixedSizeListProbes>()` before starting the work.
+/// Counts fixed-size list scalar probes across workers that share a test session.
+///
+/// Call `session.get::<FixedSizeListProbes>()` before the operation under test. Sessions without
+/// a registered counter do not record probes.
 #[derive(Debug, Default)]
 pub struct FixedSizeListProbes(AtomicUsize);
 

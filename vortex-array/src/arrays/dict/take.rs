@@ -255,11 +255,11 @@ pub(crate) fn propagate_take_stats(
     })
 }
 
-/// A constant code selects at most one row. Repeating a nested row as an array avoids building a
-/// scalar for every element of a wide list.
+/// Executes a dictionary whose codes are constant.
 ///
-/// The executor offers the codes child to its parent's kernels before the values child, so this
-/// runs ahead of the values' take kernel, whatever their encoding.
+/// The executor visits codes before values, so the kernel can select one row before the values
+/// encoding handles the take. [`RepeatedArray`] keeps a nested row in array form instead of
+/// constructing a scalar for every element.
 #[derive(Debug)]
 pub(crate) struct DictConstantCodesKernel;
 

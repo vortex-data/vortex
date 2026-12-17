@@ -3,8 +3,8 @@
 
 //! Detects constant arrays and retains one value for comparisons across batches.
 //!
-//! Use [`is_constant`] for the verdict or [`constant_row`] to reuse the value. [`IsConstant`] keeps
-//! nested rows in array form because a single list can contain thousands of elements.
+//! Use [`is_constant`] to check equality or [`constant_row`] to reuse the value. Keeping a nested
+//! row as an array avoids constructing a scalar for each element of a wide list.
 
 mod bool;
 mod decimal;
@@ -64,24 +64,21 @@ pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
 use crate::min_max::has_nan_values;
 
-/// Returns `true` if the array is non-empty and every row has the same value, including nulls.
+/// Returns `true` if the array is nonempty and every row has the same value, including nulls.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
         return Ok(value);
     }
 
-    // Empty arrays are not constant.
     if array.is_empty() {
         return Ok(false);
     }
 
-    // The aggregate does not support null and variant dtypes. Such an array is constant if it has
-    // one value, is constant-encoded or is all null. A null-dtype array is always all null.
     if IsConstant
         .return_dtype(&EmptyOptions, array.dtype())
         .is_none()
     {
+        // These cases need no equality support from the dtype.
         if array.len() == 1 || array.is::<Constant>() || array.all_invalid(ctx)? {
             array
                 .statistics()
@@ -89,18 +86,20 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
             return Ok(true);
         }
 
-        // The values cannot be compared, so the array can be constant without being known to be.
-        // Do not cache this answer as an exact statistic.
+        // Without a comparison, a negative result is not an exact statistic.
         return Ok(false);
     }
 
     Ok(constant_value(array, ctx)?.is_some())
 }
 
-/// Returns one row with the input dtype if every row has the same value, including nulls.
+/// Returns the constant value as a one-row array of the input dtype.
 ///
 /// Returns `None` if the array is empty, two rows differ, or [`supports_is_constant`] rejects the
-/// dtype. The row can keep the input's buffers alive.
+/// dtype. Otherwise, an all-null array yields one null row.
+///
+/// The row can share the input's buffers without preserving its encoding. For example, a
+/// dictionary with a constant code can return a slice of its values.
 pub fn constant_row(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
     if array.is_empty() || !supports_is_constant(array.dtype()) {
         return Ok(None);
@@ -116,7 +115,7 @@ pub fn constant_row(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Op
         None => return Ok(None),
     };
 
-    // The partial stores nullable scalars, and nullable codes can select a non-nullable row.
+    // The partial stores nullable scalars, and a nullable dictionary can select a non-nullable row.
     row.cast(array.dtype().clone()).map(Some)
 }
 
@@ -127,7 +126,7 @@ fn constant_value(
     let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
     acc.accumulate(array, ctx)?;
 
-    // Only a non-empty constant has a representative. Finalizing would discard it.
+    // Finalizing `IsConstant` returns only a boolean and discards the row.
     let value = acc.take_partial().and_then(|partial| partial.first_value);
 
     array
@@ -164,11 +163,11 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     Ok(None)
 }
 
-/// Compute whether an array is constant.
+/// Checks whether all rows across nonempty batches have the same value.
 ///
-/// Returns a `Bool(NonNullable)` scalar.
-/// The partial state is a nullable struct `{is_constant: Bool(NN), value: input_dtype?}`.
-/// A null struct means the accumulator has seen no data yet (empty).
+/// The native partial retains the first value until a different value appears. Serializing the
+/// partial as a scalar materializes that value, including any nested children. Use [`constant_row`]
+/// to retrieve a nested value without serializing the partial.
 #[derive(Clone, Debug)]
 pub struct IsConstant;
 
@@ -206,11 +205,10 @@ impl IsConstant {
     }
 }
 
-/// Partial accumulator state for is_constant.
+/// Tracks whether [`IsConstant`] has seen no rows, one distinct value, or multiple values.
 pub struct IsConstantPartial {
     is_constant: bool,
-    /// While constant, `None` means empty and `Some(null)` means all nulls.
-    /// A non-constant batch need not retain a representative value.
+    /// Only a nonempty constant retains a value. A null row is a value, not an empty batch.
     first_value: Option<Representative>,
 }
 
@@ -218,7 +216,7 @@ enum Representative {
     Scalar(Scalar),
     Row {
         array: ArrayRef,
-        // Keep the kernel snapshot for merge_partials and to_scalar, which have no context.
+        // Neither merging nor serializing a partial receives a context to read the row.
         ctx: Box<ExecutionCtx>,
     },
 }
@@ -510,11 +508,10 @@ impl AggregateFnVTable for IsConstant {
         _args: AggregateArgs<'_, Self::Options>,
         partial: &Self::Partial,
     ) -> VortexResult<Scalar> {
-        if partial.first_value.is_none() {
-            // Empty accumulator → return false.
-            return Ok(Scalar::bool(false, Nullability::NonNullable));
-        }
-        Ok(Scalar::bool(partial.is_constant, Nullability::NonNullable))
+        Ok(Scalar::bool(
+            partial.first_value.is_some(),
+            Nullability::NonNullable,
+        ))
     }
 }
 
@@ -537,6 +534,7 @@ mod tests {
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
@@ -547,6 +545,7 @@ mod tests {
     use vortex_array::arrays::runend::RunEnd;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::MapBuilder;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldNames;
@@ -970,12 +969,10 @@ mod tests {
         let codes = ConstantArray::new(Scalar::from(Some(1u64)), 100).into_array();
         let dict = DictArray::try_new(codes, values.clone())?.into_array();
         let row = constant_row(&dict, &mut ctx)?.expect("the code is constant");
-        assert_eq!(row.dtype(), dict.dtype());
-        assert_eq!(row.len(), 1);
-        assert_eq!(
-            row.execute_scalar(0, &mut ctx)?,
-            values.execute_scalar(1, &mut ctx)?.into_nullable()
-        );
+        let expected = values.slice(1..2)?.cast(dict.dtype().clone())?;
+
+        assert!(!row.is::<Dict>());
+        assert_arrays_eq!(&row, &expected, &mut ctx);
 
         let codes = ConstantArray::new(Scalar::null_native::<u64>(), 100).into_array();
         let dict = DictArray::try_new(codes, values)?.into_array();
