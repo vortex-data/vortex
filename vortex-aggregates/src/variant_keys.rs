@@ -7,10 +7,10 @@ use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::Accumulator;
 use vortex_array::aggregate_fn::AggregateArgs;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
@@ -52,7 +52,7 @@ impl KeyFilter {
         bytes.len() == 32 && Self::positions(key).any(|(byte, bit)| bytes[byte] & bit == 0)
     }
 
-    /// Encode a partial for an aggregate kernel.
+    /// Encode the key filter as a binary statistic.
     pub fn scalar(&self) -> Scalar {
         Scalar::binary(self.0.to_vec(), Nullable)
     }
@@ -165,13 +165,18 @@ impl AggregateFnVTable for VariantKeys {
                 .session()
                 .aggregate_fns()
                 .find_aggregate_kernel(array.core_storage().encoding_id(), self.id())
-            && let Some(value) =
-                kernel.aggregate(&self.bind(EmptyOptions), array.core_storage(), ctx)?
         {
-            *state = self.merge_partials(args, *state, self.partial_from_scalar(args, &value)?)?;
-        } else {
-            *state = None;
+            let storage = array.core_storage();
+            let mut acc = Accumulator::try_new(VariantKeys, EmptyOptions, storage.dtype().clone())?;
+            if kernel.try_accumulate(&mut acc, storage, ctx)? {
+                // Empty storage contributes nothing. A null partial invalidates coverage.
+                if let Some(partial) = acc.take_partial() {
+                    *state = self.merge_partials(args, *state, partial)?;
+                }
+                return Ok(());
+            }
         }
+        *state = None;
         Ok(())
     }
 
@@ -194,16 +199,37 @@ impl AggregateFnVTable for VariantKeys {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::Canonical;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
     use vortex_array::aggregate_fn::AggregateDTypes;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::KeyFilter;
     use super::VariantKeys;
+
+    #[test]
+    fn empty_variant_preserves_known_keys() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let dtype = DType::Variant(Nullable);
+        let empty = Canonical::empty(&dtype).into_array();
+        let mut acc = Accumulator::try_new(VariantKeys, EmptyOptions, dtype)?;
+        let mut filter = KeyFilter::default();
+        filter.insert("region");
+        acc.fold_partial(Some(filter))?;
+
+        acc.accumulate(&empty, &mut ctx)?;
+        assert_eq!(acc.final_scalar()?, filter.scalar());
+        Ok(())
+    }
 
     #[test]
     fn unknown_coverage_invalidates_either_merge_order() -> VortexResult<()> {

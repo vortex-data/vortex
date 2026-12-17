@@ -30,8 +30,8 @@ use vortex_array::ArrayVTable;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
@@ -96,16 +96,19 @@ use crate::shred::shred;
 struct ParquetVariantKeys;
 
 impl DynAggregateKernel for ParquetVariantKeys {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let unknown = || Scalar::null(DType::Binary(Nullability::Nullable));
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<VariantKeys>() else {
+            return Ok(false);
+        };
         let storage = batch.as_::<ParquetVariant>();
         let Some(value) = storage.value().filter(|_| storage.typed_value().is_none()) else {
-            return Ok(Some(unknown()));
+            acc.fold_partial(None)?;
+            return Ok(true);
         };
         let valid = storage
             .parquet_variant_validity()
@@ -124,10 +127,12 @@ impl DynAggregateKernel for ParquetVariantKeys {
                 })
                 .is_none()
             {
-                return Ok(Some(unknown()));
+                acc.fold_partial(None)?;
+                return Ok(true);
             }
         }
-        Ok(Some(keys.scalar()))
+        acc.fold_partial(Some(keys))?;
+        Ok(true)
     }
 }
 

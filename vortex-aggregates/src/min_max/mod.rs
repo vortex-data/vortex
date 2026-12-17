@@ -258,6 +258,16 @@ pub struct MinMaxPartial {
 }
 
 impl MinMaxPartial {
+    /// Apply the aggregate's NaN policy to extrema returned by an encoding kernel.
+    pub fn from_result(
+        args: AggregateArgs<'_, NumericalAggregateOpts>,
+        result: Option<MinMaxResult>,
+    ) -> VortexResult<Self> {
+        let mut partial = MinMax.empty_partial(args)?;
+        partial.merge(args, result)?;
+        Ok(partial)
+    }
+
     /// Merge a local `MinMaxResult` into this partial state.
     fn merge(
         &mut self,
@@ -390,13 +400,7 @@ impl AggregateFnVTable for MinMax {
         args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
-        let mut partial = MinMaxPartial {
-            min: None,
-            max: None,
-        };
-        // `merge` normalizes the parsed extrema: nulls stay empty and NaNs poison or drop.
-        partial.merge(args, MinMaxResult::from_scalar(scalar)?)?;
-        Ok(partial)
+        MinMaxPartial::from_result(args, MinMaxResult::from_scalar(scalar)?)
     }
 
     fn merge_partials(
