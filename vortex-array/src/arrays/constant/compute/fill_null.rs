@@ -23,6 +23,7 @@ impl FillNullReduce for Constant {
 mod test {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -98,5 +99,46 @@ mod test {
 
         assert_arrays_eq!(array, null, &mut ctx);
         Ok(())
+    }
+
+    /// A fill whose nested nullability differs from the input's gives the dtype that fill_null
+    /// declares: the input's dtype with the fill's nullability.
+    #[rstest]
+    #[case::valid_input(Scalar::struct_(input_dtype(), [Scalar::from(101u8)]))]
+    #[case::null_input(Scalar::null(input_dtype()))]
+    fn fill_with_other_nested_nullability(#[case] input: Scalar) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fill_dtype = DType::struct_(
+            [("a", DType::Primitive(PType::U8, Nullability::Nullable))],
+            Nullability::Nullable,
+        );
+        let fill = Scalar::struct_(fill_dtype, [Scalar::primitive(69u8, Nullability::Nullable)]);
+        let expected_value = if input.is_null() {
+            Scalar::struct_(input_dtype(), [Scalar::from(69u8)])
+        } else {
+            input.clone()
+        };
+
+        let array = FillNull::try_new(
+            ConstantArray::new(input, 2).into_array(),
+            ConstantArray::new(fill, 2).into_array(),
+        )?
+        .into_array();
+        let optimized = array.optimize_ctx(&*SESSION)?;
+
+        assert_eq!(optimized.dtype(), array.dtype());
+        assert_arrays_eq!(
+            optimized,
+            ConstantArray::new(expected_value, 2).into_array(),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    fn input_dtype() -> DType {
+        DType::struct_(
+            [("a", DType::Primitive(PType::U8, Nullability::NonNullable))],
+            Nullability::Nullable,
+        )
     }
 }
