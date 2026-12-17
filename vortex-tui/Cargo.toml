@@ -22,8 +22,10 @@ native = [
     "dep:env_logger",
     "dep:indicatif",
     "dep:parquet",
+    "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
+    "dep:tempfile",
     "dep:tokio",
     "dep:vortex-datafusion",
     "ratatui/crossterm",
@@ -66,9 +68,14 @@ datafusion = { workspace = true, optional = true }
 env_logger = { workspace = true, optional = true }
 indicatif = { workspace = true, features = ["futures"], optional = true }
 parquet = { workspace = true, features = ["arrow", "async"], optional = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "net",
     "rt-multi-thread",
     "macros",
 ], optional = true }
@@ -94,9 +101,6 @@ web-sys = { version = "0.3.85", features = [
     "HtmlInputElement",
     "Window",
 ] }
-
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/{ version }/vx-{ target }{ archive-suffix }"

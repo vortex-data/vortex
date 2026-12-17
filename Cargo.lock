@@ -12631,6 +12631,7 @@ dependencies = [
  "parquet 60.2.0",
  "ratatui",
  "ratzilla",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",

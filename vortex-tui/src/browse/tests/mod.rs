@@ -107,6 +107,8 @@ fn app_with_footer(footer: Footer) -> AppState {
         query_state: Default::default(),
         #[cfg(feature = "native")]
         file_path: String::new(),
+        #[cfg(feature = "native")]
+        download: None,
     }
 }
 

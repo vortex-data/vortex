@@ -72,7 +72,7 @@ mod native_cli {
         Tree(super::tree::TreeArgs),
         /// Convert a Parquet file to a Vortex file. Chunking occurs on Parquet RowGroup boundaries.
         Convert(#[command(flatten)] super::convert::ConvertArgs),
-        /// Interactively browse the Vortex file.
+        /// Interactively browse a local Vortex file or an HTTP(S) URL.
         Browse { file: PathBuf },
         /// Inspect Vortex file footer and metadata
         Inspect(super::inspect::InspectArgs),
@@ -130,7 +130,9 @@ mod native_cli {
         let cli = Cli::try_parse_from(args)?;
 
         let path = cli.command.file_path();
-        if !std::fs::exists(path)? {
+        let remote = matches!(&cli.command, Commands::Browse { .. })
+            && super::browse::remote::http_url(path).is_some();
+        if !remote && !std::fs::exists(path)? {
             return Err(Cli::command()
                 .error(
                     clap::error::ErrorKind::Io,

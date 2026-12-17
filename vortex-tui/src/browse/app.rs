@@ -13,6 +13,8 @@ use vortex::array::ArrayRef;
 use vortex::dtype::DType;
 use vortex::error::VortexExpect;
 use vortex::file::Footer;
+#[cfg(any(feature = "native", target_arch = "wasm32"))]
+use vortex::file::OpenOptionsSessionExt;
 use vortex::file::SegmentSpec;
 use vortex::file::VortexFile;
 use vortex::layout::LayoutId;
@@ -26,6 +28,10 @@ use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 
 use super::arrays::ArrayState;
+#[cfg(feature = "native")]
+use super::remote::Download;
+#[cfg(feature = "native")]
+use super::remote::http_url;
 use super::segments::SegmentState;
 
 /// The currently active tab in the TUI browser.
@@ -342,6 +348,10 @@ pub struct AppState {
     /// File path for use in query execution.
     #[cfg(feature = "native")]
     pub file_path: String,
+
+    /// Keep the temporary file available for queries until the browser closes.
+    #[cfg(feature = "native")]
+    pub(super) download: Option<Download>,
 }
 
 impl AppState {
@@ -418,7 +428,7 @@ impl AppState {
         self.key_mode = KeyMode::Normal;
     }
 
-    /// Create a new application state by opening a Vortex file from a path.
+    /// Open a local file or download an HTTP(S) URL to a temporary file for this session.
     ///
     /// # Errors
     ///
@@ -428,18 +438,18 @@ impl AppState {
         session: &VortexSession,
         path: impl AsRef<std::path::Path>,
     ) -> vortex::error::VortexResult<AppState> {
-        use vortex::file::OpenOptionsSessionExt;
-
+        let path = path.as_ref();
+        let download = match http_url(path) {
+            Some(url) => Some(Download::fetch(url).await?),
+            None => None,
+        };
+        let path = download.as_ref().map_or(path, |file| file.path.as_ref());
         let session = session.clone();
-        let vxf = session.open_options().open_path(path.as_ref()).await?;
+        let vxf = session.open_options().open_path(path).await?;
 
         let cursor = LayoutCursor::new(vxf.footer().clone(), vxf.segment_source());
 
-        let file_path = path
-            .as_ref()
-            .to_str()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        let file_path = path.to_str().unwrap_or_default().to_string();
 
         Ok(AppState {
             session,
@@ -458,6 +468,7 @@ impl AppState {
             cached_flatbuffer_size: None,
             query_state: super::ui::QueryState::default(),
             file_path,
+            download,
         })
     }
 
@@ -471,8 +482,6 @@ impl AppState {
         session: VortexSession,
         buffer: vortex::buffer::ByteBuffer,
     ) -> vortex::error::VortexResult<AppState> {
-        use vortex::file::OpenOptionsSessionExt;
-
         let vxf = session.open_options().open_buffer(buffer)?;
         let cursor = LayoutCursor::new(vxf.footer().clone(), vxf.segment_source());
 

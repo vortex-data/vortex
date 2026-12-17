@@ -16,6 +16,8 @@ pub mod app;
 mod arrays;
 pub(crate) mod input;
 mod read;
+#[cfg(feature = "native")]
+pub(crate) mod remote;
 mod segments;
 pub mod ui;
 
@@ -422,7 +424,7 @@ mod native {
         Ok(())
     }
 
-    /// Launch the interactive TUI browser for a Vortex file.
+    /// Launch the interactive TUI browser for a local Vortex file or an HTTP(S) URL.
     ///
     /// # Errors
     ///

@@ -96,10 +96,13 @@ pub fn render_app(app: &mut AppState, frame: &mut Frame<'_>) {
         .centered()
     };
     #[cfg(feature = "native")]
-    let title = Path::new(&app.file_path)
-        .file_name()
-        .map(|name| format!(" Vortex · {} ", name.to_string_lossy()))
-        .unwrap_or_else(|| "Vortex Browser".to_string());
+    let title = match &app.download {
+        Some(file) => format!(" Vortex · {} ", file.name),
+        None => Path::new(&app.file_path)
+            .file_name()
+            .map(|name| format!(" Vortex · {} ", name.to_string_lossy()))
+            .unwrap_or_else(|| "Vortex Browser".to_string()),
+    };
     #[cfg(not(feature = "native"))]
     let title = "Vortex Browser";
     let shell = Block::default()

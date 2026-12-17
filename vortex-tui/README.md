@@ -53,6 +53,10 @@ Opening an interactive TUI to browse the sample file:
 vx browse ./vortex-bench/data/tpch/1/vortex_compressed/nation.vortex
 ```
 
+`vx browse` also accepts HTTP and HTTPS URLs. Quote the URL if it contains query parameters.
+The native browser downloads the entire file once to temporary storage, so layout inspection
+and SQL queries see the same data. The temporary file is removed when you close the browser.
+
 The layout browser shows each child's encoding, type, row count, and encoded data size, with
 size bars and percentages relative to its parent. On wide terminals, a selection pane also
 shows segment counts and bytes per row. The segment byte map highlights the selected child's
@@ -175,7 +179,7 @@ Requires `wasm-pack` (`cargo install wasm-pack`).
 
 ### How it works
 
-- **Native** builds use `crossterm` for terminal I/O and `CurrentThreadRuntime` (smol-based) for
+- **Native** builds use `crossterm` for terminal I/O and Tokio for
   async execution. The `native` feature (enabled by default) pulls in DataFusion, crossterm, and
   other native-only dependencies.
 - **WASM** builds use [ratzilla](https://github.com/ratatui/ratzilla) (the official ratatui web
