@@ -22,6 +22,7 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
 
@@ -60,6 +61,27 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnPackToStructRule {
     }
 }
 
+/// Returns whether a slice or filter pushed below `get_item(input)` is absorbed by `input`.
+///
+/// The rules for `get_item(slice(s))` and `get_item(filter(s))` push `get_item` back below the
+/// slice or filter, so pushing the other way only terminates if `slice(s)` or `filter(s)` becomes
+/// another encoding. That holds when `s`, under any further `get_item`s, is a scalar function,
+/// whose rules push the slice or filter into its children. Other encodings, such as one that
+/// shares its source between consumers, may absorb neither rewrite.
+fn get_item_input_absorbs_pushdown(input: &ArrayRef) -> bool {
+    match input.as_opt::<ScalarFn>() {
+        None => false,
+        Some(scalar_fn) if scalar_fn.scalar_fn().is::<GetItem>() => {
+            get_item_input_absorbs_pushdown(scalar_fn.get_child(0))
+        }
+        Some(_) => true,
+    }
+}
+
+/// Pushes a slice into the children of a scalar function.
+///
+/// Below `get_item`, the slice is pushed only when its input absorbs it, see
+/// [`get_item_input_absorbs_pushdown`].
 #[derive(Debug)]
 struct ScalarFnSliceReduceRule;
 impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
@@ -71,6 +93,11 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
         parent: ArrayView<'_, Slice>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if array.scalar_fn().is::<GetItem>() && !get_item_input_absorbs_pushdown(array.get_child(0))
+        {
+            return Ok(None);
+        }
+
         let range = parent.slice_range();
 
         let children: Vec<_> = array
@@ -97,6 +124,10 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnAbstractReduceRule {
     }
 }
 
+/// Pushes a filter into the children of a scalar function.
+///
+/// Below `get_item`, the filter is pushed only when its input absorbs it, see
+/// [`get_item_input_absorbs_pushdown`].
 #[derive(Debug)]
 struct ScalarFilterPushdownRule;
 
@@ -109,6 +140,11 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFilterPushdownRule {
         parent: ArrayView<'_, Filter>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if child.scalar_fn().is::<GetItem>() && !get_item_input_absorbs_pushdown(child.get_child(0))
+        {
+            return Ok(None);
+        }
+
         let nchildren = child
             .iter_children()
             .filter(|c| !c.is::<Constant>())
