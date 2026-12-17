@@ -29,6 +29,9 @@ canvas {
     align-items: center;
     justify-content: center;
     height: 100%;
+    padding: 24px;
+    overflow: auto;
+    text-align: center;
     transition: border-color 0.2s, background-color 0.2s;
 }
 
@@ -59,8 +62,9 @@ canvas {
     color: #CEE562;
 }
 
-.file-label {
-    display: inline-block;
+button {
+    border: 0;
+    font: inherit;
     padding: 10px 28px;
     background: #5971FD;
     color: #ffffff;
@@ -68,12 +72,46 @@ canvas {
     cursor: pointer;
     font-weight: 500;
     font-size: 0.95em;
-    margin-top: 12px;
     transition: background 0.2s;
 }
 
-.file-label:hover {
+button:hover {
     background: #4A5FE5;
+}
+
+#choose-file {
+    margin-top: 12px;
+}
+
+#url-form {
+    width: min(100%, 420px);
+    margin-top: 32px;
+    border-top: 1px solid #333;
+    padding-top: 24px;
+    font-size: 0.95em;
+}
+
+#url-form div {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+#file-url {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid #555;
+    border-radius: 8px;
+    background: #1a1a1a;
+    color: inherit;
+    font: inherit;
+    padding: 10px 12px;
+}
+
+#drop-zone #error {
+    color: #ff9f94;
+    max-width: 420px;
+    overflow-wrap: anywhere;
 }
 
 #file-input {
@@ -82,6 +120,8 @@ canvas {
 
 #loading {
     display: flex;
+    flex-direction: column;
+    gap: 16px;
     align-items: center;
     justify-content: center;
     min-height: 100vh;

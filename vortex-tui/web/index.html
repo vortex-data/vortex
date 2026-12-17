@@ -17,13 +17,21 @@
 <body>
 <div id="drop-zone">
     <img src="logo.svg" alt="Vortex" class="logo">
-    <p>Drag and drop a <code>.vtx</code> file here to explore it</p>
-    <p>or</p>
-    <label for="file-input" class="file-label">Choose a file</label>
+    <p>Drop a <code>.vtx</code> or <code>.vortex</code> file here</p>
+    <button id="choose-file" type="button">Choose a file</button>
     <input type="file" id="file-input" accept=".vtx,.vortex">
+    <form id="url-form">
+        <label for="file-url">Or open a file from a URL</label>
+        <div>
+            <input id="file-url" type="url" required placeholder="https://…" autocomplete="off">
+            <button type="submit">Open</button>
+        </div>
+    </form>
+    <p id="error" role="alert"></p>
 </div>
 <div id="loading" style="display: none;">
-    <p>Loading file...</p>
+    <p role="status">Opening file…</p>
+    <button id="cancel" type="button">Cancel</button>
 </div>
 
 <script type="module">
@@ -32,14 +40,14 @@
     const dropZone = document.getElementById('drop-zone');
     const loading = document.getElementById('loading');
     const fileInput = document.getElementById('file-input');
-    let fileBytes = null;
-    let wasmReady = false;
+    const fileUrl = document.getElementById('file-url');
+    const error = document.getElementById('error');
+    const chooseFile = document.getElementById('choose-file');
+    let browser = null;
+    let resizeTimer;
+    let scrollAccumulator = 0;
 
-    function openFile(bytes) {
-        // Remove any existing canvas from a previous open
-        document.querySelectorAll('canvas').forEach(c => c.remove());
-        open_vortex_file(bytes);
-
+    function fitCanvas() {
         // Scale canvas to physical pixel resolution for crisp high-DPI rendering.
         // Cell count is already locked in from Rust (based on CSS viewport size).
         const canvas = document.querySelector('canvas');
@@ -56,43 +64,84 @@
             ctx.font = '16px monospace';
             ctx.textBaseline = 'top';
         }
+        browser.draw();
     }
 
-    async function loadFile(file) {
+    function closeFile() {
+        clearTimeout(resizeTimer);
+        document.title = 'Vortex Browser';
+        browser?.free();
+        browser = null;
+        document.querySelector('canvas')?.remove();
+        scrollAccumulator = 0;
+        dropZone.style.display = 'flex';
+        chooseFile.focus();
+    }
+
+    async function loadFile(source) {
+        error.textContent = '';
         dropZone.style.display = 'none';
         loading.style.display = 'flex';
-
+        const controller = new AbortController();
+        const cancel = document.getElementById('cancel');
+        cancel.hidden = !(source instanceof URL);
+        cancel.onclick = () => controller.abort();
+        const name = source instanceof URL ? source.pathname.split('/').pop() : source.name;
         try {
-            if (!wasmReady) {
-                await init();
-                wasmReady = true;
+            await init();
+            if (source instanceof URL) {
+                if (!['http:', 'https:'].includes(source.protocol)) {
+                    throw new Error('Use an HTTP or HTTPS address.');
+                }
+                const response = await fetch(source, { signal: controller.signal });
+                if (!response.ok) throw new Error('Download failed (HTTP ' + response.status + ').');
+                source = response;
             }
-            const buffer = await file.arrayBuffer();
-            fileBytes = new Uint8Array(buffer);
-            openFile(fileBytes);
-            loading.style.display = 'none';
+            const bytes = new Uint8Array(await source.arrayBuffer());
+            browser = open_vortex_file(bytes);
+            fitCanvas();
+            document.title = (name || 'remote.vortex') + ' · Vortex Browser';
+            fileUrl.value = '';
         } catch (e) {
+            closeFile();
+            if (!controller.signal.aborted) {
+                error.textContent = e instanceof TypeError && !cancel.hidden
+                    ? 'Could not read this URL. Try downloading the file and opening it here.'
+                    : 'Could not open file. ' + e;
+            }
+        } finally {
             loading.style.display = 'none';
-            dropZone.style.display = 'flex';
-            alert('Failed to open file: ' + e);
+            cancel.onclick = null;
+            fileInput.value = '';
         }
     }
 
-    // Re-create terminal on resize/zoom so it fills the screen
-    let resizeTimer;
+    chooseFile.addEventListener('click', () => fileInput.click());
+    document.getElementById('url-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!URL.canParse(fileUrl.value)) {
+            error.textContent = 'Enter a valid HTTP or HTTPS address.';
+            return;
+        }
+        loadFile(new URL(fileUrl.value));
+    });
+
     window.addEventListener('resize', () => {
-        if (!fileBytes) return;
+        if (!browser) return;
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => openFile(fileBytes), 150);
+        resizeTimer = setTimeout(() => {
+            document.querySelector('canvas')?.remove();
+            browser.resize();
+            fitCanvas();
+        }, 150);
     });
 
     // Translate mouse wheel scroll into arrow key events for the TUI.
     // Accumulate pixel deltas and emit one arrow key per LINE_HEIGHT crossed,
     // same approach as xterm.js and other browser-based terminal emulators.
     const LINE_HEIGHT = 60;
-    let scrollAccumulator = 0;
     document.addEventListener('wheel', (e) => {
-        if (!fileBytes) return;
+        if (!browser || e.ctrlKey) return;
         e.preventDefault();
         const delta = e.deltaMode === 1 ? e.deltaY * LINE_HEIGHT : e.deltaY;
         scrollAccumulator += delta;
@@ -103,13 +152,11 @@
         }
     }, { passive: false });
 
-    // Prevent browser shortcuts that conflict with TUI keybindings (e.g. Firefox
-    // quick-find on '/')
     document.addEventListener('keydown', (e) => {
-        if (!fileBytes) return;
-        if (e.key === '/' || e.key === "'") {
-            e.preventDefault();
-        }
+        if (!browser || e.metaKey || (e.ctrlKey && ['+', '=', '-', '0'].includes(e.key))) return;
+        e.preventDefault();
+        if (browser.key(e)) browser.draw();
+        else closeFile();
     });
 
     dropZone.addEventListener('dragover', (e) => {

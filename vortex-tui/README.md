@@ -163,8 +163,10 @@ vx convert input.parquet --out output.vortex --compress
 
 ## Browser (WASM)
 
-The TUI browser can also run in a web browser via WebAssembly. Users can drag-and-drop a `.vtx`
-file onto a web page and interactively explore it using the same Layout and Segments tabs.
+The WebAssembly TUI has the same Layout and Segments tabs. Drop a local file, use the file
+picker, or paste an HTTP(S) URL. The browser loads the file into memory. Cross-origin downloads
+require the server to allow browser access through CORS. Press `q` to close the file and
+choose another. Resizing or zooming keeps your place.
 
 ### Quick start
 
@@ -184,7 +186,9 @@ Requires `wasm-pack` (`cargo install wasm-pack`).
   other native-only dependencies.
 - **WASM** builds use [ratzilla](https://github.com/ratatui/ratzilla) (the official ratatui web
   backend) for rendering and `WasmRuntime` for async execution. Building with
-  `--no-default-features` excludes all native-only dependencies.
+  `--no-default-features` excludes all native-only dependencies. When embedding the TUI,
+  keep the handle returned by `open_vortex_file(bytes)`. Call `draw()` after setup, after
+  `resize()`, and when `key(event)` returns true. Call `free()` when closing the file.
 - The Query tab (DataFusion SQL) is only available in native builds.
 
 ## Development
