@@ -31,8 +31,8 @@ use rustc_hash::FxHashMap;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
-pub use stateful::CompressionBatch;
-pub use stateful::CompressionJob;
+pub use stateful::CompressionUpdate;
+pub use stateful::CompressorSnapshot;
 pub use stateful::StatefulCompressor;
 pub(crate) use structural::leaf_validity_slot;
 

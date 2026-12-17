@@ -143,7 +143,8 @@ impl CompressorContext {
     /// Borrows this scheme's last committed state at the current cascade node.
     ///
     /// Returns `None` during fresh training, trials, sampling, stateless compression, or when no
-    /// state has been saved. Concurrent jobs in one batch observe the same immutable snapshot.
+    /// state has been saved. Concurrent chunks in one snapshot window observe the same immutable
+    /// snapshot.
     /// In debug builds, panics if state was saved for this scheme under a different type `T`.
     pub fn previous_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
         None

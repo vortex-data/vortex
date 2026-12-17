@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
+use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -14,7 +16,8 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::CascadingCompressor;
-use vortex_btrblocks::CompressionBatch;
+use vortex_btrblocks::CompressionUpdate;
+use vortex_btrblocks::CompressorSnapshot;
 use vortex_btrblocks::StatefulCompressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -32,44 +35,52 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-type CompressionTaskFn =
-    Box<dyn FnOnce(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send>;
+/// Opaque per-chunk state update produced by a [`CompressorSnapshotPlugin`] and committed via
+/// [`StatefulCompressorPlugin::commit`].
+pub struct CompressorUpdate(Box<dyn Any + Send>);
 
-/// A single-use, `Send` compression task reserved from a [`CompressionBatchPlugin`].
-pub struct CompressionTask(CompressionTaskFn);
-
-impl CompressionTask {
-    /// Wraps a single-use compression closure as a [`CompressionTask`].
-    pub fn new(
-        f: impl FnOnce(&ArrayRef, &mut ExecutionCtx) -> VortexResult<ArrayRef> + Send + 'static,
-    ) -> Self {
-        Self(Box::new(f))
-    }
-
-    /// Compresses `chunk` and stages any state update for the owning batch.
-    pub fn compress(self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        (self.0)(chunk, ctx)
+impl fmt::Debug for CompressorUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompressorUpdate").finish_non_exhaustive()
     }
 }
 
-/// A batch of chunks reading one snapshot of a [`StatefulCompressorPlugin`].
-///
-/// Dropping the batch without calling [`Self::commit`] discards all staged updates.
-pub trait CompressionBatchPlugin: Send {
-    /// Recommended maximum number of jobs to reserve before committing.
-    fn max_jobs(&self) -> NonZeroUsize;
+impl CompressorUpdate {
+    /// Wraps a plugin-specific state update.
+    pub fn new<T: Send + 'static>(update: T) -> Self {
+        Self(Box::new(update))
+    }
 
-    /// Reserves a single-use [`CompressionTask`] for the next chunk in input order.
-    fn next_job(&mut self) -> CompressionTask;
-
-    /// Commits all completed jobs in reservation order.
-    fn commit(self: Box<Self>) -> VortexResult<()>;
+    /// Downcasts a plugin-specific state update, returning an error on type mismatch.
+    pub fn downcast<T: Send + 'static>(self) -> VortexResult<T> {
+        self.0
+            .downcast::<T>()
+            .map(|update| *update)
+            .map_err(|_| vortex_err!("compressor update type mismatch"))
+    }
 }
 
-/// A stateful per-column compressor supporting deterministic batched concurrency.
+/// Immutable snapshot of a [`StatefulCompressorPlugin`] for compressing chunks concurrently.
+pub trait CompressorSnapshotPlugin: Send + Sync + 'static {
+    /// Recommended maximum number of chunks to compress against this snapshot before committing.
+    fn max_chunks(&self) -> NonZeroUsize;
+
+    /// Compresses the chunk at zero-based `offset` within this snapshot window.
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)>;
+}
+
+/// A stateful per-column compressor supporting deterministic concurrent snapshots.
 pub trait StatefulCompressorPlugin: Send + 'static {
-    /// Begins a batch of chunks that read the same snapshot and can run concurrently.
-    fn begin_batch(&mut self) -> Box<dyn CompressionBatchPlugin + '_>;
+    /// Freezes an immutable snapshot for compressing chunks concurrently.
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin>;
+
+    /// Commits updates produced by the latest [`Self::snapshot`] in contiguous offset order.
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()>;
 }
 
 /// A boxed compressor factory from arrays into compressed arrays.
@@ -106,26 +117,33 @@ where
     }
 }
 
-struct StatefulBatchAdapter<'a>(CompressionBatch<'a>);
-
-impl CompressionBatchPlugin for StatefulBatchAdapter<'_> {
-    fn max_jobs(&self) -> NonZeroUsize {
-        self.0.max_jobs()
+impl CompressorSnapshotPlugin for CompressorSnapshot {
+    fn max_chunks(&self) -> NonZeroUsize {
+        self.max_chunks()
     }
 
-    fn next_job(&mut self) -> CompressionTask {
-        let job = self.0.next_job();
-        CompressionTask::new(move |chunk, ctx| job.compress(chunk, ctx))
-    }
-
-    fn commit(self: Box<Self>) -> VortexResult<()> {
-        self.0.commit()
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)> {
+        let (output, update) = self.compress(offset, chunk, ctx)?;
+        Ok((output, CompressorUpdate::new(update)))
     }
 }
 
 impl StatefulCompressorPlugin for StatefulCompressor {
-    fn begin_batch(&mut self) -> Box<dyn CompressionBatchPlugin + '_> {
-        Box::new(StatefulBatchAdapter(self.begin_batch()))
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin> {
+        Arc::new(self.snapshot())
+    }
+
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()> {
+        let updates = updates
+            .into_iter()
+            .map(CompressorUpdate::downcast::<CompressionUpdate>)
+            .collect::<VortexResult<Vec<_>>>()?;
+        self.commit(updates)
     }
 }
 

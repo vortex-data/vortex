@@ -315,13 +315,35 @@ fn parent_scheme_can_choose_selection_policy_for_its_child() -> VortexResult<()>
 }
 
 #[test]
-fn incomplete_batch_commit_fails_without_advancing_compressor() -> VortexResult<()> {
+fn snapshot_commit_validates_order_freshness_and_owner() -> VortexResult<()> {
     let compressor = CascadingCompressor::new(vec![&IntDictScheme]);
     let mut stateful = compressor.stateful().expect("PlanReusePolicy is stateful");
-    let mut batch = stateful.begin_batch();
-    assert_eq!(batch.max_jobs().get(), 1);
-    let _unfinished = batch.next_job();
-    assert!(batch.commit().is_err());
+    let mut other = compressor.stateful().expect("PlanReusePolicy is stateful");
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_iter((0..1024i64).map(|i| i % 8)).into_array();
+
+    let snap0 = stateful.snapshot();
+    assert_eq!(snap0.max_chunks().get(), 1);
+    let (_, u0) = snap0.compress(0, &input, &mut ctx)?;
+    let (_, u1) = snap0.compress(1, &input, &mut ctx)?;
+
+    // Out-of-order updates are rejected without advancing `stateful`.
+    assert!(stateful.commit([u1]).is_err());
     assert_eq!(stateful.history().chunks_committed(), 0);
+
+    // Committing a valid contiguous prefix succeeds.
+    stateful.commit([u0])?;
+    assert_eq!(stateful.history().chunks_committed(), 1);
+
+    // Stale snapshot updates are rejected.
+    let (_, stale) = snap0.compress(0, &input, &mut ctx)?;
+    assert!(stateful.commit([stale]).is_err());
+    assert_eq!(stateful.history().chunks_committed(), 1);
+
+    // Updates from a different compressor are rejected.
+    let (_, foreign) = other.snapshot().compress(0, &input, &mut ctx)?;
+    assert!(stateful.commit([foreign]).is_err());
+    assert_eq!(stateful.history().chunks_committed(), 1);
+    other.commit([])?;
     Ok(())
 }

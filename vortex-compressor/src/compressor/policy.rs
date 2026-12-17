@@ -428,7 +428,7 @@ impl<'a> SchemeSelector<'a> {
 /// ```
 pub trait SelectionPolicy: Debug + Send + Sync {
     /// Number of replays before the active scheme is due for a fresh comparison.
-    /// The compressor uses this hint to end a batch at the comparison.
+    /// The compressor uses this hint to cap the snapshot window at the comparison.
     fn challenge_after(&self, _winner: &dyn Scheme) -> Option<usize> {
         None
     }
