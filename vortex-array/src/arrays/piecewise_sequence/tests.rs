@@ -345,7 +345,7 @@ fn execution_checks_declared_length() -> VortexResult<()> {
 }
 
 #[test]
-fn serialization_is_not_supported() -> VortexResult<()> {
+fn unsigned_indices_are_not_serializable_by_default() -> VortexResult<()> {
     let array = PiecewiseSequenceArray::try_new(
         buffer![3u32, 15, 21].into_array(),
         buffer![2u16, 0, 2].into_array(),

@@ -34,6 +34,7 @@ use crate::validity::Validity;
 
 pub mod array;
 pub(crate) mod block;
+mod plugin;
 mod probe;
 mod vtable;
 
