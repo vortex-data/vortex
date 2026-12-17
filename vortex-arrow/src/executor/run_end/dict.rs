@@ -11,7 +11,9 @@ use arrow_select::take::take;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_error::VortexResult;
 
@@ -19,6 +21,7 @@ use super::ree_data_type;
 use super::ree_parts;
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::ArrowSessionExt;
 use crate::ExecuteArrowExt;
 use crate::dtype::to_data_type_naive;
 use crate::executor::execute_arrow_naive;
@@ -70,15 +73,24 @@ fn dict_to_run_end(
         options,
         ctx,
     )?;
-    let arrow_values =
-        values
-            .clone()
-            .execute_arrow_with_options(Some(values_field), options, ctx)?;
-
     let data = runs.to_data();
     let ends = data.child_data()[0].clone();
     let run_codes = make_array(data.child_data()[1].clone());
-    let taken = take(arrow_values.as_ref(), run_codes.as_ref(), None)?;
+    let taken = if matches!(values_field.data_type(), DataType::Dictionary(..)) {
+        let codes = ctx
+            .session()
+            .arrow()
+            .from_arrow_array(run_codes, &codes_field)?;
+        DictArray::try_new(codes, values.clone())?
+            .into_array()
+            .execute_arrow_with_options(Some(values_field), options, ctx)?
+    } else {
+        let arrow_values =
+            values
+                .clone()
+                .execute_arrow_with_options(Some(values_field), options, ctx)?;
+        take(arrow_values.as_ref(), run_codes.as_ref(), None)?
+    };
     let data = data
         .into_builder()
         .data_type(ree_data_type(ends_type, values_field))
@@ -155,13 +167,30 @@ mod tests {
 
     #[test]
     fn null_codes_export_null_runs() -> VortexResult<()> {
-        let codes = PrimitiveArray::from_option_iter([Some(1u8), Some(1), None, None, Some(0)])
-            .into_array();
-        let exported = export(DictArray::try_new(codes, values())?.into_array())?;
-        assert_eq!(
-            flat(&exported)?,
-            StringArray::from(vec![Some("b"), Some("b"), None, None, Some("a")])
-        );
+        let codes =
+            PrimitiveArray::from_option_iter([Some(2u8), Some(2), Some(1), None, None, Some(0)])
+                .into_array();
+        let values = VarBinViewArray::from_iter_nullable_str([Some("a"), None, Some("b")]);
+        let dict = DictArray::try_new(codes, values.into_array())?.into_array();
+        for values_type in [
+            DataType::Utf8,
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+        ] {
+            let target = DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", values_type, true)),
+            );
+            let exported = dict.clone().execute_arrow(
+                Some(&Field::new("", target.clone(), true)),
+                &mut SESSION.create_execution_ctx(),
+            )?;
+            assert_eq!(exported.data_type(), &target);
+            assert_eq!(
+                flat(&exported)?,
+                StringArray::from(vec![Some("b"), Some("b"), None, None, None, Some("a")])
+            );
+        }
         Ok(())
     }
 

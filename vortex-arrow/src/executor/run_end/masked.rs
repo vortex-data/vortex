@@ -17,9 +17,9 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Masked;
+use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
@@ -101,10 +101,15 @@ fn masked_to_run_end(
         BitBuffer::from(bools.values().clone()),
         Validity::NonNullable,
     );
-    let values = ConstantArray::new(constant.scalar().clone(), bools.len())
-        .into_array()
-        .mask(mask.into_array())?;
-    let arrow_values = values.execute_arrow_with_options(Some(values_field), options, ctx)?;
+    let values = MaskedArray::try_new(
+        ConstantArray::new(constant.scalar().clone(), bools.len()).into_array(),
+        Validity::Array(mask.into_array()),
+        ctx,
+    )?;
+    let arrow_values =
+        values
+            .into_array()
+            .execute_arrow_with_options(Some(values_field), options, ctx)?;
     let exported = runs.as_any_ree().with_values(arrow_values);
     finish_run_end(exported, ends_type, values_field).map(Some)
 }
