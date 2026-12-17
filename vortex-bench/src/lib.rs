@@ -533,7 +533,8 @@ pub fn create_benchmark(b: BenchmarkArg, opts: &Opts) -> anyhow::Result<Box<dyn 
         BenchmarkArg::PolarSignals => {
             enable_unstable_bench_edition();
             let scale_factor = opts.get_as::<usize>(SCALE_FACTOR_KEY).unwrap_or(1);
-            let benchmark = PolarSignalsBenchmark::new(scale_factor)?;
+            let benchmark = PolarSignalsBenchmark::new(scale_factor)?
+                .with_run_end_labels(opts.get_as::<bool>("run-end-labels").unwrap_or(false));
             Ok(Box::new(benchmark) as _)
         }
         BenchmarkArg::PublicBi => {

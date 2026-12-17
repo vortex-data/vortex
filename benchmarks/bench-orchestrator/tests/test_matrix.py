@@ -41,11 +41,14 @@ REGULAR_IDS = (
     "fineweb",
     "fineweb-s3",
     "polarsignals",
+    "polarsignals-export",
     "appian-nvme",
     "vortex-queries",
 )
 COMPACT_IDS = tuple(
-    benchmark_id for benchmark_id in REGULAR_IDS if benchmark_id not in {"polarsignals", "vortex-queries"}
+    benchmark_id
+    for benchmark_id in REGULAR_IDS
+    if benchmark_id not in {"polarsignals", "polarsignals-export", "vortex-queries"}
 )
 FULL_SUITE_IDS = ("tsbs-nvme", "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
 DEVELOP_IDS = (*REGULAR_IDS[:-1], *FULL_SUITE_IDS)
@@ -196,6 +199,17 @@ def test_pr_runs_only_the_default_scans() -> None:
 
     assert all(entry["id"] == entry["group"] for entry in entries)
     assert _group_targets("pr")["tpch-nvme"] == DEFAULT_SCANS
+
+
+def test_polarsignals_export_requests_ree_labels_through_file_integration() -> None:
+    [entry] = resolve_matrix("pr", ["polarsignals-export"])
+
+    assert entry["subcommand"] == "polarsignals"
+    assert entry["options"] == "--opt run-end-labels=true"
+    assert entry["targets"] == [
+        {"engine": "datafusion", "format": "vortex", "integration": "file", "scan": "v1"}
+    ]
+    assert entry["dataset_dir"] == "polarsignals"
 
 
 def test_develop_runs_every_scan_where_pr_scan_compares_against_it() -> None:

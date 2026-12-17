@@ -35,8 +35,24 @@ evaluation but do not change these values or measure Unicode performance.
 CI runs this suite from local NVMe as the `PolarSignals Profiling` PR comment.
 It runs DataFusion over Vortex only, without a Parquet drift control.
 
+The separate `polarsignals-export` case runs `SELECT labels FROM stacktraces`,
+requesting each label as `RunEndEncoded<Int32, Dictionary<UInt32, Utf8>>`.
+It reuses the same generated data and checks that all one million rows return.
+Its timing includes the scan and Arrow export, without grouping or filtering.
+Physical encodings remain the writer's choice; this is not guaranteed coverage
+of every sparse or masked encoding. The focused Arrow export microbenchmarks
+cover those inputs separately.
+
 ## Running locally
 
 ```bash
 vx-bench run polarsignals --engine datafusion --format vortex
 ```
+
+For the REE label export case, use the file integration (the default):
+
+```bash
+vx-bench run polarsignals --engine datafusion --format vortex --opt run-end-labels=true
+```
+
+The Scan API infers its own Arrow schema and cannot exercise this target type.
