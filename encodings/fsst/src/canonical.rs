@@ -43,13 +43,12 @@ pub(super) fn canonicalize_fsst(
 ) -> VortexResult<ArrayRef> {
     let offsets = array.codes_offsets().as_::<Primitive>();
     let lengths = array.uncompressed_lengths().clone().downcast::<Primitive>();
-    let plan = FsstDecodePlan::new(
-        array.codes_bytes(),
-        array.padded_symbol_lengths(),
-        offsets,
-        lengths,
+    let plan = FsstDecodePlan::new(array.codes_bytes(), offsets, lengths)?;
+    let (uncompressed_bytes, uncompressed_lens) = decode_bytes(
+        &array.decompressor(),
+        array.padded_symbol_lengths_array(),
+        plan,
     )?;
-    let (uncompressed_bytes, uncompressed_lens) = decode_bytes(&array.decompressor(), plan)?;
     let validity = array.validity()?;
     if matches!(array.dtype(), DType::Utf8(_)) {
         let mask = validity.execute_mask(array.len(), ctx)?;
@@ -177,7 +176,7 @@ const MIN_BOUNDED_PREFIX: usize = 64;
 ///
 /// The byte before a trailing run of `ESCAPE_CODE` bytes ends a code, so the run alternates
 /// between escape codes and escaped `ESCAPE_CODE` literals, starting with an escape code.
-fn ends_in_escape(codes: &[u8]) -> bool {
+pub(crate) fn ends_in_escape(codes: &[u8]) -> bool {
     codes
         .iter()
         .rev()
@@ -189,14 +188,17 @@ fn ends_in_escape(codes: &[u8]) -> bool {
 
 /// Returns the number of bytes that [`Decompressor::decompress_into`] writes for `codes`, or
 /// `None` if they end in an escape code without its literal byte.
-fn decoded_len(codes: &[u8], code_lengths: &[u8; 256]) -> Option<usize> {
+fn decoded_len(codes: &[u8], symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN]) -> Option<usize> {
     let mut len = 0usize;
     let mut codes = codes.iter();
     while let Some(&code) = codes.next() {
-        if code == ESCAPE_CODE {
+        let code_len = if code == ESCAPE_CODE {
             codes.next()?;
-        }
-        len += usize::from(code_lengths[usize::from(code)]);
+            1
+        } else {
+            usize::from(symbol_lengths[usize::from(code)])
+        };
+        len = len.saturating_add(code_len);
     }
     Some(len)
 }
@@ -204,9 +206,6 @@ fn decoded_len(codes: &[u8], code_lengths: &[u8; 256]) -> Option<usize> {
 /// Everything needed to bulk-decode an FSST array's values with `decompress_into`.
 pub(crate) struct FsstDecodePlan {
     codes: ByteBuffer,
-    /// Bytes that each code decodes to, as in the decompressor: the padded symbol lengths, then one
-    /// literal byte for the escape code.
-    code_lengths: [u8; 256],
     /// Per-row uncompressed lengths, zero for null rows.
     pub(crate) lengths: PrimitiveArray,
     /// Total decoded size, i.e. the sum of `lengths`.
@@ -231,19 +230,13 @@ impl FsstDecodePlan {
             .clone()
             .execute::<PrimitiveArray>(ctx)?;
 
-        Self::new(
-            fsst_array.codes_bytes(),
-            fsst_array.padded_symbol_lengths(),
-            offsets.as_view(),
-            lengths,
-        )
+        Self::new(fsst_array.codes_bytes(), offsets.as_view(), lengths)
     }
 
-    /// Builds the plan from the codes bytes, the padded symbol lengths that the decompressor reads,
-    /// and the primitive codes offsets and uncompressed lengths.
+    /// Builds the plan from the codes bytes and the primitive codes offsets and uncompressed
+    /// lengths.
     fn new(
         codes: &ByteBuffer,
-        padded_symbol_lengths: &[u8],
         offsets: ArrayView<'_, Primitive>,
         lengths: PrimitiveArray,
     ) -> VortexResult<Self> {
@@ -278,12 +271,8 @@ impl FsstDecodePlan {
             codes.len()
         );
 
-        let mut code_lengths = [1u8; 256];
-        code_lengths[..FSST_SYMBOL_TABLE_LEN].copy_from_slice(padded_symbol_lengths);
-
         Ok(Self {
             codes,
-            code_lengths,
             lengths,
             total_size,
         })
@@ -298,6 +287,7 @@ impl FsstDecodePlan {
     pub(crate) fn decode_into(
         &self,
         decompressor: &Decompressor<'_>,
+        symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN],
         out: &mut [MaybeUninit<u8>],
     ) -> VortexResult<usize> {
         // `decompress_into` panics, rather than failing, if the codes decode past `out` or end in
@@ -311,10 +301,14 @@ impl FsstDecodePlan {
         loop {
             let max_codes = (out.len() - len) / size_of::<Symbol>();
             if codes.len() <= max_codes {
+                vortex_ensure!(
+                    !ends_in_escape(codes),
+                    "FSST codes end in an escape code without its literal byte"
+                );
                 break;
             }
             if max_codes < MIN_BOUNDED_PREFIX {
-                let rest_len = decoded_len(codes, &self.code_lengths).ok_or_else(|| {
+                let rest_len = decoded_len(codes, symbol_lengths).ok_or_else(|| {
                     vortex_err!("FSST codes end in an escape code without its literal byte")
                 })?;
                 vortex_ensure!(
@@ -329,10 +323,6 @@ impl FsstDecodePlan {
             len += decompressor.decompress_into(prefix, &mut out[len..]);
             codes = rest;
         }
-        vortex_ensure!(
-            !ends_in_escape(codes),
-            "FSST codes end in an escape code without its literal byte"
-        );
         len += decompressor.decompress_into(codes, &mut out[len..]);
         vortex_ensure_eq!(len, self.total_size, "FSST decoded length mismatch");
         Ok(len)
@@ -344,15 +334,24 @@ pub(crate) fn fsst_decode_bytes(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ByteBufferMut, PrimitiveArray)> {
     let plan = FsstDecodePlan::execute(fsst_array, ctx)?;
-    decode_bytes(&fsst_array.decompressor(), plan)
+    decode_bytes(
+        &fsst_array.decompressor(),
+        fsst_array.padded_symbol_lengths_array(),
+        plan,
+    )
 }
 
 fn decode_bytes(
     decompressor: &Decompressor<'_>,
+    symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN],
     plan: FsstDecodePlan,
 ) -> VortexResult<(ByteBufferMut, PrimitiveArray)> {
     let mut uncompressed_bytes = ByteBufferMut::with_capacity(plan.total_size + FSST_DECODE_SLACK);
-    let len = plan.decode_into(decompressor, uncompressed_bytes.spare_capacity_mut())?;
+    let len = plan.decode_into(
+        decompressor,
+        symbol_lengths,
+        uncompressed_bytes.spare_capacity_mut(),
+    )?;
     // SAFETY: `decode_into` initialized the first `len` bytes.
     unsafe { uncompressed_bytes.set_len(len) };
     Ok((uncompressed_bytes, plan.lengths))
@@ -675,12 +674,18 @@ mod tests {
     /// The stored lengths size the decode buffer, so codes that decode to more bytes than they
     /// record, or that end in an escape code, must be rejected before decoding.
     #[rstest]
-    #[case::decodes_past_lengths(vec![0u8; 16], 8u32)]
-    #[case::decodes_past_lengths_after_bounded_prefixes(vec![0u8; 1000], 1000u32)]
-    #[case::trailing_escape(vec![0xFFu8], 1u32)]
+    #[case::decodes_past_lengths(vec![0u8; 16], 8u32, false)]
+    #[case::decodes_past_lengths_after_bounded_prefixes(vec![0u8; 1000], 1000u32, false)]
+    #[case::unpopulated_codes_after_bounded_prefix(
+        [vec![0u8; 125], vec![1u8; 1800]].concat(),
+        1000u32,
+        false,
+    )]
+    #[case::trailing_escape(vec![0xFFu8], 1u32, true)]
     fn test_rejects_codes_that_disagree_with_lengths(
         #[case] code_bytes: Vec<u8>,
         #[case] uncompressed_len: u32,
+        #[case] expect_scalar_err: bool,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let codes_len = u32::try_from(code_bytes.len())?;
@@ -720,12 +725,16 @@ mod tests {
             ctx.allocator(),
         );
         assert!(array.append_to_builder(&mut bin_builder, &mut ctx).is_err());
+
+        if expect_scalar_err {
+            assert!(array.execute_scalar(0, &mut ctx).is_err());
+        }
         Ok(())
     }
 
     /// Bounded prefixes of the codes must split them between whole codes, also inside runs of
     /// escape codes and escaped `0xFF` literals.
-    #[hegel::test(test_cases = 20)]
+    #[vortex_hegel::test(test_cases = 20)]
     fn hegel_decodes_escape_runs_across_prefixes(tc: TestCase) {
         let rows: Vec<Vec<u8>> = tc.draw(
             gs::vecs(

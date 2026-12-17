@@ -293,11 +293,12 @@ where
         .validity()?
         .execute_mask(array.array().len(), ctx)?;
     let decompressor = array.decompressor();
+    let symbol_lengths = array.padded_symbol_lengths_array();
     let is_utf8 = matches!(array.dtype(), DType::Utf8(_));
     // Built once, outside the ptype match: the decoder is `#[inline(always)]`, so creating the
     // closure inside each arm would stamp out a copy of the whole decode loop per length type.
     let mut decode = |out: &mut [MaybeUninit<u8>]| {
-        let len = plan.decode_into(&decompressor, out)?;
+        let len = plan.decode_into(&decompressor, symbol_lengths, out)?;
         if is_utf8 {
             // SAFETY: `decode_into` initialized the first `len` bytes of `out`.
             let decoded = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), len) };
@@ -453,23 +454,25 @@ impl FSSTSymbolTable {
         &self.padded_symbol_lengths
     }
 
+    /// Borrow the padded symbol lengths as the fixed-size array expected by [`Decompressor`].
+    fn padded_symbol_lengths_array(&self) -> &[u8; FSST_SYMBOL_TABLE_LEN] {
+        self.padded_symbol_lengths
+            .as_slice()
+            .first_chunk::<FSST_SYMBOL_TABLE_LEN>()
+            .vortex_expect("FSST symbol table is padded to FSST_SYMBOL_TABLE_LEN entries")
+    }
+
     /// Borrow the padded symbol table as the fixed-size arrays expected by [`Decompressor`].
     ///
     /// Both buffers are padded to [`FSST_SYMBOL_TABLE_LEN`] on construction, so this is a
     /// length check and a pointer cast rather than a copy.
     fn decompressor(&self) -> Decompressor<'_> {
-        const PADDED: &str = "FSST symbol table is padded to FSST_SYMBOL_TABLE_LEN entries";
         let symbols = self
             .padded_symbols
             .as_slice()
             .first_chunk::<FSST_SYMBOL_TABLE_LEN>()
-            .vortex_expect(PADDED);
-        let symbol_lengths = self
-            .padded_symbol_lengths
-            .as_slice()
-            .first_chunk::<FSST_SYMBOL_TABLE_LEN>()
-            .vortex_expect(PADDED);
-        Decompressor::new(symbols, symbol_lengths)
+            .vortex_expect("FSST symbol table is padded to FSST_SYMBOL_TABLE_LEN entries");
+        Decompressor::new(symbols, self.padded_symbol_lengths_array())
     }
 
     fn compressor(&self) -> &Compressor {
@@ -890,6 +893,11 @@ impl FSSTData {
     /// zeros. Entries at or past [`Self::n_symbols`] are padding.
     pub fn padded_symbol_lengths(&self) -> &Buffer<u8> {
         self.symbol_table.padded_symbol_lengths()
+    }
+
+    /// The padded symbol lengths as a fixed-size array of [`FSST_SYMBOL_TABLE_LEN`] entries.
+    pub(crate) fn padded_symbol_lengths_array(&self) -> &[u8; FSST_SYMBOL_TABLE_LEN] {
+        self.symbol_table.padded_symbol_lengths_array()
     }
 
     /// The number of populated entries in the symbol table.
