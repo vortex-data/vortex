@@ -54,6 +54,9 @@ pub(crate) fn initialize(session: &VortexSession) {
     session
         .kernels()
         .register_reduce_parent_rule(Like, Dict, const { &LikeReduceAdaptor(Dict) });
+    session
+        .kernels()
+        .register_execute_parent_kernel(Like.id(), Dict, LikeExecuteAdaptor(Dict));
 }
 
 /// Options for SQL LIKE function
