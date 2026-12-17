@@ -3042,6 +3042,10 @@ Not built: applying it only to the last file of a scan, or counting parts over t
 
 ## E53: the element index in the V1 scan (2026-12-17)
 
+**Correction (E54):** every run in this entry read `vortex-bench/data`, whose files carry the
+index of before E43 (an anchor every 65,536 elements), not the final one. The findings about
+V1's splits hold; the numbers, and above all `LIMIT 10`, are redone in E54 on `/data/bench-x1m`.
+
 Question: is the index worth anything to V1 by itself? V1 reads a list in two rounds whenever it
 reads less than the whole column (`project_all_bounded`: offsets, then the elements they bound),
 one more per nesting level. Prototype on the local branch `mk/v1-list-index-proto` (one commit on
@@ -3105,3 +3109,43 @@ off.
 What V1 with the index needs from #13431: the index writer commit, the `ElementIndex` type
 (construction and `element_range` only), and about 65 lines in the V1 list reader (slice + snap).
 `develop` runs these suites on V1 in CI, so that PR would measure the index alone on real S3.
+
+## E54: E53 on the files with the final index (2026-12-17)
+
+Same binary and switches as E53, `DATA=x1m` (anchors on the leaf chunk grid). Ratio to plain V1,
+best run, two rounds pooled, simulated S3 with the limits of E37.
+
+| | slice | slice + snap | slice + anchors | V2 |
+|---|---|---|---|---|
+| StatPopGen S3 | 0.81 | 0.81 | 0.91 | 0.77 |
+| PolarSignals S3 | 0.92 | 0.89 | 0.90 | 0.78 |
+| listbench S3: everything | 0.91 | 0.90 | 0.91 | 0.86 |
+| listbench S3: 1% range | 0.75 | 0.75 | 0.69 | 0.68 |
+| listbench S3: one row | 0.70 | 0.70 | 0.70 | 0.71 |
+| listbench S3: filter 1% | 0.90 | 0.94 | 0.83 | 0.78 |
+| listbench S3: filter 50% | 0.92 | 0.91 | 0.92 | 0.85 |
+| listbench S3: limit 10 | 0.64 | 0.67 | 0.64 | 0.61 |
+| StatPopGen NVMe | 0.98 | 1.00 | 1.47 | 1.01 |
+| PolarSignals NVMe | 1.00 | 0.99 | 1.05 | 0.80 |
+| listbench NVMe: everything | 1.08 | 1.01 | 1.11 | 0.95 |
+| listbench NVMe: 1% range | 1.03 | 1.00 | 0.92 | 0.64 |
+| listbench NVMe: one row | 1.02 | 1.02 | 1.40 | 0.77 |
+| listbench NVMe: filter 1% | 0.98 | 0.94 | 1.07 | 0.68 |
+| listbench NVMe: filter 50% | 0.99 | 0.96 | 1.16 | 0.80 |
+| listbench NVMe: limit 10 | 1.21 | 1.28 | 1.18 | 1.06 |
+
+- **V1 with the index is within a few points of V2 on S3** wherever rounds decide: StatPopGen
+  0.81 against 0.77, one row 0.70 against 0.71, limit 10 0.67 against 0.61. So most of V2's S3
+  lead on these shapes is the index.
+- **The final index halves the `LIMIT 10` cost on NVMe** (1.28 from 1.57) and turns it into a
+  clear win on S3 (0.67 from 0.84). What is left on NVMe, snap against plain V1 in ms: `structs`
+  2.6 to 4.9, `events` 3.4 to 5.3, `deep` 1.7 to 2.5, `heavy_tail` 1.2 to 1.8, the rest within
+  0.1. On the old index the same queries read 2.6 to 5.5 times plain V1's bytes (E53 traces);
+  not re-traced on these files.
+- **Snapping still earns its place**: full scans 1.01 against 1.08, filters 0.94 to 0.96.
+- **One split per anchor is still too fine**: StatPopGen 1.47 and one row 1.40 on NVMe.
+
+Results agree: `VORTEX_BENCH_CHECKSUM=1`, plain V1 against each variant (E53's files),
+PolarSignals 13, StatPopGen 11, nested TPC-H 22 and 125 of 137 listbench queries equal. The
+other 12 differ between two runs of plain V1 itself: eleven `LIMIT 10` without `ORDER BY` and
+q843, a parallel `SUM` of floats.
