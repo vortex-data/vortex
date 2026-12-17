@@ -4,12 +4,17 @@
 //! PolarSignals benchmark implementation.
 
 use std::fs;
+use std::sync::Arc;
 
 use anyhow::Result;
+use arrow_schema::DataType;
+use arrow_schema::Field;
+use arrow_schema::Schema;
 use url::Url;
 
 use super::data::generate_polarsignals_parquet;
 use super::schema::STACKTRACES_SCHEMA;
+use super::schema::label_fields;
 use crate::Benchmark;
 use crate::BenchmarkDataset;
 use crate::Format;
@@ -31,6 +36,7 @@ pub struct PolarSignalsBenchmark {
     pub scale_factor: usize,
     /// Total number of rows in the dataset.
     pub n_rows: usize,
+    run_end_labels: bool,
 }
 
 impl PolarSignalsBenchmark {
@@ -47,7 +53,14 @@ impl PolarSignalsBenchmark {
             data_url,
             scale_factor,
             n_rows,
+            run_end_labels: false,
         })
+    }
+
+    /// Benchmark label export to REE dictionaries instead of the normal SQL suite.
+    pub fn with_run_end_labels(mut self, enabled: bool) -> Self {
+        self.run_end_labels = enabled;
+        self
     }
 
     fn parquet_path(&self) -> Result<std::path::PathBuf> {
@@ -66,6 +79,9 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn queries(&self) -> Result<Vec<(usize, String)>> {
+        if self.run_end_labels {
+            return Ok(vec![(0, "SELECT labels FROM stacktraces".into())]);
+        }
         let queries_file = workspace_root()
             .join("vortex-bench")
             .join("sql")
@@ -105,17 +121,27 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn dataset(&self) -> BenchmarkDataset {
-        BenchmarkDataset::PolarSignals {
-            n_rows: self.n_rows,
+        if self.run_end_labels {
+            BenchmarkDataset::PolarSignalsExport {
+                n_rows: self.n_rows,
+            }
+        } else {
+            BenchmarkDataset::PolarSignals {
+                n_rows: self.n_rows,
+            }
         }
     }
 
     fn dataset_name(&self) -> &str {
-        "polarsignals"
+        if self.run_end_labels {
+            "polarsignals-export"
+        } else {
+            "polarsignals"
+        }
     }
 
     fn dataset_display(&self) -> String {
-        format!("polarsignals(sf={})", self.scale_factor)
+        format!("{}(sf={})", self.dataset_name(), self.scale_factor)
     }
 
     fn data_url(&self) -> &Url {
@@ -123,10 +149,26 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn table_specs(&self) -> Vec<TableSpec> {
-        vec![TableSpec::new(
-            "stacktraces",
-            Some(STACKTRACES_SCHEMA.clone()),
-        )]
+        let mut fields = STACKTRACES_SCHEMA.fields().to_vec();
+        if self.run_end_labels {
+            let labels = label_fields()
+                .iter()
+                .map(|label| {
+                    let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+                    let values = Arc::new(Field::new("values", label.data_type().clone(), true));
+                    label
+                        .as_ref()
+                        .clone()
+                        .with_data_type(DataType::RunEndEncoded(run_ends, values))
+                })
+                .collect();
+            fields[0] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
+        }
+        vec![TableSpec::new("stacktraces", Some(Schema::new(fields)))]
+    }
+
+    fn expected_row_counts(&self) -> Option<Vec<usize>> {
+        self.run_end_labels.then(|| vec![self.n_rows])
     }
 
     #[expect(clippy::expect_used)]

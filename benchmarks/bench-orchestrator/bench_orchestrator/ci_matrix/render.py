@@ -4,6 +4,7 @@
 """Render declarative benchmark coverage as GitHub Actions matrices."""
 
 from collections.abc import Collection, Mapping, Sequence
+from shlex import join
 
 from ..config import SCAN_COMBINATIONS, Benchmark, BenchmarkTarget, Engine, Format, Integration, ScanEngine, SizeFormat
 from .model import BenchmarkCase, Catalog, Coverage, ScanCoverage, Storage
@@ -120,6 +121,8 @@ def _matrix_entry(
         entry["scale_factor"] = str(benchmark.scale_factor)
     if benchmark.iterations is not None:
         entry["iterations"] = str(benchmark.iterations)
+    if benchmark.options:
+        entry["options"] = join([arg for option in benchmark.options for arg in ("--opt", option)])
     if benchmark.local_dir is not None:
         entry["local_dir"] = benchmark.local_dir
     if benchmark.remote_key is not None:
