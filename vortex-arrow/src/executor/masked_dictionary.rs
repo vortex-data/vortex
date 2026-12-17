@@ -16,6 +16,7 @@ use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
@@ -26,6 +27,7 @@ use crate::ArrowExportOptions;
 use crate::ArrowSession;
 use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
+use crate::dtype::ptype_from_arrow;
 
 /// Registers the [`Masked`] exporter for dictionary targets.
 pub(super) fn register_masked_dictionary_exporter(session: &ArrowSession) {
@@ -50,6 +52,12 @@ fn export_masked_constant(
     let Some(constant) = masked.child().as_opt::<Constant>() else {
         return Ok(ArrowExport::Unsupported(array));
     };
+    let DataType::Dictionary(key_type, _) = data_type else {
+        return Ok(ArrowExport::Unsupported(array));
+    };
+    if !key_type.is_integer() {
+        return Ok(ArrowExport::Unsupported(array));
+    }
     let len = array.len();
     let scalar = constant.scalar().clone().into_nullable();
     let field = Field::new("", data_type.clone(), true);
@@ -65,7 +73,9 @@ fn export_masked_constant(
         }
         Validity::AllValid | Validity::NonNullable => ConstantArray::new(scalar, len).into_array(),
         Validity::Array(validity) => {
-            let codes = PrimitiveArray::new(Buffer::<u8>::zeroed(len), Validity::Array(validity));
+            let codes = match_each_integer_ptype!(ptype_from_arrow(key_type)?, |P| {
+                PrimitiveArray::new(Buffer::<P>::zeroed(len), Validity::Array(validity))
+            });
             let values = ConstantArray::new(scalar, 1);
             DictArray::try_new(codes.into_array(), values.into_array())?.into_array()
         }
