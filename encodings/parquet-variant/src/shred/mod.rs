@@ -31,6 +31,7 @@ pub(crate) use metadata::has_nested_variant;
 pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
 pub(crate) use metadata::visit_different_dictionaries;
+pub(crate) use object::try_promote_shadowed_fields;
 use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;

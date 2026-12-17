@@ -45,6 +45,7 @@ use super::shred;
 use crate::InferredShredding;
 use crate::ParquetVariant;
 use crate::ParquetVariantArraySlotsExt;
+use crate::unify_variant_shredding;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -650,19 +651,48 @@ fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> 
 }
 
 #[test]
-fn unifies_shadowed_fields_with_missing_typed_field_ids() -> VortexResult<()> {
+fn unification_fills_missing_leaves_without_masking_siblings() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"one","b":"keep"}"#,
+        r#"{"a":"two","b":"also keep","extra":{"n":1}}"#,
+        r#"{"b":"three"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8()), ("b", utf8())]))?;
+    let second = shred_into(raw.slice(1..3)?, object(&[("b", utf8())]))?;
+    let chunks = ChunkedArray::from_iter([first, second]).into_array();
+    let unified = unify_variant_shredding(chunks, &mut ctx)?;
+    let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(typed.all_valid(&mut ctx)?);
+    let logical = unified.execute::<VariantArray>(&mut ctx)?.into_array();
+    assert_arrays_eq!(
+        typed_field(&logical, "a")?,
+        VarBinViewArray::from_iter_nullable_str([Some("one"), Some("two"), None]),
+        &mut ctx
+    );
+    assert_arrays_eq!(logical, raw, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::compatible(r#""second""#)]
+#[case::incompatible("42")]
+#[case::variant_null("null")]
+fn unifies_shadowed_fields_with_missing_typed_field_ids(#[case] a: &str) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let second_row = format!(r#"{{"a":{a},"b":"typed"}}"#);
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
         r#"{"a":"first"}"#,
-        r#"{"a":"second","b":"typed"}"#,
+        &second_row,
     ]));
     let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
     let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8())]))?;
     let second = shred(raw.slice(1..2)?, &object(&[("b", utf8())]), &mut ctx)?;
-    // The residual dictionary only knows a. Unioning the two schemas shadows
-    // a and forces b back into that same dictionary during unification.
+    // If a cannot fill the string leaf, merging b back into the residual
+    // must extend the dictionary, which only knows a.
     let residual_json: ArrowArrayRef =
-        Arc::new(StringArray::from_iter_values([r#"{"a":"second"}"#]));
+        Arc::new(StringArray::from_iter_values([format!(r#"{{"a":{a}}}"#)]));
     let residual =
         ParquetVariant::from_arrow_variant(&json_to_variant(&residual_json)?, &SESSION.arrow())?;
     let residual = residual.as_::<ParquetVariant>();
