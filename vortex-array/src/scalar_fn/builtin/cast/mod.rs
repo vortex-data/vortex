@@ -34,6 +34,7 @@ use crate::arrays::Null;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::VarBinView;
+use crate::arrays::Variant;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -347,9 +348,7 @@ fn cast_canonical(
             )
         }
         CanonicalView::Extension(a) => <Extension as CastReduce>::cast(a, dtype),
-        CanonicalView::Variant(_) => {
-            vortex_bail!("Variant arrays don't support casting")
-        }
+        CanonicalView::Variant(a) => <Variant as CastReduce>::cast(a, dtype),
     }
 }
 
