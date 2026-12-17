@@ -3,10 +3,9 @@
 
 //! Measures the storage size of arrays in uncompressed form.
 //!
-//! The aggregate counts payload and validity storage. Encodings with sufficient metadata can
-//! report the size without decoding the array.
+//! A null struct hides its fields but still reserves space for them. [`UncompressedSizeInBytes`]
+//! counts those slots and measures each array's own validity separately.
 
-mod bool;
 mod extension;
 mod fixed_size_list;
 mod list_view;
@@ -17,7 +16,6 @@ mod varbinview;
 
 use std::mem::size_of;
 
-use bool::bool_uncompressed_size_in_bytes;
 use extension::extension_uncompressed_size_in_bytes;
 use fixed_size_list::fixed_size_list_uncompressed_size_in_bytes;
 use list_view::list_view_uncompressed_size_in_bytes;
@@ -41,10 +39,7 @@ use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListView;
-use vortex_array::arrays::decimal::DecimalArrayExt;
-use vortex_array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use vortex_array::arrays::map::MapArraySlotsExt;
-use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability::NonNullable;
@@ -60,7 +55,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
-/// Return the uncompressed size of an array in bytes.
+/// Returns the uncompressed size of an array in bytes.
 ///
 /// See [`UncompressedSizeInBytes`] for details. The result is cached as a statistic on `array` and
 /// on any children measured.
@@ -77,17 +72,6 @@ fn uncompressed_size_in_bytes_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> V
             .map_err(|e| e.with_context("Failed to convert uncompressed size stat to u64"));
     }
 
-    // Non-nullable primitives have no validity bitmap to measure. Decoding them just to count
-    // bytes could run a failing cast on a value hidden by a null struct.
-    if let DType::Primitive(ptype, NonNullable) = array.dtype() {
-        let size = checked_len_mul(array.len(), ptype.byte_width(), "primitive")?;
-        array
-            .statistics()
-            .set(Stat::UncompressedSizeInBytes, Precision::Exact(size.into()));
-        return Ok(size);
-    }
-
-    // The accumulator caches the size on `array` through the stat slot.
     let mut acc =
         Accumulator::try_new(UncompressedSizeInBytes, EmptyOptions, array.dtype().clone())?;
     acc.accumulate(array, ctx)?;
@@ -101,15 +85,9 @@ fn uncompressed_size_in_bytes_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> V
 
 /// The number of bytes the array's rows use in their canonical representation.
 ///
-/// Applies to all types and returns a non-null `u64`. Encoding kernels can return this aggregate
-/// directly from metadata to avoid decoding arrays whose uncompressed size is known.
-///
-/// Only the bytes rows reference are counted, as if the array were rebuilt from its rows: a view or
-/// list array sliced from, or sharing, a larger buffer is charged for the part it uses, and values
-/// referenced by several rows are counted once per row. This costs a pass over view and list
-/// arrays.
-///
-/// This is generally useful for various execution engines to pick better join orderings.
+/// The result is a non-null `u64` for each [supported dtype](Self::supports_dtype). Fixed-width
+/// values occupy space even when null. Lists and views count only the data that their rows
+/// reference, so several rows that share a value count its bytes once per reference.
 #[derive(Clone, Debug)]
 pub struct UncompressedSizeInBytes;
 
@@ -195,25 +173,40 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
         false
     }
 
-    /// The size of the stored batch, which holds a value in every row, absent, undefined or not:
-    /// definedness changes which rows the logical column holds, not the bytes the batch holds.
+    fn try_accumulate(
+        &self,
+        args: AggregateArgs<'_, Self::Options>,
+        partial: &mut Self::Partial,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        // Decoding a field just to count its slots can run a failing cast under a null struct.
+        let Some(size) = fixed_width_size(batch, ctx)? else {
+            return Ok(false);
+        };
+
+        *partial = self.merge_partials(args, *partial, size)?;
+
+        Ok(true)
+    }
+
+    // Definedness changes which rows a reader sees, not how many slots the batch stores.
     fn try_accumulate_defined(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &DefinedBatch<'_>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         let size = uncompressed_size_in_bytes_u64(batch.stored(), ctx)?;
-        *partial = partial
-            .checked_add(size)
-            .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))?;
+        *partial = self.merge_partials(args, *partial, size)?;
+
         Ok(true)
     }
 
     fn accumulate(
         &self,
-        _args: AggregateArgs<'_, Self::Options>,
+        args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
@@ -224,9 +217,8 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
                 constant_uncompressed_size_in_bytes(constant.as_view(), ctx)?
             }
         };
-        *partial = partial
-            .checked_add(size)
-            .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))?;
+        *partial = self.merge_partials(args, *partial, size)?;
+
         Ok(())
     }
 
@@ -247,45 +239,65 @@ impl AggregateFnVTable for UncompressedSizeInBytes {
     }
 }
 
-/// Measure a canonical array.
+/// Measures a canonical array without decoding its children unless their sizes require it.
 pub(crate) fn canonical_uncompressed_size_in_bytes(
     canonical: &Canonical,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
-    match canonical {
-        Canonical::Null(array) => Ok(null_uncompressed_size_in_bytes(array)),
-        Canonical::Bool(array) => bool_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Primitive(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.ptype().byte_width(),
-            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
-            "primitive",
-        ),
-        Canonical::Decimal(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.decimal_dtype().canonical_values_type().byte_width(),
-            array.as_ref().validity()?.execute_mask(array.len(), ctx)?,
-            "decimal",
-        ),
-        Canonical::VarBinView(array) => varbinview_uncompressed_size_in_bytes(array, ctx),
-        Canonical::List(array) => list_view_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Map(array) => list_view_uncompressed_size_in_bytes(
-            &array.entries().as_::<ListView>().into_owned(),
-            ctx,
-        ),
-        Canonical::FixedSizeList(array) => fixed_size_list_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Struct(array) => struct_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Union(array) => union_uncompressed_size_in_bytes(array, ctx),
-        Canonical::Extension(array) => extension_uncompressed_size_in_bytes(array, ctx),
-        Canonical::FixedSizeBinary(array) => fixed_width_uncompressed_size_in_bytes(
-            array.len(),
-            array.byte_width() as usize,
-            array.validity()?.execute_mask(array.len(), ctx)?,
-            "fixed-size binary",
-        ),
+    let leaf: &ArrayRef = match canonical {
+        Canonical::Bool(array) => array.as_ref(),
+        Canonical::Primitive(array) => array.as_ref(),
+        Canonical::Decimal(array) => array.as_ref(),
+        Canonical::FixedSizeBinary(array) => array.as_ref(),
+        Canonical::Null(array) => return Ok(null_uncompressed_size_in_bytes(array)),
+        Canonical::VarBinView(array) => return varbinview_uncompressed_size_in_bytes(array, ctx),
+        Canonical::List(array) => return list_view_uncompressed_size_in_bytes(array, ctx),
+        Canonical::Map(array) => {
+            let entries = array.entries().as_::<ListView>().into_owned();
+            return list_view_uncompressed_size_in_bytes(&entries, ctx);
+        }
+        Canonical::FixedSizeList(array) => {
+            return fixed_size_list_uncompressed_size_in_bytes(array, ctx);
+        }
+        Canonical::Struct(array) => return struct_uncompressed_size_in_bytes(array, ctx),
+        Canonical::Union(array) => return union_uncompressed_size_in_bytes(array, ctx),
+        Canonical::Extension(array) => return extension_uncompressed_size_in_bytes(array, ctx),
         Canonical::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
         }
+    };
+
+    Ok(fixed_width_size(leaf, ctx)?
+        .vortex_expect("only fixed-width leaves remain after matching the canonical encoding"))
+}
+
+/// Measures fixed-width leaves from their dtype, length, and validity.
+fn fixed_width_size(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<u64>> {
+    let Some(value_size) = fixed_width_value_size(array.dtype(), array.len())? else {
+        return Ok(None);
+    };
+
+    if !array.dtype().is_nullable() {
+        return Ok(Some(value_size));
+    }
+
+    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
+
+    add_validity_size(value_size, validity).map(Some)
+}
+
+/// Returns the payload size in bytes for fixed-width leaves, excluding validity.
+///
+/// [`DType::element_size`] counts a boolean as a byte, but boolean arrays pack eight per byte.
+/// Nested arrays need separate measurements for their children's validity bitmaps.
+fn fixed_width_value_size(dtype: &DType, len: usize) -> VortexResult<Option<u64>> {
+    match dtype {
+        DType::Bool(_) => packed_bit_buffer_size_in_bytes(len).map(Some),
+        DType::Primitive(..) | DType::Decimal(..) | DType::FixedSizeBinary(..) => dtype
+            .element_size()
+            .map(|width| checked_len_mul(len, width, "fixed-width value"))
+            .transpose(),
+        _ => Ok(None),
     }
 }
 
@@ -293,20 +305,12 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
     array: ArrayView<'_, Constant>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<u64> {
+    if let Some(size) = fixed_width_size(array.array(), ctx)? {
+        return Ok(size);
+    }
+
     let value_size = match array.dtype() {
-        DType::FixedSizeBinary(width, _) => {
-            checked_len_mul(array.len(), *width as usize, "fixed-size binary")?
-        }
         DType::Null => return Ok(0),
-        DType::Bool(_) => packed_bit_buffer_size_in_bytes(array.len())?,
-        DType::Primitive(ptype, _) => {
-            checked_len_mul(array.len(), ptype.byte_width(), "primitive")?
-        }
-        DType::Decimal(decimal_type, _) => checked_len_mul(
-            array.len(),
-            decimal_type.canonical_values_type().byte_width(),
-            "decimal",
-        )?,
         DType::Utf8(_) => constant_varbinview_value_size(
             array.len(),
             array.scalar().as_utf8().value().map(|value| value.len()),
@@ -315,17 +319,12 @@ pub(crate) fn constant_uncompressed_size_in_bytes(
             array.len(),
             array.scalar().as_binary().value().map(|value| value.len()),
         )?,
-        DType::List(..)
-        | DType::Map(..)
-        | DType::FixedSizeList(..)
-        | DType::Struct(..)
-        | DType::Union(..)
-        | DType::Extension(_) => {
-            let canonical = array.array().clone().execute::<Canonical>(ctx)?;
-            return canonical_uncompressed_size_in_bytes(&canonical, ctx);
-        }
         DType::Variant(_) => {
             vortex_bail!("UncompressedSizeInBytes is not supported for Variant arrays")
+        }
+        _ => {
+            let canonical = array.array().clone().execute::<Canonical>(ctx)?;
+            return canonical_uncompressed_size_in_bytes(&canonical, ctx);
         }
     };
 
@@ -349,15 +348,6 @@ fn constant_varbinview_value_size(len: usize, scalar_len: Option<usize>) -> Vort
     views_size
         .checked_add(data_size)
         .ok_or_else(|| vortex_err!("uncompressed size in bytes overflowed u64"))
-}
-
-fn fixed_width_uncompressed_size_in_bytes(
-    len: usize,
-    byte_width: usize,
-    validity: Mask,
-    name: &str,
-) -> VortexResult<u64> {
-    add_validity_size(checked_len_mul(len, byte_width, name)?, validity)
 }
 
 fn add_validity_size(value_size: u64, validity: Mask) -> VortexResult<u64> {
@@ -422,6 +412,7 @@ mod tests {
     use vortex_array::arrays::listview::ListViewRebuildMode;
     use vortex_array::arrays::varbinview::BinaryView;
     use vortex_array::builders::builder_with_capacity_in;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldNames;
@@ -679,6 +670,24 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_views_skip_nulls_in_gaps() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_option_iter([Some(1u8), None, Some(3)]);
+        let array = ListViewArray::try_new(
+            elements.into_array(),
+            buffer![0u32, 0, 2].into_array(),
+            buffer![1u32, 1, 1].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+
+        // The three views reference [1, 1, 3], so the elements need no validity bitmap.
+        assert_eq!(aggregate(&array.into_array())?, 3 * 16 + 3);
+
+        Ok(())
+    }
+
+    #[test]
     fn varbinview_counts_referenced_bytes_only() -> VortexResult<()> {
         let sliced = views_into_shared_page(100..200)?;
 
@@ -779,6 +788,25 @@ mod tests {
             materialized_uncompressed_size_in_bytes(&array)
         );
         assert_eq!(aggregate(&array)?, 17);
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_field_counts_hidden_slots_without_casting_them() -> VortexResult<()> {
+        let field = PrimitiveArray::from_option_iter([Some(7i32), Some(-1), None])
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::Nullable))?;
+        let array = StructArray::try_new(
+            ["value"].into(),
+            [field],
+            3,
+            Validity::from_iter([true, false, true]),
+        )?;
+
+        // The null struct hides -1. The field still needs three u8 slots, and the field and
+        // struct each need one byte of validity.
+        assert_eq!(aggregate(&array.into_array())?, 5);
+
         Ok(())
     }
 

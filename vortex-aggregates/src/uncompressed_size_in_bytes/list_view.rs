@@ -7,14 +7,13 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
-use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
-use super::checked_len_mul;
+use super::fixed_width_value_size;
 use super::packed_bit_buffer_size_in_bytes;
 use super::uncompressed_size_in_bytes_u64;
 use super::validity_uncompressed_size_in_bytes;
@@ -51,20 +50,18 @@ pub(super) fn list_view_uncompressed_size_in_bytes(
     Ok(size)
 }
 
-/// The elements the valid lists use, in the range `[start, end)` of the elements array, and how
-/// many times they are used in total.
+/// The number of element references and the range they cover if the views are contiguous.
 struct ReferencedElements {
     start: usize,
     end: usize,
     count: usize,
+    contiguous: bool,
 }
 
-/// The size of the elements the valid lists use, each counted as many times as a list uses it,
-/// found by scanning the offsets and sizes rather than rebuilding the array.
+/// Counts each element once per valid list that references it.
 ///
-/// Lists that together tile one contiguous run of elements, as the lists of any array built from
-/// Arrow offsets do, are measured as a slice of that run. Otherwise fixed-width elements are sized
-/// by count, and only overlapping or gapped lists of variable-width elements are rebuilt.
+/// Consecutive views can share one slice. For other views, only variable-width and nested
+/// elements need a rebuild to measure their payload.
 fn referenced_elements_size(
     array: &ListViewArray,
     validity: &Mask,
@@ -82,28 +79,21 @@ fn referenced_elements_size(
     };
 
     let elements = array.elements();
-    if referenced.count == referenced.end - referenced.start {
+    if referenced.contiguous {
         let used = elements.slice(referenced.start..referenced.end)?;
         return uncompressed_size_in_bytes_u64(&used, ctx);
     }
 
-    let values_size = match elements.dtype() {
-        DType::Bool(_) => packed_bit_buffer_size_in_bytes(referenced.count)?,
-        DType::Primitive(ptype, _) => {
-            checked_len_mul(referenced.count, ptype.byte_width(), "primitive")?
-        }
-        DType::Decimal(decimal, _) => checked_len_mul(
-            referenced.count,
-            decimal.canonical_values_type().byte_width(),
-            "decimal",
-        )?,
-        _ => {
-            let rebuilt = array.rebuild(ListViewRebuildMode::MakeExact, ctx)?;
-            return uncompressed_size_in_bytes_u64(rebuilt.elements(), ctx);
-        }
+    let Some(values_size) = fixed_width_value_size(elements.dtype(), referenced.count)? else {
+        let rebuilt = array.rebuild(ListViewRebuildMode::MakeExactWithEmptyNulls, ctx)?;
+        return uncompressed_size_in_bytes_u64(rebuilt.elements(), ctx);
     };
 
-    // The validity of the used elements, as a rebuild would carry it.
+    if !elements.dtype().is_nullable() {
+        return Ok(values_size);
+    }
+
+    // A gap can hide nulls, and overlapping views can count the same null more than once.
     let element_validity = elements.validity()?.execute_mask(elements.len(), ctx)?;
     let nulls = match &element_validity {
         Mask::AllTrue(_) => 0,
@@ -157,14 +147,19 @@ fn referenced_elements<O: IntegerPType, S: IntegerPType>(
 ) -> Option<ReferencedElements> {
     let mut referenced: Option<ReferencedElements> = None;
     for_each_valid_list(offsets, sizes, validity, |start, size| {
-        let end = start + size;
+        if size == 0 {
+            return;
+        }
+
         let referenced = referenced.get_or_insert(ReferencedElements {
             start,
-            end,
+            end: start,
             count: 0,
+            contiguous: true,
         });
-        referenced.start = referenced.start.min(start);
-        referenced.end = referenced.end.max(end);
+        // An overlap can cancel a gap in the total count without covering the same elements.
+        referenced.contiguous &= start == referenced.end;
+        referenced.end = start + size;
         referenced.count += size;
     });
     referenced
