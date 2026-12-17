@@ -9,73 +9,78 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
-use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedSourceExt;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
-use vortex_mask::AllOr;
+use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
 use crate::Sequence;
 use crate::eval;
 use crate::eval::SequenceValue;
 
+#[cold]
+fn out_of_bounds_error(raw_index: u64, ptype: PType, len: usize) -> VortexError {
+    let bytes = raw_index.to_le_bytes();
+    let index: i128 = match ptype {
+        PType::I8 => i8::from_le_bytes([bytes[0]]).into(),
+        PType::I16 => i16::from_le_bytes([bytes[0], bytes[1]]).into(),
+        PType::I32 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).into(),
+        PType::I64 => i64::from_le_bytes(bytes).into(),
+        _ => raw_index.into(),
+    };
+    vortex_err!("index {index} out of bounds from 0 to {len}")
+}
+
 /// Evaluates the sequence at every index.
 ///
 /// `T` and `O` are unsigned to keep 4x4 instantiations, because wrapping arithmetic produces the
 /// same bits in either signedness.
-fn take_inner<T: UnsignedPType, O: SequenceValue + UnsignedPType>(
+fn take_inner<T: UnsignedPType + Into<u64>, O: SequenceValue + UnsignedPType>(
     array: ArrayView<'_, Sequence>,
     indices: &[T],
-    indices_mask: Mask,
+    indices_ptype: PType,
+    valid_bits: Option<&BitBuffer>,
     result_nullability: Nullability,
     allocator: BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     let (base, multiplier) = array.wrapping_parts::<O>()?;
     let ptype = array.dtype().as_ptype();
     let len = array.len();
+    // Reinterpreted negative signed indices have their sign bit set, so capping the unsigned
+    // upper bound at `I::MAX + 1` rejects them even when `len > I::MAX`. Comparing in `u64`
+    // also avoids truncating `u64` indices on 32-bit targets.
+    let limit = if indices_ptype.is_signed_int() {
+        (len as u64).min(indices_ptype.max_value_as_u64() + 1)
+    } else {
+        len as u64
+    };
     let value_at = |index: T| {
-        let index: usize = index.as_();
-        (index < len).then(|| eval::wrapping_value(base, multiplier, index))
+        (index.into() < limit).then(|| eval::wrapping_value(base, multiplier, index.as_()))
     };
 
     let mut buffer = BufferMut::<O>::with_capacity_in(indices.len(), allocator);
     let out = &mut buffer.spare_capacity_mut()[..indices.len()];
-    let validity = match indices_mask.bit_buffer() {
-        AllOr::All => {
-            if let Err(position) = indices.try_map_into(out, value_at) {
-                vortex_bail!(
-                    "index {} out of bounds from {} to {}",
-                    indices[position].as_(),
-                    0,
-                    len
-                );
-            }
+    let validity = match valid_bits {
+        None => {
+            indices
+                .try_map_into(out, value_at)
+                .map_err(|pos| out_of_bounds_error(indices[pos].into(), indices_ptype, len))?;
             Validity::from(result_nullability)
         }
-        AllOr::None => {
-            return Ok(ConstantArray::new(
-                Scalar::null(DType::Primitive(ptype, Nullability::Nullable)),
-                indices.len(),
-            )
-            .into_array());
-        }
-        AllOr::Some(bits) => {
-            if let Err(position) = indices.try_map_masked_into(bits, out, value_at) {
-                vortex_bail!(
-                    "index {} out of bounds from {} to {}",
-                    indices[position].as_(),
-                    0,
-                    len
-                );
-            }
+        Some(bits) => {
+            indices
+                .try_map_masked_into(bits, out, value_at)
+                .map_err(|pos| out_of_bounds_error(indices[pos].into(), indices_ptype, len))?;
             Validity::from(bits.clone())
         }
     };
@@ -90,17 +95,19 @@ fn take_inner<T: UnsignedPType, O: SequenceValue + UnsignedPType>(
 fn take_sequence(
     array: ArrayView<'_, Sequence>,
     indices: &PrimitiveArray,
-    indices_mask: Mask,
+    valid_bits: Option<&BitBuffer>,
     result_nullability: Nullability,
     allocator: BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
-    let indices = indices.reinterpret_cast(indices.ptype().to_unsigned());
+    let indices_ptype = indices.ptype();
+    let indices = indices.reinterpret_cast(indices_ptype.to_unsigned());
     match_each_unsigned_integer_ptype!(indices.ptype(), |T| {
         match_each_unsigned_integer_ptype!(array.dtype().as_ptype().to_unsigned(), |O| {
             take_inner::<T, O>(
                 array,
                 indices.as_slice::<T>(),
-                indices_mask,
+                indices_ptype,
+                valid_bits,
                 result_nullability,
                 allocator,
             )
@@ -115,13 +122,24 @@ impl TakeExecute for Sequence {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        let valid_bits = match &mask {
+            Mask::AllTrue(_) => None,
+            Mask::AllFalse(_) => {
+                return Ok(Some(
+                    ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                        .into_array(),
+                ));
+            }
+            Mask::Values(values) => Some(values.bit_buffer()),
+        };
+
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
         let result_nullability = array.dtype().nullability() | indices.dtype().nullability();
 
         take_sequence(
             array,
             &indices,
-            mask,
+            valid_bits,
             result_nullability,
             ctx.allocator().clone(),
         )
@@ -264,7 +282,51 @@ mod test {
             .execute::<Canonical>(&mut SESSION.create_execution_ctx())
             .err()
             .vortex_expect("negative index must fail");
-        assert!(error.to_string().contains("out of bounds"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("index -1 out of bounds from 0 to 10"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_negative_i8_index_long_sequence_out_of_bounds() -> VortexResult<()> {
+        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 300)?;
+        let indices = PrimitiveArray::from_iter([0i8, -1i8]);
+        let error = array
+            .take(indices.into_array())?
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+            .err()
+            .vortex_expect("negative i8 index must fail even when array len exceeds i8::MAX");
+        assert!(
+            error
+                .to_string()
+                .contains("index -1 out of bounds from 0 to 300"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_nullable_valid_lane_out_of_bounds() -> VortexResult<()> {
+        let array = Sequence::try_new_typed(0i32, 1i32, Nullability::NonNullable, 10)?;
+        let indices = PrimitiveArray::new(
+            buffer![0i32, 20, 15],
+            Validity::from_iter([true, false, true]),
+        );
+        let error = array
+            .take(indices.into_array())?
+            .execute::<Canonical>(&mut SESSION.create_execution_ctx())
+            .err()
+            .vortex_expect("out-of-bounds index at valid lane must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("index 15 out of bounds from 0 to 10"),
+            "{error}"
+        );
         Ok(())
     }
 
