@@ -25,12 +25,7 @@ pub trait ArrayExprExt: Sized {
 
 impl ArrayExprExt for ArrayRef {
     fn apply_bound(self, expr: &BoundExpression) -> VortexResult<ArrayRef> {
-        let BoundExpression::Scalar {
-            scalar_fn,
-            children,
-            ..
-        } = expr
-        else {
+        let Some(scalar_fn) = expr.as_scalar() else {
             return Ok(self);
         };
 
@@ -39,7 +34,8 @@ impl ArrayExprExt for ArrayRef {
         }
 
         let len = self.len();
-        let children = children
+        let children = expr
+            .children()
             .iter()
             .map(|child| self.clone().apply_bound(child))
             .collect::<VortexResult<SmallVec<[ArrayRef; 4]>>>()?;
