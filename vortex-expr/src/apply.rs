@@ -61,6 +61,13 @@ impl ArrayExprExt for ArrayRef {
             return Ok(ConstantArray::new(scalar.clone(), self.len()).into_array());
         }
 
+        let scalar_fn = expr
+            .as_scalar()
+            .vortex_expect("leaves and literals were handled above, so this is a scalar node");
+        scalar_fn
+            .signature()
+            .validate_literals(expr.children(), Expression::is::<Literal>)?;
+
         // Otherwise, collect the child arrays.
         let len = self.len();
         let children = expr
@@ -70,9 +77,6 @@ impl ArrayExprExt for ArrayRef {
             .collect::<VortexResult<SmallVec<[ArrayRef; 4]>>>()?;
 
         // And wrap the scalar function up in an array.
-        let scalar_fn = expr
-            .as_scalar()
-            .vortex_expect("leaves and literals were handled above, so this is a scalar node");
         Ok(ScalarFnArray::try_new_with_len(scalar_fn.clone(), children, len)?.into_array())
     }
 }

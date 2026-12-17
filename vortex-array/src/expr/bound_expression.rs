@@ -295,6 +295,10 @@ impl BoundExpression {
         let scalar_fn = scalar_fn.bind_options(&arg_dtypes)?;
         let dtype = scalar_fn.return_dtype(&arg_dtypes)?;
 
+        scalar_fn
+            .signature()
+            .validate_literals(&children, Self::is::<Literal>)?;
+
         Ok(Self::Scalar {
             dtype,
             scalar_fn,
