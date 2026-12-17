@@ -528,3 +528,44 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
     );
     assert_variant_rows(&file, &input).await
 }
+
+#[tokio::test]
+async fn inference_samples_across_each_chunk_and_keeps_unsampled_residuals() -> VortexResult<()> {
+    let session = file_session()?;
+    let first = variants(
+        &session,
+        &[
+            r#"{"a":"one"}"#,
+            r#"{"a":"two","rare":"present"}"#,
+            r#"{"b":"three"}"#,
+            r#"{"b":"four"}"#,
+        ],
+    )?;
+    let last = variants(&session, &[r#"{"c":"five"}"#])?;
+    let input = ChunkedArray::from_iter([first, last]).into_array();
+    let policy = InferredShredding::default()
+        .with_max_sampled_rows(2)
+        .with_resample_interval(1);
+    let builder = WriteStrategyBuilder::from_session(&session).with_variant_shredding(policy);
+    let file = write_file(&session, &input, builder).await?;
+    let runs = file.footer().layout().children()?;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(shredded_fields(&file, &runs[0]).await?, ["a", "b"]);
+    assert_eq!(shredded_fields(&file, &runs[1]).await?, ["c"]);
+    for name in ["a", "b", "c", "rare", "absent"] {
+        let expr = variant_get(
+            root(),
+            VariantPath::field(name),
+            Some(DType::Utf8(Nullability::Nullable)),
+        );
+        let actual = file
+            .scan()?
+            .with_projection(expr.bind(file.dtype())?)
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        let expected = input.clone().apply(&expr)?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+    }
+    assert_variant_rows(&file, &input).await
+}

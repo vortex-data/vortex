@@ -107,17 +107,21 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 
 #[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
-    // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
-    let policy = InferredShredding::default().with_max_sampled_rows(1);
+    // Rows 0 and 2 see both `commit.rev` and `mixed` as strings. A prefix misses both.
+    let policy = InferredShredding::default().with_max_sampled_rows(2);
     let mut ctx = SESSION.create_execution_ctx();
-    let canonical = variants()?.execute::<VariantArray>(&mut ctx)?.into_array();
-    assert_eq!(
-        policy.infer_schema(&canonical, &mut ctx)?,
-        Some(object(&[
-            ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
-            ("kind", utf8()),
-        ]))
-    );
+    let raw = variants()?;
+    let canonical = raw.clone().execute::<VariantArray>(&mut ctx)?.into_array();
+    for input in [raw, canonical] {
+        assert_eq!(
+            policy.infer_schema(&input, &mut ctx)?,
+            Some(object(&[
+                ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
+                ("kind", utf8()),
+                ("mixed", utf8()),
+            ]))
+        );
+    }
     Ok(())
 }
 
