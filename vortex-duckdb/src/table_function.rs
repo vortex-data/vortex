@@ -9,8 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(target_os = "linux")]
-use custom_labels::CURRENT_LABELSET;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
@@ -246,6 +244,26 @@ pub struct LocalState {
     pub finished: bool,
 }
 
+// we need to call free() on the same thread that created labels
+#[cfg(target_os = "linux")]
+struct CustomLabelsDrop;
+#[cfg(target_os = "linux")]
+impl Drop for CustomLabelsDrop {
+    fn drop(&mut self) {
+        unsafe {
+            use custom_labels::sys;
+            let old = sys::replace(std::ptr::null_mut());
+            if !old.is_null() {
+                sys::free(old);
+            }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+thread_local! {
+    static DROP: CustomLabelsDrop = const { CustomLabelsDrop };
+}
+
 #[derive(Clone)]
 pub(crate) enum ColumnAggregate {
     Real {
@@ -412,6 +430,7 @@ fn build_partials(
 pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
     #[cfg(target_os = "linux")]
     {
+        DROP.with(|_| {});
         unsafe {
             use custom_labels::sys;
             if sys::current().is_null() {
@@ -419,11 +438,8 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
                 sys::replace(ls);
             };
         }
-
-        let global_labels = get_global_labels();
-
-        for (key, value) in global_labels {
-            CURRENT_LABELSET.set(key, value);
+        for (key, value) in get_global_labels() {
+            custom_labels::CURRENT_LABELSET.set(key, value);
         }
     }
 

@@ -1,5 +1,4 @@
 #!/bin/sh
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 #
@@ -8,7 +7,6 @@
 # "any_missing".
 #
 # Required env vars: PUBLIC_BASE_URL, GITHUB_OUTPUT
-
 set -eu
 
 version=$(grep -oP 'DEFAULT_DUCKDB_VERSION:\s*&str\s*=\s*"\K[^"]+' \
