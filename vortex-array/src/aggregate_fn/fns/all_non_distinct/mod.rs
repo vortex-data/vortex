@@ -95,7 +95,7 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     let Some(shared_validity) = shared_validity_mask(a, b, ctx)? else {
         return Ok(false);
     };
-    if shared_validity.true_count() == 0 {
+    if shared_validity.true_count() == 0 || a.dtype().has_one_or_fewer_non_null_values() {
         return Ok(true);
     }
 

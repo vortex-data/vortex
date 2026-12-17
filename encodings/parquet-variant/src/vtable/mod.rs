@@ -609,6 +609,7 @@ mod tests {
             "vortex.min",
             "vortex.nan_count",
             "vortex.null_count",
+            "vortex.variant_keys",
         ] {
             editions.declare_inclusion(EditionInclusion::new(
                 ComponentKind::Aggregate,

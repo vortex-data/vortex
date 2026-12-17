@@ -53,6 +53,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_binned::Binned;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
@@ -97,8 +98,10 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
+use crate::schemes::float::BinnedFloatScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
@@ -1069,5 +1072,38 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
         .flatten()
         .all(ArrayRef::is_canonical);
     assert_eq!(children_canonical, keep);
+    Ok(())
+}
+
+#[test]
+fn binned_numeric_selection() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = CascadingCompressor::new(vec![&BinnedIntScheme, &BinnedFloatScheme]);
+    let short = PrimitiveArray::from_iter(0..1024u32).into_array();
+    assert!(compressor.compress(&short, &mut ctx)?.is::<Primitive>());
+
+    let mut rng = StdRng::seed_from_u64(191);
+    let mut values = (0..65_536)
+        .map(|_| {
+            if rng.random_range(0..8) == 0 {
+                rng.random_range(1..1_000_000i32)
+            } else {
+                0
+            }
+        })
+        .collect::<Vec<_>>();
+    let floats = PrimitiveArray::from_iter(values.iter().map(|&v| f64::from(v) * 0.5)).into_array();
+    let positive = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+    // A negative outside the estimator's stride still rules out Pow2.
+    values[31] = -1;
+    let signed = PrimitiveArray::from_iter(values).into_array();
+    for (input, pow2) in [(positive, true), (signed, false), (floats, false)] {
+        let encoded = compressor.compress(&input, &mut ctx)?;
+        let binned = encoded
+            .as_opt::<Binned>()
+            .expect("skewed column should use Binned");
+        assert_eq!(binned.data().is_pow2_table(), pow2);
+        assert_arrays_eq!(encoded, input, &mut ctx);
+    }
     Ok(())
 }
