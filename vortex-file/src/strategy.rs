@@ -34,6 +34,7 @@ use vortex_layout::layouts::repartition::RepartitionWriterOptions;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -148,6 +149,7 @@ impl WriteStrategyBuilder {
     /// Create a new builder that compresses with the schemes registered on `session`. It can be
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
     pub fn from_session(session: &VortexSession) -> Self {
+        let layouts = session.enabled_component_ids(ComponentKind::Layout);
         Self {
             variant_shredding: None,
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
@@ -160,18 +162,22 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
-            file_stats_zone_maps: false,
-            use_list_layout: session
-                .enabled_component_ids(ComponentKind::Layout)
-                .contains(&List.id()),
+            file_stats_zone_maps: layouts.contains(&zoned_v2_id()),
+            use_list_layout: layouts.contains(&List.id()),
         }
     }
 
     /// Store file statistics alongside each column's pruning zones, in one
     /// summary row per column or per `u32::MAX` rows for longer columns.
-    /// This requires an edition that permits `vortex.zoned.v2`.
+    /// Enabled by default for editions that permit `vortex.zoned.v2`.
     pub fn with_file_stats_zone_maps(mut self) -> Self {
         self.file_stats_zone_maps = true;
+        self
+    }
+
+    /// Omit whole-column zones while retaining the ordinary pruning zones.
+    pub fn without_file_stats_zone_maps(mut self) -> Self {
+        self.file_stats_zone_maps = false;
         self
     }
 

@@ -96,6 +96,11 @@ impl FileStatsSelection {
             && self.fields.iter().all(|(_, stats)| stats.is_empty())
     }
 
+    /// Returns `true` if neither the default selection nor any field override was customized.
+    pub fn is_default(&self) -> bool {
+        self.default.is_none() && self.fields.is_empty()
+    }
+
     fn aggregate_fns(&self) -> impl Iterator<Item = &AggregateFnRef> {
         self.default
             .iter()
