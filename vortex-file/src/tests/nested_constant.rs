@@ -122,10 +122,14 @@ async fn wide_mismatched_lists_replay_without_scalar_probes() -> VortexResult<()
     let probes = session.get::<FixedSizeListProbes>();
     let elements = PrimitiveArray::from_iter((0..16_384u32).cycle().take(2 * 16_384));
     let batch = lists(elements.into_array(), 16_384)?;
-    let different = lists(PrimitiveArray::from_iter(1..=16_384u32).into_array(), 16_384)?;
+    let different = lists(
+        PrimitiveArray::from_iter(1..=16_384u32).into_array(),
+        16_384,
+    )?;
     let input = chunks(vec![batch.clone(), batch.clone(), different, batch])?;
 
-    let actual = write_and_read(&session, &input, input.nbytes()).await?;
+    let raw_bytes = input.len() * 16_384 * size_of::<u32>();
+    let actual = write_and_read(&session, &input, raw_bytes).await?;
     assert_eq!(probes.count(), 0);
     assert_arrays_eq!(&actual, &input, &mut session.create_execution_ctx());
     Ok(())
