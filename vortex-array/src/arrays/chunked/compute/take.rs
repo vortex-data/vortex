@@ -294,9 +294,12 @@ fn take_chunked(
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
 }
 
-/// Materializes per-chunk runs directly in output order so no post-flatten reorder `take` is
-/// needed. Used for `DType::Variant`, where flattening heterogeneous shredded chunks can produce
-/// a `VariantArray` backed by a `ChunkedArray` whose `take` would otherwise recurse infinitely.
+/// Gather runs in request order, as for piecewise Variant takes. Compatible storage can
+/// push chunking down into individual columns, but incompatible shredded types can leave
+/// a chunked core even after canonicalization. Reordering that core would repeat this take.
+///
+/// Alternating indices can produce one run per row. Keeping the runs lazy avoids rewriting
+/// conflicting fields into residual bytes just to concatenate them.
 fn take_chunked_in_order(
     array: ArrayView<'_, Chunked>,
     indices: &PrimitiveArray,
@@ -2242,13 +2245,30 @@ mod tests {
         let twenty = Scalar::variant(Scalar::from(20i32));
         let thirty = Scalar::variant(Scalar::from(30u64));
         let forty = Scalar::variant(Scalar::from(40u64));
+        let reordered = chunked
+            .take(buffer![3u64, 0, 2, 1].into_array())?
+            .execute::<VariantArray>(&mut ctx)?
+            .into_array();
         assert_arrays_eq!(
-            chunked.take(buffer![3u64, 0, 2, 1].into_array())?,
+            reordered,
             expected(vec![
                 forty.clone(),
                 ten.clone(),
                 thirty.clone(),
                 twenty.clone()
+            ]),
+            &mut ctx
+        );
+        // Canonicalization can leave chunked storage. A second take must make
+        // progress even when it alternates schemas and repeats a row.
+        assert_arrays_eq!(
+            reordered.take(buffer![2u64, 1, 0, 3, 2].into_array())?,
+            expected(vec![
+                thirty.clone(),
+                ten.clone(),
+                forty.clone(),
+                twenty.clone(),
+                thirty.clone()
             ]),
             &mut ctx
         );
