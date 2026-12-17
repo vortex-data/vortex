@@ -83,11 +83,11 @@ use crate::max::Max;
 use crate::mean::Mean;
 use crate::min::Min;
 use crate::min_max::MinMax;
-use crate::min_max::minmax_compute_supported_dtype;
 use crate::nan_count::NanCount;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
 use crate::sum_v2::SumV2;
+use crate::supports_ordered_kernel;
 use crate::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -197,6 +197,18 @@ fn all_aggregates() -> Vec<AggregateFnRef> {
         ExtensionStoragePushdown::new(MinMax, TestU64Ext).bind(opts),
         ExtensionStoragePushdown::new(IsSorted, TestU64Ext).bind(IsSortedOptions { strict: false }),
     ]
+}
+
+#[test]
+fn equality_alone_does_not_support_sortedness() -> VortexResult<()> {
+    let ext = ExtDType::<TestU64Ext>::try_new(PType::U64, Nullability::Nullable)?;
+    let dtype = DType::Extension(ext.erased());
+    let sorted = IsSorted.bind(IsSortedOptions { strict: false });
+
+    assert!(sorted.return_dtype(&dtype).is_none());
+    assert!(sorted.state_dtype(&dtype).is_none());
+
+    Ok(())
 }
 
 /// Non-nullable inputs covering the built-in aggregates and their nested and extension states.
@@ -552,7 +564,7 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
             // MinMax declares list extrema for expression lowering ahead of kernel support.
-            if aggregate.id() == MinMax.id() && !minmax_compute_supported_dtype(stored) {
+            if aggregate.id() == MinMax.id() && !supports_ordered_kernel(stored) {
                 continue;
             }
 

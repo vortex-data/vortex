@@ -9,6 +9,8 @@ use rstest::rstest;
 use vortex_aggregates::is_sorted::IsSorted;
 use vortex_aggregates::is_sorted::IsSortedOptions;
 use vortex_aggregates::is_sorted::is_sorted;
+use vortex_aggregates::is_sorted::is_strict_sorted;
+use vortex_aggregates::is_sorted::make_is_sorted_partial_dtype;
 use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
@@ -202,6 +204,52 @@ fn is_sorted_over_timestamps(
     Ok(())
 }
 
+#[rstest]
+#[case::increasing(1, true)]
+#[case::duplicate(2, false)]
+#[case::decreasing(3, false)]
+fn timestamp_boundaries_keep_their_dtype(
+    #[case] first: i64,
+    #[case] expected: bool,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let timestamp = Timestamp::new_with_tz(
+        TimeUnit::Milliseconds,
+        Some("UTC".into()),
+        Nullability::NonNullable,
+    )
+    .erased();
+    let dtype = DType::Extension(timestamp.clone()).as_nullable();
+
+    let constant = ConstantArray::new(
+        Scalar::extension_ref(timestamp.clone(), Scalar::from(first)),
+        1,
+    )
+    .into_array();
+    let storage = PrimitiveArray::from_iter([2i64, 4]).into_array();
+    let canonical = ExtensionArray::new(timestamp, storage).into_array();
+
+    let accumulator =
+        || Accumulator::try_new(IsSorted, IsSortedOptions { strict: true }, dtype.clone());
+    let mut batch = accumulator()?;
+    batch.accumulate(&canonical, &mut ctx)?;
+    let partial = batch.flush()?;
+
+    assert_eq!(partial.dtype(), &make_is_sorted_partial_dtype(&dtype));
+
+    let mut merged = accumulator()?;
+    merged.accumulate(&constant, &mut ctx)?;
+    merged.combine_partials(&partial)?;
+    assert_eq!(bool::try_from(&merged.finish()?)?, expected);
+
+    let mut direct = accumulator()?;
+    direct.accumulate(&constant, &mut ctx)?;
+    direct.accumulate(&canonical, &mut ctx)?;
+    assert_eq!(bool::try_from(&direct.finish()?)?, expected);
+
+    Ok(())
+}
+
 /// A constant-encoded timestamp array must report the same sortedness as its canonical form.
 #[test]
 fn constant_timestamps_sortedness_matches_canonical() -> VortexResult<()> {
@@ -221,10 +269,10 @@ fn constant_timestamps_sortedness_matches_canonical() -> VortexResult<()> {
     )
     .into_array();
 
-    assert_eq!(
-        is_sorted(&constant, &mut ctx)?,
-        is_sorted(&canonical, &mut ctx)?
-    );
+    for array in [&constant, &canonical] {
+        assert!(is_sorted(array, &mut ctx)?);
+        assert!(!is_strict_sorted(array, &mut ctx)?);
+    }
     Ok(())
 }
 
