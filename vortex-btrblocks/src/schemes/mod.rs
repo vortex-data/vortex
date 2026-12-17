@@ -75,11 +75,9 @@ fn int_binned_estimate(
 /// Account for the validity bitmap and leave room for estimation error before
 /// picking a more expensive codec. Skip learning during discarded parent trials.
 fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionEstimate {
-    // Amortize table learning over at least two full blocks.
-    if ctx.is_trial()
-        || ctx.is_sample()
-        || data.array_len() < 2 * vortex_binned::DEFAULT_BINNED_BLOCK_SIZE
-    {
+    // Table learning is a per-array cost, independent of the decode block size.
+    const MIN_ROWS: usize = 16_384;
+    if ctx.is_trial() || ctx.is_sample() || data.array_len() < MIN_ROWS {
         return CompressionEstimate::Verdict(EstimateVerdict::Skip);
     }
     CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(

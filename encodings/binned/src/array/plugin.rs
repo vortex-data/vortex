@@ -38,7 +38,7 @@ pub struct BinnedMetadata {
     /// Element offset within the first block (`0..block_size`, `0` when empty).
     #[prost(uint32, tag = "1")]
     pub offset: u32,
-    /// Rows per independently decodable block (`DEFAULT_BINNED_BLOCK_SIZE` = 8192).
+    /// Rows per independently decodable block. Readers use the stored size.
     #[prost(uint32, tag = "2")]
     pub block_size: u32,
     /// `FloatQuant` trailing-zero shift (`0..=52` for f64, `0..=23` for f32, `0..=10` for f16).
