@@ -354,18 +354,6 @@ BENCHMARKS = (
         },
     ),
     BenchmarkCase(
-        id="polarsignals-export",
-        benchmark=Benchmark.POLARSIGNALS,
-        name="PolarSignals REE label export",
-        scale_factor=1,
-        options=("run-end-labels=true",),
-        runs={
-            "pr": DATAFUSION_VORTEX,
-            "pr-full": DATAFUSION_VORTEX,
-            "develop": DATAFUSION_VORTEX,
-        },
-    ),
-    BenchmarkCase(
         id="appian-nvme",
         benchmark=Benchmark.APPIAN,
         name="Appian on NVME",

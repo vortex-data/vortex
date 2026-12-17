@@ -78,7 +78,6 @@ class BenchmarkCase:
     local_dir: str | None = None
     remote_key: str | None = None
     dataset_dir: str | None = None
-    options: tuple[str, ...] = ()
 
     @property
     def data_dir_name(self) -> str:
