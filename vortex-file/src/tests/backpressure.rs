@@ -195,8 +195,8 @@ fn shared_arrow_string_view_batch(index: usize) -> VortexResult<ArrayRef> {
         });
 
     let slice = SHARED_VIEWS.slice((index % 16) * BATCH_ROWS, BATCH_ROWS);
-    let col = vortex_arrow::ArrowSessionExt::arrow(&*SESSION)
-        .from_arrow_array(Arc::new(slice), false)?;
+    let col =
+        vortex_arrow::ArrowSessionExt::arrow(&*SESSION).from_arrow_array(Arc::new(slice), false)?;
     Ok(StructArray::from_fields(&[("s", col)])?.into_array())
 }
 
