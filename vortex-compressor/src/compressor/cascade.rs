@@ -3,8 +3,7 @@
 
 //! Core cascading compression flow.
 
-use vortex_aggregates::is_constant::is_constant;
-use vortex_aggregates::is_constant::supports_is_constant;
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -27,6 +26,8 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
+use vortex_array::arrays::listview::DEFAULT_REBUILD_DENSITY_THRESHOLD;
+use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -39,6 +40,7 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
+use super::structural::visible_field;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -167,7 +169,7 @@ impl Selection {
 impl CascadingCompressor {
     /// Compresses an array using cascading adaptive compression.
     ///
-    /// First canonicalizes and compacts the array, then applies optimal compression schemes.
+    /// A constant nested array needs only one row to be decoded and compressed.
     ///
     /// # Errors
     ///
@@ -187,9 +189,36 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        // Check before sizing or canonicalizing the batch so that an encoding can select its
+        // representative directly, even when sizing would execute the array.
+        let row = if self.allow_constant
+            && !compress_ctx.is_sample()
+            && array.len() > 1
+            && array.dtype().is_nested()
+        {
+            constant_row(array, exec_ctx)?
+        } else {
+            None
+        };
+
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
+
+        if let Some(row) = row {
+            if row.is_invalid(0, exec_ctx)? {
+                let null = Scalar::null(array.dtype().clone());
+                return Ok(ConstantArray::new(null, array.len()).into_array());
+            }
+
+            let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+            let repeated = DictArray::repeat(compressed, array.len())?.into_array();
+            let repeated_nbytes = repeated.nbytes();
+            if repeated_nbytes < before_nbytes {
+                trace::record_compress_outcome(&span, before_nbytes, repeated_nbytes);
+                return Ok(repeated);
+            }
+        }
 
         let canonical = array.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
         let compact = canonical.compact(exec_ctx)?;
@@ -233,12 +262,15 @@ impl CascadingCompressor {
                 .into_array());
         }
 
-        let canonical = child.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
-        let compact = canonical.compact(exec_ctx)?;
-
         let child_ctx = parent_ctx
             .clone()
             .descend_with_scheme(parent_id, child_index);
+        if child.dtype().is_nested() {
+            return self.compress_with_ctx(child, child_ctx, exec_ctx);
+        }
+
+        let canonical = child.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
+        let compact = canonical.compact(exec_ctx)?;
         self.compress_canonical(compact, child_ctx, exec_ctx)
     }
 
@@ -253,28 +285,6 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        // Structs, lists, and maps bypass scheme selection. Check for repeated rows
-        // here so they can share a dictionary just like fixed-size lists.
-        if self.allow_constant
-            && !compress_ctx.is_sample()
-            && array.len() > 1
-            && array.dtype().is_nested()
-            && supports_is_constant(array.dtype())
-        {
-            let input = array.clone().into_array();
-            if input.all_valid(exec_ctx)? && is_constant(&input, exec_ctx)? {
-                let before_nbytes = exact_uncompressed_size(&input, exec_ctx)?;
-                let row = input.copy_row(0, exec_ctx)?;
-                let compressed =
-                    self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
-                let repeated = DictArray::repeat(compressed, input.len())?.into_array();
-
-                if repeated.nbytes() < before_nbytes {
-                    return Ok(repeated);
-                }
-            }
-        }
-
         match array {
             Canonical::Null(null_array) => Ok(null_array.into_array()),
             leaf @ (Canonical::Bool(_)
@@ -286,9 +296,13 @@ impl CascadingCompressor {
                 .compress_leaf_validity(leaf, None, &compress_ctx, exec_ctx)?
                 .into_array()),
             Canonical::Struct(struct_array) => {
+                let validity = struct_array.struct_validity();
                 let fields = struct_array
                     .iter_unmasked_fields()
-                    .map(|field| self.compress_with_ctx(field, compress_ctx.fresh_root(), exec_ctx))
+                    .map(|field| {
+                        let field = visible_field(field, &validity, exec_ctx)?;
+                        self.compress_with_ctx(&field, compress_ctx.fresh_root(), exec_ctx)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
 
                 Ok(StructArray::try_new(
@@ -296,7 +310,7 @@ impl CascadingCompressor {
                     fields,
                     struct_array.len(),
                     self.resolve_validity_with_len(
-                        struct_array.validity()?,
+                        validity,
                         struct_array.len(),
                         &compress_ctx,
                         exec_ctx,
@@ -324,6 +338,8 @@ impl CascadingCompressor {
                 if list_view_array.len() == 1
                     || list_view_array.is_zero_copy_to_list()
                     || list_view_array.elements().is_empty()
+                    || list_view_array.upper_bound_density(exec_ctx)?
+                        < DEFAULT_REBUILD_DENSITY_THRESHOLD
                 {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)

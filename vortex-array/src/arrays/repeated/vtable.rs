@@ -32,7 +32,9 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListViewArray;
+use crate::arrays::MapArray;
 use crate::arrays::StructArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VariantArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
@@ -42,6 +44,8 @@ use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::repeated::RepeatedArraySlotsExt;
 use crate::arrays::repeated::RepeatedSlots;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::union::UnionArrayExt;
+use crate::arrays::union::UnionArraySlotsExt;
 use crate::arrays::variant::VariantArraySlotsExt;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
@@ -141,7 +145,7 @@ impl VTable for Repeated {
                 Canonical::empty(array.dtype()).into_array(),
             ));
         }
-        if array.child().len() == 1 {
+        if array.child().len() == 1 && !array.dtype().is_nested() {
             let scalar = array.child().execute_scalar(0, ctx)?;
             return Ok(ExecutionResult::done(
                 ConstantArray::new(scalar, array.len()).into_array(),
@@ -220,19 +224,20 @@ fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>>
             )?
             .into_array()
         }
-        Canonical::List(array) => {
-            // SAFETY: every view of the result is a view of `array` over the same elements, so the
-            // offsets and sizes keep their types and stay within the elements.
-            unsafe {
-                ListViewArray::new_unchecked(
-                    array.elements().clone(),
-                    repeat(array.offsets())?,
-                    repeat(array.sizes())?,
-                    repeat_validity(array.listview_validity(), len)?,
-                )
-            }
-            .into_array()
+        Canonical::List(array) => repeat_views(array, len)?.into_array(),
+        Canonical::Map(array) => {
+            let parts = array.into_data_parts();
+            MapArray::try_new(parts.map_dtype, repeat_views(parts.entries, len)?)?.into_array()
         }
+        Canonical::Union(array) => UnionArray::try_new(
+            repeat(array.type_ids())?,
+            array.variants().clone(),
+            array
+                .iter_children()
+                .map(repeat)
+                .collect::<VortexResult<Vec<_>>>()?,
+        )?
+        .into_array(),
         Canonical::Extension(array) => {
             ExtensionArray::try_new(array.ext_dtype().clone(), repeat(array.storage_array())?)?
                 .into_array()
@@ -244,6 +249,22 @@ fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>>
         .into_array(),
         _ => return Ok(None),
     }))
+}
+
+fn repeat_views(array: ListViewArray, len: usize) -> VortexResult<ListViewArray> {
+    let offsets = RepeatedArray::try_new(array.offsets().clone(), len)?;
+    let sizes = RepeatedArray::try_new(array.sizes().clone(), len)?;
+    let validity = repeat_validity(array.listview_validity(), len)?;
+
+    // SAFETY: Each repeated offset and size pair refers to the same elements as the original view.
+    Ok(unsafe {
+        ListViewArray::new_unchecked(
+            array.elements().clone(),
+            offsets.into_array(),
+            sizes.into_array(),
+            validity,
+        )
+    })
 }
 
 /// Repeats `validity` to `len` rows.

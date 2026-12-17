@@ -27,6 +27,8 @@ use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Repeated;
+use vortex_array::arrays::repeated::RepeatedArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -90,14 +92,7 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
     Ok(eq_result.true_count() == valid_count)
 }
 
-/// Compute whether an array has constant values.
-///
-/// An array is constant IFF at least one of the following conditions apply:
-/// 1. It has at least one element (**Note** - an empty array isn't constant).
-/// 2. It's encoded as a [`ConstantArray`] or [`NullArray`](vortex_array::arrays::NullArray)
-/// 3. Has an exact statistic attached to it, saying its constant.
-/// 4. Is all invalid.
-/// 5. Is all valid AND has minimum and maximum statistics that are equal.
+/// Returns whether a non-empty array has the same value in every row, counting nulls as equal.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     // Short-circuit using cached array statistics.
     if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
@@ -127,19 +122,44 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // Compute using Accumulator<IsConstant>.
+    Ok(constant_value(array, ctx)?.is_some())
+}
+
+/// Returns one row with the input dtype if all rows compare equal, including all-null inputs.
+///
+/// Empty, varying and unsupported inputs return `None`. A nested row can share the input's buffers
+/// so that callers can keep the value without building a scalar for each of its children.
+pub fn constant_row(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    if array.is_empty() || !supports_is_constant(array.dtype()) {
+        return Ok(None);
+    }
+    if array.dtype() == &DType::Null || array.is::<Constant>() {
+        return array.slice(0..1).map(Some);
+    }
+
+    // A dictionary kernel can select a non-nullable value even when its codes are nullable.
+    let row = match constant_value(array, ctx)? {
+        Some(Representative::Row { array, .. }) => array,
+        Some(Representative::Scalar(value)) => ConstantArray::new(value, 1).into_array(),
+        None => return Ok(None),
+    };
+
+    row.cast(array.dtype().clone()).map(Some)
+}
+
+fn constant_value(
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Representative>> {
     let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, array.dtype().clone())?;
     acc.accumulate(array, ctx)?;
-    let result_scalar = acc.finish()?;
+    let value = acc.take_partial().and_then(|partial| partial.first_value);
 
-    let result = result_scalar.as_bool().value().unwrap_or(false);
-
-    // Cache the computed is_constant as a statistic.
     array
         .statistics()
-        .set(Stat::IsConstant, Precision::Exact(result.into()));
+        .set(Stat::IsConstant, Precision::Exact(value.is_some().into()));
 
-    Ok(result)
+    Ok(value)
 }
 
 /// Decides whether a non-empty `batch` is constant from its statistics and validity alone, without
@@ -429,6 +449,13 @@ impl AggregateFnVTable for IsConstant {
             return Ok(true);
         }
 
+        if let Some(repeated) = batch.as_opt::<Repeated>()
+            && repeated.child().len() == 1
+        {
+            state.merge(IsConstant::make_partial(repeated.child(), true, ctx)?)?;
+            return Ok(true);
+        }
+
         let Some(is_constant) = batch_is_constant(batch, ctx)? else {
             return Ok(false);
         };
@@ -561,6 +588,7 @@ mod tests {
 
     use crate::is_constant::IsConstant;
     use crate::is_constant::IsConstantPartial;
+    use crate::is_constant::constant_row;
     use crate::is_constant::is_constant;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -946,6 +974,39 @@ mod tests {
         assert_eq!(acc.final_scalar()?, Scalar::from(true));
         acc.accumulate(&lists.slice(2..3)?, &mut ctx)?;
         assert_eq!(acc.finish()?, Scalar::from(false));
+        Ok(())
+    }
+
+    #[test]
+    fn constant_row_uses_the_selected_dictionary_value() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        assert!(constant_row(&values, &mut ctx)?.is_none());
+        assert!(constant_row(&values.slice(0..0)?, &mut ctx)?.is_none());
+
+        let codes = ConstantArray::new(Scalar::from(Some(1u64)), 100).into_array();
+        let dict = DictArray::try_new(codes, values.clone())?.into_array();
+        let row = constant_row(&dict, &mut ctx)?.expect("the code is constant");
+        assert_eq!(row.dtype(), dict.dtype());
+        assert_eq!(row.len(), 1);
+        assert_eq!(
+            row.execute_scalar(0, &mut ctx)?,
+            values.execute_scalar(1, &mut ctx)?.into_nullable()
+        );
+
+        let codes = ConstantArray::new(Scalar::null_native::<u64>(), 100).into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let row = constant_row(&dict, &mut ctx)?.expect("all codes are null");
+        assert_eq!(row.dtype(), dict.dtype());
+        assert_eq!(row.len(), 1);
+        assert!(row.all_invalid(&mut ctx)?);
+
         Ok(())
     }
 

@@ -27,13 +27,45 @@ use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
+use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 
 use super::ROOT_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
+
+/// A lazy field can fail on values hidden by a null struct. Append only the visible runs and
+/// fill the gaps so that the field keeps its position and nullability.
+pub(super) fn visible_field(
+    field: &ArrayRef,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if validity.definitely_no_nulls() || field.is_canonical() {
+        return Ok(field.clone());
+    }
+
+    let valid = validity.execute_mask(field.len(), ctx)?;
+    if matches!(valid, Mask::AllTrue(_)) {
+        return Ok(field.clone());
+    }
+
+    let mut builder = builder_with_capacity_in(field.dtype(), field.len(), ctx.allocator());
+    if let Mask::Values(bits) = valid {
+        for &(start, end) in bits.slices() {
+            builder.append_defaults(start - builder.len());
+            field
+                .slice(start..end)?
+                .append_to_builder(builder.as_mut(), ctx)?;
+        }
+    }
+    builder.append_defaults(field.len() - builder.len());
+
+    Ok(builder.finish())
+}
 
 /// Child indices for the compressor's list/listview compression.
 pub(super) mod root_list_children {

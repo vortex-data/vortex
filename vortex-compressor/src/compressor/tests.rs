@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use rstest::rstest;
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -52,6 +53,8 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
 use vortex_array::builders::dict::dict_encode;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
@@ -63,6 +66,7 @@ use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::test_harness::FixedSizeListProbes;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -71,6 +75,7 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use super::CascadingCompressor;
@@ -1552,6 +1557,10 @@ impl ExtVTable for BytesExtension {
         )
     }
 
+    fn claims(_metadata: &u8) -> Claims {
+        Claims::none().with(Claim::Eq)
+    }
+
     fn unpack_native<'a>(
         dtype: &'a ExtDType<Self>,
         value: &'a ScalarValue,
@@ -1697,17 +1706,32 @@ fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
 
 #[test]
 fn wide_constant_fsl_uses_one_dictionary_row() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+    let probes = session.get::<FixedSizeListProbes>();
+    let mut ctx = session.create_execution_ctx();
     let values = PrimitiveArray::from_iter((0..16_384u32).cycle().take(4 * 16_384));
     let input = FixedSizeListArray::try_new(values.into_array(), 16_384, Validity::NonNullable, 4)?
         .into_array();
+
+    let row = constant_row(&input, &mut ctx)?.expect("all four rows are identical");
+    assert_eq!(row.len(), 1);
+    assert_eq!(probes.count(), 0);
 
     let compressed = compressor().compress(&input, &mut ctx)?;
     let dict = compressed.as_::<Dict>();
     assert_eq!(dict.values().len(), 1);
     assert_eq!(dict.codes().as_constant(), Some(&Scalar::from(0u64)));
     assert!(compressed.nbytes() < input.nbytes());
-    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    assert_eq!(probes.count(), 0);
+
+    let decoded = compressed.clone().execute::<FixedSizeListArray>(&mut ctx)?;
+    assert_eq!(probes.count(), 0);
+    let rewritten = compressor().compress(&compressed, &mut ctx)?;
+    assert_eq!(probes.count(), 0);
+    assert_arrays_eq!(decoded, &input, &mut ctx);
+    assert_arrays_eq!(&rewritten, &input, &mut ctx);
+
     Ok(())
 }
 

@@ -18,8 +18,10 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::block::MAX_UNFUSED_LEN;
+use crate::builtins::ArrayBuiltins;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -275,6 +277,18 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
             return Ok(None);
         }
         let value = match array.scalar().as_primitive().as_::<usize>() {
+            Some(code) if parent.dtype().is_nested() => {
+                vortex_ensure!(
+                    code < parent.values().len(),
+                    "Dictionary code {code} out of bounds"
+                );
+                let row = parent
+                    .values()
+                    .slice(code..code + 1)?
+                    .cast(parent.dtype().clone())?;
+
+                return Ok(Some(RepeatedArray::try_new(row, parent.len())?.into_array()));
+            }
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
                 // Invalid extension values must not prevent storage access or structural
