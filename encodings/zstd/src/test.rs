@@ -342,12 +342,18 @@ fn test_zstd_append_to_view_builder_keeps_only_the_sliced_bytes() -> VortexResul
         .map(|buffer| buffer.as_host().len())
         .sum();
     assert_eq!(buffered, values[0].len() + 2 * sliced_bytes);
+    for buffer in &appended.data_buffers()[1..] {
+        assert!(
+            buffer.as_host().backing_capacity()
+                <= sliced_bytes + Alignment::DEFAULT_ALIGNMENT.as_usize()
+        );
+    }
     Ok(())
 }
 
 /// A slice decompresses the whole frame holding it, but the canonical array it executes to must
-/// only describe the requested values: views for the rest of the frame would cost 16 bytes per
-/// value and outlive the slice.
+/// only retain the requested values: neither the views nor the backing data buffer may pin the
+/// rest of the decompressed frame.
 #[rstest]
 #[case::all_valid(None)]
 #[case::with_nulls(Some(501))]
@@ -382,8 +388,40 @@ fn test_zstd_sliced_var_bin_view_holds_only_the_sliced_values(
         .map(|buffer| buffer.as_host().len())
         .sum();
     assert_eq!(buffered, sliced_bytes);
+    let buffered_capacity: usize = sliced
+        .data_buffers()
+        .iter()
+        .map(|buffer| buffer.as_host().backing_capacity())
+        .sum();
+    assert!(buffered_capacity <= sliced_bytes + Alignment::DEFAULT_ALIGNMENT.as_usize());
     let views_capacity = sliced.views_handle().as_host().backing_capacity();
     assert!(views_capacity < values.len() * size_of::<BinaryView>());
+    Ok(())
+}
+
+#[rstest]
+#[case::all_valid(None)]
+#[case::with_nulls(Some(501))]
+fn test_zstd_sliced_primitive_releases_frame_buffer(
+    #[case] null_row: Option<usize>,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = (0..1024_i64)
+        .map(|i| (Some(i as usize) != null_row).then_some(i))
+        .collect::<Vec<_>>();
+    let array = PrimitiveArray::from_option_iter(values);
+    let compressed = Zstd::from_primitive(&array, 0, array.len(), &mut ctx)?;
+    assert_eq!(compressed.metadata.frames.len(), 1);
+
+    let rows = 500..503;
+    let sliced = compressed
+        .into_array()
+        .slice(rows.clone())?
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    assert_arrays_eq!(sliced, array.into_array().slice(rows.clone())?, &mut ctx);
+
+    let capacity = sliced.buffer_handle().as_host().backing_capacity();
+    assert!(capacity <= rows.len() * size_of::<i64>() + Alignment::DEFAULT_ALIGNMENT.as_usize());
     Ok(())
 }
 
