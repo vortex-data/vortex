@@ -126,6 +126,7 @@ pub use open::*;
 pub use strategy::*;
 use vortex_array::arrays::Patched;
 use vortex_array::session::ArraySessionExt;
+pub use vortex_io::Backpressure;
 pub use vortex_io::CountingVortexWrite;
 use vortex_session::VortexSession;
 pub use writer::*;
