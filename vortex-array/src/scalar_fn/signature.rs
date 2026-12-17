@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::fmt::Display;
-
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -34,7 +32,7 @@ impl ScalarFnSignature<'_> {
     }
 
     /// Checks literal arguments before evaluation or optimization can turn a column into a constant.
-    pub fn validate_literals<T: Display>(
+    pub fn validate_literals<T>(
         &self,
         children: &[T],
         is_literal: impl Fn(&T) -> bool,
@@ -45,7 +43,7 @@ impl ScalarFnSignature<'_> {
             })?;
             vortex_ensure!(
                 is_literal(child),
-                "{} requires a literal for {}, got {child}",
+                "{} requires a literal for {}",
                 self.inner.id(),
                 self.child_name(index)
             );
