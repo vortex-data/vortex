@@ -1,4 +1,4 @@
-name: WASM Fuzz
+name: Fuzz wasm
 
 concurrency:
   group: wasm-fuzz

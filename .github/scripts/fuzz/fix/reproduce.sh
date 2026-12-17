@@ -3,9 +3,6 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -e
 
-SANITIZER=none
-[[ "$TARGET" != file_corruption* ]] || SANITIZER=address
-
 RUST_BACKTRACE=full timeout 120s \
   cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev "--sanitizer=$SANITIZER" \
   "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 \
