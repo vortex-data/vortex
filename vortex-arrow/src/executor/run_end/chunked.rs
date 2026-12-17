@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow_array::Array as _;
 use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::ArrowNativeTypeOp;
 use arrow_array::PrimitiveArray;
 use arrow_array::RunArray;
 use arrow_array::cast::AsArray;
@@ -107,14 +108,14 @@ fn concat_runs<R: RunEndIndexType>(
         let buffer = run.run_ends();
         let physical =
             &buffer.values()[buffer.get_start_physical_index()..=buffer.get_end_physical_index()];
-        ends.extend_trusted(physical.iter().map(|end| {
-            R::Native::usize_as(
-                end.as_usize()
-                    .saturating_sub(buffer.offset())
-                    .min(run.len())
-                    + base,
-            )
-        }));
+        let shift = R::Native::usize_as(base).sub_wrapping(R::Native::usize_as(buffer.offset()));
+        // Only the final physical run can extend beyond the logical slice.
+        ends.extend_trusted(
+            physical[..physical.len() - 1]
+                .iter()
+                .map(|&end| end.add_wrapping(shift)),
+        );
+        ends.push(R::Native::usize_as(base + run.len()));
         values.push(run.values_slice());
         base += run.len();
     }
