@@ -5,8 +5,7 @@
 
 use arrow_array::Array as _;
 use arrow_array::ArrayRef as ArrowArrayRef;
-use arrow_array::BooleanArray;
-use arrow_array::make_array;
+use arrow_array::cast::AsArray;
 use arrow_array::new_null_array;
 use arrow_schema::DataType;
 use arrow_schema::Field;
@@ -88,11 +87,12 @@ fn masked_to_run_end(
         )));
     }
 
-    let bool_type = ree_data_type(ends_type, &Field::new("values", DataType::Boolean, false));
+    let bool_type = ree_data_type(
+        ends_type,
+        &Field::new("values", DataType::Boolean, values_field.is_nullable()),
+    );
     let runs = execute_arrow_naive(validity, Some(&bool_type), options, ctx)?;
-    let data = runs.to_data();
-    let ends = data.child_data()[0].clone();
-    let bools = BooleanArray::from(data.child_data()[1].clone());
+    let bools = runs.as_any_ree().values().as_boolean();
     vortex_ensure!(
         bools.null_count() == 0,
         "Run-end validity of a masked array must not hold nulls"
@@ -105,10 +105,6 @@ fn masked_to_run_end(
         .into_array()
         .mask(mask.into_array())?;
     let arrow_values = values.execute_arrow_with_options(Some(values_field), options, ctx)?;
-    let data = data
-        .into_builder()
-        .data_type(ree_data_type(ends_type, values_field))
-        .child_data(vec![ends, arrow_values.to_data()])
-        .build()?;
-    Ok(Some(make_array(data)))
+    let exported = runs.as_any_ree().with_values(arrow_values);
+    finish_run_end(exported, ends_type, values_field).map(Some)
 }
