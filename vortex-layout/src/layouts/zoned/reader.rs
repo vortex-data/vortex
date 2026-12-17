@@ -106,12 +106,15 @@ impl ZonedReader {
             }
         }
 
-        // A Variant null count alone cannot tell which object keys are absent.
-        // Skip predicate construction for these files on every split.
+        // On small Variant columns, opening a zone table costs more than decoding
+        // the residual directly, even for a missing key. Filters still use the table.
+        const MIN_VARIANT_PROJECTION_ROWS: u64 = 256;
         let prune_projections = !layout.dtype().is_variant()
-            || zone_maps.iter().any(|map| {
-                map.is_readable() && map.aggregate_fns().iter().any(|f| !f.is::<NullCount>())
-            });
+            || (layout.row_count() >= MIN_VARIANT_PROJECTION_ROWS
+                && zone_maps.iter().any(|map| {
+                    // A null count alone cannot tell which object keys are absent.
+                    map.is_readable() && map.aggregate_fns().iter().any(|f| !f.is::<NullCount>())
+                }));
         Ok(Arc::new(Self {
             pruning,
             prune_projections,
