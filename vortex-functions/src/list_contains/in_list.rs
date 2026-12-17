@@ -56,7 +56,8 @@ impl InList {
     /// # Errors
     ///
     /// Returns an error if the operands have different lengths, `list` is not a list array, or its
-    /// element dtype differs from the needle's dtype ignoring nullability.
+    /// element dtype differs from the needle's dtype ignoring nullability or does not hold
+    /// [`Claim::Eq`](vortex_array::dtype::Claim::Eq).
     pub fn try_new_with_mode(
         needle: ArrayRef,
         list: ArrayRef,

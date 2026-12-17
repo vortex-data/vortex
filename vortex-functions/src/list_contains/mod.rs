@@ -45,6 +45,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
@@ -63,7 +64,6 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -260,7 +260,8 @@ impl ListContains {
     /// # Errors
     ///
     /// Returns an error if the children have different lengths, `list` is not a list array, or its
-    /// element dtype differs from the needle's dtype ignoring nullability.
+    /// element dtype differs from the needle's dtype ignoring nullability or does not hold
+    /// [`Claim::Eq`].
     pub fn try_new_with_mode(
         list: ArrayRef,
         needle: ArrayRef,
@@ -409,6 +410,7 @@ fn fmt_membership(
     write!(f, ")")
 }
 
+/// Elements are compared for equality, so their dtype must hold [`Claim::Eq`].
 fn membership_dtype(
     options: &MembershipOptions,
     list_dtype: &DType,
@@ -424,6 +426,7 @@ fn membership_dtype(
             needle_dtype,
         );
     }
+    element_dtype.require_claim(Claim::Eq, CompareOperator::Eq)?;
 
     Ok(DType::Bool(
         options.result_nullability(list_dtype, needle_dtype),
@@ -433,7 +436,7 @@ fn membership_dtype(
 fn membership_supports(list_dtype: &DType, needle_dtype: &DType) -> bool {
     match list_dtype {
         DType::List(element, _) => {
-            element.eq_ignore_nullability(needle_dtype) && comparable(element)
+            element.eq_ignore_nullability(needle_dtype) && element.holds(Claim::Eq)
         }
         _ => false,
     }

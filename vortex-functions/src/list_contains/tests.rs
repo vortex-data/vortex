@@ -74,6 +74,7 @@ use crate::expr::list_contains;
 use crate::expr::list_contains_with_mode;
 use crate::tests::draw_len;
 use crate::tests::draw_nullability;
+use crate::tests::opaque_scalar;
 use crate::tests::slice_with_padding;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -1168,6 +1169,41 @@ fn test_membership_supports_comparable_elements() {
         &InList.bind(CompareMode::TOTAL_ORDER),
         &[variant, variant_list],
     ));
+}
+
+#[rstest]
+#[case::list_contains(false)]
+#[case::in_list(true)]
+fn test_membership_requires_eq_claim(#[case] sql: bool) -> VortexResult<()> {
+    let needle = opaque_scalar(1i64)?;
+    let element = needle.dtype().clone();
+    let list_dtype = DType::list(element.clone(), Nullability::NonNullable);
+    let list = Scalar::list(
+        element.clone(),
+        vec![needle.clone()],
+        Nullability::NonNullable,
+    );
+    let list = ConstantArray::new(list, 1).into_array();
+    let needle = ConstantArray::new(needle, 1).into_array();
+
+    let error = if sql {
+        assert!(!SESSION.kernels().supports(
+            &InList.bind(CompareMode::TOTAL_ORDER),
+            &[element.clone(), list_dtype]
+        ));
+        InList::try_new(needle, list).expect_err("IN requires the Eq claim")
+    } else {
+        assert!(!SESSION.kernels().supports(
+            &ListContains.bind(CompareMode::TOTAL_ORDER),
+            &[list_dtype, element.clone()],
+        ));
+        ListContains::try_new(list, needle).expect_err("list contains requires the Eq claim")
+    };
+
+    let expected = format!("= requires the Eq claim, but {element} does not hold it");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
 }
 
 #[test]
