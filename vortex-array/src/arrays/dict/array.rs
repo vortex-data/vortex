@@ -311,15 +311,15 @@ impl DictOwnedExt for Array<Dict> {
 }
 
 impl Array<Dict> {
-    /// Repeats a single row `len` times while keeping its value in array form.
+    /// Repeats `row` zero or more times without converting it to a scalar.
     ///
     /// Returns an error if `row` contains anything other than one row.
     pub fn repeat(row: ArrayRef, len: usize) -> VortexResult<Self> {
         vortex_ensure_eq!(row.len(), 1);
 
-        // NB: 0.54.0 (core2025.10.0) readers reject nested RunEnd values. Their
-        // FixedSizeList take also computes element offsets in the code type, so even
-        // a dictionary with one value needs wide codes when the list exceeds 255 items.
+        // NB: Vortex 0.54.0 only supports primitive and boolean run-end values. Its fixed-size
+        // list take kernel expands dictionary codes into element indices of the same type, so
+        // even code 0 for a list of 16,384 elements needs indices through 16,383.
         Self::try_new(ConstantArray::new(0u64, len).into_array(), row)
     }
 
@@ -425,6 +425,16 @@ mod test {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn repeat_requires_one_row_even_for_empty_output() -> VortexResult<()> {
+        let values = buffer![1u32, 2].into_array();
+        assert!(DictArray::repeat(values.slice(0..0)?, 0).is_err());
+        assert!(DictArray::repeat(values.clone(), 0).is_err());
+        assert!(DictArray::repeat(values.slice(0..1)?, 0)?.is_empty());
+
+        Ok(())
+    }
 
     #[test]
     fn nullable_codes_validity() {

@@ -255,8 +255,8 @@ pub(crate) fn propagate_take_stats(
     })
 }
 
-/// Executes a dictionary whose codes are constant by expanding the one value they select, rather
-/// than materializing the codes and gathering through them.
+/// A constant code selects at most one row. Repeating a nested row as an array avoids building a
+/// scalar for every element of a wide list.
 ///
 /// The executor offers the codes child to its parent's kernels before the values child, so this
 /// runs ahead of the values' take kernel, whatever their encoding.
@@ -276,12 +276,15 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
         if child_idx != 0 || parent.is_empty() {
             return Ok(None);
         }
+
         let value = match array.scalar().as_primitive().as_::<usize>() {
             Some(code) if parent.dtype().is_nested() => {
                 vortex_ensure!(
                     code < parent.values().len(),
-                    "Dictionary code {code} out of bounds"
+                    "Dictionary code must be less than {}, got {code}",
+                    parent.values().len()
                 );
+
                 let row = parent
                     .values()
                     .slice(code..code + 1)?

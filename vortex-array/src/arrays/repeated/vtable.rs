@@ -256,7 +256,9 @@ fn repeat_views(array: ListViewArray, len: usize) -> VortexResult<ListViewArray>
     let sizes = RepeatedArray::try_new(array.sizes().clone(), len)?;
     let validity = repeat_validity(array.listview_validity(), len)?;
 
-    // SAFETY: Each repeated offset and size pair refers to the same elements as the original view.
+    // SAFETY: Repetition preserves the non-nullable integer dtypes and their relative widths.
+    // Offsets, sizes, and any validity bitmap repeat to `len` in lockstep. Every pair, including
+    // those for null views, has the same in-bounds sum over the original elements.
     Ok(unsafe {
         ListViewArray::new_unchecked(
             array.elements().clone(),

@@ -13,6 +13,7 @@ use vortex_array::CanonicalValidity;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Extension;
@@ -40,7 +41,7 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
-use super::structural::visible_field;
+use super::structural::fill_undefined;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -169,7 +170,8 @@ impl Selection {
 impl CascadingCompressor {
     /// Compresses an array using cascading adaptive compression.
     ///
-    /// A constant nested array needs only one row to be decoded and compressed.
+    /// For a non-null nested constant, the compressor tries a dictionary with one compressed
+    /// row. It falls back to compressing the full array if the dictionary saves no space.
     ///
     /// # Errors
     ///
@@ -189,8 +191,8 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        // Check before sizing or canonicalizing the batch so that an encoding can select its
-        // representative directly, even when sizing would execute the array.
+        // A dictionary can supply its selected row directly. The length guard also stops the
+        // recursive call on that row from trying to encode it as another dictionary.
         let row = if self.allow_constant
             && !compress_ctx.is_sample()
             && array.len() > 1
@@ -208,7 +210,9 @@ impl CascadingCompressor {
         if let Some(row) = row {
             if row.is_invalid(0, exec_ctx)? {
                 let null = Scalar::null(array.dtype().clone());
-                return Ok(ConstantArray::new(null, array.len()).into_array());
+                let compressed = ConstantArray::new(null, array.len()).into_array();
+                trace::record_compress_outcome(&span, before_nbytes, compressed.nbytes());
+                return Ok(compressed);
             }
 
             let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
@@ -296,11 +300,12 @@ impl CascadingCompressor {
                 .compress_leaf_validity(leaf, None, &compress_ctx, exec_ctx)?
                 .into_array()),
             Canonical::Struct(struct_array) => {
-                let validity = struct_array.struct_validity();
+                let fields_defined = Definedness::new_true(struct_array.len())
+                    .struct_fields(&struct_array, exec_ctx)?;
                 let fields = struct_array
                     .iter_unmasked_fields()
                     .map(|field| {
-                        let field = visible_field(field, &validity, exec_ctx)?;
+                        let field = fill_undefined(field, fields_defined.defined(), exec_ctx)?;
                         self.compress_with_ctx(&field, compress_ctx.fresh_root(), exec_ctx)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -310,7 +315,7 @@ impl CascadingCompressor {
                     fields,
                     struct_array.len(),
                     self.resolve_validity_with_len(
-                        validity,
+                        struct_array.struct_validity(),
                         struct_array.len(),
                         &compress_ctx,
                         exec_ctx,
@@ -335,6 +340,8 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
+                // Compaction trims the ends of the elements array. Sparse views can still have
+                // large gaps between lists.
                 if list_view_array.len() == 1
                     || list_view_array.is_zero_copy_to_list()
                     || list_view_array.elements().is_empty()
@@ -500,11 +507,8 @@ impl CascadingCompressor {
             ));
         }
 
-        // Constant detection is built into the compressor: a constant leaf always short-circuits
-        // scheme selection. Samples are exempt because a constant sample does not imply that the
-        // full array is constant.
-        //
-        // Compare valid values directly so even nullable constants avoid distinct-value counting.
+        // A sample can be constant even when the full array varies. Keep nested values out of
+        // this path because extracting a list scalar would read every element.
         if self.allow_constant
             && !compress_ctx.is_sample()
             && !array.dtype().is_nested()

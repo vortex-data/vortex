@@ -77,8 +77,8 @@ fn uncompressed_size_in_bytes_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> V
             .map_err(|e| e.with_context("Failed to convert uncompressed size stat to u64"));
     }
 
-    // A lazy cast may fail on a value hidden by a null struct. The width
-    // and row count already determine the size of a non-nullable primitive.
+    // Non-nullable primitives have no validity bitmap to measure. Decoding them just to count
+    // bytes could run a failing cast on a value hidden by a null struct.
     if let DType::Primitive(ptype, NonNullable) = array.dtype() {
         let size = checked_len_mul(array.len(), ptype.byte_width(), "primitive")?;
         array

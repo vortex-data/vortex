@@ -37,24 +37,19 @@ use super::ROOT_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
 
-/// A lazy field can fail on values hidden by a null struct. Append only the visible runs and
-/// fill the gaps so that the field keeps its position and nullability.
-pub(super) fn visible_field(
+/// A null struct can hide a failing cast. Skip those positions during execution and fill them
+/// with defaults because a stored field must keep its length and can be non-nullable.
+pub(super) fn fill_undefined(
     field: &ArrayRef,
-    validity: &Validity,
+    defined: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if validity.definitely_no_nulls() || field.is_canonical() {
-        return Ok(field.clone());
-    }
-
-    let valid = validity.execute_mask(field.len(), ctx)?;
-    if matches!(valid, Mask::AllTrue(_)) {
+    if defined.all_true() || field.is_canonical() {
         return Ok(field.clone());
     }
 
     let mut builder = builder_with_capacity_in(field.dtype(), field.len(), ctx.allocator());
-    if let Mask::Values(bits) = valid {
+    if let Mask::Values(bits) = defined {
         for &(start, end) in bits.slices() {
             builder.append_defaults(start - builder.len());
             field

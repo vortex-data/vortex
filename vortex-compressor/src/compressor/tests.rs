@@ -1795,9 +1795,16 @@ fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
         6,
         Validity::from_iter([true, false, true, false, true, false]),
     )?;
-    let input = FixedSizeListArray::try_new(structs.into_array(), 2, Validity::NonNullable, 3)?
-        .into_array();
+    let elements = structs.into_array();
+    let lists = ListArray::try_new(
+        elements.clone(),
+        buffer![0u32, 2, 4, 6].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    assert!(constant_row(&lists.into_array(), &mut ctx)?.is_some());
 
+    let input = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 3)?.into_array();
     let compressed = compressor().compress(&input, &mut ctx)?;
     assert!(compressed.is::<Dict>());
     Ok(())
