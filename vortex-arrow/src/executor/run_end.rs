@@ -3,11 +3,11 @@
 
 //! Export arrays to Arrow run-end encoded types without expanding their logical values.
 //!
-//! Encoding exporters handle RunEnd, Constant, Chunked and Masked arrays; anything else falls back
-//! to a flat export cast to run-end. Vortex slices retain absolute run ends. Adjusting before
-//! narrowing to Arrow's requested integer width keeps small slices exportable even when their
-//! source indices are large. The values field retains extension metadata so imports recover the
-//! same logical type.
+//! Encoding exporters handle RunEnd, Constant, Chunked, Masked and Bool arrays; unsupported
+//! inputs fall back to a flat export cast to run-end. Vortex slices retain absolute run ends.
+//! Adjusting before narrowing to Arrow's requested integer width keeps small slices exportable even
+//! when their source indices are large. The values field retains extension metadata so imports
+//! recover the same logical type.
 
 mod chunked;
 mod masked;
@@ -32,6 +32,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Bool;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
@@ -43,6 +44,7 @@ use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -80,22 +82,45 @@ fn finish_run_end(
     ends_type: &DataType,
     values_field: &Field,
 ) -> VortexResult<ArrowArrayRef> {
+    let data_type = ree_data_type(ends_type, values_field);
+    if arrow.data_type() == &data_type {
+        return Ok(arrow);
+    }
     Ok(make_array(
         arrow
             .to_data()
             .into_builder()
-            .data_type(ree_data_type(ends_type, values_field))
+            .data_type(data_type)
             .build()?,
     ))
 }
 
-/// Registers the RunEnd, Constant, Chunked and Masked run-end exporters.
+/// Registers the encoding-specific run-end exporters.
 pub(super) fn register_run_end_exporters(session: &ArrowSession) {
     let kind = ArrowTypeKind::run_end_encoded();
     session.register_encoding_exporter(kind, RunEnd.id(), export_run_end);
     session.register_encoding_exporter(kind, Constant.id(), export_constant);
     session.register_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
     session.register_encoding_exporter(kind, Masked.id(), masked::export_masked);
+    session.register_encoding_exporter(kind, Bool.id(), export_bool);
+}
+
+fn export_bool(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    if !array.is::<Bool>()
+        || !matches!(
+            array.validity()?,
+            Validity::NonNullable | Validity::AllValid
+        )
+    {
+        return Ok(ArrowExport::Unsupported(array));
+    }
+    let runs = RunEnd::encode(array, ctx)?;
+    export_run_end(runs.into_array(), data_type, options, ctx)
 }
 
 /// Export `array` flat, then cast it to run-end. The fallback when no exporter accepts it.

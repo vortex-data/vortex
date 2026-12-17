@@ -3,7 +3,19 @@
 
 //! Run-end export of chunked arrays, one chunk at a time.
 
+use std::sync::Arc;
+
+use arrow_array::Array as _;
 use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::PrimitiveArray;
+use arrow_array::RunArray;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int16Type;
+use arrow_array::types::Int32Type;
+use arrow_array::types::Int64Type;
+use arrow_array::types::RunEndIndexType;
+use arrow_buffer::ArrowNativeType;
+use arrow_schema::ArrowError;
 use arrow_schema::DataType;
 use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
@@ -11,7 +23,9 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 
 use super::finish_run_end;
 use super::ree_parts;
@@ -63,6 +77,49 @@ fn export_chunks(
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
-    let refs: Vec<_> = parts.iter().map(|part| part.as_ref()).collect();
-    Ok(Some(arrow_select::concat::concat(&refs)?))
+    let joined = match ends_type {
+        DataType::Int16 => concat_runs::<Int16Type>(&parts, chunked.len()),
+        DataType::Int32 => concat_runs::<Int32Type>(&parts, chunked.len()),
+        DataType::Int64 => concat_runs::<Int64Type>(&parts, chunked.len()),
+        _ => vortex_bail!("Unsupported run-end index type: {ends_type:?}"),
+    }?;
+    finish_run_end(joined, ends_type, values_field).map(Some)
+}
+
+fn concat_runs<R: RunEndIndexType>(
+    parts: &[ArrowArrayRef],
+    len: usize,
+) -> VortexResult<ArrowArrayRef> {
+    if R::Native::from_usize(len).is_none() {
+        return Err(ArrowError::RunEndIndexOverflowError.into());
+    }
+    let runs: Vec<_> = parts.iter().map(|part| part.as_run::<R>()).collect();
+    let capacity = runs
+        .iter()
+        .map(|run| {
+            run.run_ends().get_end_physical_index() - run.run_ends().get_start_physical_index() + 1
+        })
+        .sum();
+    let mut ends = BufferMut::<R::Native>::with_capacity(capacity);
+    let mut values = Vec::with_capacity(runs.len());
+    let mut base = 0;
+    for run in runs {
+        let buffer = run.run_ends();
+        let physical =
+            &buffer.values()[buffer.get_start_physical_index()..=buffer.get_end_physical_index()];
+        ends.extend_trusted(physical.iter().map(|end| {
+            R::Native::usize_as(
+                end.as_usize()
+                    .saturating_sub(buffer.offset())
+                    .min(run.len())
+                    + base,
+            )
+        }));
+        values.push(run.values_slice());
+        base += run.len();
+    }
+    let refs: Vec<_> = values.iter().map(|value| value.as_ref()).collect();
+    let values = arrow_select::concat::concat(&refs)?;
+    let ends = PrimitiveArray::<R>::new(ends.freeze().into_arrow_scalar_buffer(), None);
+    Ok(Arc::new(RunArray::<R>::try_new(&ends, &values)?))
 }
