@@ -23,10 +23,20 @@ void Writer::Deleter::operator()(vx_array_sink *ptr) const noexcept {
     vx_array_sink_abort(ptr);
 }
 
-Writer Writer::open(const Session &session, std::string_view path, const DataType &dtype) {
+Writer Writer::open(const Session &session,
+                    std::string_view path,
+                    const DataType &dtype,
+                    const WriteOptions &options) {
+    vx_write_options c_opts {};
+    c_opts.compact = options.compact;
+    c_opts.content_defined_chunking = options.content_defined_chunking;
+
     vx_error *error = nullptr;
-    vx_array_sink *sink =
-        vx_array_sink_open_file(Access::c_ptr(session), to_view(path), Access::c_ptr(dtype), &error);
+    vx_array_sink *sink = vx_array_sink_open_file_opts(Access::c_ptr(session),
+                                                       to_view(path),
+                                                       Access::c_ptr(dtype),
+                                                       &c_opts,
+                                                       &error);
     throw_on_error(error);
     return Writer(sink);
 }

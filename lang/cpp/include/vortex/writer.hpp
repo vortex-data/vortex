@@ -14,6 +14,21 @@
 namespace vortex {
 
 /**
+ * File write configuration.
+ *
+ * Example:
+ *
+ * Writer writer = Writer::open(session, "file.vortex", dtype, {.content_defined_chunking = true});
+ */
+struct WriteOptions {
+    // Allow Zstd for strings and binary and Pco for numbers. This can slow reads.
+    bool compact = false;
+    // Experimental. By default, split columns at fixed row counts. Set to true to split
+    // based on content instead, so unchanged data can deduplicate after edits.
+    bool content_defined_chunking = false;
+};
+
+/**
  * Writes arrays into a Vortex file.
  *
  * finish() writes the footer and finalizes the file.
@@ -23,7 +38,10 @@ namespace vortex {
  */
 class Writer {
 public:
-    static Writer open(const Session &session, std::string_view path, const DataType &dtype);
+    static Writer open(const Session &session,
+                       std::string_view path,
+                       const DataType &dtype,
+                       const WriteOptions &options = {});
 
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;

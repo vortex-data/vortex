@@ -51,3 +51,22 @@ TEST_CASE("Writer push with invalid dtype", "[writer]") {
     const std::vector<Array> arrays = {vortex_test::sample_array(), vortex_test::sample_array()};
     REQUIRE_THROWS_AS(writer.push(arrays), VortexException);
 }
+
+TEST_CASE("Writer with content-defined chunking", "[writer]") {
+    Session session;
+    TempPath path = TempPath::unique();
+    Writer writer =
+        Writer::open(session, path.string(), vortex_test::sample_dtype(), {.content_defined_chunking = true});
+    writer.push(vortex_test::sample_array());
+    writer.finish();
+
+    DataSource ds = DataSource::open(session, {path.string()});
+    Scan scan = ds.scan();
+    size_t rows = 0;
+    for (Partition &part : scan.partitions()) {
+        for (Array &arr : part.batches()) {
+            rows += arr.size();
+        }
+    }
+    REQUIRE(rows == vortex_test::sample_array().size());
+}

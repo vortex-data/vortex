@@ -165,6 +165,7 @@ derive the column and partition by it, for example `withColumn("year", year(col(
 | `vortex.write.batch.size`  | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
 | `vortex.write.batch.bytes` | —       | Also flush a write batch once its Arrow buffers reach this many bytes.   |
 | `vortex.write.compact`     | `false` | Write with the compact strategy: smaller files, slower reads.            |
+| `vortex.write.contentDefinedChunking` | `false` | Partition columns at content-defined boundaries for deduplication on content-addressed storage. |
 
 The byte limit counts the capacity Arrow has allocated, including nested buffers. It is checked
 after each complete row, so one large row can exceed it, and null values are only allocated when
