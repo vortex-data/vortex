@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::io;
 use std::sync::Arc;
 
-use futures::SinkExt;
-use futures::TryStreamExt;
-use futures::channel::mpsc;
-use futures::channel::mpsc::Sender;
-use vortex::array::ArrayRef;
-use vortex::array::stream::ArrayStreamAdapter;
-use vortex::dtype::DType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
-use vortex::error::vortex_ensure_eq;
+#[cfg(test)]
 use vortex::error::vortex_err;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
-use vortex::file::WriteSummary;
+use vortex::file::Writer;
+use vortex::io::IoBuf;
+use vortex::io::VortexWrite;
 use vortex::io::runtime::BlockingRuntime;
-use vortex::io::runtime::Task;
-use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutStrategy;
 
 use crate::RUNTIME;
@@ -36,18 +30,39 @@ use crate::string::vx_view;
 ///
 /// ## Thread Safety
 ///
-/// This struct is **not** thread-safe for concurrent operations. While the underlying
-/// `Sender` is thread-safe, the FFI wrapper should only be accessed from a single thread
-/// to avoid race conditions between `push` and `close` operations. The `close` operation
-/// consumes the sink, making any subsequent operations undefined behavior.
-///
-/// Multiple threads may safely hold pointers to the same sink, but only one thread should
-/// perform operations on it at a time, and coordination is required to ensure `close` is
-/// called exactly once after all `push` operations are complete.
+/// Serialize access to the sink. After the final push, close or abort it exactly once.
+/// Either operation consumes the sink and invalidates all pointers to it.
 pub struct vx_array_sink {
-    sink: Sender<VortexResult<ArrayRef>>,
-    writer: Task<VortexResult<WriteSummary>>,
-    dtype: DType,
+    writer: Writer<LazyFile>,
+}
+
+/// Create the file on the first write so creation errors surface through the writer.
+struct LazyFile {
+    path: String,
+    file: Option<async_fs::File>,
+}
+
+impl LazyFile {
+    async fn file(&mut self) -> io::Result<&mut async_fs::File> {
+        match &mut self.file {
+            Some(file) => Ok(file),
+            slot @ None => Ok(slot.insert(async_fs::File::create(&self.path).await?)),
+        }
+    }
+}
+
+impl VortexWrite for LazyFile {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        self.file().await?.write_all(buffer).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.file().await?.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.file().await?.shutdown().await
+    }
 }
 
 /// Open a file sink with an explicit layout strategy.
@@ -68,7 +83,7 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     strategy: Arc<dyn LayoutStrategy>,
 ) -> VortexResult<*mut vx_array_sink> {
     vortex_ensure!(!session.is_null(), "null session");
-    let session = vx_session::as_ref(session).clone();
+    let session = vx_session::as_ref(session);
 
     if path.ptr.is_null() {
         vortex_bail!("null path");
@@ -76,26 +91,13 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     let path = unsafe { path.as_str() }?.to_string();
 
     vortex_ensure!(!dtype.is_null(), "null dtype");
-    let file_dtype = vx_dtype::as_ref(dtype);
-    let write_options = session.write_options().with_strategy(strategy);
-    // Creating the file truncates any existing one, so reject the schema first.
-    write_options.validate_dtype(file_dtype)?;
+    let dtype = vx_dtype::as_ref(dtype).clone();
+    let options = session.write_options().with_strategy(strategy);
+    // Reject unsupported schemas synchronously, before the task can truncate an existing file.
+    options.validate_dtype(&dtype)?;
+    let writer = options.writer(LazyFile { path, file: None }, dtype);
 
-    // The channel size 32 was chosen arbitrarily.
-    let (sink, rx) = mpsc::channel(32);
-    let dtype = file_dtype.clone();
-    let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
-
-    let writer = session.handle().spawn(async move {
-        let mut file = async_fs::File::create(path).await?;
-        write_options.write(&mut file, array_stream).await
-    });
-
-    Ok(Box::into_raw(Box::new(vx_array_sink {
-        sink,
-        writer,
-        dtype,
-    })))
+    Ok(Box::into_raw(Box::new(vx_array_sink { writer })))
 }
 
 /// Opens a writable array stream, where sink is used to push values into the stream.
@@ -130,10 +132,7 @@ pub unsafe extern "C" fn vx_array_sink_push(
         let array = vx_array::try_as_ref(array)?;
         let sink = unsafe { &mut *sink };
 
-        vortex_ensure_eq!(*array.dtype(), sink.dtype);
-        RUNTIME
-            .block_on(sink.sink.send(Ok(array.clone())))
-            .map_err(|e| vortex_err!("Send error: {e}"))
+        RUNTIME.block_on(sink.writer.push(array.clone()))
     })
 }
 
@@ -146,17 +145,8 @@ pub unsafe extern "C" fn vx_array_sink_close(
 ) {
     try_or_default(error_out, || {
         vortex_ensure!(!sink.is_null(), "null sink");
-        let vx_array_sink {
-            sink,
-            writer,
-            dtype: _,
-        } = *unsafe { Box::from_raw(sink) };
-        drop(sink);
-
-        RUNTIME.block_on(async {
-            let _footer = writer.await?;
-            VortexResult::Ok(())
-        })?;
+        let vx_array_sink { writer, .. } = *unsafe { Box::from_raw(sink) };
+        RUNTIME.block_on(writer.finish())?;
 
         Ok(())
     })
@@ -169,7 +159,8 @@ pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
     if sink.is_null() {
         return;
     }
-    drop(unsafe { Box::from_raw(sink) });
+    let vx_array_sink { writer, .. } = *unsafe { Box::from_raw(sink) };
+    RUNTIME.block_on(writer.abort());
 }
 
 #[cfg(test)]
@@ -361,6 +352,15 @@ mod tests {
             let mut error = std::ptr::null_mut();
             let sink = vx_array_sink_open_file(session, path, vx_dtype_ptr, &raw mut error);
             assert!(error.is_null());
+
+            // A schema error must cross the C boundary without poisoning the sink.
+            let wrong = vx_array::new(buffer![1i32].into_array());
+            vx_array_sink_push(sink, wrong, &raw mut error);
+            assert!(!error.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+            vx_array_free(wrong);
+            error = std::ptr::null_mut();
 
             // Push multiple arrays
             for i in 0..3 {
