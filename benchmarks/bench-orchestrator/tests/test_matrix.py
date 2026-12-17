@@ -41,14 +41,11 @@ REGULAR_IDS = (
     "fineweb",
     "fineweb-s3",
     "polarsignals",
-    "polarsignals-export",
     "appian-nvme",
     "vortex-queries",
 )
 COMPACT_IDS = tuple(
-    benchmark_id
-    for benchmark_id in REGULAR_IDS
-    if benchmark_id not in {"polarsignals", "polarsignals-export", "vortex-queries"}
+    benchmark_id for benchmark_id in REGULAR_IDS if benchmark_id not in {"polarsignals", "vortex-queries"}
 )
 FULL_SUITE_IDS = ("tsbs-nvme", "tsm-bench-nvme", "job-nvme", "tpch-nested-nvme", "vortex-queries", "westermo")
 DEVELOP_IDS = (*REGULAR_IDS[:-1], *FULL_SUITE_IDS)
@@ -201,11 +198,12 @@ def test_pr_runs_only_the_default_scans() -> None:
     assert _group_targets("pr")["tpch-nvme"] == DEFAULT_SCANS
 
 
-def test_polarsignals_export_requests_ree_labels_through_file_integration() -> None:
-    [entry] = resolve_matrix("pr", ["polarsignals-export"])
+@pytest.mark.parametrize("preset", ["pr", "pr-full", "pr-all", "develop"])
+def test_polarsignals_shares_one_file_integration_job(preset: str) -> None:
+    entries = [entry for entry in resolve_matrix(preset) if entry["subcommand"] == "polarsignals"]
+    [entry] = entries
 
-    assert entry["subcommand"] == "polarsignals"
-    assert entry["options"] == "--opt run-end-labels=true"
+    assert entry["id"] == "polarsignals"
     assert entry["targets"] == [{"engine": "datafusion", "format": "vortex", "integration": "file", "scan": "v1"}]
     assert entry["dataset_dir"] == "polarsignals"
 
