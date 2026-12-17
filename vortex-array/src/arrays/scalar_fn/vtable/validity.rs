@@ -24,6 +24,9 @@ use crate::dtype::Nullability;
 use crate::executor::ExecutionCtx;
 use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::ReduceNode;
+use crate::scalar_fn::execute_fallible_validity;
 use crate::validity::Validity;
 
 #[array_slots(ScalarFnValidity)]
@@ -34,14 +37,18 @@ struct ValiditySlots {
 
 pub(crate) type ValidityArray = Array<ScalarFnValidity>;
 
-/// Special case for scalar functions whose validity is Irreducible.
-/// Does a single execute step of a child.
+/// Lazy validity for a scalar function whose validity cannot be reduced.
+///
+/// An infallible child needs one execution step to make progress. A fallible child must finish
+/// evaluating its visible values before the caller can observe their validity.
 #[derive(Clone, Debug)]
 pub(crate) struct ScalarFnValidity;
 
 impl Array<ScalarFnValidity> {
     pub(crate) fn new(child: ArrayRef) -> Self {
         let len = child.len();
+
+        // SAFETY: The only slot holds the child. Each child row produces one non-nullable bool.
         unsafe {
             Array::from_parts_unchecked(ArrayParts::new(
                 ScalarFnValidity,
@@ -101,8 +108,15 @@ impl VTable for ScalarFnValidity {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let len = array.len();
-        let child = array.child().clone().execute::<ArrayRef>(ctx)?;
-        Ok(ExecutionResult::done(child.validity()?.to_array(len)))
+        let child = array.child().clone();
+
+        let validity = if ArrayReduceNode::new(&child).is_infallible()? {
+            child.execute::<ArrayRef>(ctx)?.validity()?
+        } else {
+            execute_fallible_validity(child, ctx)?
+        };
+
+        Ok(ExecutionResult::done(validity.to_array(len)))
     }
 }
 

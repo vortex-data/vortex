@@ -515,12 +515,45 @@ fn the_bound_node_is_an_ordinary_call() -> VortexResult<()> {
         &DType::List(Arc::new(nullable_i32.clone()), Nullability::Nullable)
     );
     assert_eq!(&expr.return_dtype(&dtype)?, bound.dtype());
-    assert_eq!(bound.validity()?, is_not_null(col("l")).bind(&dtype)?);
     // Binding the node bound its lambda to the element's dtype.
     assert!(matches!(
         bound.as_::<ListTransform>(),
         ListTransformOptions::Bound(lambda) if lambda.is_bound_to(&[nullable_i32])
     ));
+    Ok(())
+}
+
+#[test]
+fn validity_preserves_lambda_overflow() -> VortexResult<()> {
+    let input = rows(list_of(
+        buffer![i32::MAX].into_array(),
+        &[0, 1],
+        Validity::NonNullable,
+    )?)?;
+    let expr = list_transform(col("l"), plus_one()?);
+    let check = is_not_null(expr.clone()).bind(input.dtype())?;
+
+    assert_eq!(expr.bind(input.dtype())?.validity()?, check);
+
+    let result = input.apply_bound(&check)?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert!(result.execute::<BoolArray>(&mut ctx).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn validity_reduces_for_an_infallible_lambda() -> VortexResult<()> {
+    let input = rows(lists()?)?;
+    let lambda = Lambda::new(["x"], eq(var("x"), lit(1_i32)))?;
+    let bound = list_transform(col("l"), lambda).bind(input.dtype())?;
+
+    assert_eq!(
+        bound.validity()?,
+        is_not_null(col("l")).bind(input.dtype())?
+    );
+
     Ok(())
 }
 

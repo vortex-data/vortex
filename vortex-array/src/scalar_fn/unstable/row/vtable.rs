@@ -117,6 +117,10 @@ impl<F: RowFn> ScalarFnVTable for F {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !F::INFALLIBLE || !node.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
         Ok(ReduceNodeValidity::Reduced(union_child_validities(node)?))
     }
 

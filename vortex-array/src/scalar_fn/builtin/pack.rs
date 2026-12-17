@@ -142,6 +142,10 @@ impl ScalarFnVTable for Pack {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !node.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
         Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())))
     }
 

@@ -174,6 +174,10 @@ impl ScalarFnVTable for Mask {
         _options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !node.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
         let input_validity = is_not_null_node(&node.child(0))?;
         Ok(ReduceNodeValidity::Reduced(input_validity.new_node(
             Boolean.bind(BooleanOperator::And),
@@ -182,6 +186,10 @@ impl ScalarFnVTable for Mask {
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
+        true
+    }
+
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
 }
