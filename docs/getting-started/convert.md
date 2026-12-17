@@ -25,4 +25,7 @@ vx convert yellow_tripdata_2024-01.parquet --strategy btrblocks
 
 # Compact: more aggressive compression
 vx convert yellow_tripdata_2024-01.parquet --strategy compact
+
+# Content-defined chunking: deduplication-friendly chunks for content-addressed storage
+vx convert yellow_tripdata_2024-01.parquet --content-defined-chunking
 ```
