@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Recursive compression of structural arrays: lists, list views, and physical slots.
+//! Compresses the children and validity of structural arrays.
+//!
+//! A struct owns its nulls. Its fields keep their declared dtypes even when the struct hides
+//! some of their values.
 
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
@@ -12,6 +15,7 @@ use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Decimal;
+use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
@@ -31,6 +35,7 @@ use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -40,8 +45,10 @@ use super::ROOT_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
 
-/// Execute only defined runs of a lazy leaf. A null struct can hide a failing cast, and the
-/// stored field still needs a value of its original dtype at every position.
+/// Evaluates a lazy leaf only where its ancestors expose the stored values.
+///
+/// A hidden value can fail a cast. Filling its slot with a default preserves the field's dtype
+/// and length without evaluating the cast.
 fn fill_undefined_leaf(
     field: &ArrayRef,
     defined: &Mask,
@@ -52,6 +59,7 @@ fn fill_undefined_leaf(
     debug_assert_eq!(field.len(), defined.len());
 
     let mut builder = builder_with_capacity_in(field.dtype(), field.len(), ctx.allocator());
+
     if let Mask::Values(bits) = defined {
         for &(start, end) in bits.slices() {
             builder.append_defaults(start - builder.len());
@@ -60,6 +68,7 @@ fn fill_undefined_leaf(
                 .append_to_builder(builder.as_mut(), ctx)?;
         }
     }
+
     builder.append_defaults(field.len() - builder.len());
 
     Ok(builder.finish())
@@ -90,8 +99,44 @@ pub(crate) fn leaf_validity_slot(array: &ArrayRef) -> Option<usize> {
 }
 
 impl CascadingCompressor {
-    /// Compresses struct fields with the nulls inherited from their ancestors. Each struct
-    /// stores its own validity so that non-nullable fields keep their declared dtype.
+    /// Passes ancestor masks through structs and lists to their lazy leaves.
+    pub(super) fn compress_defined(
+        &self,
+        array: &ArrayRef,
+        rows: &Definedness,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if rows.all_true() || array.is::<Constant>() {
+            return self.compress_with_ctx(array, compress_ctx, exec_ctx);
+        }
+
+        // A canonical container can still have lazy children. Pass the masks down before
+        // constant detection or scheme selection reads those children.
+        match array.dtype() {
+            DType::Struct(..) => {
+                let nested = array.clone().execute::<StructArray>(exec_ctx)?;
+                self.compress_struct(&nested, rows, compress_ctx, exec_ctx)
+            }
+            DType::FixedSizeList(..) => {
+                let lists = array.clone().execute::<FixedSizeListArray>(exec_ctx)?;
+                self.compress_fsl_dense(&lists, rows, &compress_ctx, exec_ctx)
+            }
+            DType::List(..) => {
+                let views = array.clone().execute::<ListViewArray>(exec_ctx)?;
+                self.compress_list_view_array(views, rows, compress_ctx, exec_ctx)
+            }
+            dtype if !dtype.is_nested() && !array.is_canonical() => {
+                let visible = rows.present() & rows.defined();
+                let leaf = fill_undefined_leaf(array, &visible, exec_ctx)?;
+
+                self.compress_with_ctx(&leaf, compress_ctx, exec_ctx)
+            }
+            _ => self.compress_with_ctx(array, compress_ctx, exec_ctx),
+        }
+    }
+
+    /// Compresses each field with its ancestors' nulls but stores only this struct's validity.
     pub(super) fn compress_struct(
         &self,
         array: &StructArray,
@@ -100,29 +145,14 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let defined = parent.struct_fields(array, exec_ctx)?;
+
         let fields = array
             .iter_unmasked_fields()
             .map(|field| {
-                let child_ctx = compress_ctx.fresh_root();
-                if defined.all_true() || field.is::<Constant>() {
-                    return self.compress_with_ctx(field, child_ctx, exec_ctx);
-                }
-
-                // Even a canonical struct can have lazy fields hidden by an ancestor's nulls.
-                if field.dtype().is_struct() {
-                    let nested = field.clone().execute::<StructArray>(exec_ctx)?;
-                    return self.compress_struct(&nested, &defined, child_ctx, exec_ctx);
-                }
-
-                // Builders recurse into every child and cannot represent unions.
-                if field.dtype().is_nested() || field.is_canonical() {
-                    return self.compress_with_ctx(field, child_ctx, exec_ctx);
-                }
-
-                let leaf = fill_undefined_leaf(field, defined.defined(), exec_ctx)?;
-                self.compress_with_ctx(&leaf, child_ctx, exec_ctx)
+                self.compress_defined(field, &defined, compress_ctx.fresh_root(), exec_ctx)
             })
             .collect::<VortexResult<Vec<_>>>()?;
+
         let validity = self.resolve_validity_with_len(
             array.struct_validity(),
             array.len(),
@@ -262,8 +292,15 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems =
-            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let elements = list_array.elements();
+        let child_ctx = compress_ctx.fresh_root();
+        let compressed_elems = if list_array.validity()?.definitely_no_nulls() {
+            self.compress_with_ctx(elements, child_ctx, exec_ctx)?
+        } else {
+            let rows = Definedness::new_true(list_array.len());
+            let visible = rows.list_elements(&list_array, exec_ctx)?;
+            self.compress_defined(elements, &visible, child_ctx, exec_ctx)?
+        };
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
@@ -300,11 +337,19 @@ impl CascadingCompressor {
     pub(super) fn compress_list_view_array(
         &self,
         list_view: ListViewArray,
+        rows: &Definedness,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let elements = list_view.elements();
+        let child_ctx = compress_ctx.fresh_root();
+        let compressed_elems = if elements.is_canonical() && !elements.dtype().is_nested() {
+            self.compress_with_ctx(elements, child_ctx, exec_ctx)?
+        } else {
+            // Even valid views can leave gaps in the elements array.
+            let visible = rows.list_view_elements(&list_view, exec_ctx)?;
+            self.compress_defined(elements, &visible, child_ctx, exec_ctx)?
+        };
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
@@ -359,7 +404,9 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let data_parts = map_array.into_data_parts();
-        let entries = self.compress_list_view_array(data_parts.entries, compress_ctx, exec_ctx)?;
+        let rows = Definedness::new_true(data_parts.entries.len());
+        let entries =
+            self.compress_list_view_array(data_parts.entries, &rows, compress_ctx, exec_ctx)?;
         let entries = entries
             .as_opt::<ListView>()
             .ok_or_else(|| vortex_err!("Compressed map entries became {}", entries.encoding_id()))?

@@ -114,6 +114,13 @@ fn compressor() -> CascadingCompressor {
     CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
 }
 
+fn probe_session() -> VortexSession {
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+
+    session
+}
+
 fn estimate_test_data() -> ArrayAndStats {
     let array = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
     ArrayAndStats::new(array, GenerateStatsOptions::default())
@@ -1519,7 +1526,7 @@ fn scheme_must_beat_referenced_bytes_not_held_bytes() -> VortexResult<()> {
     Ok(())
 }
 
-/// An extension type over fixed-size lists, like UUIDs over 16 bytes.
+/// An extension type that stores each value as a list of 16 unsigned integers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct BytesExtension;
 
@@ -1563,10 +1570,9 @@ impl ExtVTable for BytesExtension {
     }
 
     fn unpack_native<'a>(
-        dtype: &'a ExtDType<Self>,
+        _dtype: &'a ExtDType<Self>,
         value: &'a ScalarValue,
     ) -> VortexResult<&'a ScalarValue> {
-        vortex_ensure!(*dtype.metadata() != u8::MAX, "unexpected scalar access");
         Ok(value)
     }
 }
@@ -1707,10 +1713,10 @@ fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
 
 #[test]
 fn wide_constant_fsl_uses_one_dictionary_row() -> VortexResult<()> {
-    let session = VortexSession::empty();
-    vortex_aggregates::initialize(&session);
+    let session = probe_session();
     let probes = session.get::<FixedSizeListProbes>();
     let mut ctx = session.create_execution_ctx();
+
     let values = PrimitiveArray::from_iter((0..16_384u32).cycle().take(4 * 16_384));
     let input = FixedSizeListArray::try_new(values.into_array(), 16_384, Validity::NonNullable, 4)?
         .into_array();
@@ -1728,8 +1734,10 @@ fn wide_constant_fsl_uses_one_dictionary_row() -> VortexResult<()> {
 
     let decoded = compressed.clone().execute::<FixedSizeListArray>(&mut ctx)?;
     assert_eq!(probes.count(), 0);
+
     let rewritten = compressor().compress(&compressed, &mut ctx)?;
     assert_eq!(probes.count(), 0);
+
     assert_arrays_eq!(decoded, &input, &mut ctx);
     assert_arrays_eq!(&rewritten, &input, &mut ctx);
 
@@ -1812,6 +1820,40 @@ fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
 }
 
 #[test]
+fn null_struct_hides_casts_in_list_elements() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef, ctx: &mut ExecutionCtx| {
+        let fixed = FixedSizeListArray::try_new(values.clone(), 2, Validity::NonNullable, 3)?;
+        let views = ListViewArray::try_new(
+            values,
+            buffer![0u32, 1, 4].into_array(),
+            buffer![2u32, 3, 2].into_array(),
+            Validity::NonNullable,
+            ctx,
+        )?;
+
+        StructArray::try_new(
+            ["fixed", "views"].into(),
+            [fixed.into_array(), views.into_array()],
+            3,
+            Validity::from_iter([true, false, true]),
+        )
+    };
+
+    // The hidden view shares its first element with a visible list. Only -1 and -2 are hidden.
+    let values = buffer![5i32, 6, -1, -2, 7, 8]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values, &mut ctx)?.into_array();
+    let expected = nested(buffer![5u8, 6, 0, 0, 7, 8].into_array(), &mut ctx)?;
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
 fn nested_struct_inherits_nulls_before_executing_a_cast() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let nested = |values: ArrayRef| {
@@ -1870,16 +1912,25 @@ fn nullable_struct_preserves_encoded_union_fields() -> VortexResult<()> {
 
 #[test]
 fn constant_extension_never_reads_a_nested_scalar() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
+    let session = probe_session();
+    let probes = session.get::<FixedSizeListProbes>();
+    let mut ctx = session.create_execution_ctx();
+
     let values = PrimitiveArray::from_iter((0..16u64).cycle().take(64));
     let storage = FixedSizeListArray::try_new(values.into_array(), 16, Validity::NonNullable, 4)?;
-    let dtype = ExtDType::<BytesExtension>::try_new(u8::MAX, Nullability::NonNullable)?.erased();
+    let dtype = ExtDType::<BytesExtension>::try_new(0, Nullability::NonNullable)?.erased();
     let input = ExtensionArray::try_new(dtype, storage.into_array())?.into_array();
-    assert!(input.execute_scalar(0, &mut ctx).is_err());
 
     let compressed = compressor().compress(&input, &mut ctx)?;
-    assert!(compressed.is::<Dict>());
+    assert_eq!(probes.count(), 0);
     assert_eq!(compressed.as_::<Dict>().values().len(), 1);
+
+    // Reading an extension scalar must probe its fixed-size list storage.
+    input.execute_scalar(0, &mut ctx)?;
+    assert_eq!(probes.count(), 1);
+
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
     Ok(())
 }
 

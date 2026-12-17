@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Core cascading compression flow.
+//! Chooses compression schemes for an array and its children.
+//!
+//! The compressor can reuse a single nested row before it decodes the full array. Otherwise,
+//! schemes compete on samples of the compacted array.
 
 use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
@@ -102,7 +105,8 @@ impl Scheme for FixedSizeListDenseScheme {
             .array()
             .clone()
             .execute::<FixedSizeListArray>(exec_ctx)?;
-        compressor.compress_fsl_dense(&fsl_array, &compress_ctx, exec_ctx)
+        let rows = Definedness::new_true(fsl_array.len());
+        compressor.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx)
     }
 }
 
@@ -188,8 +192,7 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        // A dictionary can supply its selected row directly. The length guard also stops the
-        // recursive call on that row from trying to encode it as another dictionary.
+        // A dictionary with one code can supply the selected row before we decode its values.
         let row = if self.allow_constant
             && !compress_ctx.is_sample()
             && array.len() > 1
@@ -204,26 +207,28 @@ impl CascadingCompressor {
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
 
-        if let Some(row) = row {
-            if row.is_invalid(0, exec_ctx)? {
+        let candidate = match row {
+            None => None,
+            Some(row) if row.is_invalid(0, exec_ctx)? => {
                 let null = Scalar::null(array.dtype().clone());
-                let compressed = ConstantArray::new(null, array.len()).into_array();
-                trace::record_compress_outcome(&span, before_nbytes, compressed.nbytes());
-                return Ok(compressed);
+                Some(ConstantArray::new(null, array.len()).into_array())
             }
+            Some(row) => {
+                let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+                let repeated = DictArray::repeat(compressed, array.len())?.into_array();
 
-            let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
-            let repeated = DictArray::repeat(compressed, array.len())?.into_array();
-            let repeated_nbytes = repeated.nbytes();
-            if repeated_nbytes < before_nbytes {
-                trace::record_compress_outcome(&span, before_nbytes, repeated_nbytes);
-                return Ok(repeated);
+                (repeated.nbytes() < before_nbytes).then_some(repeated)
             }
-        }
+        };
 
-        let canonical = array.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
-        let compact = canonical.compact(exec_ctx)?;
-        let compressed = self.compress_canonical(compact, compress_ctx, exec_ctx)?;
+        let compressed = match candidate {
+            Some(compressed) => compressed,
+            None => {
+                let canonical = array.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
+                let compact = canonical.compact(exec_ctx)?;
+                self.compress_canonical(compact, compress_ctx, exec_ctx)?
+            }
+        };
 
         trace::record_compress_outcome(&span, before_nbytes, compressed.nbytes());
 
@@ -266,6 +271,7 @@ impl CascadingCompressor {
         let child_ctx = parent_ctx
             .clone()
             .descend_with_scheme(parent_id, child_index);
+
         if child.dtype().is_nested() {
             return self.compress_with_ctx(child, child_ctx, exec_ctx);
         }
@@ -319,8 +325,8 @@ impl CascadingCompressor {
                 )
             }
             Canonical::List(list_view_array) => {
-                // Compaction trims the ends of the elements array. Sparse views can still have
-                // large gaps between lists.
+                // A single view can use a slice. Pack sparse views to drop gaps, but keep dense
+                // overlapping views so that shared elements are not copied for each list.
                 if list_view_array.len() == 1
                     || list_view_array.is_zero_copy_to_list()
                     || list_view_array.elements().is_empty()
@@ -330,11 +336,21 @@ impl CascadingCompressor {
                     let list_array = list_from_list_view(list_view_array, exec_ctx)?;
                     self.compress_list_array(list_array, compress_ctx, exec_ctx)
                 } else {
-                    self.compress_list_view_array(list_view_array, compress_ctx, exec_ctx)
+                    let rows = Definedness::new_true(list_view_array.len());
+                    self.compress_list_view_array(list_view_array, &rows, compress_ctx, exec_ctx)
                 }
             }
             Canonical::Map(map_array) => self.compress_map_array(map_array, compress_ctx, exec_ctx),
             Canonical::FixedSizeList(fsl_array) => {
+                let rows = Definedness::new_true(fsl_array.len());
+
+                // Whole-list schemes decode every element, including casts hidden by null lists.
+                if !fsl_array.validity()?.definitely_no_nulls()
+                    && !fsl_array.elements().is_canonical()
+                {
+                    return self.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx);
+                }
+
                 // Canonicalize the elements first, so that schemes see the list's real size and
                 // their output is accepted only if it beats it.
                 let elements = fsl_array
@@ -362,7 +378,7 @@ impl CascadingCompressor {
                     return Ok(compressed);
                 }
 
-                self.compress_fsl_dense(&fsl_array, &compress_ctx, exec_ctx)
+                self.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx)
             }
             Canonical::Extension(ext_array) => {
                 // Extension schemes (such as temporal) compete on a sample against
@@ -486,8 +502,8 @@ impl CascadingCompressor {
             ));
         }
 
-        // A sample can be constant even when the full array varies. Keep nested values out of
-        // this path because extracting a list scalar would read every element.
+        // A constant sample does not imply a constant column. Only flat values can use scalar
+        // compression, even when a dictionary did not save space for a nested value.
         if self.allow_constant
             && !compress_ctx.is_sample()
             && !array.dtype().is_nested()
@@ -585,16 +601,23 @@ impl CascadingCompressor {
 }
 
 impl CascadingCompressor {
-    /// Compresses a `FixedSizeList` densely by compressing its elements from a fresh root context
-    /// (preserving sampling mode) and resolving its validity.
-    fn compress_fsl_dense(
+    /// Keeps all fixed-size list slots, including those hidden by a null list or ancestor.
+    pub(super) fn compress_fsl_dense(
         &self,
         fsl_array: &FixedSizeListArray,
+        rows: &Definedness,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(fsl_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let elements = fsl_array.elements();
+        let child_ctx = compress_ctx.fresh_root();
+        let compressed_elems = if elements.is_canonical() && !elements.dtype().is_nested() {
+            self.compress_with_ctx(elements, child_ctx, exec_ctx)?
+        } else {
+            let visible = rows.fixed_size_list_elements(fsl_array, exec_ctx)?;
+            self.compress_defined(elements, &visible, child_ctx, exec_ctx)?
+        };
+
         Ok(FixedSizeListArray::try_new(
             compressed_elems,
             fsl_array.list_size(),

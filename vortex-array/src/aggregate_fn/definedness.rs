@@ -70,11 +70,19 @@ use vortex_mask::Mask;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
+use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
+use crate::arrays::filter::compute_mask_for_fsl_elements;
+use crate::arrays::filter::filter_listview;
+use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
+use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArraySlotsExt;
 use crate::arrays::list::element_mask_from_offsets;
+use crate::arrays::listview::ListViewArrayExt;
+use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::match_each_integer_ptype;
@@ -181,19 +189,79 @@ impl Definedness {
         Self::try_new(self.present.clone(), defined)
     }
 
+    /// Marks the elements of each visible, valid fixed-size list as present.
+    ///
+    /// A null list occupies the same number of slots as a valid list, but its elements are
+    /// absent from the logical column. The masks must have one bit per list.
+    pub fn fixed_size_list_elements(
+        &self,
+        array: &FixedSizeListArray,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let lists = self.valid_lists(array.as_ref(), ctx)?;
+        let len = array.elements().len();
+        if len == 0 {
+            return Ok(Self::new_true(0));
+        }
+
+        let present = match lists {
+            Mask::AllTrue(_) => Mask::new_true(len),
+            Mask::AllFalse(_) => Mask::new_false(len),
+            Mask::Values(values) => {
+                compute_mask_for_fsl_elements(&values, array.list_size() as usize)
+            }
+        };
+
+        Self::try_new(present, Mask::new_true(len))
+    }
+
+    /// Marks each stored element referenced by at least one visible, valid list view.
+    ///
+    /// Overlapping views share a single bit per element. This mask describes visibility, not
+    /// how often a reader sees each element. The input masks must have one bit per view.
+    pub fn list_view_elements(
+        &self,
+        array: &ListViewArray,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let lists = self.valid_lists(array.as_ref(), ctx)?;
+        let len = array.elements().len();
+        if len == 0 {
+            return Ok(Self::new_true(0));
+        }
+
+        // Filtering the views preserves the indices into the original elements array.
+        let present = match lists {
+            Mask::AllFalse(_) => Mask::new_false(len),
+            Mask::AllTrue(_) => array.compute_referenced_elements_mask(ctx)?,
+            Mask::Values(values) => {
+                filter_listview(array, &values).compute_referenced_elements_mask(ctx)?
+            }
+        };
+
+        Self::try_new(present, Mask::new_true(len))
+    }
+
+    /// Selects the lists whose elements belong to the logical column.
+    fn valid_lists(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
+        vortex_ensure_eq!(self.len(), array.len());
+        let lists = &self.present & &self.defined;
+        let validity = array.validity()?;
+        if lists.all_false() || validity.definitely_no_nulls() {
+            return Ok(lists);
+        }
+
+        Ok(&validity.execute_mask(array.len(), ctx)? & &lists)
+    }
+
     /// The definedness on the elements of the list `array`. An element is present if a present,
     /// defined and valid list holds it. Every present element is defined.
     ///
     /// The elements of null lists, and any elements before the first or after the last offset,
     /// are absent.
     pub fn list_elements(&self, array: &ListArray, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        vortex_ensure_eq!(self.len(), array.len());
+        let lists = self.valid_lists(array.as_ref(), ctx)?;
         let elements_len = array.elements().len();
-        let mut lists = &self.present & &self.defined;
-        let validity = array.as_ref().validity()?;
-        if !lists.all_false() && !validity.definitely_no_nulls() {
-            lists = &validity.execute_mask(array.len(), ctx)? & &lists;
-        }
 
         if lists.all_false() || elements_len == 0 {
             return Self::try_new(Mask::new_false(elements_len), Mask::new_true(elements_len));

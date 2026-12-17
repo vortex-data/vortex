@@ -56,6 +56,9 @@ mod take;
 mod union;
 mod varbinview;
 
+pub(crate) use fixed_size_list::compute_mask_for_fsl_elements;
+pub(crate) use listview::filter_listview;
+
 /// Lazily filters a [`Validity`] with a partially selective mask.
 pub(crate) fn filter_validity(validity: Validity, mask: &MaskValuesRef) -> Validity {
     validity
