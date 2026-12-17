@@ -116,9 +116,8 @@ impl ZonedData {
     /// The data of a layout as a file stores it: over a column of `column_dtype`, with the zone
     /// length and the aggregates of each zone map in child order.
     ///
-    /// If the session does not know an aggregate of a zone map but allows unknown plugins, the
-    /// zone map has no aggregates and is not [readable](ZoneMapSpec::is_readable): the dtype of
-    /// its table is unknown too, so an empty table stands in for it.
+    /// A zone map needs every aggregate's state dtype to reconstruct its table. Keep the
+    /// original specs of an unreadable map for serialization. Other maps can still prune.
     pub(super) fn from_stored(
         column_dtype: &DType,
         zone_maps: impl IntoIterator<Item = (usize, Arc<[pb::AggregateFn]>)>,
@@ -127,21 +126,19 @@ impl ZonedData {
     ) -> VortexResult<Self> {
         let mut specs = Vec::new();
         let mut unknown_aggregates = Vec::new();
+
         for (zone_len, aggregate_specs) in zone_maps {
-            // A legacy writer could store aggregates that no longer support the logical type.
-            // Without every state dtype we cannot reconstruct this table. Keep the data and any
-            // other zone maps readable, and retain the original specs for serialization.
             let aggregate_fns =
-                try_aggregate_fns_from_specs(&aggregate_specs, session)?.filter(|fns| {
-                    fns.iter()
-                        .all(|aggregate| aggregate.state_dtype(column_dtype).is_some())
-                });
+                try_aggregate_fns_from_specs(&aggregate_specs, column_dtype, session)?;
             unknown_aggregates.push(aggregate_fns.is_none().then_some(aggregate_specs));
-            let aggregate_fns = aggregate_fns.unwrap_or_else(|| Arc::new([]));
+
+            let aggregate_fns = aggregate_fns.unwrap_or_default();
             specs.push(ZoneMapSpec::new(column_dtype, zone_len, aggregate_fns));
         }
+
         let mut data = Self::try_new(specs, logical_stats)?;
         data.unknown_aggregates = unknown_aggregates.into();
+
         Ok(data)
     }
 
