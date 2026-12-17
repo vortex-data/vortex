@@ -90,6 +90,8 @@ pub(crate) fn leaf_validity_slot(array: &ArrayRef) -> Option<usize> {
 }
 
 impl CascadingCompressor {
+    /// Compresses struct fields with the nulls inherited from their ancestors. Each struct
+    /// stores its own validity so that non-nullable fields keep their declared dtype.
     pub(super) fn compress_struct(
         &self,
         array: &StructArray,
@@ -106,8 +108,7 @@ impl CascadingCompressor {
                     return self.compress_with_ctx(field, child_ctx, exec_ctx);
                 }
 
-                // Even a canonical struct can have lazy fields. Carry ancestor nulls down to
-                // those fields while preserving each struct's own validity on disk.
+                // Even a canonical struct can have lazy fields hidden by an ancestor's nulls.
                 if field.dtype().is_struct() {
                     let nested = field.clone().execute::<StructArray>(exec_ctx)?;
                     return self.compress_struct(&nested, &defined, child_ctx, exec_ctx);
