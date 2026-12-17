@@ -128,7 +128,14 @@ impl ZonedData {
         let mut specs = Vec::new();
         let mut unknown_aggregates = Vec::new();
         for (zone_len, aggregate_specs) in zone_maps {
-            let aggregate_fns = try_aggregate_fns_from_specs(&aggregate_specs, session)?;
+            // A legacy writer could store aggregates that no longer support the logical type.
+            // Without every state dtype we cannot reconstruct this table. Keep the data and any
+            // other zone maps readable, and retain the original specs for serialization.
+            let aggregate_fns =
+                try_aggregate_fns_from_specs(&aggregate_specs, session)?.filter(|fns| {
+                    fns.iter()
+                        .all(|aggregate| aggregate.state_dtype(column_dtype).is_some())
+                });
             unknown_aggregates.push(aggregate_fns.is_none().then_some(aggregate_specs));
             let aggregate_fns = aggregate_fns.unwrap_or_else(|| Arc::new([]));
             specs.push(ZoneMapSpec::new(column_dtype, zone_len, aggregate_fns));
