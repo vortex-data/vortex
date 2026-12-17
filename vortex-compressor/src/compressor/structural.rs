@@ -13,6 +13,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::Bool;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::FixedSizeListArray;
@@ -25,6 +26,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::bool::BoolSlots;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::decimal::DecimalSlots;
 use vortex_array::arrays::fixed_size_binary::FixedSizeBinarySlots;
 use vortex_array::arrays::list::ListArrayExt;
@@ -127,6 +129,14 @@ impl CascadingCompressor {
                 self.compress_list_view_array(views, rows, compress_ctx, exec_ctx)
             }
             dtype if !dtype.is_nested() && !array.is_canonical() => {
+                // Sampling concatenates slices of a leaf. Replacing stored values under null
+                // parents with defaults can make a constant leaf look nonconstant.
+                if let Some(chunks) = array.as_opt::<Chunked>()
+                    && chunks.iter_chunks().all(|chunk| chunk.is_canonical())
+                {
+                    return self.compress_with_ctx(array, compress_ctx, exec_ctx);
+                }
+
                 let visible = rows.present() & rows.defined();
                 let leaf = fill_undefined_leaf(array, &visible, exec_ctx)?;
 
