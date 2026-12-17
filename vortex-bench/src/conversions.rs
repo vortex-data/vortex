@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
@@ -52,7 +53,6 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
-use vortex::file::WriteStrategyBuilder;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex::layout::layouts::compressed::CompressingStrategy;
@@ -68,6 +68,7 @@ use wkb::reader::read_wkb;
 use wkb::writer::WriteOptions;
 use wkb::writer::write_geometry;
 
+use crate::BenchmarkDataset;
 use crate::CompactionStrategy;
 use crate::Format;
 use crate::SESSION;
@@ -254,6 +255,16 @@ pub async fn convert_parquet_file_to_vortex(
     output_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
+    convert_file(parquet_path, output_path, compaction, None).await
+}
+
+async fn convert_file(
+    parquet_path: &Path,
+    output_path: &Path,
+    compaction: CompactionStrategy,
+    strategy: Option<Arc<dyn LayoutStrategy>>,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
     let mut file = File::open(parquet_path).await?;
     let metadata = ArrowReaderMetadata::load_async(&mut file, ArrowReaderOptions::new()).await?;
 
@@ -285,12 +296,23 @@ pub async fn convert_parquet_file_to_vortex(
         .open(output_path)
         .await?;
 
-    write_options_for(compaction, &dtype, is_spatialbench(parquet_path))
+    let options = match strategy {
+        Some(strategy) => SESSION.write_options().with_strategy(strategy),
+        None => write_options_for(compaction, &dtype, is_spatialbench(parquet_path)),
+    };
+    let summary = options
         .write(
             &mut output_file,
             ArrayStreamExt::boxed(ArrayStreamAdapter::new(dtype, stream)),
         )
         .await?;
+    debug!(
+        file = %output_path.display(),
+        rows = summary.row_count(),
+        bytes = summary.size(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "Converted Parquet to Vortex"
+    );
 
     Ok(())
 }
@@ -324,12 +346,7 @@ fn write_options_for(
         return compaction.apply_options(SESSION.write_options());
     }
 
-    let mut builder = WriteStrategyBuilder::from_session(&SESSION);
-    if matches!(compaction, CompactionStrategy::Compact) {
-        builder = builder.with_btrblocks_builder(
-            BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        );
-    }
+    let mut builder = compaction.strategy_builder();
     for name in binary_fields {
         builder = builder.with_field_writer(FieldPath::from_name(name), no_dict_layout());
     }
@@ -355,6 +372,27 @@ pub async fn convert_parquet_directory_to_vortex(
     input_path: &Path,
     compaction: CompactionStrategy,
 ) -> anyhow::Result<()> {
+    convert_directory(input_path, compaction, None).await
+}
+
+/// Converts a benchmark's Parquet files using its dataset-specific Vortex settings.
+pub async fn convert_benchmark_to_vortex(
+    input_path: &Path,
+    compaction: CompactionStrategy,
+    dataset: &BenchmarkDataset,
+) -> anyhow::Result<()> {
+    let strategy = match dataset {
+        BenchmarkDataset::JsonBench { shredding, .. } => shredding.write_strategy(compaction),
+        _ => None,
+    };
+    convert_directory(input_path, compaction, strategy).await
+}
+
+async fn convert_directory(
+    input_path: &Path,
+    compaction: CompactionStrategy,
+    strategy: Option<Arc<dyn LayoutStrategy>>,
+) -> anyhow::Result<()> {
     let (format, dir_name) = match compaction {
         CompactionStrategy::Compact => (Format::VortexCompact, Format::VortexCompact.name()),
         CompactionStrategy::Default => (Format::OnDiskVortex, Format::OnDiskVortex.name()),
@@ -378,6 +416,7 @@ pub async fn convert_parquet_directory_to_vortex(
     let concurrency = calculate_concurrency();
     futures::stream::iter(iter)
         .map(|dir_entry| {
+            let strategy = strategy.clone();
             let filename = {
                 let mut temp = dir_entry.path();
                 temp.set_extension("");
@@ -393,8 +432,7 @@ pub async fn convert_parquet_directory_to_vortex(
                             "Processing file '{filename}' with {:?} strategy",
                             compaction
                         );
-                        convert_parquet_file_to_vortex(&parquet_file_path, &vtx_file, compaction)
-                            .await
+                        convert_file(&parquet_file_path, &vtx_file, compaction, strategy).await
                     })
                     .await
                     .expect("Failed to write Vortex file")
