@@ -34,6 +34,7 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Map;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RepeatedArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::SliceArray;
 use vortex_array::arrays::StructArray;
@@ -1807,6 +1808,63 @@ fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
     let input = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 3)?.into_array();
     let compressed = compressor().compress(&input, &mut ctx)?;
     assert!(compressed.is::<Dict>());
+    Ok(())
+}
+
+#[test]
+fn nested_struct_inherits_nulls_before_executing_a_cast() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef| {
+        let inner = StructArray::try_new(
+            ["value"].into(),
+            vec![values],
+            4,
+            Validity::from_iter([true, true, false, true]),
+        )?;
+        StructArray::try_new(
+            ["inner"].into(),
+            vec![inner.into_array()],
+            4,
+            Validity::from_iter([true, false, true, true]),
+        )
+    };
+    let values = buffer![7i32, -1, -2, 9]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values)?.into_array();
+    let expected = nested(buffer![7u8, 0, 0, 9].into_array())?;
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn nullable_struct_preserves_encoded_union_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let value = Scalar::from(7i32);
+    let variants = UnionVariants::try_new(["a"].into(), vec![value.dtype().clone()], vec![0])?;
+    let scalar = Scalar::union(variants, 0, value, Nullability::NonNullable)?;
+    let union = ConstantArray::new(scalar, 2).into_array();
+    let row = StructArray::try_new(
+        ["u"].into(),
+        vec![union.slice(0..1)?],
+        1,
+        Validity::NonNullable,
+    )?;
+    let repeated = RepeatedArray::try_new(row.into_array(), 2)?;
+    let input = StructArray::try_new(
+        ["direct", "nested"].into(),
+        vec![union, repeated.into_array()],
+        2,
+        Validity::from_iter([true, false]),
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
     Ok(())
 }
 

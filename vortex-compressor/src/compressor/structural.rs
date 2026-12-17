@@ -8,6 +8,7 @@ use vortex_array::ArraySlots;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::Bool;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Decimal;
@@ -17,6 +18,7 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::bool::BoolSlots;
 use vortex_array::arrays::decimal::DecimalSlots;
@@ -26,6 +28,7 @@ use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::VarBinViewSlots;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::validity::Validity;
@@ -37,16 +40,16 @@ use super::ROOT_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
 
-/// A null struct can hide a failing cast. Skip those positions during execution and fill them
-/// with defaults because a stored field must keep its length and can be non-nullable.
-pub(super) fn fill_undefined(
+/// Execute only defined runs of a lazy leaf. A null struct can hide a failing cast, and the
+/// stored field still needs a value of its original dtype at every position.
+fn fill_undefined_leaf(
     field: &ArrayRef,
     defined: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    if defined.all_true() || field.is_canonical() {
-        return Ok(field.clone());
-    }
+    debug_assert!(!field.dtype().is_nested());
+    debug_assert!(!defined.all_true());
+    debug_assert_eq!(field.len(), defined.len());
 
     let mut builder = builder_with_capacity_in(field.dtype(), field.len(), ctx.allocator());
     if let Mask::Values(bits) = defined {
@@ -87,6 +90,54 @@ pub(crate) fn leaf_validity_slot(array: &ArrayRef) -> Option<usize> {
 }
 
 impl CascadingCompressor {
+    pub(super) fn compress_struct(
+        &self,
+        array: &StructArray,
+        parent: &Definedness,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let defined = parent.struct_fields(array, exec_ctx)?;
+        let fields = array
+            .iter_unmasked_fields()
+            .map(|field| {
+                let child_ctx = compress_ctx.fresh_root();
+                if defined.all_true() || field.is::<Constant>() {
+                    return self.compress_with_ctx(field, child_ctx, exec_ctx);
+                }
+
+                // Even a canonical struct can have lazy fields. Carry ancestor nulls down to
+                // those fields while preserving each struct's own validity on disk.
+                if field.dtype().is_struct() {
+                    let nested = field.clone().execute::<StructArray>(exec_ctx)?;
+                    return self.compress_struct(&nested, &defined, child_ctx, exec_ctx);
+                }
+
+                // Builders recurse into every child and cannot represent unions.
+                if field.dtype().is_nested() || field.is_canonical() {
+                    return self.compress_with_ctx(field, child_ctx, exec_ctx);
+                }
+
+                let leaf = fill_undefined_leaf(field, defined.defined(), exec_ctx)?;
+                self.compress_with_ctx(&leaf, child_ctx, exec_ctx)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let validity = self.resolve_validity_with_len(
+            array.struct_validity(),
+            array.len(),
+            &compress_ctx,
+            exec_ctx,
+        )?;
+
+        Ok(StructArray::try_new_with_dtype(
+            fields,
+            array.struct_fields().clone(),
+            array.len(),
+            validity,
+        )?
+        .into_array())
+    }
+
     /// Compresses a validity bitmap with the enabled boolean schemes, returning `None` when the
     /// result's buffers are no smaller than the bitmap's. The comparison is of buffer bytes, so it
     /// does not count the metadata a compressed bitmap adds when serialized.

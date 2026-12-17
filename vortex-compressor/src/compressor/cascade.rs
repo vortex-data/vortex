@@ -20,7 +20,6 @@ use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
@@ -31,7 +30,6 @@ use vortex_array::arrays::listview::DEFAULT_REBUILD_DENSITY_THRESHOLD;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -41,7 +39,6 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
-use super::structural::fill_undefined;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -299,30 +296,12 @@ impl CascadingCompressor {
             leaf @ Canonical::FixedSizeBinary(_) => Ok(self
                 .compress_leaf_validity(leaf, None, &compress_ctx, exec_ctx)?
                 .into_array()),
-            Canonical::Struct(struct_array) => {
-                let fields_defined = Definedness::new_true(struct_array.len())
-                    .struct_fields(&struct_array, exec_ctx)?;
-                let fields = struct_array
-                    .iter_unmasked_fields()
-                    .map(|field| {
-                        let field = fill_undefined(field, fields_defined.defined(), exec_ctx)?;
-                        self.compress_with_ctx(&field, compress_ctx.fresh_root(), exec_ctx)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                Ok(StructArray::try_new(
-                    struct_array.names().clone(),
-                    fields,
-                    struct_array.len(),
-                    self.resolve_validity_with_len(
-                        struct_array.struct_validity(),
-                        struct_array.len(),
-                        &compress_ctx,
-                        exec_ctx,
-                    )?,
-                )?
-                .into_array())
-            }
+            Canonical::Struct(array) => self.compress_struct(
+                &array,
+                &Definedness::new_true(array.len()),
+                compress_ctx,
+                exec_ctx,
+            ),
             Canonical::Union(union_array) => {
                 let type_ids = self.compress_with_ctx(
                     union_array.type_ids(),
