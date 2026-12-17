@@ -206,9 +206,7 @@ def test_polarsignals_export_requests_ree_labels_through_file_integration() -> N
 
     assert entry["subcommand"] == "polarsignals"
     assert entry["options"] == "--opt run-end-labels=true"
-    assert entry["targets"] == [
-        {"engine": "datafusion", "format": "vortex", "integration": "file", "scan": "v1"}
-    ]
+    assert entry["targets"] == [{"engine": "datafusion", "format": "vortex", "integration": "file", "scan": "v1"}]
     assert entry["dataset_dir"] == "polarsignals"
 
 
