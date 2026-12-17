@@ -5,13 +5,10 @@
 
 #include <stdint.h>
 
-// Support kernels for OnPair GPU decompression. The per-batch output-offsets
-// regeneration lives in the CUB shim (`cub/kernels/onpair.cu`), where the
-// reduction and exclusive scan run as one fused sweep; this module holds the
-// window-bounds and view-construction kernels launched around the decode.
+// OnPair window-bounds and view-construction kernels. `onpair_offsets.cu`
+// computes the per-batch byte offsets used to locate the decode window.
 
-// Tokens per decode batch. Must match `ONPAIR_TOKENS_PER_BATCH` in
-// `cub/kernels/onpair.cu` and `TOKENS_PER_BATCH` in the Rust launch code.
+// Must match `TOKENS_PER_BATCH` in `onpair_offsets.cu` and the Rust launch code.
 constexpr uint32_t ONPAIR_TOKENS_PER_BATCH = 128;
 
 // Token and byte positions of the visible code window's bounds, resolved
@@ -21,18 +18,18 @@ constexpr uint32_t ONPAIR_TOKENS_PER_BATCH = 128;
 // child — the offsets are nondecreasing, so the window's min and max are its
 // first and last elements — and each boundary's byte position is the
 // whole-batch prefix from `chunk_offsets` plus a warp reduction over the
-// boundary batch's head `[batch_start, boundary)`. Launched after the offsets
-// sweep with one 32-thread block per boundary: block 0 resolves
+// boundary batch's head `[batch_start, boundary)`. Once the batch offsets are
+// ready, one 32-thread block runs per boundary: block 0 resolves
 // `codes_offsets[0]`, block 1 resolves `codes_offsets[last]`. The raw token
 // boundary is written to `scratch[blockIdx.x]` (a signed negative offset
 // sign-extends huge and fails the host's post-readback range validation; the
 // reduction clamps it to `total_tokens` so a corrupt offset cannot read out
 // of bounds) and the byte position to `scratch[2 + blockIdx.x]`. Block 0
-// also packs the sweep's outputs into the scratch — the full decoded heap
+// also packs two batch-offset results into the scratch — the full decoded heap
 // size (`chunk_offsets`'s last entry) into `scratch[4]` and the corruption
 // status flag into `scratch[5]` — so the host gates the decode kernel on a
 // single readback. A code outside the dictionary contributes zero bytes
-// (the sweep already raised the status flag the host checks before trusting
+// (the batch-offset kernel raised the status flag the host checks before trusting
 // the scratch). `CodeT` is the code stream's element type (u16 natively, u8
 // when the compressor narrowed the codes); `OffsetT` is the `codes_offsets`
 // element type.

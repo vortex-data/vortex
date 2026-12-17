@@ -53,7 +53,8 @@ impl ArrayPlugin for Pivco {
         let metadata = trimmed.to_metadata(validity_child.is_some())?;
         let buffers = vec![
             trimmed.block_offsets().try_to_host_sync()?,
-            trimmed.payload().try_to_host_sync()?,
+            trimmed.headers().try_to_host_sync()?,
+            trimmed.bodies().try_to_host_sync()?,
         ];
         Ok(Some(ArraySerialization::new(
             pivco_id(),
@@ -84,13 +85,13 @@ impl ArrayPlugin for Pivco {
         } = parts;
 
         vortex_ensure!(
-            matches!(dtype, DType::Primitive(PType::U8, _)),
-            "PivcoArray requires a u8 dtype, got {dtype}"
+            matches!(dtype, DType::Primitive(PType::U8, _) | DType::Bool(_)),
+            "PivcoArray requires a u8 or bool dtype, got {dtype}"
         );
         vortex_ensure_eq!(
             buffers.len(),
-            2,
-            "PivcoArray expects 2 buffers (block_offsets, payload), got {}",
+            3,
+            "PivcoArray expects 3 buffers (block_offsets, headers, bodies), got {}",
             buffers.len()
         );
 
@@ -134,8 +135,7 @@ impl ArrayPlugin for Pivco {
             last_block_len,
             Arc::new(tree),
             Arc::from(metadata.tree_bytes),
-            buffers[0].clone(),
-            buffers[1].clone(),
+            [buffers[0].clone(), buffers[1].clone(), buffers[2].clone()],
         )?;
         Ok(Pivco::try_new(dtype.clone(), len, data, validity)?.into_array())
     }

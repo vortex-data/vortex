@@ -53,6 +53,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_binned::Binned;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
@@ -97,8 +98,10 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
+use crate::schemes::float::BinnedFloatScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
@@ -765,12 +768,13 @@ fn compressor_with_patched(schemes: &[&'static dyn Scheme], patched: bool) -> Bt
     builder.build()
 }
 
-/// ALP stores the values it cannot encode as patches, which it keeps as they are, inside ALP or in
-/// a `Patched` array around it when the Patched IDs are allowed.
+/// ALP stores the values it cannot encode as patches, inside ALP or in a `Patched` array around it
+/// when the Patched IDs are allowed. Repeated patch values are stored once, and the
+/// positions are kept for lookups.
 #[rstest]
-fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
+fn test_alp_patches(#[values(false, true)] patched: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..100_000).map(|i| {
-        if i % 1000 == 0 {
+        if i % 100 == 0 {
             PI
         } else {
             f64::from(i % 1000) / 10.0
@@ -781,11 +785,21 @@ fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexRes
     let compressed = assert_roundtrip(&compressor, &input)?;
 
     let alp = if patched {
-        compressed
+        let patched = compressed
             .as_opt::<Patched>()
-            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?
-            .inner()
-            .clone()
+            .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+        // Every patch value is PI.
+        assert!(
+            patched.patch_values().is::<Constant>(),
+            "{}",
+            patched.patch_values().encoding_id()
+        );
+        assert!(
+            patched.patch_indices().is_canonical(),
+            "{}",
+            patched.patch_indices().encoding_id()
+        );
+        patched.inner().clone()
     } else {
         compressed
     };
@@ -802,6 +816,28 @@ fn test_alp_keeps_its_patches(#[values(false, true)] patched: bool) -> VortexRes
         !patched,
         "the patches are inside ALP unless a Patched array wraps it"
     );
+    Ok(())
+}
+
+/// Small, varying exceptions stay primitive. Larger ones can pay for run-end encoding.
+#[rstest]
+#[case::small(16_384, true)]
+#[case::large(131_072, false)]
+fn bitpacking_patch_values(#[case] len: u64, #[case] keep: bool) -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter((0..len).map(|i| {
+        if i % 32 == 0 {
+            (1 << 20) + i / 1024
+        } else {
+            i % 16
+        }
+    }))
+    .into_array();
+    let compressor = compressor_with_patched(&[&BITPACKING_V1, &RunEndScheme], true);
+    let compressed = assert_roundtrip(&compressor, &input)?;
+    let patched = compressed
+        .as_opt::<Patched>()
+        .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+    assert_eq!(patched.patch_values().is::<Primitive>(), keep);
     Ok(())
 }
 
@@ -1036,5 +1072,38 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
         .flatten()
         .all(ArrayRef::is_canonical);
     assert_eq!(children_canonical, keep);
+    Ok(())
+}
+
+#[test]
+fn binned_numeric_selection() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = CascadingCompressor::new(vec![&BinnedIntScheme, &BinnedFloatScheme]);
+    let short = PrimitiveArray::from_iter(0..1024u32).into_array();
+    assert!(compressor.compress(&short, &mut ctx)?.is::<Primitive>());
+
+    let mut rng = StdRng::seed_from_u64(191);
+    let mut values = (0..65_536)
+        .map(|_| {
+            if rng.random_range(0..8) == 0 {
+                rng.random_range(1..1_000_000i32)
+            } else {
+                0
+            }
+        })
+        .collect::<Vec<_>>();
+    let floats = PrimitiveArray::from_iter(values.iter().map(|&v| f64::from(v) * 0.5)).into_array();
+    let positive = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+    // A negative outside the estimator's stride still rules out Pow2.
+    values[31] = -1;
+    let signed = PrimitiveArray::from_iter(values).into_array();
+    for (input, pow2) in [(positive, true), (signed, false), (floats, false)] {
+        let encoded = compressor.compress(&input, &mut ctx)?;
+        let binned = encoded
+            .as_opt::<Binned>()
+            .expect("skewed column should use Binned");
+        assert_eq!(binned.data().is_pow2_table(), pow2);
+        assert_arrays_eq!(encoded, input, &mut ctx);
+    }
     Ok(())
 }

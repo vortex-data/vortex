@@ -419,24 +419,19 @@ impl VarBinViewBuilder {
         }
     }
 
-    /// Appends `validity.len()` values, gathering each valid row's view from `views` through the
-    /// index `view_at` returns for it.
+    /// Appends `views[view_at(row)]` for each valid row and an empty view for each null row.
     ///
-    /// `buffers` — the data buffers the views reference, in the numbering the views use — are
-    /// adopted through the builder's buffer storage, and every gathered view is rebased onto
-    /// the indices they land at as it is written, so the whole append is one view per row with no
-    /// byte copy and no intermediate array. `view_at` is only called for valid rows; null rows get
-    /// an empty view.
+    /// The builder calls `view_at` only for rows marked valid in `validity`. Compaction can
+    /// visit a row twice, so `view_at` **must** return the same index each time.
     ///
-    /// When the builder is configured to compact buffers, utilization is measured from the views
-    /// the gather actually references — duplicate indices count once — and each buffer is
-    /// adopted, sliced, or rewritten accordingly, so callers never need a
-    /// canonicalize-and-compact fallback.
+    /// Buffer indices in `views` refer to positions in `buffers`. The builder remaps them
+    /// as it adopts the buffers. Compaction counts each source index once when deciding
+    /// whether to keep, slice, or copy a buffer.
     ///
     /// # Panics
     ///
-    /// Panics if `view_at` returns an index out of bounds of `views`, or if a gathered view
-    /// references a buffer index outside `buffers`.
+    /// Panics if a view or buffer index is out of bounds. Callers **must** check untrusted
+    /// indices first because the builder can adopt buffers before the first lookup.
     pub fn append_views_gathered(
         &mut self,
         buffers: impl IntoIterator<Item = ByteBuffer>,
@@ -457,9 +452,18 @@ impl VarBinViewBuilder {
 
         self.views_builder.reserve(validity.len());
         match validity {
-            Mask::AllTrue(len) => self
-                .views_builder
-                .extend_trusted((0..*len).map(|row| remap_view(views[view_at(row)], &mapping))),
+            Mask::AllTrue(len) => {
+                // NB: In the AVX2 benchmark, LLVM compiled the mapped extend_trusted loop
+                // separately and stored the output pointer on every row.
+                // https://github.com/vortex-data/vortex/blob/5036c68c8fb6844a1e50b5de77255e1e293f343c/vortex-arrow/benches/to_arrow.rs#L491
+                let start = self.views_builder.len();
+                let output = &mut self.views_builder.spare_capacity_mut()[..*len];
+                for (row, slot) in output.iter_mut().enumerate() {
+                    slot.write(remap_view(views[view_at(row)], &mapping));
+                }
+                // SAFETY: The loop initialized every slot in start..start + len.
+                unsafe { self.views_builder.set_len(start + len) };
+            }
             Mask::AllFalse(len) => self.views_builder.push_n(BinaryView::empty_view(), *len),
             Mask::Values(values) => {
                 let bits = values.bit_buffer();

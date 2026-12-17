@@ -24,6 +24,8 @@ use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::struct_::StructDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::optimizer::ArrayOptimizer;
+use vortex::array::stats::Stat;
+use vortex::array::stats::StatsProvider;
 use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -159,8 +161,7 @@ impl CudaExecutionCtx {
     /// Perform an external kernel launch, recording events if the configured [`LaunchStrategy`]
     /// requests them.
     ///
-    /// We use CUB and NVCOMP routines, and those don't match the normal launch entrypoints, so
-    /// we bracket the whole call rather than each kernel the routine launches internally.
+    /// nvCOMP launches its own kernels, so we bracket the whole call rather than each kernel.
     pub fn launch_external<F: FnMut() -> VortexResult<()>>(
         &self,
         len: usize,
@@ -378,6 +379,18 @@ pub trait CudaExecute: 'static + Send + Sync + Debug {
     -> VortexResult<Canonical>;
 }
 
+/// Returns the exact valid count when available without executing or reading back a mask.
+pub(crate) fn known_valid_count(validity: &Validity, len: usize) -> Option<usize> {
+    match validity {
+        Validity::NonNullable | Validity::AllValid => Some(len),
+        Validity::AllInvalid => Some(0),
+        Validity::Array(bits) => {
+            let sum = bits.statistics().get(Stat::Sum).as_exact()?;
+            usize::try_from(&sum).ok().filter(|&count| count <= len)
+        }
+    }
+}
+
 pub(crate) async fn execute_validity_cuda(
     validity: Validity,
     len: usize,
@@ -469,7 +482,8 @@ impl CudaArrayExt for ArrayRef {
         // fusion with subtree fallbacks, and single-kernel fallback.
         // If none succeed, fall back to CPU execution only when all buffers
         // remain host-resident.
-        let gpu_error = match hybrid_dispatch::try_gpu_dispatch(&array, ctx).await {
+        let gpu_error = match hybrid_dispatch::try_gpu_dispatch_optimized(&self, &array, ctx).await
+        {
             Ok(canonical) => return Ok(canonical),
             Err(e) => {
                 debug!(
@@ -493,7 +507,7 @@ impl CudaArrayExt for ArrayRef {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -517,6 +531,7 @@ mod tests {
     use vortex_cuda_driver::sys::CUevent_flags;
 
     use crate::CanonicalCudaExt;
+    use crate::CudaExecutionCtx;
     use crate::CudaKernelEvents;
     use crate::CudaSession;
     use crate::LaunchStrategy;
@@ -525,6 +540,7 @@ mod tests {
     #[derive(Debug)]
     struct CountLaunches {
         record: bool,
+        expected_len: usize,
         calls: AtomicUsize,
     }
 
@@ -534,11 +550,26 @@ mod tests {
         }
 
         fn on_complete(&self, events: &CudaKernelEvents, len: usize) -> VortexResult<()> {
-            assert_eq!(len, 1);
+            assert_eq!(len, self.expected_len);
             events.duration()?;
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    /// Count recorded launches and check that each reports the expected number of rows.
+    pub(crate) fn counting_ctx(
+        record: bool,
+        expected_len: usize,
+    ) -> VortexResult<(CudaExecutionCtx, impl Fn() -> usize)> {
+        let strategy = Arc::new(CountLaunches {
+            record,
+            expected_len,
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+        let ctx = ctx.with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        Ok((ctx, move || strategy.calls.load(Ordering::Relaxed)))
     }
 
     #[rstest]
@@ -549,12 +580,7 @@ mod tests {
         #[case] record: bool,
         #[case] expected_callbacks: usize,
     ) -> VortexResult<()> {
-        let strategy = Arc::new(CountLaunches {
-            record,
-            calls: AtomicUsize::new(0),
-        });
-        let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?
-            .with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        let (mut ctx, launches) = counting_ctx(record, 1)?;
         let mut ran_external = false;
         ctx.launch_external(1, || {
             ran_external = true;
@@ -572,7 +598,7 @@ mod tests {
             .clone_dtoh(&output)
             .map_err(|e| vortex_err!("Failed to read kernel output: {e}"))?;
         assert_eq!(values, [42]);
-        assert_eq!(strategy.calls.load(Ordering::Relaxed), expected_callbacks);
+        assert_eq!(launches(), expected_callbacks);
         Ok(())
     }
 

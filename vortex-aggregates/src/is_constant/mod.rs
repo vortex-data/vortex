@@ -57,6 +57,7 @@ use self::primitive::check_primitive_constant;
 use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
+use crate::min_max::has_nan_values;
 
 /// Check if two arrays of the same length have equal values at every position (null-safe).
 ///
@@ -159,7 +160,8 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     if let Precision::Exact(min) = stats.get(Stat::Min)
         && let Precision::Exact(max) = stats.get(Stat::Max)
         && min == max
-        && (Stat::NaNCount.dtype(batch.dtype()).is_none()
+        // Extrema skip NaNs even for extensions whose storage is floating point.
+        && (!has_nan_values(batch.dtype())
             || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64))
     {
         return Ok(Some(true));
