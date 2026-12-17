@@ -5,8 +5,8 @@ on:
     paths:
       - .github/workflows/slt-sanitizer.yml
       - .github/workflows/duckdb-r2.yml
-      - scripts/duckdb-r2-prepare.sh
-      - scripts/duckdb-r2-resolve.sh
+      - .github/scripts/duckdb-r2-prepare.sh
+      - .github/scripts/duckdb-r2-resolve.sh
       - vortex-duckdb/build.rs
       - .github/scripts/slt-sanitizer.sh
   schedule:
