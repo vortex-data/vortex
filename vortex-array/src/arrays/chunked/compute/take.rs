@@ -27,6 +27,7 @@ use crate::arrays::PrimitiveArray;
 use crate::arrays::Slice;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::Variant;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -34,6 +35,7 @@ use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::variant::VariantArraySlotsExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::builder_with_capacity_in;
 use crate::builtins::ArrayBuiltins;
@@ -198,13 +200,6 @@ fn take_chunked(
         return take_chunked_sorted(array, indices_values);
     }
 
-    // `VariantBuilder` can emit a `VariantArray` whose `core_storage` is still a `ChunkedArray`
-    // when chunks have incompatible shredding schemas, so a post-flatten `flat.take(final_take)`
-    // would recurse back into `take_chunked`. Materialize runs directly in output order instead.
-    if array.dtype().is_variant() {
-        return take_chunked_in_order(array, &indices, indices_mask);
-    }
-
     // For a small unsorted fixed-size-list take over a small number of chunks, sorting has lower
     // fixed overhead and lets the nested elements filter in source order. Larger, monotonic, and
     // non-nested takes use bucketing.
@@ -287,6 +282,16 @@ fn take_chunked(
     let Some(final_take) = final_take else {
         return Ok(flat);
     };
+
+    // Reordering a chunked Variant core would repeat this take. Only gather runs in
+    // request order in that case: alternating indices can produce one run per row.
+    if let Some(variant) = flat.as_opt::<Variant>()
+        && variant.core_storage().is::<Chunked>()
+    {
+        drop(flat);
+        drop(final_take);
+        return take_chunked_in_order(array, &indices, indices_mask);
+    }
 
     // A single take restores original order and expands duplicates. Carrying the original index
     // validity makes null indices produce null outputs.
