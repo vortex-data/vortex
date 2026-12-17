@@ -787,6 +787,12 @@ jobs:
             ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
           '
 
+  slt-sanitizer:
+    name: "SLT with sanitized DuckDB"
+    uses: ./.github/workflows/slt-sanitizer.yml
+    with:
+      ref: ${{ inputs.ref }}
+
   # Keep `needs` in sync with every job above so any nightly failure opens or updates the issue.
   notify-nightly-failure:
     name: "Notify nightly failure"
@@ -806,6 +812,7 @@ jobs:
       - cuda-test-sanitizer
       - cuda-test-cudf
       - cuda-test-cudf-header
+      - slt-sanitizer
     if: ${{ github.event_name == 'schedule' && failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
