@@ -134,6 +134,7 @@ use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::constant::ConstantStrategy;
+use vortex_layout::layouts::dict::DictLayoutEncoding;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
@@ -3927,6 +3928,58 @@ async fn test_segment_ordering_dict_codes_before_values() -> VortexResult<()> {
     );
     check_dict_ordering(root.as_ref(), segment_specs);
 
+    Ok(())
+}
+
+#[rstest]
+#[case::default(None, 2 << 20, PType::U16, &[65_535, 2])]
+#[case::last_u16(Some(65_536), 2 << 20, PType::U16, &[65_536, 1])]
+#[case::first_u32(Some(65_537), 2 << 20, PType::U32, &[65_537])]
+#[case::byte_limit(Some(u32::MAX), 32_768 * 16, PType::U32, &[32_768, 32_768, 1])]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn dict_entry_and_byte_limits(
+    #[case] max_len: Option<u32>,
+    #[case] max_bytes: usize,
+    #[case] code_type: PType,
+    #[case] expected_lengths: &[u64],
+) -> VortexResult<()> {
+    // A low-cardinality probe selects the dictionary layout. Each distinct string
+    // fits in a 16-byte view, so the byte limit gives an exact entry count.
+    let array = VarBinViewArray::from_iter_str(
+        (0..8192)
+            .map(|i| i % 3)
+            .chain(0..65_537)
+            .map(|i| i.to_string()),
+    )
+    .into_array();
+    let mut builder =
+        crate::WriteStrategyBuilder::from_session(&SESSION).with_dict_max_bytes(max_bytes);
+    if let Some(max_len) = max_len {
+        builder = builder.with_dict_max_len(max_len);
+    }
+    let mut bytes = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .write(&mut bytes, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(bytes)?;
+    let mut lengths = Vec::new();
+    for layout in file.footer().layout().depth_first_traversal() {
+        let layout = layout?;
+        if layout.is::<DictLayoutEncoding>() {
+            let children = layout.children()?;
+            lengths.push(children[0].row_count());
+            assert_eq!(
+                children[1].dtype(),
+                &DType::Primitive(code_type, Nullability::NonNullable)
+            );
+        }
+    }
+    assert_eq!(lengths, expected_lengths);
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 
