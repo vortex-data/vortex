@@ -35,9 +35,11 @@ evaluation but do not change these values or measure Unicode performance.
 CI runs this suite from local NVMe as the `PolarSignals Profiling` PR comment.
 It runs DataFusion over Vortex only, without a Parquet drift control.
 
-The separate `polarsignals-export` case runs `SELECT labels FROM stacktraces`,
+The same job then runs `SELECT labels FROM stacktraces` as `polarsignals-export`,
 requesting each label as `RunEndEncoded<Int32, Dictionary<UInt32, Utf8>>`.
-It reuses the same generated data and checks that all one million rows return.
+It reuses the prepared data and benchmark binary, and checks that all one million rows return.
+Its results keep a separate dataset identity in the combined report and database.
+Runs restricted to specific SQL queries omit this additional export case.
 Its timing includes the scan and Arrow export, without grouping or filtering.
 Physical encodings remain the writer's choice; this is not guaranteed coverage
 of every sparse or masked encoding. The focused Arrow export microbenchmarks
