@@ -40,6 +40,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -63,7 +64,7 @@ use super::Variant;
 use super::VariantLayout;
 use super::VariantLayoutMetadata;
 use super::sample::SamplingStream;
-use super::sample::sample_prefix;
+use super::sample::extend_sample;
 use super::storage_dtype;
 use super::writer::VariantStrategy;
 use crate::LayoutBuildContext;
@@ -406,6 +407,20 @@ fn variant_rejects_invalid_metadata_children_and_segments() -> VortexResult<()> 
     Ok(())
 }
 
+#[test]
+fn sampling_spaces_rows_by_visible_rank() -> VortexResult<()> {
+    let values = buffer![0i32, 1, 2, 3, 4, 5].into_array();
+    let defined = Definedness::try_new(
+        Mask::from_iter([false, true, true, true, true, true]),
+        Mask::from_iter([true, true, false, true, true, true]),
+    )?;
+    // Visible rows are 1, 3, 4, 5. A sample of two takes ranks 0 and 2.
+    let sample = super::sample::sample_rows(&values, &defined, 2)?;
+    let expected = buffer![1i32, 4].into_array();
+    assert_arrays_eq!(sample, expected, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[tokio::test]
 async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> VortexResult<()> {
     let core = ConstantArray::new(Scalar::variant(1i32.into()), 1).into_array();
@@ -426,7 +441,7 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
         ConstantVariantShredKernel,
     );
     let mut replay = SamplingStream::new(input);
-    let sample = sample_prefix(
+    let sample = extend_sample(
         false,
         (chunk.clone(), first_defined, chunk),
         10,
@@ -777,7 +792,7 @@ fn shredding_policy_selects_schema_for_multi_chunk_column() -> VortexResult<()> 
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+    .with_variant_shredding(Arc::clone(&policy));
 
     let segments = Arc::new(TestSegments::default());
     let (ptr, eof) = SequenceId::root().split();
@@ -875,7 +890,7 @@ async fn sampling_to_eof_after_matching_run_does_not_deadlock() -> VortexResult<
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(policy as Arc<dyn VariantShreddingPolicy>);
+    .with_variant_shredding(policy);
 
     let segments = Arc::new(CollapsingSegments(TestSegments::default()));
     let (ptr, eof) = SequenceId::root().split();
@@ -964,7 +979,7 @@ async fn schema_drift_triggers_resample_and_splits_runs() -> VortexResult<()> {
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+    .with_variant_shredding(Arc::clone(&policy));
 
     let segments = Arc::new(CollapsingSegments(TestSegments::default()));
     let (ptr, eof) = SequenceId::root().split();

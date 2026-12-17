@@ -125,9 +125,16 @@ fn visit_values(
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
     let metadata = metadata.resolved_views();
     let values = values.resolved_views();
-    for (row, present) in present.iter().enumerate() {
-        if present {
-            visit(PqVariant::try_new(metadata.bytes(row), values.bytes(row))?)?;
+    let mut visit_row = |row| visit(PqVariant::try_new(metadata.bytes(row), values.bytes(row))?);
+    if let Mask::Values(mask) = &present
+        && let Some(rows) = mask.cached_indices()
+    {
+        rows.iter().copied().try_for_each(visit_row)?;
+    } else {
+        for (row, present) in present.iter().enumerate() {
+            if present {
+                visit_row(row)?;
+            }
         }
     }
     Ok(present)

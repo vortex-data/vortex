@@ -38,7 +38,7 @@ const MAX_TRACKED_NODES: usize = 16_384;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// A bounded prefix selects fields with string values among non-null observations.
+/// A bounded sample across the input selects fields with string values among non-null observations.
 /// Explicit overrides take priority over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) eligible rows, the writer
@@ -156,16 +156,13 @@ impl VariantShreddingPolicy for InferredShredding {
 }
 
 impl InferredShredding {
-    /// Infers a shredding schema from the leading rows of a Parquet Variant array.
+    /// Infers a shredding schema from evenly spaced rows of a Parquet Variant array.
     /// Existing typed and residual values contribute equally to the bounded sample.
     pub fn infer_schema(
         &self,
         array: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<DType>> {
-        let sample = array.slice(0..array.len().min(self.max_sampled_rows))?;
-        let mut chunks = Vec::new();
-        collect_shreddable_chunks(sample, &mut chunks, ctx)?;
         if let Some(schema) = &self.overrides {
             super::shredding_type(schema)?;
         }
@@ -183,25 +180,7 @@ impl InferredShredding {
             }
             node.excluded = true;
         }
-        let mut sampled = 0usize;
-        let mut remaining_nodes = MAX_TRACKED_NODES;
-        for chunk in chunks {
-            // Unification resolves paths shared by differently shredded chunks.
-            // Observe the resulting columns directly, without serializing the sample.
-            let storage =
-                prepare_variant_for_export_with_mode(chunk, None, PrepareMode::Unify, ctx)?;
-            let array = storage.as_::<ParquetVariant>();
-            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
-            sampled += valid.true_count();
-            Sample {
-                metadata: array.metadata(),
-                remaining_nodes: &mut remaining_nodes,
-                max_depth: self.max_depth,
-                ctx,
-            }
-            .observe(&mut root, &valid, array.value(), array.typed_value(), 0)?;
-        }
-
+        let sampled = self.observe_sample(array, &mut root, ctx)?;
         let percent = self.min_presence_percent;
         let min_rows = sampled / 100 * percent + (sampled % 100 * percent).div_ceil(100);
         let mut fields = Vec::new();
@@ -229,6 +208,53 @@ impl InferredShredding {
             }
         }
         Ok(selected.dtype())
+    }
+
+    fn observe_sample(
+        &self,
+        array: &ArrayRef,
+        root: &mut Node,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        let mut sampled = 0usize;
+        let mut remaining_nodes = MAX_TRACKED_NODES;
+        let sample = if array.len() <= self.max_sampled_rows {
+            array.clone()
+        } else {
+            let mask = Mask::new_true(array.len()).sample_evenly(self.max_sampled_rows);
+            // Read sampled binary views in place instead of filtering both storage columns.
+            if let Some(storage) = array.as_opt::<ParquetVariant>()
+                && storage.typed_value().is_none()
+                && VariantShred::can_shred(array, ctx.session())
+            {
+                let valid = &mask & &storage.validity()?.execute_mask(array.len(), ctx)?;
+                visit_values(storage.metadata(), storage.value(), &valid, ctx, |value| {
+                    root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
+                })?;
+                return Ok(valid.true_count());
+            }
+            array.filter(mask)?
+        };
+        let mut chunks = Vec::new();
+        collect_shreddable_chunks(sample, &mut chunks, ctx)?;
+        for chunk in chunks {
+            // Unification resolves paths shared by differently shredded chunks.
+            // Observe the resulting columns directly, without serializing the sample.
+            let storage =
+                prepare_variant_for_export_with_mode(chunk, None, PrepareMode::Unify, ctx)?;
+            let array = storage.as_::<ParquetVariant>();
+            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+            sampled += valid.true_count();
+            Sample {
+                metadata: array.metadata(),
+                remaining_nodes: &mut remaining_nodes,
+                max_depth: self.max_depth,
+                ctx,
+            }
+            .observe(root, &valid, array.value(), array.typed_value(), 0)?;
+        }
+
+        Ok(sampled)
     }
 }
 

@@ -14,7 +14,8 @@ use vortex_error::VortexResult;
 /// The writer calls [`sample_rows`](Self::sample_rows) with `last_chunk = None` (`run_rows == 0`)
 /// to schedule the initial decision, and with `last_chunk = Some(&variant)` after processing each
 /// eligible chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
-/// `Some(n)`, the writer buffers up to `n` eligible rows on the next eligible chunk and calls
+/// `Some(n)`, the writer samples up to `n` visible rows, evenly spaced within each eligible chunk,
+/// and calls
 /// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
 /// values unshredded. Wrap the policy in [`Reshred`] to include already shredded batches.
 /// Columns may be written concurrently.
@@ -48,7 +49,7 @@ where
     }
 }
 
-impl VariantShreddingPolicy for Arc<dyn VariantShreddingPolicy> {
+impl<P: VariantShreddingPolicy + ?Sized> VariantShreddingPolicy for Arc<P> {
     fn sample_rows(&self, run_rows: u64, last_chunk: Option<&VariantArray>) -> Option<usize> {
         self.as_ref().sample_rows(run_rows, last_chunk)
     }

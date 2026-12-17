@@ -42,8 +42,8 @@ use super::Variant;
 use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
+use super::sample::extend_sample;
 use super::sample::policy_input;
-use super::sample::sample_prefix;
 use super::sample::sample_rows;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -150,7 +150,7 @@ impl LayoutStrategy for VariantStrategy {
                         drop(id);
                         drop(variant);
                         let sample_eof = eof.split_off();
-                        let sample = sample_prefix(
+                        let sample = extend_sample(
                             reshred,
                             (chunk, defined, sample),
                             rows,
