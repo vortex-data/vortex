@@ -167,7 +167,8 @@ impl WriteStrategyBuilder {
         }
     }
 
-    /// Store file statistics as a single zone alongside each column's pruning zones.
+    /// Store file statistics alongside each column's pruning zones, in one
+    /// summary row per column or per `u32::MAX` rows for longer columns.
     /// This requires an edition that permits `vortex.zoned.v2`.
     pub fn with_file_stats_zone_maps(mut self) -> Self {
         self.file_stats_zone_maps = true;

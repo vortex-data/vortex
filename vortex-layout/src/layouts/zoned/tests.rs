@@ -166,12 +166,20 @@ fn zero_width_v1_zone_has_no_file_statistics() -> VortexResult<()> {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn whole_column_zone_length_exceeding_u32_round_trips() -> VortexResult<()> {
-    let width = u32::MAX as usize + 1;
-    let layout =
-        ZonedLayout::try_new_with_zone_maps(data(), [zone_map(Stat::Max, width, 1)])?.into_layout();
-    let reopened = reopen(&layout)?;
-    assert_eq!(reopened.as_::<Zoned>().zone_maps()[0].zone_len(), width);
+fn zoned_wire_width_is_checked_before_serializing() -> VortexResult<()> {
+    let width = u32::MAX as usize;
+    for multiple in [false, true] {
+        let layout = |len| {
+            let mut maps = vec![zone_map(Stat::Max, len, 1)];
+            if multiple {
+                maps.push(zone_map(Stat::Min, 3, 2));
+            }
+            ZonedLayout::try_new_with_zone_maps(data(), maps).map(|layout| layout.into_layout())
+        };
+        let reopened = reopen(&layout(width)?)?;
+        assert_eq!(reopened.as_::<Zoned>().zone_maps()[0].zone_len(), width);
+        assert!(reopen(&layout(width + 1)?).is_err());
+    }
     Ok(())
 }
 
@@ -228,7 +236,7 @@ fn zone_map_metadata(stat: Stat, zone_len: u32) -> VortexResult<ZoneMapMetadata>
     let aggregate_fn =
         vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("stat with an aggregate");
     Ok(ZoneMapMetadata {
-        zone_len: u64::from(zone_len),
+        zone_len,
         aggregate_specs: vec![aggregate_fn.serialize_proto()?],
     })
 }

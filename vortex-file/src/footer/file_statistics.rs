@@ -670,6 +670,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
@@ -1015,6 +1016,46 @@ mod tests {
             value(&read.aggregates()[1], &min_fn()),
             Precision::exact(ScalarValue::from(7i32))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unions_keep_their_original_footer_positions() -> VortexResult<()> {
+        let variant = DType::Variant(Nullability::Nullable);
+        let union = DType::Union(
+            UnionVariants::new(["v"].into(), vec![variant.clone()])?,
+            Nullability::Nullable,
+        );
+        let dtype = DType::struct_(
+            [
+                ("union", union.clone()),
+                (
+                    "list",
+                    DType::List(Arc::new(union), Nullability::Nullable),
+                ),
+                ("v", variant),
+                ("id", i32_dtype()),
+            ],
+            Nullability::NonNullable,
+        );
+        let (options, partial) = min_spec_and_partial(7)?;
+        let original = raw_file_stats(
+            &[("vortex.min", &options)],
+            &[&[], &[0]],
+            &[0, 0, 1],
+            &partial,
+        );
+        let read = read_raw(&original, &dtype)?;
+        assert_eq!(read.aggregates().len(), 4);
+        assert_eq!(
+            value(&read.aggregates()[3], &min_fn()),
+            Precision::exact(ScalarValue::from(7i32))
+        );
+        let bytes = read.write_flatbuffer_bytes()?;
+        let fb = flatbuffers::root::<fb::FileStatistics>(&bytes).vortex_expect("valid footer");
+        assert_eq!(fb.entry_sets().unwrap().len(), 3);
+        assert_eq!(fb.variant_entry_sets().unwrap().len(), 1);
+        assert_eq!(fb.partials().unwrap().bytes(), partial);
         Ok(())
     }
 

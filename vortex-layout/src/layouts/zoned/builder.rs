@@ -133,7 +133,7 @@ impl AggregateStatsAccumulator {
 
                 Ok(builder_with_capacity_in(
                     &partial_dtype.as_nullable(),
-                    if zone_len == NonZeroUsize::MAX {
+                    if zone_len.get() == u32::MAX as usize {
                         1
                     } else {
                         1024
@@ -197,11 +197,11 @@ impl AggregateStatsAccumulator {
         partials: &[ChunkAggregates],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ChunkAggregates> {
-        if chunk.is_empty() {
-            return Ok(ChunkAggregates {
-                start,
-                pieces: Vec::new(),
-            });
+        // The wire format caps the zone width at u32::MAX. A fine-zone
+        // partial spanning that boundary cannot be split between two zones.
+        let width = self.zone_len.get();
+        if chunk.is_empty() || chunk.len() > width - start % width {
+            return self.aggregate_chunk(chunk, defined, start, ctx);
         }
         let batch = DefinedBatch::try_new(chunk, defined)?;
         let mut accumulators = empty_accumulators(&self.aggregate_fns, &self.dtype)?;
