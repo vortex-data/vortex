@@ -287,7 +287,9 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
                     .slice(code..code + 1)?
                     .cast(parent.dtype().clone())?;
 
-                return Ok(Some(RepeatedArray::try_new(row, parent.len())?.into_array()));
+                return Ok(Some(
+                    RepeatedArray::try_new(row, parent.len())?.into_array(),
+                ));
             }
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
