@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Detect columns whose values are all the same and write them as one constant chunk.
+//! Detects whole-column constants before repartitioning can split them across blocks.
 
 use std::sync::Arc;
 
@@ -37,15 +37,15 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A strategy that writes a column with one value in all rows as a single constant chunk.
+/// Writes a constant column as a single chunk.
 ///
-/// Downstream strategies split a stream into blocks by row count and by uncompressed size. For a
-/// constant column, each block compresses to the same constant, so these splits only add chunks,
-/// segments and zone maps that have no use.
+/// Splitting a constant column into blocks would store the same value and zone map in each block.
+/// For a wide list, even reading that value as a scalar can allocate thousands of child scalars.
 ///
-/// This strategy keeps a scalar for flat values and nulls, or one row for nested values.
-/// At EOF it writes a nested row once as the values of a [`DictArray`]. On a mismatch it
-/// replays the prefix as a [`RepeatedArray`] through `child` before the remaining chunks.
+/// The strategy keeps one non-null nested row in array form. If every chunk matches, it writes
+/// the row as the only value of a [`DictArray`]. On a mismatch, the child strategy gets the
+/// matching prefix as a [`RepeatedArray`], then the mismatched chunk and the rest of the stream.
+/// Flat values and nulls use a [`ConstantArray`] in both cases.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -67,15 +67,16 @@ impl ConstantStrategy {
         }
     }
 
-    /// Compress the single nested row when the entire column is constant.
-    /// Replayed prefixes go through the child strategy's own compression.
+    /// Compresses the one non-null nested row before writing a constant column. By default the
+    /// strategy stores that row as is. The child strategy handles compression on a mismatch.
     pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
         self.compressor = Some(compressor);
         self
     }
 }
 
-/// The rows read so far, which all hold the same value.
+/// The constant prefix of the stream. Each chunk can have a different definedness mask even
+/// when the stored values match.
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
@@ -85,7 +86,7 @@ struct ConstantRun {
 
 enum RunValue {
     Scalar(Scalar),
-    /// One valid nested row. A slice may retain buffers from the first chunk.
+    /// One non-null nested row, which may share buffers with its source chunk.
     Row(ArrayRef),
 }
 
@@ -95,6 +96,7 @@ impl RunValue {
             let Some(row) = constant_row(chunk, ctx)? else {
                 return Ok(None);
             };
+
             if row.is_invalid(0, ctx)? {
                 return Ok(Some(Self::Scalar(Scalar::null(chunk.dtype().clone()))));
             }
@@ -105,6 +107,7 @@ impl RunValue {
         if !is_constant(chunk, ctx)? {
             return Ok(None);
         }
+
         let value = match chunk.as_constant() {
             Some(scalar) => scalar.clone(),
             None => chunk.execute_scalar(0, ctx)?,
@@ -124,7 +127,8 @@ impl RunValue {
 impl ConstantRun {
     fn extend(&mut self, sequence_id: SequenceId, defined: Definedness) {
         self.sequence_id = sequence_id;
-        // Adjacent fully defined chunks need only a row count.
+
+        // Coalesce fully defined chunks so a long run needs only one row count.
         match self.defined.last_mut() {
             Some(last) if last.all_true() && defined.all_true() => {
                 *last = Definedness::new_true(last.len() + defined.len());
@@ -180,7 +184,6 @@ impl LayoutStrategy for ConstantStrategy {
         while let Some(item) = stream.next().await {
             let (sequence_id, chunk, defined) = item?.into_parts();
 
-            // An empty chunk adds no rows. Drop its sequence ID now.
             if chunk.is_empty() {
                 continue;
             }
@@ -199,7 +202,6 @@ impl LayoutStrategy for ConstantStrategy {
                     });
                 }
                 Some(current) if current.value.matches(&value, &mut exec_ctx)? => {
-                    // Replacing the sequence ID drops the earlier one.
                     current.extend(sequence_id, defined);
                 }
                 Some(_) => {
@@ -212,7 +214,6 @@ impl LayoutStrategy for ConstantStrategy {
         }
 
         let Some((sequence_id, chunk, defined)) = mismatch else {
-            // The stream ended, and all of its rows hold the same value.
             let Some(run) = run else {
                 return self
                     .child
@@ -236,8 +237,7 @@ impl LayoutStrategy for ConstantStrategy {
                 .await;
         };
 
-        // The column is not constant. The child gets the rows read so far, then the rest of the
-        // stream.
+        // The loop consumed the mismatched chunk too. Put it back after the constant prefix.
         let prefix = run
             .map(ConstantRun::replay)
             .into_iter()

@@ -3,8 +3,8 @@
 
 //! Round trips for nested columns that start with a constant run.
 //!
-//! The file size includes the footer, so the bounds below allow space for metadata
-//! as well as one copy of the repeated row.
+//! Size limits apply to the entire file, including metadata. The wide list tests count scalar
+//! reads before comparing the results so the assertions themselves cannot affect the count.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -85,8 +85,8 @@ async fn write_and_read(
 
 #[tokio::test]
 async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
-    // 0.54.0 is the first reader for this edition. Its FixedSizeList take
-    // computes offsets in the dictionary code type.
+    // Restrict the writer to encodings supported by Vortex 0.54.0, the first reader for this
+    // edition. The round trip uses the current reader.
     let session = VortexSession::empty()
         .with::<EditionSession>()
         .with::<LayoutSession>()
@@ -101,11 +101,14 @@ async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
     let batch = lists(elements.into_array(), 16_384)?;
     let input = chunks(vec![batch.clone(), batch])?;
 
+    let row_bytes = 16_384 * size_of::<u32>();
     let probes = session.get::<FixedSizeListProbes>();
-    let actual = write_and_read(&session, &input, 64 * 1024).await?;
+    let actual = write_and_read(&session, &input, row_bytes).await?;
     assert_eq!(probes.count(), 0);
-    let rewritten = write_and_read(&session, &actual, 64 * 1024).await?;
+
+    let rewritten = write_and_read(&session, &actual, row_bytes).await?;
     assert_eq!(probes.count(), 0);
+
     let mut ctx = session.create_execution_ctx();
     assert_arrays_eq!(&actual, &input, &mut ctx);
     assert_arrays_eq!(&rewritten, &input, &mut ctx);
@@ -136,7 +139,7 @@ async fn wide_mismatched_lists_replay_without_scalar_probes() -> VortexResult<()
 }
 
 #[tokio::test]
-async fn wide_null_lists_have_no_element_payload() -> VortexResult<()> {
+async fn wide_lists_of_nulls_have_no_element_payload() -> VortexResult<()> {
     let batch = lists(NullArray::new(200_000).into_array(), 100_000)?;
     let input = chunks(vec![batch.clone(), batch])?;
 
