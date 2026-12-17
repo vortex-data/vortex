@@ -169,7 +169,10 @@ impl AggregateFnVTable for VariantKeys {
             let storage = array.core_storage();
             let mut acc = Accumulator::try_new(VariantKeys, EmptyOptions, storage.dtype().clone())?;
             if kernel.try_accumulate(&mut acc, storage, ctx)? {
-                *state = self.merge_partials(args, *state, acc.take_partial().flatten())?;
+                // Empty storage contributes nothing. A null partial invalidates coverage.
+                if let Some(partial) = acc.take_partial() {
+                    *state = self.merge_partials(args, *state, partial)?;
+                }
                 return Ok(());
             }
         }
@@ -196,16 +199,37 @@ impl AggregateFnVTable for VariantKeys {
 
 #[cfg(test)]
 mod tests {
+    use vortex_array::Canonical;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::Accumulator;
     use vortex_array::aggregate_fn::AggregateDTypes;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
 
     use super::KeyFilter;
     use super::VariantKeys;
+
+    #[test]
+    fn empty_variant_preserves_known_keys() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let dtype = DType::Variant(Nullable);
+        let empty = Canonical::empty(&dtype).into_array();
+        let mut acc = Accumulator::try_new(VariantKeys, EmptyOptions, dtype)?;
+        let mut filter = KeyFilter::default();
+        filter.insert("region");
+        acc.fold_partial(Some(filter))?;
+
+        acc.accumulate(&empty, &mut ctx)?;
+        assert_eq!(acc.final_scalar()?, filter.scalar());
+        Ok(())
+    }
 
     #[test]
     fn unknown_coverage_invalidates_either_merge_order() -> VortexResult<()> {
