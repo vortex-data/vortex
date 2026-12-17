@@ -635,17 +635,24 @@ async fn test_extension_comparison_literal_pushdown(
 }
 
 #[rstest]
-#[case::uuid(ExtensionFilterType::Uuid)]
-#[case::json(ExtensionFilterType::Json)]
+#[case::uuid(ExtensionFilterType::Uuid, PushedDown::Yes)]
+#[case::json(ExtensionFilterType::Json, PushedDown::No)]
 #[tokio::test]
-async fn test_extension_membership_literals_are_pushed_down(
+async fn test_extension_membership_literal_pushdown(
     #[case] extension_type: ExtensionFilterType,
+    #[case] expected: PushedDown,
 ) -> anyhow::Result<()> {
     let fixture = ExtensionFilterFixture::new(extension_type)?;
     let pushed = fixture
         .source()
         .await?
         .try_pushdown_filters(vec![fixture.membership()?], &ConfigOptions::new())?;
+    if matches!(expected, PushedDown::No) {
+        assert!(matches!(pushed.filters.as_slice(), [PushedDown::No]));
+        assert!(pushed.updated_node.is_none());
+        return Ok(());
+    }
+
     assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
     let source = pushed
         .updated_node

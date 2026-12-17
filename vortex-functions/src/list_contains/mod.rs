@@ -3,8 +3,9 @@
 
 //! List membership predicates and their shared lookup kernels.
 //!
-//! [`ListContains`] and [`InList`] interpret nulls differently. Both can prepare a literal list
-//! once and look up needles directly in encoded arrays.
+//! [`ListContains`] and [`InList`] interpret nulls differently. Both require the needle and list
+//! elements to have the same logical dtype, ignoring nullability. That dtype must hold
+//! [`Claim::Eq`] even for an empty list or a null needle.
 
 mod chunked;
 mod dict;
@@ -45,6 +46,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
@@ -63,7 +65,6 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::compare::Compare;
-use vortex_array::scalar_fn::builtin::compare::comparable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -76,6 +77,7 @@ use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -259,8 +261,8 @@ impl ListContains {
     ///
     /// # Errors
     ///
-    /// Returns an error if the children have different lengths, `list` is not a list array, or its
-    /// element dtype differs from the needle's dtype ignoring nullability.
+    /// Returns an error if the arrays differ in length or `list` is not a list array. Its element
+    /// dtype must hold [`Claim::Eq`] and match the needle's dtype, ignoring nullability.
     pub fn try_new_with_mode(
         list: ArrayRef,
         needle: ArrayRef,
@@ -409,6 +411,15 @@ fn fmt_membership(
     write!(f, ")")
 }
 
+/// Report a mismatched needle before checking whether the element type supports equality.
+fn validate_needle(element: &DType, needle: &DType, function: &str) -> VortexResult<()> {
+    vortex_ensure!(
+        element.eq_ignore_nullability(needle),
+        "Element type {element} of list does not match search value {needle}"
+    );
+    element.require_claim(Claim::Eq, function)
+}
+
 fn membership_dtype(
     options: &MembershipOptions,
     list_dtype: &DType,
@@ -417,13 +428,12 @@ fn membership_dtype(
     let DType::List(element_dtype, _) = list_dtype else {
         vortex_bail!("Expected a List for the membership check, got {list_dtype}");
     };
-    if !element_dtype.eq_ignore_nullability(needle_dtype) {
-        vortex_bail!(
-            "Element type {} of list does not match search value {}",
-            element_dtype,
-            needle_dtype,
-        );
-    }
+    let function = if options.sql_null_semantics {
+        "in_list"
+    } else {
+        "list_contains"
+    };
+    validate_needle(element_dtype, needle_dtype, function)?;
 
     Ok(DType::Bool(
         options.result_nullability(list_dtype, needle_dtype),
@@ -431,12 +441,11 @@ fn membership_dtype(
 }
 
 fn membership_supports(list_dtype: &DType, needle_dtype: &DType) -> bool {
-    match list_dtype {
-        DType::List(element, _) => {
-            element.eq_ignore_nullability(needle_dtype) && comparable(element)
-        }
-        _ => false,
-    }
+    let DType::List(element, _) = list_dtype else {
+        return false;
+    };
+
+    element.eq_ignore_nullability(needle_dtype) && element.holds(Claim::Eq)
 }
 
 fn execute_membership(
@@ -446,6 +455,8 @@ fn execute_membership(
     row_count: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    membership_dtype(options, list_array.dtype(), value_array.dtype())?;
+
     // Borrow the list: a constant list scalar owns every element, so cloning it is not free.
     // Scalar equality compares the bits of floats, so a compare mode that normalizes them
     // takes the lookup below.
@@ -462,6 +473,8 @@ fn execute_membership(
 
 /// Reduces membership in a constant list in both expression and array trees.
 ///
+/// Only a dtype with [`Claim::Eq`] can use these reductions.
+///
 /// 1. A null list folds to null without evaluating the needle.
 /// 2. If the needle is also constant, every row has the same answer. For example, `2 IN (1, 2, 3)`
 ///    folds to `true`. Scalar equality compares float bits, so comparisons that need float
@@ -474,6 +487,10 @@ fn reduce_membership<T: ReduceNode>(
     list: T,
     needle: T,
 ) -> VortexResult<Option<T>> {
+    if !needle.node_dtype()?.holds(Claim::Eq) {
+        return Ok(None);
+    }
+
     if list.as_constant().is_some_and(Scalar::is_null) {
         return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
     }
@@ -577,17 +594,6 @@ fn compute_list_contains(
     options: &MembershipOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let DType::List(elem_dtype, _) = array.dtype() else {
-        vortex_bail!("Array must be of List type");
-    };
-    if !elem_dtype.as_ref().eq_ignore_nullability(value.dtype()) {
-        vortex_bail!(
-            "Element type {} of list does not match search value {}",
-            elem_dtype,
-            value.dtype(),
-        );
-    }
-
     let nullability = options.result_nullability(array.dtype(), value.dtype());
     if array.is_empty() {
         return Ok(BoolArray::new(BitBuffer::empty(), nullability.into()).into_array());
