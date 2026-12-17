@@ -15,12 +15,14 @@ use vortex::error::VortexExpect;
 use vortex::file::Footer;
 use vortex::file::SegmentSpec;
 use vortex::file::VortexFile;
+use vortex::layout::LayoutId;
 use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSource;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 
 use super::arrays::ArrayState;
@@ -46,6 +48,15 @@ pub enum Tab {
     Query,
 }
 
+/// Alternative views of the same filtered list of child layouts.
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum LayoutView {
+    #[default]
+    Table,
+    ByteLanes,
+    Treemap,
+}
+
 /// A navigable pointer into the layout hierarchy of a Vortex file.
 ///
 /// The cursor maintains the current position within the layout tree and provides methods to
@@ -68,6 +79,7 @@ pub(crate) struct LayoutSummary {
     pub layout: LayoutRef,
     pub segments: Vec<SegmentId>,
     pub total_size: usize,
+    serialized_id: OnceLock<LayoutId>,
 }
 
 impl LayoutSummary {
@@ -89,7 +101,21 @@ impl LayoutSummary {
             layout,
             segments,
             total_size,
+            serialized_id: OnceLock::new(),
         }
+    }
+
+    /// Some layouts have several wire IDs. Cache the serializer's choice across redraws.
+    pub(crate) fn serialized_id(&self, session: &VortexSession) -> LayoutId {
+        *self.serialized_id.get_or_init(|| {
+            // Flat has one wire ID. Serializing it would copy its inline array tree.
+            if self.layout.is::<Flat>() {
+                return self.layout.encoding_id();
+            }
+            session
+                .layout_serialize(self.layout.as_ref())
+                .map_or_else(|_| self.layout.encoding_id(), |s| s.serialized_id)
+        })
     }
 }
 
@@ -298,7 +324,7 @@ pub struct AppState {
     /// State for the physical segment browser.
     pub segment_state: SegmentState,
 
-    pub(crate) byte_lanes: bool,
+    pub(crate) layout_view: LayoutView,
     pub(crate) array_state: ArrayState,
     pub(super) pending_read: Option<super::read::ReadKind>,
     pub(super) flat_error: Option<String>,
@@ -424,7 +450,7 @@ impl AppState {
             current_tab: Tab::default(),
             layouts_table_state: TableState::default().with_selected(Some(0)),
             segment_state: SegmentState::default(),
-            byte_lanes: false,
+            layout_view: LayoutView::default(),
             array_state: ArrayState::default(),
             cached_flat_array: None,
             pending_read: None,
@@ -459,7 +485,7 @@ impl AppState {
             current_tab: Tab::default(),
             layouts_table_state: TableState::default().with_selected(Some(0)),
             segment_state: SegmentState::default(),
-            byte_lanes: false,
+            layout_view: LayoutView::default(),
             array_state: ArrayState::default(),
             cached_flat_array: None,
             pending_read: None,

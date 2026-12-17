@@ -4,6 +4,44 @@
 use super::*;
 
 #[test]
+fn treemap_preserves_selection_across_views_and_drill_down() -> VortexResult<()> {
+    let mut app = app();
+    handle_normal_mode(&mut app, key(InputKeyCode::Down));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('z')));
+    let screen = render(&mut app, 100, 30)?;
+    assert!(screen.contains("Treemap · data bytes"));
+    assert!(screen.contains("› large"));
+    assert!(screen.contains("2/3 · large · 300 B · 75.0% of parent"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Enter));
+    assert_eq!(app.cursor.breadcrumb(), "root / large");
+    handle_normal_mode(&mut app, key(InputKeyCode::Left));
+    assert!(render(&mut app, 80, 24)?.contains("› large"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('m')));
+    assert!(render(&mut app, 80, 24)?.contains("Layout byte ranges"));
+    handle_normal_mode(&mut app, key(InputKeyCode::Esc));
+    assert!(render(&mut app, 80, 24)?.contains("Child layouts"));
+    assert_eq!(app.layouts_table_state.selected(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn treemap_handles_empty_children_and_filtered_indices() -> VortexResult<()> {
+    let mut app = app_with_data(0, [0, 0]);
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('z')));
+    for (width, height) in [(0, 0), (5, 9), (24, 10), (120, 30)] {
+        render(&mut app, width, height)?;
+    }
+    handle_normal_mode(&mut app, key(InputKeyCode::Char('/')));
+    for c in "shared".chars() {
+        handle_search_mode(&mut app, key(InputKeyCode::Char(c)));
+    }
+    assert!(render(&mut app, 80, 24)?.contains("1/1 · shared · 0 B · 0.0% of parent"));
+    handle_search_mode(&mut app, key(InputKeyCode::Enter));
+    assert_eq!(app.cursor.breadcrumb(), "root / shared");
+    Ok(())
+}
+
+#[test]
 fn map_navigation_and_table_keep_the_same_selected_segment() -> VortexResult<()> {
     let mut app = app();
     app.current_tab = Tab::Segments;

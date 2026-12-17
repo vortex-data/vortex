@@ -12,9 +12,12 @@ use ratatui::widgets::Paragraph;
 use ratatui::widgets::Row;
 use ratatui::widgets::Table;
 use ratatui::widgets::Wrap;
+use vortex::layout::LayoutId;
 
+use super::treemap;
 use crate::browse::app::AppState;
 use crate::browse::app::LayoutSummary;
+use crate::browse::app::LayoutView;
 use crate::browse::ui::dtype::dtype_color;
 use crate::browse::ui::dtype::dtype_details;
 use crate::browse::ui::dtype::dtype_label;
@@ -63,20 +66,14 @@ fn size_bar(size: usize, total: usize) -> String {
     )
 }
 
-pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buffer) {
-    let visible = app.visible_children();
+pub(super) fn render_children_list(
+    app: &mut AppState,
+    visible: &[usize],
+    area: Rect,
+    buf: &mut Buffer,
+) {
     let count = visible.len();
-    let selected = if count == 0 {
-        None
-    } else {
-        Some(
-            app.layouts_table_state
-                .selected()
-                .unwrap_or_default()
-                .min(count - 1),
-        )
-    };
-    app.layouts_table_state.select(selected);
+    let selected = app.layouts_table_state.selected();
 
     let (list_area, detail_area) = if area.width >= 110 {
         let [list, detail] =
@@ -85,17 +82,30 @@ pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buf
     } else {
         (area, None)
     };
-    if app.byte_lanes && count > 0 {
-        render_lanes(app, &visible, list_area, buf);
-        if let (Some(detail), Some(index)) = (detail_area, selected) {
-            render_selection(
-                &app.cursor.children()[visible[index]],
-                app.cursor.total_size(),
-                detail,
-                buf,
-            );
+    if let Some(index) = selected {
+        let child = &app.cursor.children()[visible[index]];
+        let total = app.cursor.total_size();
+        if let Some(detail) = detail_area {
+            render_selection(child, child.serialized_id(&app.session), total, detail, buf);
         }
-        return;
+        match app.layout_view {
+            LayoutView::Table => {}
+            LayoutView::ByteLanes => return render_lanes(app, visible, list_area, buf),
+            LayoutView::Treemap => {
+                let block = container(" Treemap · data bytes ").title_bottom(format!(
+                    " {}/{} · {} · {} · {:.1}% of parent ",
+                    index + 1,
+                    count,
+                    child.name,
+                    format_size(child.total_size, DECIMAL),
+                    fraction(child.total_size, total) * 100.0,
+                ));
+                let inner = block.inner(list_area);
+                block.render(list_area, buf);
+                treemap::render(app.cursor.children(), visible, index, inner, buf);
+                return;
+            }
+        }
     }
     let mut block = container(format!(
         " Child layouts · {count}/{} ",
@@ -155,8 +165,7 @@ pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buf
             if wide {
                 cells.push(Cell::from(
                     child
-                        .layout
-                        .encoding_id()
+                        .serialized_id(&app.session)
                         .as_ref()
                         .trim_start_matches("vortex.")
                         .to_string(),
@@ -193,15 +202,6 @@ pub(super) fn render_children_list(app: &mut AppState, area: Rect, buf: &mut Buf
         buf,
         &mut app.layouts_table_state,
     );
-
-    if let (Some(detail), Some(selected)) = (detail_area, selected) {
-        render_selection(
-            &app.cursor.children()[visible[selected]],
-            total,
-            detail,
-            buf,
-        );
-    }
 }
 
 fn render_lanes(app: &mut AppState, visible: &[usize], area: Rect, buf: &mut Buffer) {
@@ -256,7 +256,13 @@ fn render_lanes(app: &mut AppState, visible: &[usize], area: Rect, buf: &mut Buf
     }
 }
 
-fn render_selection(child: &LayoutSummary, parent_size: usize, area: Rect, buf: &mut Buffer) {
+fn render_selection(
+    child: &LayoutSummary,
+    encoding: LayoutId,
+    parent_size: usize,
+    area: Rect,
+    buf: &mut Buffer,
+) {
     let density = if child.layout.row_count() == 0 {
         "—".to_string()
     } else {
@@ -268,7 +274,7 @@ fn render_selection(child: &LayoutSummary, parent_size: usize, area: Rect, buf: 
     let mut lines = vec![
         Line::from(child.name.clone())
             .style(Style::new().fg(dtype_color(child.layout.dtype())).bold()),
-        Line::from(child.layout.encoding_id().to_string()).dark_gray(),
+        Line::from(encoding.to_string()).dark_gray(),
         Line::default(),
         Line::from(format!("Rows          {}", child.layout.row_count())),
         Line::from(format!("Segments      {}", child.segments.len())),

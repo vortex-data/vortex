@@ -36,6 +36,7 @@ use vortex::layout::layouts::flat::Flat;
 use self::theme::selection_style;
 use super::app::AppState;
 use super::app::KeyMode;
+use super::app::LayoutView;
 use super::app::Tab;
 use super::arrays::ArrayView;
 pub use super::segments::SegmentState;
@@ -71,8 +72,17 @@ pub fn render_app(app: &mut AppState, frame: &mut Frame<'_>) {
             Tab::Layout if app.cursor.layout().is::<Flat>() => {
                 "↑↓ select · PgUp/PgDn page · t tree · v values · b buffers · s segments · ← parent · q quit"
             }
+            Tab::Layout if frame.area().width < 72 => {
+                "↑↓ · → open · ← up · v rows · m bytes · z treemap · / · Tab · q"
+            }
+            Tab::Layout if app.layout_view != LayoutView::Table => {
+                "↑↓ select · Enter open · ← parent · Esc table · / search · Tab views · q quit"
+            }
+            Tab::Layout if frame.area().width < 110 => {
+                "↑↓ select · → open · ← up · v rows · m bytes · z treemap · / find · Tab · q"
+            }
             Tab::Layout => {
-                "↑↓ select · Enter open · ← parent · v rows · m bytes · s segments · / search · Tab views · q quit"
+                "↑↓ select · Enter open · ← parent · v rows · m bytes · z treemap · s segments · / search · Tab views · q quit"
             }
             Tab::Segments if app.segment_state.map_view => {
                 "←→/hl columns · ↑↓/jk chunks · Enter layout · m table · Tab views · q quit"

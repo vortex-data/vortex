@@ -65,7 +65,15 @@ filter, and `Tab` to switch between layouts, segments, and SQL queries (native b
 Press `v` to preview rows of the current layout, including the file root. Use `Home` or `End`
 to jump to either end, `[` or `]` to select a column, and `Esc` to return. Each read requests
 up to 100 rows. Press `m` in the child list to compare the children's byte ranges on a shared
-file-offset scale. Filtering and opening children work in both views.
+file-offset scale.
+
+Press `z` for a treemap of the visible children. Tile area represents encoded data bytes and
+color indicates data type. The selected tile shows its size and share of the parent in the
+bottom border. A shared segment contributes to each child that references it, so the shares
+can add up to more than 100%. Search and navigation work in all three views. Use `Enter` to
+drill down, `←` to return to the parent, and `Esc` to switch back to the table.
+
+On a zoned layout, select a statistics table to see its rows per zone and stored aggregates.
 
 Dtypes use compact labels such as `ts[µs]?`, `list<i64>`, and `dec(38,2)`. A trailing `?`
 means nullable; `tz` on a timestamp indicates a timezone, which is shown in full in the

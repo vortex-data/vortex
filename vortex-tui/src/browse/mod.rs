@@ -5,6 +5,7 @@
 
 use app::AppState;
 use app::KeyMode;
+use app::LayoutView;
 use app::Tab;
 use arrays::ArrayView;
 use input::InputEvent;
@@ -71,7 +72,17 @@ fn handle_layout_key(app: &mut AppState, event: &InputEvent) -> bool {
     let inspecting = flat || app.array_state.view == ArrayView::Values;
     match (&event.code, event.ctrl, event.alt) {
         (InputKeyCode::Char('s'), false, false) => app.show_layout_segments(),
-        (InputKeyCode::Char('m'), false, false) if !inspecting => app.byte_lanes = !app.byte_lanes,
+        (InputKeyCode::Char('m' | 'z') | InputKeyCode::Esc, false, false) if !inspecting => {
+            app.layout_view = match event.code {
+                InputKeyCode::Char('m') if app.layout_view != LayoutView::ByteLanes => {
+                    LayoutView::ByteLanes
+                }
+                InputKeyCode::Char('z') if app.layout_view != LayoutView::Treemap => {
+                    LayoutView::Treemap
+                }
+                _ => LayoutView::Table,
+            };
+        }
         (InputKeyCode::Char('v'), false, false) => app.array_state.view = ArrayView::Values,
         (InputKeyCode::Char('t') | InputKeyCode::Esc, false, false) if inspecting => {
             app.array_state.view = ArrayView::Tree;
