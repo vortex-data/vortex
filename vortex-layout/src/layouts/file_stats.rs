@@ -45,7 +45,6 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
-use crate::layouts::variant::contains_variant;
 use crate::layouts::zoned::writer::default_pruning_aggregate_fns;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -535,7 +534,20 @@ impl StatsAccumulator {
 /// Released readers omit opaque leaves containing Variant from the nested footer.
 /// A nullable struct has its own entry even when one of its children is a Variant.
 pub fn is_variant_stats_leaf(dtype: &DType) -> bool {
-    !dtype.is_struct() && contains_variant(dtype)
+    // This is the original footer traversal, independent of which dtypes
+    // today's aggregate implementations support. In particular, the old
+    // traversal treated unions as opaque even when they contained Variant.
+    fn skipped(dtype: &DType) -> bool {
+        match dtype {
+            DType::Variant(_) => true,
+            DType::Struct(fields, _) => fields.fields().any(|field| skipped(&field)),
+            DType::List(element, _) | DType::FixedSizeList(element, ..) => skipped(element),
+            DType::Map(map, _) => skipped(&map.key_dtype()) || skipped(&map.value_dtype()),
+            DType::Extension(ext) => skipped(ext.storage_dtype()),
+            _ => false,
+        }
+    }
+    !dtype.is_struct() && skipped(dtype)
 }
 
 /// Use the same pruning aggregates as zone maps, plus the file's uncompressed size.

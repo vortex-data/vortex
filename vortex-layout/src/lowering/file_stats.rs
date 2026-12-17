@@ -626,7 +626,14 @@ fn cast_aggregate_stats(aggs: &AggregateStats, from: &DType, to: &DType) -> Opti
     let mut out = Vec::new();
     for stat in aggs.iter() {
         let agg = stat.aggregate_fn();
-        if agg.is::<NullCount>()
+        if agg.is::<IsConstant>()
+            && let Some(partial) = stat.partial()
+        {
+            // The result is a boolean, but the partial also stores the first
+            // value. Widen that value before combining it with another partition.
+            let partial = partial.cast(&agg.state_dtype(to)?).ok()?;
+            out.push(AggregateStat::try_from_partial(agg.clone(), partial, to).ok()?);
+        } else if agg.is::<NullCount>()
             || agg.is::<IsConstant>()
             || agg.is::<NanCount>()
             || agg.is::<AllNull>()
@@ -694,6 +701,32 @@ fn constant_aggregate_stats(scalar: &Scalar, row_count: u64) -> AggregateStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widening_preserves_mergeable_is_constant_state() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let agg = IsConstant.bind(EmptyOptions);
+        let from = Scalar::from(7i32);
+        let to = Scalar::from(7i64);
+        let summarize =
+            |scalar: &Scalar, ctx: &mut vortex_array::ExecutionCtx| -> VortexResult<_> {
+                let mut acc = agg.accumulator(scalar.dtype())?;
+                acc.accumulate(&ConstantArray::new(scalar.clone(), 2).into_array(), ctx)?;
+                Ok(AggregateStats::new(vec![AggregateStat::from_accumulator(
+                    agg.clone(),
+                    &acc,
+                )?]))
+            };
+        let input = summarize(&from, &mut ctx)?;
+        let widened = cast_aggregate_stats(&input, from.dtype(), to.dtype()).unwrap();
+        for other in [7i64, 9] {
+            let right = summarize(&Scalar::from(other), &mut ctx)?;
+            let merged = widened.merge_partials(&right, to.dtype())?;
+            assert_eq!(merged.get(&agg), Precision::exact(Scalar::from(other == 7)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_column_keeps_the_other_partitions_projected_bounds() -> VortexResult<()> {

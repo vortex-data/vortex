@@ -244,7 +244,9 @@ impl ZonedLayoutOptions {
         self
     }
 
-    /// Prepend a single zone summarizing the entire column with its default aggregates.
+    /// Prepend a summary of the column with its default aggregates. A column
+    /// longer than the wire format's maximum zone width uses one row per
+    /// `u32::MAX` input rows, plus a final row for any remainder.
     pub fn with_file_stats(mut self) -> Self {
         self.file_stats = Some(ZoneMapAggregates::Default);
         self
@@ -406,16 +408,19 @@ impl LayoutStrategy for ZonedStrategy {
         let dtype = stream.dtype().clone();
         // Keep the whole-column accumulator last so it can reuse fine-zone partials.
         let has_file_stats = file_stats.is_some();
-        let zone_maps =
-            chosen
-                .into_iter()
-                .map(|(len, aggs)| {
-                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::try_from(len)?, aggs)
-                })
-                .chain(file_stats.map(|aggs| {
-                    AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::MAX, aggs)
-                }))
-                .collect::<VortexResult<Arc<[_]>>>()?;
+        let zone_maps = chosen
+            .into_iter()
+            .map(|(len, aggs)| {
+                AggregateStatsAccumulator::try_new(&dtype, NonZeroUsize::try_from(len)?, aggs)
+            })
+            .chain(file_stats.map(|aggs| {
+                AggregateStatsAccumulator::try_new(
+                    &dtype,
+                    NonZeroUsize::try_from(NonZeroU32::MAX)?,
+                    aggs,
+                )
+            }))
+            .collect::<VortexResult<Arc<[_]>>>()?;
 
         // An aggregate the context forbids fails the write too, like a forbidden array or
         // layout.
@@ -511,7 +516,8 @@ impl LayoutStrategy for ZonedStrategy {
 
         if has_file_stats && data_layout.row_count() > 0 {
             zone_tables.rotate_right(1);
-            zone_tables[0].0 = NonZeroUsize::try_from(usize::try_from(data_layout.row_count())?)?;
+            let width = data_layout.row_count().min(u64::from(u32::MAX));
+            zone_tables[0].0 = NonZeroUsize::try_from(usize::try_from(width)?)?;
         }
 
         let mut written = Vec::new();
@@ -1403,6 +1409,47 @@ mod tests {
             error.to_string().contains("has no zone map state"),
             "{error}"
         );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn file_zones_split_chunks_at_the_wire_limit() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let width = NonZeroUsize::try_from(NonZeroU32::MAX)?;
+        let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
+        let file = AggregateStatsAccumulator::try_new(
+            &dtype,
+            width,
+            Arc::from([NullCount.bind(EmptyOptions)]),
+        )?;
+        // A constant represents the first four billion rows without allocating them.
+        let mut start = 0;
+        for len in [width.get() - 1, 3] {
+            let chunk = ConstantArray::new(Scalar::null(dtype.clone()), len).into_array();
+            let states = file.aggregate_file_chunk(
+                &chunk,
+                &Definedness::new_true(len),
+                start,
+                &[],
+                &[],
+                &mut ctx,
+            )?;
+            file.merge_chunk(states)?;
+            start += len;
+        }
+        let table = file.finish()?.vortex_expect("nonempty input").array;
+        assert_eq!(table.len(), 2);
+        let counts = table.unmasked_field(0);
+        for (row, count) in [u64::from(u32::MAX), 2].into_iter().enumerate() {
+            assert_eq!(
+                counts
+                    .execute_scalar(row, &mut ctx)?
+                    .as_primitive()
+                    .as_::<u64>(),
+                Some(count)
+            );
+        }
+        Ok(())
     }
 
     #[test]

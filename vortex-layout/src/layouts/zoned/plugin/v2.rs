@@ -40,8 +40,8 @@ pub(crate) struct ZonedV2Metadata {
 /// ordered list of aggregate functions stored in the table of the zone map.
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct ZoneMapMetadata {
-    #[prost(uint64, tag = "1")]
-    pub(crate) zone_len: u64,
+    #[prost(uint32, tag = "1")]
+    pub(crate) zone_len: u32,
     #[prost(message, repeated, tag = "2")]
     pub(crate) aggregate_specs: Vec<pb::AggregateFn>,
 }
@@ -54,7 +54,7 @@ pub(super) fn serialize(layout: &ZonedLayout) -> VortexResult<LayoutSerializatio
         .enumerate()
         .map(|(idx, zone_map)| {
             Ok(ZoneMapMetadata {
-                zone_len: u64::try_from(zone_map.zone_len())?,
+                zone_len: u32::try_from(zone_map.zone_len())?,
                 aggregate_specs: layout.aggregate_specs(idx)?.to_vec(),
             })
         })
@@ -94,7 +94,7 @@ pub(super) fn deserialize(
                 "Zone map {idx} has a zone length of zero"
             );
             Ok((
-                usize::try_from(zone_map.zone_len)?,
+                zone_map.zone_len as usize,
                 Arc::from(zone_map.aggregate_specs),
             ))
         })

@@ -264,22 +264,15 @@ impl FileStatistics {
         if let DType::Struct(struct_fields, _) = file_dtype {
             vortex_ensure_eq!(array_stats.len(), struct_fields.nfields());
 
-            let dtypes: Arc<[DType]> = struct_fields.try_fields()?.collect();
             let aggregates: Arc<[AggregateStats]> = array_stats
                 .into_iter()
-                .zip(dtypes.iter())
+                .zip(struct_fields.try_fields()?)
                 .map(|(array_stat, field_dtype)| {
-                    aggregates_from_array_stats(&array_stat, field_dtype, session)
+                    aggregates_from_array_stats(&array_stat, &field_dtype, session)
                 })
                 .try_collect()?;
 
-            let paths = struct_fields
-                .names()
-                .iter()
-                .map(|name| FieldPath::from_name(name.clone()))
-                .collect();
-
-            Ok(Self::new(aggregates, dtypes, paths))
+            Ok(Self::new_legacy_only(aggregates, file_dtype))
         } else {
             vortex_ensure_eq!(array_stats.len(), 1);
 
@@ -288,11 +281,7 @@ impl FileStatistics {
                 .vortex_expect("we just checked that there was 1 field");
             let aggregates = aggregates_from_array_stats(&array_stat, file_dtype, session)?;
 
-            Ok(Self::new(
-                Arc::new([aggregates]),
-                Arc::new([file_dtype.clone()]),
-                Arc::new([FieldPath::root()]),
-            ))
+            Ok(Self::new_legacy_only(Arc::new([aggregates]), file_dtype))
         }
     }
 
@@ -580,6 +569,14 @@ impl WriteFlatBuffer for FileStatistics {
                 let Some(partial) = stat.partial() else {
                     continue;
                 };
+                // Only the value is encoded. The reader derives the state type
+                // from the aggregate and the file schema, never from these bytes.
+                vortex_ensure!(
+                    stat.aggregate_fn().state_dtype(dtype).as_ref() == Some(partial.dtype()),
+                    "invalid partial dtype {} for {} over {dtype}",
+                    partial.dtype(),
+                    stat.aggregate_fn()
+                );
                 let partial = ScalarValue::to_proto_bytes::<Vec<u8>>(partial.value());
                 encode_varint(partial.len() as u64, bytes);
                 bytes.extend_from_slice(&partial);
@@ -670,6 +667,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
     use vortex_array::flatbuffers::WriteFlatBufferExt;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
@@ -1019,6 +1017,55 @@ mod tests {
     }
 
     #[test]
+    fn unions_keep_their_original_footer_positions() -> VortexResult<()> {
+        let variant = DType::Variant(Nullability::Nullable);
+        let union = DType::Union(
+            UnionVariants::new(["v"].into(), vec![variant.clone()])?,
+            Nullability::Nullable,
+        );
+        let dtype = DType::struct_(
+            [
+                ("union", union.clone()),
+                ("list", DType::List(Arc::new(union), Nullability::Nullable)),
+                ("v", variant),
+                ("id", i32_dtype()),
+            ],
+            Nullability::NonNullable,
+        );
+        let (options, partial) = min_spec_and_partial(7)?;
+        let original = raw_file_stats(
+            &[("vortex.min", &options)],
+            &[&[], &[0]],
+            &[0, 0, 1],
+            &partial,
+        );
+        let read = read_raw(&original, &dtype)?;
+        assert_eq!(read.aggregates().len(), 4);
+        assert_eq!(
+            value(&read.aggregates()[3], &min_fn()),
+            Precision::exact(ScalarValue::from(7i32))
+        );
+        let bytes = read.write_flatbuffer_bytes()?;
+        let fb = flatbuffers::root::<fb::FileStatistics>(&bytes).vortex_expect("valid footer");
+        assert_eq!(fb.entry_sets().unwrap().len(), 3);
+        assert_eq!(fb.variant_entry_sets().unwrap().len(), 1);
+        assert_eq!(fb.partials().unwrap().bytes(), partial);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_partial_for_the_wrong_field_dtype() {
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let stats = FileStatistics::new_with_dtype(
+            Arc::from([AggregateStats::new(vec![min(7)])]),
+            Arc::from([AggregateStats::default()]),
+            &dtype,
+        );
+        let err = stats.write_flatbuffer_bytes().unwrap_err();
+        assert!(err.to_string().contains("invalid partial dtype"), "{err}");
+    }
+
+    #[test]
     fn missing_partition_stats_keep_their_slots() -> VortexResult<()> {
         let dtype = i32_dtype();
         let count = NullCount.bind(EmptyOptions);
@@ -1173,6 +1220,13 @@ mod tests {
         assert!(fb.entry_sets().is_none());
 
         let read_back = FileStatistics::from_flatbuffer(&fb, &file_dtype, &session)?;
+        // Legacy statistics contain results, not mergeable partials. Re-encoding
+        // them as a nested footer would silently replace the results with holes.
+        let rewritten = read_back.write_flatbuffer_bytes()?;
+        let legacy = flatbuffers::root::<fb::FileStatistics>(&rewritten)
+            .vortex_expect("valid legacy footer");
+        assert!(legacy.entry_sets().is_none());
+        let read_back = FileStatistics::from_flatbuffer(&legacy, &file_dtype, &session)?;
         let path = FieldPath::from_name("col");
         let (col, _) = read_back.get_by_path(&path).expect("col aggregates");
         assert_eq!(
