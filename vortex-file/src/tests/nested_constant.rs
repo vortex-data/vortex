@@ -85,8 +85,7 @@ async fn write_and_read(
 
 #[tokio::test]
 async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
-    // Restrict the writer to encodings supported by Vortex 0.54.0, the first reader for this
-    // edition. The round trip uses the current reader.
+    // The edition restricts which encodings the writer can use. The current reader reads the file.
     let session = VortexSession::empty()
         .with::<EditionSession>()
         .with::<LayoutSession>()
