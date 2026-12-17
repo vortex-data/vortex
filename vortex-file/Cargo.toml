@@ -18,6 +18,7 @@ all-features = true
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-channel = { workspace = true }
+async-lock = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 flatbuffers = { workspace = true }
