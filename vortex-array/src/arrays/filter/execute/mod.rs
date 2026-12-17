@@ -143,7 +143,7 @@ pub(super) fn execute_filter(
         Canonical::FixedSizeBinary(a) => {
             Canonical::FixedSizeBinary(fixed_width::filter::filter(&a, mask, allocator))
         }
-        Canonical::List(a) => Canonical::List(listview::filter_listview(&a, mask)),
+        Canonical::List(a) => Canonical::List(filter_listview(&a, mask)),
         Canonical::Map(a) => Canonical::Map(filter_map(&a, mask)),
         Canonical::FixedSizeList(a) => {
             Canonical::FixedSizeList(fixed_size_list::filter_fixed_size_list(&a, mask))

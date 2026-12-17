@@ -214,7 +214,8 @@ impl CascadingCompressor {
                 Some(ConstantArray::new(null, array.len()).into_array())
             }
             Some(row) => {
-                let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+                let compressed =
+                    self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
                 let repeated = DictArray::repeat(compressed, array.len())?.into_array();
 
                 (repeated.nbytes() < before_nbytes).then_some(repeated)
