@@ -237,11 +237,12 @@ fn is_shredded_field_struct(st: &ArrayView<'_, Struct>) -> bool {
             .all(|n| matches!(n.as_ref(), "value" | "typed_value"))
 }
 
-/// Only skip leaves that Arrow accepts as shredded values. Containers must
-/// reach Arrow's validation even when empty, since a child can be unsupported.
+/// Only skip leaves supported by Arrow's unshredder. Arrow accepts Null
+/// when constructing a Variant, but unshredding that leaf must still fail.
+/// Containers can also hide unsupported children.
 fn prunable_leaf(dtype: &DType) -> bool {
     match dtype {
-        DType::Null | DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) => true,
+        DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) => true,
         DType::Primitive(ptype, _) => {
             ptype.is_signed_int() || matches!(ptype, PType::F32 | PType::F64)
         }
@@ -283,9 +284,9 @@ fn prune_shredded_object_struct(
         return Ok(None);
     };
     let nfields = st.names().len();
-    // Arrow keeps the last wrapper for a duplicate name. Removing that
-    // wrapper could expose a shadowed value. Strict order proves uniqueness
-    // without allocating a set for a wide object.
+    // Vortex structs allow duplicate names and look up the first match.
+    // Arrow's unshredder keeps the last wrapper instead. Only prune strictly
+    // ordered names so we never change which value Arrow sees.
     if nfields == 0 || !st.names().iter().is_sorted_by(|a, b| a < b) {
         return Ok(None);
     }
@@ -1181,6 +1182,7 @@ mod tests {
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::MaskedArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray as VortexStructArray;
@@ -2123,17 +2125,16 @@ mod tests {
     }
 
     #[rstest]
-    fn export_rejects_unsupported_all_null_field(session: VortexSession) -> VortexResult<()> {
-        let array = two_field_storage(
-            "b",
-            PrimitiveArray::from_option_iter([None::<u32>]).into_array(),
-        )?;
+    #[case::unsigned(PrimitiveArray::from_option_iter([None::<u32>]).into_array(), "Illegal shredded value type: UInt32")]
+    #[case::null(NullArray::new(1).into_array(), "Unshredding not yet supported for type: Null")]
+    fn export_rejects_unsupported_all_null_field(
+        session: VortexSession,
+        #[case] field: ArrayRef,
+        #[case] message: &str,
+    ) -> VortexResult<()> {
+        let array = two_field_storage("b", field)?;
         let err = export_variant(&session, array).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("Illegal shredded value type: UInt32"),
-            "{err}"
-        );
+        assert!(err.to_string().contains(message), "{err}");
         Ok(())
     }
 
