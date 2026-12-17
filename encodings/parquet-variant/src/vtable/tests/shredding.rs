@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -17,6 +18,7 @@ use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray as VxStruct;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -36,6 +38,9 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
+use vortex_expr::col;
+use vortex_expr::get_item;
+use vortex_expr::is_not_null;
 use vortex_expr::root;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
@@ -48,6 +53,7 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::variant::Variant as VariantLayoutEncoding;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::file_session_with_layout_edition;
@@ -63,6 +69,7 @@ const WRITER_ROWS: [&str; 3] = [
 
 fn file_session() -> VortexResult<VortexSession> {
     let session = file_session_with_layout_edition(true)?;
+    vortex_functions::initialize(&session);
     crate::initialize(&session);
     Ok(session)
 }
@@ -494,6 +501,99 @@ async fn resample_keeps_single_run_when_schema_is_unchanged(
     Ok(())
 }
 
+#[tokio::test]
+async fn key_statistics_do_not_decode_deeply_nested_arrays() -> VortexResult<()> {
+    let session = file_session()?;
+    // Wrap a Variant null in 129 singleton arrays with two-byte offsets.
+    let mut value = vec![0u8];
+    for _ in 0..129 {
+        let mut array = vec![0x07, 1, 0, 0];
+        array.extend_from_slice(&u16::try_from(value.len())?.to_le_bytes());
+        array.extend(value);
+        value = array;
+    }
+    let input = ParquetVariant::try_new(
+        Validity::NonNullable,
+        VarBinViewArray::from_iter_bin([EMPTY_VARIANT_METADATA_BYTES]).into_array(),
+        Some(VarBinViewArray::from_iter_bin([value]).into_array()),
+        None,
+    )?
+    .into_array();
+    let file = write_file(
+        &session,
+        &input,
+        WriteStrategyBuilder::from_session(&session),
+    )
+    .await?;
+    assert_eq!(file.row_count(), 1);
+    Ok(())
+}
+
+#[rstest]
+#[case::root(false, false)]
+#[case::nested(true, false)]
+#[case::nullable_parent(true, true)]
+#[tokio::test]
+async fn variant_keys_prune_only_zones_missing_the_field(
+    #[case] nested: bool,
+    #[case] nullable: bool,
+) -> VortexResult<()> {
+    let session = file_session()?;
+    let first = variants(&session, &[r#"{"kind":"a","early":"yes"}"#])?;
+    let second = variants(
+        &session,
+        &[
+            r#"{"kind":"b","late":"yes"}"#,
+            r#"{"kind":"c","other":"value"}"#,
+            r#"{"kind":"d","other":null}"#,
+            r#"{"kind":"e","late":"end"}"#,
+        ],
+    )?;
+    let (input, column) = if nested {
+        let wrap = |payload: ArrayRef| -> VortexResult<ArrayRef> {
+            let validity = if nullable {
+                Validity::from_iter((0..payload.len()).map(|i| i != 1))
+            } else {
+                Validity::NonNullable
+            };
+            let event = VxStruct::try_from_iter_with_validity([("payload", payload)], validity)?
+                .into_array();
+            Ok(VxStruct::from_fields(&[("event", event)])?.into_array())
+        };
+        (
+            ChunkedArray::from_iter([wrap(first)?, wrap(second)?]),
+            get_item("payload", col("event")),
+        )
+    } else {
+        (ChunkedArray::from_iter([first, second]), root())
+    };
+    let input = input.into_array();
+    let builder = WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(2)
+        .with_variant_shredding(FixedShredding::new(kind_schema()));
+    let file = write_file(&session, &input, builder).await?;
+    let reader = file.layout_reader()?;
+    // The first zone straddles input chunks. The final zone has only one row.
+    for (field, kept) in [
+        ("early", [true, true, false, false, false]),
+        ("late", [true, true, false, false, true]),
+        ("absent", [false; 5]),
+        ("kind", [true; 5]),
+    ] {
+        let get = variant_get(
+            column.clone(),
+            VariantPath::field(field),
+            Some(DType::Utf8(Nullability::Nullable)),
+        );
+        let expr = is_not_null(get).bind(file.dtype())?;
+        let actual = reader
+            .pruning_evaluation(&(0..5), &expr, Mask::new_true(5))?
+            .await?;
+        assert_eq!(actual, Mask::from_iter(kept), "{field}");
+    }
+    Ok(())
+}
+
 #[rstest]
 #[case::inferred(true)]
 #[case::fixed(false)]
@@ -526,5 +626,46 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
             .iter()
             .any(|child| child.is::<VariantLayoutEncoding>())
     );
+    assert_variant_rows(&file, &input).await
+}
+
+#[tokio::test]
+async fn inference_samples_across_each_chunk_and_keeps_unsampled_residuals() -> VortexResult<()> {
+    let session = file_session()?;
+    let first = variants(
+        &session,
+        &[
+            r#"{"a":"one"}"#,
+            r#"{"a":"two","rare":"present"}"#,
+            r#"{"b":"three"}"#,
+            r#"{"b":"four"}"#,
+        ],
+    )?;
+    let last = variants(&session, &[r#"{"c":"five"}"#])?;
+    let input = ChunkedArray::from_iter([first, last]).into_array();
+    let policy = InferredShredding::default()
+        .with_max_sampled_rows(2)
+        .with_resample_interval(1);
+    let builder = WriteStrategyBuilder::from_session(&session).with_variant_shredding(policy);
+    let file = write_file(&session, &input, builder).await?;
+    let runs = file.footer().layout().children()?;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(shredded_fields(&file, &runs[0]).await?, ["a", "b"]);
+    assert_eq!(shredded_fields(&file, &runs[1]).await?, ["c"]);
+    for name in ["a", "b", "c", "rare", "absent"] {
+        let expr = variant_get(
+            root(),
+            VariantPath::field(name),
+            Some(DType::Utf8(Nullability::Nullable)),
+        );
+        let actual = file
+            .scan()?
+            .with_projection(expr.bind(file.dtype())?)
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        let expected = input.clone().apply(&expr)?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+    }
     assert_variant_rows(&file, &input).await
 }

@@ -450,7 +450,7 @@ impl StatsAccumulator {
         allowed: &dyn Fn(&AggregateFnRef) -> bool,
     ) -> Self {
         // When no explicit list is requested, each leaf picks its own default the way
-        // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
+        // `default_pruning_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
         // variable-length columns, exact min/max otherwise.
         let default_stats;
         let stats = match stats {

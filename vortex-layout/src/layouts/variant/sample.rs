@@ -59,15 +59,19 @@ pub(super) fn sample_rows(
     defined: &Definedness,
     rows: usize,
 ) -> VortexResult<ArrayRef> {
-    if rows == 0 || defined.all_true() {
-        return chunk.slice(0..rows.min(chunk.len()));
+    if rows == 0 {
+        return chunk.slice(0..0);
     }
-    let visible = defined.present() & defined.defined();
-    chunk.filter(visible.limit(rows))
+    let sample = (defined.present() & defined.defined()).sample_evenly(rows);
+    if sample.all_true() {
+        Ok(chunk.clone())
+    } else {
+        chunk.filter(sample)
+    }
 }
 
 /// Extend a short sample while retaining the original chunks and masks for replay.
-pub(super) async fn sample_prefix(
+pub(super) async fn extend_sample(
     first: (ArrayRef, Definedness),
     first_sample: ArrayRef,
     rows: usize,
