@@ -217,7 +217,7 @@ impl FsstDecodePlan {
             "FSST last codes offset {last_offset} exceeds codes bytes length {}",
             codes.len()
         );
-        let codes = codes.slice(first_offset..last_offset);
+        let codes = codes.slice_unaligned(first_offset..last_offset);
 
         let total_size = total_uncompressed_len(&lengths)?;
 

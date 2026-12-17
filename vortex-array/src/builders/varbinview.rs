@@ -375,7 +375,7 @@ impl VarBinViewBuilder {
                     CompactionStrategy::Slice { start, end } => CompactedSlot::Sliced {
                         index: self
                             .completed
-                            .push(buffer.slice(start as usize..end as usize)),
+                            .push(buffer.slice_unaligned(start as usize..end as usize)),
                         shift: start,
                     },
                     CompactionStrategy::Rewrite => {
@@ -696,7 +696,7 @@ impl VarBinViewBuilder {
         );
         let first: usize = offsets[0].as_();
         let last: usize = offsets[offsets.len() - 1].as_();
-        let bytes = bytes.slice(first..last);
+        let bytes = bytes.slice_unaligned(first..last);
         // Wrapping keeps corrupt non-monotonic offsets from panicking on the subtraction itself;
         // the wrapped length then fails the in-bounds checks of the view-building loop.
         self.append_buffer_views(&bytes, validity.len(), validity, |i| {
@@ -1318,7 +1318,11 @@ impl BuffersWithOffsets {
                 match compaction_strategy(utilization, compaction_threshold) {
                     CompactionStrategy::KeepFull => (Some(buffer.as_host().clone()), 0),
                     CompactionStrategy::Slice { start, end } => (
-                        Some(buffer.as_host().slice(start as usize..end as usize)),
+                        Some(
+                            buffer
+                                .as_host()
+                                .slice_unaligned(start as usize..end as usize),
+                        ),
                         start,
                     ),
                     CompactionStrategy::Rewrite => (None, 0),

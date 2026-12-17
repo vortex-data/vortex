@@ -34,7 +34,7 @@ impl OperationsVTable<VarBin> for VarBin {
         let start = offset_at(state, index, ctx)?;
         let end = offset_at(state, index + 1, ctx)?;
         Ok(varbin_scalar(
-            array.bytes().slice(start..end),
+            array.bytes().slice_unaligned(start..end),
             array.dtype(),
         ))
     }
