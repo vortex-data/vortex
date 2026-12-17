@@ -235,6 +235,7 @@ pub struct LocalState {
 }
 
 // we need to call free() on the same thread that created labels
+#[cfg(target_os = "linux")]
 struct CustomLabelsDrop;
 #[cfg(target_os = "linux")]
 impl Drop for CustomLabelsDrop {
