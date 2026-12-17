@@ -43,6 +43,14 @@ To prioritize a small file instead, write with the compact options of
 
    >>> vx.io.VortexWriteOptions.compact().write(people, "people-compact.vortex")
 
+For better deduplication across dataset revisions on content-addressed storage (such as Hugging
+Face Xet), enable content-defined chunking with
+:meth:`~vortex.io.VortexWriteOptions.with_content_defined_chunking`:
+
+.. doctest::
+
+   >>> vx.io.VortexWriteOptions.default().with_content_defined_chunking().write(people, "people-cdc.vortex")
+
 Read
 ----
 
