@@ -652,6 +652,48 @@ mod tests {
         ParquetVariant::from_arrow_variant_nullable(&shredded, &SESSION.arrow())
     }
 
+    #[test]
+    fn interleaved_take_merges_compatible_variant_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let raw = shredded_chunk(
+            &[
+                Some(r#"{"k":"one"}"#),
+                None,
+                Some(r#"{"k":"two"}"#),
+                Some(r#"{"k":"three"}"#),
+            ],
+            "k",
+            &DataType::Utf8,
+        )?;
+        let typed = raw.clone().execute::<VariantArray>(&mut ctx)?;
+        // A layout reader can already have canonicalized the unshredded core.
+        let core = VariantArray::try_new(typed.core_storage().clone(), None)?;
+        let wrapped =
+            VariantArray::try_new(core.into_array(), typed.shredded().cloned())?.into_array();
+        let input = ChunkedArray::from_iter([wrapped.slice(0..2)?, wrapped.slice(2..4)?]);
+        let indices = PrimitiveArray::from_option_iter([
+            Some(3u64),
+            Some(0),
+            None,
+            Some(2),
+            Some(1),
+            Some(3),
+        ])
+        .into_array();
+        let taken = input
+            .into_array()
+            .take(indices.clone())?
+            .execute::<VariantArray>(&mut ctx)?;
+        // The final reorder can leave a lazy take over the merged storage.
+        let core = taken
+            .core_storage()
+            .clone()
+            .execute::<VariantArray>(&mut ctx)?;
+        assert!(core.core_storage().is::<ParquetVariant>());
+        assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+        Ok(())
+    }
+
     /// Arrow export rejects un-unified conflicting or shadowed shredding, and preserves every row
     /// once `unify_variant_shredding` has been applied.
     #[rstest]
