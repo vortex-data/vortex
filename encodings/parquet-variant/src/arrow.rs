@@ -51,6 +51,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::matcher::Matcher;
 use vortex_array::optimizer::ArrayOptimizer;
@@ -236,6 +237,18 @@ fn is_shredded_field_struct(st: &ArrayView<'_, Struct>) -> bool {
             .all(|n| matches!(n.as_ref(), "value" | "typed_value"))
 }
 
+/// Only skip leaves that Arrow accepts as shredded values. Containers must
+/// reach Arrow's validation even when empty, since a child can be unsupported.
+fn prunable_leaf(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null | DType::Bool(_) | DType::Utf8(_) | DType::Binary(_) => true,
+        DType::Primitive(ptype, _) => {
+            ptype.is_signed_int() || matches!(ptype, PType::F32 | PType::F64)
+        }
+        _ => false,
+    }
+}
+
 /// Recursively drops all-null shredded fields from an object `typed_value` struct when its
 /// enclosing object has no non-null residual `value` column (so no shadowed-residual conflict
 /// can be hidden).
@@ -270,7 +283,10 @@ fn prune_shredded_object_struct(
         return Ok(None);
     };
     let nfields = st.names().len();
-    if nfields == 0 {
+    // Arrow keeps the last wrapper for a duplicate name. Removing that
+    // wrapper could expose a shadowed value. Strict order proves uniqueness
+    // without allocating a set for a wide object.
+    if nfields == 0 || !st.names().iter().is_sorted_by(|a, b| a < b) {
         return Ok(None);
     }
 
@@ -315,13 +331,16 @@ fn prune_shredded_object_struct(
             continue;
         }
         let no_residual = match field_st.names().iter().position(|n| n.as_ref() == "value") {
-            Some(j) => is_all_null_cheap(field_st.unmasked_field(j), ctx)?,
+            Some(j) => {
+                let value = field_st.unmasked_field(j);
+                value.dtype().is_binary() && is_all_null_cheap(value, ctx)?
+            }
             None => true,
         };
         if !parent_has_residual
             && no_residual
             && match tv {
-                Some((_, child)) => is_all_null_cheap(child, ctx)?,
+                Some((_, child)) => prunable_leaf(child.dtype()) && is_all_null_cheap(child, ctx)?,
                 None => true,
             }
         {
@@ -2058,6 +2077,93 @@ mod tests {
             VortexStructArray::try_from_iter([("typed_value", PrimitiveArray::from_iter([1i32]))])?;
         let object = VortexStructArray::try_from_iter([("a", a), ("b", b)])?.into_array();
         assert!(super::prune_shredded_object_struct(&object, false, &mut ctx)?.is_none());
+        Ok(())
+    }
+
+    fn two_field_storage(second_name: &str, second_value: ArrayRef) -> VortexResult<ArrayRef> {
+        let (metadata, _) = VariantBuilder::new()
+            .with_field_names(["a", "b"])
+            .with_value(PqVariant::Null)
+            .finish();
+        let a = VortexStructArray::try_from_iter([(
+            "typed_value",
+            PrimitiveArray::from_option_iter([Some(7i32)]),
+        )])?;
+        let second = VortexStructArray::try_from_iter([("typed_value", second_value)])?;
+        let object = VortexStructArray::try_new(
+            FieldNames::from(["a", second_name]),
+            vec![a.into_array(), second.into_array()],
+            1,
+            Validity::AllValid,
+        )?;
+        Ok(ParquetVariant::try_new(
+            Validity::NonNullable,
+            VarBinViewArray::from_iter_bin([metadata]).into_array(),
+            None,
+            Some(object.into_array()),
+        )?
+        .into_array())
+    }
+
+    #[rstest]
+    fn export_preserves_last_duplicate_object_field(session: VortexSession) -> VortexResult<()> {
+        let array = two_field_storage(
+            "a",
+            PrimitiveArray::from_option_iter([None::<i32>]).into_array(),
+        )?;
+        let exported = export_variant(&session, array)?;
+        assert!(matches!(exported.try_value(0)?, PqVariant::Object(object) if object.is_empty()));
+        Ok(())
+    }
+
+    #[rstest]
+    fn export_rejects_unsupported_all_null_field(session: VortexSession) -> VortexResult<()> {
+        let array = two_field_storage(
+            "b",
+            PrimitiveArray::from_option_iter([None::<u32>]).into_array(),
+        )?;
+        let err = export_variant(&session, array).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Illegal shredded value type: UInt32"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    fn skips_equal_width_projections_with_different_names(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let mut ctx = session.create_execution_ctx();
+        let schema = DataType::Struct(
+            ["a", "b", "c"]
+                .map(|name| Field::new(name, DataType::Utf8, true))
+                .to_vec()
+                .into(),
+        );
+        let chunk = |row: &str| -> VortexResult<ArrayRef> {
+            let json = Arc::new(StringArray::from(vec![Some(row)])) as ArrowArrayRef;
+            let shredded = shred_variant(&json_to_variant(&json)?, &schema)?;
+            ParquetVariant::from_arrow_variant(&shredded, &session.arrow())
+        };
+        let a = chunk(r#"{"a":"first"}"#)?;
+        let b = chunk(r#"{"b":"second"}"#)?;
+        let mut builder = super::StorageBuilder::new(a.dtype());
+        for (chunk, expected) in [(&a, "a"), (&b, "b")] {
+            let storage = chunk.as_::<ParquetVariant>();
+            let projected = prune_all_null_shredded_storage(&storage, &mut ctx)?.unwrap();
+            let typed = projected.as_::<ParquetVariant>().typed_value().unwrap();
+            assert_eq!(
+                typed.dtype().as_struct_fields().names(),
+                &FieldNames::from([expected])
+            );
+            builder.append(storage)?;
+        }
+        let combined = builder.finish_storage()?;
+        let storage = combined.as_::<ParquetVariant>();
+        assert!(storage.typed_value().unwrap().is::<super::Chunked>());
+        assert!(prune_all_null_shredded_storage(&storage, &mut ctx)?.is_none());
         Ok(())
     }
 
