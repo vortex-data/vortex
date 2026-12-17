@@ -320,21 +320,13 @@ fn append_to_varbinview(
     }
 
     // The decompressed frames cover whole frames and so can extend past the requested values on
-    // either side. Reconstructing over just the requested region keeps the pushed buffers fully
+    // either side. `value_views` narrows and detaches oversized slices so the pushed buffers stay
     // utilized, which is what `append_views_built_at` requires: it hands them to the finished
-    // array as they are, without compacting them.
-    let value_bytes = slice.bytes.slice(slice.value_byte_range()?);
-    // The values only reveal themselves while walking the length-prefixed frames, so the views
-    // are built inside the builder's numbering callback rather than from a lengths slice.
+    // array as they are, without compacting them. The values only reveal themselves while walking
+    // the length-prefixed frames, so the views are built inside the builder's numbering callback
+    // rather than from a lengths slice.
     builder.append_views_built_at(&mask, |next_buffer_index| {
-        let (buffers, valid_views) =
-            try_reconstruct_views(&value_bytes, next_buffer_index, MAX_BUFFER_LEN)?;
-        vortex_ensure_eq!(
-            valid_views.len(),
-            mask.true_count(),
-            "Corrupt zstd metadata: the decompressed frames must hold one value per valid row of \
-             the slice"
-        );
+        let (buffers, valid_views) = slice.value_views(next_buffer_index)?;
 
         let views = match mask.bit_buffer() {
             AllOr::All => valid_views,
@@ -346,8 +338,8 @@ fn append_to_varbinview(
                 let mut views = BufferMut::<BinaryView>::zeroed(slice.n_rows);
                 let mut valid_row = 0;
                 bits.for_each_set_index(|index| {
-                    // In bounds: `valid_views.len() == mask.true_count()` was checked above, and
-                    // `index < slice.n_rows` because `bits` is the mask over those rows.
+                    // In bounds: `value_views` checked `valid_views.len() == mask.true_count()`,
+                    // and `index < slice.n_rows` because `bits` is the mask over those rows.
                     views[index] = valid_views[valid_row];
                     valid_row += 1;
                 });
@@ -898,12 +890,17 @@ impl DecompressedSlice {
 
     /// Views over exactly this slice's values, along with the data buffers they reference.
     ///
-    /// Only the region from [`Self::value_byte_range`] is walked, so neither the views nor the
-    /// buffers cover the values the decompressed frames hold on either side of the slice.
-    fn value_views(&self) -> VortexResult<(Vec<ByteBuffer>, Buffer<BinaryView>)> {
+    /// Only the region from [`Self::value_byte_range`] is walked, and oversized slices are
+    /// detached from the decompressed frame buffer so neither the views nor the buffers pin the
+    /// values on either side of the slice.
+    fn value_views(
+        &self,
+        start_buf_index: u32,
+    ) -> VortexResult<(Vec<ByteBuffer>, Buffer<BinaryView>)> {
         let n_values = self.value_range()?.len();
-        let value_bytes = self.bytes.slice(self.value_byte_range()?);
-        let (buffers, views) = try_reconstruct_views(&value_bytes, 0, MAX_BUFFER_LEN)?;
+        let value_bytes = detach_if_oversized(self.bytes.slice(self.value_byte_range()?));
+        let (buffers, views) =
+            try_reconstruct_views(&value_bytes, start_buf_index, MAX_BUFFER_LEN)?;
         vortex_ensure_eq!(
             views.len(),
             n_values,
@@ -939,6 +936,22 @@ impl DecompressedSlice {
             )
         })?;
         Ok((bytes, num_bytes))
+    }
+}
+
+// Detach slices whose excess backing exceeds 25% of len() (or alignment over-allocation).
+const MAX_BACKING_SLACK_DIVISOR: usize = 4;
+
+fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
+    let alignment_slack = buffer
+        .alignment()
+        .as_usize()
+        .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
+    let slack = buffer.backing_capacity().saturating_sub(buffer.len());
+    if slack > alignment_slack.max(buffer.len() / MAX_BACKING_SLACK_DIVISOR) {
+        buffer.detach()
+    } else {
+        buffer
     }
 }
 
@@ -1682,7 +1695,8 @@ impl ZstdData {
         let slice = self.decompress_slice(dtype, unsliced_validity, ctx)?;
         match dtype {
             DType::Primitive(..) => {
-                let slice_values_buffer = slice.bytes.slice(slice.primitive_byte_range()?);
+                let slice_values_buffer =
+                    detach_if_oversized(slice.bytes.slice(slice.primitive_byte_range()?));
                 let primitive = PrimitiveArray::from_values_byte_buffer(
                     slice_values_buffer,
                     dtype.as_ptype(),
@@ -1696,7 +1710,7 @@ impl ZstdData {
             DType::Binary(_) | DType::Utf8(_) => {
                 match slice.validity.execute_mask(slice.n_rows, ctx)?.indices() {
                     AllOr::All => {
-                        let (buffers, valid_views) = slice.value_views()?;
+                        let (buffers, valid_views) = slice.value_views(0)?;
 
                         // SAFETY: we properly construct the views inside `reconstruct_views`
                         Ok(unsafe {
@@ -1715,7 +1729,7 @@ impl ZstdData {
                     )
                     .into_array()),
                     AllOr::Some(valid_indices) => {
-                        let (buffers, valid_views) = slice.value_views()?;
+                        let (buffers, valid_views) = slice.value_views(0)?;
 
                         let mut views = BufferMut::<BinaryView>::zeroed(slice.n_rows);
                         for (view, index) in valid_views.into_iter().zip_eq(valid_indices) {
