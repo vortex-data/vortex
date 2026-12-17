@@ -87,9 +87,12 @@ jobs:
     timeout-minutes: 180
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex' && format(
-            'runs-on={0}/region={1}/runner={2}/tag={3}-fuzz',
+            'runs-on={0}/region={1}/runner={2}{4}/tag={3}-fuzz',
             github.run_id, vars.CI_REGION || 'us-east-1',
-            inputs.runner, inputs.fuzz_target
+            inputs.runner, inputs.fuzz_target,
+            inputs.runner == 'arm64-fuzz'
+              && !startsWith(inputs.fuzz_target, 'file_')
+              && '/ram=8' || ''
           ) || 'ubuntu-latest' }}
     outputs:
       crashes_found: ${{ steps.check.outputs.crashes_found }}
