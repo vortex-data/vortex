@@ -18,6 +18,7 @@ use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -63,8 +64,9 @@ type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
 pub enum ZoneMapAggregates {
     /// The default pruning aggregates that have a state for the dtype of the column: a null
     /// count, a NaN count for floating point columns, and a min and max, which are truncated for
-    /// `Utf8` and `Binary` columns. Columns containing Variant, including in extension
-    /// storage, support only the null count.
+    /// `Utf8` and `Binary` columns. Variant fields at any depth can also track their
+    /// object keys when the write edition permits it. Containers with Variant storage
+    /// support only their own null count.
     ///
     /// A column whose dtype none of them has a state for gets no zone map, and the write does not
     /// report it.
@@ -78,9 +80,9 @@ pub enum ZoneMapAggregates {
 }
 
 impl ZoneMapAggregates {
-    fn resolve(&self, dtype: &DType) -> Option<Arc<[AggregateFnRef]>> {
+    fn resolve(&self, dtype: &DType, ctx: &LayoutWriterContext) -> Option<Arc<[AggregateFnRef]>> {
         let aggregates = match self {
-            Self::Default => default_aggregates_with_state(dtype),
+            Self::Default => default_aggregates_with_state(dtype, ctx),
             Self::Explicit(aggregates) => Arc::clone(aggregates),
         };
         (!aggregates.is_empty()).then_some(aggregates)
@@ -265,7 +267,11 @@ impl ZonedLayoutOptions {
     /// Default aggregates are narrowed to those with a state for `dtype`. Explicit aggregates are
     /// returned as they are, for the writer to check once it knows that it writes a zone map. A
     /// zone map with no aggregates has no table to write, and is left out.
-    fn resolve(&self, dtype: &DType) -> Vec<(NonZeroU32, Arc<[AggregateFnRef]>)> {
+    fn resolve(
+        &self,
+        dtype: &DType,
+        ctx: &LayoutWriterContext,
+    ) -> Vec<(NonZeroU32, Arc<[AggregateFnRef]>)> {
         let type_override = self
             .type_overrides
             .iter()
@@ -276,17 +282,29 @@ impl ZonedLayoutOptions {
 
         zone_maps
             .iter()
-            .filter_map(|zone_map| Some((zone_map.zone_len, zone_map.aggregates.resolve(dtype)?)))
+            .filter_map(|zone_map| {
+                Some((zone_map.zone_len, zone_map.aggregates.resolve(dtype, ctx)?))
+            })
             .collect()
     }
 }
 
 /// The default pruning aggregates that have a zone map state for a column of `dtype`.
-fn default_aggregates_with_state(dtype: &DType) -> Arc<[AggregateFnRef]> {
+fn default_aggregates_with_state(
+    dtype: &DType,
+    ctx: &LayoutWriterContext,
+) -> Arc<[AggregateFnRef]> {
     // A zone map aggregates the nullable column: see `AggregateStatsAccumulator::try_new`.
     let column_dtype = dtype.as_nullable();
+    // Older editions keep their existing statistics. Explicit requests are still
+    // checked against the write context below.
+    let keys = dtype
+        .is_variant()
+        .then(|| VariantKeys.bind(EmptyOptions))
+        .filter(|keys| ctx.allows_aggregate(&keys.id()));
     default_pruning_aggregate_fns(dtype)
         .iter()
+        .chain(keys.iter())
         .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect()
@@ -325,12 +343,12 @@ impl LayoutStrategy for ZonedStrategy {
         mut eof: SequencePointer,
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
-        let chosen = self.options.resolve(stream.dtype());
+        let chosen = self.options.resolve(stream.dtype(), &ctx);
         let file_stats = self
             .options
             .file_stats
             .as_ref()
-            .and_then(|aggs| aggs.resolve(stream.dtype()));
+            .and_then(|aggs| aggs.resolve(stream.dtype(), &ctx));
         if chosen.is_empty() && file_stats.is_none() {
             return self
                 .child
@@ -637,9 +655,19 @@ mod tests {
         Nullability::NonNullable
     ))]
     #[case::variant_storage(variant_extension())]
-    fn variant_columns_only_support_null_count(#[case] dtype: DType) {
+    fn variant_zone_stats_respect_type_and_edition(#[case] dtype: DType) {
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let mut expected = vec![NullCount.bind(EmptyOptions)];
+        if dtype.is_variant() {
+            expected.push(VariantKeys.bind(EmptyOptions));
+        }
         assert_eq!(
-            default_aggregates_with_state(&dtype).as_ref(),
+            default_aggregates_with_state(&dtype, &ctx).as_ref(),
+            expected
+        );
+        let restricted = ctx.with_allowed_aggregates(HashSet::from_iter([NullCount.id()]));
+        assert_eq!(
+            default_aggregates_with_state(&dtype, &restricted).as_ref(),
             &[NullCount.bind(EmptyOptions)]
         );
         assert!(zone_map_state_dtype(&dtype, &First.bind(EmptyOptions)).is_none());
@@ -1390,7 +1418,8 @@ mod tests {
         ])
         .into_array();
         let size_agg = UncompressedSizeInBytes.bind(EmptyOptions);
-        let mut aggregates = default_aggregates_with_state(column.dtype()).to_vec();
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let mut aggregates = default_aggregates_with_state(column.dtype(), &ctx).to_vec();
         aggregates.push(size_agg.clone());
         let options = ZonedLayoutOptions::with_one_default_zone(zone_len(3))
             .with_file_stats_aggregates(aggregates);

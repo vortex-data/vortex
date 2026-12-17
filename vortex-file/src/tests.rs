@@ -4285,7 +4285,14 @@ async fn variant_file_stats_use_zone_partials(
         Precision::exact(ScalarValue::from(1u64))
     );
     if !legacy {
-        assert_eq!(stats.iter().count(), 1);
+        // Unrestricted writes include a key filter only on the Variant leaf.
+        assert_eq!(stats.iter().count(), if nested { 1 } else { 2 });
+        assert_eq!(
+            stats.iter().any(|stat| stat
+                .aggregate_fn()
+                .is::<vortex_aggregates::variant_keys::VariantKeys>()),
+            !nested
+        );
     }
     Ok(())
 }
