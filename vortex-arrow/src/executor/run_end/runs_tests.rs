@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
+use arrow_array::BooleanArray;
 use arrow_array::Int32Array;
 use arrow_array::RunArray;
 use arrow_array::StringArray;
@@ -278,6 +279,18 @@ fn masked_bitmap_validity_exports_runs() -> VortexResult<()> {
     assert_eq!(
         runs.values().as_ref(),
         &Int32Array::from(vec![Some(7), None, Some(7)]) as &dyn Array
+    );
+    Ok(())
+}
+
+#[test]
+fn boolean_runs_preserve_nulls() -> VortexResult<()> {
+    let values = [Some(true), Some(true), None, None, Some(false), Some(true)];
+    let array = BoolArray::from_iter(values).into_array();
+    let exported = export(array, DataType::Int32, DataType::Boolean)?;
+    assert_eq!(
+        flat(&exported, &DataType::Boolean)?.as_ref(),
+        &BooleanArray::from(values.to_vec()) as &dyn Array
     );
     Ok(())
 }
