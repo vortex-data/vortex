@@ -400,7 +400,7 @@ fn collect_logical_field_names(shredded: &ArrayRef, names: &mut Vec<FieldName>) 
 }
 
 /// Returns the metadata of each list element: the metadata of the row whose list holds it.
-fn element_metadata(
+pub(crate) fn element_metadata(
     metadata: &ArrayRef,
     offsets: &ArrayRef,
     len: usize,
@@ -453,30 +453,38 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
     shredded: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    parquet_typed_value_from_logical_shredded_with_mode(shredded, PrepareMode::ExportShredded, ctx)
+    parquet_typed_value_from_logical_shredded_with_mode(
+        shredded,
+        PrepareMode::ExportShredded,
+        None,
+        ctx,
+    )
 }
 
 pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     shredded: ArrayRef,
-    mode: PrepareMode<'_>,
+    mode: PrepareMode,
+    owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if shredded.dtype().is_list() {
         let list_array = shredded_list(shredded, ctx)?;
-        let owner;
-        let mode = if let PrepareMode::Nested(metadata) = mode {
-            owner = element_metadata(
-                metadata,
-                list_array.offsets(),
-                list_array.elements().len(),
-                ctx,
-            )?;
-            PrepareMode::Nested(&owner)
-        } else {
-            mode
-        };
-        let elements =
-            parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
+        let element_owner = owner
+            .map(|metadata| {
+                element_metadata(
+                    metadata,
+                    list_array.offsets(),
+                    list_array.elements().len(),
+                    ctx,
+                )
+            })
+            .transpose()?;
+        let elements = parquet_shredded_field_from_logical(
+            list_array.elements().clone(),
+            mode,
+            element_owner.as_ref(),
+            ctx,
+        )?;
         return Ok(ListArray::try_new(
             elements,
             list_array.offsets().clone(),
@@ -511,6 +519,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
         fields.push(parquet_shredded_field_from_logical(
             struct_array.unmasked_field(i).clone(),
             mode,
+            owner,
             ctx,
         )?);
     }
@@ -530,11 +539,12 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
 /// A nested Variant with no shredded tree gives a shell with only a `value` column.
 fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
-    mode: PrepareMode<'_>,
+    mode: PrepareMode,
+    owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if logical_field.dtype().is_variant() {
-        let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, ctx)?;
+        let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, owner, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
         let value = storage.value().ok_or_else(|| {
             vortex_err!("cannot rebuild Parquet shredded field: partially shredded Variant has no residual value")
@@ -551,7 +561,7 @@ fn parquet_shredded_field_from_logical(
     }
 
     let typed_value =
-        parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, ctx)?;
+        parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, owner, ctx)?;
     StructArray::try_from_iter([("typed_value", typed_value)]).map(IntoArray::into_array)
 }
 

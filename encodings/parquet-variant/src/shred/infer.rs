@@ -241,7 +241,7 @@ impl InferredShredding {
             // Unification resolves paths shared by differently shredded chunks.
             // Observe the resulting columns directly, without serializing the sample.
             let storage =
-                prepare_variant_for_export_with_mode(chunk, None, PrepareMode::Unify, ctx)?;
+                prepare_variant_for_export_with_mode(chunk, None, PrepareMode::Unify, None, ctx)?;
             let array = storage.as_::<ParquetVariant>();
             let valid = array.validity()?.execute_mask(array.len(), ctx)?;
             sampled += valid.true_count();

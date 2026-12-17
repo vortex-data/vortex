@@ -30,6 +30,7 @@ pub use infer::InferredShredding;
 pub(crate) use metadata::has_nested_variant;
 pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
+pub(crate) use metadata::visit_different_dictionaries;
 use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
@@ -64,7 +65,7 @@ pub(crate) fn shred(
     let storage = if input.is::<ParquetVariant>() {
         input
     } else {
-        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, ctx)?
+        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, None, ctx)?
     };
     let array = storage.as_::<ParquetVariant>();
     if let Some(DataType::Struct(fields)) = &target

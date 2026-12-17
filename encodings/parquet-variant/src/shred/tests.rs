@@ -429,6 +429,55 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
 }
 
 #[test]
+fn remaps_independent_nested_dictionaries_when_unshredding() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parse = |rows: [&str; 3]| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())
+    };
+    // ID 0 means "outer" in the first parent and "inner" in its child.
+    // The second row already has both names, but in a different order.
+    let core = parse([r#"{"outer":1}"#, r#"{"a":1,"z":2}"#, r#"{"x":3}"#])?;
+    let child = parse([r#"{"inner":2}"#, r#"[{"z":{"a":3}}]"#, r#"{"x":4}"#])?;
+    let fields = StructArray::try_from_iter([("event", child)])?;
+    let input = VariantArray::try_new(core, Some(fields.into_array()))?.into_array();
+    let plain = shred_into(input.clone(), input.dtype().clone())?;
+    let expected = parse([
+        r#"{"outer":1,"event":{"inner":2}}"#,
+        r#"{"a":1,"z":2,"event":[{"z":{"a":3}}]}"#,
+        r#"{"x":3,"event":{"x":4}}"#,
+    ])?;
+    assert_arrays_eq!(plain, expected, &mut ctx);
+    let field = SESSION.arrow().to_arrow_field("v", input.dtype())?;
+    let exported = input.execute_arrow(Some(&field), &mut ctx)?;
+    let restored = SESSION.arrow().from_arrow_array(exported, &field)?;
+    assert_arrays_eq!(restored, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn remaps_residuals_below_an_independently_shredded_child() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parse = |json: &str| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([json]));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())
+    };
+    let core = parse(r#"{"outer":1}"#)?;
+    let child = parse(r#"{"data":{"name":"n","extra":2},"id":3}"#)?;
+    let typed = shred(
+        child,
+        &object(&[("data", object(&[("name", utf8())]))]),
+        &mut ctx,
+    )?;
+    let fields = StructArray::try_from_iter([("event", typed)])?;
+    let input = VariantArray::try_new(core, Some(fields.into_array()))?.into_array();
+    let plain = shred_into(input.clone(), input.dtype().clone())?;
+    let expected = parse(r#"{"outer":1,"event":{"data":{"name":"n","extra":2},"id":3}}"#)?;
+    assert_arrays_eq!(plain, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn nested_chunks_share_field_ids_across_siblings() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let parse = |s: &str| -> VortexResult<ArrayRef> {
