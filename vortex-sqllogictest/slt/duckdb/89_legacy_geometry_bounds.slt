@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# The current writer skips geometry bounds. This fixture uses the binary bounds
+# of two identical WKB points for geom, followed by the exact bounds on id.
+query TI
+SELECT typeof(geom), id FROM 'slt/duckdb/data/legacy_geometry_bounds.vortex' ORDER BY id;
+----
+GEOMETRY 3
+GEOMETRY 7
+
+query II
+SELECT min(id), max(id) FROM 'slt/duckdb/data/legacy_geometry_bounds.vortex';
+----
+3 7
+
+# Dropping the whole statistics segment gives the same result but forces a scan.
+query TT
+EXPLAIN SELECT min(id), max(id) FROM 'slt/duckdb/data/legacy_geometry_bounds.vortex';
+----
+<REGEX>:.*Column Data Scan.*
