@@ -1281,25 +1281,63 @@ mod tests {
             None
         );
 
-        // Types without a canonical cast kernel reject outer-nullability casts.
+        // Unsupported union variant casts, narrowing union casts, and types without a canonical
+        // cast kernel (Variant) do not forward stats.
         let union_variants = UnionVariants::new(
             ["i"].into(),
             vec![DType::Primitive(PType::I32, NonNullable)],
         )?;
+        let wider_union_variants = UnionVariants::new(
+            ["i"].into(),
+            vec![DType::Primitive(PType::I64, NonNullable)],
+        )?;
         let union_scope = DType::Struct(
             StructFields::from_iter([
                 ("u", DType::Union(union_variants.clone(), NonNullable)),
+                (
+                    "u_null",
+                    DType::Union(union_variants.clone(), Nullability::Nullable),
+                ),
                 ("v", DType::Variant(NonNullable)),
             ]),
             NonNullable,
         );
-        let union_cast = is_not_null(cast(
+        let union_variant_cast = is_not_null(cast(
+            col("u"),
+            DType::Union(wider_union_variants, Nullability::Nullable),
+        ))
+        .bind(&union_scope)?;
+        assert_eq!(union_variant_cast.falsify(&SESSION)?, None);
+        assert_eq!(union_variant_cast.satisfy(&SESSION)?, None);
+
+        let union_narrow_cast = is_not_null(cast(
+            col("u_null"),
+            DType::Union(union_variants.clone(), NonNullable),
+        ))
+        .bind(&union_scope)?;
+        assert_eq!(union_narrow_cast.falsify(&SESSION)?, None);
+        assert_eq!(union_narrow_cast.satisfy(&SESSION)?, None);
+
+        // Outer-nullability widening on a Union with identical variants is infallible.
+        let union_widen_cast = is_not_null(cast(
             col("u"),
             DType::Union(union_variants, Nullability::Nullable),
         ))
         .bind(&union_scope)?;
-        assert_eq!(union_cast.falsify(&SESSION)?, None);
-        assert_eq!(union_cast.satisfy(&SESSION)?, None);
+        assert_eq!(
+            union_widen_cast.falsify(&SESSION)?,
+            Some(
+                eq(
+                    stat(col("u"), Stat::NullCount),
+                    RowCount.new_expr(EmptyOptions, [])
+                )
+                .bind(&union_scope)?
+            )
+        );
+        assert_eq!(
+            union_widen_cast.satisfy(&SESSION)?,
+            Some(eq(stat(col("u"), Stat::NullCount), lit(0u64)).bind(&union_scope)?)
+        );
 
         let variant_cast = is_not_null(cast(col("v"), DType::Variant(Nullability::Nullable)))
             .bind(&union_scope)?;

@@ -164,6 +164,7 @@ mod tests {
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
+    use crate::dtype::UnionVariants;
     use crate::extension::tests::extension_dtype_with_id;
     use crate::optimizer::kernels::ArrayKernelsExt;
     use crate::optimizer::kernels::KernelSession;
@@ -197,6 +198,17 @@ mod tests {
         DType::Extension(
             extension_dtype_with_id(id, vec![], DType::Primitive(PType::I64, nullability))
                 .expect("build generic extension dtype"),
+        )
+    }
+
+    fn union_(
+        variants: impl IntoIterator<Item = (&'static str, DType, u8)>,
+        nullability: Nullability,
+    ) -> DType {
+        let (names, dtypes, type_ids): (Vec<_>, Vec<_>, Vec<_>) = itertools::multiunzip(variants);
+        DType::Union(
+            UnionVariants::try_new(names.into(), dtypes, type_ids).expect("build union variants"),
+            nullability,
         )
     }
 
@@ -250,6 +262,31 @@ mod tests {
         extension("test.generic", NonNullable),
         extension("test.generic", Nullable),
         true
+    )]
+    #[case::union_widen_nullability(
+        union_([("a", int(PType::I32), 5), ("b", DType::Bool(NonNullable), 9)], NonNullable),
+        union_([("a", int(PType::I32), 5), ("b", DType::Bool(NonNullable), 9)], Nullable),
+        true
+    )]
+    #[case::union_narrow_nullability(
+        union_([("a", int(PType::I32), 5), ("b", DType::Bool(NonNullable), 9)], Nullable),
+        union_([("a", int(PType::I32), 5), ("b", DType::Bool(NonNullable), 9)], NonNullable),
+        true
+    )]
+    #[case::union_variant_dtype_change(
+        union_([("a", int(PType::I32), 5)], NonNullable),
+        union_([("a", int(PType::I64), 5)], Nullable),
+        false
+    )]
+    #[case::union_inner_nullability_change(
+        union_([("a", int(PType::I32), 5)], NonNullable),
+        union_([("a", DType::Primitive(PType::I32, Nullable), 5)], Nullable),
+        false
+    )]
+    #[case::union_to_primitive(
+        union_([("a", int(PType::I32), 5)], NonNullable),
+        int(PType::I32),
+        false
     )]
     fn cast_supports(#[case] source: DType, #[case] target: DType, #[case] supported: bool) {
         assert_eq!(
