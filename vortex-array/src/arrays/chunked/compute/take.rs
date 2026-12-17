@@ -175,7 +175,6 @@ fn valid_indices_are_monotonic(indices: &[u64], indices_mask: &Mask) -> bool {
     true
 }
 
-// TODO(joe): we want to return a chunked array ideally.
 fn take_chunked(
     array: ArrayView<'_, Chunked>,
     indices: &ArrayRef,
@@ -194,9 +193,9 @@ fn take_chunked(
     let chunk_offsets = array.chunk_offset_values();
     let nchunks = array.nchunks();
 
-    // Strictly increasing non-nullable indices select every row at most once and in order, so the
-    // per-chunk gathers concatenate straight into the result with no dedup or reorder take.
-    if !indices.as_ref().dtype().is_nullable() && indices_values.is_sorted_by(|a, b| a < b) {
+    // Equal indices stay in the same chunk, so sorted takes can return the gathered
+    // chunks directly even when a row is requested more than once.
+    if !indices.dtype().is_nullable() && indices_values.is_sorted() {
         return take_chunked_sorted(array, indices_values);
     }
 
@@ -214,9 +213,8 @@ fn take_chunked(
     // Route each valid index into its source chunk. Within each bucket, preserve the request order
     // so the taken chunks can be assembled and then restored to the original cross-chunk order.
     let mut buckets = vec![Vec::<(u64, usize)>::new(); nchunks];
-    let mut monotonic = true;
-    let mut last_index = None;
-    let mut sorted_chunk_idx = 0;
+    let mut forward = true;
+    let mut chunk_idx = 0;
 
     for (original_position, &index) in indices_values.iter().enumerate() {
         if !indices_mask.value(original_position) {
@@ -233,17 +231,15 @@ fn take_chunked(
             );
         }
 
-        let still_sorted = last_index.is_none_or(|last_index| index >= last_index);
-        let chunk_idx = if monotonic && still_sorted {
-            while chunk_offsets[sorted_chunk_idx + 1] <= index {
-                sorted_chunk_idx += 1;
+        // A step backwards within a chunk still belongs to the current bucket.
+        if forward && index >= chunk_offsets[chunk_idx] {
+            while chunk_offsets[chunk_idx + 1] <= index {
+                chunk_idx += 1;
             }
-            sorted_chunk_idx
         } else {
-            monotonic = false;
-            chunk_offsets.partition_point(|&offset| offset <= index) - 1
-        };
-        last_index = Some(index);
+            forward = false;
+            chunk_idx = chunk_offsets.partition_point(|&offset| offset <= index) - 1;
+        }
 
         let local_index = u64::try_from(index - chunk_offsets[chunk_idx])?;
         buckets[chunk_idx].push((local_index, original_position));
@@ -251,8 +247,7 @@ fn take_chunked(
 
     let mut flattener =
         ChunkFlattener::new(array.dtype(), indices_mask.true_count(), ctx.allocator());
-    let mut final_take =
-        (!monotonic || indices.dtype().is_nullable()).then(|| BufferMut::<u64>::zeroed(n));
+    let mut final_take = BufferMut::<u64>::zeroed(n);
     let mut grouped_position = 0u64;
 
     for (chunk_idx, bucket) in buckets.into_iter().enumerate() {
@@ -263,46 +258,31 @@ fn take_chunked(
         let mut local_indices = BufferMut::<u64>::with_capacity(bucket.len());
         for (local_index, original_position) in bucket {
             local_indices.push(local_index);
-            if let Some(final_take) = &mut final_take {
-                final_take[original_position] = grouped_position;
-            }
+            final_take[original_position] = grouped_position;
             grouped_position += 1;
         }
 
-        let chunk = array.chunk(chunk_idx);
-        // Interleaving whole Variant chunks in source order only needs the final
-        // reorder. An identity take here would be pushed through every shredded field.
-        if array.dtype().is_variant()
-            && local_indices.len() == chunk.len()
-            && local_indices.iter().copied().eq(0..chunk.len() as u64)
-        {
-            flattener.push(chunk.clone(), ctx)?;
-        } else {
-            let local_indices =
-                PrimitiveArray::new(local_indices.freeze(), Validity::NonNullable).into_array();
-            flattener.push(chunk.take(local_indices)?, ctx)?;
-        }
+        flattener.push(take_local(array.chunk(chunk_idx), local_indices)?, ctx)?;
     }
 
-    // TODO(joe): can we relax this.
+    // Flatten before applying the cross-chunk reorder or restoring null indices.
     let flat = flattener.finish(array.dtype(), ctx)?;
-
-    // Non-nullable monotonic indices are already in the same order as the assembled chunks, so no
-    // final reorder is needed.
-    let Some(final_take) = final_take else {
-        return Ok(flat);
-    };
-
     if has_chunked_variant_core(&flat) {
         drop(flat);
         drop(final_take);
         return take_chunked_in_order(array, &indices, indices_mask);
     }
 
-    // A single take restores original order and expands duplicates. Carrying the original index
-    // validity makes null indices produce null outputs.
     let take_validity = Validity::from_mask(indices_mask, indices.dtype().nullability());
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
+}
+
+/// Reuse a whole chunk when its rows are already in request order.
+fn take_local(chunk: &ArrayRef, indices: BufferMut<u64>) -> VortexResult<ArrayRef> {
+    if indices.len() == chunk.len() && indices.iter().copied().eq(0..chunk.len() as u64) {
+        return Ok(chunk.clone());
+    }
+    chunk.take(PrimitiveArray::new(indices.freeze(), Validity::NonNullable).into_array())
 }
 
 /// Reordering a chunked Variant core would repeat the same take. Compatible storage
@@ -380,9 +360,7 @@ fn take_chunked_in_order(
     Ok(ChunkedArray::try_new(out_chunks, out_dtype)?.into_array())
 }
 
-/// Take for strictly increasing, non-nullable indices: every row is selected at most once and in
-/// order, so the per-chunk gathers concatenate directly into the result with no bucketing, dedup,
-/// or reorder take.
+/// Gather sorted, non-nullable indices without bucketing or reordering.
 fn take_chunked_sorted(
     array: ArrayView<'_, Chunked>,
     indices_values: &[u64],
@@ -418,9 +396,7 @@ fn take_chunked_sorted(
             for &val in &indices_values[cursor..range_end] {
                 local_indices.push(val - chunk_start_u64);
             }
-            let local_indices =
-                PrimitiveArray::new(local_indices.freeze(), Validity::NonNullable).into_array();
-            chunks.push(array.chunk(chunk_idx).take(local_indices)?);
+            chunks.push(take_local(array.chunk(chunk_idx), local_indices)?);
         }
         cursor = range_end;
     }
@@ -817,9 +793,8 @@ struct ChunkGather {
 ///
 /// Each piece is a contiguous index run, so instead of expanding one index per element, pieces
 /// are split at chunk boundaries and gathered from each chunk with a chunk-local
-/// `PiecewiseSequenceArray`. Sub-pieces that visit chunks in non-decreasing order concatenate
-/// directly into the result; otherwise the gathered chunks are flattened once and a second
-/// piecewise take restores output order.
+/// `PiecewiseSequenceArray`. The gathers concatenate directly in first-visit order unless
+/// a piece returns to a chunk after visiting another one.
 fn take_piecewise_chunked(
     array: ArrayView<'_, Chunked>,
     indices: ArrayView<'_, PiecewiseSequence>,
@@ -842,13 +817,7 @@ fn take_piecewise_chunked(
     // Sub-pieces in output order as (chunk index, start in the chunk, run length). A run that
     // continues the previous run in the same chunk extends it.
     let mut runs: Vec<(usize, usize, usize)> = Vec::with_capacity(pieces.len());
-    let mut monotonic = true;
-    let mut prev_chunk = 0usize;
-
     for (chunk_idx, local_start, run) in pieces {
-        monotonic &= chunk_idx >= prev_chunk;
-        prev_chunk = chunk_idx;
-
         // Consecutive sub-pieces usually stay in one chunk, so check the last plan first.
         let plan_idx = match plans.last() {
             Some((last_chunk, _)) if *last_chunk == chunk_idx => plans.len() - 1,
@@ -889,23 +858,6 @@ fn take_piecewise_chunked(
         plan.total += run;
     }
 
-    // Chunks visited in order: the plans are in chunk order, and the per-chunk gathers already
-    // concatenate into the result.
-    if monotonic {
-        let mut gathered = Vec::with_capacity(plans.len());
-        for (chunk_idx, plan) in plans {
-            gathered.push(gather_chunk(array.chunk(chunk_idx), plan)?);
-        }
-        let result = if gathered.len() == 1 {
-            gathered.swap_remove(0)
-        } else {
-            // SAFETY: every gathered chunk is a take of a chunk with dtype `array.dtype()`, and
-            // the non-nullable piecewise indices leave the dtype unchanged.
-            unsafe { ChunkedArray::new_unchecked(gathered, array.dtype().clone()) }.into_array()
-        };
-        return Ok(Some(result));
-    }
-
     let append_runs = |ctx: &mut ExecutionCtx| {
         let mut flattener = ChunkFlattener::new(array.dtype(), output_len, ctx.allocator());
 
@@ -921,19 +873,30 @@ fn take_piecewise_chunked(
         flattener.finish(array.dtype(), ctx).map(Some)
     };
 
-    // Keep long runs as slices. For short interleaved Variant runs, gather once per
-    // source chunk first so compatible storage doesn't need one slice per row.
-    let long_runs = output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN;
-    let direct = if array.dtype().is_variant() {
-        long_runs || runs.len() == plans.len()
-    } else {
-        !array.dtype().is_nested()
-            && long_runs
-            && (sparse_long_runs(array, &plans, runs.len(), output_len)
-                || slices_reduce(array, &runs, ctx)?)
-    };
-    if direct {
+    // Append long flat runs directly, avoiding an intermediate chunked array.
+    if plans.len() > 1
+        && !array.dtype().is_nested()
+        && output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN
+        && (sparse_long_runs(array, &plans, runs.len(), output_len)
+            || slices_reduce(array, &runs, ctx)?)
+    {
         return append_runs(ctx);
+    }
+
+    // Plans follow first-visit order. With one sub-piece per plan, each chunk's
+    // rows are adjacent in the output and the gathers need no reorder.
+    if sub_pieces.len() == plans.len() {
+        if plans.len() == 1 {
+            let (chunk_idx, plan) = plans.swap_remove(0);
+            return gather_chunk(array.chunk(chunk_idx), plan).map(Some);
+        }
+        let mut gathered = Vec::with_capacity(plans.len());
+        for (chunk_idx, plan) in plans {
+            gathered.push(gather_chunk(array.chunk(chunk_idx), plan)?);
+        }
+        // SAFETY: the non-nullable piecewise indices preserve every chunk's dtype.
+        let result = unsafe { ChunkedArray::new_unchecked(gathered, array.dtype().clone()) };
+        return Ok(Some(result.into_array()));
     }
 
     // Out-of-order sub-pieces: flatten the per-chunk gathers, then take the sub-piece runs from
@@ -1094,6 +1057,21 @@ mod tests {
         assert_arrays_eq!(
             result,
             PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14]),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_take_piecewise_permuted_chunks_without_revisits() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let arr = chunked_i32()?;
+        // The first two pieces stay in chunk 2 in reverse order. The last piece
+        // crosses from chunk 0 into chunk 1, so each chunk is visited just once.
+        let indices = contiguous_pieces(&[13, 10, 3], &[2, 2, 4])?;
+        assert_arrays_eq!(
+            arr.take(indices)?,
+            buffer![13i32, 14, 10, 11, 3, 4, 5, 6].into_array(),
             &mut ctx
         );
         Ok(())
@@ -1994,6 +1972,20 @@ mod tests {
             PrimitiveArray::empty::<i32>(Nullability::NonNullable),
             &mut ctx
         );
+    }
+
+    #[test]
+    fn test_take_sorted_duplicates_across_chunks() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let arr = chunked_i32()?;
+        // All buckets have the chunk length. Only the middle one is an identity.
+        let indices = buffer![0u64, 0, 2, 4, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 14];
+        assert_arrays_eq!(
+            arr.take(indices.into_array())?,
+            buffer![0i32, 0, 2, 4, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 14].into_array(),
+            &mut ctx
+        );
+        Ok(())
     }
 
     #[test]
