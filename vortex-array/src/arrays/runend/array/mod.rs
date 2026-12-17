@@ -296,7 +296,7 @@ impl RunEnd {
 
     /// Run the array through run-end encoding.
     ///
-    /// Accepts primitive arrays, and boolean arrays without nulls.
+    /// Accepts primitive and boolean arrays.
     pub fn encode(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<RunEndArray> {
         let encoded = if let Some(parray) = array.as_opt::<Primitive>() {
             Some(runend_encode(parray, ctx))
