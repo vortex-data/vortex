@@ -458,10 +458,10 @@ impl FieldIds {
 
         let ids_bytes = &bytes[HEADER_LEN + bitmap_len..];
         let mut slots = Vec::with_capacity(slot_count);
-        for (idx, chunk) in ids_bytes.chunks_exact(size_of::<i32>()).enumerate() {
+        for (idx, chunk) in ids_bytes.as_chunks::<4>().0.iter().enumerate() {
             let is_valid = !has_validity || ((bitmap[idx / 8] >> (idx % 8)) & 1) != 0;
             if is_valid {
-                let raw = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let raw = i32::from_le_bytes(*chunk);
                 slots.push(Some(FieldId::new(raw)));
             } else {
                 slots.push(None);
@@ -736,10 +736,15 @@ fn next_slot(slots: &[Option<FieldId>], cursor: &mut usize) -> VortexResult<Opti
 
 fn stamp_arrow_field(field: &Field, id: Option<FieldId>, key: &str, data_type: DataType) -> Field {
     let mut updated = field.clone().with_data_type(data_type);
-    if let Some(id) = id {
-        updated
-            .metadata_mut()
-            .insert(key.to_owned(), id.to_string());
+    match id {
+        Some(id) => {
+            updated
+                .metadata_mut()
+                .insert(key.to_owned(), id.to_string());
+        }
+        None => {
+            updated.metadata_mut().remove(key);
+        }
     }
     updated
 }
@@ -833,7 +838,7 @@ fn apply_arrow_data_type(
         DataType::RunEndEncoded(run_ends, value_field) => {
             let new_dt = apply_arrow_data_type(value_field.data_type(), slots, cursor, key)?;
             Ok(DataType::RunEndEncoded(
-                run_ends.clone(),
+                Arc::clone(run_ends),
                 Arc::new(value_field.as_ref().clone().with_data_type(new_dt)),
             ))
         }
@@ -863,7 +868,6 @@ fn apply_arrow_child_field(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     use arrow_schema::DataType;
@@ -1032,8 +1036,9 @@ mod tests {
 
     #[test]
     fn arrow_schema_round_trip_and_custom_key() -> VortexResult<()> {
-        fn with_id(field: Field, key: &str, id: i32) -> Field {
-            field.with_metadata(HashMap::from([(key.to_owned(), id.to_string())]))
+        fn with_id(mut field: Field, key: &str, id: i32) -> Field {
+            field.metadata_mut().insert(key.to_owned(), id.to_string());
+            field
         }
 
         let entries = Field::new(
@@ -1124,6 +1129,50 @@ mod tests {
             FieldIds::from_arrow_schema_with_key(&parquet_restored, "PARQUET:field_id")?,
             Some(extracted)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn apply_partial_mapping_clears_stale_field_ids() -> VortexResult<()> {
+        let mut field_a = Field::new("a", DataType::Int32, false);
+        field_a
+            .metadata_mut()
+            .insert("vortex:field_id".to_owned(), "1".to_owned());
+        field_a
+            .metadata_mut()
+            .insert("custom".to_owned(), "keep_a".to_owned());
+        let mut field_b = Field::new("b", DataType::Int32, false);
+        field_b
+            .metadata_mut()
+            .insert("vortex:field_id".to_owned(), "2".to_owned());
+        field_b
+            .metadata_mut()
+            .insert("custom".to_owned(), "keep_b".to_owned());
+        let existing_schema = Schema::new(vec![field_a, field_b]);
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let partial = FieldIds::from_pre_order(&dtype, [Some(FieldId::new(2)), None])?;
+
+        let updated = partial.apply_to_arrow_schema(&existing_schema)?;
+        assert_eq!(
+            updated.field(0).metadata().get("vortex:field_id"),
+            Some(&"2".to_owned())
+        );
+        assert_eq!(
+            updated.field(0).metadata().get("custom"),
+            Some(&"keep_a".to_owned())
+        );
+        assert_eq!(updated.field(1).metadata().get("vortex:field_id"), None);
+        assert_eq!(
+            updated.field(1).metadata().get("custom"),
+            Some(&"keep_b".to_owned())
+        );
+        assert_eq!(FieldIds::from_arrow_schema(&updated)?, Some(partial));
         Ok(())
     }
 }

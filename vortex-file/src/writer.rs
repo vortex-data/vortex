@@ -282,7 +282,7 @@ impl VortexWriteOptions {
     /// to. Callers that accept metadata from elsewhere (FFI bindings, for example) can use this to
     /// reject an invalid set before any bytes are produced.
     pub fn validate_metadata(&self) -> VortexResult<()> {
-        validate_metadata_segments(&self.metadata)
+        validate_metadata_segments(&self.metadata, usize::from(self.field_ids.is_some()))
     }
 
     /// Check that any configured [`FieldIds`] match `dtype`'s slot count.
@@ -385,7 +385,7 @@ impl VortexWriteOptions {
         write: W,
         stream: SendableArrayStream,
     ) -> VortexResult<WriteSummary> {
-        validate_metadata_segments(&self.metadata)?;
+        validate_metadata_segments(&self.metadata, usize::from(self.field_ids.is_some()))?;
 
         let enforce_editions = !self.disable_editions;
         // The array context is built here, rather than when the options were constructed, so that
@@ -506,10 +506,9 @@ impl VortexWriteOptions {
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
         metadata.extend(self.deferred_metadata.take());
-        validate_metadata_segments(&metadata)?;
+        validate_metadata_segments(&metadata, usize::from(encoded_field_ids.is_some()))?;
         if let Some(encoded_field_ids) = encoded_field_ids {
             metadata.insert(FIELD_IDS_METADATA_KEY.to_owned(), encoded_field_ids);
-            validate_metadata_segments_total(&metadata)?;
         }
 
         // Assemble the Footer object now that we have all the segments.
@@ -736,22 +735,23 @@ fn new_layout_context(session: &VortexSession, enforce_editions: bool) -> Layout
     }
 }
 
-fn validate_metadata_segments(metadata: &HashMap<String, ByteBuffer>) -> VortexResult<()> {
+fn validate_metadata_segments(
+    metadata: &HashMap<String, ByteBuffer>,
+    reserved_segments: usize,
+) -> VortexResult<()> {
     if metadata.contains_key(FIELD_IDS_METADATA_KEY) {
         vortex_bail!(
             "Metadata key `{FIELD_IDS_METADATA_KEY}` is reserved for Vortex field IDs; use \
              `VortexWriteOptions::with_field_ids` instead"
         );
     }
-    validate_metadata_segments_total(metadata)
-}
 
-fn validate_metadata_segments_total(metadata: &HashMap<String, ByteBuffer>) -> VortexResult<()> {
-    if metadata.len() > MAX_METADATA_SEGMENTS {
+    let total_segments = metadata.len() + reserved_segments;
+    if total_segments > MAX_METADATA_SEGMENTS {
         vortex_bail!(
             "Vortex files may contain at most {} metadata segments; got {} metadata segments. Metadata keys must be non-empty and at most {} bytes",
             MAX_METADATA_SEGMENTS,
-            metadata.len(),
+            total_segments,
             MAX_METADATA_KEY_BYTES
         );
     }

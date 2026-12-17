@@ -6,7 +6,6 @@
 mod backpressure;
 mod scan_metrics;
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::iter;
@@ -4750,11 +4749,11 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
 
 #[tokio::test]
 async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
-    fn with_id(field: ArrowField, id: i32) -> ArrowField {
-        field.with_metadata(HashMap::from([(
-            VORTEX_FIELD_ID_ARROW_META_KEY.to_owned(),
-            id.to_string(),
-        )]))
+    fn with_id(mut field: ArrowField, id: i32) -> ArrowField {
+        field
+            .metadata_mut()
+            .insert(VORTEX_FIELD_ID_ARROW_META_KEY.to_owned(), id.to_string());
+        field
     }
 
     let nested_fields = ArrowFields::from(vec![
@@ -4918,11 +4917,31 @@ async fn test_field_ids_rejects_reserved_metadata_key_and_slot_mismatch() -> Vor
     let mismatch_err = SESSION
         .write_options()
         .with_field_ids(wrong_ids)
-        .write(&mut buf, array.to_array_stream())
+        .write(&mut buf, array.clone().to_array_stream())
         .await
         .err()
         .vortex_expect("mismatched field IDs slot count must fail write");
     assert!(mismatch_err.to_string().contains("slot count"));
+    assert!(buf.is_empty());
+
+    // Preflight validation counts the reserved field IDs segment against MAX_METADATA_SEGMENTS.
+    let one_col_ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(1))])?;
+    let mut options = SESSION.write_options().with_field_ids(one_col_ids);
+    for idx in 0..MAX_METADATA_SEGMENTS {
+        options = options.with_metadata_segment(format!("k{idx}"), ByteBuffer::copy_from(b"v"));
+    }
+    let preflight_err = options
+        .validate_metadata()
+        .expect_err("MAX_METADATA_SEGMENTS user entries plus field IDs must fail preflight");
+    assert!(preflight_err.to_string().contains("metadata segments"));
+
+    let mut buf = ByteBufferMut::empty();
+    let write_err = options
+        .write(&mut buf, array.to_array_stream())
+        .await
+        .err()
+        .vortex_expect("MAX_METADATA_SEGMENTS user entries plus field IDs must fail write");
+    assert!(write_err.to_string().contains("metadata segments"));
     assert!(buf.is_empty());
 
     Ok(())
