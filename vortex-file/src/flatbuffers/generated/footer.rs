@@ -1203,9 +1203,10 @@ impl<'a> FileStatistics<'a> {
         unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<AggregateSet>>>>(FileStatistics::VT_AGGREGATE_SETS, None)}
     }
 
-    /// Entries in post-order of the root `DType`. Leaves containing Variant are stored separately
-    /// in `variant_entry_sets`. Each nullable struct gets a trailing entry for its own null
-    /// count, after its children's entries. Each element is an index into `aggregate_sets`.
+    /// Entries in post-order of the root `DType`. Leaves skipped by the original traversal
+    /// are stored separately in `variant_entry_sets`. Each nullable struct gets a trailing
+    /// entry for its own null count, after its children's entries. Each element is an index
+    /// into `aggregate_sets`.
     ///
     /// The entry paths and dtypes are not stored; readers derive them from the root `DType` with
     /// the same post-order walk.
@@ -1225,8 +1226,8 @@ impl<'a> FileStatistics<'a> {
     ///
     ///   - an unsigned LEB128 varint byte length `n`, then
     ///   - `n` bytes of a protobuf-serialized `vortex.scalar.ScalarValue`, typed by the
-    ///     aggregate's partial dtype for the entry's dtype. A null value means no value was
-    ///     accumulated.
+    ///     aggregate's partial dtype for the entry's dtype. A null partial is a stored state
+    ///     whose meaning depends on the aggregate (for example, overflow for Sum).
     ///
     /// Readers skip the partial of an aggregate they don't recognize using its length prefix, so
     /// unknown aggregates never desynchronize the stream.
@@ -1238,8 +1239,10 @@ impl<'a> FileStatistics<'a> {
         unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(FileStatistics::VT_PARTIALS, None)}
     }
 
-    /// Optional entries for leaves containing Variant, including opaque lists and maps, in
-    /// post-order. They use the same aggregate dictionaries. Older readers omit these leaves
+    /// Optional entries for Variant leaves in post-order, including those found through
+    /// list elements, map keys and values, struct fields and extension storage. Unions
+    /// are opaque in this traversal and keep their original entry. Both streams share
+    /// the aggregate dictionaries. Older readers omit the separate Variant entries
     /// from their traversal and require the original entry count and partial stream length.
     #[inline]
     pub fn variant_entry_sets(&self) -> Option<::flatbuffers::Vector<'a, u16>> {
