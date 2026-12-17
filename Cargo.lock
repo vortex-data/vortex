@@ -12733,6 +12733,7 @@ name = "vortex-zstd"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
+ "hegeltest",
  "itertools 0.14.0",
  "mimalloc",
  "num-traits",
@@ -12743,6 +12744,7 @@ dependencies = [
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
+ "vortex-hegel",
  "vortex-mask",
  "vortex-session",
  "zstd 0.14.5",
