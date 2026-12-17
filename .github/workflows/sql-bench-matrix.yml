@@ -339,7 +339,6 @@ jobs:
           uv run --project benchmarks/bench-orchestrator vx-bench prepare-data "${{ matrix.subcommand }}" \
             --formats-json '${{ toJSON(matrix.data_formats) }}' \
             ${S3_CACHE:+--s3-cache "$S3_CACHE"} \
-            ${{ matrix.options }} \
             ${{ matrix.row_group_rows && format('--opt row-group-rows={0}', matrix.row_group_rows) || '' }} \
             ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
 
@@ -389,7 +388,6 @@ jobs:
             --output results.json \
             --ingest-jsonl results.ingest.jsonl \
             --no-build \
-            ${{ matrix.options }} \
             ${{ matrix.iterations && format('--iterations {0}', matrix.iterations) || '' }} \
             ${{ matrix.queries && format('--queries {0}', matrix.queries) || '' }} \
             ${{ matrix.row_group_rows && format('--opt row-group-rows={0}', matrix.row_group_rows) || '' }} \
@@ -412,12 +410,32 @@ jobs:
             --output results.json \
             --ingest-jsonl results.ingest.jsonl \
             --no-build \
-            ${{ matrix.options }} \
             ${{ matrix.iterations && format('--iterations {0}', matrix.iterations) || '' }} \
             ${{ matrix.queries && format('--queries {0}', matrix.queries) || '' }} \
             ${{ matrix.row_group_rows && format('--opt row-group-rows={0}', matrix.row_group_rows) || '' }} \
             --opt remote-data-dir="$REMOTE_STORAGE" \
             ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
+
+      - name: Run PolarSignals REE label export
+        if: matrix.id == 'polarsignals' && !matrix.queries
+        shell: bash
+        env:
+          OTEL_SERVICE_NAME: "vortex-bench"
+          OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf"
+          OTEL_EXPORTER_OTLP_ENDPOINT: "${{ (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && secrets.OTEL_EXPORTER_OTLP_ENDPOINT || '' }}"
+          OTEL_EXPORTER_OTLP_HEADERS: "${{ (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false) && secrets.OTEL_EXPORTER_OTLP_HEADERS || '' }}"
+          OTEL_RESOURCE_ATTRIBUTES: "bench-name=polarsignals-export"
+        run: |
+          bash scripts/bench-taskset.sh uv run --project benchmarks/bench-orchestrator vx-bench run polarsignals \
+            --targets-json '${{ toJSON(matrix.targets) }}' \
+            --output export-results.json \
+            --ingest-jsonl export-results.ingest.jsonl \
+            --no-build \
+            --opt run-end-labels=true \
+            ${{ matrix.iterations && format('--iterations {0}', matrix.iterations) || '' }} \
+            ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
+          cat export-results.json >> results.json
+          cat export-results.ingest.jsonl >> results.ingest.jsonl
 
       # Formats that no query reads, written after the queries so they cannot affect them, only
       # for the file sizes that "Capture file sizes" records.
