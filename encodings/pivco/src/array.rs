@@ -16,6 +16,7 @@ use pivco::ByteDecoder;
 use pivco::ByteOptions;
 use pivco::BytePredicate;
 use pivco::BytesView;
+use pivco::DecodeWorkspace;
 use pivco::EncodedBytes;
 use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
@@ -187,6 +188,25 @@ fn directory_pair(entry: &[u8; ENTRY_SIZE]) -> (u32, u32) {
 
 fn empty_aligned_buffer() -> BufferHandle {
     BufferHandle::new_host(ByteBufferMut::with_capacity_aligned(0, Alignment::of::<u32>()).freeze())
+}
+
+/// Decoder working memory that [`PivcoData`] decodes keep in the [`ExecutionCtx`] with
+/// [`ExecutionCtx::with_scratch`], so a context that decodes many arrays allocates it once. It
+/// grows to the largest block and tree it has decoded, and every decode overwrites what it reads.
+pub(crate) struct PivcoScratch {
+    /// Decodes single blocks and ranges.
+    pub(crate) decoder: ByteDecoder,
+    /// Decodes whole arrays, which take a workspace rather than a decoder.
+    workspace: DecodeWorkspace,
+}
+
+impl Default for PivcoScratch {
+    fn default() -> Self {
+        Self {
+            decoder: ByteDecoder::new(),
+            workspace: DecodeWorkspace::empty(),
+        }
+    }
 }
 
 impl PivcoData {
@@ -569,16 +589,19 @@ impl PivcoData {
         &self,
         block: usize,
         f: impl FnOnce(&[u8]) -> VortexResult<R>,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<R> {
         self.with_block(block, |view| {
             let wire = view.block(0);
             if view.block_is_raw(0) {
                 return f(&wire.body[..view.len()]);
             }
-            let mut decoder = ByteDecoder::for_tree(&self.tree, self.block_size);
-            f(decoder
-                .decode_block_slice(&self.tree, wire, view.len())
-                .map_err(map_pivco_err)?)
+            ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+                f(scratch
+                    .decoder
+                    .decode_block_slice(&self.tree, wire, view.len())
+                    .map_err(map_pivco_err)?)
+            })
         })
     }
 
@@ -608,19 +631,20 @@ impl PivcoData {
             return Ok(PrimitiveArray::new(Buffer::<u8>::empty(), validity));
         }
         let mut out = BufferMut::<u8>::zeroed_in(len, ctx.allocator().clone());
-        self.with_view(|view| {
-            if self.offset == 0 && len == view.len() {
-                view.decode_into(out.as_mut_slice())
-            } else {
-                let mut decoder = ByteDecoder::for_tree(&self.tree, self.block_size);
-                view.decode_range_into(
-                    self.offset,
-                    self.offset + len,
-                    &mut decoder,
-                    out.as_mut_slice(),
-                )
-            }
-            .map_err(map_pivco_err)
+        ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+            self.with_view(|view| {
+                if self.offset == 0 && len == view.len() {
+                    view.decode_into_with_workspace(&mut scratch.workspace, out.as_mut_slice())
+                } else {
+                    view.decode_range_into(
+                        self.offset,
+                        self.offset + len,
+                        &mut scratch.decoder,
+                        out.as_mut_slice(),
+                    )
+                }
+                .map_err(map_pivco_err)
+            })
         })?;
         Ok(PrimitiveArray::new(out.freeze(), validity))
     }
@@ -653,27 +677,33 @@ impl PivcoData {
         let mut out = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
         let start = self.offset;
         let end = self.offset + len;
-        self.with_view(|view| {
-            let block_size = view.block_size();
-            let first_block = start / block_size;
-            let end_block = end.div_ceil(block_size);
-            let mut decoder = ByteDecoder::for_tree(&self.tree, block_size);
-            for block in first_block..end_block {
-                let block_start = block * block_size;
-                let block_len = view.block_len(block);
-                let lo = start.saturating_sub(block_start);
-                let hi = (end - block_start).min(block_len);
-                let slice = if view.block_is_raw(block) {
-                    &view.block(block).body[lo..hi]
-                } else {
-                    let decoded = decoder
-                        .decode_block_slice(view.block_tree(block), view.block(block), block_len)
-                        .map_err(map_pivco_err)?;
-                    &decoded[lo..hi]
-                };
-                out.extend(slice.iter().map(|&b| map(b)));
-            }
-            Ok(())
+        ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+            self.with_view(|view| {
+                let block_size = view.block_size();
+                let first_block = start / block_size;
+                let end_block = end.div_ceil(block_size);
+                let decoder = &mut scratch.decoder;
+                for block in first_block..end_block {
+                    let block_start = block * block_size;
+                    let block_len = view.block_len(block);
+                    let lo = start.saturating_sub(block_start);
+                    let hi = (end - block_start).min(block_len);
+                    let slice = if view.block_is_raw(block) {
+                        &view.block(block).body[lo..hi]
+                    } else {
+                        let decoded = decoder
+                            .decode_block_slice(
+                                view.block_tree(block),
+                                view.block(block),
+                                block_len,
+                            )
+                            .map_err(map_pivco_err)?;
+                        &decoded[lo..hi]
+                    };
+                    out.extend(slice.iter().map(|&b| map(b)));
+                }
+                Ok(())
+            })
         })?;
         Ok(PrimitiveArray::new(out.freeze(), validity))
     }
@@ -717,11 +747,16 @@ impl PivcoData {
     }
 
     /// Decodes each block into a reusable L1-resident scratch slice and invokes `f(block_idx, bytes)`.
-    pub fn for_each_block<F>(&self, len: usize, mut f: F) -> VortexResult<()>
+    pub fn for_each_block<F>(
+        &self,
+        len: usize,
+        mut f: F,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()>
     where
         F: FnMut(usize, &[u8]),
     {
-        self.for_each_selected_block(len, |_, _, _| true, |b, _, bytes| f(b, bytes))
+        self.for_each_selected_block(len, |_, _, _| true, |b, _, bytes| f(b, bytes), ctx)
     }
 
     /// Decodes only blocks for which `should_decode(block_idx, elem_start, block_len)` returns
@@ -731,15 +766,21 @@ impl PivcoData {
         len: usize,
         should_decode: P,
         mut f: F,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()>
     where
         P: FnMut(usize, usize, usize) -> bool,
         F: FnMut(usize, usize, &[u8]),
     {
-        self.try_for_each_selected_block(len, should_decode, |block, start, bytes| {
-            f(block, start, bytes);
-            Ok(())
-        })
+        self.try_for_each_selected_block(
+            len,
+            should_decode,
+            |block, start, bytes| {
+                f(block, start, bytes);
+                Ok(())
+            },
+            ctx,
+        )
     }
 
     /// Visits selected physical blocks, stopping at the first callback or decoding error.
@@ -750,6 +791,7 @@ impl PivcoData {
         len: usize,
         mut should_decode: P,
         mut f: F,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<()>
     where
         P: FnMut(usize, usize, usize) -> bool,
@@ -758,27 +800,27 @@ impl PivcoData {
         if len == 0 {
             return Ok(());
         }
-        self.with_view(|view| {
-            let mut decoder: Option<ByteDecoder> = None;
-            let num_blocks = view.num_blocks();
-            let mut elem_start = 0usize;
-            for block in 0..num_blocks {
-                let blen = view.block_len(block);
-                if should_decode(block, elem_start, blen) {
-                    let slice = if view.block_is_raw(block) {
-                        &view.block(block).body[..blen]
-                    } else {
-                        let dec = decoder.get_or_insert_with(|| {
-                            ByteDecoder::for_tree(self.tree.as_ref(), self.block_size)
-                        });
-                        dec.decode_block_slice(view.block_tree(block), view.block(block), blen)
-                            .map_err(map_pivco_err)?
-                    };
-                    f(block, elem_start, slice)?;
+        ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+            self.with_view(|view| {
+                let num_blocks = view.num_blocks();
+                let mut elem_start = 0usize;
+                for block in 0..num_blocks {
+                    let blen = view.block_len(block);
+                    if should_decode(block, elem_start, blen) {
+                        let slice = if view.block_is_raw(block) {
+                            &view.block(block).body[..blen]
+                        } else {
+                            scratch
+                                .decoder
+                                .decode_block_slice(view.block_tree(block), view.block(block), blen)
+                                .map_err(map_pivco_err)?
+                        };
+                        f(block, elem_start, slice)?;
+                    }
+                    elem_start += blen;
                 }
-                elem_start += blen;
-            }
-            Ok(())
+                Ok(())
+            })
         })
     }
 

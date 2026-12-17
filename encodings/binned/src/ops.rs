@@ -48,7 +48,7 @@ impl OperationsVTable<Binned> for Binned {
             let read = |ids: &[u8]| decoder.block(block, ids)?.value(pos % data.block_size());
             let ids = array.bin_ids().optimize_ctx(ctx)?;
             if let Some(pb) = data.aligned_pivco(&ids) {
-                pb.data().with_decoded_block(block, read)?
+                pb.data().with_decoded_block(block, read, ctx)?
             } else {
                 let start = block * data.block_size();
                 let end = start.saturating_add(data.block_size()).min(ids.len());

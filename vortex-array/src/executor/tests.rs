@@ -765,3 +765,36 @@ fn executor_rejects_mismatched_dtype_and_len_from_execute_parent() -> VortexResu
     }
     Ok(())
 }
+
+#[test]
+fn scratch_is_reused_and_not_shared_with_clones() {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    ctx.with_scratch(|buf: &mut Vec<u8>, _| buf.extend_from_slice(b"warm"));
+    assert_eq!(
+        ctx.with_scratch(|buf: &mut Vec<u8>, _| buf.clone()),
+        b"warm"
+    );
+    // Each type has its own value.
+    assert!(ctx.with_scratch(|buf: &mut Vec<u16>, _| buf.is_empty()));
+
+    let mut clone = ctx.clone();
+    assert!(clone.with_scratch(|buf: &mut Vec<u8>, _| buf.is_empty()));
+    clone.with_scratch(|buf: &mut Vec<u8>, _| buf.push(1));
+    assert_eq!(
+        ctx.with_scratch(|buf: &mut Vec<u8>, _| buf.clone()),
+        b"warm"
+    );
+}
+
+#[test]
+fn nested_scratch_gets_its_own_value() {
+    let mut ctx = VortexSession::empty().create_execution_ctx();
+    ctx.with_scratch(|outer: &mut Vec<u8>, ctx| {
+        outer.push(1);
+        ctx.with_scratch(|inner: &mut Vec<u8>, _| {
+            assert!(inner.is_empty());
+            inner.push(2);
+        });
+    });
+    assert_eq!(ctx.with_scratch(|buf: &mut Vec<u8>, _| buf.clone()), [1]);
+}

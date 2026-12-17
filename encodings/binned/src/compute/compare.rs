@@ -168,6 +168,7 @@ impl CompareKernel for Binned {
                 }
                 Ok(())
             },
+            ctx,
         )?;
         finish(out.freeze())
     }

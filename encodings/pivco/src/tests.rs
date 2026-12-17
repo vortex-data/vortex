@@ -1042,7 +1042,24 @@ fn selected_blocks_stop_at_callback_error() {
             }
             Ok(())
         },
+        &mut SESSION.create_execution_ctx(),
     );
     assert!(result.is_err());
     assert_eq!(visited, [(1, 1024, 1024), (2, 2048, 1024)]);
+}
+
+/// One context decodes arrays whose trees and block sizes differ, whole and sliced, so each
+/// decode reuses scratch that the previous one grew.
+#[test]
+fn context_scratch_serves_different_trees_and_block_sizes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    for (seed, block_size) in [(1, 4096), (2, 256), (3, 1024), (4, 4096)] {
+        for opts in options() {
+            let input = primitive(&skewed_bytes(5000, seed), None);
+            let encoded = encode(&input, opts.with_block_size(block_size)).into_array();
+            assert_arrays_eq!(encoded.slice(300..4321)?, input.slice(300..4321)?, &mut ctx);
+            assert_arrays_eq!(encoded, input, &mut ctx);
+        }
+    }
+    Ok(())
 }

@@ -56,6 +56,7 @@ pub(super) fn gather(
             }
             Ok(())
         },
+        ctx,
     )?;
     Ok(Some(
         ordered_to_primitive(out, array.dtype().as_ptype(), data, validity).into_array(),

@@ -844,6 +844,41 @@ struct ContextKernels {
     execute: Arc<ExecuteKernels>,
 }
 
+/// Values that encodings keep between decodes, at most one of each type. See
+/// [`ExecutionCtx::with_scratch`].
+#[derive(Default)]
+struct Scratch(Vec<Box<dyn Any + Send + Sync>>);
+
+impl Scratch {
+    /// Removes the value of type `T`, or creates one.
+    fn take<T: Default + Send + Sync + 'static>(&mut self) -> Box<T> {
+        self.0
+            .iter()
+            .position(|value| value.is::<T>())
+            .and_then(|idx| self.0.swap_remove(idx).downcast::<T>().ok())
+            .unwrap_or_default()
+    }
+
+    /// Stores `value`, replacing any value of the same type that a nested call stored meanwhile.
+    fn put<T: Send + Sync + 'static>(&mut self, value: Box<T>) {
+        self.0.retain(|held| !held.is::<T>());
+        self.0.push(value);
+    }
+}
+
+/// A clone starts empty: the scratch is per context, and cloned contexts run independently.
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Scratch").field(&self.0.len()).finish()
+    }
+}
+
 /// Execution context for batch CPU compute.
 #[derive(Debug, Clone)]
 pub struct ExecutionCtx {
@@ -853,6 +888,7 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
+    scratch: Scratch,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -884,6 +920,7 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
+            scratch: Scratch::default(),
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -927,6 +964,29 @@ impl ExecutionCtx {
     pub(crate) fn aggregate_kernels(&self) -> &AggregateKernels {
         self.aggregate_kernels
             .get_or_init(|| self.session.aggregate_fns().kernels_snapshot())
+    }
+
+    /// Runs `f` with this context's scratch value of type `T`, creating it with
+    /// [`T::default`](Default::default) on first use.
+    ///
+    /// Encodings keep working memory here that would otherwise be allocated on every decode, such
+    /// as a decoder's intermediate buffers, so that one context decoding many arrays one after
+    /// another allocates it once. Each type gets its own value, so any encoding can keep one
+    /// without a dependency in this crate. A clone of the context starts with no scratch rather
+    /// than sharing it.
+    ///
+    /// `f` also receives the context, for allocation or to execute children. A call for the same
+    /// `T` nested inside `f` gets a value of its own, which is dropped when the outer call
+    /// returns. The value is kept whatever `f` returns, so it must hold no state that a failed
+    /// decode could leave invalid for the next one.
+    pub fn with_scratch<T, R>(&mut self, f: impl FnOnce(&mut T, &mut Self) -> R) -> R
+    where
+        T: Default + Send + Sync + 'static,
+    {
+        let mut scratch = self.scratch.take::<T>();
+        let result = f(&mut scratch, self);
+        self.scratch.put(scratch);
+        result
     }
 
     /// Set the allocator for this execution context.

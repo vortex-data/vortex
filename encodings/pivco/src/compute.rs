@@ -42,6 +42,7 @@ use vortex_mask::Mask;
 
 use crate::array::Pivco;
 use crate::array::PivcoData;
+use crate::array::PivcoScratch;
 use crate::array::map_pivco_err;
 
 /// Above `1/8` (`12.5%`) take or filter selectivity, decoding the whole array and gathering from
@@ -63,17 +64,17 @@ impl SliceReduce for Pivco {
 
 /// Reads bytes of a [`PivcoData`] grouped by block: point access for a block with few hits,
 /// one block decode for a block with many.
-struct BlockGather<'a> {
+struct BlockGather<'a, 'd> {
     view: BytesView<'a>,
-    decoder: ByteDecoder,
+    decoder: &'d mut ByteDecoder,
     /// Element offset of the array within the first block.
     offset: usize,
 }
 
-impl<'a> BlockGather<'a> {
-    fn new(data: &PivcoData, view: BytesView<'a>) -> Self {
+impl<'a, 'd> BlockGather<'a, 'd> {
+    fn new(data: &PivcoData, view: BytesView<'a>, decoder: &'d mut ByteDecoder) -> Self {
         Self {
-            decoder: ByteDecoder::for_tree(data.tree(), data.block_size()),
+            decoder,
             view,
             offset: data.offset(),
         }
@@ -118,7 +119,7 @@ impl FilterKernel for Pivco {
     fn filter(
         array: ArrayView<'_, Self>,
         mask: &Mask,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let data = array.data();
         let Mask::Values(values) = mask else {
@@ -134,16 +135,18 @@ impl FilterKernel for Pivco {
         let block_size = data.block_size();
         let offset = data.offset();
         let mut out = Vec::with_capacity(indices.len());
-        data.with_view(|view| {
-            let mut gather = BlockGather::new(data, view);
-            let mut rest = indices;
-            while let Some(&first) = rest.first() {
-                let block_end = ((first + offset) / block_size + 1) * block_size - offset;
-                let count = rest.partition_point(|&i| i < block_end);
-                gather.gather_block(rest[..count].iter().copied(), &mut out)?;
-                rest = &rest[count..];
-            }
-            Ok(())
+        ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+            data.with_view(|view| {
+                let mut gather = BlockGather::new(data, view, &mut scratch.decoder);
+                let mut rest = indices;
+                while let Some(&first) = rest.first() {
+                    let block_end = ((first + offset) / block_size + 1) * block_size - offset;
+                    let count = rest.partition_point(|&i| i < block_end);
+                    gather.gather_block(rest[..count].iter().copied(), &mut out)?;
+                    rest = &rest[count..];
+                }
+                Ok(())
+            })
         })?;
         if matches!(array.dtype(), DType::Bool(_)) {
             let bits = BitBuffer::from_iter(out.into_iter().map(|b| b != 0));
@@ -175,7 +178,7 @@ impl TakeExecute for Pivco {
         }
         let validity = Self::validity(array)?.take(&indices.clone().into_array())?;
         let values = match_each_integer_ptype!(indices.ptype(), |I| {
-            take_values::<I>(data, array.len(), indices.as_slice::<I>(), &index_mask)?
+            take_values::<I>(data, array.len(), indices.as_slice::<I>(), &index_mask, ctx)?
         });
         if matches!(array.dtype(), DType::Bool(_)) {
             let bits = BitBuffer::from_iter(values.into_iter().map(|b| b != 0));
@@ -194,6 +197,7 @@ fn take_values<I: IntegerPType>(
     len: usize,
     indices: &[I],
     index_mask: &Mask,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<u8>> {
     let block_size = data.block_size();
     let offset = data.offset();
@@ -230,24 +234,26 @@ fn take_values<I: IntegerPType>(
 
     let mut out = vec![0u8; indices.len()];
     let mut block_out = Vec::new();
-    data.with_view(|view| {
-        let mut gather = BlockGather::new(data, view);
-        for b in 0..num_blocks {
-            let hits = &order[starts[b]..starts[b + 1]];
-            if hits.is_empty() {
-                continue;
+    ctx.with_scratch(|scratch: &mut PivcoScratch, _| {
+        data.with_view(|view| {
+            let mut gather = BlockGather::new(data, view, &mut scratch.decoder);
+            for b in 0..num_blocks {
+                let hits = &order[starts[b]..starts[b + 1]];
+                if hits.is_empty() {
+                    continue;
+                }
+                block_out.clear();
+                gather.gather_block(
+                    hits.iter()
+                        .map(|&o| positions[o].unwrap_or_default() - offset),
+                    &mut block_out,
+                )?;
+                for (&o, &v) in hits.iter().zip(&block_out) {
+                    out[o] = v;
+                }
             }
-            block_out.clear();
-            gather.gather_block(
-                hits.iter()
-                    .map(|&o| positions[o].unwrap_or_default() - offset),
-                &mut block_out,
-            )?;
-            for (&o, &v) in hits.iter().zip(&block_out) {
-                out[o] = v;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(out)
 }

@@ -144,7 +144,7 @@ fn decode_blocks<T: NativePType>(
     if let Some(pivco) = data.aligned_pivco(&ids) {
         pivco
             .data()
-            .try_for_each_selected_block(ids.len(), |_, _, _| true, visit)?;
+            .try_for_each_selected_block(ids.len(), |_, _, _| true, visit, ctx)?;
     } else {
         let ids = ids.execute::<PrimitiveArray>(ctx)?;
         for (b, syms) in ids.as_slice::<u8>().chunks(data.block_size()).enumerate() {
