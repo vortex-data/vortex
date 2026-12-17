@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use prost::Message;
 use rstest::rstest;
+use vortex_aggregates::is_sorted::make_is_sorted_partial_dtype;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_array::ArrayContext;
@@ -45,6 +46,8 @@ use vortex_mask::Mask;
 use vortex_scan::execution::zone_map::aggregate_stats_table_dtype;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -408,6 +411,73 @@ fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<(
     let written = Zoned.serialize(layout.as_ref(), &session)?;
     assert_eq!(written.serialized_id, serialized.serialized_id);
     assert_eq!(written.metadata, serialized.metadata);
+    Ok(())
+}
+
+#[rstest]
+#[case::v1(false)]
+#[case::v2(true)]
+fn retired_sortedness_round_trips_in_strict_sessions(
+    #[case] with_null_count: bool,
+    #[values(false, true)] strict: bool,
+) -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let timestamp = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable);
+
+    // The retired adapter serialized its boundaries as storage values.
+    let state = make_is_sorted_partial_dtype(timestamp.storage_dtype());
+    let dtype = DType::Extension(timestamp.erased());
+    let data = FlatLayout::new(ROWS, dtype, SegmentId::from(0), ReadContext::new([])).into_layout();
+
+    let id = "vortex.is_sorted[vortex.timestamp]";
+    let name = format!("{id}(strict={strict})");
+    let table = FlatLayout::new(
+        ROWS.div_ceil(2),
+        DType::struct_([(name.as_str(), state)], Nullability::NonNullable),
+        SegmentId::from(1),
+        ReadContext::new([]),
+    )
+    .into_layout();
+
+    let mut children = vec![data, table];
+    let mut retired = unknown_aggregate_spec(id);
+    retired.metadata = Some(vec![u8::from(strict)]);
+
+    let serialized = if with_null_count {
+        let (counts, ..) = zone_map(Stat::NullCount, 3, 2);
+        children.push(counts);
+
+        v2(vec![
+            ZoneMapMetadata {
+                zone_len: 2,
+                aggregate_specs: vec![retired],
+            },
+            zone_map_metadata(Stat::NullCount, 3)?,
+        ])
+    } else {
+        let metadata = ZonedMetadata {
+            zone_len: 2,
+            logical_stats: true,
+            aggregate_specs: Arc::new([retired]),
+        };
+
+        LayoutSerialization {
+            serialized_id: zoned_v1_id(),
+            metadata: metadata.serialize(),
+        }
+    };
+
+    let layout = read(&serialized, children, &session)?;
+    let maps = layout.as_::<Zoned>().zone_maps();
+    assert!(!maps[0].is_readable());
+    if with_null_count {
+        assert!(maps[1].is_readable());
+    }
+
+    let written = Zoned.serialize(layout.as_ref(), &session)?;
+    assert_eq!(written.serialized_id, serialized.serialized_id);
+    assert_eq!(written.metadata, serialized.metadata);
+
     Ok(())
 }
 

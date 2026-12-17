@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Storage-ordered aggregate tests for temporal extension types.
-//!
-//! These checks verify `IsSorted` and `MinMax` pushdown registration for temporal dtypes.
 
 use rstest::rstest;
 use vortex_aggregates::is_sorted::IsSorted;
@@ -12,15 +10,13 @@ use vortex_aggregates::is_sorted::is_sorted;
 use vortex_aggregates::is_sorted::is_strict_sorted;
 use vortex_aggregates::is_sorted::make_is_sorted_partial_dtype;
 use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::MinMaxResult;
 use vortex_aggregates::min_max::min_max;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
-use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
-use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -32,24 +28,24 @@ use vortex_session::VortexSession;
 
 use crate::arrays::TemporalArray;
 use crate::datetime::Date;
-use crate::datetime::Duration;
-use crate::datetime::Time;
 use crate::datetime::TimeUnit;
 use crate::datetime::Timestamp;
 use crate::tests::common::SESSION;
 
-#[test]
-fn pushes_down_into_storage() -> VortexResult<()> {
-    let session = VortexSession::empty();
-    let aggregate = ExtensionStoragePushdown::new(MinMax, Timestamp);
-    session.aggregate_fns().register(aggregate.clone());
-    assert!(
-        session
-            .aggregate_fns()
-            .find_plugin(&aggregate.id())
-            .is_some()
-    );
+#[track_caller]
+fn assert_storage_extrema(logical: Scalar, storage: Scalar) -> VortexResult<()> {
+    let logical = MinMaxResult::from_scalar(&logical)?.expect("the fixture has non-null values");
+    let storage = MinMaxResult::from_scalar(&storage)?.expect("the same rows have storage values");
 
+    assert_eq!(logical.min.as_extension().to_storage_scalar(), storage.min);
+    assert_eq!(logical.max.as_extension().to_storage_scalar(), storage.max);
+
+    Ok(())
+}
+
+#[test]
+fn min_max_over_timestamps_matches_storage() -> VortexResult<()> {
+    let session = VortexSession::empty();
     let ext_dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased();
     let storage =
         PrimitiveArray::from_option_iter([Some(3_000i64), None, Some(1_000)]).into_array();
@@ -57,7 +53,7 @@ fn pushes_down_into_storage() -> VortexResult<()> {
 
     let mut ctx = session.create_execution_ctx();
     let mut acc = Accumulator::try_new(
-        aggregate,
+        MinMax,
         NumericalAggregateOpts::default(),
         DType::Extension(ext_dtype),
     )?;
@@ -70,8 +66,7 @@ fn pushes_down_into_storage() -> VortexResult<()> {
     )?;
     expected.accumulate(&storage, &mut ctx)?;
 
-    assert_eq!(acc.finish()?, expected.finish()?);
-    Ok(())
+    assert_storage_extrema(acc.finish()?, expected.finish()?)
 }
 
 #[test]
@@ -87,7 +82,7 @@ fn combines_flushed_partials() -> VortexResult<()> {
     };
     let accumulator = || {
         Accumulator::try_new(
-            ExtensionStoragePushdown::new(MinMax, Timestamp),
+            MinMax,
             NumericalAggregateOpts::default(),
             DType::Extension(ext_dtype.clone()),
         )
@@ -123,7 +118,7 @@ fn accumulates_constant_batches() -> VortexResult<()> {
     };
 
     let mut acc = Accumulator::try_new(
-        ExtensionStoragePushdown::new(MinMax, Timestamp),
+        MinMax,
         NumericalAggregateOpts::default(),
         DType::Extension(ext_dtype.clone()),
     )?;
@@ -140,40 +135,7 @@ fn accumulates_constant_batches() -> VortexResult<()> {
         &mut ctx,
     )?;
 
-    assert_eq!(acc.finish()?, expected.finish()?);
-    Ok(())
-}
-
-#[test]
-fn rejects_other_extension_types() {
-    let date = DType::Extension(Date::new(TimeUnit::Days, Nullability::Nullable).erased());
-    assert!(
-        ExtensionStoragePushdown::new(MinMax, Timestamp)
-            .return_dtype(&NumericalAggregateOpts::default(), &date)
-            .is_none()
-    );
-}
-
-#[test]
-fn default_session_registers_temporal_order_aggregates() {
-    let session = VortexSession::empty();
-    crate::initialize(&session);
-    let aggregate_fns = session.aggregate_fns();
-    for id in [
-        ExtensionStoragePushdown::new(IsSorted, Date).id(),
-        ExtensionStoragePushdown::new(IsSorted, Duration).id(),
-        ExtensionStoragePushdown::new(IsSorted, Time).id(),
-        ExtensionStoragePushdown::new(IsSorted, Timestamp).id(),
-        ExtensionStoragePushdown::new(MinMax, Date).id(),
-        ExtensionStoragePushdown::new(MinMax, Duration).id(),
-        ExtensionStoragePushdown::new(MinMax, Time).id(),
-        ExtensionStoragePushdown::new(MinMax, Timestamp).id(),
-    ] {
-        assert!(
-            aggregate_fns.find_plugin(&id).is_some(),
-            "{id} is not registered"
-        );
-    }
+    assert_storage_extrema(acc.finish()?, expected.finish()?)
 }
 
 #[rstest]
@@ -194,7 +156,7 @@ fn is_sorted_over_timestamps(
     .into_array();
 
     let mut acc = Accumulator::try_new(
-        ExtensionStoragePushdown::new(IsSorted, Timestamp),
+        IsSorted,
         IsSortedOptions { strict },
         DType::Extension(ext_dtype),
     )?;
@@ -285,7 +247,7 @@ fn min_max_over_dates_matches_storage() -> VortexResult<()> {
     let array = ExtensionArray::new(ext_dtype.clone(), storage.clone()).into_array();
 
     let mut acc = Accumulator::try_new(
-        ExtensionStoragePushdown::new(MinMax, Date),
+        MinMax,
         NumericalAggregateOpts::default(),
         DType::Extension(ext_dtype),
     )?;
@@ -298,8 +260,7 @@ fn min_max_over_dates_matches_storage() -> VortexResult<()> {
     )?;
     expected.accumulate(&storage, &mut ctx)?;
 
-    assert_eq!(acc.finish()?, expected.finish()?);
-    Ok(())
+    assert_storage_extrema(acc.finish()?, expected.finish()?)
 }
 
 #[test]
