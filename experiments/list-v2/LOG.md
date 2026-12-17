@@ -3039,3 +3039,69 @@ part where CI loses 96 of 115, which fits 2% here against 11% there.
 
 So the rule is right for a scan of one file of few parts and wrong for a file that others follow.
 Not built: applying it only to the last file of a scan, or counting parts over the whole scan.
+
+## E53: the element index in the V1 scan (2026-12-17)
+
+Question: is the index worth anything to V1 by itself? V1 reads a list in two rounds whenever it
+reads less than the whole column (`project_all_bounded`: offsets, then the elements they bound),
+one more per nesting level. Prototype on the local branch `mk/v1-list-index-proto` (one commit on
+top of this branch, not pushed), switched by environment variables in one binary. Same files as
+every other run. Ratio to plain V1, best run, two rounds pooled; simulated S3 with the limits of
+E37.
+
+Variants:
+- **slice**: read the element rows between the anchors around the lists beside the offsets, then
+  cut them to the lists' own rows. 45 lines.
+- **ahead**: build that wider read without polling it, poll only its segments (a sharing segment
+  source records them), then do V1's exact read, which finds them in flight. About 120 lines.
+- **snap**: move each split point the list grid proposes forward to the next anchored list, so a
+  split's lists hold exactly the element rows between two anchors. 20 lines. Combines with either.
+- **anchors**: one split per anchored cell, no grid.
+
+| | slice | ahead | slice + snap | slice + anchors |
+|---|---|---|---|---|
+| StatPopGen S3 | 0.81 | 0.84 | 0.81 | 0.89 |
+| PolarSignals S3 | 0.94 | 0.94 | 0.94–0.98 | 0.93 |
+| listbench S3: everything | 0.89 | 0.91 | 0.87–0.91 | 0.89 |
+| listbench S3: 1% range | 0.78 | 0.84 | 0.78 | 0.75 |
+| listbench S3: one row | 0.73 | 0.86 | 0.73 | 0.73 |
+| listbench S3: filter 1% | 0.89 | 0.94 | 0.88 | 0.79 |
+| listbench S3: limit 10 | 0.82 | 0.91 | 0.84 | 0.78 |
+| StatPopGen NVMe | 1.00 | 1.03 | 1.00–1.01 | 1.38 |
+| PolarSignals NVMe | 1.00 | 1.01 | 1.02–1.03 | 0.98 |
+| listbench NVMe: everything | 1.13 | 1.16 | 0.96 | 1.04 |
+| listbench NVMe: one row | 1.06 | 0.99 | 0.93 | 1.09 |
+| listbench NVMe: filter 1% | 1.00 | 1.23 | 0.92 | 1.00 |
+| listbench NVMe: limit 10 | 1.49 | 1.41 | 1.57–1.61 | 1.38 |
+
+(V2 with the index on the same S3 runs: StatPopGen 0.77, PolarSignals 0.78.)
+
+What it showed:
+- **The index is worth a round to V1 on S3**: StatPopGen 0.81, one row 0.73, as V2 with and
+  without the index had suggested.
+- **V1's unit of work is about one index cell, so the wider range costs it on NVMe.** The string
+  table is cut into 3,446 splits of about 55,000 elements, a cell is about 65,000, and each
+  split's range from the index is two cells: 2.00 times the rows, and `strings` everything 2.11.
+  On a `LIMIT 10` of `structs` the outer list asks its inner list for 1.44M lists where it needs
+  3,526. V2 does not see this because its chunks are about 2M values.
+- **Asking ahead without decoding is not the fix**: it still fetches the neighbouring cell for
+  every split, is no better on NVMe, and is worse on S3, probably because some readers below the
+  list (dictionary values) request nothing until polled, so their segments are not caught ahead.
+  Not confirmed.
+- **Snapping the splits is.** V1 places a list's splits by relative position (`only a
+  task-sizing hint`), so every split lies across element chunks. Snapped to anchors, the range
+  from the index is exact, and full scans are faster than plain V1 (deep 0.85, heavy_tail 0.91).
+- **One split per anchor is too many splits**: StatPopGen q07/q08 2.3 on NVMe, `vectors` (a cell
+  is 341 lists) everything 1.38 and one row 2.5. Cause assumed to be V1's cost per split; not
+  profiled. The grid's cap on the split count earns its place.
+- **Left over: `LIMIT 10` on NVMe**, 0.2–3 ms on queries of 1–3 ms: ten lists are still a whole
+  cell, which the slice read decodes.
+
+One V1 test differs with the prototype: `full_range_sparse_mask_crops_element_read` asserts two
+segment requests on a five-list file with tiny element chunks; the index has no anchor inside it
+and all five element chunks are read. Values are equal. All 94 list tests pass with the switch
+off.
+
+What V1 with the index needs from #13431: the index writer commit, the `ElementIndex` type
+(construction and `element_range` only), and about 65 lines in the V1 list reader (slice + snap).
+`develop` runs these suites on V1 in CI, so that PR would measure the index alone on real S3.
