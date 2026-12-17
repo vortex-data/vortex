@@ -9,8 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(target_os = "linux")]
-use custom_labels::Labelset;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
@@ -230,12 +228,29 @@ pub struct LocalState {
     pub(crate) run: Run,
     /// Chunks of a V2 batch that this thread has yet to export, in reverse order.
     pub(crate) pending: Vec<ArrayRef>,
-    #[cfg(target_os = "linux")]
-    labelset: Labelset,
 
     /// Empty for non-aggregate scan
     pub partials: Partials,
     pub finished: bool,
+}
+
+// we need to call free() on the same thread that created labels
+struct CustomLabelsDrop;
+#[cfg(target_os = "linux")]
+impl Drop for CustomLabelsDrop {
+    fn drop(&mut self) {
+        unsafe {
+            use custom_labels::sys;
+            let old = sys::replace(std::ptr::null_mut());
+            if !old.is_null() {
+                sys::free(old);
+            }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+thread_local! {
+    static DROP: CustomLabelsDrop = const { CustomLabelsDrop };
 }
 
 #[derive(Clone)]
@@ -408,6 +423,21 @@ fn build_partials(
 }
 
 pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
+    #[cfg(target_os = "linux")]
+    {
+        DROP.with(|_| {});
+        unsafe {
+            use custom_labels::sys;
+            if sys::current().is_null() {
+                let ls = sys::new(0);
+                sys::replace(ls);
+            };
+        }
+        for (key, value) in get_global_labels() {
+            custom_labels::CURRENT_LABELSET.set(key, value);
+        }
+    }
+
     let partials = build_partials(&global.aggregates, &bind_data.columns, &bind_data.dtype)
         // if aggregate initialization produced an error, it would error in
         // init_global, see build_partials call there
@@ -417,37 +447,15 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
         global.aggregate_state.lock().active_threads += 1;
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let mut labelset = Labelset::clone_from_current();
-        for (key, value) in get_global_labels() {
-            labelset.set(key, value);
-        }
-
-        return LocalState {
-            exporter: None,
-            partials,
-            split: None,
-            file: None,
-            retired_files: Vec::new(),
-            run: Run::new(),
-            pending: Vec::new(),
-            finished: false,
-            labelset,
-        };
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        LocalState {
-            exporter: None,
-            partials,
-            split: None,
-            file: None,
-            retired_files: Vec::new(),
-            run: Run::new(),
-            pending: Vec::new(),
-            finished: false,
-        }
+    LocalState {
+        exporter: None,
+        partials,
+        split: None,
+        file: None,
+        retired_files: Vec::new(),
+        run: Run::new(),
+        pending: Vec::new(),
+        finished: false,
     }
 }
 
