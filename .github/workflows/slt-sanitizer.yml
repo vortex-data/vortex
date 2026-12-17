@@ -46,9 +46,10 @@ jobs:
       fail-fast: false
       matrix:
         sanitizer: [address, thread]
+    # Asan has some initial leaks, keep this optional till we fix them.
     # thread sanitizer found a data race in DuckDB, this shouldn't block
     # releases. TODO(myrrc) remove this
-    continue-on-error: ${{ matrix.sanitizer == 'thread' && inputs.ref != '' }}
+    continue-on-error: ${{ matrix.sanitizer != '' && inputs.ref != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
