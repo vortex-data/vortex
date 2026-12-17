@@ -1018,7 +1018,10 @@ mod tests {
             4,
         )?
         .into_array();
-        for indices in [nullable, pieces] {
+        // Both primitive takes visit every row, but only the first preserves local order.
+        let interleaved = buffer![0u64, 2, 1, 3].into_array();
+        let reversed = buffer![1u64, 3, 0, 2].into_array();
+        for indices in [nullable, pieces, interleaved, reversed] {
             let taken = input
                 .take(indices.clone())?
                 .execute::<VariantArray>(&mut ctx)?;

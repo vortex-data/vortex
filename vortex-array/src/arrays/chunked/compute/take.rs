@@ -269,9 +269,19 @@ fn take_chunked(
             grouped_position += 1;
         }
 
-        let local_indices =
-            PrimitiveArray::new(local_indices.freeze(), Validity::NonNullable).into_array();
-        flattener.push(array.chunk(chunk_idx).take(local_indices)?, ctx)?;
+        let chunk = array.chunk(chunk_idx);
+        // Interleaving whole Variant chunks in source order only needs the final
+        // reorder. An identity take here would be pushed through every shredded field.
+        if array.dtype().is_variant()
+            && local_indices.len() == chunk.len()
+            && local_indices.iter().copied().eq(0..chunk.len() as u64)
+        {
+            flattener.push(chunk.clone(), ctx)?;
+        } else {
+            let local_indices =
+                PrimitiveArray::new(local_indices.freeze(), Validity::NonNullable).into_array();
+            flattener.push(chunk.take(local_indices)?, ctx)?;
+        }
     }
 
     // TODO(joe): can we relax this.
