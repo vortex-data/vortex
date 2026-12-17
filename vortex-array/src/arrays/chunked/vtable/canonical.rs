@@ -20,6 +20,8 @@ use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::Struct;
 use crate::arrays::StructArray;
+use crate::arrays::Union;
+use crate::arrays::UnionArray;
 use crate::arrays::Variant;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::chunked::array::ChunkedSlots;
@@ -27,6 +29,8 @@ use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::list::ListArraySlotsExt;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::union::UnionArraySlotsExt;
+use crate::arrays::union::union_type_ids_dtype;
 use crate::builders::ArrayBuilder;
 use crate::builders::VariantBuilder;
 use crate::dtype::DType;
@@ -107,6 +111,29 @@ pub(super) fn swizzle_struct(array: ChunkedArray) -> VortexResult<ArrayRef> {
         StructArray::new_unchecked(fields, struct_fields.clone(), array.len(), validity)
             .into_array()
     })
+}
+
+pub(super) fn swizzle_union(array: ChunkedArray) -> VortexResult<ArrayRef> {
+    let DType::Union(variants, nullability) = array.dtype() else {
+        unreachable!("called only for a union dtype")
+    };
+    let chunks: Vec<_> = array
+        .iter_chunks()
+        .map(|chunk| chunk.as_::<Union>())
+        .collect();
+    let type_ids = ChunkedArray::try_new(
+        chunks.iter().map(|chunk| chunk.type_ids().clone()),
+        union_type_ids_dtype(*nullability),
+    )?;
+    let children = variants
+        .variants()
+        .enumerate()
+        .map(|(index, dtype)| {
+            let parts = chunks.iter().map(|chunk| chunk.children()[index].clone());
+            ChunkedArray::try_new(parts, dtype).map(IntoArray::into_array)
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    Ok(UnionArray::try_new(type_ids.into_array(), variants.clone(), children)?.into_array())
 }
 
 pub(super) fn swizzle_list(array: ChunkedArray, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
