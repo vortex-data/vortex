@@ -786,7 +786,11 @@ fn test_existing_device_stream_still_decodes_mixed_batches() -> VortexResult<()>
         stream::iter(arrays.into_iter().map(Ok)),
     )
     .boxed();
-    let mut stream = ArrowDeviceArrayStream::new(stream, scan_export_ctx(&session)?, ffi_runtime());
+    let mut stream = ArrowDeviceArrayStream::new(
+        stream,
+        scan_export_ctx(&session, &unsafe { scan_options(ptr::null()) }?)?,
+        ffi_runtime(),
+    );
     let mut schema = FFI_ArrowSchema::empty();
     // SAFETY: The stream owns its callbacks and all outputs are writable and released below.
     unsafe {

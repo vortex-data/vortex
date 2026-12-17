@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
+#include <nanoarrow/nanoarrow.hpp>
+#include <numeric>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <fstream>
@@ -112,6 +114,23 @@ TEST_CASE("Basic scan", "[scan]") {
     REQUIRE_FALSE(partition->next().has_value());
 
     verify_sample_array(session, *array);
+}
+
+TEST_CASE("Partition transfers ownership to the C API", "[scan]") {
+    Session session;
+    TempPath path = write_sample(session);
+    auto scan = DataSource::open(session, {path.string()}).scan();
+    auto partition = scan.next_partition();
+    REQUIRE(partition.has_value());
+    std::unique_ptr<vx_partition, decltype(&vx_partition_free)> owned {std::move(*partition).release(),
+                                                                       vx_partition_free};
+    partition.reset();
+    REQUIRE(owned != nullptr);
+    vx_error *error = nullptr;
+    const vx_array *raw = vx_partition_next(owned.get(), &error);
+    detail::throw_on_error(error);
+    REQUIRE(raw != nullptr);
+    verify_sample_array(session, detail::Access::adopt<Array>(raw));
 }
 
 TEST_CASE("Range-for over partitions and batches", "[scan]") {
@@ -402,3 +421,134 @@ TEST_CASE("Selection", "[scan]") {
     }
 }
 } // namespace
+
+TEST_CASE("Selection absolute range intersections", "[scan]") {
+    using enum Selection::Kind;
+    Session session;
+    auto path = write_sample(session);
+    auto source = DataSource::open(session, {path.string()});
+    const std::vector<Selection> selections {{Include, {0, 3, 5, 8, 19, 99, 1000}},
+                                             {Exclude, {0, 3, 5, 8, 19, 99, 1000}},
+                                             {Include, {}},
+                                             {Exclude, {}},
+                                             {Include, {3, 4, 5, 6, 7, 8, 9}},
+                                             {Exclude, {3, 4, 5, 6, 7, 8, 9}},
+                                             {Include, {100, 1000}},
+                                             {Exclude, {100, 1000}}};
+    for (const auto &selection : selections) {
+        for (const bool filtered : {false, true}) {
+            INFO("selection kind " << static_cast<int>(selection.kind) << ", filtered " << filtered);
+            ScanOptions options {.row_range = RowRange {3, 10}, .selection = selection, .ordered = true};
+            if (filtered) {
+                options.filter = expr::gte(expr::col("age"), expr::lit<uint8_t>(5));
+            }
+            auto scan = source.scan(options);
+            std::vector<uint8_t> actual;
+            for (auto &partition : scan.partitions()) {
+                for (auto &array : partition.batches()) {
+                    auto values = array.field(0).values<uint8_t>(session);
+                    actual.insert(actual.end(), values.values().begin(), values.values().end());
+                }
+            }
+            std::vector<uint8_t> expected;
+            for (uint8_t i = 3; i < 10; ++i) {
+                bool contains = false;
+                for (auto index : selection.indices) {
+                    contains |= index == i;
+                }
+                if ((selection.kind == Include ? contains : !contains) && (!filtered || i >= 5)) {
+                    expected.push_back(i);
+                }
+            }
+            CHECK(actual == expected);
+        }
+    }
+}
+
+namespace {
+struct PolicyScanResult {
+    std::vector<int64_t> values;
+    size_t batches = 0;
+};
+
+PolicyScanResult read_policy_scan(Scan scan) {
+    PolicyScanResult result;
+    for (auto &partition : scan.partitions()) {
+        auto stream = std::move(partition).into_arrow_stream();
+        nanoarrow::UniqueSchema schema;
+        REQUIRE(stream.raw()->get_schema(stream.raw(), schema.get()) == 0);
+        nanoarrow::UniqueArrayView view;
+        ArrowError error {};
+        REQUIRE(ArrowArrayViewInitFromSchema(view.get(), schema.get(), &error) == NANOARROW_OK);
+        while (true) {
+            nanoarrow::UniqueArray array;
+            REQUIRE(stream.raw()->get_next(stream.raw(), array.get()) == 0);
+            if (!array->release) {
+                break;
+            }
+            REQUIRE(ArrowArrayViewSetArray(view.get(), array.get(), &error) == NANOARROW_OK);
+            REQUIRE(view->n_children == 1);
+            ++result.batches;
+            for (int64_t i = 0; i < array->length; ++i) {
+                result.values.push_back(ArrowArrayViewGetIntUnsafe(view->children[0], i));
+            }
+        }
+    }
+    return result;
+}
+} // namespace
+
+TEST_CASE("Output batching preserves independent requests and Arrow results", "[scan][output_batching]") {
+    Session session;
+    auto path = TempPath::unique();
+    std::vector<int64_t> keys(240003);
+    std::iota(keys.begin(), keys.end(), int64_t {0});
+    auto input = make_struct({{"key", Array::primitive<int64_t>(keys)}});
+    auto writer = Writer::open(session, path.string(), input.dtype());
+    writer.push(input);
+    writer.finish();
+    auto source = DataSource::open(session, {path.string()});
+    auto defaults = source.scan({.ordered = true});
+    auto natural =
+        source.scan({.ordered = true, .output_batching_policy = OutputBatchingPolicy::NaturalBoundaries});
+    auto default_result = read_policy_scan(std::move(defaults));
+    auto natural_result = read_policy_scan(std::move(natural));
+    CHECK(default_result.values == keys);
+    CHECK(natural_result.values == keys);
+    CHECK(default_result.batches > natural_result.batches);
+    CHECK(read_policy_scan(source.scan({.ordered = true})).batches == default_result.batches);
+
+    for (auto policy : {OutputBatchingPolicy::Default, OutputBatchingPolicy::NaturalBoundaries}) {
+        auto clipped = read_policy_scan(source.scan(
+            {.row_range = RowRange {99997, 200003}, .ordered = true, .output_batching_policy = policy}));
+        CHECK(clipped.values == std::vector<int64_t>(keys.begin() + 99997, keys.begin() + 200003));
+        auto limited = read_policy_scan(source.scan({.row_range = RowRange {99997, 200003},
+                                                     .limit = 7,
+                                                     .ordered = true,
+                                                     .output_batching_policy = policy}));
+        CHECK(limited.values == std::vector<int64_t>(keys.begin() + 99997, keys.begin() + 100004));
+        auto filtered =
+            read_policy_scan(source.scan({.filter = expr::gte(expr::col("key"), expr::lit<int64_t>(200000)),
+                                          .row_range = RowRange {99997, 200003},
+                                          .ordered = true,
+                                          .output_batching_policy = policy}));
+        CHECK(filtered.values == std::vector<int64_t> {200000, 200001, 200002});
+        for (const std::vector<uint64_t> indices :
+             {std::vector<uint64_t> {}, std::vector<uint64_t> {0, 99997, 100001, 240002}}) {
+            ScanOptions options {.row_range = RowRange {99997, 200003},
+                                 .selection = Selection {Selection::Kind::Include, indices},
+                                 .ordered = true,
+                                 .output_batching_policy = policy};
+            options.selection->indices.reserve(1);
+            const auto selected = read_policy_scan(source.scan(options));
+            CHECK(selected.values ==
+                  (indices.empty() ? std::vector<int64_t> {} : std::vector<int64_t> {99997, 100001}));
+        }
+    }
+    try {
+        source.scan({.output_batching_policy = static_cast<OutputBatchingPolicy>(2)});
+        FAIL("Unknown policy must throw");
+    } catch (const VortexException &error) {
+        CHECK(error.code() == ErrorCode::InvalidArgument);
+    }
+}

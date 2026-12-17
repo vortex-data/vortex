@@ -14,8 +14,10 @@ use std::sync::Arc;
 
 pub use file::*;
 use futures::future::BoxFuture;
+use vortex_array::ArrayRef;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 
@@ -65,11 +67,28 @@ pub type SegmentFuture = BoxFuture<'static, VortexResult<BufferHandle>>;
 pub trait SegmentSource: 'static + Send + Sync {
     /// Request a segment, returning a future that will eventually resolve to the segment data.
     fn request(&self, id: SegmentId) -> SegmentFuture;
+
+    /// An immutable array prepared for this segment and serialization tree, if available.
+    fn request_array(
+        &self,
+        _id: SegmentId,
+        _tree: &ByteBuffer,
+    ) -> Option<BoxFuture<'static, VortexResult<ArrayRef>>> {
+        None
+    }
 }
 
 impl SegmentSource for Arc<dyn SegmentSource> {
     fn request(&self, id: SegmentId) -> SegmentFuture {
         self.as_ref().request(id)
+    }
+
+    fn request_array(
+        &self,
+        id: SegmentId,
+        tree: &ByteBuffer,
+    ) -> Option<BoxFuture<'static, VortexResult<ArrayRef>>> {
+        self.as_ref().request_array(id, tree)
     }
 }
 

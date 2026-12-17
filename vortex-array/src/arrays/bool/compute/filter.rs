@@ -25,6 +25,9 @@ const SPARSE_DENSITY_THRESHOLD: f64 = 0.05;
 
 impl FilterReduce for Bool {
     fn filter(array: ArrayView<'_, Bool>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
+        if !array.as_ref().is_host() {
+            return Ok(None);
+        }
         let validity = array.validity()?.filter(mask)?;
 
         let mask_values = mask
@@ -532,5 +535,73 @@ mod tests {
                 "src={src:#018x} mask={mask:#018x}"
             );
         }
+    }
+
+    #[test]
+    fn filter_reduce_defers_for_device_resident_bool_array() -> VortexResult<()> {
+        use std::any::Any;
+        use std::ops::Range;
+        use std::sync::Arc;
+
+        use futures::future::BoxFuture;
+        use vortex_buffer::Alignment;
+        use vortex_buffer::ByteBuffer;
+        use vortex_error::vortex_bail;
+
+        use crate::buffer::BufferHandle;
+        use crate::buffer::DeviceBuffer;
+        use crate::validity::Validity;
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct DeviceOnlyBuffer(usize);
+
+        impl DeviceBuffer for DeviceOnlyBuffer {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn len(&self) -> usize {
+                self.0
+            }
+
+            fn alignment(&self) -> Alignment {
+                Alignment::of::<u8>()
+            }
+
+            fn copy_to_host_sync(&self, _alignment: Alignment) -> VortexResult<ByteBuffer> {
+                vortex_bail!("filter reduction must not copy device values")
+            }
+
+            fn copy_to_host(
+                &self,
+                _alignment: Alignment,
+            ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
+                vortex_bail!("filter reduction must not copy device values")
+            }
+
+            fn slice(&self, _range: Range<usize>) -> Arc<dyn DeviceBuffer> {
+                panic!("filter reduction must not slice device buffer")
+            }
+
+            fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
+                assert_eq!(self.alignment(), alignment);
+                Ok(self)
+            }
+        }
+
+        let mask = Mask::from_iter([true, false, true, false, true]);
+
+        // Device-resident payload bits must defer FilterReduce.
+        let device_bits = BufferHandle::new_device(Arc::new(DeviceOnlyBuffer(1)));
+        let device_bool = BoolArray::try_new_from_handle(device_bits, 0, 5, Validity::AllValid)?;
+        assert!(<Bool as FilterReduce>::filter(device_bool.as_ref().as_::<Bool>(), &mask)?.is_none());
+
+        // Host payload bits with a device-resident validity child must also defer FilterReduce.
+        let host_bits = BufferHandle::new_host(ByteBuffer::from(vec![0b10101u8]));
+        let device_validity = Validity::Array(device_bool.into_array());
+        let mixed_bool = BoolArray::try_new_from_handle(host_bits, 0, 5, device_validity)?;
+        assert!(<Bool as FilterReduce>::filter(mixed_bool.as_ref().as_::<Bool>(), &mask)?.is_none());
+
+        Ok(())
     }
 }

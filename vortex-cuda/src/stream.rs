@@ -13,12 +13,16 @@ use async_channel::Receiver;
 use async_channel::Sender;
 use tracing::warn;
 use vortex::array::buffer::BufferHandle;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::CudaStream;
+use vortex_cuda_driver::DevicePtr;
+use vortex_cuda_driver::DevicePtrMut;
 use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::SyncOnDrop;
 use vortex_cuda_driver::ValidAsZeroBits;
 use vortex_cuda_driver::stream;
 use vortex_cuda_driver::sys::CUresult;
@@ -32,7 +36,10 @@ use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
 // can safely reuse matching bitmaps without repacking.
 
 #[derive(Clone)]
-pub struct VortexCudaStream(pub(crate) Arc<CudaStream>);
+pub struct VortexCudaStream(
+    pub(crate) Arc<CudaStream>,
+    pub(crate) Option<Arc<dyn crate::CudaMemoryPool>>,
+);
 
 impl Deref for VortexCudaStream {
     type Target = Arc<CudaStream>;
@@ -56,11 +63,153 @@ impl VortexCudaStream {
         &self,
         len: usize,
     ) -> VortexResult<CudaSlice<T>> {
-        // SAFETY: No safety guarantees for allocations on the GPU.
-        unsafe {
-            self.alloc::<T>(len)
-                .map_err(|e| vortex_err!("Failed to allocate device memory: {}", e))
+        let bytes = len.checked_mul(size_of::<T>()).ok_or_else(|| {
+            crate::DeviceAllocationFailure::wrap(vortex_err!("device allocation size overflow"))
+        })?;
+        let Some(pool) = self.1.as_ref().filter(|_| bytes != 0) else {
+            // SAFETY: Producers initialize memory before handing it to consumers.
+            return unsafe { self.alloc::<T>(len) }.map_err(|e| {
+                vortex_err!(External: crate::DeviceAllocationFailure::new(e))
+                    .with_context(format!("device allocation ({bytes} bytes)"))
+            });
+        };
+        self.context()
+            .bind_to_thread()
+            .map_err(VortexError::external)?;
+        // SAFETY: This pool is attached to the stream by its session. Both retain the context.
+        let (ptr, charge) = unsafe { pool.allocate(bytes, self.cu_stream()) }
+            .map_err(crate::DeviceAllocationFailure::wrap)?;
+        let pool = Arc::clone(pool);
+        // SAFETY: The allocator returned this byte extent and its matching release operation.
+        Ok(unsafe {
+            CudaSlice::from_external(ptr, len, Arc::clone(&self.0), move |stream| {
+                if let Err(error) =
+                    pool.deallocate(ptr, bytes, stream.cu_stream(), charge.as_deref())
+                {
+                    tracing::error!(%error, "pool deallocation failed; retaining allocation owner");
+                    let _retained = std::mem::ManuallyDrop::new((pool, charge, Arc::clone(stream)));
+                }
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
+        stream: Arc<CudaStream>,
+        pool: Option<Arc<dyn crate::CudaMemoryPool>>,
+    ) -> Self {
+        Self(stream, pool)
+    }
+
+    /// Allocates zeroed memory in the session's pool.
+    pub fn alloc_zeros<T: DeviceRepr + ValidAsZeroBits + Send + Sync + 'static>(
+        &self,
+        len: usize,
+    ) -> VortexResult<CudaSlice<T>> {
+        let mut allocation = self.device_alloc::<T>(len)?;
+        self.memset_zeros(&mut allocation)
+            .map_err(VortexError::external)?;
+        Ok(allocation)
+    }
+
+    /// Uploads host values to the session's pool. The source can be reused on return.
+    pub fn clone_htod<T: DeviceRepr + Send + Sync + 'static>(
+        &self,
+        data: &[T],
+    ) -> VortexResult<CudaSlice<T>> {
+        let mut allocation = self.device_alloc::<T>(data.len())?;
+        self.memcpy_htod_borrowed(data, &mut allocation)
+            .map_err(VortexError::external)?;
+        Ok(allocation)
+    }
+
+    /// Copies device values into an allocation owned by the session pool.
+    pub fn clone_dtod<T: DeviceRepr + Send + Sync + 'static, Source: DevicePtr<T>>(
+        &self,
+        source: &Source,
+    ) -> VortexResult<CudaSlice<T>> {
+        let mut allocation = self.device_alloc::<T>(source.len())?;
+        self.memcpy_dtod(source, &mut allocation)
+            .map_err(VortexError::external)?;
+        Ok(allocation)
+    }
+
+    /// Allocate buffers and initialize them through an external reader, waiting for completion.
+    ///
+    /// # Safety
+    /// The callback must initialize every byte on success, queue all writes on this stream,
+    /// keep its sources live through completion, and never unwind or retain pointers for reuse.
+    pub unsafe fn read_device_buffers(
+        &self,
+        buffers: Vec<(usize, Arc<dyn Send + Sync>)>,
+        read: impl FnOnce(&[u64]) -> VortexResult<()>,
+    ) -> VortexResult<Vec<BufferHandle>> {
+        let (handles, result) = self.submit_device_read(buffers, read)?;
+        if let Err(error) = self.synchronize() {
+            // An unconfirmed drain cannot safely return the destinations to the host pool.
+            let _retained = std::mem::ManuallyDrop::new(handles);
+            return Err(VortexError::external(error).with_context("device reader drain"));
         }
+        result?;
+        Ok(handles)
+    }
+
+    /// Initialize device buffers without blocking the submitting thread.
+    ///
+    /// # Safety
+    /// On success the callback must submit writes for every byte on this stream. On any
+    /// return, all submissions must be complete, and `keepalive` must own the sources until
+    /// their pending writes finish. The callback must never unwind or retain the pointers.
+    pub unsafe fn read_device_buffers_async(
+        &self,
+        buffers: Vec<(usize, Arc<dyn Send + Sync>)>,
+        keepalive: impl Send + 'static,
+        read: impl FnOnce(&[u64]) -> VortexResult<()>,
+    ) -> VortexResult<Vec<BufferHandle>> {
+        let (handles, result) = self.submit_device_read(buffers, read)?;
+        // A failing callback can have submitted a prefix. Retire its owners on all paths.
+        drop(crate::completion::Completion::record(
+            Arc::clone(&self.0),
+            (handles.clone(), keepalive),
+        )?);
+        result?;
+        Ok(handles)
+    }
+
+    // Return all owners even on a callback error: the caller must retire any submitted prefix.
+    fn submit_device_read(
+        &self,
+        buffers: Vec<(usize, Arc<dyn Send + Sync>)>,
+        read: impl FnOnce(&[u64]) -> VortexResult<()>,
+    ) -> VortexResult<(Vec<BufferHandle>, VortexResult<()>)> {
+        let mut allocations = buffers
+            .into_iter()
+            .map(|(len, owner)| Ok((self.device_alloc::<u8>(len)?, owner)))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let (pointers, guards): (Vec<_>, Vec<_>) = allocations
+            .iter_mut()
+            .map(|(allocation, _)| allocation.device_ptr_mut(self))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(VortexError::external)?
+            .into_iter()
+            .unzip();
+        let callback = read(&pointers);
+        let recorded = SyncOnDrop::finish_all(guards).map_err(VortexError::external);
+        let handles: Vec<_> = allocations
+            .into_iter()
+            .map(|(allocation, owner)| {
+                BufferHandle::new_device(Arc::new(
+                    CudaDeviceBuffer::from_allocation(allocation).with_owner(owner),
+                ))
+            })
+            .collect();
+        Ok((
+            handles,
+            match callback {
+                Ok(()) => recorded,
+                Err(error) => Err(error),
+            },
+        ))
     }
 
     /// Allocates bitmap bytes with cuDF-sized padding, zeroing only the tail.
@@ -75,8 +224,9 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. The device write is ordered on this stream
-    /// but may still be in flight; the driver can fall back to waiting for the copy.
+    /// Callers can reuse or free `data` on return: non-empty uploads wait for the payload copy
+    /// (and any preceding work on this stream) to finish before returning, while tail-padding
+    /// zeroing enqueued afterward on this stream may still be in flight.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF

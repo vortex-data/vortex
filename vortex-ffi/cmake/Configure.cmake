@@ -82,7 +82,8 @@ function(_vortex_resolve_ffi_package
     set(_package "vortex-ffi")
     set(_archive_name "libvortex_ffi.a")
     set(_manifest "${workspace_root}/vortex-ffi/Cargo.toml")
-    set(_headers "${workspace_root}/vortex-ffi/cinclude/vortex.h")
+    set(_headers "${workspace_root}/vortex-ffi/cinclude/vortex.h"
+                 "${workspace_root}/vortex-ffi/cinclude/vortex_host_read_borrow.h")
 
     # Shadow parent-scope values so CPU-only builds return empty CUDA outputs.
     set(_nvcc "")
@@ -96,7 +97,8 @@ function(_vortex_resolve_ffi_package
         set(_package "vortex-cuda-ffi")
         set(_archive_name "libvortex_cuda_ffi.a")
         set(_manifest "${workspace_root}/vortex-cuda/ffi/Cargo.toml")
-        list(APPEND _headers "${workspace_root}/vortex-cuda/ffi/cinclude/vortex_cuda.h")
+        list(APPEND _headers "${workspace_root}/vortex-cuda/ffi/cinclude/vortex_cuda.h"
+                             "${workspace_root}/vortex-cuda/ffi/cinclude/vortex_cuda_host_read.h")
         # NVCC locates its configuration and includes relative to its invocation path.
         # Resolve toolkit symlinks without changing the CUDA target root.
         file(REAL_PATH "${CUDAToolkit_NVCC_EXECUTABLE}" _nvcc)
@@ -313,7 +315,8 @@ block(SCOPE_FOR VARIABLES)
     set_property(DIRECTORY APPEND PROPERTY ADDITIONAL_CLEAN_FILES "${_ffi_include_dir}")
     if(NOT VORTEX_ENABLE_CUDA)
         # A reused CUDA build tree must not expose the CUDA API in CPU-only mode.
-        file(REMOVE "${_ffi_include_dir}/vortex_cuda.h")
+        file(REMOVE "${_ffi_include_dir}/vortex_cuda.h"
+                    "${_ffi_include_dir}/vortex_cuda_host_read.h")
     endif()
     set(_staged_headers "")
     foreach(_header IN LISTS _ffi_headers)
@@ -412,6 +415,18 @@ block(SCOPE_FOR VARIABLES)
             "LINKER:--gc-sections")
         # Relink if the generated export policy changes.
         set_property(TARGET vortex_ffi_shared APPEND PROPERTY LINK_DEPENDS "${_exports}")
+        set(_cuda_shared "${CMAKE_CURRENT_BINARY_DIR}/libvortex_cuda_ffi.so")
+        if(VORTEX_ENABLE_CUDA)
+            # Stage the version-scripted DSO at libvortex_cuda_ffi.so, including for custom output directories.
+            add_custom_command(TARGET vortex_ffi_shared POST_BUILD
+                BYPRODUCTS "${_cuda_shared}"
+                COMMAND "${CMAKE_COMMAND}" -E create_symlink
+                    "$<PATH:RELATIVE_PATH,$<TARGET_FILE:vortex_ffi_shared>,${CMAKE_CURRENT_BINARY_DIR}>"
+                    "${_cuda_shared}"
+                VERBATIM)
+        elseif(IS_SYMLINK "${_cuda_shared}")
+            file(REMOVE "${_cuda_shared}")
+        endif()
 
         # GNU ld depfiles break on spaces; CMake already tracks the archive and script.
         # Defer disabling linker depfiles so child directories keep their settings.

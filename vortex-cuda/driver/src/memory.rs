@@ -434,11 +434,14 @@ impl std::fmt::Debug for SyncOnDrop<'_> {
     }
 }
 
+type ReleaseAllocation = Box<dyn FnOnce(&Arc<CudaStream>) + Send + Sync>;
+
 /// A typed device allocation, freed in stream order on its allocation stream.
 pub struct CudaSlice<T> {
     pointer: sys::CUdeviceptr,
     len: usize,
     access: Access,
+    release: Option<ReleaseAllocation>,
     stream: Arc<CudaStream>,
     marker: PhantomData<*const T>,
 }
@@ -465,11 +468,17 @@ impl<T> Drop for CudaSlice<T> {
         // If ordering fails, other streams may still access the memory: leak it instead.
         match self.access.before_free(&self.stream) {
             Ok(()) => {
-                if let Err(error) = self.stream.free_raw(self.pointer) {
+                if let Some(release) = self.release.take() {
+                    release(&self.stream);
+                } else if let Err(error) = self.stream.free_raw(self.pointer) {
                     log_error("free device allocation", error);
                 }
             }
-            Err(error) => log_error("order device allocation free", error),
+            Err(error) => {
+                // A custom owner may release its storage on drop. Retain it when ordering failed.
+                let _retained = std::mem::ManuallyDrop::new(self.release.take());
+                log_error("order device allocation free", error);
+            }
         }
         self.access.release(context);
     }
@@ -491,9 +500,29 @@ impl<T> CudaSlice<T> {
             pointer,
             len,
             access: Access::new(),
+            release: None,
             stream,
             marker: PhantomData,
         }
+    }
+
+    /// Adopts externally managed memory and tracks every access before invoking its release.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns a range of at least `len` aligned elements on `stream` and must uphold
+    /// the read/write permissions of every view created from this slice. The closure must keep
+    /// the memory alive through prior work on the stream and use its original allocator.
+    pub unsafe fn from_external(
+        pointer: sys::CUdeviceptr,
+        len: usize,
+        stream: Arc<CudaStream>,
+        release: impl FnOnce(&Arc<CudaStream>) + Send + Sync + 'static,
+    ) -> Self {
+        // SAFETY: The external owner supplies both the allocation and its matching release.
+        let mut slice = unsafe { Self::from_raw(pointer, len, stream) };
+        slice.release = Some(Box::new(release));
+        slice
     }
 
     /// The number of elements.
@@ -661,6 +690,11 @@ impl<T> std::fmt::Debug for CudaView<'_, T> {
 }
 
 impl<'a, T> CudaView<'a, T> {
+    /// Returns the address for kernel metadata. Access on a stream requires an access guard.
+    pub fn device_address(&self) -> sys::CUdeviceptr {
+        self.pointer
+    }
+
     /// The number of elements.
     pub fn len(&self) -> usize {
         self.len
@@ -743,6 +777,11 @@ impl<T> std::fmt::Debug for CudaViewMut<'_, T> {
 }
 
 impl<'a, T> CudaViewMut<'a, T> {
+    /// Returns the address for kernel metadata. Access on a stream requires an access guard.
+    pub fn device_address(&self) -> sys::CUdeviceptr {
+        self.pointer
+    }
+
     /// The number of elements.
     pub fn len(&self) -> usize {
         self.len
@@ -1240,8 +1279,10 @@ impl CudaStream {
 
     /// Uploads host data that is ready to read now, without retaining `source` after return.
     ///
-    /// The destination write is stream-ordered. Drivers without the source-lifetime guarantee
-    /// use [`Self::memcpy_htod`] and wait for completion instead.
+    /// Synchronizes the copy on this stream via [`Self::memcpy_htod`] before returning so callers
+    /// can safely reuse or free `source`. (`cuMemcpyBatchAsync_v2` with
+    /// `CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL` is not used because NVIDIA 580.x drivers can
+    /// continue reading large pageable host allocations on `cuda-EvtHandlr` after returning.)
     ///
     /// # Panics
     ///
@@ -1252,19 +1293,11 @@ impl CudaStream {
         target: &mut Target,
     ) -> Result<(), DriverError> {
         assert!(target.len() >= source.len());
-        let bytes = size_of_val(source);
-        if bytes == 0 {
+        if size_of_val(source) == 0 {
             assert_same_context(self, target.stream());
             return Ok(());
         }
-        let Some(copy) = sys::borrowed_htod_copy() else {
-            return self.memcpy_htod(source, target);
-        };
-        self.with_upload_target(target, |pointer| {
-            // SAFETY: The host slice is readable now; DURING_API_CALL bounds all source reads
-            // to its borrow. The checked destination write is ordered on our non-default stream.
-            unsafe { copy.enqueue(pointer, source.as_ptr().cast(), bytes, self.cu_stream()) }
-        })
+        self.memcpy_htod(source, target)
     }
 
     /// Enqueues a copy from `source` into `target` on this stream.
@@ -1451,6 +1484,83 @@ impl CudaStream {
         self.memcpy_dtod(source, &mut target)?;
         Ok(target)
     }
+}
+
+/// Submits `cuMemFreeAsync` on a live CUDA stream.
+///
+/// # Safety
+/// The pointer must be owned and stream-ordered after every use.
+pub unsafe fn free_async(
+    pointer: sys::CUdeviceptr,
+    stream: sys::CUstream,
+) -> Result<(), DriverError> {
+    unsafe { sys::cuMemFreeAsync(pointer, stream) }.result()
+}
+
+/// Submits `cuMemsetD8Async` on a live CUDA stream.
+///
+/// # Safety
+/// The destination must be writable on the stream for the full byte range.
+pub unsafe fn memset_d8_async(
+    pointer: sys::CUdeviceptr,
+    value: u8,
+    bytes: usize,
+    stream: sys::CUstream,
+) -> Result<(), DriverError> {
+    unsafe { sys::cuMemsetD8Async(pointer, value, bytes, stream) }.result()
+}
+
+/// Submits `cuMemcpyDtoDAsync_v2` on a live CUDA stream.
+///
+/// # Safety
+/// Both byte ranges must be valid on the stream until the copy completes.
+pub unsafe fn memcpy_dtod_async(
+    destination: sys::CUdeviceptr,
+    source: sys::CUdeviceptr,
+    bytes: usize,
+    stream: sys::CUstream,
+) -> Result<(), DriverError> {
+    unsafe { sys::cuMemcpyDtoDAsync_v2(destination, source, bytes, stream) }.result()
+}
+
+/// Submits `cuMemcpyHtoDAsync_v2` on a live CUDA stream.
+///
+/// # Safety
+/// The device range and host storage must remain valid until completion.
+pub unsafe fn memcpy_htod_async<T>(
+    destination: sys::CUdeviceptr,
+    source: &[T],
+    stream: sys::CUstream,
+) -> Result<(), DriverError> {
+    unsafe {
+        sys::cuMemcpyHtoDAsync_v2(
+            destination,
+            source.as_ptr().cast(),
+            size_of_val(source),
+            stream,
+        )
+    }
+    .result()
+}
+
+/// Submits `cuMemcpyDtoHAsync_v2` on a live CUDA stream.
+///
+/// # Safety
+/// The host range must accept every copied bit pattern and both ranges must remain valid until completion.
+pub unsafe fn memcpy_dtoh_async<T>(
+    destination: &mut [T],
+    source: sys::CUdeviceptr,
+    stream: sys::CUstream,
+) -> Result<(), DriverError> {
+    unsafe {
+        sys::cuMemcpyDtoHAsync_v2(
+            destination.as_mut_ptr().cast(),
+            source,
+            size_of_val(destination),
+            stream,
+        )
+    }
+    .result()
 }
 
 #[cfg(test)]

@@ -2,6 +2,16 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 # Translate CMake's CUDA policy for Cargo-owned NVCC invocations.
+#
+# These helpers are semi-private: embedding projects that drive Cargo themselves
+# (e.g. via Corrosion) call them, so keep their names and outputs stable.
+# Join the nvcc flags returned by _vortex_resolve_cuda_architectures with spaces into
+# VORTEX_CUDA_ARCH_FLAGS, and pass _vortex_resolve_cuda_host_compiler's result as
+# VORTEX_CUDA_HOST_COMPILER. vortex-cuda/build.rs consumes both.
+# Always set VORTEX_CUDA_ARCH_FLAGS, including an empty value to omit architecture flags;
+# an unset value falls back to -arch=native. An empty VORTEX_CUDA_HOST_COMPILER selects
+# NVCC's default host compiler. Put nvcc's directory on PATH: build.rs runs bare nvcc,
+# and CUDA_PATH is only a rebuild trigger, not a compiler lookup path.
 
 include_guard(GLOBAL)
 

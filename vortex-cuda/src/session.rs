@@ -6,16 +6,19 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use vortex::array::ArrayId;
 use vortex::array::VortexSessionExecute;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::session::SessionExt;
 use vortex::session::SessionGuard;
 use vortex::session::SessionVar;
 use vortex::utils::aliases::dash_map::DashMap;
 use vortex_cuda_driver::CudaContext;
+use vortex_cuda_driver::sys;
 
 use crate::ExportDeviceArray;
 use crate::arrow::CanonicalDeviceArrayExport;
@@ -23,6 +26,7 @@ use crate::executor::CudaExecute;
 pub use crate::executor::CudaExecutionCtx;
 use crate::initialize_cuda;
 use crate::kernel::KernelLoader;
+use crate::memory_pool::PrivateMemoryPool;
 use crate::pinned::PinnedByteBufferPool;
 use crate::stream::VortexCudaStream;
 use crate::stream_pool::VortexCudaStreamPool;
@@ -79,6 +83,43 @@ pub enum DictionaryExport {
     Decode,
 }
 
+/// Coarse integration mechanisms. Defaults preserve the existing pin scan paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegrationOptions {
+    /// Decode directly into requested engine carriers, preserve selected dictionaries and
+    /// use the small string-dictionary export. Otherwise export native Arrow values.
+    pub engine_types: bool,
+    /// Use an explicitly supplied engine pool. Otherwise use a private CUDA async pool.
+    pub engine_memory: bool,
+    /// Prepare immutable resident trees and scan expressions once.
+    pub prepared_scans: bool,
+    /// Evaluate scan predicates on CUDA and materialize only their selected rows.
+    pub encoded_filters: bool,
+    /// Enable the independent two-wave resident decode/filter path.
+    pub fused_filter: bool,
+    /// Enable fused strings when fused filtering is active.
+    pub fused_strings: bool,
+    /// Enable fused membership when fused filtering is active.
+    pub fused_membership: bool,
+    /// Enable fused decline memo when fused filtering is active.
+    pub fused_decline_memo: bool,
+}
+
+impl Default for IntegrationOptions {
+    fn default() -> Self {
+        Self {
+            engine_types: true,
+            engine_memory: true,
+            prepared_scans: true,
+            encoded_filters: true,
+            fused_filter: false,
+            fused_strings: true,
+            fused_membership: true,
+            fused_decline_memo: true,
+        }
+    }
+}
+
 /// CUDA session for GPU accelerated execution.
 ///
 /// Maintains a registry of CUDA kernel implementations for array encodings.
@@ -92,9 +133,13 @@ pub struct CudaSession {
     export_device_array: Arc<dyn ExportDeviceArray>,
     varbin_export_layout: VarBinExportLayout,
     dictionary_export: DictionaryExport,
+    integration_options: IntegrationOptions,
     kernel_loader: Arc<KernelLoader>,
     stream_pool: Arc<VortexCudaStreamPool>,
+    engine_stream_pool: Option<Arc<VortexCudaStreamPool>>,
+    private_pool: Arc<OnceCell<Arc<PrivateMemoryPool>>>,
     pinned_buffer_pool: Arc<PinnedByteBufferPool>,
+    staging_buffer_pool: Arc<PinnedByteBufferPool>,
 }
 
 impl CudaSession {
@@ -103,11 +148,14 @@ impl CudaSession {
     /// Uses the supplied context as-is, bypassing default CUDA context sharing. Prefer
     /// [`Self::try_default`] to share the default context and its Vortex-owned memory pool.
     pub fn with_context(context: Arc<CudaContext>) -> Self {
+        let stream_pool_capacity = DEFAULT_STREAM_POOL_CAPACITY;
         let stream_pool = Arc::new(VortexCudaStreamPool::new(
             Arc::clone(&context),
-            DEFAULT_STREAM_POOL_CAPACITY,
+            stream_pool_capacity,
         ));
-        let pinned_buffer_pool = Arc::new(PinnedByteBufferPool::new(Arc::clone(&context)));
+        let pinned_buffer_pool =
+            Arc::new(PinnedByteBufferPool::new(Arc::clone(&context)).cacheable());
+        let staging_buffer_pool = Arc::new(PinnedByteBufferPool::new(Arc::clone(&context)));
         Self {
             context,
             kernels: Arc::new(DashMap::default()),
@@ -115,8 +163,12 @@ impl CudaSession {
             export_device_array: Arc::new(CanonicalDeviceArrayExport),
             varbin_export_layout: VarBinExportLayout::default(),
             dictionary_export: DictionaryExport::default(),
+            integration_options: IntegrationOptions::default(),
             stream_pool,
+            engine_stream_pool: None,
+            private_pool: Arc::default(),
             pinned_buffer_pool,
+            staging_buffer_pool,
         }
     }
 
@@ -129,10 +181,53 @@ impl CudaSession {
     ///
     /// Panics if `stream_pool_capacity` is zero.
     pub fn with_stream_pool_capacity(mut self, stream_pool_capacity: usize) -> Self {
-        self.stream_pool = Arc::new(VortexCudaStreamPool::new(
-            Arc::clone(&self.context),
-            stream_pool_capacity,
-        ));
+        self.stream_pool = Arc::new(self.stream_pool.with_capacity(stream_pool_capacity));
+        if let Some(pool) = &mut self.engine_stream_pool {
+            *pool = Arc::new(pool.with_capacity(stream_pool_capacity));
+        }
+        self
+    }
+
+    /// Configure integration mechanisms. Existing contexts retain their configuration.
+    /// Disabling engine memory creates a private pool with a u64::MAX release threshold,
+    /// so stream synchronizations do not discard its reusable pages.
+    pub fn with_integration_options(mut self, options: IntegrationOptions) -> VortexResult<Self> {
+        if !options.engine_memory && self.integration_options.engine_memory {
+            let pool = Arc::clone(self.private_pool.get_or_try_init(|| {
+                PrivateMemoryPool::new(Arc::clone(&self.context)).map(Arc::new)
+            })?);
+            self.engine_stream_pool = Some(Arc::clone(&self.stream_pool));
+            self.stream_pool = Arc::new(
+                VortexCudaStreamPool::new(
+                    Arc::clone(&self.context),
+                    self.stream_pool.max_capacity(),
+                )
+                .with_memory_pool(pool),
+            );
+        } else if options.engine_memory
+            && !self.integration_options.engine_memory
+            && let Some(pool) = self.engine_stream_pool.take()
+        {
+            self.stream_pool = pool;
+        }
+        self.integration_options = options;
+        Ok(self)
+    }
+
+    /// Integration policy inherited by new export contexts and resident openers.
+    pub fn integration_options(&self) -> IntegrationOptions {
+        self.integration_options
+    }
+
+    /// Return a session using a host-owned pool for every newly acquired stream.
+    /// Existing streams/contexts retain their original allocator. The owner travels with outputs.
+    pub fn with_memory_pool(mut self, pool: Arc<dyn crate::CudaMemoryPool>) -> Self {
+        self.integration_options.engine_memory = true;
+        self.engine_stream_pool = None;
+        self.stream_pool = Arc::new(
+            VortexCudaStreamPool::new(Arc::clone(&self.context), self.stream_pool.max_capacity())
+                .with_memory_pool(pool),
+        );
         self
     }
 
@@ -155,7 +250,11 @@ impl CudaSession {
 
     /// Returns the dictionary policy used for Arrow Device exports.
     pub fn dictionary_export(&self) -> DictionaryExport {
-        self.dictionary_export
+        if self.integration_options.engine_types {
+            self.dictionary_export
+        } else {
+            DictionaryExport::Decode
+        }
     }
 
     /// Creates a default CUDA session using device 0, with all GPU array kernels preloaded.
@@ -173,10 +272,40 @@ impl CudaSession {
     /// Unlike [`Default::default`], this returns an error instead of panicking when CUDA cannot be
     /// initialized.
     pub fn try_default() -> VortexResult<Self> {
-        let context = get_or_init_default_context(&DEFAULT_CUDA_CONTEXT)?;
-        let this = Self::with_context(context);
-        initialize_cuda(&this);
-        Ok(this)
+        Self::try_new(0)
+    }
+
+    /// Creates a CUDA session on the selected device, with all GPU array kernels registered.
+    ///
+    /// Returns an error for unavailable or unrepresentable ordinals and unavailable drivers.
+    /// Restores the calling thread's current CUDA context on success and failure.
+    pub fn try_new(device_ordinal: usize) -> VortexResult<Self> {
+        vortex_ensure!(
+            device_ordinal <= i32::MAX as usize,
+            External: std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("CUDA device ordinal {device_ordinal} exceeds i32::MAX")));
+        vortex_cuda_driver::device::init().map_err(vortex::error::VortexError::external)?;
+        let mut previous = CurrentContext::capture()?;
+        let context = if device_ordinal == 0 {
+            get_or_init_default_context(&DEFAULT_CUDA_CONTEXT)?
+        } else {
+            CudaContext::new(device_ordinal).map_err(vortex::error::VortexError::external)?
+        };
+        let session = Self::with_context(context);
+        initialize_cuda(&session);
+        previous.restore()?;
+        Ok(session)
+    }
+
+    /// Returns the context used by this session without binding it to the calling thread.
+    /// The session retains ownership of the context.
+    pub fn context(&self) -> &Arc<CudaContext> {
+        &self.context
+    }
+
+    /// Borrow the effective pool without creating a stream. A null handle means
+    /// the session uses the device allocator.
+    pub fn mem_pool(&self) -> sys::CUmemoryPool {
+        self.stream_pool.mem_pool()
     }
 
     /// Creates a new CUDA execution context.
@@ -197,9 +326,14 @@ impl CudaSession {
         self.stream_pool.stream()
     }
 
-    /// Returns the session-scoped pool used for staging file reads in pinned host memory.
+    /// Returns the cacheable pinned pool for CPU reads, readbacks and fallback decode.
     pub fn pinned_buffer_pool(&self) -> &Arc<PinnedByteBufferPool> {
         &self.pinned_buffer_pool
+    }
+
+    /// Returns the upload-only pinned pool for file and host-reader staging.
+    pub fn staging_buffer_pool(&self) -> &Arc<PinnedByteBufferPool> {
+        &self.staging_buffer_pool
     }
 
     /// Registers CUDA support for an array encoding.
@@ -252,6 +386,41 @@ impl CudaSession {
     /// Get a handle to the exporter that converts Vortex arrays to `ArrowDeviceArray`.
     pub fn export_device_array(&self) -> &Arc<dyn ExportDeviceArray> {
         &self.export_device_array
+    }
+}
+
+// The caller keeps a captured context alive. CUDA initialization and driver cleanup may bind
+// another context; restore even when setup unwinds or its final restoration returns an error.
+struct CurrentContext(Option<sys::CUcontext>, bool);
+
+impl CurrentContext {
+    fn capture() -> VortexResult<Self> {
+        Ok(Self(
+            vortex_cuda_driver::device::current_context()
+                .map_err(|err| vortex_err!("cannot capture current CUDA context: {err}"))?,
+            false,
+        ))
+    }
+
+    fn restore(&mut self) -> VortexResult<()> {
+        if self.1 {
+            return Ok(());
+        }
+        // SAFETY: This is the still-live context borrowed from the calling thread, or null.
+        unsafe {
+            vortex_cuda_driver::device::set_current_context(self.0.unwrap_or(std::ptr::null_mut()))
+        }
+        .map_err(|err| vortex_err!("cannot restore current CUDA context: {err}"))?;
+        self.1 = true;
+        Ok(())
+    }
+}
+
+impl Drop for CurrentContext {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            tracing::error!(%error, "Failed to restore CUDA context");
+        }
     }
 }
 

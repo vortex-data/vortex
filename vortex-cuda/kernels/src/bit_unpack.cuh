@@ -51,21 +51,31 @@ constexpr uint32_t LANE_SLICES = sizeof(T) >= 4 ? sizeof(T) * 8 / 16 : 1;
 /// * `output_buffer` - Pointer to the output buffer to which the unpacked data is written
 /// * `lane` - Lane index within the chunk (used to determine which packed words to process)
 /// * `bit_width` - Number of bits with which each value is encoded
+/// * `reference` - Frame-of-reference offset added to unpacked values
 /// * `slice` - Slice of the lane to decode, less than `LANE_SLICES<T>`
 template <typename T>
 __device__ inline void bit_unpack_lane_slice(const T *__restrict packed_chunk,
                                              T *__restrict output_buffer,
                                              unsigned int lane,
                                              uint32_t bit_width,
-                                             uint32_t slice) {
+                                             uint32_t slice,
+                                             T reference = 0) {
     if constexpr (sizeof(T) == 1) {
-        bit_unpack_8_lane(packed_chunk, output_buffer, 0, lane, bit_width);
+        bit_unpack_8_lane(packed_chunk, output_buffer, reference, lane, bit_width);
     } else if constexpr (sizeof(T) == 2) {
-        bit_unpack_16_lane(packed_chunk, output_buffer, 0, lane, bit_width);
+        bit_unpack_16_lane(packed_chunk, output_buffer, reference, lane, bit_width);
     } else if constexpr (sizeof(T) == 4) {
-        bit_unpack_32_lane_slice(packed_chunk, output_buffer, 0, lane, bit_width, slice);
+        bit_unpack_32_lane_slice(packed_chunk, output_buffer, reference, lane, bit_width, slice);
     } else {
         static_assert(sizeof(T) == 8);
-        bit_unpack_64_lane_slice(packed_chunk, output_buffer, 0, lane, bit_width, slice);
+        bit_unpack_64_lane_slice(packed_chunk, output_buffer, reference, lane, bit_width, slice);
+    }
+}
+
+template <typename T>
+__device__ inline void
+bit_unpack_block(const T *__restrict input, T *__restrict output, T reference, uint32_t bit_width) {
+    for (uint32_t work = threadIdx.x; work < FL_LANES<T> * LANE_SLICES<T>; work += blockDim.x) {
+        bit_unpack_lane_slice(input, output, work % FL_LANES<T>, bit_width, work / FL_LANES<T>, reference);
     }
 }

@@ -222,3 +222,22 @@ pub unsafe fn add_callback(
     // SAFETY: Under the caller's guarantees; the flags are reserved and must be zero.
     unsafe { sys::cuStreamAddCallback(stream, Some(callback), argument, 0) }.result()
 }
+
+/// Waits for a CUDA stream.
+///
+/// # Safety
+/// The stream must be live.
+pub unsafe fn synchronize(stream: sys::CUstream) -> Result<(), DriverError> {
+    unsafe { sys::cuStreamSynchronize(stream) }.result()
+}
+/// Orders work after an event.
+///
+/// # Safety
+/// Both handles must be live and compatible with the requested flags.
+pub unsafe fn wait_event(
+    stream: sys::CUstream,
+    event: sys::CUevent,
+    flags: sys::CUevent_wait_flags,
+) -> Result<(), DriverError> {
+    unsafe { sys::cuStreamWaitEvent(stream, event, flags.0) }.result()
+}

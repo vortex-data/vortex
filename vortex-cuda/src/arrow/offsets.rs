@@ -3,6 +3,8 @@
 
 //! Device construction of standard Arrow `i32` offsets.
 
+use std::error::Error;
+use std::fmt;
 use std::sync::Arc;
 
 use vortex::array::arrays::PrimitiveArray;
@@ -11,6 +13,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_integer_ptype;
 use vortex::buffer::Buffer;
 use vortex::dtype::NativePType;
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
@@ -22,12 +25,44 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
-use crate::cub::exclusive_sum_i32;
 use crate::executor::CudaExecutionCtx;
+use crate::prefix_scan::exclusive_sum_i32;
 
 pub(crate) struct I32Offsets {
     pub(crate) buffer: BufferHandle,
     pub(crate) total: usize,
+}
+
+/// One array's string/binary values exceed the Arrow `i32` offset range (in export or FSST
+/// decode). The device stream re-exports such a batch as smaller row slices (see
+/// `is_i32_offset_overflow`). List overflows are not marked: slicing keeps absolute list offsets,
+/// so fewer rows need not fit.
+#[derive(Debug)]
+struct I32OffsetOverflow(&'static str);
+
+impl fmt::Display for I32OffsetOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl Error for I32OffsetOverflow {}
+
+/// An export error whose cause is the Arrow `i32` offset range, so fewer rows can succeed.
+pub(crate) fn i32_offset_overflow(message: &'static str) -> VortexError {
+    VortexError::external(I32OffsetOverflow(message))
+}
+
+/// Whether `error` (through any context or sharing wrappers) is an `i32_offset_overflow`.
+pub(crate) fn is_i32_offset_overflow(error: &VortexError) -> bool {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if current.is::<I32OffsetOverflow>() {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
 }
 
 /// Build Arrow-compatible offsets from a canonical integer length array.
@@ -79,12 +114,16 @@ where
             .arg(&len_u64);
     })?;
 
-    let offsets = exclusive_sum_i32(&scan_input, scan_len, ctx)?;
+    let offsets = exclusive_sum_i32(&scan_input, ctx)?;
     let [status, total] = read_offset_summary(&offsets, offset_summary, ctx).await?;
     match status {
         0 => {}
         1 => vortex_bail!("cannot build Arrow offsets from a negative length"),
-        2 => vortex_bail!("length sum exceeds Arrow i32 offset range"),
+        2 => {
+            return Err(i32_offset_overflow(
+                "length sum exceeds Arrow i32 offset range",
+            ));
+        }
         status => vortex_bail!("unexpected Arrow offset status {status}"),
     }
 
@@ -112,4 +151,39 @@ pub(super) async fn read_offset_summary(
     let summary = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(summary)?));
     let summary = Buffer::<u32>::from_byte_buffer(summary.try_to_host()?.await?);
     Ok([summary[0], summary[1]])
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::error::VortexExpect;
+    use vortex::error::VortexResult;
+
+    use super::i32_offsets_from_lengths;
+    use crate::CudaSession;
+
+    /// Checks that negative lengths and overflowing intermediate offsets are rejected.
+    ///
+    /// Checking only the final offset would miss the overflow case: the last sum wraps back
+    /// to 7, even though an earlier offset wrapped to -2.
+    #[rstest]
+    #[case::negative_length([1, -1, 2], "cannot build Arrow offsets from a negative length")]
+    #[case::intermediate_overflow(
+        [i32::MAX, i32::MAX, 9],
+        "length sum exceeds Arrow i32 offset range"
+    )]
+    #[crate::test]
+    async fn test_i32_offsets_from_lengths_rejects_invalid_lengths(
+        #[case] lengths: [i32; 3],
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let err = i32_offsets_from_lengths(PrimitiveArray::from_iter(lengths), &mut ctx)
+            .await
+            .err()
+            .vortex_expect("invalid lengths must not produce an allocation size");
+        assert!(err.to_string().contains(expected_error), "{err}");
+        Ok(())
+    }
 }

@@ -60,6 +60,7 @@ pub struct CudaDeviceBuffer {
     /// whether a sliced logical bitmap can safely reuse this allocation for cuDF's padded mask
     /// reads without copying or repacking.
     zeroed_tail_start: Option<usize>,
+    read_only: bool,
 }
 mod private {
     use std::fmt::Debug;
@@ -84,7 +85,7 @@ mod private {
         fn as_bytes_view(&self) -> CudaView<'_, u8>;
 
         /// Access the values as a mutable bytes view.
-        fn as_bytes_view_mut(&mut self) -> CudaViewMut<'_, u8>;
+        fn as_bytes_view_mut(&mut self) -> Option<CudaViewMut<'_, u8>>;
     }
 
     // CudaSlice needs to be held by the CudaDeviceBuffer
@@ -104,11 +105,37 @@ mod private {
             result.vortex_expect("Downcasting CudaSlice<T> => CudaSlice<u8> must succeed")
         }
 
-        fn as_bytes_view_mut(&mut self) -> CudaViewMut<'_, u8> {
+        fn as_bytes_view_mut(&mut self) -> Option<CudaViewMut<'_, u8>> {
             let bytes_len = self.len() * size_of::<T>();
             // SAFETY: all types can be reinterpreted as a mutable byte slice.
             let result = unsafe { self.transmute_mut::<u8>(bytes_len) };
-            result.vortex_expect("Downcasting CudaSlice<T> => CudaSlice<u8> must succeed")
+            Some(result.vortex_expect("Downcasting CudaSlice<T> => CudaSlice<u8> must succeed"))
+        }
+    }
+
+    pub(super) struct RetainedAllocation {
+        pub(super) allocation: Arc<dyn DeviceAllocation>,
+        pub(super) _owner: Arc<dyn Send + Sync>,
+    }
+
+    impl Debug for RetainedAllocation {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.allocation.fmt(f)
+        }
+    }
+
+    impl DeviceAllocation for RetainedAllocation {
+        fn alignment(&self) -> Alignment {
+            self.allocation.alignment()
+        }
+        fn stream(&self) -> &Arc<CudaStream> {
+            self.allocation.stream()
+        }
+        fn as_bytes_view(&self) -> CudaView<'_, u8> {
+            self.allocation.as_bytes_view()
+        }
+        fn as_bytes_view_mut(&mut self) -> Option<CudaViewMut<'_, u8>> {
+            Arc::get_mut(&mut self.allocation)?.as_bytes_view_mut()
         }
     }
 }
@@ -123,24 +150,91 @@ impl CudaDeviceBuffer {
     pub fn new<T: DeviceRepr + Debug + Send + Sync + 'static>(
         cuda_slice: CudaSlice<T>,
     ) -> VortexResult<Self> {
-        let len = cuda_slice.len() * size_of::<T>();
         // Keep the tracked read to order the allocation stream after writes on other streams.
         // Only the address is stored here, so finish the guard immediately; queued waits remain.
-        let (device_ptr, record_read) =
-            cuda_slice.device_ptr(cuda_slice.stream()).map_err(|err| {
-                VortexError::external(err).with_context("Failed to access CUDA buffer pointer")
-            })?;
+        let (_, record_read) = cuda_slice.device_ptr(cuda_slice.stream()).map_err(|err| {
+            VortexError::external(err).with_context("Failed to access CUDA buffer pointer")
+        })?;
         record_read.finish().map_err(|err| {
             VortexError::external(err).with_context("Failed to track CUDA buffer pointer access")
         })?;
 
-        Ok(Self {
-            allocation: Arc::new(cuda_slice),
+        Ok(Self::from_allocation(cuda_slice))
+    }
+
+    pub(crate) fn from_allocation<T: DeviceRepr + Debug + Send + Sync + 'static>(
+        allocation: CudaSlice<T>,
+    ) -> Self {
+        let device_ptr = allocation.device_address();
+        Self {
+            len: allocation.num_bytes(),
+            allocation: Arc::new(allocation),
             offset: 0,
-            len,
             device_ptr,
-            alignment: Alignment::of::<T>(),
+            alignment: pointer_alignment(device_ptr),
             zeroed_tail_start: None,
+            read_only: false,
+        }
+    }
+
+    pub(crate) fn with_owner(mut self, owner: Arc<dyn Send + Sync>) -> Self {
+        self.allocation = Arc::new(private::RetainedAllocation {
+            allocation: self.allocation,
+            _owner: owner,
+        });
+        self
+    }
+
+    /// Borrows immutable device memory kept alive by an owner that fences its final release.
+    ///
+    /// # Safety
+    /// Every byte must be ready to read in this context, and remain immutable until release.
+    pub(crate) unsafe fn from_external(
+        ptr: u64,
+        len: usize,
+        stream: &Arc<CudaStream>,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Self {
+        // SAFETY: Only immutable views escape this buffer. Its owner handles final release.
+        let allocation = unsafe {
+            CudaSlice::<u8>::from_external(ptr, len, Arc::clone(stream), move |_| drop(owner))
+        };
+        Self {
+            read_only: true,
+            ..Self::from_allocation(allocation)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_mmap(
+        mapping: memmap2::Mmap,
+        stream: &Arc<CudaStream>,
+    ) -> VortexResult<Self> {
+        vortex_ensure!(
+            stream
+                .context()
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS)
+                .map_err(VortexError::external)?
+                == 1,
+            External: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CUDA mmap requires pageable memory access",
+            )
+        );
+        let ptr = mapping.as_ptr() as usize as u64;
+        // SAFETY: Pageable access makes the immutable mapping GPU-addressable. The release
+        // callback fences all consumers (including Arrow) before returning it to the OS.
+        let allocation = unsafe {
+            CudaSlice::<u8>::from_external(ptr, mapping.len(), Arc::clone(stream), move |stream| {
+                if let Err(error) = stream.context().synchronize() {
+                    tracing::error!(%error, "CUDA mmap teardown failed; retaining mapping");
+                    let _retained = mem::ManuallyDrop::new(mapping);
+                }
+            })
+        };
+        Ok(Self {
+            read_only: true,
+            ..Self::from_allocation(allocation)
         })
     }
 
@@ -190,8 +284,11 @@ impl CudaDeviceBuffer {
         function: impl FnOnce(&mut CudaViewMut<'_, T>) -> R,
     ) -> Option<R> {
         let new_len = self.len / size_of::<T>();
+        if self.read_only {
+            return None;
+        }
         let allocation = Arc::get_mut(&mut self.allocation)?;
-        let mut bytes = allocation.as_bytes_view_mut();
+        let mut bytes = allocation.as_bytes_view_mut()?;
         let mut bytes = bytes.slice_mut(self.offset..self.offset + self.len);
         // SAFETY: The same alignment and size requirements as `as_view` apply, and unique
         // ownership of both allocation Arcs guarantees no other device view can alias this one.
@@ -199,6 +296,10 @@ impl CudaDeviceBuffer {
             .vortex_expect("Failed to transmute from CudaViewMut<u8> to CudaViewMut<T>");
         Some(function(&mut values))
     }
+}
+
+fn pointer_alignment(ptr: u64) -> Alignment {
+    Alignment::from_exponent(ptr.trailing_zeros().min(15) as u8)
 }
 
 /// Include the slice's leading bytes up to an 8-byte boundary, without extending its tail.
@@ -213,7 +314,11 @@ pub(crate) fn cuda_aligned_bitmap_view(
         .as_any()
         .downcast_ref::<CudaDeviceBuffer>()
         .ok_or_else(|| vortex_err!("expected CudaDeviceBuffer, was {device_buffer:?}"))?;
-    let prefix_bytes = cuda_buf.offset % size_of::<u64>();
+    let prefix_bytes = usize::try_from(cuda_buf.offset_ptr() % size_of::<u64>() as u64)?;
+    vortex_ensure!(
+        prefix_bytes <= cuda_buf.offset,
+        "CUDA bitmap has no aligned prefix"
+    );
     let view = cuda_buf
         .allocation
         .as_bytes_view()
@@ -262,6 +367,7 @@ pub(crate) mod test_support {
             device_ptr: cuda_buf.device_ptr,
             alignment: cuda_buf.alignment,
             zeroed_tail_start: cuda_buf.zeroed_tail_start,
+            read_only: cuda_buf.read_only,
         })))
     }
 }
@@ -705,6 +811,7 @@ impl DeviceBuffer for CudaDeviceBuffer {
             device_ptr: self.device_ptr,
             alignment: min(self.alignment, slice_align),
             zeroed_tail_start: self.zeroed_tail_start,
+            read_only: self.read_only,
         })
     }
 
@@ -724,6 +831,7 @@ impl DeviceBuffer for CudaDeviceBuffer {
             device_ptr: self.device_ptr,
             alignment,
             zeroed_tail_start: self.zeroed_tail_start,
+            read_only: self.read_only,
         }))
     }
 }

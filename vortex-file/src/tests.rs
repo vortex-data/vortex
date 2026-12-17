@@ -136,6 +136,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::segment_hints::SegmentHintLimits;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
@@ -4579,5 +4580,87 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn segment_hints_open_file_preserves_selective_scan() -> VortexResult<()> {
+    let input = StructArray::from_fields(&[
+        ("a", buffer![1u32, 2, 3, 4].into_array()),
+        ("b", buffer![5u32, 6, 7, 8].into_array()),
+    ])?
+    .into_array();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, input.clone().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let projection = col("a").bind(file.dtype())?;
+    let before = file
+        .scan()?
+        .with_projection(projection.clone())
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let fields = [FieldMask::Prefix(field_path!(a))];
+    let plan = file.segment_hints(
+        &fields,
+        0..4,
+        SegmentHintLimits {
+            max_fields: 1,
+            max_field_depth: 1,
+            max_visits: 100,
+            max_child_slots: 100,
+            max_depth: 16,
+            max_segments: 100,
+            max_bytes: 1000000,
+        },
+    )?;
+    let crate::SegmentHintPlan::Ready(ranges) = plan else {
+        panic!("expected supported file")
+    };
+    assert!(!ranges.is_empty());
+    for range in ranges {
+        assert!(
+            file.footer()
+                .segment_map()
+                .iter()
+                .any(|spec| spec.offset == range.offset
+                    && spec.length == range.length
+                    && spec.alignment == range.alignment)
+        );
+    }
+    let after = file
+        .scan()?
+        .with_projection(projection)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(before, after, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+async fn resident_splits_follow_the_file_source() -> VortexResult<()> {
+    let input = buffer![10u32, 20, 30].into_array();
+    let mut bytes = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut bytes, input.clone().to_array_stream())
+        .await?;
+    let file = SESSION
+        .open_options()
+        .with_layout_reader_cache()
+        .with_resident_splits()
+        .open_buffer(bytes)?;
+    assert!(file.layout_reader()?.is_resident());
+    let source = file.segment_source();
+    let replacement = file.clone().with_segment_source(source);
+    assert!(!replacement.layout_reader()?.is_resident());
+    let replacement = replacement.with_resident_splits();
+    assert!(replacement.layout_reader()?.is_resident());
+    let result = replacement.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(result, input, &mut SESSION.create_execution_ctx());
     Ok(())
 }

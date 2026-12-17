@@ -116,3 +116,44 @@ pub unsafe fn synchronize(event: sys::CUevent) -> Result<(), DriverError> {
     // SAFETY: Under the caller's guarantees.
     unsafe { sys::cuEventSynchronize(event) }.result()
 }
+
+/// Creates an event in the current context. The caller owns the handle.
+pub fn create(flags: sys::CUevent_flags) -> Result<sys::CUevent, DriverError> {
+    let mut event = std::ptr::null_mut();
+    unsafe { sys::cuEventCreate(&raw mut event, flags.0) }.result()?;
+    Ok(event)
+}
+
+/// Measures elapsed GPU time between two completed timing events.
+///
+/// # Safety
+/// Both handles must be live timing events in the current context.
+pub unsafe fn elapsed(start: sys::CUevent, end: sys::CUevent) -> Result<f32, DriverError> {
+    let mut milliseconds = 0.0;
+    unsafe { sys::cuEventElapsedTime(&raw mut milliseconds, start, end) }.result()?;
+    Ok(milliseconds)
+}
+
+/// Calls `cuEventRecord` on an event.
+///
+/// # Safety
+/// The caller must satisfy the driver requirements for the supplied handles.
+pub unsafe fn record(event: sys::CUevent, stream: sys::CUstream) -> Result<(), DriverError> {
+    unsafe { sys::cuEventRecord(event, stream) }.result()
+}
+
+/// Calls `cuEventQuery` on an event.
+///
+/// # Safety
+/// The caller must satisfy the driver requirements for the supplied handles.
+pub unsafe fn query(event: sys::CUevent) -> Result<(), DriverError> {
+    unsafe { sys::cuEventQuery(event) }.result()
+}
+
+/// Calls `cuEventDestroy_v2` on an event.
+///
+/// # Safety
+/// The caller must satisfy the driver requirements for the supplied handles.
+pub unsafe fn destroy(event: sys::CUevent) -> Result<(), DriverError> {
+    unsafe { sys::cuEventDestroy_v2(event) }.result()
+}

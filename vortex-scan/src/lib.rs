@@ -155,6 +155,22 @@ pub trait DataSource: 'static + Send + Sync {
     }
 }
 
+/// Request-scoped output batching for data sources that support natural boundaries.
+///
+/// This controls batches within a partition, not partition scheduling or row semantics.
+/// Sources that cannot implement a nondefault policy must reject that request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutputBatchingPolicy {
+    /// Preserve the source's existing batching behavior.
+    #[default]
+    Default,
+    /// Use the source's natural boundaries without additional row-count subdivision.
+    ///
+    /// Layout-backed sources retain physical boundaries inside the requested row range.
+    /// Sparse-selection optimizations take precedence; this does not disable them.
+    NaturalBoundaries,
+}
+
 /// A request to scan a data source.
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
@@ -189,6 +205,8 @@ pub struct ScanRequest {
     /// others, such as one task of several on a machine, can set this to bound its memory. It does
     /// not bound I/O: segment reads for later splits may still be coalesced ahead of them.
     pub split_concurrency: Option<NonZeroUsize>,
+    /// Output batching within each partition; does not change the selected rows.
+    pub output_batching_policy: OutputBatchingPolicy,
 }
 
 impl Default for ScanRequest {
@@ -203,6 +221,7 @@ impl Default for ScanRequest {
             limit: None,
             partition_range: None,
             split_concurrency: None,
+            output_batching_policy: OutputBatchingPolicy::default(),
         }
     }
 }

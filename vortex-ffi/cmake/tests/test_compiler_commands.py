@@ -34,6 +34,8 @@ class CompilerCommandTests(CMakeTest):
         production = self.repo / "vortex-ffi"
         shutil.copytree(production / "cmake", ffi / "cmake", ignore=shutil.ignore_patterns("tests"))
         shutil.copyfile(production / "CMakeLists.txt", ffi / "CMakeLists.txt")
+        (ffi / "cinclude").mkdir()
+        shutil.copyfile(production / "cinclude/vortex_host_read_borrow.h", ffi / "cinclude/vortex_host_read_borrow.h")
 
         manifest = self.source / "native-helper/Cargo.toml.in"
         self.write(manifest.with_suffix(""), manifest.read_text().replace("@CC_VERSION@", cc["version"]))
@@ -136,6 +138,10 @@ class CompilerCommandTests(CMakeTest):
                 archive = self.build_dir / "ffi/vortex-artifacts/libvortex_ffi.a"
                 self.build("header_consumer")
                 self.assertEqual(self.command(consumer).stdout.strip(), "1")
+                self.assertEqual(
+                    (staged.parent / "vortex_host_read_borrow.h").read_bytes(),
+                    (source_header.parent / "vortex_host_read_borrow.h").read_bytes(),
+                )
                 archive_state = snapshot(archive)
                 self.write(version, "2\n")
                 self.build("header_consumer")

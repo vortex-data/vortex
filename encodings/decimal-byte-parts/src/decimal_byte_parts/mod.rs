@@ -40,7 +40,7 @@ const LOWER_PART_BITS: usize = 64;
 const LOWER_PART_DTYPE: DType = DType::Primitive(PType::U64, Nullability::NonNullable);
 
 /// The logical signed MSP type for a decimal precision, capped at `i64`.
-fn msp_ptype(decimal_dtype: DecimalDType) -> PType {
+pub fn msp_ptype(decimal_dtype: DecimalDType) -> PType {
     match decimal_dtype.canonical_values_type() {
         DecimalType::I8 => PType::I8,
         DecimalType::I16 => PType::I16,

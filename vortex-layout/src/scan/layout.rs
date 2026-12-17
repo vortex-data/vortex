@@ -15,6 +15,7 @@ use futures::FutureExt;
 use futures::Stream;
 use futures::stream;
 use futures::stream::StreamExt;
+use parking_lot::Mutex;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
@@ -25,21 +26,25 @@ use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
+use vortex_array::stream::ScanScope;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
+use vortex_expr::Expression;
 use vortex_mask::Mask;
 use vortex_metrics::MetricsRegistry;
 use vortex_scan::DataSource;
 use vortex_scan::DataSourceScan;
 use vortex_scan::DataSourceScanRef;
+use vortex_scan::OutputBatchingPolicy;
 use vortex_scan::Partition;
 use vortex_scan::PartitionRef;
 use vortex_scan::PartitionStream;
 use vortex_scan::ScanRequest;
 use vortex_scan::selection::Selection;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use crate::LayoutReaderRef;
@@ -47,6 +52,7 @@ use crate::scan::limit::RowLimit;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanRecorder;
 use crate::scan::scan_builder::ScanBuilder;
+use crate::scan::split_by::SplitBy;
 
 /// Cursor over absolute split-grid partition indices for a [`LayoutReaderDataSource`].
 ///
@@ -143,6 +149,8 @@ impl PartitionCursor {
 /// `row_range` and the file's row count).
 pub struct LayoutReaderDataSource {
     reader: LayoutReaderRef,
+    bindings: Mutex<Vec<(Expression, BoundExpression)>>,
+    prepared_scans: bool,
     session: VortexSession,
     split_max_row_count: u64,
     metrics: Option<ScanMetrics>,
@@ -156,12 +164,46 @@ impl LayoutReaderDataSource {
     /// I/O pipeline and `SplitBy::Layout` chunking to operate without per-split overhead from
     /// redundant expression resolution and layout tree traversal.
     pub fn new(reader: LayoutReaderRef, session: VortexSession) -> Self {
+        let prepared_scans = session.get::<crate::ScanPreparationOptions>().enabled;
         Self {
             reader,
+            bindings: Mutex::new(Vec::new()),
+            prepared_scans,
             session,
             split_max_row_count: u64::MAX,
             metrics: None,
         }
+    }
+
+    fn bind(&self, expression: &Expression) -> VortexResult<BoundExpression> {
+        if !self.prepared_scans {
+            return expression.bind(self.reader.dtype())?.optimize_recursive();
+        }
+        {
+            let bindings = self.bindings.lock();
+            if let Some((_, bound)) = bindings.iter().find(|(key, _)| key == expression) {
+                return Ok(bound.clone());
+            }
+        }
+        // Detection must not sample dynamic RHS callbacks. Binding and optimization can
+        // invoke user code, so neither may run under the cache mutex.
+        let dynamic = expression.contains::<vortex_functions::dynamic::DynamicComparison>()?
+            || expression.contains::<vortex_functions::dynamic_expression::DynamicExpression>()?;
+        let bound = expression.bind(self.reader.dtype())?.optimize_recursive()?;
+        if dynamic {
+            return Ok(bound);
+        }
+        let mut bindings = self.bindings.lock();
+        if let Some((_, winner)) = bindings.iter().find(|(key, _)| key == expression) {
+            return Ok(winner.clone());
+        }
+        // Bound retention for ad-hoc predicates. Schema and function identities belong to this
+        // reader/session; a new file/bind creates an empty cache. Errors are never cached.
+        if bindings.len() == 32 {
+            bindings.remove(0);
+        }
+        bindings.push((expression.clone(), bound.clone()));
+        Ok(bound)
     }
 
     /// Sets the maximum number of rows per Scan API split.
@@ -221,13 +263,11 @@ impl DataSource for LayoutReaderDataSource {
             None => 0..total_rows,
         };
 
-        let projection = scan_request
-            .projection
-            .bind(self.reader.dtype())?
-            .optimize_recursive()?;
+        let projection = self.bind(&scan_request.projection)?;
         let filter = scan_request
             .filter
-            .map(|expr| expr.bind(self.reader.dtype())?.optimize_recursive())
+            .as_ref()
+            .map(|expr| self.bind(expr))
             .transpose()?;
         let dtype = projection.dtype().clone();
 
@@ -297,6 +337,7 @@ impl DataSource for LayoutReaderDataSource {
             .flatten();
 
         Ok(Box::new(LayoutReaderScan {
+            scope: Arc::default(),
             reader: Arc::clone(&self.reader),
             session: self.session.clone(),
             dtype,
@@ -309,6 +350,7 @@ impl DataSource for LayoutReaderDataSource {
             split_concurrency: scan_request.split_concurrency,
             metrics: self.metrics.clone(),
             cursor,
+            output_batching_policy: scan_request.output_batching_policy,
         }))
     }
 
@@ -318,6 +360,7 @@ impl DataSource for LayoutReaderDataSource {
 }
 
 struct LayoutReaderScan {
+    scope: Arc<ScanScope>,
     reader: LayoutReaderRef,
     session: VortexSession,
     dtype: DType,
@@ -332,6 +375,7 @@ struct LayoutReaderScan {
     row_limit: Option<RowLimit>,
     ordered: bool,
     split_concurrency: Option<NonZeroUsize>,
+    output_batching_policy: OutputBatchingPolicy,
     selection: Selection,
     metrics: Option<ScanMetrics>,
     cursor: PartitionCursor,
@@ -386,6 +430,7 @@ impl Stream for LayoutReaderScan {
         }
 
         let split = Box::new(LayoutReaderSplit {
+            scope: Arc::clone(&this.scope),
             reader: Arc::clone(&this.reader),
             session: this.session.clone(),
             projection: this.projection.clone(),
@@ -394,6 +439,7 @@ impl Stream for LayoutReaderScan {
             row_limit: this.row_limit.clone(),
             ordered: this.ordered,
             split_concurrency: this.split_concurrency,
+            output_batching_policy: this.output_batching_policy,
             row_range,
             selection: this.selection.clone(),
             metrics: this.metrics.clone(),
@@ -423,6 +469,7 @@ impl Stream for LayoutReaderScan {
 }
 
 struct LayoutReaderSplit {
+    scope: Arc<ScanScope>,
     reader: LayoutReaderRef,
     session: VortexSession,
     projection: BoundExpression,
@@ -433,6 +480,7 @@ struct LayoutReaderSplit {
     row_limit: Option<RowLimit>,
     ordered: bool,
     split_concurrency: Option<NonZeroUsize>,
+    output_batching_policy: OutputBatchingPolicy,
     row_range: Range<u64>,
     selection: Selection,
     metrics: Option<ScanMetrics>,
@@ -465,6 +513,7 @@ impl Partition for LayoutReaderSplit {
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
         let builder = ScanBuilder::new(self.session, self.reader)
+            .with_scope(self.scope)
             .with_row_range(self.row_range)
             .with_selection(self.selection)
             .with_projection(self.projection)
@@ -472,19 +521,16 @@ impl Partition for LayoutReaderSplit {
             .with_some_scan_metrics(self.metrics)
             .with_ordered(self.ordered)
             .with_some_max_splits_in_flight(self.split_concurrency);
-        let builder = match self.row_limit {
+        let mut builder = match self.row_limit {
             Some(row_limit) => builder.with_shared_limit(row_limit),
             None => builder.with_some_limit(self.limit),
         };
 
-        let dtype = builder.dtype()?;
-        // Use into_stream() which creates a LazyScanStream that spawns individual I/O
-        // tasks onto the runtime, enabling parallel execution across executor threads.
-        let stream = builder.into_stream()?.boxed();
+        if self.output_batching_policy == OutputBatchingPolicy::NaturalBoundaries {
+            builder = builder.with_split_by(SplitBy::Layout);
+        }
 
-        Ok(ArrayStreamExt::boxed(ArrayStreamAdapter::new(
-            dtype, stream,
-        )))
+        Ok(ArrayStreamExt::boxed(builder.into_array_stream()?))
     }
 }
 
@@ -1061,6 +1107,57 @@ mod tests {
             assert_eq!(rows, 2);
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use std::sync::Arc;
+
+    use vortex_error::VortexResult;
+    use vortex_expr::root;
+    use vortex_scan::DataSource;
+    use vortex_scan::ScanRequest;
+
+    use super::LayoutReaderDataSource;
+    use crate::layouts::flat::FlatLayout;
+    use crate::scan::test::new_session;
+    use crate::segments::SegmentId;
+    use crate::segments::TestSegments;
+
+    #[tokio::test]
+    async fn prepared_scans_controls_binding_cache() -> VortexResult<()> {
+        for enabled in [true, false] {
+            let session = new_session().with_some(crate::ScanPreparationOptions { enabled });
+            let layout = FlatLayout::new(
+                4,
+                vortex_array::dtype::DType::Primitive(
+                    vortex_array::dtype::PType::I32,
+                    vortex_array::dtype::Nullability::NonNullable,
+                ),
+                SegmentId::from(0),
+                vortex_session::registry::ReadContext::new(Vec::new()),
+            );
+            let reader = layout.new_reader(
+                "preparation".into(),
+                Arc::new(TestSegments::default()),
+                &session,
+                &Default::default(),
+            )?;
+            let source = LayoutReaderDataSource::new(reader, session);
+            for _ in 0..2 {
+                drop(
+                    source
+                        .scan(ScanRequest {
+                            projection: root(),
+                            ..Default::default()
+                        })
+                        .await?,
+                );
+            }
+            assert_eq!(source.bindings.lock().len(), usize::from(enabled));
+        }
         Ok(())
     }
 }

@@ -68,6 +68,10 @@ impl std::fmt::Display for FlatData {
 pub type FlatLayout = Layout<Flat>;
 
 impl VTable for Flat {
+    fn supports_segment_hints(&self) -> bool {
+        true
+    }
+
     type LayoutData = FlatData;
 
     fn id(&self) -> LayoutId {

@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
-#include "vortex/error.hpp"
+#include <nanoarrow/nanoarrow.hpp>
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <vortex/array.hpp>
+#include <vortex/expression.hpp>
+#include <vortex/session.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <string_view>
-#include <algorithm>
 #include <bit>
+#include <utility>
+
+#include <vortex/error.hpp>
 #include <vortex/scalar.hpp>
 
 using namespace vortex;
@@ -14,6 +22,20 @@ namespace {
 using enum vortex::PType;
 using scalar::decimal;
 using scalar::of;
+
+TEST_CASE("List rejects decimal scale mismatch", "[scalar]") {
+    const std::array elements = {scalar::decimal<int32_t>(123, 5, 2)};
+    REQUIRE_THROWS_AS(scalar::list(dtype::decimal(5, 1), elements), VortexException);
+    REQUIRE_NOTHROW(scalar::list(dtype::decimal(5, 2), elements));
+}
+
+TEST_CASE("List rejects moved-from element dtype", "[scalar]") {
+    const std::array elements = {scalar::of<int32_t>(123)};
+    DataType moved_from_dtype = dtype::int32();
+    const DataType element_dtype = std::move(moved_from_dtype);
+    REQUIRE_THROWS_AS(scalar::list(moved_from_dtype, elements), VortexException);
+    REQUIRE_NOTHROW(scalar::list(element_dtype, elements));
+}
 
 TEST_CASE("Boolean scalar", "[scalar]") {
     Scalar s = scalar::of(true);
@@ -163,3 +185,81 @@ TEST_CASE("Copy scalar", "[scalar]") {
     REQUIRE(c.get<int64_t>() == 42);
 }
 } // namespace
+
+TEST_CASE("128-bit decimal scalars preserve high bits and sign", "[scalar]") {
+    Session session;
+    std::array<uint8_t, 16> positive {};
+    positive[8] = 1; // 2^64.
+    const auto wide = scalar::decimal(positive, 38, 2, true);
+    CHECK(wide.dtype().decimal_precision() == 38);
+    CHECK(wide.dtype().decimal_scale() == 2);
+    CHECK(wide.dtype().nullable());
+    const std::array<int32_t, 1> input {0};
+    const auto array = Array::primitive<int32_t>(input).apply(expr::lit(wide));
+    const auto max_i64 = scalar::decimal(std::numeric_limits<int64_t>::max(), 38, 2);
+    CHECK(array.apply(expr::gt(expr::root(), expr::lit(max_i64))).scalar_at(session, 0).get<bool>());
+    positive[8] = 2;
+    const auto larger = scalar::decimal(positive, 38, 2);
+    CHECK(array.apply(expr::lt(expr::root(), expr::lit(larger))).scalar_at(session, 0).get<bool>());
+    CHECK(array.apply(expr::eq(expr::root(), expr::lit(wide))).scalar_at(session, 0).get<bool>());
+    std::array<uint8_t, 16> negative {};
+    std::fill(negative.begin() + 8, negative.end(), 0xff); // -2^64.
+    const auto low = scalar::decimal(negative, 38, 2);
+    CHECK(array.apply(expr::gt(expr::lit(low), expr::lit(max_i64))).scalar_at(session, 0).get<bool>() ==
+          false);
+    const auto min_i64 = scalar::decimal(std::numeric_limits<int64_t>::min(), 38, 2);
+    CHECK(array.apply(expr::lt(expr::lit(low), expr::lit(min_i64))).scalar_at(session, 0).get<bool>());
+    negative.fill(0xff);
+    negative[0] = 0xfe;
+    CHECK(scalar::decimal(negative, 38, 0).get_decimal<int64_t>() == -2);
+    REQUIRE_THROWS_AS(scalar::decimal(positive, 0, 0), VortexException);
+    REQUIRE_THROWS_AS(scalar::decimal(positive, 3, 0), VortexException);
+}
+
+TEST_CASE("Extension scalars copy date and timestamp storage", "[scalar]") {
+    Session session;
+    for (const auto *format : {"tdD", "tss:", "tsm:", "tsu:", "tsn:UTC"}) {
+        nanoarrow::UniqueSchema schema;
+        REQUIRE(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_STRUCT) == NANOARROW_OK);
+        REQUIRE(ArrowSchemaAllocateChildren(schema.get(), 1) == NANOARROW_OK);
+        ArrowSchemaInit(schema->children[0]);
+        REQUIRE(ArrowSchemaSetFormat(schema->children[0], format) == NANOARROW_OK);
+        REQUIRE(ArrowSchemaSetName(schema->children[0], "value") == NANOARROW_OK);
+        schema->children[0]->flags = ARROW_FLAG_NULLABLE;
+        const auto dtype = DataType::from_arrow(session, schema.get()).fields().front().dtype;
+        const auto value = [&] {
+            const auto storage =
+                std::string_view(format) == "tdD" ? scalar::of<int32_t>(-123) : scalar::of<int64_t>(-123);
+            return scalar::extension(dtype, storage);
+        }();
+        CHECK_FALSE(value.is_null());
+        auto exported = dtype::struct_({{"value", value.dtype()}}).to_arrow(session);
+        CHECK(std::string_view(exported.children[0]->format) == format);
+        exported.release(&exported);
+        const auto before = scalar::extension(dtype,
+                                              std::string_view(format) == "tdD" ? scalar::of<int32_t>(-124)
+                                                                                : scalar::of<int64_t>(-124));
+        const std::array<int32_t, 1> input {0};
+        const auto comparison =
+            Array::primitive<int32_t>(input).apply(expr::gt(expr::lit(value), expr::lit(before)));
+        CHECK(comparison.scalar_at(session, 0).get<bool>());
+        const auto storage_null =
+            scalar::null(std::string_view(format) == "tdD" ? dtype::int32() : dtype::int64());
+        CHECK(scalar::extension(dtype, storage_null).is_null());
+        schema = nanoarrow::UniqueSchema();
+        REQUIRE(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_STRUCT) == NANOARROW_OK);
+        REQUIRE(ArrowSchemaAllocateChildren(schema.get(), 1) == NANOARROW_OK);
+        REQUIRE(ArrowSchemaInitFromType(schema->children[0], NANOARROW_TYPE_DATE32) == NANOARROW_OK);
+        schema->children[0]->flags = 0;
+        const auto nonnullable = DataType::from_arrow(session, schema.get()).fields().front().dtype;
+        REQUIRE_THROWS_AS(scalar::extension(nonnullable, scalar::null(dtype::int32())), VortexException);
+        REQUIRE_THROWS_AS(scalar::extension(dtype, scalar::of(true)), VortexException);
+        auto moved_storage = scalar::of<int32_t>(0);
+        const auto owner = std::move(moved_storage);
+        REQUIRE_THROWS_AS(scalar::extension(dtype, moved_storage), VortexException);
+        auto moved_dtype = dtype;
+        const auto dtype_owner = std::move(moved_dtype);
+        REQUIRE_THROWS_AS(scalar::extension(moved_dtype, owner), VortexException);
+    }
+    REQUIRE_THROWS_AS(scalar::extension(dtype::int32(), scalar::of<int32_t>(1)), VortexException);
+}

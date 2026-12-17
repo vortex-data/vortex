@@ -50,6 +50,10 @@ pub use Struct as StructLayoutEncoding;
 pub type StructLayout = Layout<Struct>;
 
 impl VTable for Struct {
+    fn supports_segment_hints(&self) -> bool {
+        true
+    }
+
     type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {

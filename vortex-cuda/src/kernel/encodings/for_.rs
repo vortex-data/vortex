@@ -166,6 +166,11 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use rstest::rstest;
     use vortex::array::IntoArray;
@@ -174,6 +179,7 @@ mod tests {
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
     use vortex::dtype::NativePType;
+    use vortex::dtype::PType;
     use vortex::encodings::fastlanes::BitPacked;
     use vortex::encodings::fastlanes::BitPackedArrayExt;
     use vortex::encodings::fastlanes::FoR;
@@ -188,6 +194,118 @@ mod tests {
     use crate::session::CudaSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    struct DecodeGate(AtomicBool);
+
+    unsafe extern "C" fn wait_decode_gate(opaque: *mut std::ffi::c_void) {
+        // SAFETY: this callback consumes the single Arc transferred at installation.
+        let gate = unsafe { Arc::from_raw(opaque.cast::<DecodeGate>()) };
+        while !gate.0.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+    }
+
+    #[crate::test]
+    async fn device_read_slice_decode_survives_cross_stream_drop_and_allocator_churn()
+    -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let producer = crate::stream::VortexCudaStream::new(
+            ctx.stream()
+                .context()
+                .new_stream()
+                .map_err(|e| vortex_err!("producer stream: {e}"))?,
+            None,
+        );
+        let keepalive: Arc<dyn Send + Sync> = Arc::new(());
+        // SAFETY: the callback initializes exactly the allocation's 1024 bytes,
+        // uses only its supplied producer stream, and checks its completion.
+        let mut handles = unsafe {
+            producer.read_device_buffers(vec![(1024, keepalive)], |pointers| {
+                let submitted = vortex_cuda_driver::memory::memset_d8_async(
+                    pointers[0],
+                    7,
+                    1024,
+                    producer.cu_stream(),
+                )
+                .map_err(|e| vortex_err!("initialize serialized bytes: {e}"));
+                let drained = producer
+                    .synchronize()
+                    .map_err(|e| vortex_err!("upload drain: {e}"));
+                // Drain unconditionally, then report a submission failure first.
+                match submitted {
+                    Err(error) => Err(error),
+                    Ok(()) => drained,
+                }
+            })
+        }?;
+        let original = handles
+            .pop()
+            .ok_or_else(|| vortex_err!("missing device allocation"))?;
+        let slice = original.slice(16..1008);
+        let alias = slice.clone(); // Force the decoder's out-of-place path.
+        let encoded = PrimitiveArray::from_buffer_handle(slice, PType::U8, NonNullable);
+        let array = FoR::try_new(encoded.into_array(), 10u8.into())?;
+        drop(original);
+        drop(handles);
+        // Load code before gating so first-use module initialization cannot hide
+        // a synchronization in the lifetime exercise.
+        ctx.load_function_with_suffixes("for", &["in", "out", "u8"])?;
+        let gate = Arc::new(DecodeGate(AtomicBool::new(false)));
+        let (release, wait) = mpsc::channel();
+        let signal = Arc::clone(&gate);
+        let releaser = thread::spawn(move || {
+            // Also release after a failed assertion/error, so the subprocess can unwind.
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            signal.0.store(true, Ordering::Release);
+        });
+        let opaque = Arc::into_raw(Arc::clone(&gate)).cast_mut().cast();
+        // SAFETY: the callback owns the transferred Arc, never calls CUDA, and
+        // an independent host thread releases it on success or test failure.
+        let installed = unsafe {
+            vortex_cuda_driver::stream::launch_host_function(
+                ctx.stream().cu_stream(),
+                wait_decode_gate,
+                opaque,
+            )
+        };
+        if let Err(error) = installed {
+            // SAFETY: installation failed, so no callback will consume this Arc.
+            drop(unsafe { Arc::from_raw(opaque.cast::<DecodeGate>()) });
+            return Err(vortex_err!("decode gate: {error}"));
+        }
+        let decoded = FoRExecutor.execute(array.into_array(), &mut ctx).await?;
+        drop(alias);
+        // The encoded input now has no external handles. Same-sized allocations
+        // written on the producer stream must wait for the gated decoder before
+        // reusing its input. Enqueue churn without waiting for that dependency.
+        let mut churn = Vec::new();
+        for _ in 0..32 {
+            let mut buffer = producer.device_alloc::<u8>(1024)?;
+            producer
+                .memset_zeros(&mut buffer)
+                .map_err(|e| vortex_err!("churn memset: {e}"))?;
+            churn.push(buffer);
+        }
+        assert!(!gate.0.load(Ordering::Acquire));
+        release
+            .send(())
+            .map_err(|e| vortex_err!("release decoder: {e}"))?;
+        releaser
+            .join()
+            .map_err(|_| vortex_err!("gate releaser panicked"))?;
+        producer
+            .synchronize()
+            .map_err(|e| vortex_err!("churn drain: {e}"))?;
+        let actual = decoded.into_host(ctx.execution_ctx()).await?.into_array();
+        let expected = PrimitiveArray::new(Buffer::from(vec![17u8; 992]), NonNullable).into_array();
+        assert_arrays_eq!(
+            actual,
+            expected,
+            &mut VortexSession::empty().create_execution_ctx()
+        );
+        drop(churn);
+        Ok(())
+    }
 
     fn make_for_array<T: NativePType + Into<Scalar>>(input_data: Vec<T>, reference: T) -> FoRArray {
         FoR::try_new(

@@ -104,6 +104,14 @@ public:
     Partition(Partition &&) noexcept = default;
     Partition &operator=(Partition &&) noexcept = default;
 
+    /**
+     * Escape hatch for consuming C entry points: transfer ownership and leave this Partition empty.
+     * Keep the session alive during the call, and do not use the released Partition again.
+     */
+    vx_partition *release() && noexcept {
+        return handle_.release();
+    }
+
     // Estimated row count. Throws if called after next().
     Estimate row_count() const;
 
@@ -155,6 +163,9 @@ struct Selection {
     std::vector<uint64_t> indices;
 };
 
+/** Request-scoped output boundaries; sparse selections may use their own batching. */
+enum class OutputBatchingPolicy : uint32_t { Default = 0, NaturalBoundaries = 1 };
+
 /**
  * Scan configuration. Fields are append-only and must be set via designated
  * initializers.
@@ -183,6 +194,8 @@ struct ScanOptions {
     uint64_t limit = 0;
     // If true, return rows in storage order.
     bool ordered = false;
+    // Natural boundaries do not expand row ranges or change selection semantics.
+    OutputBatchingPolicy output_batching_policy = OutputBatchingPolicy::Default;
 };
 
 /**

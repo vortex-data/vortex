@@ -148,12 +148,28 @@ impl LaunchArgs<'_> {
         &mut self,
         config: LaunchConfig,
     ) -> Result<Option<(CudaEvent, CudaEvent)>, DriverError> {
+        // SAFETY: The callback does not affect the caller's kernel argument guarantees.
+        unsafe { self.launch_after_wait(config, || {}) }
+    }
+
+    /// Runs `before_launch` on the host after enqueuing argument dependencies and immediately
+    /// before submitting the kernel, so timing events can exclude dependency waits.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy the kernel argument requirements of [`Self::launch`].
+    pub unsafe fn launch_after_wait(
+        &mut self,
+        config: LaunchConfig,
+        before_launch: impl FnOnce(),
+    ) -> Result<Option<(CudaEvent, CudaEvent)>, DriverError> {
         self.stream.bind()?;
         for access in &self.accesses {
             access
                 .access
                 .before(access.owner, self.stream, access.kind)?;
         }
+        before_launch();
         let start = self
             .timing
             .map(|flags| self.stream.record_event(Some(flags)))

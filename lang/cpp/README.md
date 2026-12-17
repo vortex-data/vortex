@@ -53,6 +53,7 @@ options. Defaults below are for standalone builds.
 | `VORTEX_SANITIZE_RUST_STD`  | `OFF`    | Also instrument Rust's standard library.                    |
 | `VORTEX_DEBUG_INFO`         | `2`      | C/C++ and Rust debug info: `0` none, `1` limited, `2` full. |
 | `VORTEX_ENABLE_CUDA`        | `OFF`    | Linux-only [CUDA build](#cuda).                             |
+| `VORTEX_BUILD_CUDF`         | `OFF`    | [cuDF integration](#cudf), requires CUDA.                    |
 
 Tests and examples use the selected Vortex linkage and Nanoarrow's corresponding
 `nanoarrow::nanoarrow` target. Catch2 also follows `BUILD_SHARED_LIBS`; header-only
@@ -148,7 +149,7 @@ Set the nightly explicitly when reusing a stable build tree. To instrument Rust'
 install `rust-src` for that nightly and add `-DVORTEX_SANITIZE_RUST_STD=ON` alongside a Rust sanitizer.
 
 Flags instrument Vortex, targets linking it, and Cargo's native library dependencies—not Cargo's
-build tools or FetchContent dependencies. CUDA device code, the CUB helper, and nvCOMP are excluded.
+build tools or FetchContent dependencies. CUDA device code and nvCOMP are excluded.
 
 ### Coverage
 
@@ -168,7 +169,7 @@ Coverage instrumentation stays off Cargo's build tools.
 Requires Linux, a CUDA toolkit (`CUDAToolkit_ROOT` if needed), and libclang.
 The build downloads the pinned CUDA 12 nvCOMP SDK if uncached.
 
-`CMAKE_CUDA_ARCHITECTURES` controls both Vortex kernels and CUB. For example:
+`CMAKE_CUDA_ARCHITECTURES` selects the architectures for Vortex kernels. For example:
 
 ```sh
 cmake -S lang/cpp -B build/cpp-cuda -DVORTEX_ENABLE_CUDA=ON \
@@ -195,8 +196,90 @@ This does not retarget the prebuilt nvCOMP SDK.
 
 - Kernel sources are generated in the checkout. Compiled kernels live in Cargo's build directory
   and are embedded in the archive as fat binaries.
-- CMake does not stage CUDA dependency libraries. `libvortex_cub.so` must remain at its Cargo build path
-  or beside the executable. `libnvcomp.so` is loaded from its original Cargo build path.
+- CMake does not stage `libnvcomp.so`; it is loaded from its original Cargo build path.
 - CUDA operations require a compatible NVIDIA driver and an accessible GPU.
 
-End-to-end cuDF integration, GCC 14, Conda compiler wrappers, and glibc 2.28 remain unvalidated.
+GPU execution requires testing on a GPU host. A build on a host without a GPU only verifies
+compilation and linking. GCC 14 and glibc 2.28 remain unvalidated.
+
+## cuDF
+
+`VORTEX_BUILD_CUDF=ON` requires `VORTEX_ENABLE_CUDA=ON` and a cuDF CMake package.
+The API uses cuDF’s stream type and RMM resource references. Set `CMAKE_PREFIX_PATH` to the cuDF
+installation or Conda environment and use its C/C++ compilers and CUDA toolkit.
+
+```sh
+cmake -S lang/cpp -B build/cudf -DCMAKE_BUILD_TYPE=Release \
+    -DVORTEX_ENABLE_CUDA=ON -DVORTEX_BUILD_CUDF=ON -DVORTEX_BUILD_TESTS=ON \
+    -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" -DCUDAToolkit_ROOT="$CONDA_PREFIX" \
+    -DCMAKE_C_COMPILER="$CONDA_PREFIX/bin/gcc" \
+    -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/g++" \
+    -DCMAKE_CUDA_COMPILER="$CONDA_PREFIX/bin/nvcc" \
+    -DCMAKE_CUDA_HOST_COMPILER="$CONDA_PREFIX/bin/g++" \
+    -DCMAKE_CUDA_ARCHITECTURES=89-real
+cmake --build build/cudf --parallel 2
+ctest --test-dir build/cudf -LE gpu --output-on-failure
+ctest --test-dir build/cudf -L gpu --output-on-failure
+```
+
+The `cpu` CTest label selects only the cuDF tests that run without a GPU.
+Use `-LE gpu` to include both those tests and the core C/C++ tests.
+
+Choose an architecture matching your GPU. GPU tests are labelled `gpu`. Fixtures supported
+by the C++ writer are written at test runtime; the checked-in fixtures have generators in
+[`vortex-ffi/examples`](../../vortex-ffi/examples). Configuration and compilation do not
+generate Vortex files.
+
+For Compute Sanitizer memcheck, use the Catch2 filter `"[gpu]~[ordering-failure]~[sanitizer-unsafe]"`.
+The `ordering-failure` test deliberately triggers CUDA API errors to test owner retention;
+the `sanitizer-unsafe` test uses host callbacks that can deadlock under memcheck.
+Both still run in the normal GPU CTest suite. Run one sanitizer process per test because
+host callbacks can serialize across tests in one process. Set `VORTEX_CUDF_TEST_TIMEOUT_SCALE=20`
+to extend the tests' bounded waits for sanitizer runs.
+
+Link the `Vortex::cudf` alias, which follows `BUILD_SHARED_LIBS`.
+`Vortex::cudf_static` and `Vortex::cudf_shared` select linkage explicitly. These targets use
+the same CUDA-enabled Rust FFI as `Vortex::cpp`; do not also link a separate CPU FFI library.
+When the option is OFF, CMake does not find cuDF or build these targets.
+GPU validation so far covers Release with static linkage; Debug and shared linkage remain
+unvalidated on a GPU.
+
+```cpp
+#include <vortex/cudf.hpp>
+#include <rmm/cuda_stream.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
+
+auto session = vortex::cudf::make_session(); // reusable session, currently device 0
+rmm::cuda_stream stream;
+rmm::mr::cuda_async_memory_resource mr;
+auto batches = vortex::cudf::scan_partition(
+    session,
+    {.path = "lineitem.vortex",
+     .row_range = {{0, 10000}},
+     .projection = {"l_orderkey", "l_extendedprice"},
+     .filter = vortex::expr::gt(vortex::expr::col("l_orderkey"), vortex::expr::lit<int64_t>(100))},
+    stream.view(), mr);
+for (auto &batch : batches) {
+    auto view = batch.view(); // queue work with this view on stream
+    auto table = batch.to_table(stream.view(), mr); // optional independent copy
+}
+```
+
+Literal types must match the column dtype; this example assumes `l_orderkey` is int64.
+
+The scan, error, footer-cache, stream, and batch lifetime contracts are documented in
+[`cudf.hpp`](cudf/include/vortex/cudf.hpp). Use `supported(session, dtype)` to reuse a
+session's Arrow conversion registry when checking cuDF admission. The shared CPU
+projection check `vortex::readable(dtype)` is declared in
+[`dtype.hpp`](include/vortex/dtype.hpp), and `vortex::local_file_path(path)` in
+[`data_source.hpp`](include/vortex/data_source.hpp) resolves one local file before opening it.
+
+A consumer with an owner-plus-view constructor can retain a batch without copying:
+
+```cpp
+if (!batches.empty()) {
+    auto owner = std::move(batches.front());
+    auto view = owner.view();
+    // Pass std::move(owner) and view to the consumer's owner-plus-view constructor.
+}
+```

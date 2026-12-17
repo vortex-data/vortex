@@ -30,6 +30,7 @@ use crate::layouts::flat::FlatLayout;
 use crate::reader::LayoutReader;
 use crate::reader::RowSplits;
 use crate::reader::SplitRange;
+use crate::segment_hints::SegmentHintCollector;
 use crate::segments::SegmentSource;
 
 /// The threshold of mask density below which we will evaluate the expression only over the
@@ -122,6 +123,22 @@ impl LayoutReader for FlatReader {
 
     fn row_count(&self) -> u64 {
         self.inner.layout.row_count()
+    }
+
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        if !field_mask.is_empty() {
+            hints.push(self.inner.layout.segment_id())?;
+        }
+        Ok(())
     }
 
     fn register_splits(

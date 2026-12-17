@@ -105,6 +105,15 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
     MaskFuture::new(row_mask.len(), async move {
         let reader = &ctx.reader;
         let filter = ctx.filter.as_ref().vortex_expect("filter exists");
+        if reader.evaluate_filter_together()
+            && (0..filter.conjuncts().len()).all(|idx| filter.dynamic_updates(idx).is_none())
+        {
+            let expr = vortex_expr::bound::and_collect(filter.conjuncts().iter().cloned())
+                .vortex_expect("filter has at least one conjunct");
+            return reader
+                .filter_evaluation(&row_range, &expr, MaskFuture::ready(row_mask))?
+                .await;
+        }
         let mut mask = row_mask;
         let mut dynamic_versions = vec![None; filter.conjuncts().len()];
 

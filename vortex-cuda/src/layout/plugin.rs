@@ -112,6 +112,10 @@ impl LayoutPlugin for CudaFlat {
         Ok(parts.into_layout(self, data))
     }
 
+    fn supports_segment_hints(&self) -> bool {
+        VTable::supports_segment_hints(self)
+    }
+
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
     }

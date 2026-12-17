@@ -10,7 +10,6 @@ use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Once;
-use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -20,6 +19,8 @@ pub use plugin::CudaFlatLayoutMetadata;
 pub use plugin::InlinedBuffer;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
+use vortex::array::Canonical;
+use vortex::array::IntoArray;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
@@ -51,6 +52,7 @@ use vortex::expr::BoundExpression;
 use vortex::file::WriteStrategyBuilder;
 use vortex::flatbuffers::FlatBuffer;
 use vortex::flatbuffers::array as fba;
+use vortex::layout::ArrayFuture;
 use vortex::layout::Layout;
 use vortex::layout::LayoutChildType;
 use vortex::layout::LayoutId;
@@ -65,7 +67,7 @@ use vortex::layout::RowSplits;
 use vortex::layout::SplitRange;
 use vortex::layout::VTable;
 use vortex::layout::layout_children;
-use vortex::layout::layouts::SharedArrayFuture;
+use vortex::layout::segment_hints::SegmentHintCollector;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::segments::SegmentSinkRef;
 use vortex::layout::segments::SegmentSource;
@@ -133,6 +135,9 @@ impl CudaFlatData {
 }
 
 impl VTable for CudaFlat {
+    fn supports_segment_hints(&self) -> bool {
+        true
+    }
     type LayoutData = CudaFlatData;
 
     fn id(&self) -> LayoutId {
@@ -160,7 +165,6 @@ impl VTable for CudaFlat {
             name,
             segment_source,
             session: session.clone(),
-            array: Default::default(),
         }))
     }
 }
@@ -173,39 +177,37 @@ pub struct CudaFlatReader {
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
     session: VortexSession,
-    array: OnceLock<SharedArrayFuture>,
 }
 
 impl CudaFlatReader {
-    fn array_future(&self) -> SharedArrayFuture {
-        self.array
-            .get_or_init(|| {
-                let row_count = usize::try_from(self.layout.row_count())
-                    .vortex_expect("row count must fit in usize");
+    fn array_future(&self) -> ArrayFuture {
+        if let Some(array) = self
+            .segment_source
+            .request_array(self.layout.segment_id, &self.layout.array_tree)
+        {
+            return array;
+        }
+        let row_count =
+            usize::try_from(self.layout.row_count()).vortex_expect("row count must fit in usize");
 
-                let segment_fut = self.segment_source.request(self.layout.segment_id);
+        let segment_fut = self.segment_source.request(self.layout.segment_id);
 
-                let ctx = self.layout.ctx.clone();
-                let session = self.session.clone();
-                let dtype = self.layout.dtype().clone();
-                let array_tree = self.layout.array_tree.clone();
-                let host_buffers = Arc::clone(&self.layout.host_buffers);
+        let ctx = self.layout.ctx.clone();
+        let session = self.session.clone();
+        let dtype = self.layout.dtype().clone();
+        let array_tree = self.layout.array_tree.clone();
+        let host_buffers = Arc::clone(&self.layout.host_buffers);
 
-                async move {
-                    let segment = segment_fut.await?;
-                    let parts = SerializedArray::from_flatbuffer_and_segment_with_overrides(
-                        array_tree,
-                        segment,
-                        &host_buffers,
-                    )?;
-                    parts
-                        .decode(&dtype, row_count, &ctx, &session)
-                        .map_err(Arc::new)
-                }
-                .boxed()
-                .shared()
-            })
-            .clone()
+        async move {
+            let segment = segment_fut.await?;
+            let parts = SerializedArray::from_flatbuffer_and_segment_with_overrides(
+                array_tree,
+                segment,
+                &host_buffers,
+            )?;
+            parts.decode(&dtype, row_count, &ctx, &session)
+        }
+        .boxed()
     }
 }
 
@@ -220,6 +222,22 @@ impl LayoutReader for CudaFlatReader {
 
     fn row_count(&self) -> u64 {
         self.layout.row_count()
+    }
+
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        if !field_mask.is_empty() {
+            hints.push(self.layout.segment_id())?;
+        }
+        Ok(())
     }
 
     fn register_splits(
@@ -252,17 +270,35 @@ impl LayoutReader for CudaFlatReader {
             .vortex_expect("Row range begin must fit within CudaFlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within CudaFlatLayout size");
+        if mask.peek().is_some_and(Mask::all_false) {
+            return Ok(mask);
+        }
         let name = Arc::clone(&self.name);
         let array = self.array_future();
         let expr = expr.clone();
         let session = self.session.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
-            let mut array = array.clone().await?;
             let mask = mask.await?;
+            if mask.all_false() {
+                return Ok(mask);
+            }
+            let mut array = array.await?;
 
             if row_range.start > 0 || row_range.end < array.len() {
                 array = array.slice(row_range.clone())?;
+            }
+
+            // Host-backed scans can evaluate the predicate before upload.
+            if !array.is_host()
+                && session
+                    .get_opt::<crate::CudaSession>()
+                    .is_some_and(|cuda| cuda.integration_options().encoded_filters)
+            {
+                let mut cuda = crate::CudaSession::create_execution_ctx(&session)?
+                    .with_require_gpu_decode(true);
+                let predicate = array.apply_bound(&expr)?;
+                return crate::encoded_filter::evaluate_mask(predicate, mask, &mut cuda).await;
             }
 
             let mask_density = mask.density();
@@ -301,22 +337,43 @@ impl LayoutReader for CudaFlatReader {
             .vortex_expect("Row range begin must fit within CudaFlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within CudaFlatLayout size");
+        if mask.peek().is_some_and(Mask::all_false) {
+            let dtype = expr.dtype().clone();
+            return Ok(
+                async move { Canonical::try_empty(&dtype).map(IntoArray::into_array) }.boxed(),
+            );
+        }
         let name = Arc::clone(&self.name);
         let array = self.array_future();
         let expr = expr.clone();
+        let session = self.session.clone();
 
         Ok(async move {
             tracing::debug!("CudaFlat array evaluation {} - {}", name, expr);
 
-            let mut array = array.clone().await?;
             let mask = mask.await?;
+            if mask.all_false() {
+                return Canonical::try_empty(expr.dtype()).map(IntoArray::into_array);
+            }
+            let mut array = array.await?;
 
             if row_range.start > 0 || row_range.end < array.len() {
                 array = array.slice(row_range.clone())?;
             }
 
             if !mask.all_true() {
-                array = array.filter(mask)?;
+                if !array.is_host()
+                    && session
+                        .get_opt::<crate::CudaSession>()
+                        .is_some_and(|cuda| cuda.integration_options().encoded_filters)
+                {
+                    let mut ctx = crate::CudaSession::create_execution_ctx(&session)?
+                        .with_require_gpu_decode(true);
+                    array = crate::encoded_filter::select(array, mask, &mut ctx).await?;
+                    ctx.validate_checked_output().await?;
+                } else {
+                    array = array.filter(mask)?;
+                }
             }
 
             array = array.apply_bound(&expr)?;
@@ -531,6 +588,48 @@ fn serialized_payloads<'a>(tree: fba::Array<'_>, chunks: &'a [ByteBuffer]) -> Ve
             payload
         })
         .collect()
+}
+
+/// Compression is a write-time fixture choice, independent of runtime integration options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CudaCompressionProfile {
+    /// Existing CUDA-compatible cascading compression.
+    #[default]
+    Cuda,
+    /// Recursively canonical leaves, including validity and zone-map arrays.
+    None,
+}
+
+/// Select a write-time compression profile without changing row blocking or CUDA-flat leaves.
+/// The Cuda profile calls the existing writer unchanged. For None, nonzero block_rows is
+/// recommended to compare fixtures with fixed physical block boundaries.
+pub fn cuda_write_strategy_with_profile(
+    session: &VortexSession,
+    block_rows: usize,
+    profile: CudaCompressionProfile,
+) -> Arc<dyn LayoutStrategy> {
+    if profile == CudaCompressionProfile::Cuda {
+        return cuda_write_strategy(session, block_rows);
+    }
+    let mut strategy = WriteStrategyBuilder::from_session(session)
+        .with_flat_strategy(Arc::new(CudaFlatLayoutStrategy::default()))
+        .with_probe_compressor(BtrBlocksCompressorBuilder::empty().build());
+    if block_rows != 0 {
+        strategy = strategy
+            .with_row_block_size(block_rows)
+            .with_data_block_target_bytes(None);
+    }
+    strategy
+        .with_compressor(
+            |array: &ArrayRef, ctx: &mut vortex::array::ExecutionCtx| -> VortexResult<ArrayRef> {
+                Ok(array
+                    .clone()
+                    .execute::<vortex::array::RecursiveCanonical>(ctx)?
+                    .0
+                    .into_array())
+            },
+        )
+        .build()
 }
 
 /// Rows per block that [`cuda_write_strategy`] writes when given zero `block_rows`.

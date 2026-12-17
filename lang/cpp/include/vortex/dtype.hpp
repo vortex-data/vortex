@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -69,9 +70,9 @@ public:
     DataType &operator=(DataType &&) noexcept = default;
 
     /**
-     * Consume an ArrowSchema and convert it into a DataType, resolving Arrow
-     * extension types through the session's conversion registry. The schema
-     * must not be used after this call.
+     * Consume an ArrowSchema describing a struct (record batch) and convert it
+     * into a non-nullable struct DataType, resolving Arrow extension types through
+     * the session's conversion registry. The schema must not be used after this call.
      */
     static DataType from_arrow(const Session &session, ArrowSchema *schema);
 
@@ -82,6 +83,7 @@ public:
      */
     ArrowSchema to_arrow(const Session &session) const;
 
+    /** Aborts for MAP, UNION, and VARIANT, which the FFI variant enum does not represent. */
     DataTypeVariant variant() const;
     bool nullable() const;
 
@@ -91,9 +93,12 @@ public:
 
     /**
      * For a Struct dtype, return its fields in order.
-     * Throws if DataType is not Struct.
+     * Throws VortexException with ErrorCode::MismatchedTypes if this is not Struct.
      */
     std::vector<StructField> fields() const;
+
+    /** Return fields in order, or nullopt for any non-struct dtype, without calling variant(). */
+    std::optional<std::vector<StructField>> struct_fields() const;
 
     // List accessors. Valid only on List and FixedSizeList dtypes
 
@@ -122,6 +127,25 @@ struct StructField {
     std::string name;
     DataType dtype;
 };
+
+/** A CPU-only dtype check with a diagnostic for unsupported types. */
+struct TypeSupport {
+    bool is_supported;
+    std::string reason;
+
+    explicit operator bool() const noexcept {
+        return is_supported;
+    }
+};
+
+/**
+ * Whether StructReader can project this dtype without the known validity loss.
+ * Declines non-root one-field structs over nullable structs, except beneath lists
+ * or fixed-size lists.
+ * This checks schema shape only; it does not validate encodings or filter semantics.
+ * Predicates on nested fields and IS [NOT] NULL on structs still need separate declines.
+ */
+TypeSupport readable(const DataType &dtype);
 
 namespace dtype {
 

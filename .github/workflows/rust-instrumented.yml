@@ -82,7 +82,6 @@ jobs:
             --exclude vortex-cuda-driver \
             --exclude vortex-cuda-ffi \
             --exclude vortex-cuda-macros \
-            --exclude vortex-cub \
             --exclude vortex-nvcomp \
             --exclude gpu-scan-cli \
             --exclude vortex-test-e2e-cuda \

@@ -44,6 +44,19 @@ Expression Expression::is_null() const {
     return expr::is_null(*this);
 }
 
+Expression Expression::is_not_null() const {
+    return expr::is_not_null(*this);
+}
+
+void Expression::validate_filter(const DataType &dtype) const {
+    vx_error *error = nullptr;
+    const auto status = vx_expression_validate_filter(handle_.get(), Access::c_ptr(dtype), &error);
+    throw_on_error(error);
+    if (status != 0) {
+        throw VortexException("Vortex filter validation failed", ErrorCode::Compute);
+    }
+}
+
 template <class T>
 static Expression select_impl(std::span<T> names, const vx_expression *expr) {
     std::vector<vx_view> raw;
@@ -51,9 +64,11 @@ static Expression select_impl(std::span<T> names, const vx_expression *expr) {
     for (const auto &name : names) {
         raw.push_back(to_view(name));
     }
-    vx_expression *out = vx_expression_select(raw.data(), raw.size(), expr);
+    vx_error *error = nullptr;
+    auto *out = vx_expression_select_checked(raw.data(), raw.size(), expr, &error);
+    throw_on_error(error);
     if (out == nullptr) {
-        throw VortexException("select: field name is not valid UTF-8");
+        throw VortexException("select: invalid field names", ErrorCode::InvalidArgument);
     }
     return Access::adopt<Expression>(out);
 }
@@ -154,8 +169,29 @@ Expression is_null(const Expression &child) {
     return Access::adopt<Expression>(vx_expression_is_null(Access::c_ptr(child)));
 }
 
+Expression is_not_null(const Expression &child) {
+    vx_error *error = nullptr;
+    vx_expression *out = vx_expression_is_not_null(Access::c_ptr(child), &error);
+    throw_on_error(error);
+    return Access::adopt<Expression>(out);
+}
+
+Expression in_list(const Expression &needle, const Expression &list) {
+    vx_error *error = nullptr;
+    vx_expression *out = vx_expression_in_list(Access::c_ptr(needle), Access::c_ptr(list), &error);
+    throw_on_error(error);
+    return Access::adopt<Expression>(out);
+}
+
 Expression list_contains(const Expression &list, const Expression &value) {
     return Access::adopt<Expression>(vx_expression_list_contains(Access::c_ptr(list), Access::c_ptr(value)));
+}
+
+Expression like(const Expression &child, const Expression &pattern) {
+    vx_error *error = nullptr;
+    vx_expression *out = vx_expression_like(Access::c_ptr(child), Access::c_ptr(pattern), &error);
+    throw_on_error(error);
+    return Access::adopt<Expression>(out);
 }
 
 } // namespace expr

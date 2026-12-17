@@ -26,6 +26,7 @@ futures = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 object_store = { workspace = true }
 paste = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["log"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { workspace = true }
@@ -34,6 +35,7 @@ vortex = { workspace = true, features = [
     "object_store_registry",
 ] }
 vortex-arrow = { workspace = true }
+vortex-onpair = { workspace = true }
 
 [dev-dependencies]
 rand = { workspace = true }

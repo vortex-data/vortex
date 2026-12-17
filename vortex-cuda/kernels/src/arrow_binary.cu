@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Converts binary views into a contiguous Arrow values buffer on the GPU.
+//
+// The kernels validate view references and emit row lengths for the scan, then gather the
+// payload bytes using the resulting offsets.
+
 #include "config.cuh"
 
 #include <limits.h>
@@ -176,7 +181,7 @@ __device__ void gather_device(const BinaryView *const __restrict views,
 
 } // namespace
 
-// Fill the CUB scan input with per-row binary lengths plus a final zero sentinel. A null validity
+// Fill the scan input with per-row binary lengths plus a final zero sentinel. A null validity
 // pointer marks an all-valid array.
 extern "C" __global__ void arrow_binary_init_scan(const BinaryView *const views,
                                                   const uint8_t *const validity,
@@ -197,3 +202,277 @@ extern "C" __global__ void arrow_binary_gather(const BinaryView *const views,
                                                uint64_t total_bytes) {
     gather_device(views, data_buffer_ptrs, offsets, output, len, total_bytes);
 }
+
+// Dictionary export keeps the codes indirection in both stages, avoiding an expanded view array.
+template <typename Code>
+__device__ void dict_binary_init(const Code *codes,
+                                 const BinaryView *views,
+                                 const uint8_t *codes_validity,
+                                 const uint8_t *values_validity,
+                                 uint32_t *validity,
+                                 const uint64_t *lens,
+                                 int32_t *scan,
+                                 uint32_t *status,
+                                 uint64_t buffer_count,
+                                 uint64_t values_len,
+                                 uint64_t len) {
+    const uint64_t begin = static_cast<uint64_t>(blockIdx.x) * blockDim.x * ELEMENTS_PER_THREAD;
+    const uint64_t stop = min(begin + blockDim.x * ELEMENTS_PER_THREAD, len + 1);
+    for (uint64_t row = begin + threadIdx.x; row < stop; row += blockDim.x) {
+        scan[row] = 0;
+        if (row == len || !is_valid(codes_validity, row)) {
+            continue;
+        }
+        const uint64_t code = static_cast<uint64_t>(codes[row]);
+        if (code >= values_len) {
+            atomicMax(status, 1u);
+            continue;
+        }
+        if (!is_valid(values_validity, code)) {
+            continue;
+        }
+        const BinaryView view = views[code];
+        if (view.size > static_cast<uint32_t>(INT32_MAX)) {
+            atomicMax(status, 2u);
+            continue;
+        }
+        if (view.size > MAX_INLINED_SIZE) {
+            const auto *ref = reinterpret_cast<const BinaryViewRef *>(&view);
+            if (ref->buffer_index >= buffer_count ||
+                static_cast<uint64_t>(ref->offset) + view.size > lens[ref->buffer_index]) {
+                atomicMax(status, 1u);
+                continue;
+            }
+        }
+        scan[row] = static_cast<int32_t>(view.size);
+        if (validity != nullptr) {
+            // The output bitmap is zeroed and padded to whole words. Empty strings remain valid.
+            atomicOr(validity + row / 32, 1u << (row % 32));
+        }
+    }
+}
+
+template <typename Code>
+__device__ void dict_binary_fixed(const Code *codes,
+                                  const uint8_t *entries,
+                                  const uint8_t *codes_validity,
+                                  uint32_t *validity,
+                                  int32_t *offsets,
+                                  uint8_t *output,
+                                  uint32_t *status,
+                                  uint64_t values_len,
+                                  uint64_t width,
+                                  uint64_t len,
+                                  uint32_t rows_per_thread) {
+    const uint64_t begin = static_cast<uint64_t>(blockIdx.x) * blockDim.x * rows_per_thread;
+    const uint64_t stop = min(begin + blockDim.x * rows_per_thread, len + 1);
+    for (uint64_t row = begin + threadIdx.x; row < stop; row += blockDim.x) {
+        // Host sizing proves every product fits i32, including the final sentinel.
+        const uint64_t start = row * width;
+        offsets[row] = static_cast<int32_t>(start);
+        if (row == len) {
+            continue;
+        }
+        bool valid = is_valid(codes_validity, row);
+        uint64_t code = 0;
+        if (valid) {
+            code = static_cast<uint64_t>(codes[row]);
+            if (code >= values_len) {
+                atomicOr(status, 1u);
+                valid = false;
+            } else {
+                valid = entries[code * (width + 1)] != 0;
+            }
+        }
+        if (valid && validity != nullptr) {
+            atomicOr(validity + row / 32, 1u << (row % 32));
+        }
+        // Null rows may own bytes in Arrow. Initialize them without reading their arbitrary
+        // code, and never dereference an invalid dictionary index, even before validation.
+        for (uint64_t byte = 0; byte < width; ++byte) {
+            output[start + byte] = valid ? entries[code * (width + 1) + 1 + byte] : 0;
+        }
+    }
+}
+
+template <typename Code>
+__device__ void dict_binary_small_init(const Code *codes,
+                                       const uint8_t *entries,
+                                       const uint8_t *codes_validity,
+                                       uint32_t *validity,
+                                       int32_t *lengths,
+                                       uint8_t *,
+                                       uint32_t *status,
+                                       uint64_t values_len,
+                                       uint64_t,
+                                       uint64_t len,
+                                       uint32_t rows_per_thread) {
+    const auto *dict_offsets = reinterpret_cast<const int32_t *>(entries);
+    const uint8_t *dict_validity = entries + (values_len + 1) * sizeof(int32_t);
+    const uint64_t begin = static_cast<uint64_t>(blockIdx.x) * blockDim.x * rows_per_thread;
+    const uint64_t stop = min(begin + blockDim.x * rows_per_thread, len + 1);
+    for (uint64_t row = begin + threadIdx.x; row < stop; row += blockDim.x) {
+        lengths[row] = 0;
+        if (row == len || !is_valid(codes_validity, row)) {
+            continue;
+        }
+        const uint64_t code = static_cast<uint64_t>(codes[row]);
+        if (code >= values_len) {
+            atomicOr(status, 1u);
+            continue;
+        }
+        if (dict_validity[code] == 0) {
+            continue;
+        }
+        lengths[row] = dict_offsets[code + 1] - dict_offsets[code];
+        if (validity != nullptr) {
+            atomicOr(validity + row / 32, 1u << (row % 32));
+        }
+    }
+}
+
+template <typename Code>
+__device__ void dict_binary_small_gather(const Code *codes,
+                                         const uint8_t *entries,
+                                         const int32_t *offsets,
+                                         uint8_t *output,
+                                         uint64_t values_len,
+                                         uint64_t len,
+                                         uint32_t rows_per_thread) {
+    const auto *dict_offsets = reinterpret_cast<const int32_t *>(entries);
+    const uint8_t *chars = entries + (values_len + 1) * sizeof(int32_t) + values_len;
+    const uint64_t begin = static_cast<uint64_t>(blockIdx.x) * blockDim.x * rows_per_thread;
+    const uint64_t stop = min(begin + blockDim.x * rows_per_thread, len);
+    for (uint64_t row = begin + threadIdx.x; row < stop; row += blockDim.x) {
+        const int32_t start = offsets[row], end = offsets[row + 1];
+        if (start == end) {
+            continue;
+        }
+        // A nonzero validated dictionary length proves this code is valid. The host bounded
+        // the dictionary offsets and the entire output capacity before submitting the scan.
+        const uint64_t code = static_cast<uint64_t>(codes[row]);
+        for (int32_t byte = 0; byte < end - start; ++byte) {
+            output[start + byte] = chars[dict_offsets[code] + byte];
+        }
+    }
+}
+
+template <typename Code>
+__device__ void dict_binary_gather(const Code *codes,
+                                   const BinaryView *views,
+                                   const uint64_t *ptrs,
+                                   const int32_t *offsets,
+                                   uint8_t *output,
+                                   uint64_t len,
+                                   uint32_t rows_per_thread) {
+    const uint64_t begin = static_cast<uint64_t>(blockIdx.x) * blockDim.x * rows_per_thread;
+    const uint64_t stop = min(begin + blockDim.x * rows_per_thread, len);
+    for (uint64_t row = begin + threadIdx.x; row < stop; row += blockDim.x) {
+        const int32_t start = offsets[row], end = offsets[row + 1];
+        if (start == end) {
+            continue; // Null/empty rows never dereference codes or values.
+        }
+        const uint8_t *input = input_ptr(views, static_cast<uint64_t>(codes[row]), ptrs);
+        for (int32_t byte = 0; byte < end - start; ++byte) {
+            output[start + byte] = input[byte];
+        }
+    }
+}
+
+#define DICT_BINARY_KERNELS(suffix, Code)                                                                    \
+    extern "C" __global__ void arrow_binary_dict_small_init_##suffix(const Code *codes,                      \
+                                                                     const uint8_t *entries,                 \
+                                                                     const uint8_t *codes_validity,          \
+                                                                     uint32_t *validity,                     \
+                                                                     int32_t *lengths,                       \
+                                                                     uint8_t *output,                        \
+                                                                     uint32_t *status,                       \
+                                                                     uint64_t values_len,                    \
+                                                                     uint64_t width,                         \
+                                                                     uint64_t len,                           \
+                                                                     uint32_t rows_per_thread) {             \
+        dict_binary_small_init(codes,                                                                        \
+                               entries,                                                                      \
+                               codes_validity,                                                               \
+                               validity,                                                                     \
+                               lengths,                                                                      \
+                               output,                                                                       \
+                               status,                                                                       \
+                               values_len,                                                                   \
+                               width,                                                                        \
+                               len,                                                                          \
+                               rows_per_thread);                                                             \
+    }                                                                                                        \
+    extern "C" __global__ void arrow_binary_dict_small_gather_##suffix(const Code *codes,                    \
+                                                                       const uint8_t *entries,               \
+                                                                       const int32_t *offsets,               \
+                                                                       uint8_t *output,                      \
+                                                                       uint64_t values_len,                  \
+                                                                       uint64_t len,                         \
+                                                                       uint32_t rows_per_thread) {           \
+        dict_binary_small_gather(codes, entries, offsets, output, values_len, len, rows_per_thread);         \
+    }                                                                                                        \
+    extern "C" __global__ void arrow_binary_dict_fixed_##suffix(const Code *codes,                           \
+                                                                const uint8_t *entries,                      \
+                                                                const uint8_t *codes_validity,               \
+                                                                uint32_t *validity,                          \
+                                                                int32_t *offsets,                            \
+                                                                uint8_t *output,                             \
+                                                                uint32_t *status,                            \
+                                                                uint64_t values_len,                         \
+                                                                uint64_t width,                              \
+                                                                uint64_t len,                                \
+                                                                uint32_t rows_per_thread) {                  \
+        dict_binary_fixed(codes,                                                                             \
+                          entries,                                                                           \
+                          codes_validity,                                                                    \
+                          validity,                                                                          \
+                          offsets,                                                                           \
+                          output,                                                                            \
+                          status,                                                                            \
+                          values_len,                                                                        \
+                          width,                                                                             \
+                          len,                                                                               \
+                          rows_per_thread);                                                                  \
+    }                                                                                                        \
+    extern "C" __global__ void arrow_binary_dict_init_##suffix(const Code *codes,                            \
+                                                               const BinaryView *views,                      \
+                                                               const uint8_t *codes_validity,                \
+                                                               const uint8_t *values_validity,               \
+                                                               uint32_t *validity,                           \
+                                                               const uint64_t *lens,                         \
+                                                               int32_t *scan,                                \
+                                                               uint32_t *status,                             \
+                                                               uint64_t buffer_count,                        \
+                                                               uint64_t values_len,                          \
+                                                               uint64_t len) {                               \
+        dict_binary_init(codes,                                                                              \
+                         views,                                                                              \
+                         codes_validity,                                                                     \
+                         values_validity,                                                                    \
+                         validity,                                                                           \
+                         lens,                                                                               \
+                         scan,                                                                               \
+                         status,                                                                             \
+                         buffer_count,                                                                       \
+                         values_len,                                                                         \
+                         len);                                                                               \
+    }                                                                                                        \
+    extern "C" __global__ void arrow_binary_dict_gather_##suffix(const Code *codes,                          \
+                                                                 const BinaryView *views,                    \
+                                                                 const uint64_t *ptrs,                       \
+                                                                 const int32_t *offsets,                     \
+                                                                 uint8_t *output,                            \
+                                                                 uint64_t len,                               \
+                                                                 uint32_t rows_per_thread) {                 \
+        dict_binary_gather(codes, views, ptrs, offsets, output, len, rows_per_thread);                       \
+    }
+
+DICT_BINARY_KERNELS(u8, uint8_t)
+DICT_BINARY_KERNELS(u16, uint16_t)
+DICT_BINARY_KERNELS(u32, uint32_t)
+DICT_BINARY_KERNELS(u64, uint64_t)
+DICT_BINARY_KERNELS(i8, int8_t)
+DICT_BINARY_KERNELS(i16, int16_t)
+DICT_BINARY_KERNELS(i32, int32_t)
+DICT_BINARY_KERNELS(i64, int64_t)

@@ -193,6 +193,7 @@ benchmarks/.out
 
 # Scratch
 *.vortex
+!vortex-ffi/test/data/*.vortex
 *.parquet
 !docs/_static/example.parquet
 

@@ -22,6 +22,7 @@ use vortex_layout::LayoutReaderRef;
 use vortex_layout::RowSplits;
 use vortex_layout::SplitRange;
 use vortex_layout::expr_cache::WeakExprCache;
+use vortex_layout::segment_hints::SegmentHintCollector;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -98,6 +99,22 @@ impl LayoutReader for FileStatsLayoutReader {
 
     fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
         self.child.split_pruning_is_statistics(expr)
+    }
+
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        hints.visit(|hints| {
+            self.child
+                .register_segment_hints(field_mask, split_range, hints)
+        })
     }
 
     fn register_splits(

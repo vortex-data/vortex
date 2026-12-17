@@ -30,6 +30,7 @@ use crate::SplitRange;
 use crate::VTable;
 use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::pruning::PruningState;
+use crate::segment_hints::SegmentHintCollector;
 use crate::segments::SegmentSource;
 
 pub struct ZonedReader {
@@ -140,6 +141,23 @@ impl LayoutReader for ZonedReader {
 
     fn row_count(&self) -> u64 {
         self.row_count
+    }
+
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        hints.visit(|hints| {
+            self.lazy_children
+                .get_for_segment_hints(0, hints)?
+                .register_segment_hints(field_mask, split_range, hints)
+        })
     }
 
     fn register_splits(
@@ -273,6 +291,7 @@ mod test {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::stats::Stat;
@@ -304,6 +323,7 @@ mod test {
     use crate::LayoutPlugin;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::SplitRange;
     use crate::children::layout_children;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::FlatLayout;
@@ -318,6 +338,8 @@ mod test {
     use crate::plan::physical::Zoned as ZonedPlanEncoding;
     use crate::scan::metrics::ScanUsage;
     use crate::scan::scan_builder::ScanBuilder;
+    use crate::segment_hints::SegmentHintCollector;
+    use crate::segment_hints::SegmentHintLimits;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -364,6 +386,47 @@ mod test {
         })
         .unwrap();
         (segments, layout)
+    }
+
+    #[test]
+    fn segment_hints_zoned_metadata_only() -> VortexResult<()> {
+        struct NoIo;
+        impl SegmentSource for NoIo {
+            fn request(&self, _: SegmentId) -> SegmentFuture {
+                panic!("hint requested segment")
+            }
+        }
+        let (_, layout) = stats_layout();
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::new(NoIo),
+            &VortexSession::empty().with::<LayoutSession>(),
+            &Default::default(),
+        )?;
+        let mut size = |_| Ok(10);
+        let mut hints = SegmentHintCollector::new(
+            SegmentHintLimits {
+                max_fields: 1,
+                max_field_depth: 1,
+                max_visits: 3,
+                max_child_slots: 100,
+                max_depth: 3,
+                max_segments: 1,
+                max_bytes: 10,
+            },
+            &mut size,
+        );
+        hints.visit(|hints| {
+            reader.register_segment_hints(&[FieldMask::All], &SplitRange::root(3..6)?, hints)
+        })?;
+        assert_eq!(
+            hints
+                .finish()
+                .map_err(|reason| vortex_error::vortex_err!("Unexpected hint refusal: {reason:?}"))?
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     #[rstest]

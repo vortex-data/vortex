@@ -26,6 +26,10 @@ header = """
 /* Link against the CUDA-enabled FFI library that provides both the base Vortex FFI and these CUDA
  * entry points. Do not pass Vortex handles between independently linked Rust FFI libraries. */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Definitions from the Arrow C Device data interface. Define USE_OWN_ARROW_DEVICE to skip them.
  * https://arrow.apache.org/docs/format/CDeviceDataInterface.html */
 #if !defined(ARROW_C_DEVICE_DATA_INTERFACE) && !defined(USE_OWN_ARROW_DEVICE)
@@ -67,11 +71,19 @@ struct ArrowDeviceArrayStream {
     void *private_data;
 };
 #endif
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
 """
 
 trailer = "// clang-format on"
 
 # These externally defined Arrow ABI types use struct tags, not typedef names.
+[export]
+# Experimental scheduler is declared in the companion header.
+exclude = ["vx_cuda_data_source_new_read_source_scheduled", "vx_cuda_data_source_new_device_read_source", "vx_cuda_data_source_new_device_read_source_async", "vx_cuda_device_read_range"]
+
 [export.rename]
 "ArrowDeviceArray" = "struct ArrowDeviceArray"
 "ArrowDeviceArrayStream" = "struct ArrowDeviceArrayStream"

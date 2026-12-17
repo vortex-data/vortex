@@ -41,6 +41,7 @@ pub mod partition;
 mod reader;
 mod reader_context;
 pub mod scan;
+pub mod segment_hints;
 pub mod segments;
 pub mod sequence;
 mod serde;

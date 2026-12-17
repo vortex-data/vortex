@@ -23,6 +23,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_decimal_value_type;
 use vortex::array::match_each_integer_ptype;
 use vortex::array::match_each_native_simd_ptype;
+use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
@@ -31,6 +32,7 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex_cuda_driver::DeviceRepr;
+use vortex_cuda_driver::LaunchConfig;
 use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
@@ -38,6 +40,108 @@ use crate::CudaDeviceBuffer;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
+use crate::executor::execute_validity_cuda;
+
+pub(crate) async fn execute_dict_validity(
+    codes: ArrayRef,
+    values: ArrayRef,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Validity> {
+    let codes_validity = codes.validity()?;
+    let values_validity = values.validity()?;
+    if matches!(values_validity, Validity::NonNullable | Validity::AllValid) {
+        // All-valid nullable values still make the dictionary nullable.
+        return execute_validity_cuda(
+            codes_validity.union_nullability(values.dtype().nullability()),
+            codes.len(),
+            ctx,
+        )
+        .await;
+    }
+    if matches!(values_validity, Validity::AllInvalid)
+        || matches!(codes_validity, Validity::AllInvalid)
+    {
+        return Ok(Validity::AllInvalid);
+    }
+    let rows = codes.len();
+    if rows == 0 {
+        return Ok(Validity::AllValid);
+    }
+    let values_len = values.len() as u64;
+    let codes = codes.execute_cuda(ctx).await?.into_primitive();
+    let width = u32::try_from(codes.ptype().byte_width())?;
+    let codes = ctx.ensure_on_device(codes.into_data_parts().buffer)?;
+    let codes = codes.cuda_view::<u8>()?;
+    let (code_bits, code_offset, code_invalid) =
+        dict_validity_bitmap(codes_validity, rows, ctx).await?;
+    let (value_bits, value_offset, value_invalid) =
+        dict_validity_bitmap(values_validity, values.len(), ctx).await?;
+    let code_bits = code_bits
+        .as_ref()
+        .map(|b| b.cuda_view::<u8>())
+        .transpose()?;
+    let value_bits = value_bits
+        .as_ref()
+        .map(|b| b.cuda_view::<u8>())
+        .transpose()?;
+    let mut mask = ctx.device_alloc::<u32>(rows.div_ceil(32))?;
+    let mut status = ctx.take_checked_output_flag()?;
+    let rows_arg = rows as u64;
+    let null = 0u64;
+    let kernel = ctx.load_function_with_suffixes("narrow", &["fused_dict_validity"])?;
+    let config = LaunchConfig {
+        grid_dim: (u32::try_from(rows.div_ceil(256).min(4096))?, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    ctx.launch_kernel_config(&kernel, config, rows, |a| {
+        a.arg(&codes).arg(&width).arg(&values_len).arg(&rows_arg);
+        if let Some(bits) = &code_bits {
+            a.arg(bits);
+        } else {
+            a.arg(&null);
+        }
+        a.arg(&code_offset).arg(&code_invalid);
+        if let Some(bits) = &value_bits {
+            a.arg(bits);
+        } else {
+            a.arg(&null);
+        }
+        a.arg(&value_offset)
+            .arg(&value_invalid)
+            .arg(&mut mask)
+            .arg(&mut status);
+    })?;
+    ctx.put_checked_output_flag(status, "dictionary validity code out of bounds");
+    Ok(Validity::Array(
+        BoolArray::new_handle(
+            BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(mask)?)),
+            0,
+            rows,
+            Validity::NonNullable,
+        )
+        .into_array(),
+    ))
+}
+
+async fn dict_validity_bitmap(
+    validity: Validity,
+    rows: usize,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<(Option<BufferHandle>, u64, bool)> {
+    match execute_validity_cuda(validity, rows, ctx).await? {
+        Validity::Array(bits) => {
+            let bits = bits.execute_cuda(ctx).await?.into_bool();
+            let BoolDataParts { bits, meta } = bits.into_data().into_parts(rows);
+            Ok((
+                Some(ctx.ensure_on_device(bits)?),
+                meta.offset() as u64,
+                false,
+            ))
+        }
+        validity => Ok((None, 0, matches!(validity, Validity::AllInvalid))),
+    }
+}
 
 /// CUDA executor for dictionary-encoded arrays.
 #[derive(Debug)]

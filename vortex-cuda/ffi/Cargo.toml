@@ -21,6 +21,8 @@ vortex-cuda-driver = { workspace = true }
 vortex-ffi = { path = "../../vortex-ffi" }
 
 [dev-dependencies]
+parking_lot = { workspace = true }
+rstest = { workspace = true }
 tempfile = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-cuda-macros = { workspace = true }

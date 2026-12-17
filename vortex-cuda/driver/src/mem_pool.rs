@@ -69,3 +69,17 @@ pub unsafe fn set_attribute(
     // SAFETY: Under the caller's guarantees.
     unsafe { sys::cuMemPoolSetAttribute(pool, attribute, value) }.result()
 }
+
+/// Allocates from a caller-supplied pool on a stream.
+///
+/// # Safety
+/// Both handles must be live and compatible. The caller owns the returned memory.
+pub unsafe fn alloc_async(
+    pool: sys::CUmemoryPool,
+    bytes: usize,
+    stream: sys::CUstream,
+) -> Result<sys::CUdeviceptr, DriverError> {
+    let mut pointer = 0;
+    unsafe { sys::cuMemAllocFromPoolAsync(&raw mut pointer, bytes, pool, stream) }.result()?;
+    Ok(pointer)
+}

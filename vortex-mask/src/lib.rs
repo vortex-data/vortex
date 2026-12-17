@@ -11,6 +11,7 @@ mod intersect_by_rank;
 #[cfg(test)]
 mod tests;
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use itertools::Itertools;
+use parking_lot::Mutex;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BitIterator;
@@ -133,6 +135,8 @@ impl Default for Mask {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MaskValues {
     buffer: BitBuffer,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    execution_states: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
 
     // We cached the indices and slices representations, since it can be faster than iterating
     // the bit-mask over and over again.
@@ -205,6 +209,7 @@ impl Mask {
             buffer,
             indices: Default::default(),
             slices: Default::default(),
+            execution_states: Default::default(),
             true_count,
             density: true_count as f64 / len as f64,
         }))
@@ -247,6 +252,7 @@ impl Mask {
         let slices = Self::coalesce_slices(slices);
 
         Self::Values(Arc::new(MaskValues {
+            execution_states: Default::default(),
             buffer,
             indices: Default::default(),
             slices: OnceLock::from(slices),
@@ -278,6 +284,7 @@ impl Mask {
             buffer,
             indices: OnceLock::from(indices),
             slices: Default::default(),
+            execution_states: Default::default(),
             true_count,
             density: true_count as f64 / len as f64,
         }))
@@ -308,6 +315,7 @@ impl Mask {
             buffer,
             indices: Default::default(),
             slices: Default::default(),
+            execution_states: Default::default(),
             true_count,
             density: true_count as f64 / len as f64,
         }))
@@ -341,6 +349,7 @@ impl Mask {
             buffer: buf.freeze(),
             indices: Default::default(),
             slices: OnceLock::from(slices),
+            execution_states: Default::default(),
             true_count,
             density: true_count as f64 / len as f64,
         }))
@@ -771,6 +780,21 @@ impl Mask {
 }
 
 impl MaskValues {
+    /// Share backend execution state across clones of this exact mask. New masks and proper
+    /// slices start with no state. State dies with the mask; it must not retain the mask itself.
+    pub fn execution_state<T: Any + Send + Sync>(&self, init: impl FnOnce() -> T) -> Arc<T> {
+        let mut states = self.execution_states.lock();
+        if let Some(state) = states
+            .iter()
+            .find_map(|state| Arc::clone(state).downcast::<T>().ok())
+        {
+            return state;
+        }
+        let state = Arc::new(init());
+        states.push(Arc::<T>::clone(&state));
+        state
+    }
+
     /// Returns the length of the mask.
     #[inline]
     pub fn len(&self) -> usize {

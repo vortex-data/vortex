@@ -382,7 +382,7 @@ impl LayoutReader for ListReader {
 
         let element_row_count = self.elements.row_count();
         if element_row_count != 0 {
-            let mut element_splits = RowSplits::new_capacity(128);
+            let mut element_splits = splits.child();
             self.elements.register_splits(
                 &[FieldMask::All],
                 &SplitRange::root(0..element_row_count)?,
@@ -392,7 +392,13 @@ impl LayoutReader for ListReader {
             let row_range = split_range.row_range();
             let grid_size = list_split_grid_size(self.layout.row_count());
             let mut last_split = None;
-            for element_split in element_splits.into_sorted_deduped() {
+            if splits.budget_exceeded() {
+                return Ok(());
+            }
+            for &element_split in element_splits.sorted_deduped() {
+                if splits.budget_exceeded() {
+                    break;
+                }
                 let Some(split) = map_element_split_to_outer_grid(
                     element_split,
                     element_row_count,
@@ -653,6 +659,7 @@ mod tests {
     use crate::layouts::list::writer::ListLayoutStrategy;
     use crate::layouts::repartition::RepartitionStrategy;
     use crate::layouts::repartition::RepartitionWriterOptions;
+    use crate::scan::split_by::BoundedSplitError;
     use crate::scan::split_by::SplitBy;
     use crate::segments::CountingSegmentSource;
     use crate::segments::SegmentSource;
@@ -1125,6 +1132,46 @@ mod tests {
 
         let splits = SplitBy::Layout.splits(reader.as_ref(), &(0..4), &[FieldMask::All])?;
         assert_eq!(splits, vec![0, 1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_nested_list_intermediate_reservations() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let inner = ListArray::try_new(
+            PrimitiveArray::from_iter(0..128_i32).into_array(),
+            PrimitiveArray::from_iter((0..=8_u32).map(|idx| idx * 16)).into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let outer = ListArray::try_new(
+            inner,
+            buffer![0u32, 2, 4, 6, 8].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+
+        let inner_strategy =
+            ListLayoutStrategy::default().with_elements(chunked_elements_strategy());
+        let strategy = ListLayoutStrategy::default().with_elements(Arc::new(inner_strategy));
+        let (segments, layout, session) = write_layout(&strategy, outer).await?;
+        let reader =
+            layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
+
+        let splits = SplitBy::Layout.splits(reader.as_ref(), &(0..4), &[FieldMask::All])?;
+        assert_eq!(splits, vec![0, 1, 2, 3, 4]);
+        assert!(matches!(
+            SplitBy::Layout.splits_bounded(reader.as_ref(), &(0..4), &[FieldMask::All], 5),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        assert_eq!(
+            SplitBy::Layout
+                .splits_bounded(reader.as_ref(), &(0..4), &[FieldMask::All], 256)
+                .unwrap(),
+            splits
+        );
         Ok(())
     }
 

@@ -136,10 +136,12 @@ pub(super) fn deserialize(
         session,
     )?;
     vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
-    parts.children.child(0, parts.dtype)?;
+    parts.children.validate_materialized_child(0, parts.dtype)?;
     // The dtype of a table that stores an unknown aggregate is unknown too.
     if data.has_known_aggregates(0) {
-        parts.children.child(1, data.zone_maps[0].table_dtype())?;
+        parts
+            .children
+            .validate_materialized_child(1, data.zone_maps[0].table_dtype())?;
     }
     Ok(parts.into_layout(&Zoned, data))
 }

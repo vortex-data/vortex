@@ -20,6 +20,7 @@ all-features = true
 
 [dependencies]
 itertools = { workspace = true }
+parking_lot = { workspace = true }
 serde = { workspace = true, optional = true, features = ["rc"] }
 vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-error = { workspace = true }

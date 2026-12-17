@@ -82,7 +82,7 @@ pub(crate) fn bitpacked_slice_view(
 }
 
 impl BitPackedExecutor {
-    fn try_specialize(
+    pub(crate) fn try_specialize(
         array: ArrayRef,
     ) -> VortexResult<Option<(BitPackedArray, Option<Range<usize>>)>> {
         if let Ok(array) = array.clone().try_downcast::<BitPacked>() {

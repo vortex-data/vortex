@@ -27,6 +27,7 @@ use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::scan::DataSource;
 use vortex::scan::DataSourceScan;
+use vortex::scan::OutputBatchingPolicy;
 use vortex::scan::Partition;
 use vortex::scan::PartitionStream;
 use vortex::scan::ScanRequest;
@@ -40,6 +41,7 @@ use crate::array::vx_array;
 use crate::box_wrapper;
 use crate::data_source::vx_data_source;
 use crate::dtype::vx_dtype;
+use crate::error::invalid_argument;
 use crate::error::try_or;
 use crate::error::try_or_default;
 use crate::error::vx_error;
@@ -70,6 +72,14 @@ box_wrapper!(
     VxPartitionScan,
     vx_partition
 );
+
+/// Wrap a Rust partition in an owned FFI handle for layered FFI crates.
+///
+/// Consume the returned handle with a partition scan entry point or free it with
+/// `vx_partition_free`.
+pub fn vx_partition_new(partition: Box<dyn Partition>) -> *mut vx_partition {
+    vx_partition::new(VxPartitionScan::Pending(partition))
+}
 
 /// Consume an owned partition pointer for layered FFI crates and return its Vortex array stream.
 ///
@@ -214,6 +224,7 @@ fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
         partition_selection: Selection::All,
         partition_range: None,
         split_concurrency: None,
+        output_batching_policy: OutputBatchingPolicy::default(),
     })
 }
 
@@ -250,11 +261,46 @@ pub unsafe extern "C" fn vx_data_source_scan(
     estimate: *mut vx_estimate,
     err: *mut *mut vx_error,
 ) -> *mut vx_scan {
+    // SAFETY: This forwards the identical borrowed handles and output pointers.
+    unsafe { vx_data_source_scan_with_output_policy(data_source, options, 0, estimate, err) }
+}
+
+/// Scan a data source with a request-scoped output batching policy.
+///
+/// `output_policy` is 0 for the existing default, or 1 for natural boundaries.
+/// Natural boundaries are supported by layout-backed sources and do not disable sparse
+/// selection optimizations. Unknown policy values return an error before scanning.
+/// Options, ownership and error handling are identical to `vx_data_source_scan`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_data_source_scan_with_output_policy(
+    data_source: *const vx_data_source,
+    options: *const vx_scan_options,
+    output_policy: u32,
+    estimate: *mut vx_estimate,
+    err: *mut *mut vx_error,
+) -> *mut vx_scan {
     try_or(err, ptr::null_mut(), || {
-        let data_source = vx_data_source::try_as_ref(data_source)?;
-        let request = scan_request(options)?;
+        let output_batching_policy = match output_policy {
+            0 => OutputBatchingPolicy::Default,
+            1 => OutputBatchingPolicy::NaturalBoundaries,
+            _ => vortex_bail!("unknown output batching policy: {output_policy}"),
+        };
+        let mut request = scan_request(options)?;
+        request.output_batching_policy = output_batching_policy;
+        let handle = vx_data_source::try_as_ref(data_source)?;
+        if handle.device_placed && !handle.device_filters {
+            let trivial_selection = match &request.selection {
+                Selection::All => true,
+                Selection::ExcludeByIndex(indices) => indices.is_empty(),
+                _ => false,
+            };
+            vortex_ensure!(
+                request.filter.is_none() && trivial_selection,
+                External: invalid_argument("device-placed sources support projection and row ranges only; \
+                    apply filters and selections on the GPU after export"));
+        }
         RUNTIME.block_on(async {
-            let scan = data_source.scan(request).await?;
+            let scan = handle.source.scan(request).await?;
             if !estimate.is_null() {
                 write_estimate(scan.partition_count().map(|v| v as u64), unsafe {
                     &mut *estimate
@@ -303,7 +349,7 @@ pub unsafe extern "C" fn vx_scan_next_partition(
         let mut next = |mut stream: PartitionStream| -> VortexResult<*mut vx_partition> {
             match RUNTIME.block_on(stream.next()) {
                 Some(partition) => {
-                    let partition = vx_partition::new(VxPartitionScan::Pending(partition?));
+                    let partition = vx_partition_new(partition?);
                     *scan = VxScan::Started(stream);
                     Ok(partition)
                 }
@@ -447,12 +493,21 @@ mod tests {
     use tempfile::NamedTempFile;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::ChunkedArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
     use vortex::array::arrays::VarBinView;
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
     use vortex::error::VortexResult;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::io::runtime::BlockingRuntime;
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex::scalar::Scalar;
     use vortex::scan::selection::Selection;
     use vortex::session::SessionExt;
     use vortex::session::SessionVar;
@@ -461,11 +516,14 @@ mod tests {
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::assert_arrays_eq;
 
+    use crate::RUNTIME;
     use crate::array::vx_array;
     use crate::array::vx_array_free;
     use crate::array::vx_array_get_field;
+    use crate::data_source::vx_data_source;
     use crate::data_source::vx_data_source_free;
     use crate::data_source::vx_data_source_new;
+    use crate::data_source::vx_data_source_new_buffer;
     use crate::data_source::vx_data_source_options;
     use crate::dtype::vx_dtype;
     use crate::dtype::vx_dtype_free;
@@ -473,11 +531,16 @@ mod tests {
     use crate::expression::vx_expression_binary;
     use crate::expression::vx_expression_free;
     use crate::expression::vx_expression_get_item;
+    use crate::expression::vx_expression_in_list;
+    use crate::expression::vx_expression_is_not_null;
     use crate::expression::vx_expression_literal;
+    use crate::expression::vx_expression_not;
     use crate::expression::vx_expression_root;
+    use crate::scalar::vx_scalar;
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_u64;
     use crate::scan::vx_data_source_scan;
+    use crate::scan::vx_data_source_scan_with_output_policy;
     use crate::scan::vx_estimate;
     use crate::scan::vx_estimate_type;
     use crate::scan::vx_partition_free;
@@ -489,6 +552,7 @@ mod tests {
     use crate::scan::vx_scan_options;
     use crate::scan::vx_scan_selection;
     use crate::scan::vx_scan_selection_include;
+    use crate::session::vx_session;
     use crate::session::vx_session_free;
     use crate::session::vx_session_new;
     use crate::session::vx_session_new_with;
@@ -499,6 +563,313 @@ mod tests {
     use crate::tests::SAMPLE_ROWS;
     use crate::tests::assert_no_error;
     use crate::tests::write_sample;
+    use crate::vx_error_free;
+    use crate::vx_error_message;
+
+    #[rstest]
+    #[case::in_with_null(Some(vec![Some(2), None]), false, Some(vec![Some(2)]))]
+    #[case::in_without_null(Some(vec![Some(2)]), false, Some(vec![Some(2)]))]
+    #[case::empty_in(Some(vec![]), false, Some(vec![]))]
+    #[case::not_in_with_null(Some(vec![Some(2), None]), true, Some(vec![]))]
+    #[case::not_in_without_null(Some(vec![Some(2)]), true, Some(vec![Some(1)]))]
+    // NOT IN(empty) drops the null row, so callers must decline or fold this pushdown.
+    #[case::empty_not_in(Some(vec![]), true, Some(vec![Some(1), Some(2)]))]
+    #[case::is_not_null(None, false, Some(vec![Some(1), Some(2)]))]
+    #[case::dtype_mismatch(Some(vec![Some(2)]), false, None)]
+    #[cfg_attr(miri, ignore)]
+    fn test_nullable_scan_filters(
+        #[case] list: Option<Vec<Option<i32>>>,
+        #[case] negate: bool,
+        #[case] expected: Option<Vec<Option<i32>>>,
+        #[values(false, true)] zoned: bool,
+    ) -> VortexResult<()> {
+        // SAFETY: The new session handle is owned by this test and freed below.
+        let session = unsafe { vx_session_new() };
+        let repetitions = if zoned { 20_000 } else { 1 };
+        let rows = 3 * repetitions;
+        let values = PrimitiveArray::from_option_iter(
+            [Some(1i32), Some(2), None].into_iter().cycle().take(rows),
+        );
+        let input = StructArray::try_new(
+            ["value"].into(),
+            vec![values.into_array()],
+            rows,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let mut bytes = ByteBufferMut::empty();
+        let mut write_options = vx_session::as_ref(session).write_options();
+        if !zoned {
+            write_options = write_options.with_strategy(Arc::new(FlatLayoutStrategy::default()));
+        }
+        RUNTIME.block_on(write_options.write(&mut bytes, input.to_array_stream()))?;
+        let bytes = bytes.freeze();
+        let mut error = ptr::null_mut();
+        // SAFETY: Handles and borrowed file bytes remain live until cleanup below.
+        unsafe {
+            let source = vx_data_source_new_buffer(
+                session,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &raw mut error,
+            );
+            assert_no_error(error);
+            assert!(!source.is_null());
+            let root = vx_expression_root();
+            let needle = vx_expression_get_item(vx_view::from_str("value"), root);
+            let literal = if let Some(list) = list {
+                let scalar = if expected.is_none() {
+                    Scalar::list(
+                        Arc::new(DType::Primitive(PType::I64, Nullability::Nullable)),
+                        list.into_iter()
+                            .map(|v| {
+                                v.map_or_else(Scalar::null_native::<i64>, |v| {
+                                    Scalar::primitive(i64::from(v), Nullability::Nullable)
+                                })
+                            })
+                            .collect(),
+                        Nullability::NonNullable,
+                    )
+                } else {
+                    Scalar::list(
+                        Arc::new(DType::Primitive(PType::I32, Nullability::Nullable)),
+                        list.into_iter()
+                            .map(|v| {
+                                v.map_or_else(Scalar::null_native::<i32>, |v| {
+                                    Scalar::primitive(v, Nullability::Nullable)
+                                })
+                            })
+                            .collect(),
+                        Nullability::NonNullable,
+                    )
+                };
+                let scalar = vx_scalar::new(scalar);
+                let literal = vx_expression_literal(scalar, &raw mut error);
+                vx_scalar_free(scalar);
+                assert_no_error(error);
+                literal
+            } else {
+                ptr::null_mut()
+            };
+            let predicate = if literal.is_null() {
+                vx_expression_is_not_null(needle, &raw mut error)
+            } else {
+                vx_expression_in_list(needle, literal, &raw mut error)
+            };
+            assert_no_error(error);
+            assert!(!predicate.is_null());
+            let filter = if negate {
+                vx_expression_not(predicate)
+            } else {
+                predicate
+            };
+            let options = vx_scan_options {
+                filter,
+                projection: needle,
+                ordered: true,
+                ..Default::default()
+            };
+            let scan =
+                vx_data_source_scan(source, &raw const options, ptr::null_mut(), &raw mut error);
+            // Even an incompatible IN list is accepted here: filters bind lazily.
+            assert_no_error(error);
+            assert!(!scan.is_null());
+            let mut chunks = Vec::new();
+            let mut partitions = 0;
+            loop {
+                let partition = vx_scan_next_partition(scan, &raw mut error);
+                assert_no_error(error);
+                if partition.is_null() {
+                    break;
+                }
+                partitions += 1;
+                loop {
+                    let array = vx_partition_next(partition, &raw mut error);
+                    if expected.is_none() {
+                        assert!(array.is_null());
+                        assert!(
+                            !error.is_null(),
+                            "mismatch must surface at partition execution"
+                        );
+                        let message = vx_error_message(error);
+                        assert!(message.as_str()?.contains("does not match search value"));
+                        vx_error_free(error);
+                        error = ptr::null_mut();
+                        break;
+                    }
+                    assert_no_error(error);
+                    if array.is_null() {
+                        break;
+                    }
+                    chunks.push(vx_array::as_ref(array).clone());
+                    vx_array_free(array);
+                }
+                vx_partition_free(partition);
+            }
+            if let Some(expected) = expected {
+                let expected = PrimitiveArray::from_option_iter(
+                    expected
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(expected.len() * repetitions),
+                );
+                let actual = ChunkedArray::try_new(chunks, expected.dtype().clone())?;
+                let mut ctx = vx_session::as_ref(session).create_execution_ctx();
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            } else {
+                assert!(partitions > 0, "mismatch must reach partition execution");
+            }
+            vx_scan_free(scan);
+            vx_data_source_free(source);
+            if negate {
+                vx_expression_free(filter);
+            }
+            vx_expression_free(predicate);
+            if !literal.is_null() {
+                vx_expression_free(literal);
+            }
+            vx_expression_free(needle);
+            vx_expression_free(root);
+            vx_session_free(session);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::full(0, 0, vec![83_334, 83_334, 83_332], vec![250_000])]
+    #[case::interior(25_000, 225_000, vec![100_000, 100_000], vec![200_000])]
+    #[cfg_attr(miri, ignore)]
+    fn test_output_policy_c_entry_points(
+        #[case] begin: u64,
+        #[case] end: u64,
+        #[case] default_lengths: Vec<usize>,
+        #[case] natural_lengths: Vec<usize>,
+    ) -> VortexResult<()> {
+        // SAFETY: All borrowed handles and file bytes remain live through scan consumption.
+        unsafe {
+            let session = vx_session_new();
+            let input = PrimitiveArray::from_iter(0..250_000i32).into_array();
+            let mut bytes = ByteBufferMut::empty();
+            RUNTIME.block_on(
+                vx_session::as_ref(session)
+                    .write_options()
+                    .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+                    .write(&mut bytes, input.to_array_stream()),
+            )?;
+            let bytes = bytes.freeze();
+            let mut error = ptr::null_mut();
+            let source = vx_data_source_new_buffer(
+                session,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &raw mut error,
+            );
+            assert_no_error(error);
+            let options = vx_scan_options {
+                row_range_begin: begin,
+                row_range_end: end,
+                ordered: true,
+                ..Default::default()
+            };
+            let mut ctx = vx_session::as_ref(session).create_execution_ctx();
+            let mut previous_estimate: Option<vx_estimate> = None;
+            for policy in [None, Some(0), Some(1)] {
+                let mut estimate = vx_estimate::default();
+                let scan = match policy {
+                    None => vx_data_source_scan(
+                        source,
+                        &raw const options,
+                        &raw mut estimate,
+                        &raw mut error,
+                    ),
+                    Some(policy) => vx_data_source_scan_with_output_policy(
+                        source,
+                        &raw const options,
+                        policy,
+                        &raw mut estimate,
+                        &raw mut error,
+                    ),
+                };
+                assert_no_error(error);
+                assert!(!scan.is_null());
+                if let Some(previous) = previous_estimate.as_ref() {
+                    assert_eq!(&estimate.r#type, &previous.r#type);
+                    assert_eq!(estimate.estimate, previous.estimate);
+                }
+                previous_estimate = Some(estimate);
+                let mut chunks = Vec::new();
+                loop {
+                    let partition = vx_scan_next_partition(scan, &raw mut error);
+                    assert_no_error(error);
+                    if partition.is_null() {
+                        break;
+                    }
+                    loop {
+                        let array = vx_partition_next(partition, &raw mut error);
+                        assert_no_error(error);
+                        if array.is_null() {
+                            break;
+                        }
+                        chunks.push(vx_array::as_ref(array).clone());
+                        vx_array_free(array);
+                    }
+                    vx_partition_free(partition);
+                }
+                let lengths = chunks.iter().map(|a| a.len()).collect::<Vec<_>>();
+                assert_eq!(
+                    lengths,
+                    if policy == Some(1) {
+                        &natural_lengths
+                    } else {
+                        &default_lengths
+                    }
+                    .clone()
+                );
+                let actual = ChunkedArray::try_new(chunks, input.dtype().clone())?;
+                let expected_end = if end == 0 {
+                    input.len()
+                } else {
+                    usize::try_from(end)?
+                };
+                let expected = input.slice(usize::try_from(begin)?..expected_end)?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
+                vx_scan_free(scan);
+            }
+            vx_data_source_free(source);
+            vx_session_free(session);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unknown_output_policy_rejected_before_source_access() -> VortexResult<()> {
+        let mut error = ptr::null_mut();
+        let mut estimate = vx_estimate {
+            r#type: vx_estimate_type::VX_ESTIMATE_EXACT,
+            estimate: 123,
+        };
+        // SAFETY: Unknown policy must be rejected before dereferencing the deliberately null source.
+        unsafe {
+            let scan = vx_data_source_scan_with_output_policy(
+                ptr::null(),
+                ptr::null(),
+                2,
+                &raw mut estimate,
+                &raw mut error,
+            );
+            assert!(scan.is_null());
+            assert!(!error.is_null());
+            assert!(
+                vx_error_message(error)
+                    .as_str()?
+                    .contains("unknown output batching policy: 2")
+            );
+            assert_eq!(estimate.estimate, 123);
+            vx_error_free(error);
+        }
+        Ok(())
+    }
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -735,6 +1106,125 @@ mod tests {
             vx_expression_free(age_expr);
             vx_expression_free(lit_100);
             vx_expression_free(root);
+        }
+    }
+
+    #[rstest]
+    #[cfg_attr(miri, ignore)]
+    fn test_device_placed_sources_reject_filters_and_selections(
+        #[values(false, true)] device_filters: bool,
+        #[values(false, true)] natural_boundaries: bool,
+    ) {
+        unsafe {
+            let session = vx_session_new();
+            let (sample, _) = write_sample(session);
+            let vortex_session = vx_session::as_ref(session);
+            let bytes = std::fs::read(sample.path()).unwrap();
+            let size = bytes.len() as u64;
+            let file = vortex::file::OpenOptionsSessionExt::open_options(vortex_session)
+                .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
+                .unwrap();
+            assert!(
+                crate::data_source::vx_data_source_from_resident_file(
+                    file.clone(),
+                    Some(size),
+                    vortex_session,
+                    true,
+                )
+                .is_err()
+            );
+            let ds = crate::data_source::vx_data_source_from_file(
+                file,
+                Some(size),
+                vortex_session,
+                true,
+            )
+            .unwrap();
+            // Host data isolates the FFI gate from CUDA execution. The resident opener is the
+            // only production constructor that can publish this capability.
+            vx_data_source::as_mut(ds.cast_mut()).device_filters = device_filters;
+            let root = vx_expression_root();
+            let age_expr = vx_expression_get_item(vx_view::from_str("age"), root);
+            let value = vx_scalar_new_u64(100, false);
+            let mut error = ptr::null_mut();
+            let lit_100 = vx_expression_literal(value, &raw mut error);
+            assert_no_error(error);
+            vx_scalar_free(value);
+            let filter =
+                vx_expression_binary(vx_binary_operator::VX_OPERATOR_GTE, age_expr, lit_100);
+            let indices = [1u64, 3];
+            let requests = [
+                vx_scan_options {
+                    filter,
+                    ..Default::default()
+                },
+                vx_scan_options {
+                    selection: vx_scan_selection {
+                        idx: indices.as_ptr(),
+                        idx_len: indices.len(),
+                        include: vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE,
+                    },
+                    ..Default::default()
+                },
+            ];
+            for (options, expected_rows) in requests.iter().zip([100, indices.len()]) {
+                let scan = if natural_boundaries {
+                    vx_data_source_scan_with_output_policy(
+                        ds,
+                        options,
+                        1,
+                        ptr::null_mut(),
+                        &raw mut error,
+                    )
+                } else {
+                    vx_data_source_scan(ds, options, ptr::null_mut(), &raw mut error)
+                };
+                if !device_filters {
+                    assert!(scan.is_null());
+                    crate::tests::assert_error(error);
+                    error = ptr::null_mut();
+                    continue;
+                }
+                assert_no_error(error);
+                assert!(!scan.is_null());
+                let mut rows = 0;
+                loop {
+                    let partition = vx_scan_next_partition(scan, &raw mut error);
+                    assert_no_error(error);
+                    if partition.is_null() {
+                        break;
+                    }
+                    loop {
+                        let array = vx_partition_next(partition, &raw mut error);
+                        assert_no_error(error);
+                        if array.is_null() {
+                            break;
+                        }
+                        rows += vx_array::as_ref(array).len();
+                        vx_array_free(array);
+                    }
+                    vx_partition_free(partition);
+                }
+                assert_eq!(rows, expected_rows);
+                vx_scan_free(scan);
+            }
+            // Projection and row ranges still scan.
+            let options = vx_scan_options {
+                projection: age_expr,
+                row_range_begin: 2,
+                row_range_end: 10,
+                ..Default::default()
+            };
+            let scan = vx_data_source_scan(ds, &raw const options, ptr::null_mut(), &raw mut error);
+            assert_no_error(error);
+            assert!(!scan.is_null());
+            vx_scan_free(scan);
+            vx_expression_free(filter);
+            vx_expression_free(age_expr);
+            vx_expression_free(lit_100);
+            vx_expression_free(root);
+            vx_data_source_free(ds);
+            vx_session_free(session);
         }
     }
 

@@ -69,6 +69,10 @@ struct Access {
     static auto c_ptr(const T &t) {
         return t.handle_.get();
     }
+    template <class T>
+    static const auto &session(const T &t) {
+        return t.session_;
+    }
 };
 
 template <class T>

@@ -13,11 +13,14 @@ namespace vortex {
 
 /**
  * A handle to a Vortex session, registry of encodings and compute kernels.
- * Copying shares the underlying session.
+ * Copying shares the underlying session, including its path-keyed footer cache.
  */
 class Session {
 public:
     Session();
+
+    /** Adopt a non-null owned C session, including one from vx_cuda_session_new(). */
+    static Session adopt(vx_session *owned);
 
     Session(const Session &other);
     Session(Session &&) noexcept = default;
@@ -39,6 +42,8 @@ private:
     struct Deleter {
         void operator()(vx_session *ptr) const noexcept;
     };
+    explicit Session(std::unique_ptr<vx_session, Deleter> owned) : handle_(std::move(owned)) {
+    }
     std::unique_ptr<vx_session, Deleter> handle_;
 };
 

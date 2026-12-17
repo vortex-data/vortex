@@ -98,6 +98,29 @@ impl std::fmt::Debug for CudaFunction {
 }
 
 impl CudaFunction {
+    /// Number of registers allocated per thread.
+    pub fn num_regs(&self) -> Result<i32, DriverError> {
+        self.attribute(4)
+    }
+
+    /// Static shared memory per block, in bytes.
+    pub fn shared_size_bytes(&self) -> Result<i32, DriverError> {
+        self.attribute(1)
+    }
+
+    /// Local memory per thread, in bytes.
+    pub fn local_size_bytes(&self) -> Result<i32, DriverError> {
+        self.attribute(3)
+    }
+
+    fn attribute(&self, attribute: i32) -> Result<i32, DriverError> {
+        self._module.context.bind_to_thread()?;
+        let mut value = 0;
+        // SAFETY: The module owns the function and the driver writes the attribute value.
+        unsafe { sys::cuFuncGetAttribute(&raw mut value, attribute, self.function) }.result()?;
+        Ok(value)
+    }
+
     /// The raw function handle.
     pub fn cu_function(&self) -> sys::CUfunction {
         self.function

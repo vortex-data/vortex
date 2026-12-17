@@ -30,10 +30,11 @@ use crate::pinned::PinnedByteBufferPool;
 use crate::stream::VortexCudaStream;
 
 mod file;
-
+mod host;
 pub use file::PooledFileReadAt;
 pub use file::PooledFileReadAtOptions;
 pub use file::release_file_mappings;
+pub use host::DevicePlacingReadAt;
 
 /// Default number of concurrent requests to allow for object store I/O.
 pub const DEFAULT_OBJECT_STORE_CONCURRENCY: usize = 192;

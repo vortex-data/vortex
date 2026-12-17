@@ -101,7 +101,7 @@ pub(super) fn deserialize(
         .collect::<VortexResult<Vec<_>>>()?;
     let data = ZonedData::from_stored(parts.dtype, zone_maps, metadata.logical_stats, session)?;
     vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
-    parts.children.child(0, parts.dtype)?;
+    parts.children.validate_materialized_child(0, parts.dtype)?;
     for (idx, zone_map) in data.zone_maps.iter().enumerate() {
         let zone_len = zone_map.zone_len() as u64;
         vortex_ensure_eq!(
@@ -111,7 +111,9 @@ pub(super) fn deserialize(
         );
         // The dtype of a table that stores an unknown aggregate is unknown too.
         if data.has_known_aggregates(idx) {
-            parts.children.child(idx + 1, zone_map.table_dtype())?;
+            parts
+                .children
+                .validate_materialized_child(idx + 1, zone_map.table_dtype())?;
         }
     }
     Ok(parts.into_layout(&Zoned, data))

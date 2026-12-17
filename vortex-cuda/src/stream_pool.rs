@@ -12,7 +12,9 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex_cuda_driver::CudaContext;
 use vortex_cuda_driver::CudaStream;
+use vortex_cuda_driver::sys;
 
+use crate::CudaMemoryPool;
 use crate::stream::VortexCudaStream;
 
 /// A pool of CUDA streams that hands out streams in a round-robin fashion.
@@ -21,6 +23,7 @@ use crate::stream::VortexCudaStream;
 /// Access to initialized slots is lock-free; failed initialization can be retried.
 pub struct VortexCudaStreamPool {
     context: Arc<CudaContext>,
+    memory_pool: Option<Arc<dyn CudaMemoryPool>>,
     /// Fixed-size array of slots, each holding an optional stream.
     slots: Box<[OnceCell<Arc<CudaStream>>]>,
     /// Round-robin counter for slot selection.
@@ -60,9 +63,28 @@ impl VortexCudaStreamPool {
 
         Self {
             context,
+            memory_pool: None,
             slots,
             next_index: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn with_capacity(&self, capacity: usize) -> Self {
+        Self {
+            memory_pool: self.memory_pool.clone(),
+            ..Self::new(Arc::clone(&self.context), capacity)
+        }
+    }
+
+    pub(crate) fn with_memory_pool(mut self, pool: Arc<dyn CudaMemoryPool>) -> Self {
+        self.memory_pool = Some(pool);
+        self
+    }
+
+    pub(crate) fn mem_pool(&self) -> sys::CUmemoryPool {
+        self.memory_pool
+            .as_ref()
+            .map_or_else(|| self.context.mem_pool(), |pool| pool.handle())
     }
 
     /// Returns a stream from the pool.
@@ -78,7 +100,10 @@ impl VortexCudaStreamPool {
                 .map_err(|e| vortex_err!("Failed to create CUDA stream: {}", e))
         })?;
 
-        Ok(VortexCudaStream(Arc::clone(stream)))
+        Ok(VortexCudaStream(
+            Arc::clone(stream),
+            self.memory_pool.clone(),
+        ))
     }
 
     /// Returns the current number of initialized streams in the pool.

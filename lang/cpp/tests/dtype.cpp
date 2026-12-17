@@ -85,4 +85,32 @@ TEST_CASE("Struct DataType", "[dtype]") {
     fields_vec.emplace_back("\xFF\xFE", dtype::uint8());
     REQUIRE_THROWS_AS(dtype::struct_(fields_vec), VortexException);
 }
+TEST_CASE("Checked struct fields distinguish empty structs and non-struct dtypes", "[dtype]") {
+    REQUIRE_FALSE(dtype::int32().struct_fields());
+    auto fields = dtype::struct_({}).struct_fields();
+    REQUIRE(fields);
+    CHECK(fields->empty());
+    fields = dtype::struct_({{"a", dtype::int32()}}).struct_fields();
+    REQUIRE(fields);
+    REQUIRE(fields->size() == 1);
+    CHECK(fields->front().name == "a");
+}
+
+TEST_CASE("CPU readability declines one-field structs over nullable structs", "[dtype][readable]") {
+    const auto child = dtype::struct_({{"z", dtype::int32()}}, true);
+    const auto parent = dtype::struct_({{"y", child}});
+    const auto nested = dtype::struct_({{"outer", parent}});
+    const auto result = readable(nested);
+    CHECK_FALSE(result);
+    CHECK(result.reason.find("field 'outer'") != std::string::npos);
+    for (const auto &type :
+         {parent,
+          dtype::struct_({{"outer", dtype::struct_({{"y", child}, {"w", dtype::int32()}}, true)}}),
+          dtype::struct_({{"outer", dtype::struct_({{"y", dtype::int32(true)}})}}),
+          dtype::struct_({{"outer", dtype::list(parent)}}),
+          dtype::struct_({{"outer", dtype::fixed_size_list(parent, 1)}}),
+          dtype::struct_({{"outer", dtype::list(dtype::struct_({{"a", parent}}))}})}) {
+        CHECK(readable(type));
+    }
+}
 } // namespace

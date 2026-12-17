@@ -163,6 +163,7 @@ fn build_scan_request(
         partition_selection: Selection::All,
         partition_range: None,
         split_concurrency,
+        ..Default::default()
     })
 }
 

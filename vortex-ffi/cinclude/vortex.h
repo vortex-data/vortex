@@ -14,10 +14,16 @@
 // NULL to a function expecting a pointer is undefined behaviour.
 
 // https://arrow.apache.org/docs/format/CDataInterface.html#structure-definitions
-// If you want to use your own Arrow library like nanoarrow, define this macro
-// and typedef your types:
+// Arrow definitions that use the spec's ARROW_C_DATA_INTERFACE and
+// ARROW_C_STREAM_INTERFACE guards have identical C layout. Plain definitions
+// (nanoarrow, arrow/c/abi.h) can be included before or after this header.
+// In any translation unit that includes DuckDB, include DuckDB's Arrow
+// definitions first: they add C++ methods such as Init(). Keep those same
+// definitions and include order in every translation unit of the program
+// to satisfy the C++ one-definition rule (ODR). For definitions without those
+// guards, define this macro and typedef your types:
 //
-// #include "nanoarrow/common/inline_types.h"
+// #include "my_arrow_definitions.h"
 // #define USE_OWN_ARROW
 // typedef struct ArrowSchema FFI_ArrowSchema;
 // typedef struct ArrowArray FFI_ArrowArray;
@@ -25,6 +31,16 @@
 // #include "vortex.h"
 //
 #ifndef USE_OWN_ARROW
+#ifdef __cplusplus
+extern "C" {
+#endif
+// Guarded like the Arrow spec's reference definitions, so this header can follow another
+// Arrow C data interface definition (e.g. DuckDB's or nanoarrow's) in one translation unit.
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE           2
+#define ARROW_FLAG_MAP_KEYS_SORTED    4
 struct ArrowSchema {
     const char *format;
     const char *name;
@@ -48,6 +64,9 @@ struct ArrowArray {
     void (*release)(struct ArrowArray *);
     void *private_data;
 };
+#endif
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
 struct ArrowArrayStream {
     int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
     int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
@@ -55,9 +74,13 @@ struct ArrowArrayStream {
     void (*release)(struct ArrowArrayStream *);
     void *private_data;
 };
+#endif
 typedef struct ArrowSchema FFI_ArrowSchema;
 typedef struct ArrowArray FFI_ArrowArray;
 typedef struct ArrowArrayStream FFI_ArrowArrayStream;
+#ifdef __cplusplus
+} // extern "C"
+#endif
 #endif
 
 // Number of uint8_t words holding view's elements
@@ -208,6 +231,32 @@ typedef enum {
     VX_VALIDITY_ARRAY = 3,
 } vx_validity_type;
 
+/**
+ * File statistics available through the C API.
+ */
+typedef enum {
+    /**
+     * Exact minimum non-null value.
+     */
+    VX_FILE_STAT_MIN,
+    /**
+     * Exact maximum non-null value.
+     */
+    VX_FILE_STAT_MAX,
+    /**
+     * Exact number of null values.
+     */
+    VX_FILE_STAT_NULL_COUNT,
+    /**
+     * Exact number of NaN values in a floating-point column.
+     */
+    VX_FILE_STAT_NAN_COUNT,
+    /**
+     * Exact uncompressed size of the whole column (never a per-row bound).
+     */
+    VX_FILE_STAT_UNCOMPRESSED_SIZE,
+} vx_file_stat;
+
 typedef enum {
     /**
      * No estimate is available.
@@ -224,13 +273,67 @@ typedef enum {
 } vx_estimate_type;
 
 /**
+ * Advisory planning outcome. Refusals always have no ranges.
+ */
+typedef enum {
+    /**
+     * Exact metadata ranges are available (possibly empty).
+     */
+    VX_SEGMENT_HINT_READY,
+    /**
+     * This constructor did not retain a single file.
+     */
+    VX_SEGMENT_HINT_UNSUPPORTED_SOURCE,
+    /**
+     * A requested layout does not support metadata hints.
+     */
+    VX_SEGMENT_HINT_UNSUPPORTED_LAYOUT,
+    /**
+     * A planning/input budget was exceeded.
+     */
+    VX_SEGMENT_HINT_BUDGET_EXCEEDED,
+} vx_segment_hint_status;
+
+/**
  * Error category for vx_error.
  */
 typedef enum {
     /**
-     * An error returned by Vortex
+     * All other errors
      */
     VX_ERROR_CODE_OTHER = 0,
+    /**
+     * Index out of bounds
+     */
+    VX_ERROR_CODE_OUT_OF_BOUNDS = 1,
+    /**
+     * Compute kernel execute error
+     */
+    VX_ERROR_CODE_COMPUTE = 2,
+    /**
+     * An invalid argument was provided.
+     */
+    VX_ERROR_CODE_INVALID_ARGUMENT = 3,
+    /**
+     * Serialization/deserialization error
+     */
+    VX_ERROR_CODE_SERIALIZATION = 4,
+    /**
+     * Unimplemented function
+     */
+    VX_ERROR_CODE_NOT_IMPLEMENTED = 5,
+    /**
+     * Type mismatch
+     */
+    VX_ERROR_CODE_MISMATCHED_TYPES = 6,
+    /**
+     * Assertion failed
+     */
+    VX_ERROR_CODE_ASSERTION_FAILED = 7,
+    /**
+     * IO error
+     */
+    VX_ERROR_CODE_IO = 8,
     /**
      * Panic inside FFI
      */
@@ -412,6 +515,16 @@ typedef struct vx_error vx_error;
 typedef struct vx_expression vx_expression;
 
 /**
+ * Detached parsed and serialized footer; no reader or decoded arrays.
+ */
+typedef struct vx_file_metadata vx_file_metadata;
+
+/**
+ * Owned file-footer statistics. No data pages are read.
+ */
+typedef struct vx_file_statistics vx_file_statistics;
+
+/**
  * A vx_partition is an independent unit of work. Call vx_partition_next
  * repeatedly to retrieve arrays, then free the partition with
  * vx_partition_free.
@@ -432,6 +545,11 @@ typedef struct vx_scalar vx_scalar;
  * filters. A vx_scan can be consumed only once.
  */
 typedef struct vx_scan vx_scan;
+
+/**
+ * Owned metadata plan. Ranges remain valid until this result is freed, independently of source.
+ */
+typedef struct vx_segment_hint_plan vx_segment_hint_plan;
 
 /**
  * A handle to a Vortex session.
@@ -513,6 +631,72 @@ typedef struct {
 } vx_view;
 
 /**
+ * Pin-time bounds for one encoded column block. Counts include unreferenced dictionary keys.
+ */
+typedef struct {
+    /**
+     * Maximum valid string length; zero for non-string fields.
+     */
+    uint64_t string_max_length;
+    /**
+     * Bound on physical chars capacity, including retained FSST bytes outside visible rows.
+     */
+    uint64_t string_bytes;
+    /**
+     * Number of dictionary keys, including keys not referenced by visible rows.
+     */
+    uint64_t dictionary_value_count;
+    /**
+     * Decoded dictionary key export bytes, including offsets and validity.
+     */
+    uint64_t dictionary_value_bytes;
+    /**
+     * Decode allocations other than the final Arrow output. Encoding children are recursive.
+     */
+    uint64_t scratch_bytes;
+    /**
+     * Codes, key export and predicate evaluation, excluding the final BOOL8 output.
+     */
+    uint64_t predicate_scratch_bytes;
+    /**
+     * Bound on canonical Arrow/cuDF output before a requested carrier override.
+     */
+    uint64_t decoded_bytes;
+    /**
+     * Width before decimal export, including i128 storage behind a dictionary.
+     */
+    uint32_t decimal_storage_width;
+    /**
+     * Signed Arrow index width; changes between blocks require decoded stream export.
+     */
+    uint32_t dictionary_code_width;
+    /**
+     * Whether stored length metadata or canonical/key inspection supplied a string bound.
+     */
+    bool string_bound;
+    /**
+     * Whether this single-level string dictionary can safely answer a BOOL8 predicate.
+     */
+    bool preserve_dictionary;
+    /**
+     * A string encoding anywhere in this block's decode tree required capacity fallback.
+     */
+    bool used_string_fallback;
+    /**
+     * The outer producer can write a checked integer/DATE carrier directly.
+     */
+    bool integer_decode_supported;
+    /**
+     * Scratch for that producer, including native-width recursive children and overflow flag.
+     */
+    uint64_t narrow_scratch_bytes;
+    /**
+     * Observed outer integer producers: bitpacked=1, FoR=2, RunEnd=4, Delta=8.
+     */
+    uint32_t integer_decode_kind;
+} vx_array_decode_bounds;
+
+/**
  * Options for creating a data source.
  */
 typedef struct {
@@ -539,6 +723,167 @@ typedef struct {
      */
     uint64_t estimate;
 } vx_estimate;
+
+/**
+ * One exact positional read. Only `bytes_read` and the destination bytes may be modified.
+ * The destination is valid only until the synchronous callback returns.
+ */
+typedef struct {
+    /**
+     * Source byte offset.
+     */
+    uint64_t offset;
+    /**
+     * Writable destination with `length` bytes and the requested alignment.
+     */
+    uint8_t *destination;
+    /**
+     * Exact requested length.
+     */
+    size_t length;
+    /**
+     * Callback must set this to the number of initialized bytes (initially zero).
+     */
+    size_t bytes_read;
+} vx_host_read_range;
+
+/**
+ * Owned, immutable-size, thread-safe host reader descriptor.
+ *
+ * All reads must observe the same byte generation for the lifetime of dependent
+ * sources, scans and arrays, including reads after the original source is dropped.
+ * A provider unable to preserve that generation must fail the read when it changes;
+ * immutable size alone is insufficient because retained footer metadata describes bytes.
+ *
+ * Callbacks must not unwind and may run concurrently on blocking I/O workers.
+ * `read_ranges` returns zero on success; nonzero fails the entire batch. It may
+ * write a NUL-terminated diagnostic into `error` (at most `error_capacity` bytes).
+ * Every range must report exactly `length` initialized bytes on success.
+ * The callback must drain all writes before returning, including on failure.
+ */
+typedef struct {
+    /**
+     * Owned callback context. NULL is allowed for stateless callbacks.
+     */
+    void *context;
+    /**
+     * Required release function, called exactly once after ownership transfer.
+     */
+    void (*release)(void *);
+    /**
+     * Required synchronous exact-read callback.
+     */
+    int32_t (*read_ranges)(void *, vx_host_read_range *, size_t, char *, size_t);
+    /**
+     * Immutable source size in bytes.
+     */
+    uint64_t size;
+    /**
+     * Maximum ranges in one callback; also limits native read concurrency.
+     */
+    uint32_t max_batch_ranges;
+    /**
+     * Maximum bytes in one range.
+     */
+    uint32_t max_read_bytes;
+    /**
+     * Maximum active callbacks for this source.
+     */
+    uint32_t max_concurrent_reads;
+    /**
+     * Maximum total destination bytes in admitted callbacks, not retained results.
+     */
+    uint32_t max_inflight_bytes;
+} vx_host_read_source;
+
+/**
+ * Optional limits for assembling logical reads from bounded callback fragments.
+ *
+ * The live bound covers serialized allocation storage, including alignment padding,
+ * until the last buffer, clone or slice is released. It does not cover decoded arrays,
+ * allocator bookkeeping, GPU allocations or scratch space. Budget pressure fails
+ * promptly rather than waiting for buffers retained by the same scan.
+ */
+typedef struct {
+    /**
+     * Maximum requested bytes in one logical read, before alignment padding.
+     */
+    uint64_t max_logical_read_bytes;
+    /**
+     * Maximum live serialized allocation bytes shared by this source and its scans.
+     */
+    uint64_t max_live_bytes;
+} vx_host_read_assembly_limits;
+
+/**
+ * Literal top-level UTF-8 field name. Dots/asterisks have no special meaning.
+ */
+typedef struct {
+    /**
+     * Borrowed UTF-8 bytes; NULL requires zero length.
+     */
+    const char *ptr;
+    /**
+     * Length in bytes, not NUL-terminated.
+     */
+    uint64_t len;
+} vx_segment_hint_field;
+
+/**
+ * Explicit logical planning bounds. No predicate evaluation or zone-map pruning occurs.
+ */
+typedef struct {
+    /**
+     * Maximum input fields, including duplicates.
+     */
+    uint64_t max_fields;
+    /**
+     * Maximum native field path components.
+     */
+    uint64_t max_field_depth;
+    /**
+     * Maximum reader visits.
+     */
+    uint64_t max_visits;
+    /**
+     * Maximum total considered child slots (including name lookups).
+     */
+    uint64_t max_child_slots;
+    /**
+     * Maximum simultaneous reader depth.
+     */
+    uint64_t max_depth;
+    /**
+     * Maximum unique encoded segments.
+     */
+    uint64_t max_segments;
+    /**
+     * Maximum total encoded segment bytes.
+     */
+    uint64_t max_bytes;
+    /**
+     * Maximum total input UTF-8 bytes, separate from encoded bytes.
+     */
+    uint64_t max_field_name_bytes;
+} vx_segment_hint_limits;
+
+/**
+ * Exact encoded segment. Segment granularity may include unselected rows.
+ */
+typedef struct {
+    /**
+     * Encoded byte offset.
+     */
+    uint64_t offset;
+    /**
+     * Encoded byte length; no gap widening.
+     */
+    uint64_t length;
+    /**
+     * Required alignment in bytes.
+     */
+    uint64_t alignment_bytes;
+} vx_segment_hint_range;
 
 /**
  * Scan row selection.
@@ -877,9 +1222,79 @@ vx_bool_view vx_array_data_ptr_bool(const vx_array *array, vx_error **error_out)
 const vx_array *vx_array_apply(const vx_array *array, const vx_expression *expression, vx_error **error);
 
 /**
+ * Inspect string lengths without expanding dictionary codes. Returns 1 for a bound,
+ * 0 for an unsupported encoding, or -1 on error.
+ *
+ * # Safety
+ * All handles must be live, `out` writable, and `error_out` writable or null.
+ */
+int32_t vx_array_string_max_length(const vx_session *session,
+                                   const vx_array *array,
+                                   uint64_t *out,
+                                   vx_error **error_out);
+
+/**
+ * Inspect decode storage and length metadata without decoding row-length string/decimal data.
+ * Unrecognized string encodings have string_bound=false and a conservative capacity fallback.
+ *
+ * # Safety
+ * Handles must be live; out must be writable; error_out must be writable or null.
+ */
+int32_t vx_array_inspect_decode_bounds(const vx_session *session,
+                                       const vx_array *array,
+                                       vx_array_decode_bounds *out,
+                                       vx_error **error_out);
+
+/**
  * Free a vx_data_source
  */
 void vx_data_source_free(const vx_data_source *ptr);
+
+/**
+ * Free a vx_file_statistics
+ */
+void vx_file_statistics_free(const vx_file_statistics *ptr);
+
+/**
+ * Clone an owned statistics handle.
+ *
+ * # Safety
+ * `stats` must be a live, non-NULL statistics handle.
+ */
+const vx_file_statistics *vx_file_statistics_clone(const vx_file_statistics *stats);
+
+/**
+ * Return an owned scalar for an exact statistic, or NULL if unavailable.
+ * Field indices refer to top-level fields (index zero for a non-struct file).
+ * Extension bounds use the storage dtype.
+ *
+ * # Safety
+ * `stats` must be live and `err`, if non-NULL, must be writable.
+ */
+const vx_scalar *
+vx_file_statistics_get(const vx_file_statistics *stats, size_t field, vx_file_stat stat, vx_error **err);
+
+/**
+ * Return an inclusive lower (MIN) or upper (MAX) bound, or NULL if unavailable.
+ * The bound may be inexact. Other statistics return an invalid argument error.
+ *
+ * # Safety
+ * `stats` must be live and `err`, if non-NULL, must be writable.
+ */
+const vx_scalar *vx_file_statistics_get_bound(const vx_file_statistics *stats,
+                                              size_t field,
+                                              vx_file_stat stat,
+                                              vx_error **err);
+
+/**
+ * Return owned footer statistics from the data source's already-open file.
+ * Returns NULL without an error if absent or if the source matches multiple files.
+ * Does not perform I/O.
+ *
+ * # Safety
+ * `ds` must be a live handle or NULL; `err`, if non-NULL, must be writable.
+ */
+const vx_file_statistics *vx_data_source_file_statistics(const vx_data_source *ds, vx_error **err);
 
 /**
  * Create a data source.
@@ -904,6 +1319,34 @@ const vx_data_source *
 vx_data_source_new_buffer(const vx_session *session, const void *buffer, size_t buffer_len, vx_error **err);
 
 /**
+ * Write a single-file source's natural layout split boundaries for a projection.
+ *
+ * `fields` names the projected top-level fields (literal UTF-8 names; no dot or wildcard
+ * parsing); `nfields == 0` selects every field, or the whole root when it is not a struct. The
+ * result holds only boundaries that cut no block a scan of the selected fields reads: every
+ * nested child and every struct validity child counts, while unselected columns are ignored.
+ * Zone maps, dictionary values and list elements/offsets are not row-aligned, so each list
+ * block counts as one block. Differently chunked blocks can share few boundaries (at worst
+ * only the endpoints). Boundaries are sorted, unique root row offsets starting at 0 and ending
+ * at the row count; adjacent pairs form the splits, and a zero-row source returns `[0]`. Writes at most
+ * `capacity` values to `out` and always sets `*len` to the total, so a short buffer can be retried. `out` may
+ * be NULL when `capacity` is 0. Metadata only; no data I/O. Sources matching more than one file, unknown
+ * field names and non-struct roots with a nonempty field list return an error.
+ *
+ * # Safety
+ * `ds` must be live; `fields` must reference `nfields` readable views (NULL allowed when
+ * `nfields` is 0); `out` must be writable for `capacity` values; `len` must be writable;
+ * `err`, if non-NULL, must be writable.
+ */
+int32_t vx_data_source_layout_splits(const vx_data_source *ds,
+                                     const vx_view *fields,
+                                     size_t nfields,
+                                     uint64_t *out,
+                                     size_t capacity,
+                                     size_t *len,
+                                     vx_error **err);
+
+/**
  * Increase reference count on vx_data_source
  */
 const vx_data_source *vx_data_source_clone(const vx_data_source *ptr);
@@ -917,6 +1360,137 @@ const vx_dtype *vx_data_source_dtype(const vx_data_source *ds);
  * Write data source's row count estimate into "row_count".
  */
 void vx_data_source_get_row_count(const vx_data_source *ds, vx_estimate *row_count);
+
+/**
+ * Free a vx_file_metadata
+ */
+void vx_file_metadata_free(const vx_file_metadata *ptr);
+
+/**
+ * Copy a retained single-file source's footer into independent metadata storage.
+ * Serializing and reparsing is deliberate: slicing/cloning its layout's backing buffer
+ * can retain data segments covered by the original tail read.
+ *
+ * # Safety
+ * `session` and `source` must be live or NULL; `err`, if non-NULL, must be writable.
+ */
+const vx_file_metadata *
+vx_data_source_file_metadata(const vx_session *session, const vx_data_source *source, vx_error **err);
+
+/**
+ * Retain serialized metadata only, dropping the prepared footer in the returned handle.
+ *
+ * # Safety
+ * metadata must be live or NULL; non-null err must be writable.
+ */
+const vx_file_metadata *vx_file_metadata_serialized_only(const vx_file_metadata *metadata, vx_error **err);
+
+/**
+ * Parse a fresh footer from detached immutable bytes, without file I/O or serialization.
+ *
+ * # Safety
+ * session and metadata must be live or NULL; non-null err must be writable.
+ */
+const vx_file_metadata *
+vx_file_metadata_reparse(const vx_session *session, const vx_file_metadata *metadata, vx_error **err);
+
+/**
+ * Reopen an owned reader with a known footer and the descriptor's file size, without I/O.
+ * The caller must validate that metadata describes this reader's immutable byte generation.
+ * Ownership transfer follows `vx_data_source_new_read_source`, also on errors.
+ * NULL assembly limits disable assembly. No initial-read segments are retained.
+ *
+ * # Safety
+ * Handles/descriptors must be live/readable or NULL; callbacks obey the host-reader contract.
+ * `err`, if non-NULL, must be writable.
+ */
+const vx_data_source *
+vx_data_source_new_read_source_with_metadata(const vx_session *session,
+                                             const vx_host_read_source *source,
+                                             const vx_host_read_assembly_limits *assembly_limits,
+                                             const vx_file_metadata *metadata,
+                                             vx_error **err);
+
+/**
+ * Open one Vortex file over an owned positional reader, bypassing path-keyed footer caches.
+ *
+ * If `source` and its `release` callback are non-NULL, ownership of its context
+ * transfers at entry, including on validation/open failure; do not reuse the
+ * descriptor. A missing descriptor or release callback is rejected without
+ * taking ownership. The descriptor itself is copied. NULL context is allowed.
+ * The owner survives dependent scans and active callbacks. Dropping a waiting
+ * scan cannot cancel an already-started callback or release its destinations.
+ *
+ * # Safety
+ * `source` must be readable for the call; its callbacks must obey the descriptor
+ * contract. `session` must be live or NULL; `err`, if non-NULL, must be writable.
+ */
+const vx_data_source *
+vx_data_source_new_read_source(const vx_session *session, const vx_host_read_source *source, vx_error **err);
+
+/**
+ * Open a Vortex file using bounded callback fragments and lifetime-accounted assembly.
+ *
+ * Ownership transfer follows [`vx_data_source_new_read_source`], including invalid
+ * session or assembly limits. Both assembly limits must be nonzero and fit the
+ * platform's allocation capacity; the logical bound must not exceed the live bound.
+ * Every read, including metadata, uses the same live budget. A fragmented request
+ * whose alignment exceeds `source.max_read_bytes` is explicitly rejected.
+ *
+ * # Safety
+ * `source` and `assembly_limits` must be readable or NULL; callbacks must obey the
+ * descriptor contract. `session` must be live or NULL; `err`, if non-NULL, writable.
+ */
+const vx_data_source *
+vx_data_source_new_read_source_with_assembly(const vx_session *session,
+                                             const vx_host_read_source *source,
+                                             const vx_host_read_assembly_limits *assembly_limits,
+                                             vx_error **err);
+
+/**
+ * Free a vx_segment_hint_plan
+ */
+void vx_segment_hint_plan_free(const vx_segment_hint_plan *ptr);
+
+/**
+ * Plan metadata-only encoded ranges for literal top-level fields and half-open rows.
+ * Empty fields select no fields, except required nullable struct validity. A successful
+ * result owns its ranges; no read, path open, predicate evaluation or zone-map pruning occurs.
+ * Invalid input/metadata is an error, distinct from an advisory refusal.
+ *
+ * # Safety
+ * Handles/options must be live or NULL. `fields` must describe `field_count` readable entries,
+ * each non-NULL field pointer must describe its declared readable bytes. NULL requires zero
+ * count/length. `err`, if non-NULL, must be writable. All input borrows last only for this call.
+ */
+const vx_segment_hint_plan *vx_data_source_segment_hints(const vx_data_source *ds,
+                                                         const vx_segment_hint_field *fields,
+                                                         uint64_t field_count,
+                                                         uint64_t row_begin,
+                                                         uint64_t row_end,
+                                                         const vx_segment_hint_limits *limits,
+                                                         vx_error **err);
+
+/**
+ * Read the outcome of a live, non-NULL plan.
+ * # Safety
+ * `plan` must be a live plan.
+ */
+vx_segment_hint_status vx_segment_hint_plan_status(const vx_segment_hint_plan *plan);
+
+/**
+ * Borrow immutable ranges until plan free. Empty results have length zero.
+ * # Safety
+ * `plan` must be a live plan.
+ */
+const vx_segment_hint_range *vx_segment_hint_plan_ranges(const vx_segment_hint_plan *plan);
+
+/**
+ * Read range count of a live plan.
+ * # Safety
+ * `plan` must be a live plan.
+ */
+uint64_t vx_segment_hint_plan_len(const vx_segment_hint_plan *plan);
 
 /**
  * Free a vx_dtype
@@ -1085,7 +1659,11 @@ void vx_error_free(const vx_error *ptr);
 vx_view vx_error_message(const vx_error *error);
 
 /**
- * Return category code for "error".
+ * Return the error category, or VX_ERROR_CODE_OTHER for a NULL handle.
+ *
+ * # Safety
+ *
+ * A non-NULL `error` must be a live `vx_error` handle.
  */
 vx_error_code vx_error_get_code(const vx_error *error);
 
@@ -1116,6 +1694,21 @@ vx_expression *vx_expression_root(void);
  * Increase reference count on vx_expression
  */
 vx_expression *vx_expression_clone(const vx_expression *ptr);
+
+/**
+ * Bind and optimize a filter against an input dtype without reading any rows.
+ *
+ * Returns 0 on success, or 1 and writes `err` on failure. Binding and optimization
+ * failures have the Compute category; a non-boolean result is InvalidArgument.
+ * The expression and dtype remain borrowed. This validates the filter even for empty scans;
+ * failures that depend on row values can still occur during execution.
+ *
+ * # Safety
+ *
+ * `expression` and `dtype` must be null or live borrowed handles. `err` must be null
+ * or writable for one error pointer. Null input handles return InvalidArgument.
+ */
+int32_t vx_expression_validate_filter(const vx_expression *expression, const vx_dtype *dtype, vx_error **err);
 
 /**
  * Create a literal expression from a scalar.
@@ -1157,17 +1750,36 @@ vx_expression *vx_expression_literal(const vx_scalar *scalar, vx_error **err);
  *
  * Returns a DTYPE_STRUCT array with selected fields.
  * Returns NULL if `child` is NULL, `names` is NULL with `len > 0`, or any field name is not
- * valid UTF-8.
+ * valid UTF-8. Use `vx_expression_select_checked` to receive an error.
  *
  * Example:
  *
  * vx_expression* root = vx_expression_root();
- * const char* names[] = {"name", "age"};
+ * vx_view names[] = {{"name", 4}, {"age", 3}};
  * vx_expression* select = vx_expression_select(names, 2, root);
  * vx_expression_free(select);
  * vx_expression_free(root);
+ *
+ * # Safety
+ *
+ * `names` must be valid for `len` views (or NULL when `len == 0`), with each view
+ * valid for its byte length. `child` must be NULL or a live expression.
  */
 vx_expression *vx_expression_select(const vx_view *names, size_t len, const vx_expression *child);
+
+/**
+ * Create a field-selection expression, reporting invalid names or a NULL child
+ * as InvalidArgument through `err` and returning NULL. Missing fields are
+ * reported when binding or applying the expression.
+ *
+ * # Safety
+ *
+ * `names` must be valid for `len` views (or NULL when `len == 0`), with each view
+ * valid for its byte length. `child` must be NULL or a live expression. `err` must
+ * be NULL or point to writable storage for one error pointer.
+ */
+vx_expression *
+vx_expression_select_checked(const vx_view *names, size_t len, const vx_expression *child, vx_error **err);
 
 /**
  * Create an AND expression for multiple child expressions.
@@ -1218,6 +1830,71 @@ vx_expression *vx_expression_not(const vx_expression *child);
  * Returns a boolean array indicating which positions contain null values.
  */
 vx_expression *vx_expression_is_null(const vx_expression *child);
+
+/**
+ * Create a non-nullable boolean expression that is true where the child is not null.
+ * Borrows `child`; returns an owned expression or null with an optional error.
+ *
+ * # Safety
+ *
+ * `child` must be null or a live borrowed expression. Non-null `err` must be writable for one
+ * error pointer. Free returned expressions with `vx_expression_free` and errors with
+ * `vx_error_free`.
+ */
+vx_expression *vx_expression_is_not_null(const vx_expression *child, vx_error **err);
+
+/**
+ * Create `needle IN (list)` with the following null semantics:
+ * - A null needle or null list yields null, including a null needle with an empty list.
+ * - Otherwise, a matching value yields true, even if the list also contains null.
+ * - A non-match yields null if the list contains a null element, otherwise false.
+ *
+ * Vortex defines an empty list as false for a non-null needle and null for a null needle.
+ * Negation preserves that null. SQL consumers must fold empty IN/NOT IN before pushdown
+ * when their empty-list semantics differ.
+ * Floats match by bit pattern: -0.0 differs from +0.0, and NaN matches only the same payload.
+ * Callers must decline float IN/NOT IN pushdown unless every list element is non-zero and non-NaN.
+ * The list must be a literal with a List dtype; other expressions return an error at construction.
+ * Callers must match its element dtype to the needle's dtype, ignoring nullability, before pushdown.
+ * Mismatches surface in `vx_array_apply`, or at partition execution for scan filters (for example,
+ * in a partition-scan entry point or `vx_partition_next`).
+ * Borrows both inputs; returns an owned expression or null with an optional error.
+ *
+ * # Safety
+ *
+ * `needle` and `list` must be null or live borrowed expressions. Non-null `err` must be writable
+ * for one error pointer. Free returned expressions with `vx_expression_free` and errors with
+ * `vx_error_free`.
+ */
+vx_expression *vx_expression_in_list(const vx_expression *needle, const vx_expression *list, vx_error **err);
+
+/**
+ * Create a checked SQL IN expression. See `vx_expression_in_list` for
+ * literal-list requirements and null and floating-point comparison semantics.
+ *
+ * # Safety
+ *
+ * Non-NULL inputs must be live expression handles. A non-NULL `err` must
+ * point to writable storage for one error pointer.
+ */
+vx_expression *vx_expression_in(const vx_expression *needle, const vx_expression *list, vx_error **err);
+
+/**
+ * Create a case-sensitive, non-negated LIKE expression.
+ *
+ * `%` matches any sequence and `_` matches one character. Backslash escapes the next
+ * pattern character. A null input or pattern yields null. Input and pattern must have
+ * Utf8 dtypes; incompatible types fail filter validation or application.
+ * Borrows and clones both inputs; they may be freed after this call. Returns an owned
+ * expression, or null with an optional error.
+ *
+ * # Safety
+ *
+ * `child` and `pattern` must be null or live borrowed expressions. Non-null `err` must
+ * be writable for one error pointer. Free returned expressions with `vx_expression_free`
+ * and errors with `vx_error_free`.
+ */
+vx_expression *vx_expression_like(const vx_expression *child, const vx_expression *pattern, vx_error **err);
 
 /**
  * Create an expression that extracts a named field from a struct expression.
@@ -1554,6 +2231,16 @@ vx_scalar_new_decimal_i64(int64_t value, uint8_t precision, int8_t scale, bool i
 int64_t vx_scalar_get_decimal_i64(const vx_scalar *scalar);
 
 /**
+ * Copy a decimal's signed 128-bit unscaled value as 16 little-endian bytes.
+ * Returns 0 on success, or 1 and sets `err` if the scalar is null, not decimal, or out of range.
+ *
+ * # Safety
+ * `scalar` must be live or NULL; `bytes16`, if non-NULL, must be writable for 16 bytes;
+ * `err`, if non-NULL, must be writable.
+ */
+int vx_scalar_get_decimal_i128_le(const vx_scalar *scalar, uint8_t *bytes16, vx_error **err);
+
+/**
  * Create a decimal scalar.
  *
  * The unscaled value is read from a 16-byte little-endian signed integer
@@ -1585,6 +2272,14 @@ vx_scalar *vx_scalar_new_decimal_i256_le(const uint8_t *bytes32,
  * Create a list scalar.
  *
  * NULL "elements" are allowed only if len == 0.
+ * Element dtypes must match "element_dtype", ignoring nullability.
+ *
+ * # Safety
+ *
+ * Non-null "element_dtype" and element handles must be live borrowed handles. Non-null
+ * "elements" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+ * for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+ * free functions.
  */
 vx_scalar *vx_scalar_new_list(const vx_dtype *element_dtype,
                               const vx_scalar *const *elements,
@@ -1596,6 +2291,14 @@ vx_scalar *vx_scalar_new_list(const vx_dtype *element_dtype,
  * Create a fixed-size list scalar.
  *
  * NULL "elements" are allowed only if len == 0.
+ * Element dtypes must match "element_dtype", ignoring nullability.
+ *
+ * # Safety
+ *
+ * Non-null "element_dtype" and element handles must be live borrowed handles. Non-null
+ * "elements" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+ * for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+ * free functions.
  */
 vx_scalar *vx_scalar_new_fixed_size_list(const vx_dtype *element_dtype,
                                          const vx_scalar *const *elements,
@@ -1607,6 +2310,14 @@ vx_scalar *vx_scalar_new_fixed_size_list(const vx_dtype *element_dtype,
  * Create a struct scalar.
  *
  * NULL "fields" are allowed only if len == 0.
+ * Field dtypes must match "struct_dtype" in order, ignoring nullability.
+ *
+ * # Safety
+ *
+ * Non-null "struct_dtype" and field handles must be live borrowed handles. Non-null
+ * "fields" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+ * for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+ * free functions.
  */
 vx_scalar *vx_scalar_new_struct(const vx_dtype *struct_dtype,
                                 const vx_scalar *const *fields,
@@ -1639,6 +2350,20 @@ vx_scan *vx_data_source_scan(const vx_data_source *data_source,
                              const vx_scan_options *options,
                              vx_estimate *estimate,
                              vx_error **err);
+
+/**
+ * Scan a data source with a request-scoped output batching policy.
+ *
+ * `output_policy` is 0 for the existing default, or 1 for natural boundaries.
+ * Natural boundaries are supported by layout-backed sources and do not disable sparse
+ * selection optimizations. Unknown policy values return an error before scanning.
+ * Options, ownership and error handling are identical to `vx_data_source_scan`.
+ */
+vx_scan *vx_data_source_scan_with_output_policy(const vx_data_source *data_source,
+                                                const vx_scan_options *options,
+                                                uint32_t output_policy,
+                                                vx_estimate *estimate,
+                                                vx_error **err);
 
 /**
  * Return scan's dtype.

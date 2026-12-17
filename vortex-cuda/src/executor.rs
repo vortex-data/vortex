@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use tracing::debug;
 use tracing::trace;
 use vortex::array::ArrayRef;
@@ -14,18 +16,27 @@ use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::Bool;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::Extension;
 use vortex::array::arrays::ExtensionArray;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::bool::BoolDataParts;
+use vortex::array::arrays::bool::BoolSlots;
+use vortex::array::arrays::decimal::DecimalSlots;
 use vortex::array::arrays::extension::ExtensionArrayExt;
+use vortex::array::arrays::fixed_size_list::FixedSizeListSlots;
+use vortex::array::arrays::listview::ListViewSlots;
+use vortex::array::arrays::primitive::PrimitiveSlots;
 use vortex::array::arrays::struct_::StructDataParts;
+use vortex::array::arrays::struct_::StructSlots;
+use vortex::array::arrays::varbinview::VarBinViewSlots;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::validity::Validity;
 use vortex::dtype::DType;
+use vortex::dtype::DecimalType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
@@ -39,17 +50,22 @@ use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::LaunchArgs;
 use vortex_cuda_driver::LaunchConfig;
+use vortex_cuda_driver::PushKernelArg;
 use vortex_cuda_driver::ValidAsZeroBits;
 
 use crate::CudaSession;
 use crate::DictionaryExport;
 use crate::ExportDeviceArray;
+use crate::VarBinExportLayout;
+use crate::arrow::small_dict::HostDictionary;
 use crate::hybrid_dispatch;
 use crate::kernel::DefaultLaunchStrategy;
 use crate::kernel::LaunchStrategy;
 use crate::kernel::LaunchStrategyExt;
 use crate::kernel::default_launch_config;
 use crate::kernel::launch_cuda_kernel_with_config;
+use crate::kernel::string::device_sms;
+use crate::kernel::string::launch_shape;
 use crate::session::CudaSessionExt;
 use crate::stream::VortexCudaStream;
 
@@ -100,6 +116,22 @@ pub struct CudaExecutionCtx {
     cuda_session: CudaSession,
     strategy: Arc<dyn LaunchStrategy>,
     dispatch_mode: CudaDispatchMode,
+    require_gpu_decode: bool,
+    pub(crate) dictionary_export_fields: Option<Vec<String>>,
+    pub(crate) export_preserve_dictionary: bool,
+    pub(crate) integer_export_fields: Vec<(String, PType)>,
+    pub(crate) export_integer_type: Option<PType>,
+    pub(crate) fused_filter: Option<crate::fused_filter::FusedFilterRequest>,
+    pub(crate) fused_export_active: bool,
+    pub(crate) defer_checked_output: bool,
+    pub(crate) small_binary_dictionaries: Vec<(ArrayRef, Arc<HostDictionary>)>,
+    // Prepared tables for the current fused batch, independent of the bounded cache.
+    pub(crate) fused_binary_dictionaries: Vec<Arc<HostDictionary>>,
+    checked_output_flag: Option<CudaSlice<u32>>,
+    checked_output_errors: Vec<Arc<str>>,
+    pub(crate) decimal_export_fields: Vec<(String, DecimalType)>,
+    pub(crate) export_field_depth: usize,
+    pub(crate) export_decimal_type: Option<DecimalType>,
 }
 
 impl CudaExecutionCtx {
@@ -112,7 +144,167 @@ impl CudaExecutionCtx {
             cuda_session,
             strategy: Arc::new(DefaultLaunchStrategy),
             dispatch_mode: CudaDispatchMode::Auto,
+            require_gpu_decode: Default::default(),
+            dictionary_export_fields: Default::default(),
+            export_preserve_dictionary: Default::default(),
+            integer_export_fields: Default::default(),
+            export_integer_type: Default::default(),
+            fused_filter: Default::default(),
+            fused_export_active: false,
+            defer_checked_output: Default::default(),
+            small_binary_dictionaries: Default::default(),
+            fused_binary_dictionaries: Default::default(),
+            checked_output_flag: Default::default(),
+            checked_output_errors: Default::default(),
+            decimal_export_fields: Default::default(),
+            export_field_depth: Default::default(),
+            export_decimal_type: Default::default(),
         }
+    }
+
+    /// Preserve only eligible, single-level string dictionaries in these top-level fields.
+    /// All other fields retain the decoded export contract, including nested dictionaries.
+    pub fn with_dictionary_export_fields(mut self, fields: Vec<String>) -> Self {
+        self.dictionary_export_fields =
+            Some(if self.cuda_session.integration_options().engine_types {
+                fields
+            } else {
+                Vec::new()
+            });
+        self
+    }
+
+    pub(crate) fn has_selective_dictionary_export(&self) -> bool {
+        self.dictionary_export_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.is_empty())
+    }
+
+    pub(crate) fn preserve_dictionary(&self) -> bool {
+        if !self.cuda_session.integration_options().engine_types {
+            return false;
+        }
+        self.dictionary_export_fields.as_ref().map_or_else(
+            || self.cuda_session().dictionary_export() == DictionaryExport::Preserve,
+            |_| self.export_preserve_dictionary,
+        )
+    }
+
+    /// Export named top-level decimals directly as checked i32/i64 carriers. The caller must
+    /// restore the declared logical type at its scan boundary. Other fields are unchanged.
+    pub fn with_decimal_export_fields(mut self, fields: Vec<(String, DecimalType)>) -> Self {
+        self.decimal_export_fields = if self.cuda_session.integration_options().engine_types {
+            fields
+        } else {
+            Vec::new()
+        };
+        self
+    }
+
+    /// Configure a resident two-wave decode. Source metadata supplies the pin-scoped cache.
+    pub fn with_fused_filter(
+        mut self,
+        request: crate::fused_filter::FusedFilterRequest,
+    ) -> VortexResult<Self> {
+        request.validate()?;
+        vortex_ensure!(
+            self.cuda_session.integration_options().fused_filter,
+            "fused filter integration is disabled"
+        );
+        vortex_ensure!(
+            self.cuda_session.integration_options().fused_membership
+                || request.membership.is_empty(),
+            "fused membership integration is disabled"
+        );
+        vortex_ensure!(
+            self.cuda_session.integration_options().fused_strings || request.equalities.is_empty(),
+            "fused string equalities are disabled"
+        );
+        self.fused_filter = Some(request);
+        Ok(self)
+    }
+
+    /// Export named integer/DATE fields directly into checked physical carriers.
+    /// Callers must restore logical SQL metadata. Unsupported shapes must be declined at inspection.
+    pub fn with_integer_export_fields(mut self, fields: Vec<(String, PType)>) -> Self {
+        self.integer_export_fields = if self.cuda_session.integration_options().engine_types {
+            fields
+        } else {
+            Vec::new()
+        };
+        self
+    }
+
+    // All final checked stores in an export OR into the same flag on this stream.
+    pub(crate) fn take_checked_output_flag(&mut self) -> VortexResult<CudaSlice<u32>> {
+        if let Some(flag) = self.checked_output_flag.take() {
+            return Ok(flag);
+        }
+        let mut flag = self.device_alloc::<u32>(1)?;
+        self.stream()
+            .memset_zeros(&mut flag)
+            .map_err(|err| vortex_err!("checked export flag: {err}"))?;
+        Ok(flag)
+    }
+
+    pub(crate) fn put_checked_output_flag(
+        &mut self,
+        flag: CudaSlice<u32>,
+        error: impl Into<Arc<str>>,
+    ) {
+        let error = error.into();
+        self.checked_output_flag = Some(flag);
+        if !self.checked_output_errors.contains(&error) {
+            self.checked_output_errors.push(error);
+        }
+    }
+
+    pub(crate) async fn validate_checked_output(&mut self) -> VortexResult<()> {
+        if self.defer_checked_output {
+            return Ok(());
+        }
+        self.validate_selection().await
+    }
+    pub(crate) async fn validate_selection(&mut self) -> VortexResult<()> {
+        let Some(flag) = self.checked_output_flag.take() else {
+            return Ok(());
+        };
+        let errors = std::mem::take(&mut self.checked_output_errors);
+        let host = self
+            .cuda_session()
+            .pinned_buffer_pool()
+            .get(size_of::<u32>())?;
+        let value = host.read_u32(&flag, self.stream()).await?;
+        vortex_ensure!(
+            value == 0,
+            "checked export overflow or invalid index: {}",
+            errors.join(", ")
+        );
+        Ok(())
+    }
+
+    /// Reject CPU decompression substituted for an unavailable or failed GPU decoder.
+    /// Canonical/empty handling, host predicates, metadata preparation and Arrow representation
+    /// work remain permitted. This per-context setting defaults to false and applies recursively.
+    pub fn with_require_gpu_decode(mut self, required: bool) -> Self {
+        self.require_gpu_decode = required;
+        self
+    }
+
+    /// Whether this context prohibits CPU decoder fallback (not all host-side execution).
+    pub fn require_gpu_decode(&self) -> bool {
+        self.require_gpu_decode
+    }
+
+    /// Choose the Arrow layout for variable-length values in this context.
+    pub fn with_varbin_export_layout(mut self, layout: VarBinExportLayout) -> Self {
+        self.cuda_session = self.cuda_session.with_varbin_export_layout(layout);
+        self
+    }
+
+    pub(crate) fn discard_checked_output(&mut self) {
+        self.checked_output_flag = None;
+        self.checked_output_errors.clear();
     }
 
     /// Get a mutable handle to the CPU execution context.
@@ -129,6 +321,21 @@ impl CudaExecutionCtx {
             cuda_session: self.cuda_session.clone(),
             strategy: Arc::clone(&self.strategy),
             dispatch_mode: self.dispatch_mode,
+            require_gpu_decode: self.require_gpu_decode,
+            dictionary_export_fields: self.dictionary_export_fields.clone(),
+            export_preserve_dictionary: self.export_preserve_dictionary,
+            integer_export_fields: self.integer_export_fields.clone(),
+            export_integer_type: self.export_integer_type,
+            fused_filter: self.fused_filter.clone(),
+            fused_export_active: self.fused_export_active,
+            defer_checked_output: Default::default(),
+            small_binary_dictionaries: self.small_binary_dictionaries.clone(),
+            fused_binary_dictionaries: self.fused_binary_dictionaries.clone(),
+            checked_output_flag: Default::default(),
+            checked_output_errors: Default::default(),
+            decimal_export_fields: self.decimal_export_fields.clone(),
+            export_field_depth: self.export_field_depth,
+            export_decimal_type: self.export_decimal_type,
         })
     }
 
@@ -159,8 +366,7 @@ impl CudaExecutionCtx {
     /// Perform an external kernel launch, recording events if the configured [`LaunchStrategy`]
     /// requests them.
     ///
-    /// We use CUB and NVCOMP routines, and those don't match the normal launch entrypoints, so
-    /// we bracket the whole call rather than each kernel the routine launches internally.
+    /// nvCOMP launches its own kernels, so we bracket the whole call rather than each kernel.
     pub fn launch_external<F: FnMut() -> VortexResult<()>>(
         &self,
         len: usize,
@@ -186,6 +392,27 @@ impl CudaExecutionCtx {
         F: FnOnce(&mut LaunchArgs<'a>),
     {
         self.launch_kernel_config(function, default_launch_config(len)?, len, build_args)
+    }
+
+    /// Launch variable-work rows with an explicit trailing rows-per-thread scalar.
+    pub(crate) fn launch_string_kernel<'a, F>(
+        &'a mut self,
+        function: &'a CudaFunction,
+        len: usize,
+        build_args: F,
+    ) -> VortexResult<()>
+    where
+        F: FnOnce(&mut LaunchArgs<'a>),
+    {
+        if len == 0 {
+            return Ok(());
+        }
+        let sms = device_sms(self.stream.context())?;
+        let (config, rows_per_thread) = launch_shape(len, sms)?;
+        self.launch_kernel_config(function, config, len, |args| {
+            build_args(args);
+            args.arg(rows_per_thread);
+        })
     }
 
     /// Launch a function with args provided by the `build_args` closure, with an explicit
@@ -276,14 +503,44 @@ impl CudaExecutionCtx {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. Later work on this stream and tracked reads
-    /// on other streams are ordered after the upload, even if it is still in flight. The driver
-    /// may wait for the copy as a fallback.
+    /// Callers can reuse or free `data` on return: non-empty uploads wait for the payload copy
+    /// (and any preceding work on this stream) to finish before returning. Tail-padding zeroing is
+    /// enqueued afterward on this stream and may still be in flight; later work on this stream and
+    /// tracked reads on other streams are ordered after it.
     pub fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
     {
         self.stream.copy_to_device(data)
+    }
+
+    /// Uploads small host descriptors or constant tables via the session's pooled page-locked
+    /// buffers so enqueueing the H2D DMA never synchronizes this CUDA stream.
+    pub(crate) fn clone_htod_pooled<T>(&self, values: &[T]) -> VortexResult<CudaSlice<T>>
+    where
+        T: DeviceRepr + ValidAsZeroBits + Send + Sync + 'static,
+    {
+        let byte_len = size_of_val(values);
+        let mut device = self.device_alloc::<T>(values.len())?;
+        if byte_len == 0 {
+            return Ok(device);
+        }
+        if byte_len > 64 * 1024 {
+            self.stream
+                .memcpy_htod_borrowed(values, &mut device)
+                .map_err(vortex::error::VortexError::external)?;
+            return Ok(device);
+        }
+        let mut pinned = self.cuda_session.pinned_buffer_pool().get(byte_len)?;
+        // SAFETY: `T: DeviceRepr` is `Copy` plain data, so `values` spans `byte_len` initialized
+        // bytes, and `T: ValidAsZeroBits` accepts any written byte pattern.
+        let src_bytes =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
+        pinned.as_mut_slice().copy_from_slice(src_bytes);
+        let mut dst_bytes = unsafe { device.transmute_mut::<u8>(byte_len) }
+            .ok_or_else(|| vortex_err!("pooled upload view extent mismatch"))?;
+        pinned.copy_to_device(&self.stream, 0..byte_len, &mut dst_bytes)?;
+        Ok(device)
     }
 
     /// Ensures a buffer is resident on the device, copying from host if necessary.
@@ -356,9 +613,9 @@ impl CudaExecutionCtx {
 ///
 /// ## Borrowed vs. pooled host memory
 ///
-/// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns,
-/// even if the stream is still busy. The driver waits for the transfer if needed to ensure CUDA
-/// no longer reads the source.
+/// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns:
+/// non-empty uploads synchronize the stream after the payload copy so CUDA no longer reads the
+/// source, while any tail-padding zeroing enqueued afterward may remain in flight.
 ///
 /// Copies from pooled pinned buffers can overlap with CPU work. The pool keeps the page-locked
 /// allocation alive until the DMA transfer completes.
@@ -404,6 +661,62 @@ pub(crate) async fn execute_validity_cuda(
     Ok(Validity::Array(
         BoolArray::new_handle(bits, meta.offset(), meta.len(), Validity::NonNullable).into_array(),
     ))
+}
+
+pub(crate) fn execute_canonical_validity_cuda(
+    canonical: Canonical,
+    ctx: &mut CudaExecutionCtx,
+) -> BoxFuture<'_, VortexResult<Canonical>> {
+    async move {
+        let validity_slot = match &canonical {
+            Canonical::Bool(_) => Some(BoolSlots::VALIDITY_CHILD),
+            Canonical::Primitive(_) => Some(PrimitiveSlots::VALIDITY_CHILD),
+            Canonical::Decimal(_) => Some(DecimalSlots::VALIDITY_CHILD),
+            Canonical::VarBinView(_) => Some(VarBinViewSlots::VALIDITY_CHILD),
+            Canonical::List(_) => Some(ListViewSlots::VALIDITY_CHILD),
+            Canonical::FixedSizeList(_) => Some(FixedSizeListSlots::VALIDITY_CHILD),
+            Canonical::Struct(_) => Some(StructSlots::VALIDITY_CHILD),
+            // These layouts delegate validity to their storage or type IDs, or have none.
+            _ => None,
+        };
+        let mut array = canonical.into_array();
+        let has_array_validity =
+            validity_slot.is_some() && matches!(array.validity()?, Validity::Array(_));
+        for index in 0..array.slots().len() {
+            let Some(child) = array.slots()[index].clone() else {
+                continue;
+            };
+            let replacement = if Some(index) == validity_slot && has_array_validity {
+                if child.is::<Bool>() && !child.is_host() {
+                    continue;
+                }
+                let validity =
+                    execute_validity_cuda(Validity::Array(child), array.len(), ctx).await?;
+                let Validity::Array(bits) = validity else {
+                    vortex_bail!("array-backed CUDA validity must remain array-backed");
+                };
+                bits
+            } else if child.is_canonical() {
+                let child = child.execute::<Canonical>(ctx.execution_ctx())?;
+                execute_canonical_validity_cuda(child, ctx)
+                    .await?
+                    .into_array()
+            } else {
+                continue;
+            };
+            if array.slots()[index]
+                .as_ref()
+                .is_some_and(|child| ArrayRef::ptr_eq(child, &replacement))
+            {
+                continue;
+            }
+            // SAFETY: CUDA validity execution changes only physical representation; the
+            // child retains its logical values, dtype and length, and parent stats stay valid.
+            array = unsafe { array.with_slot(index, replacement)? };
+        }
+        array.execute::<Canonical>(ctx.execution_ctx())
+    }
+    .boxed()
 }
 
 /// Extension trait for executing arrays on CUDA.
@@ -462,7 +775,8 @@ impl CudaArrayExt for ArrayRef {
 
         if array.is_canonical() || array.is_empty() {
             trace!(encoding = ?array.encoding_id(), "skipping canonical");
-            return array.execute(&mut ctx.ctx);
+            let canonical = array.execute(&mut ctx.ctx)?;
+            return execute_canonical_validity_cuda(canonical, ctx).await;
         }
 
         // Try all GPU execution strategies: fused dynamic dispatch, partial
@@ -470,7 +784,7 @@ impl CudaArrayExt for ArrayRef {
         // If none succeed, fall back to CPU execution only when all buffers
         // remain host-resident.
         let gpu_error = match hybrid_dispatch::try_gpu_dispatch(&array, ctx).await {
-            Ok(canonical) => return Ok(canonical),
+            Ok(canonical) => return execute_canonical_validity_cuda(canonical, ctx).await,
             Err(e) => {
                 debug!(
                     encoding = %array.encoding_id(),
@@ -481,6 +795,14 @@ impl CudaArrayExt for ArrayRef {
             }
         };
 
+        if crate::DeviceAllocationFailure::is_in(&gpu_error) {
+            return Err(gpu_error);
+        }
+        if ctx.require_gpu_decode() {
+            return Err(
+                gpu_error.with_context(format!("GPU decode required for {}", array.encoding_id()))
+            );
+        }
         if !array.is_host() {
             vortex_bail!(
                 "GPU execution for encoding {} failed ({gpu_error}); CPU fallback with device-resident buffers is not supported",

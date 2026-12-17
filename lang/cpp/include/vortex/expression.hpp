@@ -35,6 +35,11 @@ public:
     Expression operator[](std::string_view field) const;
 
     Expression is_null() const;
+    Expression is_not_null() const;
+
+    // Bind and optimize this expression against dtype, requiring a boolean result.
+    // Throws VortexException for missing fields, incompatible types, or a non-boolean result.
+    void validate_filter(const DataType &dtype) const;
 
     /*
      * Extract fields from a Struct. Output DataType is a Struct.
@@ -129,6 +134,12 @@ Expression or_all(std::span<const Expression> children);
 
 Expression logical_not(const Expression &child);
 Expression is_null(const Expression &child);
+// True where the child is not null.
+Expression is_not_null(const Expression &child);
+/** Build a literal-list membership expression with Vortex's semantics; see vx_expression_in_list. */
+Expression in_list(const Expression &needle, const Expression &list);
+/** Case-sensitive LIKE with Vortex's backslash escape and null semantics; see vx_expression_like. */
+Expression like(const Expression &child, const Expression &pattern);
 Expression list_contains(const Expression &list, const Expression &value);
 
 /**

@@ -11489,17 +11489,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vortex-cub"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "libloading",
- "paste",
- "vortex-array",
- "vortex-cuda-macros",
-]
-
-[[package]]
 name = "vortex-cuda"
 version = "0.1.0"
 dependencies = [
@@ -11507,6 +11496,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bindgen",
+ "bytes",
  "codspeed-criterion-compat-walltime",
  "fastlanes",
  "futures",
@@ -11526,7 +11516,6 @@ dependencies = [
  "vortex",
  "vortex-array",
  "vortex-arrow",
- "vortex-cub",
  "vortex-cuda",
  "vortex-cuda-driver",
  "vortex-cuda-macros",
@@ -11556,6 +11545,8 @@ dependencies = [
  "arrow-schema 60.2.0",
  "cbindgen",
  "futures",
+ "parking_lot 0.12.5",
+ "rstest",
  "tempfile",
  "vortex",
  "vortex-array",
@@ -11829,6 +11820,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -11836,6 +11828,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-edition",
+ "vortex-onpair",
 ]
 
 [[package]]
@@ -12174,6 +12167,7 @@ dependencies = [
  "hegeltest",
  "itertools 0.14.0",
  "mimalloc",
+ "parking_lot 0.12.5",
  "rand 0.10.4",
  "rstest",
  "serde",

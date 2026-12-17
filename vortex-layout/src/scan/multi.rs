@@ -40,8 +40,8 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
-use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
+use vortex_array::stream::ScanScope;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
@@ -53,6 +53,7 @@ use vortex_mask::Mask;
 use vortex_scan::DataSource;
 use vortex_scan::DataSourceScan;
 use vortex_scan::DataSourceScanRef;
+use vortex_scan::OutputBatchingPolicy;
 use vortex_scan::Partition;
 use vortex_scan::PartitionRef;
 use vortex_scan::PartitionStream;
@@ -64,6 +65,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutReaderRef;
 use crate::scan::limit::RowLimit;
 use crate::scan::scan_builder::ScanBuilder;
+use crate::scan::split_by::SplitBy;
 
 /// Default concurrency for opening deferred readers.
 const DEFAULT_CONCURRENCY: usize = 8;
@@ -342,6 +344,7 @@ impl DataSource for MultiLayoutDataSource {
 
 #[derive(Clone)]
 struct BoundScanRequest {
+    scope: Arc<ScanScope>,
     projection: BoundExpression,
     filter: SharedVortexResult<Option<BoundExpression>>,
     row_range: Option<Range<u64>>,
@@ -351,6 +354,7 @@ struct BoundScanRequest {
     ordered: bool,
     limit: Option<u64>,
     split_concurrency: Option<NonZeroUsize>,
+    output_batching_policy: OutputBatchingPolicy,
 }
 
 impl BoundScanRequest {
@@ -365,9 +369,11 @@ impl BoundScanRequest {
             ordered,
             limit,
             split_concurrency,
+            output_batching_policy,
         } = request;
 
         Ok(Self {
+            scope: Arc::default(),
             projection: projection.bind(dtype)?.optimize_recursive()?,
             filter: filter
                 .map(|expr| expr.bind(dtype)?.optimize_recursive())
@@ -381,6 +387,7 @@ impl BoundScanRequest {
             ordered,
             limit,
             split_concurrency,
+            output_batching_policy,
         })
     }
 
@@ -600,6 +607,7 @@ impl Partition for MultiLayoutPartition {
         let request = self.request;
         let filter = request.filter?;
         let mut builder = ScanBuilder::new(self.session, self.reader)
+            .with_scope(request.scope)
             .with_selection(request.selection)
             .with_projection(request.projection)
             .with_some_filter(filter)
@@ -614,12 +622,11 @@ impl Partition for MultiLayoutPartition {
             builder = builder.with_row_range(row_range);
         }
 
-        let dtype = builder.dtype()?;
-        let stream = builder.into_stream()?.boxed();
+        if request.output_batching_policy == OutputBatchingPolicy::NaturalBoundaries {
+            builder = builder.with_split_by(SplitBy::Layout);
+        }
 
-        Ok(ArrayStreamExt::boxed(ArrayStreamAdapter::new(
-            dtype, stream,
-        )))
+        Ok(ArrayStreamExt::boxed(builder.into_array_stream()?))
     }
 }
 

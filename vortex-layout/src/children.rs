@@ -43,6 +43,12 @@ pub trait LayoutChildren: 'static + Send + Sync {
         self.child(idx, dtype)
     }
 
+    /// Check the dtype of an already materialized child. A lazy adapter defers validation
+    /// until the caller requests the child.
+    fn validate_materialized_child(&self, _idx: usize, _dtype: &DType) -> VortexResult<()> {
+        Ok(())
+    }
+
     fn child_row_count(&self, idx: usize) -> u64;
 
     fn nchildren(&self) -> usize;
@@ -63,6 +69,17 @@ pub trait LayoutChildren: 'static + Send + Sync {
     /// Returns `None` if the child has children, or if only the materialized child can answer.
     /// The default returns `None`. An adapter that wraps another forwards it.
     fn leaf_child_segment_ids(&self, _idx: usize) -> Option<Vec<SegmentId>> {
+        None
+    }
+
+    /// Whether a child may be materialized for bounded hints. Unknown is false. The returned
+    /// layout must also pass `dyn_supports_segment_hints` before constructing its reader.
+    fn child_supports_segment_hints(&self, _idx: usize) -> bool {
+        false
+    }
+
+    /// Immediate child-slot count from metadata, without materializing the child; None is unknown.
+    fn child_nchildren(&self, _idx: usize) -> Option<usize> {
         None
     }
 }
@@ -88,6 +105,10 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
         self.as_ref().child_without_caching(idx, dtype)
     }
 
+    fn validate_materialized_child(&self, idx: usize, dtype: &DType) -> VortexResult<()> {
+        self.as_ref().validate_materialized_child(idx, dtype)
+    }
+
     fn child_row_count(&self, idx: usize) -> u64 {
         self.as_ref().child_row_count(idx)
     }
@@ -102,6 +123,14 @@ impl LayoutChildren for Arc<dyn LayoutChildren> {
 
     fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
         self.as_ref().leaf_child_segment_ids(idx)
+    }
+
+    fn child_supports_segment_hints(&self, idx: usize) -> bool {
+        self.as_ref().child_supports_segment_hints(idx)
+    }
+
+    fn child_nchildren(&self, idx: usize) -> Option<usize> {
+        self.as_ref().child_nchildren(idx)
     }
 }
 
@@ -137,6 +166,10 @@ impl LayoutChildren for OwnedLayoutChildren {
         Ok(Arc::clone(child))
     }
 
+    fn validate_materialized_child(&self, idx: usize, dtype: &DType) -> VortexResult<()> {
+        self.child(idx, dtype).map(drop)
+    }
+
     fn child_row_count(&self, idx: usize) -> u64 {
         self.0[idx].row_count()
     }
@@ -147,6 +180,16 @@ impl LayoutChildren for OwnedLayoutChildren {
 
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
+    }
+
+    fn child_supports_segment_hints(&self, idx: usize) -> bool {
+        self.0
+            .get(idx)
+            .is_some_and(|child| child.dyn_supports_segment_hints())
+    }
+
+    fn child_nchildren(&self, idx: usize) -> Option<usize> {
+        self.0.get(idx).map(|child| child.nchildren())
     }
 }
 
@@ -367,5 +410,21 @@ impl LayoutChildren for ViewedLayoutChildren {
         }
         let segments = fb_child.segments().unwrap_or_default();
         Some(segments.iter().map(SegmentId::from).collect())
+    }
+
+    fn child_supports_segment_hints(&self, idx: usize) -> bool {
+        let children = self.flatbuffer().children().unwrap_or_default();
+        if idx >= children.len() {
+            return false;
+        }
+        self.layout_read_ctx
+            .resolve(children.get(idx).encoding())
+            .and_then(|id| self.layouts.get(&id))
+            .is_some_and(|encoding| encoding.supports_segment_hints())
+    }
+
+    fn child_nchildren(&self, idx: usize) -> Option<usize> {
+        let children = self.flatbuffer().children().unwrap_or_default();
+        (idx < children.len()).then(|| children.get(idx).children().unwrap_or_default().len())
     }
 }

@@ -161,6 +161,32 @@ fn frees_follow_reads_on_other_streams() -> Result<(), DriverError> {
     Ok(())
 }
 
+/// Recycling an adopted buffer on its original stream follows outstanding reads on other streams.
+#[test]
+fn external_release_follows_reads() -> Result<(), DriverError> {
+    let Some((_context, owner, reader)) = streams() else {
+        return Ok(());
+    };
+    let bytes = 4 << 20;
+    let ptr = owner.alloc_raw(bytes)?;
+    let release = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&release);
+    // SAFETY: This is the sole owner of the allocation. Its release recycles and frees the
+    // whole range on the stream returned by the access tracker.
+    let mut source = unsafe {
+        crate::CudaSlice::<u8>::from_external(ptr, bytes, Arc::clone(&owner), move |stream| {
+            let clear = stream.memset_d8_raw(ptr, 0, bytes);
+            *observed.lock() = Some(clear.and_then(|()| stream.free_raw(ptr)));
+        })
+    };
+    owner.memcpy_htod_borrowed(&vec![7u8; bytes], &mut source)?;
+    let copy = reader.clone_dtod(&source)?;
+    drop(source);
+    release.lock().take().expect("release called")?;
+    assert!(reader.clone_dtoh(&copy)?.iter().all(|b| *b == 7));
+    Ok(())
+}
+
 /// Writes and cross-stream reads reuse events returned by earlier allocations.
 #[test]
 fn events_are_pooled() -> Result<(), DriverError> {
@@ -376,6 +402,34 @@ fn page_locked_slices_are_read_before_copies_return() -> Result<(), DriverError>
     assert!(host.iter().all(|byte| *byte == 2));
     // SAFETY: The copies accessing the memory completed.
     unsafe { memory::free_host(pointer) }?;
+    Ok(())
+}
+
+/// Large pageable allocations (often `mmap`-backed) and smaller heap allocations can be dropped
+/// or overwritten immediately after `memcpy_htod_borrowed` returns without racing driver staging.
+#[test]
+fn borrowed_pageable_uploads_can_be_freed_immediately() -> Result<(), DriverError> {
+    let Some((_context, stream, _)) = streams() else {
+        return Ok(());
+    };
+    let mut uploads = Vec::new();
+    for round in 1..=12u8 {
+        for (len, overwrite_before_drop) in [(16 << 20, false), (256 << 10, true)] {
+            // SAFETY: Fully initialized by `memcpy_htod_borrowed` before any read.
+            let mut device = unsafe { stream.alloc::<u8>(len) }?;
+            let mut host = vec![round; len];
+            stream.memcpy_htod_borrowed(&host, &mut device)?;
+            if overwrite_before_drop {
+                host.fill(!round);
+            }
+            drop(host);
+            uploads.push((round, device));
+        }
+    }
+    for (expected, device) in uploads {
+        let copied = stream.clone_dtoh(&device)?;
+        assert!(copied.into_iter().all(|byte| byte == expected));
+    }
     Ok(())
 }
 

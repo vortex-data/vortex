@@ -26,7 +26,7 @@ template <typename T>
 constexpr uint32_t FL_LANES = FL_CHUNK / (sizeof(T) * 8);
 
 // Compute the index in the FastLanes layout
-#define INDEX(row, lane) (FL_ORDER[row / 8] * 16 + (row % 8) * 128 + lane)
+#define INDEX(row, lane) (FL_ORDER[(row) / 8] * 16 + ((row) % 8) * 128 + (lane))
 
 // Create a mask with 'width' bits set
 #define MASK(T, width) (((T)1 << width) - 1)

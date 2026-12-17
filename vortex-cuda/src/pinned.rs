@@ -9,6 +9,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
+use vortex::buffer::Alignment;
+use vortex::buffer::ByteBuffer;
+use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
@@ -18,8 +21,11 @@ use vortex::utils::aliases::hash_map::HashMap;
 use vortex_cuda_driver::CudaContext;
 use vortex_cuda_driver::CudaEvent;
 use vortex_cuda_driver::CudaViewMut;
+use vortex_cuda_driver::DevicePtr;
+use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::DriverError;
 use vortex_cuda_driver::memory;
+use vortex_cuda_driver::sys;
 use vortex_cuda_driver::sys::CU_MEMHOSTALLOC_WRITECOMBINED;
 use vortex_cuda_driver::sys::CUevent_flags;
 
@@ -304,6 +310,61 @@ impl PooledPinnedBuffer {
             .vortex_expect("failed to access pinned host buffer")
     }
 
+    /// Copies device bytes into cacheable pinned storage, retaining it on cancellation.
+    pub(crate) async fn read_bytes<T: DeviceRepr>(
+        self,
+        source: &impl DevicePtr<T>,
+        stream: &VortexCudaStream,
+        alignment: Alignment,
+    ) -> VortexResult<ByteBuffer> {
+        vortex_ensure!(
+            &self.pool.ctx == stream.context(),
+            "pinned readback context mismatch"
+        );
+        let owner = Arc::new(self);
+        let pinned = owner
+            .inner
+            .as_ref()
+            .vortex_expect("buffer already consumed");
+        vortex_ensure_eq!(pinned.logical_len, source.num_bytes());
+        // A pooled buffer may have returned to its bucket with its previous transfer in flight.
+        stream.wait(&pinned.event).map_err(VortexError::external)?;
+        let (ptr, guard) = source.device_ptr(stream).map_err(VortexError::external)?;
+        // SAFETY: Both extents are live through enqueue. The stream's read guard tracks the
+        // device allocation, and the completion below retains the pinned owner through DMA.
+        let copied = unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                pinned.ptr.cast(),
+                ptr,
+                pinned.logical_len,
+                stream.cu_stream(),
+            )
+            .result()
+        };
+        let recorded = guard.finish();
+        crate::completion::Completion::record(Arc::clone(&stream.0), Arc::clone(&owner))?
+            .wait()
+            .await?;
+        copied.map_err(VortexError::external)?;
+        recorded.map_err(VortexError::external)?;
+        // SAFETY: The successful checked completion initialized every host byte.
+        let bytes = unsafe { std::slice::from_raw_parts(pinned.ptr, pinned.logical_len) };
+        Ok(ByteBuffer::copy_from_aligned(bytes, alignment))
+    }
+
+    /// Reads a single checked-kernel status word from device storage.
+    pub(crate) async fn read_u32(
+        self,
+        source: &impl DevicePtr<u32>,
+        stream: &VortexCudaStream,
+    ) -> VortexResult<u32> {
+        vortex_ensure_eq!(source.len(), 1);
+        let bytes = self
+            .read_bytes(source, stream, Alignment::of::<u32>())
+            .await?;
+        Ok(vortex::buffer::Buffer::<u32>::from_byte_buffer(bytes)[0])
+    }
+
     /// Shortens the logical length without reallocating the pinned buffer.
     ///
     /// This is an O(1) metadata update; the allocation capacity is unchanged.
@@ -431,6 +492,7 @@ mod tests {
         let stream = VortexCudaStream(
             ctx.new_stream()
                 .map_err(|e| vortex_err!("Failed to create stream: {e}"))?,
+            None,
         );
         Ok((pool, stream))
     }
@@ -559,6 +621,7 @@ mod tests {
                 .context()
                 .new_stream()
                 .map_err(|e| vortex_err!("Failed to create stream: {e}"))?,
+            None,
         );
         let second = reused.transfer_to_device(&other_stream)?;
         let host = second.copy_to_host_sync(Alignment::of::<u8>())?;
@@ -594,11 +657,13 @@ mod tests {
         let stream = VortexCudaStream(
             ctx.new_stream()
                 .map_err(|e| vortex_err!("Failed to create stream: {e}"))?,
+            None,
         );
         let other = VortexCudaStream(
             pool.ctx
                 .new_stream()
                 .map_err(|error| vortex_err!("{error}"))?,
+            None,
         );
         Ok((pool, stream, other))
     }
@@ -770,6 +835,7 @@ mod tests {
             context
                 .new_stream()
                 .map_err(|e| vortex_err!("Failed to create stream: {e}"))?,
+            None,
         );
         let mut pinned = pool.get(1024)?;
         pinned.as_mut_slice().fill(0xFF);

@@ -12,25 +12,55 @@ use arrow_array::ffi::from_ffi;
 use arrow_schema::Field;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
+use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Bool;
 use vortex::array::arrays::BoolArray;
+use vortex::array::arrays::Chunked;
+use vortex::array::arrays::Constant;
+use vortex::array::arrays::Decimal;
+use vortex::array::arrays::Dict;
+use vortex::array::arrays::Extension;
+use vortex::array::arrays::Filter;
 use vortex::array::arrays::FixedSizeBinary;
 use vortex::array::arrays::FixedSizeBinaryArray;
+use vortex::array::arrays::Masked;
 use vortex::array::arrays::NullArray;
 use vortex::array::arrays::Primitive;
 use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::Slice;
 use vortex::array::arrays::Struct;
+use vortex::array::arrays::VarBin;
 use vortex::array::arrays::VarBinView;
 use vortex::array::arrays::bool::BoolArrayExt;
+use vortex::array::arrays::dict::DictArraySlotsExt;
+use vortex::array::arrays::extension::ExtensionArrayExt;
 use vortex::array::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
+use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::arrays::varbin::VarBinArraySlotsExt;
+use vortex::array::match_each_integer_ptype;
 use vortex::array::validity::Validity;
 use vortex::buffer::BitBuffer;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;
+use vortex::dtype::IntegerPType;
+use vortex::dtype::PType;
 use vortex::dtype::half::f16;
+use vortex::encodings::decimal_byte_parts::DecimalByteParts;
+use vortex::encodings::decimal_byte_parts::DecimalBytePartsArraySlotsExt;
+use vortex::encodings::fastlanes::BitPacked;
+use vortex::encodings::fastlanes::BitPackedArrayExt;
+use vortex::encodings::fastlanes::Delta;
+use vortex::encodings::fastlanes::DeltaArraySlotsExt;
+use vortex::encodings::fastlanes::FoR;
+use vortex::encodings::fastlanes::FoRArrayExt;
+use vortex::encodings::fastlanes::FoRArraySlotsExt;
+use vortex::encodings::fastlanes::FoRReferences;
+use vortex::encodings::fsst::FSST;
+use vortex::encodings::fsst::FSSTArraySlotsExt;
+use vortex::encodings::runend::RunEnd;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -40,6 +70,8 @@ use vortex::error::vortex_err;
 use vortex::error::vortex_panic;
 use vortex::expr::ArrayExprExt;
 use vortex_arrow::ArrowSessionExt;
+use vortex_onpair::OnPair;
+use vortex_onpair::OnPairArraySlotsExt;
 
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
@@ -792,6 +824,499 @@ pub unsafe extern "C" fn vx_array_apply(
         let array = vx_array::try_as_ref(array)?;
         let expression = vx_expression::try_as_ref(expression)?;
         Ok(vx_array::new(array.clone().apply(expression)?))
+    })
+}
+
+/// Inspect host string lengths, decoding dictionary values only, never the row-length gather.
+/// Unsupported non-dictionary encodings return no bound instead of decoding the column.
+fn string_max_length(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<u64>> {
+    if let Some(constant) = array.as_opt::<Constant>() {
+        let length = match constant.scalar().dtype() {
+            DType::Utf8(_) => constant
+                .scalar()
+                .as_utf8()
+                .value()
+                .map(|value| value.len())
+                .unwrap_or(0),
+            DType::Binary(_) => constant
+                .scalar()
+                .as_binary()
+                .value()
+                .map(|value| value.len())
+                .unwrap_or(0),
+            _ => unreachable!("validated string dtype"),
+        };
+        return Ok(Some(u64::try_from(length)?));
+    }
+    if (array.is::<Slice>() || array.is::<Masked>() || array.is::<Filter>())
+        && let Some(Some(child)) = array.slots().first()
+    {
+        return string_max_length(child, ctx);
+    }
+    if array.is::<Chunked>() {
+        let mut maximum = 0;
+        for child in array
+            .children_iter()
+            .filter(|child| matches!(child.dtype(), DType::Utf8(_) | DType::Binary(_)))
+        {
+            let Some(length) = string_max_length(child, ctx)? else {
+                return Ok(None);
+            };
+            maximum = maximum.max(length);
+        }
+        return Ok(Some(maximum));
+    }
+    if let Some(fsst) = array.as_opt::<FSST>() {
+        return Ok(Some(length_metadata(fsst.uncompressed_lengths(), ctx)?.0));
+    }
+    if let Some(onpair) = array.as_opt::<OnPair>() {
+        return Ok(Some(length_metadata(onpair.uncompressed_lengths(), ctx)?.0));
+    }
+    if let Some(varbin) = array.as_opt::<VarBin>() {
+        return Ok(Some(offset_metadata(varbin.offsets(), ctx)?.0));
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let values = dict
+            .values()
+            .clone()
+            .execute::<Canonical>(ctx)?
+            .into_varbinview();
+        return string_max_length(values.as_ref(), ctx);
+    }
+    if let Some(values) = array.as_opt::<VarBinView>() {
+        let validity = values
+            .as_ref()
+            .validity()?
+            .execute_mask(values.len(), ctx)?;
+        return Ok(Some(
+            values
+                .views()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| validity.value(*index))
+                .map(|(_, view)| u64::from(view.len()))
+                .max()
+                .unwrap_or(0),
+        ));
+    }
+    Ok(None)
+}
+
+/// Inspect string lengths without expanding dictionary codes. Returns 1 for a bound,
+/// 0 for an unsupported encoding, or -1 on error.
+///
+/// # Safety
+/// All handles must be live, `out` writable, and `error_out` writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_string_max_length(
+    session: *const vx_session,
+    array: *const vx_array,
+    out: *mut u64,
+    error_out: *mut *mut vx_error,
+) -> i32 {
+    try_or(error_out, -1, || {
+        vortex_ensure!(!out.is_null(), "missing string length output");
+        // SAFETY: The caller lends live handles for this call.
+        let (session, array) = unsafe { (vx_session_ref(session)?, vx_array_ref(array)?) };
+        vortex_ensure!(
+            matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)),
+            "expected strings"
+        );
+        match string_max_length(array, &mut session.create_execution_ctx())? {
+            Some(length) => {
+                // SAFETY: The caller supplies writable output storage.
+                unsafe { *out = length };
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    })
+}
+
+fn nonnegative_metadata(value: impl IntegerPType) -> VortexResult<u64> {
+    value
+        .to_u64()
+        .ok_or_else(|| vortex_err!("negative string length or offset: {value}"))
+}
+
+// Length/offset children may be compressed integers. Reading them does not expand string rows.
+fn length_metadata(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<(u64, u64)> {
+    let lengths = array.clone().execute::<PrimitiveArray>(ctx)?;
+    match_each_integer_ptype!(lengths.ptype(), |P| {
+        let mut maximum = 0u64;
+        let mut total = 0u64;
+        for &value in lengths.as_slice::<P>() {
+            let value = nonnegative_metadata(value)?;
+            maximum = maximum.max(value);
+            total = total.saturating_add(value);
+        }
+        Ok((maximum, total))
+    })
+}
+
+fn offset_metadata(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<(u64, u64)> {
+    let offsets = array.clone().execute::<PrimitiveArray>(ctx)?;
+    match_each_integer_ptype!(offsets.ptype(), |P| {
+        let mut maximum = 0u64;
+        let mut total = 0u64;
+        for pair in offsets.as_slice::<P>().windows(2) {
+            let length = nonnegative_metadata(pair[1])?
+                .checked_sub(nonnegative_metadata(pair[0])?)
+                .ok_or_else(|| vortex_err!("nonmonotone string offsets"))?;
+            maximum = maximum.max(length);
+            total = total.saturating_add(length);
+        }
+        Ok((maximum, total))
+    })
+}
+
+/// Pin-time bounds for one encoded column block. Counts include unreferenced dictionary keys.
+#[repr(C)]
+#[derive(Default)]
+pub struct vx_array_decode_bounds {
+    /// Maximum valid string length; zero for non-string fields.
+    pub string_max_length: u64,
+    /// Bound on physical chars capacity, including retained FSST bytes outside visible rows.
+    pub string_bytes: u64,
+    /// Number of dictionary keys, including keys not referenced by visible rows.
+    pub dictionary_value_count: u64,
+    /// Decoded dictionary key export bytes, including offsets and validity.
+    pub dictionary_value_bytes: u64,
+    /// Decode allocations other than the final Arrow output. Encoding children are recursive.
+    pub scratch_bytes: u64,
+    /// Codes, key export and predicate evaluation, excluding the final BOOL8 output.
+    pub predicate_scratch_bytes: u64,
+    /// Bound on canonical Arrow/cuDF output before a requested carrier override.
+    pub decoded_bytes: u64,
+    /// Width before decimal export, including i128 storage behind a dictionary.
+    pub decimal_storage_width: u32,
+    /// Signed Arrow index width; changes between blocks require decoded stream export.
+    pub dictionary_code_width: u32,
+    /// Whether stored length metadata or canonical/key inspection supplied a string bound.
+    pub string_bound: bool,
+    /// Whether this single-level string dictionary can safely answer a BOOL8 predicate.
+    pub preserve_dictionary: bool,
+    /// A string encoding anywhere in this block's decode tree required capacity fallback.
+    pub used_string_fallback: bool,
+    /// The outer producer can write a checked integer/DATE carrier directly.
+    pub integer_decode_supported: bool,
+    /// Scratch for that producer, including native-width recursive children and overflow flag.
+    pub narrow_scratch_bytes: u64,
+    /// Observed outer integer producers: bitpacked=1, FoR=2, RunEnd=4, Delta=8.
+    pub integer_decode_kind: u32,
+}
+
+fn global_bitpacked(array: &ArrayRef) -> bool {
+    array
+        .as_opt::<BitPacked>()
+        .is_some_and(|a| a.bit_widths().is_global())
+}
+
+// Keep this in step with vortex-cuda::kernel::narrow. Child decoders retain native widths.
+fn integer_decode_supported(array: &ArrayRef) -> VortexResult<bool> {
+    if let Some(extension) = array.as_opt::<Extension>() {
+        return integer_decode_supported(extension.storage_array());
+    }
+    if !matches!(array.dtype(), DType::Primitive(ptype, _) if ptype.is_int()) {
+        return Ok(false);
+    }
+    if let Some(slice) = array.as_opt::<Slice>() {
+        return Ok(global_bitpacked(slice.child())
+            || slice.child().is::<RunEnd>()
+            || slice.child().is::<Delta>());
+    }
+    if let Some(for_array) = array.as_opt::<FoR>() {
+        return Ok(matches!(for_array.references(), FoRReferences::Global(_)));
+    }
+    if let Some(dict) = array.as_opt::<Dict>() {
+        return Ok(!matches!(
+            (dict.codes().validity()?, dict.values().validity()?),
+            (Validity::Array(_), Validity::Array(_))
+        ));
+    }
+    if global_bitpacked(array) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        array.encoding_id().as_str(),
+        "vortex.primitive"
+            | "vortex.constant"
+            | "vortex.sequence"
+            | "vortex.runend"
+            | "fastlanes.delta"
+    ))
+}
+
+fn fsst_chars_capacity(array: &ArrayRef) -> Option<u64> {
+    if let Some(fsst) = array.as_opt::<FSST>() {
+        let bytes = (fsst.codes_bytes_handle().len() as u64).saturating_mul(8);
+        return (bytes <= i32::MAX as u64 && array.len() <= i32::MAX as usize).then_some(bytes);
+    }
+    array
+        .as_opt::<Slice>()
+        .and_then(|slice| fsst_chars_capacity(slice.child()))
+}
+
+fn pin_decode_bounds(
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<vx_array_decode_bounds> {
+    let rows = array.len() as u64;
+    let mask = rows.div_ceil(8).saturating_add(63) / 64 * 64;
+    let mut result = vx_array_decode_bounds::default();
+    // Count every physical child's decode, including shared/unused dictionary values and
+    // retained token streams. The GPU pin owns encoded bytes separately; these are temporaries.
+    for child in array.children_iter() {
+        let bounds = pin_decode_bounds(child, ctx)?;
+        result.used_string_fallback |= bounds.used_string_fallback;
+        result.scratch_bytes = result
+            .scratch_bytes
+            .saturating_add(bounds.decoded_bytes)
+            .saturating_add(bounds.scratch_bytes)
+            .saturating_add(256);
+    }
+    match array.dtype() {
+        DType::Utf8(_) | DType::Binary(_) => {
+            if let Some(maximum) = string_max_length(array, ctx)? {
+                result.string_bound = true;
+                result.string_max_length = maximum;
+                result.string_bytes = if let Some(fsst) = array.as_opt::<FSST>() {
+                    length_metadata(fsst.uncompressed_lengths(), ctx)?.1
+                } else if let Some(onpair) = array.as_opt::<OnPair>() {
+                    length_metadata(onpair.uncompressed_lengths(), ctx)?.1
+                } else if let Some(varbin) = array.as_opt::<VarBin>() {
+                    offset_metadata(varbin.offsets(), ctx)?.1
+                } else {
+                    rows.saturating_mul(maximum)
+                };
+            } else {
+                // BinaryView stores a u32 length per value. An unknown encoding can
+                // exceed one Arrow i32 batch and split during export, so one i32 capacity
+                // is not a bound on all retained batches from this block.
+                result.string_max_length = u64::from(u32::MAX);
+                result.string_bytes = rows.saturating_mul(result.string_max_length);
+                result.used_string_fallback = true;
+            }
+            if let Some(capacity) = fsst_chars_capacity(array) {
+                // Match decode_fsst_varbin, including slices retaining compressed bytes.
+                result.string_bytes = result.string_bytes.max(capacity);
+                // Bounded lengths and the CUB prefix are i64; neither is the final output.
+                result.scratch_bytes = result
+                    .scratch_bytes
+                    .saturating_add(rows.saturating_add(1).saturating_mul(16));
+            }
+            result.decoded_bytes = result
+                .string_bytes
+                .saturating_add(rows.saturating_add(1).saturating_mul(4));
+            result.scratch_bytes = result
+                .scratch_bytes
+                .saturating_add(rows.saturating_mul(24))
+                .saturating_add(result.string_bytes);
+        }
+        DType::Decimal(decimal, _) => {
+            result.decimal_storage_width = if let Some(decimal) = array.as_opt::<Decimal>() {
+                decimal.values_type().byte_width().try_into()?
+            } else if let Some(parts) = array.as_opt::<DecimalByteParts>() {
+                if parts.lower_parts().is_empty() {
+                    parts.msp().dtype().as_ptype().byte_width().try_into()?
+                } else {
+                    32
+                }
+            } else if let Some(dict) = array.as_opt::<Dict>() {
+                pin_decode_bounds(dict.values(), ctx)?.decimal_storage_width
+            } else {
+                32
+            };
+            let arrow_width = match decimal.precision() {
+                1..=9 => 4,
+                10..=18 => 8,
+                19..=38 => 16,
+                _ => 32,
+            };
+            result.decoded_bytes = rows.saturating_mul(arrow_width);
+            result.scratch_bytes = result.scratch_bytes.saturating_add(
+                rows.saturating_mul(u64::from(result.decimal_storage_width))
+                    .saturating_mul(2),
+            );
+        }
+        DType::Primitive(ptype, _) => {
+            result.decoded_bytes = rows.saturating_mul(ptype.byte_width() as u64);
+            result.scratch_bytes = result
+                .scratch_bytes
+                .saturating_add(result.decoded_bytes.saturating_mul(2));
+        }
+        DType::FixedSizeBinary(width, _) => {
+            result.decoded_bytes = rows.saturating_mul(u64::from(*width));
+            result.scratch_bytes = result.scratch_bytes.saturating_add(result.decoded_bytes);
+        }
+        DType::Bool(_) => {
+            result.decoded_bytes = rows; // cuDF BOOL8 import, rather than Arrow packed bits.
+            result.scratch_bytes = result.scratch_bytes.saturating_add(mask);
+        }
+        DType::Null => result.decoded_bytes = mask,
+        DType::Struct(..) | DType::List(..) | DType::FixedSizeList(..) => {
+            // Physical children contain the actual element cardinalities and offset storage.
+            result.decoded_bytes = result.scratch_bytes.saturating_add(rows.saturating_mul(16));
+        }
+        DType::Extension(_) => {
+            // Temporal extension storage is a primitive; other extensions are rejected by CUDA.
+            result.decoded_bytes = rows.saturating_mul(8);
+        }
+        _ => vortex_bail!("pin decode bounds unsupported for {}", array.dtype()),
+    }
+    if let Some(onpair) = array.as_opt::<OnPair>() {
+        result.scratch_bytes = result
+            .scratch_bytes
+            .saturating_add((onpair.dict_offsets().len() as u64).saturating_mul(32));
+    }
+    result.decoded_bytes = result.decoded_bytes.saturating_add(mask);
+    result.scratch_bytes = result
+        .scratch_bytes
+        .saturating_add(mask)
+        .saturating_add(1024);
+    if let Some(dict) = array.as_opt::<Dict>() {
+        let values = pin_decode_bounds(dict.values(), ctx)?;
+        result.dictionary_code_width = match dict.codes().dtype().as_ptype() {
+            PType::U8 => 2,
+            PType::U16 => 4,
+            PType::U32 | PType::U64 => 8,
+            ptype => ptype.byte_width().try_into()?,
+        };
+        result.dictionary_value_count = dict.values().len() as u64;
+        result.dictionary_value_bytes = values.decoded_bytes;
+        result.preserve_dictionary = matches!(dict.values().dtype(), DType::Utf8(_))
+            && dict.values().as_opt::<Dict>().is_none()
+            && !matches!(
+                (dict.codes().validity()?, dict.values().validity()?),
+                (Validity::Array(_), Validity::Array(_))
+            );
+        // Original and signed exported codes, parent masks, imported keys and their decoder,
+        // plus the EQUAL/OR lookup buffers. No row-length expanded strings in this bound.
+        result.predicate_scratch_bytes = rows
+            .saturating_mul(16)
+            .saturating_add(mask.saturating_mul(4))
+            .saturating_add(values.decoded_bytes.saturating_mul(2))
+            .saturating_add(values.scratch_bytes)
+            .saturating_add(result.dictionary_value_count.saturating_mul(4))
+            .saturating_add(4096);
+        let codes = pin_decode_bounds(dict.codes(), ctx)?;
+        result.predicate_scratch_bytes = result
+            .predicate_scratch_bytes
+            .saturating_add(codes.scratch_bytes);
+    }
+    integer_decode_bounds(array, rows, ctx, &mut result)?;
+    Ok(result)
+}
+
+fn integer_decode_bounds(
+    array: &ArrayRef,
+    rows: u64,
+    ctx: &mut ExecutionCtx,
+    result: &mut vx_array_decode_bounds,
+) -> VortexResult<()> {
+    result.integer_decode_kind = match array.encoding_id().as_str() {
+        _ if global_bitpacked(array) => 1,
+        "vortex.runend" => 4,
+        "fastlanes.delta" => 8,
+        _ => 0,
+    };
+    if let Some(slice) = array.as_opt::<Slice>()
+        && slice.child().is::<RunEnd>()
+    {
+        result.integer_decode_kind = 4;
+    }
+    if let Some(for_array) = array.as_opt::<FoR>() {
+        result.integer_decode_kind |= 2;
+        if global_bitpacked(for_array.encoded()) {
+            result.integer_decode_kind |= 1;
+        }
+    }
+    result.integer_decode_supported = integer_decode_supported(array)?;
+    result.narrow_scratch_bytes = result.scratch_bytes;
+    if result.integer_decode_supported {
+        if let Some(extension) = array.as_opt::<Extension>() {
+            // The extension is metadata only: its storage producer writes the carrier itself.
+            result.narrow_scratch_bytes =
+                pin_decode_bounds(extension.storage_array(), ctx)?.narrow_scratch_bytes;
+        } else if let DType::Primitive(ptype, _) = array.dtype() {
+            if result.scratch_bytes != u64::MAX {
+                result.narrow_scratch_bytes = result.scratch_bytes.saturating_sub(
+                    rows.saturating_mul(ptype.byte_width() as u64)
+                        .saturating_mul(2),
+                );
+            }
+            // A plain primitive still needs its native input resident during the checked copy.
+            if array.as_opt::<Primitive>().is_some() {
+                result.narrow_scratch_bytes = result
+                    .narrow_scratch_bytes
+                    .saturating_add(rows.saturating_mul(ptype.byte_width() as u64));
+            }
+        }
+    }
+    if let Some(for_array) = array.as_opt::<FoR>()
+        && matches!(for_array.references(), FoRReferences::Global(_))
+        && global_bitpacked(for_array.encoded())
+    {
+        let child = pin_decode_bounds(for_array.encoded(), ctx)?;
+        // The fused producer reads packed bytes/patches directly. Keep those child
+        // temporaries, but remove its native decoded output, native scratch and tail.
+        // Never subtract from a saturated estimate: it no longer records an exact sum.
+        if result.narrow_scratch_bytes != u64::MAX
+            && let Some(native) = child.decoded_bytes.checked_add(child.scratch_bytes)
+        {
+            result.narrow_scratch_bytes = result
+                .narrow_scratch_bytes
+                .saturating_sub(native)
+                .saturating_add(child.narrow_scratch_bytes);
+        }
+    }
+    if let Some(bp) = array.as_opt::<BitPacked>() {
+        // Native bit-unpack writes whole chunks. In particular, Delta's small bases child
+        // may still need 1024 native values of scratch. Direct carrier output has no such buffer.
+        let padded = rows
+            .saturating_add(u64::from(bp.offset()))
+            .saturating_add(1023)
+            / 1024
+            * 1024;
+        result.scratch_bytes = result.scratch_bytes.saturating_add(
+            padded
+                .saturating_sub(rows)
+                .saturating_mul(bp.ptype(bp.dtype()).byte_width() as u64),
+        );
+    }
+    if let Some(delta) = array.as_opt::<Delta>() {
+        // Ordinary Delta output is allocated over whole padded chunks, even for a tiny slice.
+        // Narrow output is logical-length. Its estimate conservatively retains the native
+        // deltas and lane bases above, even when fused BitPacked Delta needs no wide deltas.
+        result.scratch_bytes = result.scratch_bytes.saturating_add(
+            (delta.deltas().len() as u64)
+                .saturating_sub(rows)
+                .saturating_mul(array.dtype().as_ptype().byte_width() as u64),
+        );
+    }
+    Ok(())
+}
+
+/// Inspect decode storage and length metadata without decoding row-length string/decimal data.
+/// Unrecognized string encodings have string_bound=false and a conservative capacity fallback.
+///
+/// # Safety
+/// Handles must be live; out must be writable; error_out must be writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_inspect_decode_bounds(
+    session: *const vx_session,
+    array: *const vx_array,
+    out: *mut vx_array_decode_bounds,
+    error_out: *mut *mut vx_error,
+) -> i32 {
+    try_or(error_out, -1, || {
+        vortex_ensure!(!out.is_null(), "missing decode bounds output");
+        // SAFETY: The caller lends live handles for the duration of this call.
+        let (session, array) = unsafe { (vx_session_ref(session)?, vx_array_ref(array)?) };
+        let bounds = pin_decode_bounds(array, &mut session.create_execution_ctx())?;
+        // SAFETY: The caller supplies writable output storage, checked non-null above.
+        unsafe { *out = bounds };
+        Ok(0)
     })
 }
 
@@ -1677,5 +2202,264 @@ mod tests {
         );
         assert!(array.is_null());
         assert_error(error);
+    }
+
+    mod decode_bounds {
+        use vortex::array::arrays::ConstantArray;
+        use vortex::array::arrays::DecimalArray;
+        use vortex::array::arrays::DictArray;
+        use vortex::array::arrays::SliceArray;
+        use vortex::array::arrays::VarBinArray;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::array::optimizer::ArrayOptimizer;
+        use vortex::buffer::ByteBuffer;
+        use vortex::dtype::DecimalDType;
+        use vortex::dtype::Nullability;
+        use vortex::encodings::fastlanes;
+        use vortex::encodings::fsst::fsst_compress;
+        use vortex::encodings::fsst::fsst_train_compressor;
+
+        use super::*;
+
+        #[test]
+        fn fixed_size_binary_bounds_include_every_row() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            for width in [0u32, 3] {
+                let bytes = vec![0u8; 2 * width as usize];
+                let array = FixedSizeBinaryArray::try_new(
+                    ByteBuffer::copy_from(bytes.as_slice()),
+                    width,
+                    Validity::AllInvalid,
+                    2,
+                )?
+                .into_array();
+                let bounds = pin_decode_bounds(&array, &mut ctx)?;
+                assert_eq!(bounds.decoded_bytes, 2 * u64::from(width) + 64);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_sliced_runend_integer_carrier() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let runend = RunEnd::try_new(
+                PrimitiveArray::from_iter([4u32, 7, 2051]).into_array(),
+                PrimitiveArray::from_option_iter([Some(i64::from(i32::MIN)), None, Some(i64::MAX)])
+                    .into_array(),
+                &mut ctx,
+            )?
+            .into_array();
+            let full = pin_decode_bounds(&runend, &mut ctx)?;
+            for range in [1..7, 5..2050, 3..3] {
+                let sliced = SliceArray::try_new(runend.clone(), range)?.into_array();
+                let bounds = pin_decode_bounds(&sliced, &mut ctx)?;
+                assert!(bounds.integer_decode_supported);
+                assert_eq!(bounds.integer_decode_kind, 4);
+                // The producer still decodes the original native ends and run values.
+                assert!(bounds.narrow_scratch_bytes >= full.narrow_scratch_bytes);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn string_length_bound_inspects_dictionary_values_only() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let dictionary = DictArray::try_new(
+                ConstantArray::new(0u8, 1_000_000).into_array(),
+                VarBinViewArray::from_iter_nullable_str([Some("x"), None, Some("longer")])
+                    .into_array(),
+            )?
+            .into_array();
+            assert_eq!(string_max_length(&dictionary, &mut ctx)?, Some(6));
+            assert_eq!(
+                string_max_length(
+                    &ConstantArray::new("hello", 1_000_000).into_array(),
+                    &mut ctx
+                )?,
+                Some(5)
+            );
+            Ok(())
+        }
+        #[test]
+        fn pin_bounds_count_unused_dictionary_values_and_i128_storage() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let strings =
+                VarBinViewArray::from_iter_str(std::iter::repeat_n("long unused key", 10000))
+                    .into_array();
+            let dictionary =
+                DictArray::try_new(PrimitiveArray::from_iter([0u16]).into_array(), strings)?
+                    .into_array();
+            let bounds = pin_decode_bounds(&dictionary, &mut ctx)?;
+            assert_eq!(bounds.dictionary_value_count, 10000);
+            assert!(bounds.dictionary_value_bytes >= 150000);
+            assert!(bounds.predicate_scratch_bytes >= bounds.dictionary_value_bytes);
+            assert!(bounds.preserve_dictionary);
+            let decimal = DictArray::try_new(
+                PrimitiveArray::from_iter([0u8, 0, 0]).into_array(),
+                DecimalArray::from_iter([100i128, 200, 300, 400], DecimalDType::new(21, 2))
+                    .into_array(),
+            )?
+            .into_array();
+            let bounds = pin_decode_bounds(&decimal, &mut ctx)?;
+            assert_eq!(bounds.decimal_storage_width, 16);
+            assert_eq!(bounds.dictionary_value_count, 4);
+            assert!(bounds.scratch_bytes >= 4 * 16 + 3 * 16);
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_decline_both_nullable_children_and_nested_values() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let nullable = DictArray::try_new(
+                PrimitiveArray::new(
+                    Buffer::from(vec![0u8, 1, 0]),
+                    Validity::from_iter([true, false, true]),
+                )
+                .into_array(),
+                VarBinViewArray::from_iter_nullable_str([Some("x"), None]).into_array(),
+            )?
+            .into_array();
+            assert!(!pin_decode_bounds(&nullable, &mut ctx)?.preserve_dictionary);
+            let nested =
+                DictArray::try_new(PrimitiveArray::from_iter([0u8, 0]).into_array(), nullable)?
+                    .into_array();
+            assert!(!pin_decode_bounds(&nested, &mut ctx)?.preserve_dictionary);
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_fused_for_bitpacked_witness_and_scratch() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let rows = 16387i32;
+            let values = PrimitiveArray::from_option_iter(
+                (0..rows)
+                    .map(|i| (i % 7 != 0).then_some(if i == rows - 1 { 100000 } else { i % 31 })),
+            )
+            .into_array();
+            let packed = BitPacked::encode(&values, 5, &mut ctx)?.into_array();
+            let input = FoR::try_new(packed.clone(), (-100i32).into())?.into_array();
+            let bounds = pin_decode_bounds(&input, &mut ctx)?;
+            let child = pin_decode_bounds(&packed, &mut ctx)?;
+            assert_eq!(bounds.integer_decode_kind & 3, 3);
+            assert!(bounds.integer_decode_supported);
+            // Keep patch/validity/small-allocation scratch, but no row-length native
+            // child output or its two native working buffers in the fused path.
+            assert!(bounds.narrow_scratch_bytes >= child.narrow_scratch_bytes);
+            assert!(bounds.narrow_scratch_bytes < rows as u64 * 4);
+            assert!(bounds.scratch_bytes - bounds.narrow_scratch_bytes >= rows as u64 * 4 * 5);
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_delta_and_narrowed_column() -> VortexResult<()> {
+            let session = VortexSession::empty();
+            fastlanes::initialize(&session);
+            let mut ctx = session.create_execution_ctx();
+            let input = PrimitiveArray::from_option_iter(
+                (0..3000i64).map(|i| (i % 7 != 0).then_some(i - 1500)),
+            );
+            let delta = Delta::try_from_primitive_array(&input, &mut ctx)?.into_array();
+            let sliced = delta.slice(1000..1050)?.optimize_ctx(ctx.session())?;
+            for array in [delta, sliced] {
+                let bounds = pin_decode_bounds(&array, &mut ctx)?;
+                assert!(bounds.integer_decode_supported);
+                let delta = array.as_::<Delta>();
+                let children = pin_decode_bounds(delta.deltas(), &mut ctx)?.decoded_bytes
+                    + pin_decode_bounds(delta.bases(), &mut ctx)?.decoded_bytes;
+                assert!(bounds.narrow_scratch_bytes >= children);
+                assert!(bounds.scratch_bytes >= bounds.narrow_scratch_bytes);
+            }
+            let plain = input.into_array();
+            let bounds = pin_decode_bounds(&plain, &mut ctx)?;
+            assert!(bounds.integer_decode_supported);
+            assert!(bounds.narrow_scratch_bytes >= 3000 * 8);
+            assert!(bounds.narrow_scratch_bytes < bounds.scratch_bytes);
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_fsst_weak_compression_and_retained_slice_capacity() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            // Escaped literal bytes have weak compression. The table itself is immaterial.
+            let input = VarBinViewArray::from_iter_str(["a"]).into_array();
+            let seed = fsst_compress(&input, &fsst_train_compressor(&input, &mut ctx)?, &mut ctx)?;
+            let codes = VarBinArray::from_iter(
+                [Some([255u8, b'a'].repeat(8192)), Some(vec![255u8, b'a'])],
+                DType::Binary(Nullability::NonNullable),
+            );
+            let fsst = FSST::try_new_with_symbol_table(
+                DType::Utf8(Nullability::NonNullable),
+                seed.symbol_table(),
+                codes,
+                PrimitiveArray::from_iter([8192i32, 1]).into_array(),
+                &mut ctx,
+            )?
+            .into_array();
+            let capacity = 8 * (16384 + 2);
+            for array in [
+                fsst.clone(),
+                fsst.slice(1..2)?,
+                SliceArray::new(fsst, 1..2).into_array(),
+            ] {
+                let bounds = pin_decode_bounds(&array, &mut ctx)?;
+                assert!(bounds.string_bound && !bounds.used_string_fallback);
+                assert!(bounds.string_bytes >= capacity);
+                assert!(bounds.decoded_bytes >= capacity);
+                assert!(bounds.scratch_bytes >= capacity + 16 * (array.len() as u64 + 1));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_use_fsst_length_metadata() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let strings =
+                VarBinViewArray::from_iter_str(std::iter::repeat_n("shipping comment", 1000))
+                    .into_array();
+            let compressor = fsst_train_compressor(&strings, &mut ctx)?;
+            let fsst = fsst_compress(&strings, &compressor, &mut ctx)?.into_array();
+            let sliced = SliceArray::new(fsst.clone(), 100..200).into_array();
+            let sliced_bounds = pin_decode_bounds(&sliced, &mut ctx)?;
+            assert!(sliced_bounds.string_bound);
+            assert!(!sliced_bounds.used_string_fallback);
+            assert_eq!(
+                sliced_bounds.string_bytes,
+                1600.max(fsst_chars_capacity(&sliced).unwrap_or(0))
+            );
+            let bounds = pin_decode_bounds(&fsst, &mut ctx)?;
+            assert!(bounds.string_bound);
+            assert!(!bounds.used_string_fallback);
+            assert_eq!(bounds.string_max_length, 16);
+            assert_eq!(
+                bounds.string_bytes,
+                16000.max(fsst_chars_capacity(&fsst).unwrap_or(0))
+            );
+            assert!(bounds.decoded_bytes >= bounds.string_bytes + 4004);
+            Ok(())
+        }
+
+        #[test]
+        fn pin_bounds_use_onpair_length_metadata() -> VortexResult<()> {
+            let mut ctx = SESSION.create_execution_ctx();
+            let strings =
+                VarBinViewArray::from_iter_str(std::iter::repeat_n("shipping comment", 1000))
+                    .into_array();
+            let onpair =
+                vortex_onpair::onpair_compress(&strings, vortex_onpair::DEFAULT_CONFIG, &mut ctx)?;
+            assert!(onpair.is::<OnPair>());
+            let sliced = SliceArray::new(onpair.clone(), 100..200).into_array();
+            let sliced_bounds = pin_decode_bounds(&sliced, &mut ctx)?;
+            assert!(sliced_bounds.string_bound);
+            assert!(!sliced_bounds.used_string_fallback);
+            assert_eq!(sliced_bounds.string_max_length, 16);
+            assert_eq!(sliced_bounds.string_bytes, 1600);
+            let bounds = pin_decode_bounds(&onpair, &mut ctx)?;
+            assert!(bounds.string_bound);
+            assert!(!bounds.used_string_fallback);
+            assert_eq!(bounds.string_max_length, 16);
+            assert_eq!(bounds.string_bytes, 16000);
+            assert!(bounds.decoded_bytes >= bounds.string_bytes + 4004);
+            Ok(())
+        }
     }
 }

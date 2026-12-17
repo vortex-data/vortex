@@ -9,7 +9,9 @@
 #include <vortex.h>
 
 #include <cstdint>
+#include <array>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <type_traits>
 
@@ -47,6 +49,18 @@ public:
      */
     template <primitive_type T>
     T get_decimal() const;
+
+    /** Read a decimal's signed 128-bit unscaled value as 16 little-endian bytes. */
+    std::array<uint8_t, 16> get_decimal_bytes() const {
+        std::array<uint8_t, 16> bytes {};
+        vx_error *error = nullptr;
+        const int status = vx_scalar_get_decimal_i128_le(handle_.get(), bytes.data(), &error);
+        detail::throw_on_error(error);
+        if (status != 0) {
+            throw VortexException("Cannot read decimal128 scalar", ErrorCode::Compute);
+        }
+        return bytes;
+    }
 
 private:
     friend struct detail::Access;
@@ -230,5 +244,16 @@ Scalar fixed_size_binary(BinaryView value, bool nullable = false);
 
 // A typed null of (a nullable copy of) a given DataType.
 Scalar null(const DataType &dtype);
+
+// Create a decimal from a signed 128-bit unscaled integer in little-endian byte order.
+// The 16 bytes are copied. Throws if the precision, scale, or value is invalid.
+Scalar decimal(std::span<const uint8_t, 16> bytes, uint8_t precision, int8_t scale, bool nullable = false);
+
+// Create an extension scalar by copying storage. Its dtype must match the extension's
+// storage dtype, ignoring nullability. A null storage value requires a nullable extension.
+Scalar extension(const DataType &dtype, const Scalar &storage);
+
+// Create a list scalar, copying the elements. Throws if an element has an incompatible dtype.
+Scalar list(const DataType &element_dtype, std::span<const Scalar> elements, bool nullable = false);
 } // namespace scalar
 } // namespace vortex

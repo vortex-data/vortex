@@ -25,7 +25,6 @@ use vortex_array::flatbuffers::array::ArrayStats;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::StatsSet;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -57,11 +56,10 @@ pub struct FileStatistics {
     /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
     /// avoiding `O(N)` map construction when opening wide files that never query by path.
     path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
-    /// Legacy top-level-fields-only aggregates, one per top-level struct field (or a single entry
-    /// for a non-struct root dtype). Only populated by [`Self::new_with_dtype`], for serialization
-    /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
-    /// never re-serialized.
-    legacy_aggregates: Arc<[AggregateStats]>,
+    /// Legacy top-level-fields-only statistics, one per top-level struct field (or a single entry
+    /// for a non-struct root dtype), serialized into `field_stats`. Empty when nested statistics
+    /// are constructed directly via [`Self::new`] or deserialized from `entry_sets`.
+    legacy_stats: Arc<[StatsSet]>,
     /// Whether serialization writes the nested layout (`entry_sets` and `partials`) alongside the
     /// legacy `field_stats`.
     write_nested: bool,
@@ -74,7 +72,7 @@ impl FileStatistics {
         aggregates: Arc<[AggregateStats]>,
         dtypes: Arc<[DType]>,
         paths: Arc<[FieldPath]>,
-        legacy_aggregates: Arc<[AggregateStats]>,
+        legacy_stats: Arc<[StatsSet]>,
         write_nested: bool,
     ) -> Self {
         Self {
@@ -82,7 +80,7 @@ impl FileStatistics {
             dtypes,
             paths,
             path_index: Arc::new(OnceLock::new()),
-            legacy_aggregates,
+            legacy_stats,
             write_nested,
         }
     }
@@ -134,13 +132,11 @@ impl FileStatistics {
         );
 
         let (paths, dtypes): (Vec<FieldPath>, Vec<DType>) = layout.into_iter().unzip();
-        Self::from_parts(
-            aggregates,
-            dtypes.into(),
-            paths.into(),
-            legacy_aggregates,
-            true,
-        )
+        let legacy_stats = legacy_aggregates
+            .iter()
+            .map(AggregateStats::to_stats_set)
+            .collect();
+        Self::from_parts(aggregates, dtypes.into(), paths.into(), legacy_stats, true)
     }
 
     /// Creates a new [`FileStatistics`] that only serializes the legacy top-level-only layout
@@ -168,11 +164,15 @@ impl FileStatistics {
             dtypes.len(),
             "legacy aggregates length must match the number of top-level fields"
         );
+        let legacy_stats = legacy_aggregates
+            .iter()
+            .map(AggregateStats::to_stats_set)
+            .collect();
         Self::from_parts(
-            Arc::clone(&legacy_aggregates),
+            legacy_aggregates,
             dtypes.into(),
             paths.into(),
-            legacy_aggregates,
+            legacy_stats,
             false,
         )
     }
@@ -250,19 +250,19 @@ impl FileStatistics {
         // Legacy (pre-nested-stats) layout: top-level struct fields only, or a single entry for a
         // non-struct root dtype.
         let field_stats = fb.field_stats().unwrap_or_default();
-        let mut array_stats: Vec<ArrayStats> = field_stats.iter().collect();
 
         if let DType::Struct(struct_fields, _) = file_dtype {
-            vortex_ensure_eq!(array_stats.len(), struct_fields.nfields());
+            vortex_ensure_eq!(field_stats.len(), struct_fields.nfields());
 
             let dtypes: Arc<[DType]> = struct_fields.try_fields()?.collect();
-            let aggregates: Arc<[AggregateStats]> = array_stats
-                .into_iter()
-                .zip(dtypes.iter())
-                .map(|(array_stat, field_dtype)| {
-                    aggregates_from_array_stats(&array_stat, field_dtype, session)
-                })
-                .try_collect()?;
+            let mut aggregates = Vec::with_capacity(struct_fields.nfields());
+            let mut legacy_stats = Vec::with_capacity(struct_fields.nfields());
+            for (array_stat, field_dtype) in field_stats.iter().zip(dtypes.iter()) {
+                let (field_aggregates, field_stats) =
+                    legacy_entry_from_array_stats(&array_stat, field_dtype, session)?;
+                aggregates.push(field_aggregates);
+                legacy_stats.push(field_stats);
+            }
 
             let paths = struct_fields
                 .names()
@@ -270,19 +270,26 @@ impl FileStatistics {
                 .map(|name| FieldPath::from_name(name.clone()))
                 .collect();
 
-            Ok(Self::new(aggregates, dtypes, paths))
+            Ok(Self::from_parts(
+                aggregates.into(),
+                dtypes,
+                paths,
+                legacy_stats.into(),
+                false,
+            ))
         } else {
-            vortex_ensure_eq!(array_stats.len(), 1);
+            vortex_ensure_eq!(field_stats.len(), 1);
 
-            let array_stat = array_stats
-                .pop()
-                .vortex_expect("we just checked that there was 1 field");
-            let aggregates = aggregates_from_array_stats(&array_stat, file_dtype, session)?;
+            let array_stat = field_stats.get(0);
+            let (aggregates, legacy_stats) =
+                legacy_entry_from_array_stats(&array_stat, file_dtype, session)?;
 
-            Ok(Self::new(
+            Ok(Self::from_parts(
                 Arc::new([aggregates]),
                 Arc::new([file_dtype.clone()]),
                 Arc::new([FieldPath::root()]),
+                Arc::new([legacy_stats]),
+                false,
             ))
         }
     }
@@ -300,7 +307,7 @@ impl FileStatistics {
     /// skipped, and there's no nullable struct along the way to emit an own entry), but still gets
     /// a legacy top-level entry with a real `NullCount`, since that stat is dtype-agnostic.
     pub fn is_empty(&self) -> bool {
-        self.aggregates.is_empty() && self.legacy_aggregates.is_empty()
+        self.aggregates.is_empty() && self.legacy_stats.is_empty()
     }
 
     /// Returns a reference to the data types.
@@ -338,15 +345,16 @@ impl FileStatistics {
     }
 }
 
-/// The aggregates a legacy [`ArrayStats`] over a field of `dtype` holds, for the stats that have an
-/// aggregate function.
-fn aggregates_from_array_stats(
+/// Decodes a legacy [`ArrayStats`] over a field of `dtype` into both its aggregate representation
+/// and the full [`StatsSet`] needed to re-serialize `field_stats` without dropping non-aggregate
+/// flags (`is_sorted`, `is_strict_sorted`, `is_constant`).
+fn legacy_entry_from_array_stats(
     array_stats: &ArrayStats<'_>,
     dtype: &DType,
     session: &VortexSession,
-) -> VortexResult<AggregateStats> {
+) -> VortexResult<(AggregateStats, StatsSet)> {
     let stats_set = StatsSet::from_flatbuffer(array_stats, dtype, session)?;
-    Ok(AggregateStats::new(
+    let aggregates = AggregateStats::new(
         stats_set
             .iter()
             .filter_map(|(stat, value)| {
@@ -360,7 +368,8 @@ fn aggregates_from_array_stats(
                 Some(AggregateStat::from_value(aggregate_fn, value))
             })
             .collect(),
-    ))
+    );
+    Ok((aggregates, stats_set))
 }
 
 /// Resolves an [`fb::AggregateSpec`]'s aggregate function, or `None` if neither the session nor
@@ -499,9 +508,9 @@ impl WriteFlatBuffer for FileStatistics {
         // The legacy `ArrayStats` format has a fixed slot per stat rather than open-ended
         // aggregates.
         let field_stats = self
-            .legacy_aggregates
+            .legacy_stats
             .iter()
-            .map(|aggregates| aggregates.to_stats_set().write_flatbuffer(fbb))
+            .map(|stats| stats.write_flatbuffer(fbb))
             .collect::<VortexResult<Vec<_>>>()?;
         let field_stats = fbb.create_vector(field_stats.as_slice());
 
@@ -603,6 +612,7 @@ mod tests {
     use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
+    use vortex_error::VortexExpect;
 
     use super::*;
 
@@ -1087,5 +1097,118 @@ mod tests {
             FileStatistics::new_with_dtype(Arc::from([]), Arc::from([legacy]), &file_dtype);
 
         assert!(!file_stats.is_empty());
+    }
+
+    #[test]
+    fn test_legacy_stats_survive_reserialization() -> VortexResult<()> {
+        let utf8_dtype = DType::Utf8(Nullability::NonNullable);
+        let struct_dtype = DType::struct_(
+            [("n", i32_dtype()), ("s", utf8_dtype)],
+            Nullability::NonNullable,
+        );
+        let max_fn = Max.bind(NumericalAggregateOpts::skip_nans());
+
+        let mut n_stats = StatsSet::default();
+        n_stats.set(Stat::Min, Precision::exact(ScalarValue::from(7i32)));
+        n_stats.set(Stat::NullCount, Precision::exact(ScalarValue::from(0u64)));
+        n_stats.set(Stat::IsSorted, Precision::exact(ScalarValue::from(false)));
+        n_stats.set(
+            Stat::IsStrictSorted,
+            Precision::exact(ScalarValue::from(false)),
+        );
+        n_stats.set(Stat::IsConstant, Precision::exact(ScalarValue::from(false)));
+
+        let mut s_stats = StatsSet::default();
+        s_stats.set(Stat::Max, Precision::inexact(ScalarValue::from("ab")));
+        s_stats.set(Stat::IsSorted, Precision::exact(ScalarValue::from(true)));
+        s_stats.set(
+            Stat::IsStrictSorted,
+            Precision::exact(ScalarValue::from(true)),
+        );
+        s_stats.set(Stat::IsConstant, Precision::exact(ScalarValue::from(true)));
+
+        let write_legacy_fb = |entries: &[StatsSet]| -> VortexResult<Vec<u8>> {
+            let mut fbb = FlatBufferBuilder::new();
+            let offsets = entries
+                .iter()
+                .map(|entry| entry.write_flatbuffer(&mut fbb))
+                .collect::<VortexResult<Vec<_>>>()?;
+            let field_stats = fbb.create_vector(&offsets);
+            let root = fb::FileStatistics::create(
+                &mut fbb,
+                &fb::FileStatisticsArgs {
+                    field_stats: Some(field_stats),
+                    ..Default::default()
+                },
+            );
+            fbb.finish_minimal(root);
+            Ok(fbb.finished_data().to_vec())
+        };
+
+        let raw_struct = write_legacy_fb(&[n_stats, s_stats])?;
+        let parsed_once = read_raw(&raw_struct, &struct_dtype)?;
+        let reserialized_bytes = parsed_once.write_flatbuffer_bytes()?;
+        let reserialized_fb = flatbuffers::root::<fb::FileStatistics>(reserialized_bytes.as_ref())
+            .vortex_expect("valid flatbuffer");
+        assert!(reserialized_fb.entry_sets().is_none());
+        let fb_fields = reserialized_fb
+            .field_stats()
+            .vortex_expect("legacy field_stats present");
+        assert_eq!(fb_fields.len(), 2);
+        assert_eq!(fb_fields.get(0).is_sorted(), Some(false));
+        assert_eq!(fb_fields.get(0).is_strict_sorted(), Some(false));
+        assert_eq!(fb_fields.get(0).is_constant(), Some(false));
+        assert_eq!(fb_fields.get(1).is_sorted(), Some(true));
+        assert_eq!(fb_fields.get(1).is_strict_sorted(), Some(true));
+        assert_eq!(fb_fields.get(1).is_constant(), Some(true));
+
+        let parsed_twice =
+            FileStatistics::from_flatbuffer(&reserialized_fb, &struct_dtype, &SESSION)?;
+        let (n, _) = parsed_twice
+            .get_by_path(&FieldPath::from_name("n"))
+            .expect("n stats");
+        assert_eq!(
+            value(n, &min_fn()),
+            Precision::exact(ScalarValue::from(7i32))
+        );
+        assert_eq!(
+            value(n, &NullCount.bind(EmptyOptions)),
+            Precision::exact(ScalarValue::from(0u64))
+        );
+        let (s, _) = parsed_twice
+            .get_by_path(&FieldPath::from_name("s"))
+            .expect("s stats");
+        assert_eq!(
+            value(s, &max_fn),
+            Precision::inexact(ScalarValue::from("ab"))
+        );
+
+        let root_dtype = i32_dtype();
+        let mut root_entry = StatsSet::default();
+        root_entry.set(Stat::Min, Precision::exact(ScalarValue::from(-5i32)));
+        root_entry.set(Stat::IsSorted, Precision::exact(ScalarValue::from(false)));
+        let raw_root = write_legacy_fb(&[root_entry])?;
+        let root_once = read_raw(&raw_root, &root_dtype)?;
+        let root_bytes = root_once.write_flatbuffer_bytes()?;
+        let root_fb = flatbuffers::root::<fb::FileStatistics>(root_bytes.as_ref())
+            .vortex_expect("valid flatbuffer");
+        assert_eq!(
+            root_fb
+                .field_stats()
+                .vortex_expect("root field_stats")
+                .get(0)
+                .is_sorted(),
+            Some(false),
+        );
+        let root_twice = FileStatistics::from_flatbuffer(&root_fb, &root_dtype, &SESSION)?;
+        let (root, _) = root_twice
+            .get_by_path(&FieldPath::root())
+            .expect("root stats");
+        assert_eq!(
+            value(root, &min_fn()),
+            Precision::exact(ScalarValue::from(-5i32))
+        );
+
+        Ok(())
     }
 }

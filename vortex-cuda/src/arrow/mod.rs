@@ -13,7 +13,8 @@ mod canonical;
 mod dictionary_tests;
 mod list_view;
 mod offsets;
-
+pub(crate) mod small_dict;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -32,13 +33,17 @@ use arrow_schema::ffi::FFI_ArrowSchema;
 use async_trait::async_trait;
 pub(crate) use canonical::CanonicalDeviceArrayExport;
 pub(crate) use offsets::I32Offsets;
+pub(crate) use offsets::i32_offset_overflow;
 pub(crate) use offsets::i32_offsets_from_lengths;
+use offsets::is_i32_offset_overflow;
 use vortex::array::ArrayRef;
+use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Dict;
 use vortex::array::arrays::FixedSizeList;
 use vortex::array::arrays::List;
 use vortex::array::arrays::ListView;
 use vortex::array::arrays::Struct;
+use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::dict::DictArraySlotsExt;
 use vortex::array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex::array::arrays::list::ListArraySlotsExt;
@@ -46,6 +51,7 @@ use vortex::array::arrays::listview::ListViewArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::stream::SendableArrayStream;
+use vortex::array::validity::Validity;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::DecimalType;
@@ -53,6 +59,8 @@ use vortex::dtype::PType;
 use vortex::dtype::StructFields;
 use vortex::error::VortexError;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex::io::runtime::BlockingRuntime;
@@ -130,6 +138,10 @@ impl ArrowDeviceArray {
 
 unsafe impl Send for ArrowArray {}
 unsafe impl Sync for ArrowArray {}
+// SAFETY: `ArrowDeviceArray` adds POD device identifiers and an optional pointer to the
+// `CUevent` owned by `ArrowArray`'s `PrivateData` (`CudaEvent`, which is `Send + Sync`).
+unsafe impl Send for ArrowDeviceArray {}
+unsafe impl Sync for ArrowDeviceArray {}
 
 /// Releases exported children if exporting a sibling or constructing their parent fails.
 struct PendingArrowChildren {
@@ -321,7 +333,7 @@ const LIBC_EIO: c_int = 5;
 /// POSIX EINVAL for invalid Arrow stream callback arguments or released streams.
 const LIBC_EINVAL: c_int = 22;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum ArrowDeviceStreamSchema {
     Schema(Schema),
     Field(Field),
@@ -349,7 +361,14 @@ impl ArrowDeviceStreamSchema {
                 arrow_device_export_struct_fields(struct_dtype, ctx)?,
             )))
         } else {
-            Ok(Self::Field(arrow_device_export_field("", &dtype, ctx)?))
+            let previous_integer = ctx.export_integer_type;
+            let previous_decimal = ctx.export_decimal_type;
+            ctx.export_integer_type = top_level_integer_target("", ctx);
+            ctx.export_decimal_type = top_level_decimal_target("", ctx);
+            let field = arrow_device_export_field("", &dtype, ctx);
+            ctx.export_integer_type = previous_integer;
+            ctx.export_decimal_type = previous_decimal;
+            field.map(Self::Field)
         }
     }
 
@@ -366,6 +385,9 @@ type ArrayStreamIterator = Box<dyn Iterator<Item = VortexResult<ArrayRef>>>;
 
 struct DeviceArrayStreamPrivateData {
     array_iter: ArrayStreamIterator,
+    fused: Option<crate::fused_filter::FusedStream>,
+    memo_outcome: crate::fused_filter::FusedFilterOutcome,
+    memo_request: Option<crate::fused_filter::FusedFilterRequest>,
     ctx: CudaExecutionCtx,
     /// Runtime used by Arrow stream callbacks to pull from `array_iter` and block on per-array
     /// CUDA exports. It must match the runtime that owns the underlying Vortex scan tasks so those
@@ -373,15 +395,26 @@ struct DeviceArrayStreamPrivateData {
     runtime: CurrentThreadRuntime,
     dtype: DType,
     schema: Option<ArrowDeviceStreamSchema>,
+    // Conditional projection uses the paired array/schema API, never Arrow stream callbacks.
+    variable_batch_schema: bool,
+    checked_schemas: VecDeque<ArrowDeviceStreamSchema>,
     pending_array: Option<ArrowDeviceArray>,
+    /// Row slices of a pulled array still to export, in stream order (see
+    /// `export_stream_array_splitting`).
+    split_arrays: VecDeque<ArrayRef>,
+    checked_arrays: VecDeque<ArrowDeviceArray>,
+    checked_prepared: bool,
+    checked_error: Option<Arc<VortexError>>,
     device_id: i64,
     last_error: Option<CString>,
+    last_error_owner: Option<Arc<VortexError>>,
 }
 
 impl DeviceArrayStreamPrivateData {
     /// Clear the last stream error before a new callback invocation.
     fn clear_error(&mut self) {
         self.last_error = None;
+        self.last_error_owner = None;
     }
 
     /// Store the last stream error and return the requested Arrow callback error code.
@@ -394,16 +427,30 @@ impl DeviceArrayStreamPrivateData {
         code
     }
 
+    fn set_owned_error(&mut self, error: VortexError, code: c_int) -> c_int {
+        let status = self.set_error(&error, code);
+        self.last_error_owner = Some(Arc::new(error));
+        status
+    }
+
     /// Derive decoded schemas from the dtype without pulling a batch. Preserved dictionaries
     /// require the first array, held in `pending_array` for the following `get_next`.
     fn get_or_init_schema(&mut self) -> VortexResult<&ArrowDeviceStreamSchema> {
+        if self.needs_checked_export() {
+            self.prepare_checked_export()?;
+        }
         if self.schema.is_none() {
-            let first = match self.ctx.cuda_session().dictionary_export() {
-                DictionaryExport::Preserve => self.array_iter.next(),
-                DictionaryExport::Decode => None,
+            let first = if self.ctx.has_selective_dictionary_export()
+                || self.ctx.cuda_session().dictionary_export() == DictionaryExport::Preserve
+            {
+                self.pull_array()
+            } else {
+                None
             };
             match first {
-                Some(array) => self.pending_array = Some(self.export_stream_array(array?)?),
+                Some(array) => {
+                    self.pending_array = Some(self.export_stream_array_splitting(array?)?);
+                }
                 None => {
                     self.schema = Some(ArrowDeviceStreamSchema::from_dtype(
                         &self.dtype,
@@ -418,14 +465,85 @@ impl DeviceArrayStreamPrivateData {
             .ok_or_else(|| vortex_err!("ArrowDeviceArrayStream schema was not initialized"))
     }
 
-    /// Export the next array, or return a released array at end of stream.
+    fn needs_checked_export(&self) -> bool {
+        self.fused.is_some()
+            || self.memo_request.is_some()
+            || self.memo_outcome.input_rows != 0
+            || !self.ctx.integer_export_fields.is_empty()
+            || !self.ctx.decimal_export_fields.is_empty()
+    }
+
+    // A pin consumes the complete split. Submit all its natural blocks before the single
+    // checked-store readback, and keep every Arrow owner private until validation succeeds.
+    fn prepare_checked_export(&mut self) -> VortexResult<()> {
+        if let Some(error) = &self.checked_error {
+            return Err(Arc::clone(error).into());
+        }
+        if self.checked_prepared {
+            return Ok(());
+        }
+        self.checked_prepared = true;
+        self.ctx.defer_checked_output = true;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let array = self.next_array_unchecked()?;
+                if array.array.release.is_none() {
+                    break;
+                }
+                self.checked_arrays.push_back(array);
+                if self.variable_batch_schema {
+                    self.checked_schemas.push_back(
+                        self.schema
+                            .clone()
+                            .ok_or_else(|| vortex_err!("missing fused batch schema"))?,
+                    );
+                }
+            }
+            self.ctx.defer_checked_output = false;
+            self.runtime.block_on(self.ctx.validate_checked_output())
+        }))
+        .unwrap_or_else(|_| Err(vortex_err!("checked carrier export panicked")));
+        self.ctx.defer_checked_output = false;
+        if let Err(error) = result {
+            self.ctx.discard_checked_output();
+            for mut array in self.checked_arrays.drain(..) {
+                release_device_array(&mut array);
+            }
+            self.checked_schemas.clear();
+            let error = Arc::new(error);
+            self.checked_error = Some(Arc::clone(&error));
+            return Err(error.into());
+        }
+        if self.memo_outcome.input_rows != 0 {
+            self.memo_outcome.batches = self.checked_arrays.len() as u64;
+        }
+        Ok(())
+    }
+
     fn next_array(&mut self) -> VortexResult<ArrowDeviceArray> {
+        if !self.needs_checked_export() {
+            return self.next_array_unchecked();
+        }
+        self.prepare_checked_export()?;
+        Ok(self
+            .checked_arrays
+            .pop_front()
+            .unwrap_or_else(|| ArrowDeviceArray {
+                device_id: self.device_id,
+                device_type: ARROW_DEVICE_CUDA,
+                ..ArrowDeviceArray::empty()
+            }))
+    }
+
+    fn next_array_unchecked(&mut self) -> VortexResult<ArrowDeviceArray> {
         if let Some(array) = self.pending_array.take() {
             return Ok(array);
         }
-
-        match self.array_iter.next() {
-            Some(array) => self.export_stream_array(array?),
+        if let Some(array) = self.split_arrays.pop_front() {
+            return self.export_stream_array_splitting(array);
+        }
+        match self.pull_array() {
+            Some(array) => self.export_stream_array_splitting(array?),
             None => Ok(ArrowDeviceArray {
                 device_id: self.device_id,
                 device_type: ARROW_DEVICE_CUDA,
@@ -434,11 +552,64 @@ impl DeviceArrayStreamPrivateData {
         }
     }
 
-    /// Export one array from the Vortex stream, validating it against the device stream.
-    fn export_stream_array(&mut self, array: ArrayRef) -> VortexResult<ArrowDeviceArray> {
-        vortex_ensure_eq!(array.dtype(), &self.dtype, "stream array dtype changed");
+    fn pull_array(&mut self) -> Option<VortexResult<ArrayRef>> {
+        let result = if let Some(fused) = &mut self.fused {
+            fused.pull(self.array_iter.as_mut(), &self.runtime, &mut self.ctx)
+        } else {
+            self.array_iter.next()
+        };
+        match (&self.memo_request, result) {
+            (Some(request), Some(Ok(array))) => Some(self.runtime.block_on(
+                crate::fused_filter::plain_output(array, request, &mut self.ctx),
+            )),
+            (_, result) => result,
+        }
+    }
 
-        if self.ctx.cuda_session().dictionary_export() == DictionaryExport::Decode {
+    /// Queue physical chunks and bisect batches whose offsets exceed i32. Preserved dictionaries
+    /// can change schema across slices, and slicing a list need not shrink its child.
+    fn export_stream_array_splitting(
+        &mut self,
+        mut array: ArrayRef,
+    ) -> VortexResult<ArrowDeviceArray> {
+        let splittable = self.ctx.cuda_session().dictionary_export() == DictionaryExport::Decode
+            && !self.ctx.has_selective_dictionary_export()
+            && !contains_list(&self.dtype);
+        loop {
+            // A selected scan can return multiple layout chunks in one stream item.
+            if self.ctx.require_gpu_decode()
+                && !array.is_empty()
+                && let Some(chunks) = array.as_opt::<Chunked>()
+            {
+                for index in (1..chunks.nchunks()).rev() {
+                    self.split_arrays.push_front(chunks.chunk(index).clone());
+                }
+                array = chunks.chunk(0).clone();
+                continue;
+            }
+            match self.export_stream_array(array.clone()) {
+                Err(error) if splittable && array.len() > 1 && is_i32_offset_overflow(&error) => {
+                    let mid = array.len() / 2;
+                    self.split_arrays.push_front(array.slice(mid..array.len())?);
+                    array = array.slice(0..mid)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn export_stream_array(&mut self, array: ArrayRef) -> VortexResult<ArrowDeviceArray> {
+        vortex_ensure!(
+            array.dtype() == &self.dtype || self.ctx.fused_export_active,
+            "stream array dtype changed from {} to {}",
+            self.dtype,
+            array.dtype()
+        );
+
+        if self.ctx.cuda_session().dictionary_export() == DictionaryExport::Decode
+            && !self.ctx.has_selective_dictionary_export()
+            && !self.ctx.fused_export_active
+        {
             self.get_or_init_schema()?;
             let mut device_array = self
                 .runtime
@@ -469,7 +640,9 @@ impl DeviceArrayStreamPrivateData {
                 return Err(error);
             }
         };
-        if let Some(stream_schema) = &self.schema {
+        if self.variable_batch_schema {
+            self.schema = Some(exported_schema);
+        } else if let Some(stream_schema) = &self.schema {
             if stream_schema != &exported_schema {
                 release_device_array(&mut device_array);
                 return Err(vortex_err!(
@@ -505,6 +678,9 @@ impl Drop for DeviceArrayStreamPrivateData {
     /// Release a first stream array if `get_schema` exported it and `get_next` never returned it.
     fn drop(&mut self) {
         if let Some(mut array) = self.pending_array.take() {
+            release_device_array(&mut array);
+        }
+        for mut array in self.checked_arrays.drain(..) {
             release_device_array(&mut array);
         }
     }
@@ -543,23 +719,146 @@ impl DeviceArrayStreamExt for SendableArrayStream {
 }
 
 impl ArrowDeviceArrayStream {
+    /// Read the current two-wave outcome after consuming the stream through EOF.
+    ///
+    /// # Safety
+    /// This must be a live stream created by [`Self::new`] with its original private data.
+    /// The caller must have exclusive access to the stream state across all copies
+    /// for this call. No callback, including `get_last_error`, may run concurrently.
+    pub unsafe fn fused_filter_outcome(&self) -> crate::fused_filter::FusedFilterOutcome {
+        if self.private_data.is_null() {
+            return Default::default();
+        }
+        // SAFETY: This live stream owns its private data until release.
+        let private = unsafe { &*self.private_data.cast::<DeviceArrayStreamPrivateData>() };
+        private
+            .fused
+            .as_ref()
+            .map_or(private.memo_outcome, |f| f.outcome)
+    }
+
+    /// Consume one batch together with its schema. Required for conditional projection.
+    /// A released array marks EOF. Ordinary Arrow callbacks reject variable-schema requests.
+    ///
+    /// # Safety
+    /// This must be a live stream created by [`Self::new`] with its original private data.
+    /// The caller must have exclusive access to that state for the call, including through
+    /// any copies of the C stream, and must keep the runtime alive.
+    pub unsafe fn next_fused_batch(&mut self) -> VortexResult<ArrowDeviceArrayWithSchema> {
+        // SAFETY: This library-owned stream retains its private state until release.
+        let state = unsafe { device_stream_private_data(self) }
+            .ok_or_else(|| vortex_err!("released fused stream"))?;
+        let mut array = state.next_array()?;
+        let schema = if array.array.release.is_none() {
+            Ok(FFI_ArrowSchema::empty())
+        } else {
+            state
+                .checked_schemas
+                .pop_front()
+                .or_else(|| state.schema.clone())
+                .ok_or_else(|| vortex_err!("missing fused batch schema"))
+                .and_then(|s| s.to_ffi())
+        };
+        match schema {
+            Ok(schema) => Ok(ArrowDeviceArrayWithSchema { schema, array }),
+            Err(error) => {
+                release_device_array(&mut array);
+                Err(error)
+            }
+        }
+    }
+
     /// Like [`DeviceArrayStreamExt::export_device_array_stream`], using an owned execution context.
     pub fn new(
         array_stream: SendableArrayStream,
-        ctx: CudaExecutionCtx,
+        mut ctx: CudaExecutionCtx,
         runtime: &CurrentThreadRuntime,
     ) -> Self {
-        let dtype = array_stream.dtype().clone();
-        let array_iter = Box::new(runtime.block_on_stream(array_stream));
+        let dtype = ctx.fused_filter.as_ref().map_or_else(
+            || array_stream.dtype().clone(),
+            |r| r.output_dtype(array_stream.dtype()),
+        );
+        let metadata = array_stream.source_metadata();
+        let resident = metadata
+            .as_ref()
+            .and_then(|m| m.downcast_ref::<crate::file::ResidentScanRequest>());
+        let mut memo_outcome = crate::fused_filter::FusedFilterOutcome::default();
+        let mut memo_request = None;
+        let variable_batch_schema = ctx
+            .fused_filter
+            .as_ref()
+            .is_some_and(|r| !r.filter_only_fields.is_empty());
+        let fused = ctx.fused_filter.take().and_then(|request| {
+            let mut fields = request.field_key();
+            if let Some(projection) = &request.projected_fields {
+                fields.push("<projection>".to_owned());
+                fields.extend(projection.iter().cloned());
+            }
+            let plan = resident.and_then(|r| r.plan(&ctx, fields));
+            let reason = if ctx.cuda_session().integration_options().fused_decline_memo {
+                plan.as_ref().and_then(|p| p.lock().memo(&request))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                memo_outcome.selection_unprofitable = reason.ends_with("max_selectivity");
+                memo_outcome.input_rows = resident.map_or(0, |r| r.rows());
+                memo_outcome.survivors = memo_outcome.input_rows;
+                tracing::trace!(
+                    rows = memo_outcome.input_rows,
+                    %reason,
+                    "reusing fused filter decline"
+                );
+                if request.projected_fields.is_some() || !request.equalities.is_empty() {
+                    memo_request = Some(request);
+                }
+                None
+            } else {
+                Some(crate::fused_filter::FusedStream::new(plan, request))
+            }
+        });
+        ctx.fused_export_active = fused.is_some() || memo_request.is_some();
+        let array_iter: ArrayStreamIterator =
+            if fused.as_ref().is_some_and(|f| f.uses_prepared_batches) {
+                // The original lazy stream is dropped before its first poll: no layout preparation,
+                // expression execution, reader uploads, or generic export runs on a cache hit.
+                drop(array_stream);
+                Box::new(std::iter::empty())
+            } else if fused.is_none()
+                && let Some(batches) = resident.and_then(|r| r.cached_batches(&ctx))
+            {
+                drop(array_stream);
+                Box::new((0..batches.len()).map(move |index| Ok(batches[index].clone())))
+            } else if fused.is_none()
+                && let Some(resident) = resident.filter(|r| r.can_cache_batches(&ctx)).cloned()
+            {
+                Box::new(CachingResidentArrayIter {
+                    inner: Box::new(runtime.block_on_stream(array_stream)),
+                    resident: Some(resident),
+                    recorded: Vec::new(),
+                })
+            } else {
+                Box::new(runtime.block_on_stream(array_stream))
+            };
         let private_data = Box::new(DeviceArrayStreamPrivateData {
             device_id: ctx.stream().context().ordinal() as i64,
             array_iter,
+            fused,
+            memo_outcome,
+            memo_request,
             ctx,
             runtime: runtime.clone(),
             dtype,
             schema: None,
+            variable_batch_schema,
+            checked_schemas: VecDeque::new(),
             pending_array: None,
+            split_arrays: VecDeque::new(),
+            checked_arrays: VecDeque::new(),
+            checked_prepared: false,
+            checked_error: None,
             last_error: None,
+            last_error_owner: None,
         });
 
         Self {
@@ -570,6 +869,54 @@ impl ArrowDeviceArrayStream {
             release: Some(device_stream_release),
             private_data: Box::into_raw(private_data).cast(),
         }
+    }
+}
+
+struct CachingResidentArrayIter {
+    inner: ArrayStreamIterator,
+    resident: Option<crate::file::ResidentScanRequest>,
+    recorded: Vec<ArrayRef>,
+}
+
+impl Iterator for CachingResidentArrayIter {
+    type Item = VortexResult<ArrayRef>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.inner.next() {
+            Some(Ok(array)) => {
+                if self.resident.is_some() {
+                    self.recorded.push(array.clone());
+                }
+                Some(Ok(array))
+            }
+            Some(Err(err)) => {
+                self.resident = None;
+                self.recorded.clear();
+                Some(Err(err))
+            }
+            None => {
+                if let Some(resident) = self.resident.take() {
+                    resident.store_batches(mem::take(&mut self.recorded).into());
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Whether `dtype` may nest a list-like child (list, map, union or variant) anywhere, through
+/// struct fields and extension storage.
+fn contains_list(dtype: &DType) -> bool {
+    match dtype {
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_) => false,
+        DType::Struct(fields, _) => fields.fields().any(|field| contains_list(&field)),
+        DType::Extension(ext) => contains_list(ext.storage_dtype()),
+        _ => true,
     }
 }
 
@@ -609,6 +956,12 @@ unsafe extern "C" fn device_stream_get_schema(
         return LIBC_EINVAL;
     };
     state.clear_error();
+    if state.variable_batch_schema {
+        return state.set_error(
+            "conditional projection requires next_fused_batch",
+            LIBC_EINVAL,
+        );
+    }
 
     if out.is_null() {
         return state.set_error("null ArrowSchema output", LIBC_EINVAL);
@@ -622,7 +975,7 @@ unsafe extern "C" fn device_stream_get_schema(
     }));
     match result {
         Ok(Ok(())) => 0,
-        Ok(Err(err)) => state.set_error(err, LIBC_EIO),
+        Ok(Err(err)) => state.set_owned_error(err, LIBC_EIO),
         Err(_) => state.set_error("panic in ArrowDeviceArrayStream::get_schema", LIBC_EIO),
     }
 }
@@ -636,6 +989,12 @@ unsafe extern "C" fn device_stream_get_next(
         return LIBC_EINVAL;
     };
     state.clear_error();
+    if state.variable_batch_schema {
+        return state.set_error(
+            "conditional projection requires next_fused_batch",
+            LIBC_EINVAL,
+        );
+    }
 
     if out.is_null() {
         return state.set_error("null ArrowDeviceArray output", LIBC_EINVAL);
@@ -649,7 +1008,7 @@ unsafe extern "C" fn device_stream_get_next(
     }));
     match result {
         Ok(Ok(())) => 0,
-        Ok(Err(err)) => state.set_error(err, LIBC_EIO),
+        Ok(Err(err)) => state.set_owned_error(err, LIBC_EIO),
         Err(_) => state.set_error("panic in ArrowDeviceArrayStream::get_next", LIBC_EIO),
     }
 }
@@ -697,7 +1056,9 @@ pub(crate) fn arrow_schema_for_array(
     array: &ArrayRef,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<FFI_ArrowSchema> {
-    if ctx.cuda_session().dictionary_export() == DictionaryExport::Decode {
+    if !ctx.has_selective_dictionary_export()
+        && ctx.cuda_session().dictionary_export() == DictionaryExport::Decode
+    {
         return ArrowDeviceStreamSchema::from_dtype(array.dtype(), ctx)?.to_ffi();
     }
 
@@ -723,11 +1084,14 @@ fn arrow_device_export_struct_fields(
 ) -> VortexResult<Vec<Field>> {
     let mut fields = Vec::with_capacity(struct_dtype.nfields());
     for (field_name, field_dtype) in struct_dtype.names().iter().zip(struct_dtype.fields()) {
-        fields.push(arrow_device_export_field(
-            field_name.as_ref(),
-            &field_dtype,
-            ctx,
-        )?);
+        let previous_integer = ctx.export_integer_type;
+        ctx.export_integer_type = top_level_integer_target(field_name.as_ref(), ctx);
+        let previous = ctx.export_decimal_type;
+        ctx.export_decimal_type = top_level_decimal_target(field_name.as_ref(), ctx);
+        let field = arrow_device_export_field(field_name.as_ref(), &field_dtype, ctx);
+        ctx.export_integer_type = previous_integer;
+        ctx.export_decimal_type = previous;
+        fields.push(field?);
     }
     Ok(fields)
 }
@@ -741,8 +1105,73 @@ fn arrow_device_export_struct_fields_for_array<'a>(
     names
         .into_iter()
         .zip(fields)
-        .map(|(name, array)| arrow_device_export_field_for_array(name.as_ref(), array, ctx))
+        .map(|(name, array)| {
+            let preserve_dictionary =
+                preserve_top_level_string_dictionary(name.as_ref(), array, ctx)?;
+            let previous_integer = ctx.export_integer_type;
+            ctx.export_integer_type = top_level_integer_target(name.as_ref(), ctx);
+            let previous_decimal = ctx.export_decimal_type;
+            let previous_dictionary = ctx.export_preserve_dictionary;
+            ctx.export_decimal_type = top_level_decimal_target(name.as_ref(), ctx);
+            ctx.export_preserve_dictionary = preserve_dictionary;
+            let field = arrow_device_export_field_for_array(name.as_ref(), array, ctx);
+            ctx.export_integer_type = previous_integer;
+            ctx.export_decimal_type = previous_decimal;
+            ctx.export_preserve_dictionary = previous_dictionary;
+            field
+        })
         .collect()
+}
+
+pub(crate) fn top_level_integer_target(name: &str, ctx: &CudaExecutionCtx) -> Option<PType> {
+    (ctx.export_field_depth == 0)
+        .then(|| {
+            ctx.integer_export_fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, target)| *target)
+        })
+        .flatten()
+}
+
+pub(crate) fn top_level_decimal_target(name: &str, ctx: &CudaExecutionCtx) -> Option<DecimalType> {
+    (ctx.export_field_depth == 0)
+        .then(|| {
+            ctx.decimal_export_fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, target)| *target)
+        })
+        .flatten()
+}
+
+/// Schema and buffer export must make exactly the same preservation decision.
+pub(crate) fn preserve_top_level_string_dictionary(
+    name: &str,
+    array: &ArrayRef,
+    ctx: &CudaExecutionCtx,
+) -> VortexResult<bool> {
+    if !ctx.cuda_session().integration_options().engine_types {
+        return Ok(false);
+    }
+    let Some(fields) = &ctx.dictionary_export_fields else {
+        return Ok(ctx.cuda_session().dictionary_export() == DictionaryExport::Preserve);
+    };
+    if ctx.export_field_depth != 0 || !fields.iter().any(|field| field == name) {
+        return Ok(false);
+    }
+    let Some(dict) = array.as_opt::<Dict>() else {
+        return Ok(false);
+    };
+    if dict.values().as_opt::<Dict>().is_some() || !matches!(dict.values().dtype(), DType::Utf8(_))
+    {
+        return Ok(false);
+    }
+    // This shape constructs fill_null in Dict::validity(), which has no CUDA executor.
+    Ok(!matches!(
+        (dict.codes().validity()?, dict.values().validity()?),
+        (Validity::Array(_), Validity::Array(_))
+    ))
 }
 
 /// Build the Arrow field matching how this concrete array will be exported.
@@ -753,6 +1182,9 @@ fn arrow_device_export_field_for_array(
 ) -> VortexResult<Field> {
     let name = name.as_ref();
 
+    if ctx.export_integer_type.is_some() || !ctx.preserve_dictionary() {
+        return arrow_device_export_field(name, &arrow_device_export_dtype(array.dtype()), ctx);
+    }
     if let Some(dict) = array.as_opt::<Dict>() {
         let codes_dtype = arrow_device_export_dictionary_codes_dtype(dict.codes().dtype())?;
         let codes_type = arrow_device_export_field("", &codes_dtype, ctx)?
@@ -769,24 +1201,26 @@ fn arrow_device_export_field_for_array(
     }
 
     if let Some(struct_array) = array.as_opt::<Struct>() {
+        ctx.export_field_depth += 1;
+        let children = arrow_device_export_struct_fields_for_array(
+            struct_array.names().iter(),
+            struct_array.iter_unmasked_fields(),
+            ctx,
+        );
+        ctx.export_field_depth -= 1;
         return Ok(Field::new(
             name,
-            DataType::Struct(
-                arrow_device_export_struct_fields_for_array(
-                    struct_array.names().iter(),
-                    struct_array.iter_unmasked_fields(),
-                    ctx,
-                )?
-                .into(),
-            ),
+            DataType::Struct(children?.into()),
             array.dtype().is_nullable(),
         ));
     }
 
     let mut list_field = |elements: &ArrayRef| {
+        ctx.export_field_depth += 1;
         let element =
-            arrow_device_export_field_for_array(Field::LIST_FIELD_DEFAULT_NAME, elements, ctx)?;
-        Ok(Field::new_list(name, element, array.dtype().is_nullable()))
+            arrow_device_export_field_for_array(Field::LIST_FIELD_DEFAULT_NAME, elements, ctx);
+        ctx.export_field_depth -= 1;
+        Ok(Field::new_list(name, element?, array.dtype().is_nullable()))
     };
     if let Some(list) = array.as_opt::<List>() {
         return list_field(list.elements());
@@ -825,33 +1259,65 @@ fn arrow_device_export_field(
     dtype: &DType,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Field> {
+    if let Some(target) = ctx.export_integer_type {
+        let dtype = DType::Primitive(target, dtype.nullability());
+        return ctx
+            .execution_ctx()
+            .session()
+            .arrow()
+            .to_arrow_field(name.as_ref(), &dtype);
+    }
+    if let (Some(target), DType::Decimal(decimal, _)) = (ctx.export_decimal_type, dtype) {
+        let (precision, data_type) = match target {
+            DecimalType::I32 => (
+                9,
+                DataType::Decimal32(decimal.precision().min(9), decimal.scale()),
+            ),
+            DecimalType::I64 => (
+                18,
+                DataType::Decimal64(decimal.precision().min(18), decimal.scale()),
+            ),
+            _ => vortex_bail!("physical decimal export supports only i32/i64"),
+        };
+        vortex_ensure!(
+            decimal.scale() <= precision,
+            "decimal export scale exceeds precision"
+        );
+        return Ok(Field::new(name.as_ref(), data_type, dtype.is_nullable()));
+    }
     let field = ctx
         .execution_ctx()
         .session()
         .arrow()
         .to_arrow_field(name.as_ref(), dtype)?;
 
-    let data_type =
-        match (ctx.cuda_session().varbin_export_layout(), dtype) {
-            (VarBinExportLayout::VarBin, DType::Utf8(_)) => DataType::Utf8,
-            (VarBinExportLayout::VarBin, DType::Binary(_)) => DataType::Binary,
-            (VarBinExportLayout::VarBinView, DType::Utf8(_)) => DataType::Utf8View,
-            (VarBinExportLayout::VarBinView, DType::Binary(_)) => DataType::BinaryView,
-            (_, DType::Decimal(decimal_dtype, _)) => {
-                arrow_device_export_decimal_data_type(*decimal_dtype)
-            }
-            (_, DType::Struct(struct_dtype, _)) => {
-                DataType::Struct(arrow_device_export_struct_fields(struct_dtype, ctx)?.into())
-            }
-            // List elements are exported through the same layout-dependent paths as top-level
-            // arrays, so their fields must be rebuilt recursively. Without this, an element such
-            // as Utf8 would keep `to_arrow_field`'s Utf8View mapping while the data is exported
-            // with the offset-based layout.
-            (_, DType::List(element_dtype, _)) => DataType::List(Arc::new(
-                arrow_device_export_field(Field::LIST_FIELD_DEFAULT_NAME, element_dtype, ctx)?,
-            )),
-            _ => return Ok(field),
-        };
+    let data_type = match (ctx.cuda_session().varbin_export_layout(), dtype) {
+        (VarBinExportLayout::VarBin, DType::Utf8(_)) => DataType::Utf8,
+        (VarBinExportLayout::VarBin, DType::Binary(_)) => DataType::Binary,
+        (VarBinExportLayout::VarBinView, DType::Utf8(_)) => DataType::Utf8View,
+        (VarBinExportLayout::VarBinView, DType::Binary(_)) => DataType::BinaryView,
+        (_, DType::Decimal(decimal_dtype, _)) => {
+            arrow_device_export_decimal_data_type(*decimal_dtype)
+        }
+        (_, DType::Struct(struct_dtype, _)) => {
+            ctx.export_field_depth += 1;
+            let children = arrow_device_export_struct_fields(struct_dtype, ctx);
+            ctx.export_field_depth -= 1;
+            DataType::Struct(children?.into())
+        }
+        // List elements are exported through the same layout-dependent paths as top-level
+        // arrays, so their fields must be rebuilt recursively. Without this, an element such
+        // as Utf8 would keep `to_arrow_field`'s Utf8View mapping while the data is exported
+        // with the offset-based layout.
+        (_, DType::List(element_dtype, _)) => {
+            ctx.export_field_depth += 1;
+            let element =
+                arrow_device_export_field(Field::LIST_FIELD_DEFAULT_NAME, element_dtype, ctx);
+            ctx.export_field_depth -= 1;
+            DataType::List(Arc::new(element?))
+        }
+        _ => return Ok(field),
+    };
 
     Ok(
         Field::new(field.name().clone(), data_type, field.is_nullable())

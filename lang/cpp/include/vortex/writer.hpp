@@ -24,6 +24,10 @@ namespace vortex {
 class Writer {
 public:
     static Writer open(const Session &session, std::string_view path, const DataType &dtype);
+    /** Take ownership of a live FFI sink, including its close/abort responsibility. */
+    static Writer adopt(vx_array_sink *owned) {
+        return Writer(owned);
+    }
 
     Writer(const Writer &) = delete;
     Writer &operator=(const Writer &) = delete;

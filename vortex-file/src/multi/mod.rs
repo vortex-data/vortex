@@ -24,8 +24,13 @@ use vortex_io::VortexReadAt;
 use vortex_io::filesystem::FileListing;
 use vortex_io::filesystem::FileSystemRef;
 use vortex_layout::LayoutReaderRef;
+use vortex_layout::LayoutRef;
 use vortex_layout::scan::multi::LayoutReaderFactory;
 use vortex_layout::scan::multi::MultiLayoutDataSource;
+use vortex_layout::scan::planning_metrics::PlanningEvent;
+use vortex_layout::scan::planning_metrics::PlanningMetrics;
+use vortex_layout::scan::planning_metrics::PlanningScope;
+use vortex_layout::scan::planning_metrics::PlanningStage;
 use vortex_scan::DataSource;
 use vortex_session::VortexSession;
 
@@ -123,84 +128,117 @@ impl MultiFileDataSource {
     /// Discovers files via glob, opens the first file eagerly to determine the schema,
     /// and creates lazy factories for the remaining files.
     pub async fn build(self) -> VortexResult<MultiLayoutDataSource> {
-        if self.glob_sources.is_empty() {
-            vortex_bail!("MultiFileDataSource requires at least one glob pattern");
-        }
-
-        // Create local filesystem lazily if needed (only if any glob lacks a filesystem).
-        let local_fs: Option<FileSystemRef> = self
-            .glob_sources
-            .iter()
-            .any(|(_, fs)| fs.is_none())
-            .then(|| create_local_filesystem(&self.session))
-            .transpose()?;
-
-        let globs: Vec<String> = self.glob_sources.iter().map(|(g, _)| g.clone()).collect();
-
-        // Resolve glob sources concurrently while preserving their order, since the order
-        // determines partition indices and which file is opened eagerly for the schema.
-        let resolved: Vec<Vec<(FileListing, FileSystemRef)>> =
-            stream::iter(self.glob_sources.into_iter().map(|(glob, maybe_fs)| {
-                // Use the provided filesystem, or fall back to the local filesystem.
-                // We know local_fs is Some when maybe_fs is None (by construction above).
-                let fs = maybe_fs
-                    .or_else(|| local_fs.as_ref().map(Arc::clone))
-                    .unwrap_or_else(|| {
-                        unreachable!("local_fs is set when any glob lacks a filesystem")
-                    });
-                async move {
-                    let files: Vec<FileListing> = fs.glob(&glob)?.try_collect().await?;
-                    Ok::<_, VortexError>(
-                        files
-                            .into_iter()
-                            .map(|file| (file, Arc::clone(&fs)))
-                            .collect(),
-                    )
-                }
-            }))
-            .buffered(GLOB_RESOLUTION_CONCURRENCY)
-            .try_collect()
-            .await?;
-        let all_files: Vec<(FileListing, FileSystemRef)> = resolved.into_iter().flatten().collect();
-
-        if all_files.is_empty() {
-            vortex_bail!("No files matched the glob pattern(s): {:?}", globs);
-        }
-
-        let file_count = all_files.len();
-        debug!(file_count, glob = ?globs, "discovered files");
-
-        // Open first file eagerly for dtype.
-        let (first_file_listing, first_fs) = &all_files[0];
-        let open_fn = self.open_options_fn.as_ref();
-        let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
-        let first_reader = first_file.layout_reader()?;
-
-        let byte_sizes: Vec<Option<u64>> = all_files.iter().map(|(file, _)| file.size).collect();
-
-        let factories: Vec<Arc<dyn LayoutReaderFactory>> = all_files[1..]
-            .iter()
-            .map(|(file, fs)| {
-                Arc::new(VortexFileReaderFactory {
-                    fs: Arc::clone(fs),
-                    file: file.clone(),
-                    session: self.session.clone(),
-                    open_options_fn: Arc::clone(&self.open_options_fn),
-                }) as Arc<dyn LayoutReaderFactory>
-            })
-            .collect();
-
-        let inner = MultiLayoutDataSource::new_with_first(
-            first_reader,
-            factories,
-            byte_sizes,
-            &self.session,
-        );
-
-        debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
-
-        Ok(inner)
+        Ok(self.build_with_single_file_metadata().await?.0)
     }
+
+    /// Build a data source and retain the metadata of its eagerly opened file.
+    ///
+    /// Metadata is returned only when exactly one file is matched. Multi-file sources return
+    /// `None`, since the first file's statistics and layout do not describe the others.
+    pub async fn build_with_single_file_metadata(
+        self,
+    ) -> VortexResult<(MultiLayoutDataSource, Option<SingleFileMetadata>)> {
+        let source_scope = PlanningScope::new(&self.session, PlanningStage::Source);
+        let result = async {
+            if self.glob_sources.is_empty() {
+                vortex_bail!("MultiFileDataSource requires at least one glob pattern");
+            }
+
+            // Create local filesystem lazily if needed (only if any glob lacks a filesystem).
+            let local_fs: Option<FileSystemRef> = self
+                .glob_sources
+                .iter()
+                .any(|(_, fs)| fs.is_none())
+                .then(|| create_local_filesystem(&self.session))
+                .transpose()?;
+
+            let globs: Vec<String> = self.glob_sources.iter().map(|(g, _)| g.clone()).collect();
+
+            // Resolve glob sources concurrently while preserving their order, since the order
+            // determines partition indices and which file is opened eagerly for the schema.
+            let discovery_scope = PlanningScope::new(&self.session, PlanningStage::Discovery);
+            let resolved: Vec<Vec<(FileListing, FileSystemRef)>> = discovery_scope.finish(
+                stream::iter(self.glob_sources.into_iter().map(|(glob, maybe_fs)| {
+                    // Use the provided filesystem, or fall back to the local filesystem.
+                    // We know local_fs is Some when maybe_fs is None (by construction above).
+                    let fs = maybe_fs
+                        .or_else(|| local_fs.as_ref().map(Arc::clone))
+                        .unwrap_or_else(|| {
+                            unreachable!("local_fs is set when any glob lacks a filesystem")
+                        });
+                    async move {
+                        let files: Vec<FileListing> = fs.glob(&glob)?.try_collect().await?;
+                        Ok::<_, VortexError>(
+                            files
+                                .into_iter()
+                                .map(|file| (file, Arc::clone(&fs)))
+                                .collect(),
+                        )
+                    }
+                }))
+                .buffered(GLOB_RESOLUTION_CONCURRENCY)
+                .try_collect()
+                .await,
+            )?;
+            let all_files: Vec<(FileListing, FileSystemRef)> =
+                resolved.into_iter().flatten().collect();
+
+            if all_files.is_empty() {
+                vortex_bail!("No files matched the glob pattern(s): {:?}", globs);
+            }
+
+            let file_count = all_files.len();
+            debug!(file_count, glob = ?globs, "discovered files");
+
+            // Open first file eagerly for dtype.
+            let (first_file_listing, first_fs) = &all_files[0];
+            let open_fn = self.open_options_fn.as_ref();
+            let first_file =
+                open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
+            let metadata = (file_count == 1).then(|| SingleFileMetadata {
+                statistics: first_file.file_stats().cloned(),
+                layout: Arc::clone(first_file.footer().layout()),
+            });
+            let first_reader = PlanningScope::new(&self.session, PlanningStage::Reader)
+                .finish(first_file.layout_reader())?;
+
+            let byte_sizes: Vec<Option<u64>> =
+                all_files.iter().map(|(file, _)| file.size).collect();
+
+            let factories: Vec<Arc<dyn LayoutReaderFactory>> = all_files[1..]
+                .iter()
+                .map(|(file, fs)| {
+                    Arc::new(VortexFileReaderFactory {
+                        fs: Arc::clone(fs),
+                        file: file.clone(),
+                        session: self.session.clone(),
+                        open_options_fn: Arc::clone(&self.open_options_fn),
+                    }) as Arc<dyn LayoutReaderFactory>
+                })
+                .collect();
+
+            let inner = MultiLayoutDataSource::new_with_first(
+                first_reader,
+                factories,
+                byte_sizes,
+                &self.session,
+            );
+
+            debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
+
+            Ok((inner, metadata))
+        }
+        .await;
+        source_scope.finish(result)
+    }
+}
+
+/// Metadata of the only file a [`MultiFileDataSource`] builder matched.
+pub struct SingleFileMetadata {
+    /// The file's footer statistics, if it has any.
+    pub statistics: Option<crate::FileStatistics>,
+    /// The file's root layout, for metadata-only queries such as split discovery.
+    pub layout: LayoutRef,
 }
 
 /// Creates a local filesystem backed by `object_store::local::LocalFileSystem`.
@@ -234,7 +272,8 @@ async fn open_file(
 ) -> VortexResult<VortexFile> {
     tracing::trace!(path = %file.path, "opening vortex file");
 
-    let source = fs.open_read(&file.path).await?;
+    let source = PlanningScope::new(session, PlanningStage::PhysicalOpen)
+        .finish(fs.open_read(&file.path).await)?;
     let key = source.uri().is_none().then_some(file.path.as_str());
     open_cached(session, key, source, file.size, open_options_fn).await
 }
@@ -248,57 +287,61 @@ async fn open_file(
 /// source.uri() is probed. If there's no uri(), open_cached errors.
 pub async fn open_cached(
     session: &VortexSession,
-    mut key: Option<&str>,
+    key: Option<&str>,
     source: Arc<dyn VortexReadAt>,
     file_size: Option<u64>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
-    let uri = source.uri().cloned();
-    if key.is_none() {
-        key = uri.as_deref();
-    }
-    let Some(key) = key else {
-        vortex_bail!("Missing cache key");
-    };
+    let scope = PlanningScope::new(session, PlanningStage::FooterOpen);
+    let result = async {
+        let uri = source.uri().cloned();
+        let Some(key) = key.or(uri.as_deref()) else {
+            vortex_bail!("Missing cache key");
+        };
 
-    let mut options = open_options_fn(session.open_options());
-    if let Some(size) = file_size {
-        options = options.with_file_size(size);
-    }
+        let mut options = open_options_fn(session.open_options());
+        if let Some(size) = file_size {
+            options = options.with_file_size(size);
+        }
 
-    let wants_metadata = options.includes_metadata();
-    let cached = session.multi_file().get_file(key);
-    let Some(cached) = cached else {
+        let wants_metadata = options.includes_metadata();
+        let cached = session.multi_file().get_file(key);
+        let Some(cached) = cached else {
+            PlanningMetrics::record(session, PlanningEvent::FooterMiss, 1);
+            let file = options.open(source).await?;
+            session.multi_file().put_file(
+                key,
+                CachedFile {
+                    footer: file.footer().clone(),
+                    metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
+                },
+            );
+            return Ok(file);
+        };
+
+        PlanningMetrics::record(session, PlanningEvent::FooterHit, 1);
+        options = options.with_footer(cached.footer.clone());
+        if !wants_metadata {
+            return options.open(source).await;
+        }
+
+        if let Some(metadata) = cached.metadata {
+            let file = options.with_include_metadata(false).open(source).await?;
+            return Ok(file.with_metadata(metadata));
+        }
+
         let file = options.open(source).await?;
         session.multi_file().put_file(
             key,
             CachedFile {
-                footer: file.footer().clone(),
-                metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
+                footer: cached.footer,
+                metadata: Some(Arc::clone(file.metadata())),
             },
         );
-        return Ok(file);
-    };
-
-    options = options.with_footer(cached.footer.clone());
-    if !wants_metadata {
-        return options.open(source).await;
+        Ok(file)
     }
-
-    if let Some(metadata) = cached.metadata {
-        let file = options.with_include_metadata(false).open(source).await?;
-        return Ok(file.with_metadata(metadata));
-    }
-
-    let file = options.open(source).await?;
-    session.multi_file().put_file(
-        key,
-        CachedFile {
-            footer: cached.footer,
-            metadata: Some(Arc::clone(file.metadata())),
-        },
-    );
-    Ok(file)
+    .await;
+    scope.finish(result)
 }
 
 /// A [`LayoutReaderFactory`] that lazily opens a single Vortex file and returns its layout reader.
@@ -320,7 +363,9 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
         )
         .await?;
 
-        Ok(Some(file.layout_reader()?))
+        PlanningScope::new(&self.session, PlanningStage::Reader)
+            .finish(file.layout_reader())
+            .map(Some)
     }
 }
 
@@ -328,9 +373,15 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 mod tests {
     use std::fmt;
     use std::ops::Range;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
+    use futures::FutureExt;
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
     use vortex_buffer::ByteBuffer;
@@ -341,7 +392,12 @@ mod tests {
     use vortex_io::VortexReadAt;
     use vortex_io::filesystem::FileSystem;
     use vortex_io::session::RuntimeSession;
+    use vortex_io::session::RuntimeSessionExt;
+    use vortex_layout::scan::scan_builder::ScanBuilder;
     use vortex_layout::session::LayoutSession;
+    use vortex_metrics::DefaultMetricsRegistry;
+    use vortex_metrics::MetricValue;
+    use vortex_metrics::MetricsRegistry;
     use vortex_scan::ScanRequest;
     use vortex_session::VortexSession;
 
@@ -585,6 +641,126 @@ mod tests {
             )
             .await?;
         assert_eq!(actual_rows, expected_rows);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct AttributedFileSystem {
+        bytes: ByteBuffer,
+        opens: AtomicUsize,
+        fail: AtomicBool,
+        pending: AtomicBool,
+    }
+
+    #[async_trait]
+    impl FileSystem for AttributedFileSystem {
+        fn list(&self, _: &str) -> stream::BoxStream<'_, VortexResult<FileListing>> {
+            stream::empty().boxed()
+        }
+        async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
+            Ok(Some(FileListing {
+                path: path.into(),
+                size: Some(self.bytes.len() as u64),
+            }))
+        }
+        async fn open_read(&self, _: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            if self.fail.load(Ordering::Relaxed) {
+                vortex_bail!("injected physical open failure");
+            }
+            if self.pending.load(Ordering::Relaxed) {
+                futures::future::pending::<()>().await;
+            }
+            Ok(Arc::new(self.bytes.clone()))
+        }
+        async fn delete(&self, _: &str) -> VortexResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn planning_attribution_source_open_retry_cache_and_cancellation() -> VortexResult<()> {
+        let registry = DefaultMetricsRegistry::default();
+        let session = VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with::<MultiFileSession>()
+            .with_tokio()
+            .with_some(PlanningMetrics::new(&registry));
+        crate::register_default_encodings(&session);
+        crate::enable_all_registered_array_encodings(&session);
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(
+                &mut output,
+                buffer![10i32, 20, 30].into_array().to_array_stream(),
+            )
+            .await?;
+        let fs = Arc::new(AttributedFileSystem {
+            bytes: output.into(),
+            opens: AtomicUsize::new(0),
+            fail: AtomicBool::new(true),
+            pending: AtomicBool::new(false),
+        });
+        let make = || {
+            MultiFileDataSource::new(session.clone())
+                .with_glob("measured.vortex", Some(Arc::clone(&fs) as FileSystemRef))
+        };
+        let err = make().build().await.err().expect("injected failure");
+        assert!(err.to_string().contains("injected physical open failure"));
+        fs.fail.store(false, Ordering::Relaxed);
+        fs.pending.store(true, Ordering::Relaxed);
+        assert!(make().build().now_or_never().is_none());
+        fs.pending.store(false, Ordering::Relaxed);
+        for _ in 0..3 {
+            drop(make().build().await?);
+        }
+        // Open the same cached-footer path again and execute a real native scan.
+        let listing = FileListing {
+            path: "measured.vortex".into(),
+            size: None,
+        };
+        let file = open_file(
+            &(Arc::clone(&fs) as FileSystemRef),
+            &listing,
+            &session,
+            &|opts| opts,
+        )
+        .await?;
+        let reader = file.layout_reader()?;
+        let chunks = ScanBuilder::new(session.clone(), reader)
+            .with_split_boundary_budget(64)
+            .into_stream()?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut ctx = session.create_execution_ctx();
+        let mut values = Vec::new();
+        for chunk in chunks {
+            values.extend_from_slice(chunk.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<i32>());
+        }
+        assert_eq!(values, [10, 20, 30]);
+        assert_eq!(fs.opens.load(Ordering::Relaxed), 6);
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 43);
+        for (name, expected) in [
+            ("planning.source.attempts", 5),
+            ("planning.source.failure", 1),
+            ("planning.source.cancelled", 1),
+            ("planning.source.success", 3),
+            ("planning.physical_open.attempts", 6),
+            ("planning.physical_open.cancelled", 1),
+            ("planning.footer_hit", 3),
+            ("planning.footer_miss", 1),
+            ("planning.reader.success", 3),
+            ("planning.native_splits.success", 1),
+        ] {
+            let metric = snapshot.iter().find(|m| m.name().as_ref() == name).unwrap();
+            let MetricValue::Counter(counter) = metric.value() else {
+                panic!("counter")
+            };
+            assert_eq!(counter.value(), expected, "{name}");
+        }
         Ok(())
     }
 }

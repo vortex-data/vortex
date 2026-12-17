@@ -11,6 +11,7 @@
 #include <bit>
 #endif
 #include <string_view>
+#include <vector>
 
 namespace vortex {
 
@@ -111,9 +112,39 @@ Scalar fixed_size_binary(BinaryView value, bool nullable) {
     return Access::adopt<Scalar>(out);
 }
 
+Scalar decimal(std::span<const uint8_t, 16> bytes, uint8_t precision, int8_t scale, bool nullable) {
+    vx_error *error = nullptr;
+    vx_scalar *out = vx_scalar_new_decimal_i128_le(bytes.data(), precision, scale, nullable, &error);
+    throw_on_error(error);
+    return Access::adopt<Scalar>(out);
+}
+
+Scalar extension(const DataType &dtype, const Scalar &storage) {
+    if (Access::c_ptr(dtype) == nullptr || Access::c_ptr(storage) == nullptr) {
+        throw VortexException("extension: dtype and storage must be valid", ErrorCode::InvalidArgument);
+    }
+    vx_error *error = nullptr;
+    vx_scalar *out = vx_scalar_new_extension(Access::c_ptr(dtype), Access::c_ptr(storage), &error);
+    throw_on_error(error);
+    return Access::adopt<Scalar>(out);
+}
+
 Scalar null(const DataType &dtype) {
     vx_error *error = nullptr;
     vx_scalar *out = vx_scalar_new_null(Access::c_ptr(dtype), &error);
+    throw_on_error(error);
+    return Access::adopt<Scalar>(out);
+}
+
+Scalar list(const DataType &element_dtype, std::span<const Scalar> elements, bool nullable) {
+    std::vector<const vx_scalar *> handles;
+    handles.reserve(elements.size());
+    for (const auto &element : elements) {
+        handles.push_back(Access::c_ptr(element));
+    }
+    vx_error *error = nullptr;
+    vx_scalar *out =
+        vx_scalar_new_list(Access::c_ptr(element_dtype), handles.data(), handles.size(), nullable, &error);
     throw_on_error(error);
     return Access::adopt<Scalar>(out);
 }

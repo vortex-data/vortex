@@ -33,4 +33,12 @@ TEST_CASE("Session enables a named edition", "[session]") {
     REQUIRE_NOTHROW(session.enable_edition(VX_EDITION_DEFAULT_PREVIEW));
     REQUIRE_THROWS_AS(session.enable_edition("unknown-edition"), VortexException);
 }
+
+TEST_CASE("Session adopts a C session", "[session]") {
+    auto session = Session::adopt(vx_session_new());
+    const Session shared = session;
+    REQUIRE(detail::Access::c_ptr(session) != nullptr);
+    REQUIRE(detail::Access::c_ptr(shared) != nullptr);
+    REQUIRE_THROWS_AS(Session::adopt(nullptr), VortexException);
+}
 } // namespace

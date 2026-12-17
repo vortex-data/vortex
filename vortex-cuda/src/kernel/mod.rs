@@ -30,18 +30,23 @@ mod embedded_kernels {
 }
 mod encodings;
 mod filter;
-mod patches;
+pub(crate) mod narrow;
+pub(crate) mod patches;
 mod slice;
+pub(crate) mod string;
 
-pub(crate) use arrays::ConstantNumericExecutor;
+pub(crate) use arrays::ConstantExecutor;
 pub(crate) use arrays::DictExecutor;
 pub(crate) use arrays::ListExecutor;
 pub(crate) use arrays::MaskedExecutor;
 pub(crate) use arrays::SharedExecutor;
+pub(crate) use arrays::VarBinExecutor;
+pub(crate) use arrays::execute_dict_validity;
 pub use encodings::ZstdKernelPrep;
 pub use encodings::zstd_kernel_prepare;
 pub(crate) use encodings::*;
 pub(crate) use filter::FilterExecutor;
+pub(crate) use filter::filter_canonical;
 pub(crate) use patches::types::load_patches_to_gpu;
 pub(crate) use slice::SliceExecutor;
 
@@ -208,8 +213,8 @@ pub(crate) fn launch_cuda_kernel_with_config(
 /// Loader for embedded CUDA kernels with module caching.
 #[derive(Debug)]
 pub(crate) struct KernelLoader {
-    /// Cache of loaded CUDA modules, keyed by module name
-    modules: DashMap<String, Arc<CudaModule>>,
+    /// Cache by physical image; multiple kernel families can share a fatbin.
+    modules: DashMap<&'static str, Arc<CudaModule>>,
 }
 
 impl KernelLoader {
@@ -243,13 +248,16 @@ impl KernelLoader {
             format!("{}_{}", module_name, type_suffixes.join("_"))
         };
 
-        // Check if module is already cached
-        let module = if let Some(entry) = self.modules.get(module_name) {
+        let (image, fatbin) = embedded_kernels::embedded_kernel(module_name).ok_or_else(|| {
+            vortex_err!("CUDA module {module_name} was not embedded at build time")
+        })?;
+        let module = if let Some(entry) = self.modules.get(image) {
             Arc::clone(entry.value())
         } else {
-            let module = Self::load_module(module_name, cuda_context)?;
-            self.modules
-                .insert(module_name.to_string(), Arc::clone(&module));
+            // SAFETY: The build embeds complete fatbins produced by nvcc.
+            let module = unsafe { cuda_context.load_module(fatbin) }
+                .map_err(|e| vortex_err!("Failed to load embedded CUDA module {image}: {e}"))?;
+            self.modules.insert(image, Arc::clone(&module));
             module
         };
 
@@ -257,20 +265,6 @@ impl KernelLoader {
         module
             .load_function(&kernel_name)
             .map_err(|e| vortex_err!("Failed to load kernel function '{}': {}", kernel_name, e))
-    }
-
-    /// Loads a CUDA module from a fatbin embedded in the binary.
-    fn load_module(
-        module_name: &str,
-        cuda_context: &Arc<CudaContext>,
-    ) -> VortexResult<Arc<CudaModule>> {
-        let fatbin = embedded_kernels::embedded_kernel(module_name).ok_or_else(|| {
-            vortex_err!("CUDA module {module_name} was not embedded at build time")
-        })?;
-
-        // SAFETY: The build embeds complete fatbins produced by nvcc.
-        unsafe { cuda_context.load_module(fatbin) }
-            .map_err(|e| vortex_err!("Failed to load embedded CUDA module {module_name}: {e}"))
     }
 }
 

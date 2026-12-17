@@ -8,8 +8,13 @@ use vortex::error::VortexResult;
 use vortex::mask::Mask;
 
 use crate::CudaExecutionCtx;
-use crate::kernel::filter::filter_sized;
+use crate::kernel::filter::filter_fixed_width;
+use crate::kernel::filter::filter_validity;
 
+/// Filters string or binary view descriptors without copying their backing buffers.
+///
+/// Each selected 16-byte descriptor retains its inline bytes or its original buffer reference.
+/// Filtering validity with the same mask preserves nulls independently of that representation.
 pub(super) async fn filter_varbinview(
     array: VarBinViewArray,
     mask: Mask,
@@ -22,11 +27,8 @@ pub(super) async fn filter_varbinview(
         dtype,
     } = array.into_data_parts();
 
-    let filtered_validity = validity.filter(&mask)?;
-
-    let d_views = ctx.ensure_on_device(views)?;
-
-    let filtered_views = filter_sized::<i128>(d_views, mask, ctx).await?;
+    let filtered_validity = filter_validity(validity, &mask, ctx).await?;
+    let filtered_views = filter_fixed_width::<i128>(views, mask, ctx).await?;
 
     Ok(Canonical::VarBinView(VarBinViewArray::new_handle(
         filtered_views,
@@ -62,6 +64,10 @@ mod tests {
     #[case::nato(
         VarBinViewArray::from_iter_str(["alpha", "bravo", "charlie", "delta"]),
         Mask::from_iter([true, false, true, false])
+    )]
+    #[case::mixed_inline_and_referenced(
+        VarBinViewArray::from_iter_str(["a long out-of-line string", "skip this long string", "tiny", "another referenced string"]),
+        Mask::from_iter([true, false, true, true])
     )]
     #[case::planets(
         VarBinViewArray::from_iter_str(

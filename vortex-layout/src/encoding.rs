@@ -156,6 +156,13 @@ pub trait LayoutPlugin: 'static + Send + Sync + Debug {
     /// The answer must agree with [`VTable::is_indivisible`] of the layout that this plugin
     /// reads, so a plugin for a typed layout forwards to its vtable.
     fn is_indivisible(&self) -> bool;
+
+    /// Whether deserialization is safe for bounded metadata-only segment planning.
+    /// Implementations must not materialize descendants during deserialization; reader
+    /// construction is checked separately on the resulting layout instance.
+    fn supports_segment_hints(&self) -> bool {
+        false
+    }
 }
 
 impl Display for dyn LayoutPlugin + '_ {

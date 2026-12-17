@@ -36,6 +36,10 @@ endif()
 option(BUILD_SHARED_LIBS "Use shared libraries for Vortex builds, tests, and examples" OFF)
 option(VORTEX_BUILD_TESTS "Build Vortex tests" OFF)
 option(VORTEX_BUILD_EXAMPLES "Build Vortex examples" OFF)
+option(VORTEX_BUILD_CUDF "Build the cuDF integration (requires VORTEX_ENABLE_CUDA)" OFF)
+if(VORTEX_BUILD_CUDF AND NOT VORTEX_ENABLE_CUDA)
+    message(FATAL_ERROR "VORTEX_BUILD_CUDF requires VORTEX_ENABLE_CUDA=ON")
+endif()
 option(VORTEX_WARNINGS_AS_ERRORS
     "Treat warnings in Vortex-owned sources as errors"
     "${_vortex_top_level}")
@@ -135,4 +139,8 @@ endif()
 
 if(VORTEX_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(VORTEX_BUILD_CUDF)
+    add_subdirectory(cudf)
 endif()

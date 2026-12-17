@@ -74,6 +74,7 @@ pub struct VortexOpenOptions {
     labels: Vec<Label>,
     /// Whether to cache file's LayoutReader between scans
     cache_layout_reader: bool,
+    resident_splits: bool,
 }
 
 /// Extension trait for constructing [`VortexOpenOptions`] from a session.
@@ -93,6 +94,7 @@ pub trait OpenOptionsSessionExt:
             metrics_registry: None,
             labels: Vec::default(),
             cache_layout_reader: false,
+            resident_splits: false,
         }
     }
 }
@@ -125,6 +127,12 @@ impl VortexOpenOptions {
     /// alive for the lifetime of the file handle.
     pub fn with_layout_reader_cache(mut self) -> Self {
         self.cache_layout_reader = true;
+        self
+    }
+
+    /// Prepare splits inline for a source whose scan data is already resident.
+    pub fn with_resident_splits(mut self) -> Self {
+        self.resident_splits = true;
         self
     }
 
@@ -274,6 +282,11 @@ impl VortexOpenOptions {
             Arc::new(HashMap::new())
         };
         let file = VortexFile::new(footer, segment_source, opts.session).with_metadata(metadata);
+        let file = if opts.resident_splits {
+            file.with_resident_splits()
+        } else {
+            file
+        };
         Ok(if cache_layout_reader {
             file.with_caching()
         } else {
@@ -352,6 +365,11 @@ impl VortexOpenOptions {
         };
         let file =
             VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        let file = if self.resident_splits {
+            file.with_resident_splits()
+        } else {
+            file
+        };
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -891,6 +909,16 @@ mod tests {
             .map(|segment| segment.offset + u64::from(segment.length))
             .max()
             .unwrap_or_default();
+        let expected_stats = footer
+            .statistics()
+            .vortex_expect("written footer carries file statistics")
+            .get(0)
+            .0
+            .to_stats_set()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert!(!expected_stats.is_empty());
+
         let serialized_footer = footer.into_serializer(&session).serialize()?;
         let serialized_footer_size = serialized_footer.iter().map(ByteBuffer::len).sum();
         assert!(last_segment_end > serialized_footer_size as u64);
@@ -904,6 +932,15 @@ mod tests {
         let DeserializeStep::Done(cached_footer) = deserializer.deserialize()? else {
             vortex_bail!("standalone footer bytes must be sufficient for deserialization");
         };
+        let cached_stats = cached_footer
+            .statistics()
+            .vortex_expect("standalone footer preserves file statistics")
+            .get(0)
+            .0
+            .to_stats_set()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(cached_stats, expected_stats);
 
         session
             .open_options()

@@ -20,8 +20,10 @@ use vortex_array::iter::ArrayIteratorAdapter;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
+use vortex_array::stream::ScanScope;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::stats::StatsSessionExt;
 use vortex_functions::between::Between;
@@ -32,6 +34,7 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_metrics::MetricsRegistry;
 use vortex_scan::selection::Selection;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use crate::LayoutReader;
@@ -43,9 +46,14 @@ use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanUsage;
+use crate::scan::planning_metrics::PlanningEvent;
+use crate::scan::planning_metrics::PlanningMetrics;
+use crate::scan::planning_metrics::PlanningScope;
+use crate::scan::planning_metrics::PlanningStage;
 use crate::scan::repeated_scan::RepeatedScan;
 use crate::scan::repeated_scan::ScanTasks;
 use crate::scan::repeated_scan::SplitConcurrency;
+use crate::scan::split_by::BoundedSplitError;
 use crate::scan::split_by::SplitBy;
 use crate::scan::splits::Splits;
 use crate::scan::splits::attempt_split_ranges;
@@ -62,6 +70,7 @@ use crate::scan::splits::attempt_split_ranges;
 /// the configured [`SplitBy`] strategy or by explicit selection ranges.
 pub struct ScanBuilder<A> {
     session: VortexSession,
+    scope: Arc<ScanScope>,
     layout_reader: LayoutReaderRef,
     projection: BoundExpression,
     filter: Option<BoundExpression>,
@@ -77,6 +86,7 @@ pub struct ScanBuilder<A> {
     /// Precomputed full-file natural split boundaries; when set, [`prepare`](Self::prepare)
     /// uses them instead of walking the layout.
     natural_splits: Option<Arc<[u64]>>,
+    split_boundary_budget: Option<usize>,
     /// The number of splits to make progress on concurrently **per-thread**.
     concurrency: SplitConcurrency,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
@@ -87,6 +97,7 @@ pub struct ScanBuilder<A> {
     metrics: Option<ScanMetrics>,
     /// Maximal number of rows to read after filtering.
     limit: Option<ScanLimit>,
+    has_map: bool,
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
@@ -98,6 +109,7 @@ impl ScanBuilder<ArrayRef> {
         let projection = BoundExpression::new_root(layout_reader.dtype().clone());
         Self {
             session,
+            scope: Arc::default(),
             layout_reader,
             projection,
             filter: None,
@@ -106,6 +118,7 @@ impl ScanBuilder<ArrayRef> {
             selection: Default::default(),
             split_by: SplitBy::default(),
             natural_splits: None,
+            split_boundary_budget: None,
             // We default to four tasks per worker thread, which allows for some I/O lookahead
             // without too much impact on work-stealing.
             concurrency: SplitConcurrency {
@@ -115,6 +128,7 @@ impl ScanBuilder<ArrayRef> {
             map_fn: Arc::new(Ok),
             usage: None,
             metrics: None,
+            has_map: false,
             limit: None,
             row_offset: 0,
         }
@@ -125,8 +139,51 @@ impl ScanBuilder<ArrayRef> {
     /// See [`ScanBuilder::into_stream`] for more details.
     pub fn into_array_stream(self) -> VortexResult<impl ArrayStream + Send + 'static> {
         let dtype = self.dtype()?;
+        let selected = self.filter.is_some() || !matches!(self.selection, Selection::All);
+        let declined = if self.has_map {
+            Some("custom split mapper")
+        } else if self.filter.is_some() {
+            Some("filter expression")
+        } else if !matches!(self.selection, Selection::All) {
+            Some("row selection")
+        } else if self.limit.is_some() {
+            Some("row limit")
+        } else if self.row_offset != 0 {
+            Some("row offset")
+        } else if !self.ordered {
+            Some("unordered scan")
+        } else if self.natural_splits.is_some() {
+            Some("caller-supplied natural boundaries")
+        } else if !self.session.get::<crate::ScanPreparationOptions>().enabled {
+            Some("scan preparation disabled")
+        } else {
+            None
+        };
+        let metadata = if let Some(reason) = declined {
+            self.layout_reader.scan_metadata_declined(reason);
+            None
+        } else {
+            self.layout_reader.scan_metadata(
+                &self.projection,
+                &self
+                    .row_range
+                    .clone()
+                    .unwrap_or_else(|| 0..self.layout_reader.row_count()),
+                self.split_by,
+            )
+        };
+        let scope = Arc::clone(&self.scope);
         let stream = self.into_stream()?;
-        Ok(ArrayStreamAdapter::new(dtype, stream))
+        Ok(ArrayStreamAdapter::new(dtype, stream)
+            .with_scan_scope(scope)
+            .with_source_metadata(metadata)
+            .with_row_selection(selected))
+    }
+
+    /// Share execution state with the other partitions of the same logical scan.
+    pub(crate) fn with_scope(mut self, scope: Arc<ScanScope>) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Returns an [`ArrayIterator`] using the given blocking runtime.
@@ -200,6 +257,15 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Configure how natural scan work is split for concurrency.
     pub fn with_split_by(mut self, split_by: SplitBy) -> Self {
         self.split_by = split_by;
+        self
+    }
+
+    /// Bound logical boundary-vector reservations during native split planning only.
+    /// Sparse selections and supplied natural boundaries retain precedence and are not capped.
+    /// A refusal returns an error; callers may explicitly retry with an unbounded builder.
+    /// See [`SplitBy::splits_bounded`] for the reservation scope and conservative refusal rules.
+    pub fn with_split_boundary_budget(mut self, max_boundaries: usize) -> Self {
+        self.split_boundary_budget = Some(max_boundaries);
         self
     }
 
@@ -341,6 +407,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
         let old_map_fn = self.map_fn;
         ScanBuilder {
             session: self.session,
+            scope: self.scope,
             layout_reader: self.layout_reader,
             projection: self.projection,
             filter: self.filter,
@@ -349,12 +416,14 @@ impl<A: 'static + Send> ScanBuilder<A> {
             selection: self.selection,
             split_by: self.split_by,
             natural_splits: self.natural_splits,
+            split_boundary_budget: self.split_boundary_budget,
             concurrency: self.concurrency,
             usage: self.usage,
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
+            has_map: true,
         }
     }
 
@@ -394,24 +463,55 @@ impl<A: 'static + Send> ScanBuilder<A> {
         };
 
         // Compute the row splits of the scan.
-        let splits =
-            if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref()) {
-                Splits::Ranges(ranges)
-            } else if let Some(boundaries) = self.natural_splits {
-                // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(boundaries)
+        let splits = if let Some(ranges) =
+            attempt_split_ranges(&self.selection, self.row_range.as_ref())
+        {
+            PlanningMetrics::record(&self.session, PlanningEvent::SparsePath, 1);
+            Splits::Ranges(ranges)
+        } else if let Some(boundaries) = self.natural_splits {
+            // Caller-supplied full-file boundaries; execution clamps them to the row range.
+            PlanningMetrics::record(&self.session, PlanningEvent::PrecomputedPath, 1);
+            Splits::Natural(boundaries)
+        } else {
+            PlanningMetrics::record(&self.session, PlanningEvent::NativePath, 1);
+            let scope = PlanningScope::new(&self.session, PlanningStage::FieldMasks);
+            let field_mask = scope.finish(referenced_field_masks(
+                &bound_projection,
+                bound_filter.as_ref(),
+            ))?;
+            let split_range = self
+                .row_range
+                .clone()
+                .unwrap_or_else(|| 0..layout_reader.row_count());
+            let scope = PlanningScope::new(&self.session, PlanningStage::NativeSplits);
+            let boundaries = scope.finish(if let Some(budget) = self.split_boundary_budget {
+                self.split_by
+                    .splits_bounded(layout_reader.as_ref(), &split_range, &field_mask, budget)
+                    .map_err(|err| match err {
+                        BoundedSplitError::BudgetExceeded => {
+                            PlanningMetrics::record(&self.session, PlanningEvent::BudgetRefusal, 1);
+                            vortex_err!("native split boundary budget exceeded")
+                        }
+                        BoundedSplitError::InvalidInput(err) | BoundedSplitError::Layout(err) => {
+                            err
+                        }
+                    })
             } else {
-                let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
-                let split_range = self
-                    .row_range
-                    .clone()
-                    .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
-            };
+                self.split_by
+                    .splits(layout_reader.as_ref(), &split_range, &field_mask)
+            })?;
+            PlanningMetrics::record(
+                &self.session,
+                PlanningEvent::Boundaries,
+                boundaries.len() as u64,
+            );
+            PlanningMetrics::record(
+                &self.session,
+                PlanningEvent::BoundaryBytes,
+                (boundaries.len() as u64).saturating_mul(8),
+            );
+            Splits::Natural(boundaries.into())
+        };
 
         Ok(RepeatedScan::new(
             self.session.clone(),
@@ -489,13 +589,22 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                 LazyScanState::Builder(builder) => {
                     let builder = builder.take().vortex_expect("polled after completion");
                     let handle = builder.session.handle();
-                    // IMPORTANT: Building the stream can synchronously walk the layout and
-                    // register I/O for every split. Keep it with preparation in this CPU
-                    // task: poll_next must only wait for and poll an already-constructed stream.
-                    // This also keeps construction errors on the Preparing -> Error path rather
-                    // than running construction on the caller's executor.
-                    let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
-                    self.state = LazyScanState::Preparing(task);
+                    if builder.layout_reader.is_resident()
+                        && builder
+                            .session
+                            .get::<crate::ScanPreparationOptions>()
+                            .enabled
+                    {
+                        self.state =
+                            match builder.prepare().and_then(|scan| scan.execute_stream(None)) {
+                                Ok(stream) => LazyScanState::Stream(stream),
+                                Err(err) => LazyScanState::Error(Some(err)),
+                            };
+                    } else {
+                        self.state = LazyScanState::Preparing(
+                            handle.spawn_cpu(move || builder.prepare()?.execute_stream(None)),
+                        );
+                    }
                 }
                 LazyScanState::Preparing(task) => match ready!(Pin::new(task).poll(cx)) {
                     Ok(stream) => self.state = LazyScanState::Stream(stream),
@@ -546,13 +655,18 @@ mod test {
 
     use futures::Stream;
     use futures::StreamExt;
+    use futures::TryStreamExt;
     use futures::task::noop_waker_ref;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::FieldPath;
@@ -560,6 +674,7 @@ mod test {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
@@ -578,9 +693,14 @@ mod test {
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
     use vortex_io::runtime::BlockingRuntime;
+    use vortex_io::runtime::current::CurrentThreadRuntime;
     use vortex_io::runtime::single::SingleThreadRuntime;
     use vortex_io::runtime::tokio::TokioRuntime;
+    use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_metrics::DefaultMetricsRegistry;
+    use vortex_metrics::MetricValue;
+    use vortex_metrics::MetricsRegistry;
     use vortex_scan::selection::Selection;
     use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex_session::VortexSession;
@@ -589,9 +709,17 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::LayoutStrategy;
     use crate::RowSplits;
     use crate::SplitRange;
+    use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::repartition::RepartitionStrategy;
+    use crate::layouts::repartition::RepartitionWriterOptions;
+    use crate::layouts::row_idx::row_idx;
+    use crate::layouts::struct_::writer::StructStrategy;
     use crate::scan::limit::RowLimit;
+    use crate::scan::planning_metrics::PlanningMetrics;
     use crate::scan::split_by::SplitBy;
     use crate::scan::test::SCAN_SESSION;
     use crate::scan::test::TestLayoutReader;
@@ -599,7 +727,11 @@ mod test {
     use crate::scan::test::drain_runtime;
     use crate::scan::test::keep_all;
     use crate::scan::test::keep_odd;
+    use crate::scan::test::new_session;
     use crate::scan::test::session_with_handle;
+    use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
+    use crate::sequence::SequentialArrayStreamExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -781,6 +913,7 @@ mod test {
         name: Arc<str>,
         dtype: DType,
         row_count: u64,
+        preparation_thread: Option<std::thread::ThreadId>,
         register_splits_calls: Arc<AtomicUsize>,
         blocking_projection: Option<BlockingProjection>,
     }
@@ -797,6 +930,7 @@ mod test {
                 name: Arc::from("splitting"),
                 dtype: DType::Primitive(PType::I32, Nullability::NonNullable),
                 row_count: 4,
+                preparation_thread: None,
                 register_splits_calls,
                 blocking_projection: None,
             }
@@ -814,6 +948,9 @@ mod test {
     }
 
     impl LayoutReader for SplittingLayoutReader {
+        fn is_resident(&self) -> bool {
+            self.preparation_thread.is_some()
+        }
         fn name(&self) -> &Arc<str> {
             &self.name
         }
@@ -832,6 +969,9 @@ mod test {
             split_range: &SplitRange,
             splits: &mut RowSplits,
         ) -> VortexResult<()> {
+            if let Some(thread) = self.preparation_thread {
+                assert_eq!(std::thread::current().id(), thread);
+            }
             self.register_splits_calls.fetch_add(1, Ordering::Relaxed);
             for split in (split_range.row_range().start + 1)..=split_range.row_range().end {
                 splits.push(split_range.row_offset() + split);
@@ -887,6 +1027,57 @@ mod test {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    #[rstest::rstest]
+    #[case::resident(true)]
+    #[case::ordinary(false)]
+    fn resident_preparation_runs_inline_and_drop_cancels_split_tasks(
+        #[case] resident: bool,
+    ) -> VortexResult<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let mut reader = SplittingLayoutReader::new(Arc::clone(&calls));
+        reader.preparation_thread = resident.then(|| std::thread::current().id());
+        let reader = Arc::new(reader);
+        // SingleThreadRuntime's lazy abort handle detaches a spawn cancelled before its
+        // handle is delivered (also on ordinary file scans). Exercise the FFI runtime.
+        let runtime = CurrentThreadRuntime::new();
+        let session = session_with_handle(runtime.handle());
+        let count = Arc::clone(&mapped);
+        let mut stream = ScanBuilder::new(
+            session.clone(),
+            Arc::<SplittingLayoutReader>::clone(&reader),
+        )
+        .map(move |array| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(array)
+        })
+        .into_stream()?;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(resident));
+        assert_eq!(mapped.load(Ordering::Relaxed), 0);
+        drop(stream);
+        // Drive the same runtime after cancellation; abandoned split mappers must not run.
+        let chunks = ScanBuilder::new(session, reader)
+            .with_row_range(1..3)
+            .into_iter(&runtime)?
+            .collect::<VortexResult<Vec<_>>>()?;
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let values = chunks
+            .into_iter()
+            .map(|array| {
+                Ok(array
+                    .execute::<PrimitiveArray>(&mut ctx)?
+                    .into_buffer::<i32>()[0])
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        assert_eq!(values, [1, 2]);
+        assert_eq!(mapped.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[test]
@@ -1441,6 +1632,184 @@ mod test {
             assert!(sparse_err.to_string().contains("must be greater than zero"));
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_scan_consumer_map_and_selection_precedence() -> VortexResult<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            ScanBuilder::new(
+                SCAN_SESSION.clone(),
+                Arc::new(SplittingLayoutReader::new(Arc::clone(&calls))),
+            )
+        };
+        let error = make().with_split_boundary_budget(2).map(Ok).prepare();
+        assert!(error.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        make().with_split_boundary_budget(5).prepare()?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        make()
+            .with_split_boundary_budget(0)
+            .with_natural_splits(vec![0, 4].into())
+            .prepare()?;
+        make()
+            .with_split_boundary_budget(0)
+            .with_row_indices(StrictSortedBuffer::try_new(buffer![1u64, 3])?)
+            .prepare()?;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_actual_struct_scan_nullable_filter_order_and_row_ids() -> VortexResult<()> {
+        let session = new_session().with_tokio();
+        let array = StructArray::from_fields(&[
+            (
+                "a",
+                PrimitiveArray::from_option_iter([
+                    Some(10i32),
+                    Some(20),
+                    Some(30),
+                    Some(40),
+                    None,
+                    Some(60),
+                ])
+                .into_array(),
+            ),
+            (
+                "b",
+                PrimitiveArray::from_option_iter([
+                    Some(1i32),
+                    Some(1),
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(0),
+                ])
+                .into_array(),
+            ),
+            ("unused", buffer![9i32; 6].into_array()),
+        ])?
+        .into_array();
+        let chunks = |n| {
+            Arc::new(RepartitionStrategy::new(
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                RepartitionWriterOptions {
+                    block_size_minimum: 0,
+                    block_len_multiple: n,
+                    block_size_target: None,
+                    canonicalize: true,
+                },
+            )) as Arc<dyn LayoutStrategy>
+        };
+        let strategy = StructStrategy::new(Arc::new(FlatLayoutStrategy::default()), chunks(2))
+            .with_field_writer("b", chunks(3))
+            .with_field_writer("unused", chunks(1));
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let layout = strategy
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(&segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                &session,
+            )
+            .await?;
+        let reader =
+            layout.new_reader("bounded".into(), segments, &session, &Default::default())?;
+        let projection = get_item("a", root()).bind(reader.dtype())?;
+        let filter = eq(get_item("b", root()), lit(1i32)).bind(reader.dtype())?;
+        let masks = referenced_field_masks(&projection, Some(&filter))?;
+        assert_eq!(masks.len(), 2);
+        assert!(masks.contains(&FieldMask::Prefix(FieldPath::from_name("a"))));
+        assert!(masks.contains(&FieldMask::Prefix(FieldPath::from_name("b"))));
+        let baseline = SplitBy::Layout.splits(reader.as_ref(), &(1..6), &masks)?;
+        assert_eq!(baseline, [1, 2, 3, 4, 6]);
+        assert_eq!(
+            SplitBy::Layout
+                .splits_bounded(reader.as_ref(), &(1..6), &masks, 64)
+                .unwrap(),
+            baseline
+        );
+        assert!(
+            SplitBy::Layout
+                .splits_bounded(reader.as_ref(), &(1..6), &masks, 3)
+                .is_err()
+        );
+        let expected = PrimitiveArray::from_option_iter([Some(20i32), None]).into_array();
+        let mut ctx = session.create_execution_ctx();
+        for budget in [None, Some(64)] {
+            let mut builder = ScanBuilder::new(session.clone(), Arc::clone(&reader))
+                .with_projection(projection.clone())
+                .with_filter(filter.clone())
+                .with_row_range(1..6)
+                .with_row_offset(100);
+            if let Some(budget) = budget {
+                builder = builder.with_split_boundary_budget(budget);
+            }
+            let chunks = builder.into_stream()?.try_collect::<Vec<_>>().await?;
+            let result = ChunkedArray::try_new(chunks, expected.dtype().clone())?;
+            assert_arrays_eq!(result, expected, &mut ctx);
+            let mut rows = ScanBuilder::new(session.clone(), Arc::clone(&reader))
+                .with_projection(row_idx().bind(reader.dtype())?)
+                .with_filter(filter.clone())
+                .with_row_range(1..6)
+                .with_row_offset(100);
+            if let Some(budget) = budget {
+                rows = rows.with_split_boundary_budget(budget);
+            }
+            let dtype = rows.dtype()?;
+            let chunks = rows.into_stream()?.try_collect::<Vec<_>>().await?;
+            assert_arrays_eq!(
+                ChunkedArray::try_new(chunks, dtype)?,
+                buffer![101u64, 104].into_array(),
+                &mut ctx
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn planning_attribution_actual_prepare_failure_then_retry() -> VortexResult<()> {
+        let registry = DefaultMetricsRegistry::default();
+        let session = new_session().with_some(PlanningMetrics::new(&registry));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            ScanBuilder::new(
+                session.clone(),
+                Arc::new(SplittingLayoutReader::new(Arc::clone(&calls))),
+            )
+        };
+        assert!(make().with_split_boundary_budget(1).prepare().is_err());
+        for _ in 0..3 {
+            make().with_split_boundary_budget(5).prepare()?;
+        }
+        make()
+            .with_split_boundary_budget(0)
+            .with_natural_splits(vec![0, 4].into())
+            .prepare()?;
+        make()
+            .with_split_boundary_budget(0)
+            .with_row_indices(StrictSortedBuffer::try_new(buffer![1u64, 3])?)
+            .prepare()?;
+        let snapshot = registry.snapshot();
+        assert_eq!(snapshot.len(), 43);
+        for (name, expected) in [
+            ("planning.native_splits.attempts", 4),
+            ("planning.native_splits.failure", 1),
+            ("planning.native_splits.success", 3),
+            ("planning.budget_refusal", 1),
+            ("planning.precomputed_path", 1),
+            ("planning.sparse_path", 1),
+        ] {
+            let metric = snapshot.iter().find(|m| m.name().as_ref() == name).unwrap();
+            let MetricValue::Counter(counter) = metric.value() else {
+                panic!("counter")
+            };
+            assert_eq!(counter.value(), expected, "{name}");
+        }
         Ok(())
     }
 }

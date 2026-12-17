@@ -2,11 +2,14 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::any::Any;
+use std::error::Error;
+use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::ptr;
 use std::sync::Arc;
 
+use vortex::error::VortexError;
 use vortex::error::VortexResult;
 
 use crate::box_wrapper;
@@ -16,17 +19,70 @@ use crate::string::vx_view;
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum vx_error_code {
-    /// An error returned by Vortex
+    /// All other errors
     VX_ERROR_CODE_OTHER = 0,
-    // 1 to 8, 10 and 11 are retired. They classified Vortex errors, which no longer carry a
-    // classification. Leaving them unused keeps VX_ERROR_CODE_PANIC stable.
+    /// Index out of bounds
+    VX_ERROR_CODE_OUT_OF_BOUNDS = 1,
+    /// Compute kernel execute error
+    VX_ERROR_CODE_COMPUTE = 2,
+    /// An invalid argument was provided.
+    VX_ERROR_CODE_INVALID_ARGUMENT = 3,
+    /// Serialization/deserialization error
+    VX_ERROR_CODE_SERIALIZATION = 4,
+    /// Unimplemented function
+    VX_ERROR_CODE_NOT_IMPLEMENTED = 5,
+    /// Type mismatch
+    VX_ERROR_CODE_MISMATCHED_TYPES = 6,
+    /// Assertion failed
+    VX_ERROR_CODE_ASSERTION_FAILED = 7,
+    /// IO error
+    VX_ERROR_CODE_IO = 8,
     /// Panic inside FFI
     VX_ERROR_CODE_PANIC = 9,
+}
+
+pub(crate) fn invalid_argument(message: impl Into<Box<dyn Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+}
+
+#[derive(Debug)]
+pub(crate) struct ClassifiedError(pub(crate) vx_error_code, pub(crate) VortexError);
+
+impl fmt::Display for ClassifiedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.1.fmt(f)
+    }
+}
+
+impl Error for ClassifiedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.1)
+    }
+}
+
+fn error_code(error: &VortexError) -> vx_error_code {
+    let mut source = error.source();
+    while let Some(err) = source {
+        if let Some(error) = err.downcast_ref::<ClassifiedError>() {
+            return error.0;
+        }
+        if let Some(error) = err.downcast_ref::<std::io::Error>() {
+            return if error.kind() == std::io::ErrorKind::InvalidInput {
+                vx_error_code::VX_ERROR_CODE_INVALID_ARGUMENT
+            } else {
+                vx_error_code::VX_ERROR_CODE_IO
+            };
+        }
+        source = err.source();
+    }
+    vx_error_code::VX_ERROR_CODE_OTHER
 }
 
 pub(crate) struct VortexFFIError {
     message: Arc<str>,
     code: vx_error_code,
+    // External errors can own foreign failure tokens. Keep them alive until vx_error_free.
+    _cause: Option<VortexError>,
 }
 
 box_wrapper!(
@@ -39,13 +95,20 @@ fn vx_error_new_with_code(message: &str, code: vx_error_code) -> *mut vx_error {
     vx_error::new(VortexFFIError {
         message: message.into(),
         code,
+        _cause: None,
     })
 }
 
-/// Write an error message to `error` which has not been populated before.
-/// A null `error` pointer discards the message.
-pub(crate) fn write_error(error: *mut *mut vx_error, message: &str) {
-    write_error_with_code(error, message, vx_error_code::VX_ERROR_CODE_OTHER);
+fn write_vortex_error(error_out: *mut *mut vx_error, error: VortexError) {
+    if error_out.is_null() {
+        return;
+    }
+    let owned = vx_error::new(VortexFFIError {
+        message: error.to_string().into(),
+        code: error_code(&error),
+        _cause: Some(error),
+    });
+    unsafe { error_out.write(owned) };
 }
 
 fn write_error_with_code(error: *mut *mut vx_error, message: &str, code: vx_error_code) {
@@ -85,7 +148,7 @@ pub fn try_or_default<T: Default>(
             value
         }
         Ok(Err(err)) => {
-            write_error(error_out, &err.to_string());
+            write_vortex_error(error_out, err);
             T::default()
         }
         Err(payload) => {
@@ -114,7 +177,7 @@ pub fn try_or<T>(
             value
         }
         Ok(Err(err)) => {
-            write_error(error_out, &err.to_string());
+            write_vortex_error(error_out, err);
             error_value
         }
         Err(payload) => {
@@ -141,7 +204,11 @@ pub unsafe extern "C" fn vx_error_message(error: *const vx_error) -> vx_view {
     vx_view::from_str(&error.message)
 }
 
-/// Return category code for "error".
+/// Return the error category, or VX_ERROR_CODE_OTHER for a NULL handle.
+///
+/// # Safety
+///
+/// A non-NULL `error` must be a live `vx_error` handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_error_get_code(error: *const vx_error) -> vx_error_code {
     let Ok(error) = vx_error::try_as_ref(error) else {

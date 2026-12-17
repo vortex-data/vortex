@@ -23,6 +23,7 @@ use vortex_array::dtype::FieldMask;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_expr::BoundExpression;
 use vortex_mask::Mask;
@@ -35,6 +36,7 @@ use crate::layouts::chunked::ChunkedLayout;
 use crate::reader::LayoutReader;
 use crate::reader::RowSplits;
 use crate::reader::SplitRange;
+use crate::segment_hints::SegmentHintCollector;
 use crate::segments::SegmentSource;
 
 /// A [`LayoutReader`] for chunked layouts.
@@ -218,6 +220,47 @@ impl LayoutReader for ChunkedReader {
         self.layout.row_count()
     }
 
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        let range = split_range.row_range();
+        for idx in self.chunk_range(range) {
+            let start = self.chunk_offset(idx);
+            let end = self.chunk_offset(idx + 1);
+            let local_start = range
+                .start
+                .max(start)
+                .checked_sub(start)
+                .ok_or_else(|| vortex_err!("Invalid chunk hint start"))?;
+            let local_end = range
+                .end
+                .min(end)
+                .checked_sub(start)
+                .ok_or_else(|| vortex_err!("Invalid chunk hint end"))?;
+            if local_start == local_end {
+                continue;
+            }
+            let offset = split_range
+                .row_offset()
+                .checked_add(start)
+                .ok_or_else(|| vortex_err!("Chunk hint offset overflow"))?;
+            let child_range = SplitRange::try_new(offset, local_start..local_end)?;
+            hints.visit(|hints| {
+                self.lazy_children
+                    .get_for_segment_hints(idx, hints)?
+                    .register_segment_hints(field_mask, &child_range, hints)
+            })?;
+        }
+        Ok(())
+    }
+
     fn register_splits(
         &self,
         field_mask: &[FieldMask],
@@ -262,6 +305,9 @@ impl LayoutReader for ChunkedReader {
         let chunk_skips = self.chunk_skips();
 
         for (chunk_idx, chunk_start, child_range, _) in iter {
+            if splits.budget_exceeded() {
+                break;
+            }
             let child_end = child_range.end;
 
             // Children without interior splits (e.g. flat) would only re-register this chunk's

@@ -41,6 +41,7 @@ use vortex_expr::traversal::TraversalOrder;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::select::Select;
 use vortex_mask::Mask;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -59,6 +60,8 @@ use crate::analysis::make_bound_free_field_annotator;
 use crate::expr_cache::WeakExprCache;
 use crate::layouts::partitioned::PartitionedEval;
 use crate::layouts::struct_::pruning::unmask_pruning_filter;
+use crate::segment_hints::SegmentHintCollector;
+use crate::segment_hints::SegmentHintRefusal;
 use crate::segments::SegmentSource;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -103,20 +106,27 @@ enum ColumnRoot {
     Projected(BoundExpression),
 }
 
+type PartitionCell = Arc<OnceLock<Partitioned>>;
+type PreparedPartitions = HashMap<(PartitionMode, BoundExpression), PartitionCell>;
+
 pub(in crate::layouts) struct ColumnarReader {
     storage_dtype: DType,
     row_count: u64,
     name: Arc<str>,
     lazy_children: LazyReaderChildren,
     session: VortexSession,
+    prepared_scans: bool,
+    // Independent bindings can share the same partition trees. Detached keys leave the
+    // identity cache free to evict expired bindings.
+    prepared_partitions: parking_lot::Mutex<PreparedPartitions>,
 
     root: ColumnRoot,
 
     field_lookup: Option<HashMap<FieldName, usize>>,
-    partitioned_expr_cache: WeakExprCache<Arc<OnceLock<Partitioned>>>,
+    partitioned_expr_cache: WeakExprCache<PartitionCell>,
     /// Pruning may remove the parent mask. Cache its partition separately so exact reads
     /// still apply the mask.
-    pruning_partitioned_expr_cache: Option<WeakExprCache<Arc<OnceLock<Partitioned>>>>,
+    pruning_partitioned_expr_cache: Option<WeakExprCache<PartitionCell>>,
 }
 
 impl ColumnarReader {
@@ -167,10 +177,13 @@ impl ColumnarReader {
             Some(expr) => ColumnRoot::Projected(expand_struct_root(expr, &packed, struct_dt)?),
             None => ColumnRoot::Struct(packed),
         };
+        let prepared_scans = session.get::<crate::ScanPreparationOptions>().enabled;
         Ok(Self {
             storage_dtype: storage_dtype.clone(),
             row_count: layout.row_count(),
             name,
+            prepared_scans,
+            prepared_partitions: Default::default(),
             session: session.clone(),
             root,
             lazy_children,
@@ -239,6 +252,11 @@ impl ColumnarReader {
         } else {
             PartitionMode::Exact
         };
+        if !self.prepared_scans {
+            return Ok(CachedPartitioned(Arc::new(OnceLock::from(
+                self.compute_partitioned_expr(expr, mode)?,
+            ))));
+        }
         let cache = match mode {
             PartitionMode::Exact => &self.partitioned_expr_cache,
             PartitionMode::Pruning => self
@@ -249,7 +267,17 @@ impl ColumnarReader {
 
         // Look up the cell under a shared shard lock; only a miss takes a write lock to insert an
         // empty cell (and periodically sweeps dead keys).
-        let cell = cache.get_or_insert_with(expr, || Arc::new(OnceLock::new()));
+        let cell = cache.get_or_insert_with(expr, || {
+            let key = (mode, expr.detach_identity());
+            let mut partitions = self.prepared_partitions.lock();
+            if let Some(cell) = partitions.get(&key) {
+                return Arc::clone(cell);
+            }
+            if partitions.len() >= 64 {
+                partitions.clear();
+            }
+            Arc::clone(partitions.entry(key).or_default())
+        });
 
         // All map guards are dropped here, so partitioning runs outside any shard lock.
         // Concurrent misses may compute redundantly; `get_or_init` keeps a single winner.
@@ -528,7 +556,7 @@ enum Partitioned {
 }
 
 /// A cached partitioning, borrowed from the cache rather than cloned for every split.
-struct CachedPartitioned(Arc<OnceLock<Partitioned>>);
+struct CachedPartitioned(PartitionCell);
 
 impl Deref for CachedPartitioned {
     type Target = Partitioned;
@@ -556,6 +584,40 @@ impl LayoutReader for ColumnarReader {
         self.row_count
     }
 
+    fn register_segment_hints(
+        &self,
+        field_mask: &[FieldMask],
+        split_range: &SplitRange,
+        hints: &mut SegmentHintCollector<'_>,
+    ) -> VortexResult<()> {
+        SegmentHintCollector::check_range(split_range, self.row_count())?;
+        if split_range.is_empty() {
+            return Ok(());
+        }
+        // A projected logical field can depend on several differently named stored columns.
+        if matches!(self.root, ColumnRoot::Projected(_)) {
+            return hints.refuse(SegmentHintRefusal::UnsupportedLayout);
+        }
+        if let Some(idx) = self.columns().slot_to_child(0) {
+            hints.visit(|hints| {
+                self.lazy_children
+                    .get_for_segment_hints(idx, hints)?
+                    .register_segment_hints(&[FieldMask::All], split_range, hints)
+            })?;
+        }
+        self.columns().matching_fields(field_mask, |mask, idx| {
+            let child_index = self
+                .columns()
+                .slot_to_child(idx + 1)
+                .vortex_expect("struct field slot is always present");
+            hints.visit(|hints| {
+                self.lazy_children
+                    .get_for_segment_hints(child_index, hints)?
+                    .register_segment_hints(&[mask], split_range, hints)
+            })
+        })
+    }
+
     fn register_splits(
         &self,
         field_mask: &[FieldMask],
@@ -576,6 +638,9 @@ impl LayoutReader for ColumnarReader {
                 validity_ref.register_splits(field_mask, split_range, splits)?;
             }
             self.columns().matching_fields(field_mask, |mask, idx| {
+                if splits.budget_exceeded() {
+                    return Ok(());
+                }
                 self.field_reader_by_index(idx)?
                     .register_splits(&[mask], split_range, splits)
             })?;
@@ -1574,6 +1639,108 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, Mask::from_iter([true, true, true]));
+    }
+
+    #[test]
+    fn prepared_scans_controls_partition_cache() -> VortexResult<()> {
+        for enabled in [true, false] {
+            let session = new_session().with_some(crate::ScanPreparationOptions { enabled });
+            let (segments, layout) = struct_layout();
+            let reader =
+                layout.new_reader("policy".into(), segments, &session, &Default::default())?;
+            let reader = reader
+                .as_any()
+                .downcast_ref::<ColumnarReader>()
+                .expect("struct reader");
+            let expr = pack([("a", col("a")), ("b", col("b"))], Nullability::NonNullable);
+            let first = reader.partition_expr(
+                &expr.bind(&reader.storage_dtype)?,
+                super::PartitionMode::Exact,
+            )?;
+            let second = reader.partition_expr(
+                &expr.bind(&reader.storage_dtype)?,
+                super::PartitionMode::Exact,
+            )?;
+            match (&*first, &*second) {
+                (Partitioned::Multi(a), Partitioned::Multi(b)) => {
+                    assert_eq!(Arc::ptr_eq(a, b), enabled)
+                }
+                _ => panic!("expected multi-field partitions"),
+            }
+            assert_eq!(
+                reader.prepared_partitions.lock().len(),
+                usize::from(enabled)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_partition_cache_changes_expression_reader_and_schema() -> VortexResult<()> {
+        let (segments, layout) = struct_layout();
+        let reader = layout.new_reader(
+            "first".into(),
+            Arc::clone(&segments),
+            &SESSION,
+            &Default::default(),
+        )?;
+        let first = reader
+            .as_any()
+            .downcast_ref::<ColumnarReader>()
+            .expect("struct reader");
+        let expr = pack([("a", col("a")), ("b", col("b"))], Nullability::NonNullable);
+        let partitioned =
+            first.partition_expr(&expr.bind(reader.dtype())?, super::PartitionMode::Exact)?;
+        // Independently bound scans must retain the same partition/annotation trees.
+        let repeated =
+            first.partition_expr(&expr.bind(reader.dtype())?, super::PartitionMode::Exact)?;
+        match (&*partitioned, &*repeated) {
+            (Partitioned::Multi(a), Partitioned::Multi(b)) => {
+                assert!(Arc::ptr_eq(a, b))
+            }
+            _ => panic!("expected multi-field partitions"),
+        }
+        assert_eq!(first.prepared_partitions.lock().len(), 1);
+        let changed = pack([("a", col("a")), ("c", col("c"))], Nullability::NonNullable);
+        let changed =
+            first.partition_expr(&changed.bind(reader.dtype())?, super::PartitionMode::Exact)?;
+        match (&*partitioned, &*changed) {
+            (Partitioned::Multi(a), Partitioned::Multi(b)) => {
+                assert!(!Arc::ptr_eq(a, b))
+            }
+            _ => panic!("expected multi-field partitions"),
+        }
+        assert_eq!(first.prepared_partitions.lock().len(), 2);
+        let other_reader =
+            layout.new_reader("second".into(), segments, &SESSION, &Default::default())?;
+        let second = other_reader
+            .as_any()
+            .downcast_ref::<ColumnarReader>()
+            .expect("struct reader");
+        assert!(second.prepared_partitions.lock().is_empty());
+        let other = second.partition_expr(
+            &expr.bind(other_reader.dtype())?,
+            super::PartitionMode::Exact,
+        )?;
+        match (&*partitioned, &*other) {
+            (Partitioned::Multi(a), Partitioned::Multi(b)) => {
+                assert!(!Arc::ptr_eq(a, b))
+            }
+            _ => panic!("expected multi-field partitions"),
+        }
+        let (segments, layout) = nested_struct_layout();
+        let nested = layout.new_reader("schema".into(), segments, &SESSION, &Default::default())?;
+        let schema = nested
+            .as_any()
+            .downcast_ref::<ColumnarReader>()
+            .expect("struct reader");
+        assert!(schema.prepared_partitions.lock().is_empty());
+        assert!(expr.bind(nested.dtype()).is_err());
+        let nested_expr = root().bind(nested.dtype())?;
+        let _partition = schema.partition_expr(&nested_expr, super::PartitionMode::Exact)?;
+        assert_eq!(schema.prepared_partitions.lock().len(), 1);
+        assert_ne!(reader.dtype(), nested.dtype());
+        Ok(())
     }
 
     #[rstest]

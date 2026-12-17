@@ -248,6 +248,7 @@ fn mask_from_buffer(buffer: BitBuffer, true_count: usize) -> Mask {
         buffer,
         indices: Default::default(),
         slices: Default::default(),
+        execution_states: Default::default(),
         true_count,
         density: true_count as f64 / len as f64,
     }))

@@ -105,4 +105,17 @@ pub trait VTable: 'static + Clone + Send + Sync + Debug {
     fn is_indivisible(&self) -> bool {
         false
     }
+
+    /// Whether deserialization is safe for bounded metadata-only segment planning.
+    /// Implementations must not materialize descendants during deserialization. Reader
+    /// construction is checked separately by [`Self::layout_supports_segment_hints`].
+    fn supports_segment_hints(&self) -> bool {
+        false
+    }
+
+    /// Whether this materialized layout can construct a reader for bounded segment planning.
+    /// Implementations must avoid constructing descendants eagerly and implement the hint API.
+    fn layout_supports_segment_hints(layout: &Layout<Self>) -> bool {
+        layout.vtable().supports_segment_hints()
+    }
 }

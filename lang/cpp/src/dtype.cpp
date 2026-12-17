@@ -72,20 +72,21 @@ int8_t DataType::decimal_scale() const {
     return vx_dtype_decimal_scale(handle_.get());
 }
 
-namespace {
-const vx_struct_fields *struct_fields_or_throw(const vx_dtype *dtype) {
-    const vx_struct_fields *fields = vx_dtype_struct_dtype(dtype);
-    if (fields == nullptr) {
-        throw VortexException("dtype is not a struct");
-    }
-    return fields;
-}
-} // namespace
-
 std::vector<StructField> DataType::fields() const {
+    auto fields = struct_fields();
+    if (!fields) {
+        throw VortexException("dtype is not a struct", ErrorCode::MismatchedTypes);
+    }
+    return std::move(*fields);
+}
+
+std::optional<std::vector<StructField>> DataType::struct_fields() const {
     const std::unique_ptr<const vx_struct_fields, decltype(&vx_struct_fields_free)> fields(
-        struct_fields_or_throw(handle_.get()),
+        vx_dtype_struct_dtype(handle_.get()),
         &vx_struct_fields_free);
+    if (!fields) {
+        return std::nullopt;
+    }
     const uint64_t fields_size = vx_struct_fields_nfields(fields.get());
     std::vector<StructField> out;
     out.reserve(fields_size);
@@ -101,6 +102,38 @@ std::vector<StructField> DataType::fields() const {
         out.push_back(StructField {{name.ptr, name.len}, DataType(dtype)});
     }
     return out;
+}
+
+namespace {
+TypeSupport readable_dtype(const DataType &dtype, bool root, bool inside_list) {
+    if (auto fields = dtype.struct_fields()) {
+        // StructReader single-field projection hoists child NULLs onto its parent.
+        if (!root && !inside_list && fields->size() == 1 && fields->front().dtype.nullable() &&
+            fields->front().dtype.struct_fields()) {
+            return {false, "Vortex cannot read one-field structs over nullable structs"};
+        }
+        for (const auto &field : *fields) {
+            auto result = readable_dtype(field.dtype, false, inside_list);
+            if (!result) {
+                result.reason = "field '" + field.name + "': " + result.reason;
+                return result;
+            }
+        }
+    } else {
+        const auto *element = vx_dtype_list_element(Access::c_ptr(dtype));
+        if (!element) {
+            element = vx_dtype_fixed_size_list_element(Access::c_ptr(dtype));
+        }
+        if (element) {
+            return readable_dtype(Access::adopt<DataType>(element), false, true);
+        }
+    }
+    return {true, {}};
+}
+} // namespace
+
+TypeSupport readable(const DataType &dtype) {
+    return readable_dtype(dtype, true, false);
 }
 
 DataType DataType::list_element() const {

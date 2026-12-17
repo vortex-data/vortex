@@ -54,6 +54,10 @@ impl std::fmt::Display for ChunkedData {
 pub type ChunkedLayout = Layout<Chunked>;
 
 impl VTable for Chunked {
+    fn supports_segment_hints(&self) -> bool {
+        true
+    }
+
     type LayoutData = ChunkedData;
 
     fn id(&self) -> LayoutId {

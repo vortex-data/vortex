@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include "vortex/session.hpp"
-
 #include "vortex/error.hpp"
 
 #include <vortex.h>
@@ -14,6 +13,13 @@ void Session::Deleter::operator()(vx_session *ptr) const noexcept {
 }
 
 Session::Session() : handle_(vx_session_new()) {
+}
+
+Session Session::adopt(vx_session *owned) {
+    if (owned == nullptr) {
+        throw VortexException("Cannot adopt a null Vortex session", ErrorCode::InvalidArgument);
+    }
+    return detail::Access::adopt<Session>(std::unique_ptr<vx_session, Deleter>(owned));
 }
 
 Session::Session(const Session &other) : handle_(vx_session_clone(other.handle_.get())) {

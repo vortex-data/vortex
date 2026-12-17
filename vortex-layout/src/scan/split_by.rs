@@ -5,14 +5,20 @@ use std::iter::once;
 use std::ops::Range;
 
 use vortex_array::dtype::FieldMask;
+use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::BoundaryMode;
+use crate::LayoutChildType;
 use crate::LayoutReader;
+use crate::LayoutRef;
 use crate::RowSplits;
 use crate::SplitRange;
+use crate::layouts::struct_::Struct;
 use crate::scan::IDEAL_SPLIT_SIZE;
 
 /// The default `max_rows` for [`SplitBy::LayoutSubSplitting`]: chunk-boundary spans wider than
@@ -31,7 +37,7 @@ pub const DEFAULT_MIN_SPLIT_ROWS: u64 = 8192;
 /// Defines how the Vortex file is split into batches for reading.
 ///
 /// Note that each split must fit into the platform's maximum usize.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SplitBy {
     /// Splits any time there is a chunk boundary in the file, and nowhere else. This yields
     /// splits that follow the file's chunking exactly, trading intra-file decode parallelism
@@ -59,6 +65,28 @@ impl Default for SplitBy {
     }
 }
 
+/// A bounded native planning refusal, invalid input, or layout-reader failure.
+#[derive(Debug)]
+pub enum BoundedSplitError {
+    /// Simultaneously reserved boundary slots exceeded the requested cap.
+    BudgetExceeded,
+    /// Invalid range, policy, or boundary data.
+    InvalidInput(VortexError),
+    /// The layout walker failed.
+    Layout(VortexError),
+}
+
+impl std::fmt::Display for BoundedSplitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BudgetExceeded => f.write_str("native split boundary budget exceeded"),
+            Self::InvalidInput(err) | Self::Layout(err) => std::fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for BoundedSplitError {}
+
 impl SplitBy {
     /// Validate that the split configuration uses a positive split size.
     pub(crate) fn validate(&self) -> VortexResult<()> {
@@ -76,6 +104,115 @@ impl SplitBy {
                 Ok(())
             }
         }
+    }
+
+    /// Plan exact range coverage under a logical boundary-vector reservation cap.
+    ///
+    /// The cap counts raw u64 slots across simultaneously live collectors, including duplicate
+    /// runs, list-element intermediates and subdivision input/output. Thus a walk may refuse even
+    /// when its final deduplicated output would fit. Allocator overhead, reader metadata, IO,
+    /// execution scratch and wall time are not bounded. Third-party readers must use
+    /// [`RowSplits::child`] for intermediate collectors to participate in this bound.
+    /// No unbounded retry is performed. Empty ranges return their single endpoint.
+    pub fn splits_bounded(
+        &self,
+        layout_reader: &dyn LayoutReader,
+        row_range: &Range<u64>,
+        field_mask: &[FieldMask],
+        max_boundaries: usize,
+    ) -> Result<Vec<u64>, BoundedSplitError> {
+        if row_range.start > row_range.end || row_range.end > layout_reader.row_count() {
+            return Err(BoundedSplitError::InvalidInput(vortex_err!(
+                "Invalid split range"
+            )));
+        }
+        if matches!(
+            self,
+            Self::RowCount(0) | Self::LayoutSubSplitting { max_rows: 0 }
+        ) {
+            return Err(BoundedSplitError::InvalidInput(vortex_err!(
+                "Split size must be nonzero"
+            )));
+        }
+        let mut boundaries = RowSplits::bounded(max_boundaries);
+        boundaries.push(row_range.start);
+        if row_range.is_empty() {
+            return if boundaries.budget_exceeded() {
+                Err(BoundedSplitError::BudgetExceeded)
+            } else {
+                Ok(boundaries.into_sorted_deduped())
+            };
+        }
+        match *self {
+            Self::RowCount(n) => {
+                let step = u64::try_from(n).map_err(|_| {
+                    BoundedSplitError::InvalidInput(vortex_err!("Split size does not fit u64"))
+                })?;
+                let mut point = row_range.start;
+                while let Some(next) = point.checked_add(step) {
+                    if next >= row_range.end || boundaries.budget_exceeded() {
+                        break;
+                    }
+                    boundaries.push(next);
+                    point = next;
+                }
+                boundaries.push(row_range.end);
+            }
+            Self::Layout | Self::LayoutSubSplitting { .. } => {
+                let result = layout_reader.register_splits(
+                    field_mask,
+                    &SplitRange::root(row_range.clone())
+                        .map_err(BoundedSplitError::InvalidInput)?,
+                    &mut boundaries,
+                );
+                if boundaries.budget_exceeded() {
+                    return Err(BoundedSplitError::BudgetExceeded);
+                }
+                result.map_err(BoundedSplitError::Layout)?;
+                if boundaries.sorted_deduped().last() != Some(&row_range.end) {
+                    boundaries.push(row_range.end);
+                }
+            }
+        }
+        if boundaries.budget_exceeded() {
+            return Err(BoundedSplitError::BudgetExceeded);
+        }
+        let sorted = boundaries.sorted_deduped();
+        if sorted
+            .iter()
+            .any(|&row| row < row_range.start || row > row_range.end)
+        {
+            return Err(BoundedSplitError::InvalidInput(vortex_err!(
+                "Layout split outside range"
+            )));
+        }
+        if let Self::LayoutSubSplitting { max_rows } = *self
+            && sorted.windows(2).any(|w| w[1] - w[0] > max_rows)
+        {
+            let mut out = boundaries.child();
+            for window in boundaries.sorted_deduped().windows(2) {
+                let [lo, hi] = [window[0], window[1]];
+                let span = hi - lo;
+                let step = span.div_ceil(span.div_ceil(max_rows));
+                let mut point = lo;
+                loop {
+                    out.push(point);
+                    if out.budget_exceeded() {
+                        return Err(BoundedSplitError::BudgetExceeded);
+                    }
+                    match point.checked_add(step) {
+                        Some(next) if next < hi => point = next,
+                        _ => break,
+                    }
+                }
+            }
+            out.push(row_range.end);
+            if out.budget_exceeded() {
+                return Err(BoundedSplitError::BudgetExceeded);
+            }
+            return Ok(out.into_sorted_deduped());
+        }
+        Ok(boundaries.into_sorted_deduped())
     }
 
     /// Compute the splits for the given layout.
@@ -114,6 +251,107 @@ impl SplitBy {
                 .collect(),
         })
     }
+}
+
+/// Root-row split boundaries (sorted, unique, from 0 to the layout's row count) that cut no block
+/// a scan of `layout` reads for the top-level `fields` (`None` reads every field). Nested children
+/// and struct validity count individually; zone maps, dictionary values and list
+/// elements/offsets are not row-aligned, so each list block counts as one block. Metadata only;
+/// only the selected fields' layouts are deserialized. Names on a non-struct root and unknown
+/// names are invalid arguments.
+pub fn block_boundaries(layout: &LayoutRef, fields: Option<&[&str]>) -> VortexResult<Vec<u64>> {
+    if let Some(names) = fields {
+        let dtype_fields = layout.dtype().as_struct_fields_opt().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "field splits require a struct root",
+            )
+        })?;
+        let known: HashSet<&str> = dtype_fields
+            .names()
+            .iter()
+            .map(|name| name.as_ref())
+            .collect();
+        for name in names {
+            vortex_ensure!(
+                known.contains(name),
+                External: std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown split field: {name:?}"))
+            );
+        }
+    }
+    let fields: Option<HashSet<&str>> = fields.map(|names| names.iter().copied().collect());
+    let mut blocks = Vec::new();
+    read_blocks(layout, 0, fields.as_ref(), &mut blocks)?;
+    Ok(common_boundaries(blocks, layout.row_count()))
+}
+
+/// Collect the root-row intervals of the blocks a scan of `layout` (at root row `offset`) reads.
+///
+/// `fields` selects top-level fields of the first struct reached; `None` reads every field.
+/// Field, chunk and transparent children are row-aligned and walked, and so is struct validity,
+/// which is read with its fields. Other auxiliary children (zone maps, dictionary values, list
+/// elements and offsets) are not row-aligned, so a layout without row-aligned children (flat,
+/// list) is one block. Children are deserialized only when walked.
+fn read_blocks(
+    layout: &LayoutRef,
+    offset: u64,
+    fields: Option<&HashSet<&str>>,
+    blocks: &mut Vec<(u64, u64)>,
+) -> VortexResult<()> {
+    let is_struct = layout.is::<Struct>();
+    let mut aligned_children = false;
+    for slot in 0..layout.nslots() {
+        let Some(kind) = layout.slot_type(slot) else {
+            continue;
+        };
+        let child_fields = match &kind {
+            LayoutChildType::Field(name) => {
+                if is_struct
+                    && let Some(fields) = fields
+                    && !fields.contains(name.as_ref())
+                {
+                    continue;
+                }
+                None
+            }
+            // A struct's only auxiliary child is its row-aligned validity.
+            LayoutChildType::Auxiliary(_) if is_struct => None,
+            LayoutChildType::Auxiliary(_) => continue,
+            LayoutChildType::Chunk(_) | LayoutChildType::Transparent(_) => fields,
+        };
+        let Some(child) = layout.slot(slot)? else {
+            continue;
+        };
+        aligned_children = true;
+        let child_offset = offset + kind.row_offset().unwrap_or(0);
+        read_blocks(&child, child_offset, child_fields, blocks)?;
+    }
+    if !aligned_children && !is_struct {
+        blocks.push((offset, offset + layout.row_count()));
+    }
+    Ok(())
+}
+
+/// Sorted block endpoints (plus 0 and `rows`) that fall strictly inside no block.
+fn common_boundaries(mut blocks: Vec<(u64, u64)>, rows: u64) -> Vec<u64> {
+    let mut candidates: Vec<u64> = blocks
+        .iter()
+        .flat_map(|&(start, end)| [start, end])
+        .chain([0, rows])
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    blocks.sort_unstable();
+    let (mut next, mut covered_to) = (0, 0);
+    candidates.retain(|&row| {
+        // Track the furthest end among blocks starting before `row`.
+        while next < blocks.len() && blocks[next].0 < row {
+            covered_to = covered_to.max(blocks[next].1);
+            next += 1;
+        }
+        covered_to <= row
+    });
+    candidates
 }
 
 /// The sorted, deduplicated chunk boundaries the layout registers within `row_range`, bracketed
@@ -629,5 +867,238 @@ mod test {
                 );
             }
         }
+    }
+    #[test]
+    fn bounded_ranges_policies_endpoints_and_refusal() {
+        let reader = StubReader::new(u64::MAX, vec![]);
+        for policy in [SplitBy::Layout, SplitBy::default(), SplitBy::RowCount(3)] {
+            for range in [3..10, 7..7, u64::MAX - 6..u64::MAX] {
+                let result = policy
+                    .splits_bounded(&reader, &range, &[FieldMask::All], 32)
+                    .unwrap();
+                assert_eq!(result.first(), Some(&range.start));
+                assert_eq!(result.last(), Some(&range.end));
+                assert!(result.windows(2).all(|w| w[0] < w[1]));
+                assert_eq!(
+                    result,
+                    policy.splits(&reader, &range, &[FieldMask::All]).unwrap()
+                );
+            }
+        }
+        assert!(matches!(
+            SplitBy::RowCount(1).splits_bounded(&reader, &(0..u64::MAX), &[], 3),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        assert!(matches!(
+            SplitBy::LayoutSubSplitting { max_rows: 1 }.splits_bounded(
+                &reader,
+                &(0..u64::MAX),
+                &[],
+                3
+            ),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        assert!(matches!(
+            SplitBy::Layout.splits_bounded(&reader, &(1..1), &[], 0),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        for policy in [
+            SplitBy::RowCount(0),
+            SplitBy::LayoutSubSplitting { max_rows: 0 },
+        ] {
+            assert!(matches!(
+                policy.splits_bounded(&reader, &(1..1), &[], 4),
+                Err(BoundedSplitError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            SplitBy::Layout.splits_bounded(&reader, &Range { start: 9, end: 3 }, &[], 4),
+            Err(BoundedSplitError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn bounded_duplicate_runs_and_subdivision_live_storage() {
+        let reader = StubReader::new(10, vec![0, 5, 10, 0, 3, 10, 0, 3, 10]);
+        assert_eq!(
+            SplitBy::Layout
+                .splits_bounded(&reader, &(0..10), &[], 32)
+                .unwrap(),
+            [0, 3, 5, 10]
+        );
+        assert!(matches!(
+            SplitBy::Layout.splits_bounded(&reader, &(0..10), &[], 4),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        let flat = StubReader::new(10, vec![]);
+        let policy = SplitBy::LayoutSubSplitting { max_rows: 4 };
+        // Four final boundaries fit, but two live input boundaries also count.
+        assert!(matches!(
+            policy.splits_bounded(&flat, &(0..10), &[], 4),
+            Err(BoundedSplitError::BudgetExceeded)
+        ));
+        assert_eq!(
+            policy.splits_bounded(&flat, &(0..10), &[], 6).unwrap(),
+            [0, 4, 8, 10]
+        );
+        assert_eq!(
+            SplitBy::Layout
+                .splits_bounded(&flat, &(0..10), &[], 2)
+                .unwrap(),
+            [0, 10]
+        );
+        let invalid = StubReader::new(10, vec![11]);
+        assert!(matches!(
+            SplitBy::Layout.splits_bounded(&invalid, &(0..10), &[], 20),
+            Err(BoundedSplitError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn block_boundaries_include_validity_and_nested_children() -> VortexResult<()> {
+        use vortex_array::dtype::StructFields;
+        use vortex_session::registry::ReadContext;
+
+        use crate::layout_children;
+        use crate::layouts::chunked::ChunkedLayout;
+        use crate::layouts::flat::FlatLayout;
+        use crate::layouts::struct_::StructLayout;
+        use crate::segments::SegmentId;
+
+        let ctx = ReadContext::new([]);
+        let i64 = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let bools = DType::Bool(Nullability::NonNullable);
+        let chunked = |sizes: &[u64], dtype: &DType| -> LayoutRef {
+            let chunks = sizes
+                .iter()
+                .map(|&rows| {
+                    FlatLayout::new(rows, dtype.clone(), SegmentId::from(0), ctx.clone())
+                        .into_layout()
+                })
+                .collect();
+            ChunkedLayout::new(sizes.iter().sum(), dtype.clone(), layout_children(chunks))
+                .into_layout()
+        };
+        let fields = |names: [&str; 2], dtypes: Vec<DType>| StructFields::new(names.into(), dtypes);
+        let splits = |layout: &LayoutRef, names: Option<&[&str]>| block_boundaries(layout, names);
+
+        // Fields in two 4-row blocks; a nullable root's validity in 3- and 5-row blocks.
+        let children = || vec![chunked(&[4, 4], &i64), chunked(&[4, 4], &i64)];
+        let dtype = |nullability| {
+            DType::Struct(
+                fields(["a", "b"], vec![i64.clone(), i64.clone()]),
+                nullability,
+            )
+        };
+        let plain = StructLayout::new(8, dtype(Nullability::NonNullable), children()).into_layout();
+        let mut nullable_children = vec![chunked(&[3, 5], &bools)];
+        nullable_children.extend(children());
+        let nullable =
+            StructLayout::new(8, dtype(Nullability::Nullable), nullable_children).into_layout();
+        assert_eq!(splits(&plain, Some(&["a"]))?, [0, 4, 8]);
+        assert_eq!(splits(&plain, None)?, [0, 4, 8]);
+        // Validity is read with every field, so neither 3 nor 4 is safe.
+        assert_eq!(splits(&nullable, Some(&["a"]))?, [0, 8]);
+        assert_eq!(splits(&nullable, None)?, [0, 8]);
+
+        // A nested struct's children count individually: x in 4s and y in 2s share 0/4/8.
+        let nested_dtype = DType::Struct(
+            fields(["x", "y"], vec![i64.clone(), i64.clone()]),
+            Nullability::NonNullable,
+        );
+        let nested = StructLayout::new(
+            8,
+            nested_dtype.clone(),
+            vec![chunked(&[4, 4], &i64), chunked(&[2, 2, 2, 2], &i64)],
+        )
+        .into_layout();
+        let root = StructLayout::new(
+            8,
+            DType::Struct(
+                fields(["s", "z"], vec![nested_dtype, i64.clone()]),
+                Nullability::NonNullable,
+            ),
+            vec![nested, chunked(&[6, 2], &i64)],
+        )
+        .into_layout();
+        assert_eq!(splits(&root, Some(&["s"]))?, [0, 4, 8]);
+        assert_eq!(splits(&root, Some(&["z"]))?, [0, 6, 8]);
+        assert_eq!(splits(&root, None)?, [0, 8]);
+        // Names are validated against the root.
+        assert!(splits(&root, Some(&["missing"])).is_err());
+        assert!(splits(&chunked(&[8], &i64), Some(&["s"])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn block_boundaries_deserialize_only_selected_fields() -> VortexResult<()> {
+        use vortex_array::dtype::StructFields;
+        use vortex_session::registry::ReadContext;
+
+        use crate::LayoutChildren;
+        use crate::LayoutParts;
+        use crate::layout_children;
+        use crate::layouts::chunked::ChunkedLayout;
+        use crate::layouts::flat::FlatLayout;
+        use crate::segments::SegmentId;
+
+        /// Struct children whose `failing` field cannot be deserialized.
+        struct FailingField {
+            children: Vec<LayoutRef>,
+            failing: usize,
+        }
+
+        impl LayoutChildren for FailingField {
+            fn to_arc(&self) -> Arc<dyn LayoutChildren> {
+                Arc::new(Self {
+                    children: self.children.clone(),
+                    failing: self.failing,
+                })
+            }
+
+            fn child(&self, idx: usize, _dtype: &DType) -> VortexResult<LayoutRef> {
+                if idx == self.failing {
+                    vortex_bail!("field {idx} cannot be deserialized");
+                }
+                Ok(Arc::clone(&self.children[idx]))
+            }
+
+            fn child_row_count(&self, idx: usize) -> u64 {
+                self.children[idx].row_count()
+            }
+
+            fn nchildren(&self) -> usize {
+                self.children.len()
+            }
+        }
+
+        let ctx = ReadContext::new([]);
+        let i64 = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let flat = |rows| {
+            FlatLayout::new(rows, i64.clone(), SegmentId::from(0), ctx.clone()).into_layout()
+        };
+        let a = ChunkedLayout::new(8, i64.clone(), layout_children(vec![flat(4), flat(4)]))
+            .into_layout();
+        let dtype = DType::Struct(
+            StructFields::new(["a", "b"].into(), vec![i64.clone(), i64.clone()]),
+            Nullability::NonNullable,
+        );
+        let root = LayoutParts::new(
+            Struct,
+            dtype,
+            8,
+            Vec::new(),
+            Arc::new(FailingField {
+                children: vec![a, flat(8)],
+                failing: 1,
+            }),
+            crate::EmptyLayoutData,
+        )
+        .into_layout();
+
+        assert_eq!(block_boundaries(&root, Some(&["a"]))?, [0, 4, 8]);
+        assert!(block_boundaries(&root, Some(&["b"])).is_err());
+        assert!(block_boundaries(&root, None).is_err());
+        Ok(())
     }
 }

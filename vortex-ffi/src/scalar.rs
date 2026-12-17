@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ffi::c_int;
+use std::iter::repeat_n;
 use std::ptr;
 use std::slice;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
+use vortex::error::vortex_err;
 use vortex::scalar::DecimalValue;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue;
@@ -352,6 +355,36 @@ scalar_decimal!(i16, I16);
 scalar_decimal!(i32, I32);
 scalar_decimal!(i64, I64);
 
+/// Copy a decimal's signed 128-bit unscaled value as 16 little-endian bytes.
+/// Returns 0 on success, or 1 and sets `err` if the scalar is null, not decimal, or out of range.
+///
+/// # Safety
+/// `scalar` must be live or NULL; `bytes16`, if non-NULL, must be writable for 16 bytes;
+/// `err`, if non-NULL, must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_scalar_get_decimal_i128_le(
+    scalar: *const vx_scalar,
+    bytes16: *mut u8,
+    err: *mut *mut vx_error,
+) -> c_int {
+    try_or(err, 1, || {
+        let value = vx_scalar::try_as_ref(scalar)?;
+        vortex_ensure!(!bytes16.is_null(), "decimal output pointer is null");
+        vortex_ensure!(
+            matches!(value.dtype(), DType::Decimal(..)),
+            "scalar is not decimal"
+        );
+        let value = value
+            .as_decimal()
+            .decimal_value()
+            .and_then(|value| value.cast::<i128>())
+            .ok_or_else(|| vortex_err!("decimal is null or does not fit in i128"))?;
+        // SAFETY: The caller supplies 16 writable bytes.
+        unsafe { slice::from_raw_parts_mut(bytes16, 16) }.copy_from_slice(&value.to_le_bytes());
+        Ok(0)
+    })
+}
+
 /// Create a decimal scalar.
 ///
 /// The unscaled value is read from a 16-byte little-endian signed integer
@@ -405,6 +438,14 @@ pub unsafe extern "C" fn vx_scalar_new_decimal_i256_le(
 /// Create a list scalar.
 ///
 /// NULL "elements" are allowed only if len == 0.
+/// Element dtypes must match "element_dtype", ignoring nullability.
+///
+/// # Safety
+///
+/// Non-null "element_dtype" and element handles must be live borrowed handles. Non-null
+/// "elements" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+/// for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+/// free functions.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_scalar_new_list(
     element_dtype: *const vx_dtype,
@@ -414,11 +455,12 @@ pub unsafe extern "C" fn vx_scalar_new_list(
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
+        let element_dtype = vx_dtype::try_as_ref(element_dtype)?;
         let dtype = DType::List(
-            Arc::new(vx_dtype::try_as_ref(element_dtype)?.clone()),
+            Arc::new(element_dtype.clone()),
             Nullability::from(is_nullable),
         );
-        let values = scalar_values_from_raw(elements, len)?;
+        let values = scalar_values_from_raw(elements, len, repeat_n(element_dtype, len))?;
         Ok(vx_scalar::new(Scalar::try_new(
             dtype,
             Some(ScalarValue::Tuple(values)),
@@ -429,6 +471,14 @@ pub unsafe extern "C" fn vx_scalar_new_list(
 /// Create a fixed-size list scalar.
 ///
 /// NULL "elements" are allowed only if len == 0.
+/// Element dtypes must match "element_dtype", ignoring nullability.
+///
+/// # Safety
+///
+/// Non-null "element_dtype" and element handles must be live borrowed handles. Non-null
+/// "elements" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+/// for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+/// free functions.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_scalar_new_fixed_size_list(
     element_dtype: *const vx_dtype,
@@ -438,12 +488,17 @@ pub unsafe extern "C" fn vx_scalar_new_fixed_size_list(
     err: *mut *mut vx_error,
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
+        let element_dtype = vx_dtype::try_as_ref(element_dtype)?;
         let dtype = DType::FixedSizeList(
-            Arc::new(vx_dtype::try_as_ref(element_dtype)?.clone()),
+            Arc::new(element_dtype.clone()),
             len,
             Nullability::from(is_nullable),
         );
-        let values = scalar_values_from_raw(elements, len as usize)?;
+        let values = scalar_values_from_raw(
+            elements,
+            len as usize,
+            repeat_n(element_dtype, len as usize),
+        )?;
         Ok(vx_scalar::new(Scalar::try_new(
             dtype,
             Some(ScalarValue::Tuple(values)),
@@ -454,6 +509,14 @@ pub unsafe extern "C" fn vx_scalar_new_fixed_size_list(
 /// Create a struct scalar.
 ///
 /// NULL "fields" are allowed only if len == 0.
+/// Field dtypes must match "struct_dtype" in order, ignoring nullability.
+///
+/// # Safety
+///
+/// Non-null "struct_dtype" and field handles must be live borrowed handles. Non-null
+/// "fields" must point to "len" initialized scalar pointers. Non-null "err" must be writable
+/// for one error pointer. Inputs are borrowed; free returned scalars and errors with their FFI
+/// free functions.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_scalar_new_struct(
     struct_dtype: *const vx_dtype,
@@ -463,7 +526,10 @@ pub unsafe extern "C" fn vx_scalar_new_struct(
 ) -> *mut vx_scalar {
     try_or(err, ptr::null_mut(), || {
         let struct_dtype = vx_dtype::try_as_ref(struct_dtype)?;
-        let values = scalar_values_from_raw(fields, len)?;
+        let field_dtypes = struct_dtype
+            .as_struct_fields_opt()
+            .ok_or_else(|| vortex_err!("expected struct dtype, got {struct_dtype}"))?;
+        let values = scalar_values_from_raw(fields, len, field_dtypes.field_dtypes())?;
         Ok(vx_scalar::new(Scalar::try_new(
             struct_dtype.clone(),
             Some(ScalarValue::Tuple(values)),
@@ -484,10 +550,16 @@ fn decimal_scalar_from_value(
     )?))
 }
 
-fn scalar_values_from_raw(
+fn scalar_values_from_raw<'a>(
     values: *const *const vx_scalar,
     len: usize,
+    dtypes: impl ExactSizeIterator<Item = &'a DType>,
 ) -> VortexResult<Vec<Option<ScalarValue>>> {
+    vortex_ensure!(
+        dtypes.len() == len,
+        "expected {} scalars, got {len}",
+        dtypes.len()
+    );
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -495,12 +567,19 @@ fn scalar_values_from_raw(
 
     unsafe { slice::from_raw_parts(values, len) }
         .iter()
+        .zip(dtypes)
         .enumerate()
-        .map(|(idx, value)| {
+        .map(|(idx, (value, expected))| {
             if value.is_null() {
                 vortex_bail!("scalar pointer at index {idx} is null");
             }
-            Ok(vx_scalar::as_ref(*value).clone().into_value())
+            let scalar = vx_scalar::as_ref(*value);
+            vortex_ensure!(
+                scalar.dtype().eq_ignore_nullability(expected),
+                "scalar dtype at index {idx} is {}, expected {expected}",
+                scalar.dtype()
+            );
+            Ok(scalar.value().cloned())
         })
         .collect()
 }
@@ -534,6 +613,7 @@ mod tests {
     use std::ptr;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::validity::Validity;
@@ -546,6 +626,7 @@ mod tests {
     use vortex::dtype::half::f16;
     use vortex::extension::datetime::Date;
     use vortex::extension::datetime::TimeUnit;
+    use vortex::extension::datetime::Timestamp;
     use vortex::scalar::DecimalValue;
     use vortex::scalar::Scalar;
 
@@ -886,6 +967,140 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::decimal_scale(
+        Some(DType::Decimal(DecimalDType::new(5, 1), Nullability::NonNullable)),
+        Scalar::decimal(
+            DecimalValue::I32(123),
+            DecimalDType::new(5, 2),
+            Nullability::NonNullable
+        ),
+        false
+    )]
+    #[case::decimal_precision(
+        Some(DType::Decimal(DecimalDType::new(5, 2), Nullability::NonNullable)),
+        Scalar::decimal(
+            DecimalValue::I32(123),
+            DecimalDType::new(6, 2),
+            Nullability::NonNullable
+        ),
+        false
+    )]
+    #[case::extension_metadata(
+        Some(DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased())),
+        Scalar::extension_ref(
+            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+            Scalar::primitive(123i64, Nullability::NonNullable)
+        ),
+        false
+    )]
+    #[case::primitive_type(
+        Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        Scalar::primitive(123i64, Nullability::NonNullable),
+        false
+    )]
+    #[case::ignore_nullability(
+        Some(DType::Primitive(PType::I32, Nullability::NonNullable)),
+        Scalar::primitive(123i32, Nullability::Nullable),
+        true
+    )]
+    #[case::nullable_element(
+        Some(DType::Primitive(PType::I32, Nullability::Nullable)),
+        Scalar::primitive(123i32, Nullability::NonNullable),
+        true
+    )]
+    #[case::null_element_dtype(None, Scalar::from(123i32), false)]
+    fn test_list_element_dtypes(
+        #[case] element_dtype: Option<DType>,
+        #[case] element: Scalar,
+        #[case] valid: bool,
+        #[values(false, true)] fixed_size: bool,
+    ) {
+        let dtype = element_dtype.map_or(ptr::null_mut(), vx_dtype::new);
+        let element = vx_scalar::new(element);
+        let elements = [element.cast_const()];
+        let mut error = ptr::null_mut();
+        // SAFETY: All borrowed handles and outputs remain live until cleanup below.
+        unsafe {
+            let list = if fixed_size {
+                vx_scalar_new_fixed_size_list(dtype, elements.as_ptr(), 1, false, &raw mut error)
+            } else {
+                vx_scalar_new_list(dtype, elements.as_ptr(), 1, false, &raw mut error)
+            };
+            assert_eq!(!list.is_null(), valid);
+            if valid {
+                assert_no_error(error);
+                vx_scalar_free(list);
+            } else {
+                assert_error(error);
+            }
+            vx_scalar_free(element);
+            if !dtype.is_null() {
+                vx_dtype_free(dtype);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::decimal_scale(
+        DType::Decimal(DecimalDType::new(5, 1), Nullability::NonNullable),
+        Scalar::decimal(
+            DecimalValue::I32(123),
+            DecimalDType::new(5, 2),
+            Nullability::NonNullable
+        ),
+        false
+    )]
+    #[case::extension_metadata(
+        DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullability::NonNullable).erased()),
+        Scalar::extension_ref(
+            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+            Scalar::primitive(123i64, Nullability::NonNullable)
+        ),
+        false
+    )]
+    #[case::ignore_nullability(
+        DType::Primitive(PType::I32, Nullability::NonNullable),
+        Scalar::primitive(123i32, Nullability::Nullable),
+        true
+    )]
+    #[case::nullable_field(
+        DType::Primitive(PType::I32, Nullability::Nullable),
+        Scalar::primitive(123i32, Nullability::NonNullable),
+        true
+    )]
+    fn test_struct_field_dtypes(
+        #[case] field_dtype: DType,
+        #[case] field: Scalar,
+        #[case] valid: bool,
+    ) {
+        let dtype = vx_dtype::new(DType::Struct(
+            StructFields::new(
+                ["flag", "value"].into(),
+                vec![DType::Bool(Nullability::NonNullable), field_dtype],
+            ),
+            Nullability::NonNullable,
+        ));
+        let flag = vx_scalar::new(Scalar::from(true));
+        let field = vx_scalar::new(field);
+        let fields = [flag.cast_const(), field.cast_const()];
+        let mut error = ptr::null_mut();
+        // SAFETY: All borrowed handles and outputs remain live until cleanup below.
+        unsafe {
+            let scalar = vx_scalar_new_struct(dtype, fields.as_ptr(), fields.len(), &raw mut error);
+            assert_eq!(!scalar.is_null(), valid);
+            if valid {
+                assert_no_error(error);
+                vx_scalar_free(scalar);
+            } else {
+                assert_error(error);
+            }
+            vx_scalar_free(flag);
+            vx_scalar_free(field);
+            vx_dtype_free(dtype);
+        }
+    }
+
     #[test]
     // TODO(joe): enable once this is fixed https://github.com/Amanieu/parking_lot/issues/477
     #[cfg_attr(miri, ignore)]
@@ -973,6 +1188,49 @@ mod tests {
             assert_no_error(error);
             assert_eq!(vx_scalar_get_binary(s).as_bytes().unwrap(), bytes);
             vx_scalar_free(s);
+        }
+    }
+
+    #[rstest]
+    #[case(0)]
+    #[case(10i128.pow(38) - 1)]
+    #[case(1 - 10i128.pow(38))]
+    fn test_scalar_decimal_i128_getter(#[case] value: i128) {
+        unsafe {
+            let mut error = ptr::null_mut();
+            let scalar = vx_scalar_new_decimal_i128_le(
+                value.to_le_bytes().as_ptr(),
+                38,
+                0,
+                false,
+                &raw mut error,
+            );
+            assert_no_error(error);
+            let mut bytes = [0; 16];
+            assert_eq!(
+                vx_scalar_get_decimal_i128_le(scalar, bytes.as_mut_ptr(), &raw mut error),
+                0
+            );
+            assert_no_error(error);
+            assert_eq!(i128::from_le_bytes(bytes), value);
+            assert_eq!(
+                vx_scalar_get_decimal_i128_le(scalar, ptr::null_mut(), &raw mut error),
+                1
+            );
+            assert_error(error);
+            vx_scalar_free(scalar);
+            let scalar = vx_scalar_new_i32(1, false);
+            assert_eq!(
+                vx_scalar_get_decimal_i128_le(scalar, bytes.as_mut_ptr(), &raw mut error),
+                1
+            );
+            assert_error(error);
+            vx_scalar_free(scalar);
+            assert_eq!(
+                vx_scalar_get_decimal_i128_le(ptr::null(), bytes.as_mut_ptr(), &raw mut error),
+                1
+            );
+            assert_error(error);
         }
     }
 

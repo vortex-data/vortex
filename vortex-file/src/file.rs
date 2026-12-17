@@ -6,6 +6,8 @@
 //! The `VortexFile` provides methods for accessing file metadata, creating segment sources for reading
 //! data from the file, and initiating scans to read the file's contents into memory as Vortex arrays.
 
+mod resident;
+
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -17,14 +19,20 @@ use vortex_array::dtype::FieldMask;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_layout::LayoutReader;
+use vortex_layout::SplitRange;
 use vortex_layout::scan::layout::LayoutReaderDataSource;
 use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::scan::v2::ScanFile;
+use vortex_layout::segment_hints::SegmentHintCollector;
+use vortex_layout::segment_hints::SegmentHintLimits;
+use vortex_layout::segment_hints::SegmentHintRefusal;
+use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::UsageSegmentSource;
 use vortex_scan::DataSourceRef;
@@ -35,9 +43,19 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FileStatistics;
 use crate::footer::Footer;
+use crate::footer::SegmentSpec;
 use crate::pruning::is_falsified_by_file_stats;
 use crate::source::FileDataSource;
 use crate::v2::FileStatsLayoutReader;
+
+/// Result of advisory metadata-only range planning.
+#[derive(Debug)]
+pub enum SegmentHintPlan {
+    /// Complete exact segment ranges; an empty vector is a successful empty plan.
+    Ready(Vec<SegmentSpec>),
+    /// Unsupported or over-budget planning, without partial ranges.
+    Refused(SegmentHintRefusal),
+}
 
 /// Represents a Vortex file, providing access to its metadata and content.
 ///
@@ -56,6 +74,9 @@ pub struct VortexFile {
     metadata: Arc<HashMap<String, ByteBuffer>>,
     /// None id LayoutReader caching is turned off
     layout_reader_cache: Option<OnceLock<Arc<dyn LayoutReader>>>,
+    /// Optional wrapper applied to every root layout reader this file constructs.
+    reader_layer: Option<ReaderLayer>,
+    resident_splits: bool,
     /// None if V2 scan caching is turned off
     scan_cache: Option<FileScanCache>,
     /// Resource usage that segment reads and scans of this handle add to.
@@ -70,7 +91,29 @@ struct FileScanCache {
     plans: ScanCache,
 }
 
+/// Wraps a file's root layout reader, for example to restrict which requests its scans accept.
+pub type ReaderLayer = Arc<dyn Fn(Arc<dyn LayoutReader>) -> Arc<dyn LayoutReader> + Send + Sync>;
+
 fn layout_reader(
+    segment_source: Arc<dyn SegmentSource>,
+    footer: &Footer,
+    session: &VortexSession,
+    reader_layer: Option<&ReaderLayer>,
+    resident_splits: bool,
+) -> VortexResult<Arc<dyn LayoutReader>> {
+    let reader = root_layout_reader(segment_source, footer, session)?;
+    let reader = match reader_layer {
+        Some(layer) => layer(reader),
+        None => reader,
+    };
+    Ok(if resident_splits {
+        Arc::new(resident::ResidentReader(reader))
+    } else {
+        reader
+    })
+}
+
+fn root_layout_reader(
     segment_source: Arc<dyn SegmentSource>,
     footer: &Footer,
     session: &VortexSession,
@@ -106,6 +149,8 @@ impl VortexFile {
             layout_reader_cache: None,
             scan_cache: None,
             usage: None,
+            reader_layer: None,
+            resident_splits: false,
         }
     }
 
@@ -132,12 +177,93 @@ impl VortexFile {
             layout_reader_cache: Some(OnceLock::new()),
             scan_cache: Some(scan_cache),
             usage: self.usage,
+            reader_layer: self.reader_layer,
+            resident_splits: self.resident_splits,
         }
+    }
+
+    /// Prepare splits inline when the caller has made the file's scan data resident.
+    pub fn with_resident_splits(mut self) -> Self {
+        self.resident_splits = true;
+        if self.layout_reader_cache.is_some() {
+            self.layout_reader_cache = Some(OnceLock::new());
+        }
+        self
+    }
+
+    /// Wrap every root layout reader this file constructs, including those behind
+    /// [`layout_reader`](Self::layout_reader), [`scan`](Self::scan) and
+    /// [`data_source`](Self::data_source). Layers compose: a later layer wraps the reader the
+    /// earlier ones produced, so adding one never removes a restriction installed before it.
+    /// Clears a cached reader.
+    pub fn with_reader_layer(mut self, layer: ReaderLayer) -> Self {
+        self.reader_layer = Some(match self.reader_layer.take() {
+            Some(inner) => Arc::new(move |reader| layer(inner(reader))),
+            None => layer,
+        });
+        if self.layout_reader_cache.is_some() {
+            self.layout_reader_cache = Some(OnceLock::new());
+        }
+        self
     }
 
     /// Returns a reference to the file's footer, which contains metadata and layout information.
     pub fn footer(&self) -> &Footer {
         &self.footer
+    }
+
+    /// Plan exact encoded segments on this retained file, without opening a path or reading data.
+    ///
+    /// Ranges are sorted and deduplicated; no gaps are widened. Flat segments can include rows
+    /// outside `row_range`. Masks follow layout split semantics: empty selects no fields (struct
+    /// validity may still be needed), All selects every field, duplicate masks are harmless.
+    /// Zoned layouts visit only data, without claiming zone-map pruning. Empty zone maps and
+    /// unknown-aggregate fallbacks refuse hints because their readers construct data eagerly.
+    /// Refusals contain no partial ranges and are advisory: callers may continue normal demand
+    /// execution.
+    pub fn segment_hints(
+        &self,
+        fields: &[FieldMask],
+        row_range: Range<u64>,
+        limits: SegmentHintLimits,
+    ) -> VortexResult<SegmentHintPlan> {
+        let range = SplitRange::root(row_range)?;
+        SegmentHintCollector::check_range(&range, self.row_count())?;
+        let map = self.footer.segment_map();
+        let mut resolve = |id: SegmentId| {
+            let spec = map
+                .get(*id as usize)
+                .ok_or_else(|| vortex_err!("Invalid segment hint ID: {id}"))?;
+            spec.offset
+                .checked_add(u64::from(spec.length))
+                .ok_or_else(|| vortex_err!("Segment hint byte offset overflow"))?;
+            Ok(u64::from(spec.length))
+        };
+        let mut hints = SegmentHintCollector::new(limits, &mut resolve);
+        let result = hints.validate_fields(self.dtype(), fields).and_then(|()| {
+            if range.is_empty() {
+                return Ok(());
+            }
+            hints.visit(|hints| {
+                if !self.footer.layout().dyn_supports_segment_hints() {
+                    hints.refuse(SegmentHintRefusal::UnsupportedLayout)?;
+                }
+                hints.reserve_child_slots(self.footer.layout().nchildren())?;
+                self.layout_reader()?
+                    .register_segment_hints(fields, &range, hints)
+            })
+        });
+        if let Some(reason) = hints.refusal() {
+            return Ok(SegmentHintPlan::Refused(reason));
+        }
+        result?;
+        let ids = hints
+            .finish()
+            .map_err(|reason| vortex_err!("Unexpected segment hint refusal: {reason:?}"))?;
+        let mut ranges: Vec<_> = ids.into_iter().map(|id| map[*id as usize]).collect();
+        ranges.sort_unstable_by_key(|spec| (spec.offset, spec.length, spec.alignment.exponent()));
+        ranges.dedup_by_key(|spec| (spec.offset, spec.length, spec.alignment.exponent()));
+        Ok(SegmentHintPlan::Ready(ranges))
     }
 
     /// Returns the number of rows in the file.
@@ -192,6 +318,7 @@ impl VortexFile {
     /// the replacement source. Usage from [`Self::with_usage`] is cleared too, because the
     /// replacement source does not count reads.
     pub fn with_segment_source(mut self, segment_source: Arc<dyn SegmentSource>) -> Self {
+        self.resident_splits = false;
         self.segment_source = segment_source;
         self.usage = None;
         if self.layout_reader_cache.is_some() {
@@ -210,7 +337,9 @@ impl VortexFile {
     /// caching wrapper: reads that a cache serves then count too.
     pub fn with_usage(self, usage: Arc<ScanUsage>) -> Self {
         let source = UsageSegmentSource::new(self.segment_source(), Arc::clone(&usage));
+        let resident_splits = self.resident_splits;
         let mut file = self.with_segment_source(Arc::new(source));
+        file.resident_splits = resident_splits;
         file.usage = Some(usage);
         file
     }
@@ -229,6 +358,8 @@ impl VortexFile {
                 Arc::clone(&self.segment_source),
                 &self.footer,
                 &self.session,
+                self.reader_layer.as_ref(),
+                self.resident_splits,
             ),
             Some(reader) => {
                 // get_or_try_init is unstable
@@ -239,6 +370,8 @@ impl VortexFile {
                         Arc::clone(&self.segment_source),
                         &self.footer,
                         &self.session,
+                        self.reader_layer.as_ref(),
+                        self.resident_splits,
                     )?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val
@@ -342,5 +475,132 @@ impl VortexFile {
             .tuple_windows()
             .map(|(start, end)| start..end)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod segment_hints_tests {
+    use vortex_array::dtype::Field;
+    use vortex_array::dtype::FieldPath;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::StructFields;
+    use vortex_buffer::Alignment;
+    use vortex_layout::layouts::file_stats::AggregateStats;
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::layouts::struct_::StructLayout;
+    use vortex_layout::segments::SegmentFuture;
+    use vortex_session::registry::ReadContext;
+
+    use super::*;
+    use crate::SegmentSpec;
+
+    struct NoIo;
+    impl SegmentSource for NoIo {
+        fn request(&self, _: SegmentId) -> SegmentFuture {
+            panic!("hint requested data")
+        }
+    }
+    fn limits() -> SegmentHintLimits {
+        SegmentHintLimits {
+            max_fields: 4,
+            max_field_depth: 4,
+            max_visits: 10,
+            max_child_slots: 100,
+            max_depth: 4,
+            max_segments: 4,
+            max_bytes: 100,
+        }
+    }
+    fn file(offset: u64, id: u32) -> VortexFile {
+        let dtype = DType::Primitive(PType::U8, Nullability::NonNullable);
+        let flat = |id| {
+            FlatLayout::new(5, dtype.clone(), SegmentId::from(id), ReadContext::new([]))
+                .into_layout()
+        };
+        let root_dtype = DType::Struct(
+            StructFields::from_iter([("a", dtype.clone()), ("b", dtype.clone())]),
+            Nullability::NonNullable,
+        );
+        let root = StructLayout::new(5, root_dtype.clone(), vec![flat(id), flat(1)]).into_layout();
+        let stats = FileStatistics::new_with_dtype(
+            Arc::from([AggregateStats::default(), AggregateStats::default()]),
+            Arc::from([AggregateStats::default(), AggregateStats::default()]),
+            &root_dtype,
+        );
+        VortexFile::new(
+            Footer::new(
+                root,
+                Arc::from([
+                    SegmentSpec {
+                        offset,
+                        length: 10,
+                        alignment: Alignment::new(8),
+                    },
+                    SegmentSpec {
+                        offset: 1000,
+                        length: 100000,
+                        alignment: Alignment::new(64),
+                    },
+                ]),
+                Some(stats),
+                ReadContext::new([]),
+            ),
+            Arc::new(NoIo),
+            VortexSession::empty(),
+        )
+    }
+    fn a() -> FieldMask {
+        FieldMask::Prefix(FieldPath::from(vec![Field::Name("a".into())]))
+    }
+    #[test]
+    fn segment_hints_file_exact_ranges_and_stats_wrapper() -> VortexResult<()> {
+        let file = file(80, 0);
+        let SegmentHintPlan::Ready(ranges) = file.segment_hints(&[a(), a()], 1..3, limits())?
+        else {
+            panic!("unexpected refusal")
+        };
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].byte_range(), 80..90);
+        assert_eq!(ranges[0].alignment, Alignment::new(8));
+        assert!(matches!(
+            file.segment_hints(&[FieldMask::All], 0..5, limits())?,
+            SegmentHintPlan::Refused(SegmentHintRefusal::BudgetExceeded)
+        ));
+        assert!(matches!(
+            file.segment_hints(
+                &[a()],
+                1..3,
+                SegmentHintLimits {
+                    max_visits: 2,
+                    ..limits()
+                }
+            )?,
+            SegmentHintPlan::Refused(SegmentHintRefusal::BudgetExceeded)
+        ));
+        assert!(matches!(
+            file.segment_hints(
+                &[a()],
+                1..3,
+                SegmentHintLimits {
+                    max_visits: 3,
+                    max_depth: 3,
+                    max_segments: 1,
+                    max_bytes: 10,
+                    ..limits()
+                }
+            )?,
+            SegmentHintPlan::Ready(_)
+        ));
+        Ok(())
+    }
+    #[test]
+    fn segment_hints_file_corrupt_map_is_error() {
+        assert!(
+            file(u64::MAX, 0)
+                .segment_hints(&[a()], 0..5, limits())
+                .is_err()
+        );
+        assert!(file(80, 9).segment_hints(&[a()], 0..5, limits()).is_err());
     }
 }

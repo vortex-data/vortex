@@ -2,6 +2,18 @@
 
 Building requires CMake 3.25+ and a C11 compiler.
 
+## Filter validation
+
+`vx_expression_validate_filter(expression, dtype, &error)` binds and optimizes a filter
+without reading rows. Use it before split pruning to reject invalid filters consistently,
+including empty splits. Binding and optimization failures report `Compute` with the Vortex
+message; non-boolean filters report `InvalidArgument`. Errors that depend on row values
+can still occur during execution. Free any returned error with `vx_error_free`.
+
+## Use from CMake
+
+Add a complete Vortex checkout. CMake builds the Rust archive for you:
+
 ```cmake
 add_subdirectory(path/to/vortex vortex)
 target_link_libraries(my_target PRIVATE Vortex::ffi_static)
@@ -29,6 +41,8 @@ cmake --build build/ffi --parallel
 ./build/ffi/examples/scan sample.vortex
 ./build/ffi/examples/scan_to_arrow sample.vortex
 ```
+
+`vx_expression_select_checked(names, len, child, &error)` adds error reporting while `vx_expression_select(names, len, child)` retains its ABI.
 
 To regenerate `vortex.h` after making some changes, run `cargo +nightly build -p
 vortex-ffi`.

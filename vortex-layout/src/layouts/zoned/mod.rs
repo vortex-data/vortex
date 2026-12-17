@@ -26,6 +26,8 @@ mod pruning;
 mod reader;
 mod schema;
 #[cfg(test)]
+mod segment_hints_tests;
+#[cfg(test)]
 mod tests;
 pub mod writer;
 pub mod zone_map;
@@ -176,6 +178,15 @@ impl std::fmt::Display for ZonedData {
 pub type ZonedLayout = Layout<Zoned>;
 
 impl VTable for Zoned {
+    fn supports_segment_hints(&self) -> bool {
+        true
+    }
+
+    fn layout_supports_segment_hints(layout: &Layout<Self>) -> bool {
+        // Without a readable zone map, new_reader eagerly constructs the data reader.
+        layout.zone_maps.iter().any(ZoneMapSpec::is_readable)
+    }
+
     type LayoutData = ZonedData;
 
     fn id(&self) -> LayoutId {

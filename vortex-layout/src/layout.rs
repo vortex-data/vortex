@@ -307,6 +307,11 @@ pub trait DynLayout: 'static + Send + Sync + Debug {
     fn dyn_leaf_slot_segment_ids(&self, _slot: usize) -> Option<Vec<SegmentId>> {
         None
     }
+
+    /// Whether bounded hint planning may construct this reader without eager descendant work.
+    fn dyn_supports_segment_hints(&self) -> bool {
+        false
+    }
 }
 
 impl<V: VTable> DynLayout for Layout<V> {
@@ -387,6 +392,10 @@ impl<V: VTable> DynLayout for Layout<V> {
         self.inner
             .children
             .leaf_child_segment_ids(V::slot_to_child(self, slot)?)
+    }
+
+    fn dyn_supports_segment_hints(&self) -> bool {
+        V::layout_supports_segment_hints(self)
     }
 }
 

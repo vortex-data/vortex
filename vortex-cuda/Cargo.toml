@@ -24,6 +24,7 @@ _test-harness = []
 arrow-schema = { workspace = true, features = ["ffi"] }
 async-channel = { workspace = true }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
 itertools = { workspace = true }
 memmap2 = { workspace = true }
@@ -37,7 +38,6 @@ tracing = { workspace = true, features = ["std", "attributes"] }
 vortex = { workspace = true, features = ["zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
-vortex-cub = { path = "cub" }
 vortex-cuda-driver = { workspace = true, features = ["f16", "i256"] }
 vortex-cuda-macros = { workspace = true }
 vortex-error = { workspace = true, features = ["object_store"] }
@@ -127,6 +127,10 @@ name = "onpair_cuda"
 harness = false
 
 [[bench]]
+name = "offsets_cuda"
+harness = false
+
+[[bench]]
 name = "list_view_cuda"
 harness = false
 
@@ -137,3 +141,13 @@ harness = false
 [[bench]]
 name = "arrow_binary_cuda"
 harness = false
+
+[[bench]]
+name = "fused_filter_cuda"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "narrow_cuda"
+harness = false
+required-features = ["_test-harness"]

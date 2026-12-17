@@ -7,13 +7,17 @@ use vortex::array::arrays::decimal::DecimalDataParts;
 use vortex::dtype::NativeDecimalType;
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
-use vortex_cub::filter::CubFilterable;
-use vortex_cuda_driver::DeviceRepr;
 
 use crate::CudaExecutionCtx;
-use crate::kernel::filter::filter_sized;
+use crate::filter::FilterElement;
+use crate::kernel::filter::filter_fixed_width;
+use crate::kernel::filter::filter_validity;
 
-pub(super) async fn filter_decimal<D: NativeDecimalType + DeviceRepr + CubFilterable>(
+/// Filters a decimal array without rescaling its values.
+///
+/// Only the selected integer payloads and validity change; the output retains the original
+/// precision, scale, and storage width.
+pub(super) async fn filter_decimal<D: NativeDecimalType + FilterElement>(
     array: DecimalArray,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
@@ -25,8 +29,8 @@ pub(super) async fn filter_decimal<D: NativeDecimalType + DeviceRepr + CubFilter
         ..
     } = array.into_data_parts();
 
-    let filtered_validity = validity.filter(&mask)?;
-    let filtered_values = filter_sized::<D>(values, mask, ctx).await?;
+    let filtered_validity = filter_validity(validity, &mask, ctx).await?;
+    let filtered_values = filter_fixed_width::<D>(values, mask, ctx).await?;
 
     Ok(Canonical::Decimal(
         DecimalArray::try_new_handle_from_trusted_values(

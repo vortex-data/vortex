@@ -4,6 +4,10 @@
 use std::sync::Arc;
 
 use futures::FutureExt;
+use futures::future::BoxFuture;
+use vortex_array::ArrayRef;
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
 
 use crate::scan::metrics::ScanUsage;
 use crate::segments::SegmentFuture;
@@ -28,6 +32,15 @@ impl UsageSegmentSource {
 }
 
 impl SegmentSource for UsageSegmentSource {
+    fn request_array(
+        &self,
+        id: SegmentId,
+        tree: &ByteBuffer,
+    ) -> Option<BoxFuture<'static, VortexResult<ArrayRef>>> {
+        // Reusing a prepared array does not request any segment bytes.
+        self.inner.request_array(id, tree)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let usage = Arc::clone(&self.usage);
 

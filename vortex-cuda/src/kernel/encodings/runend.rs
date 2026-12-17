@@ -17,7 +17,9 @@ use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_native_ptype;
 use vortex::array::match_each_unsigned_integer_ptype;
 use vortex::array::validity::Validity;
+use vortex::dtype::DType;
 use vortex::dtype::NativePType;
+use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::encodings::runend::RunEnd;
 use vortex::encodings::runend::RunEndArray;
@@ -58,8 +60,11 @@ impl CudaExecute for RunEndExecutor {
         let array =
             Self::try_specialize(array).ok_or_else(|| vortex_err!("Expected RunEndArray"))?;
 
+        if matches!(array.dtype(), DType::Bool(Nullability::NonNullable)) {
+            return decode_runend_bool(array, ctx).await;
+        }
         if !array.dtype().is_primitive() {
-            vortex_bail!("RunEndExecutor only supports primitive types")
+            vortex_bail!("RunEndExecutor only supports primitive or non-nullable bool types")
         }
 
         let offset = array.offset();
@@ -93,6 +98,63 @@ impl CudaExecute for RunEndExecutor {
             })
         })
     }
+}
+
+/// Decode the non-nullable boolean RunEnd arrays used as fused numeric validity.
+async fn decode_runend_bool(
+    array: RunEndArray,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
+    let output_len = array.len();
+    if output_len == 0 {
+        return Ok(Canonical::empty(array.dtype()));
+    }
+    let ends = array
+        .ends()
+        .clone()
+        .execute_cuda(ctx)
+        .await?
+        .into_primitive();
+    let values = array.values().clone().execute_cuda(ctx).await?.into_bool();
+    let num_runs = ends.len();
+    vortex_ensure!(num_runs > 0, "run-end array must have at least one run");
+    let ends_ptype = ends.ptype();
+    let values_len = values.len();
+    let BoolDataParts { bits, meta } = values.into_data().into_parts(values_len);
+    let ends_device = ctx.ensure_on_device(ends.into_data_parts().buffer)?;
+    let values_device = ctx.ensure_on_device(bits)?;
+    let output_bytes = output_len.div_ceil(8);
+    let mut output = ctx.stream().device_alloc_bitmap(output_bytes)?;
+    let values_view = values_device.cuda_view::<u8>()?;
+    let num_runs_u64 = num_runs as u64;
+    let values_bit_offset = meta.offset() as u64;
+    let offset_u64 = array.offset() as u64;
+    let output_len_u64 = output_len as u64;
+    let ends_suffix = ends_ptype.to_string();
+    let function = ctx.load_function_with_suffixes("runend", &["bool", &ends_suffix])?;
+    match_each_unsigned_integer_ptype!(ends_ptype, |E| {
+        let ends_view = ends_device.cuda_view::<E>()?;
+        ctx.launch_kernel(&function, output_bytes, |args| {
+            args.arg(&ends_view)
+                .arg(&num_runs_u64)
+                .arg(&values_view)
+                .arg(&values_bit_offset)
+                .arg(&offset_u64)
+                .arg(&output_len_u64)
+                .arg(&mut output);
+        })?;
+    });
+    let bits = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new_with_zeroed_tail(
+        output,
+        output_bytes,
+    )?))
+    .slice(0..output_bytes);
+    Ok(Canonical::Bool(BoolArray::new_handle(
+        bits,
+        0,
+        output_len,
+        Validity::NonNullable,
+    )))
 }
 
 async fn decode_runend_typed<V: DeviceRepr + NativePType, E: DeviceRepr + NativePType>(

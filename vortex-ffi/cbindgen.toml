@@ -22,10 +22,16 @@ header = """
 // NULL to a function expecting a pointer is undefined behaviour.
 
 // https://arrow.apache.org/docs/format/CDataInterface.html#structure-definitions
-// If you want to use your own Arrow library like nanoarrow, define this macro
-// and typedef your types:
+// Arrow definitions that use the spec's ARROW_C_DATA_INTERFACE and
+// ARROW_C_STREAM_INTERFACE guards have identical C layout. Plain definitions
+// (nanoarrow, arrow/c/abi.h) can be included before or after this header.
+// In any translation unit that includes DuckDB, include DuckDB's Arrow
+// definitions first: they add C++ methods such as Init(). Keep those same
+// definitions and include order in every translation unit of the program
+// to satisfy the C++ one-definition rule (ODR). For definitions without those
+// guards, define this macro and typedef your types:
 //
-// #include "nanoarrow/common/inline_types.h"
+// #include "my_arrow_definitions.h"
 // #define USE_OWN_ARROW
 // typedef struct ArrowSchema FFI_ArrowSchema;
 // typedef struct ArrowArray FFI_ArrowArray;
@@ -33,6 +39,16 @@ header = """
 // #include "vortex.h"
 //
 #ifndef USE_OWN_ARROW
+#ifdef __cplusplus
+extern "C" {
+#endif
+// Guarded like the Arrow spec's reference definitions, so this header can follow another
+// Arrow C data interface definition (e.g. DuckDB's or nanoarrow's) in one translation unit.
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
 struct ArrowSchema {
     const char* format;
     const char* name;
@@ -56,6 +72,9 @@ struct ArrowArray {
     void (*release)(struct ArrowArray*);
     void* private_data;
 };
+#endif
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
 struct ArrowArrayStream {
     int (*get_schema)(struct ArrowArrayStream*, struct ArrowSchema* out);
     int (*get_next)(struct ArrowArrayStream*, struct ArrowArray* out);
@@ -63,9 +82,13 @@ struct ArrowArrayStream {
     void (*release)(struct ArrowArrayStream*);
     void* private_data;
 };
+#endif
 typedef struct ArrowSchema FFI_ArrowSchema;
 typedef struct ArrowArray FFI_ArrowArray;
 typedef struct ArrowArrayStream FFI_ArrowArrayStream;
+#ifdef __cplusplus
+} // extern "C"
+#endif
 #endif
 
 // Number of uint8_t words holding view's elements
@@ -89,7 +112,8 @@ static inline vx_view vx_view_from_cstr(const char* str) {
 """
 
 [export]
-exclude = ["DType", "PType", "Nullability", "Primitive"]
+# Borrowing is declared in the companion header, keeping the legacy descriptor ABI intact.
+exclude = ["DType", "PType", "Nullability", "Primitive", "vx_host_borrowed_range", "vx_host_read_borrowing", "vx_data_source_new_read_source_borrowed"]
 
 [export.rename]
 "f16" = "uint16_t"

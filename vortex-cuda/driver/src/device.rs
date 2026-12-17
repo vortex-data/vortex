@@ -65,3 +65,18 @@ pub unsafe fn get_mem_pool(device: sys::CUdevice) -> Result<sys::CUmemoryPool, D
     // SAFETY: Initialized by the successful call.
     Ok(unsafe { pool.assume_init() })
 }
+
+/// The CUDA context current on this thread, if any.
+pub fn current_context() -> Result<Option<sys::CUcontext>, DriverError> {
+    let mut context = std::ptr::null_mut();
+    // SAFETY: The driver writes the calling thread's current context.
+    unsafe { sys::cuCtxGetCurrent(&raw mut context) }.result()?;
+    Ok((!context.is_null()).then_some(context))
+}
+/// Restores the calling thread's current context.
+///
+/// # Safety
+/// A non-null context must still be live.
+pub unsafe fn set_current_context(context: sys::CUcontext) -> Result<(), DriverError> {
+    unsafe { sys::cuCtxSetCurrent(context) }.result()
+}
