@@ -17,6 +17,7 @@ use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::MaskedArray;
+use crate::arrays::Slice;
 use crate::arrays::StructArray;
 use crate::arrays::Variant;
 use crate::arrays::VariantArray;
@@ -253,8 +254,8 @@ impl VariantBuilder {
         core_storage: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        // A canonical wrapper or deferred take can hide the storage encoding's
-        // append kernel. Unwrap before dispatch: re-dispatching from `in_core`
+        // A canonical wrapper, take, or slice can hide the storage encoding's
+        // append kernel. Unwrap before dispatch because re-dispatching from `in_core`
         // could recurse for encodings that canonicalize to a Variant over themselves.
         let mut core_storage = core_storage;
         while let Some(variant) = core_storage.as_opt::<Variant>()
@@ -262,11 +263,11 @@ impl VariantBuilder {
         {
             core_storage = variant.core_storage();
         }
-        let taken;
-        if core_storage.is::<Dict>() {
-            taken = core_storage.clone().execute::<VariantArray>(ctx)?;
-            if taken.shredded().is_none() {
-                core_storage = taken.core_storage();
+        let executed;
+        if core_storage.is::<Dict>() || core_storage.is::<Slice>() {
+            executed = core_storage.clone().execute::<VariantArray>(ctx)?;
+            if executed.shredded().is_none() {
+                core_storage = executed.core_storage();
             }
         }
         if core_storage.dtype() == &self.dtype {

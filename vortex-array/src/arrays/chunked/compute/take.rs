@@ -283,11 +283,7 @@ fn take_chunked(
         return Ok(flat);
     };
 
-    // Reordering a chunked Variant core would repeat this take. Only gather runs in
-    // request order in that case: alternating indices can produce one run per row.
-    if let Some(variant) = flat.as_opt::<Variant>()
-        && variant.core_storage().is::<Chunked>()
-    {
+    if has_chunked_variant_core(&flat) {
         drop(flat);
         drop(final_take);
         return take_chunked_in_order(array, &indices, indices_mask);
@@ -299,12 +295,14 @@ fn take_chunked(
     flat.take(PrimitiveArray::new(final_take.freeze(), take_validity).into_array())
 }
 
-/// Gather runs in request order, as for piecewise Variant takes. Compatible storage can
-/// push chunking down into individual columns, but incompatible shredded types can leave
-/// a chunked core even after canonicalization. Reordering that core would repeat this take.
-///
-/// Alternating indices can produce one run per row. Keeping the runs lazy avoids rewriting
-/// conflicting fields into residual bytes just to concatenate them.
+/// Reordering a chunked Variant core would repeat the same take. Compatible storage
+/// pushes chunking down into physical columns, where a reorder can make progress.
+fn has_chunked_variant_core(flat: &ArrayRef) -> bool {
+    flat.as_opt::<Variant>()
+        .is_some_and(|variant| variant.core_storage().is::<Chunked>())
+}
+
+/// Gather runs in request order without rewriting conflicting fields into residual bytes.
 fn take_chunked_in_order(
     array: ArrayView<'_, Chunked>,
     indices: &PrimitiveArray,
@@ -342,21 +340,28 @@ fn take_chunked_in_order(
         let chunk_idx = chunk_offsets.partition_point(|&offset| offset <= idx0) - 1;
         let chunk_start = chunk_offsets[chunk_idx];
         let chunk_end = chunk_offsets[chunk_idx + 1];
-        let mut local_run = BufferMut::<u64>::with_capacity(1);
+        let start = pos;
+        pos += 1;
         while pos < n && indices_mask.value(pos) {
             let idx = usize::try_from(indices_values[pos])?;
-            if idx >= array.len() {
-                vortex_bail!("index {} out of bounds from {} to {}", idx, 0, array.len());
-            }
             if idx < chunk_start || idx >= chunk_end {
                 break;
             }
-            local_run.push(u64::try_from(idx - chunk_start)?);
             pos += 1;
         }
-        let local_indices =
-            PrimitiveArray::new(local_run.freeze(), run_validity.clone()).into_array();
-        out_chunks.push(array.chunk(chunk_idx).take(local_indices)?);
+        let chunk = array.chunk(chunk_idx);
+        let run = &indices_values[start..pos];
+        // Alternating chunks produce singleton runs. A slice needs no index buffer,
+        // but it cannot promote a non-nullable chunk for nullable indices.
+        if chunk.dtype() == &out_dtype && run.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+            let offset = idx0 - chunk_start;
+            out_chunks.push(chunk.slice(offset..offset + run.len())?);
+        } else {
+            let base = u64::try_from(chunk_start)?;
+            let local = run.iter().map(|&idx| idx - base).collect::<Buffer<u64>>();
+            let indices = PrimitiveArray::new(local, run_validity.clone()).into_array();
+            out_chunks.push(chunk.take(indices)?);
+        }
     }
 
     if out_chunks.len() == 1 {
@@ -891,14 +896,7 @@ fn take_piecewise_chunked(
         return Ok(Some(result));
     }
 
-    // Append slices in output order for long runs. Variant needs this even for short runs:
-    // its flattened core can still be chunked, so a reorder take could recurse indefinitely.
-    if array.dtype().is_variant()
-        || (!array.dtype().is_nested()
-            && output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN
-            && (sparse_long_runs(array, &plans, runs.len(), output_len)
-                || slices_reduce(array, &runs, ctx)?))
-    {
+    let append_runs = |ctx: &mut ExecutionCtx| {
         let mut flattener = ChunkFlattener::new(array.dtype(), output_len, ctx.allocator());
 
         for &(chunk_idx, local_start, run) in &runs {
@@ -910,7 +908,22 @@ fn take_piecewise_chunked(
             )?;
         }
 
-        return flattener.finish(array.dtype(), ctx).map(Some);
+        flattener.finish(array.dtype(), ctx).map(Some)
+    };
+
+    // Keep long runs as slices. For short interleaved Variant runs, gather once per
+    // source chunk first so compatible storage doesn't need one slice per row.
+    let long_runs = output_len >= runs.len() * MIN_AVERAGE_DIRECT_RUN;
+    let direct = if array.dtype().is_variant() {
+        long_runs || runs.len() == plans.len()
+    } else {
+        !array.dtype().is_nested()
+            && long_runs
+            && (sparse_long_runs(array, &plans, runs.len(), output_len)
+                || slices_reduce(array, &runs, ctx)?)
+    };
+    if direct {
+        return append_runs(ctx);
     }
 
     // Out-of-order sub-pieces: flatten the per-chunk gathers, then take the sub-piece runs from
@@ -924,6 +937,11 @@ fn take_piecewise_chunked(
         flattener.push(gather_chunk(array.chunk(chunk_idx), plan)?, ctx)?;
     }
     let flat = flattener.finish(array.dtype(), ctx)?;
+    if has_chunked_variant_core(&flat) {
+        drop(flat);
+        drop(sub_pieces);
+        return append_runs(ctx);
+    }
 
     let mut reorder_starts = Vec::with_capacity(sub_pieces.len());
     let mut reorder_lengths = Vec::with_capacity(sub_pieces.len());
@@ -2274,6 +2292,18 @@ mod tests {
                 forty.clone(),
                 twenty.clone(),
                 thirty.clone()
+            ]),
+            &mut ctx
+        );
+        // A contiguous run can be sliced. Reversed and repeated rows still need a take.
+        assert_arrays_eq!(
+            chunked.take(buffer![2u64, 3, 1, 0, 0].into_array())?,
+            expected(vec![
+                thirty.clone(),
+                forty.clone(),
+                twenty.clone(),
+                ten.clone(),
+                ten.clone(),
             ]),
             &mut ctx
         );
