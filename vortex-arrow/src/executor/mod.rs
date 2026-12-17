@@ -349,7 +349,7 @@ fn ensure_data_type_keeps_extension(
 }
 
 /// Export `array`, whose type is `ext_dtype`, to `target`, whose extension name is the Vortex ID of
-/// `ext_dtype`. [`ArrowSession`](crate::ArrowSession) describes the checks on `target`.
+/// `ext_dtype`. [`ArrowSession`] describes the checks on `target`.
 fn execute_arrow_ext_storage(
     array: ArrayRef,
     ext_dtype: &ExtDTypeRef,
