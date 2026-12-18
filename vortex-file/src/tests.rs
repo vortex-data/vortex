@@ -3273,9 +3273,10 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
 #[tokio::test]
 async fn default_stats_omit_fixed_size_list_bounds() -> VortexResult<()> {
     const WIDTH: u32 = 8192;
-    let elements = PrimitiveArray::from_iter((0..2 * WIDTH).map(|i| u8::from(i >= WIDTH)));
-    let array = FixedSizeListArray::try_new(elements.into_array(), WIDTH, Validity::NonNullable, 2)?
-        .into_array();
+    let elements = PrimitiveArray::from_iter((0..2 * WIDTH).map(|i| (i / WIDTH) as u8));
+    let array =
+        FixedSizeListArray::try_new(elements.into_array(), WIDTH, Validity::NonNullable, 2)?
+            .into_array();
     let mut ctx = SESSION.create_execution_ctx();
     assert!(compute_stat(&array, Stat::Min, &mut ctx)?.is_some());
 
