@@ -27,6 +27,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_session::SessionCache;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
@@ -848,6 +849,7 @@ struct ContextKernels {
 #[derive(Debug, Clone)]
 pub struct ExecutionCtx {
     session: VortexSession,
+    session_cache: SessionCache,
     // OnceLock avoids cloning the session allocator when a context does not allocate.
     allocator: OnceLock<BufferAllocatorRef>,
     kernels: Arc<ContextKernels>,
@@ -880,6 +882,7 @@ impl ExecutionCtx {
         });
         drop(session_kernels);
         Self {
+            session_cache: session.cache(),
             session,
             allocator: OnceLock::new(),
             kernels,
@@ -894,13 +897,21 @@ impl ExecutionCtx {
         }
     }
 
-    pub(crate) fn max_iterations(&self) -> usize {
-        self.session.get::<ExecutionConfig>().max_iterations
+    pub(crate) fn max_iterations(&mut self) -> usize {
+        self.read_session_var::<ExecutionConfig, _>(|config| config.max_iterations)
+            .unwrap_or_else(|| self.session.get::<ExecutionConfig>().max_iterations)
     }
 
     /// Get the session associated with this execution context.
     pub fn session(&self) -> &VortexSession {
         &self.session
+    }
+
+    /// Read a session variable, refreshing the cached snapshot when the session changes.
+    ///
+    /// The context retains the last snapshot until the next read or until it is dropped.
+    pub fn read_session_var<V: SessionVar, R>(&mut self, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.session_cache.read(f)
     }
 
     /// The parent-reduce kernels this context snapshotted from its session, which optimizing with
