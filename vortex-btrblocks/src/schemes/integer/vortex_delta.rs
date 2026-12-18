@@ -23,6 +23,7 @@ use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateScore;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_delta::Delta as VortexDelta;
+use vortex_delta::MAX_STRIPS_PER_BLOCK;
 use vortex_delta::STRIP_SIZE;
 use vortex_delta::delta_compress;
 use vortex_error::VortexResult;
@@ -69,9 +70,15 @@ impl VortexDeltaScheme {
         }
     }
 
-    /// Sets the target number of 1,024-element strips per block (must be `>= 1`).
+    /// Sets the target number of 1,024-element strips per block.
+    ///
+    /// # Panics
+    /// Panics if the count falls outside `1..=MAX_STRIPS_PER_BLOCK`.
     pub const fn with_strips_per_block(mut self, strips_per_block: usize) -> Self {
-        assert!(strips_per_block >= 1, "strips_per_block must be >= 1");
+        assert!(
+            strips_per_block >= 1 && strips_per_block <= MAX_STRIPS_PER_BLOCK,
+            "unsupported Delta strip count"
+        );
         self.strips_per_block = strips_per_block;
         self
     }
@@ -88,7 +95,7 @@ impl VortexDeltaScheme {
     /// Arrays shorter than `self.strips_per_block * STRIP_SIZE` fall back to 1-strip (1,024-row)
     /// blocks to avoid padding overhead.
     fn effective_strips_per_block(&self, len: usize) -> usize {
-        if len >= self.strips_per_block * STRIP_SIZE {
+        if len / STRIP_SIZE >= self.strips_per_block {
             self.strips_per_block
         } else {
             1
@@ -455,6 +462,12 @@ mod tests {
         assert_arrays_eq!(compressed, u32_nullable, &mut ctx);
 
         Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported Delta strip count")]
+    fn reject_oversized_strip_count() {
+        let _ = VORTEX_DELTA_SCHEME.with_strips_per_block(usize::MAX);
     }
 
     #[test]
