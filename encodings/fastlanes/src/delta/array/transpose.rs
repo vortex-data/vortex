@@ -5,6 +5,7 @@
 
 use std::mem::MaybeUninit;
 
+use fastlanes::Delta;
 use fastlanes::FastLanes;
 #[cfg(target_arch = "x86_64")]
 use fastlanes::Transpose;
@@ -88,6 +89,27 @@ impl<T: FastLanes> TransposeKernel<T> {
         self.apply(input, unsafe {
             &mut *output.as_mut_ptr().cast::<[T; FL_CHUNK_SIZE]>()
         });
+    }
+}
+
+impl<T: Delta> TransposeKernel<T> {
+    /// Reconstruct a chunk and untranspose it, fusing both steps when possible.
+    /// Use with the kernel returned by [`Self::untranspose`].
+    #[inline]
+    pub(super) fn apply_with_undelta<const LANES: usize>(
+        self,
+        deltas: &[T; FL_CHUNK_SIZE],
+        bases: &[T; LANES],
+        scratch: &mut [T; FL_CHUNK_SIZE],
+        output: &mut [MaybeUninit<T>; FL_CHUNK_SIZE],
+    ) {
+        #[cfg(target_arch = "aarch64")]
+        if matches!(size_of::<T>(), 4 | 8) && vortex_buffer::simd_level().as_neon().is_some() {
+            // SAFETY: the feature check established NEON support.
+            return unsafe { super::neon::undelta(deltas, bases, output) };
+        }
+        T::undelta(deltas, bases, scratch);
+        self.apply_uninit(scratch, output);
     }
 }
 

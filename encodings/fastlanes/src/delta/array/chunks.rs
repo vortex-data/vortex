@@ -43,8 +43,6 @@ pub(crate) struct DeltaChunks<T, const LANES: usize> {
     deltas: Deltas<T>,
     num_chunks: usize,
     untranspose: TransposeKernel<T>,
-    #[cfg(target_arch = "aarch64")]
-    neon: bool,
     /// Reused buffers for one chunk. A fresh stack buffer per chunk made decoding about 1.7x
     /// slower.
     scratch: RefCell<Box<Scratch<T>>>,
@@ -122,8 +120,6 @@ where
             deltas,
             num_chunks,
             untranspose: TransposeKernel::untranspose(simd_level()),
-            #[cfg(target_arch = "aarch64")]
-            neon: matches!(size_of::<T>(), 4 | 8) && simd_level().as_neon().is_some(),
             scratch: RefCell::new(Box::new(Scratch {
                 transposed: [T::default(); FL_CHUNK_SIZE],
                 logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],
@@ -131,7 +127,7 @@ where
         })
     }
 
-    /// Reconstruct one chunk in logical order. The NEON path transposes in registers.
+    /// Reconstruct one chunk in logical order.
     fn decode_logical(
         &self,
         chunk: usize,
@@ -141,45 +137,30 @@ where
         let base = self.bases[chunk * LANES..]
             .first_chunk::<LANES>()
             .vortex_expect("one base per lane");
-        match &self.deltas {
-            Deltas::Primitive(deltas) => {
-                let deltas = deltas[chunk * FL_CHUNK_SIZE..]
-                    .first_chunk::<FL_CHUNK_SIZE>()
-                    .vortex_expect("deltas hold whole chunks");
-                #[cfg(target_arch = "aarch64")]
-                if self.neon {
-                    // SAFETY: The constructor checked that this CPU supports NEON.
-                    return unsafe { super::neon::undelta(deltas, base, output) };
-                }
-                Delta::undelta::<LANES>(deltas, base, scratch);
-            }
+        let mut unpacked;
+        let deltas = match &self.deltas {
+            Deltas::Primitive(deltas) => deltas[chunk * FL_CHUNK_SIZE..]
+                .first_chunk::<FL_CHUNK_SIZE>()
+                .vortex_expect("deltas hold whole chunks"),
             Deltas::Packed(packed) => {
                 let (block, bit_width) = packed.block(chunk);
                 let patches = packed.patches(chunk);
                 if patches.is_empty() {
                     // SAFETY: PackedChunks validated one chunk at this width.
                     unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, scratch) };
-                } else {
-                    let unpack = |values: &mut [T; FL_CHUNK_SIZE]| {
-                        // SAFETY: PackedChunks validated one chunk at this width.
-                        unsafe { BitPacking::unchecked_unpack(bit_width, block, values) };
-                        for &(index, value) in patches {
-                            values[index] = value;
-                        }
-                    };
-                    #[cfg(target_arch = "aarch64")]
-                    if self.neon {
-                        unpack(scratch);
-                        // SAFETY: The constructor checked that this CPU supports NEON.
-                        return unsafe { super::neon::undelta(scratch, base, output) };
-                    }
-                    let mut unpacked = [T::default(); FL_CHUNK_SIZE];
-                    unpack(&mut unpacked);
-                    Delta::undelta::<LANES>(&unpacked, base, scratch);
+                    return self.untranspose.apply_uninit(scratch, output);
                 }
+                unpacked = [T::default(); FL_CHUNK_SIZE];
+                // SAFETY: PackedChunks validated one chunk at this width.
+                unsafe { BitPacking::unchecked_unpack(bit_width, block, &mut unpacked) };
+                for &(index, value) in patches {
+                    unpacked[index] = value;
+                }
+                &unpacked
             }
-        }
-        self.untranspose.apply_uninit(scratch, output);
+        };
+        self.untranspose
+            .apply_with_undelta(deltas, base, scratch, output);
     }
 
     pub(crate) fn decode_into(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
