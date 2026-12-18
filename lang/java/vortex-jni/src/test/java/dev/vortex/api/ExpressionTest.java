@@ -39,6 +39,14 @@ public final class ExpressionTest {
     }
 
     @Test
+    public void variantPathsRejectInvalidIndexes() {
+        Expression child = Expression.column("variant");
+        assertThrows(
+                IllegalArgumentException.class, () -> Expression.variantGet(child, new String[] {"a"}, new long[0]));
+        assertThrows(RuntimeException.class, () -> Expression.variantGet(child, new String[] {null}, new long[] {-1}));
+    }
+
+    @Test
     public void rowIdxBuildsAndComposes() {
         assertNotNull(Expression.rowIdx());
         // Mirrors `gt(row_idx(), lit(...))` on the Rust side: the row-index expression
