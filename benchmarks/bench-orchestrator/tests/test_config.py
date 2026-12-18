@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 import pytest
+from bench_orchestrator import config
 from bench_orchestrator.config import (
     BENCHMARKS_WITHOUT_SCAN_V2,
     Benchmark,
@@ -235,11 +236,13 @@ def test_v2_scan_is_the_default_where_the_suite_supports_it(benchmark: Benchmark
     assert file_v2.is_supported(benchmark) is (expected is ScanEngine.V2)
 
 
-def test_validate_targets_rejects_v2_on_list_layouts() -> None:
+def test_validate_targets_rejects_v2_where_a_suite_cannot_run_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "BENCHMARKS_WITHOUT_SCAN_V2", frozenset({Benchmark.TPCH_NESTED}))
+
     errors = validate_targets(
         [BenchmarkTarget(Engine.DUCKDB, Format.VORTEX, Integration.FILE, ScanEngine.V2)],
         {},
         benchmark=Benchmark.TPCH_NESTED,
     )
 
-    assert errors == ["Benchmark tpch-nested cannot run the v2 scan yet (list layout): duckdb:vortex [file, v2]"]
+    assert errors == ["Benchmark tpch-nested cannot run the v2 scan yet: duckdb:vortex [file, v2]"]

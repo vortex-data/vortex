@@ -13,6 +13,7 @@ use vortex_error::VortexResult;
 use vortex_io::request::IoConsumer;
 use vortex_io::request::IoRequestId;
 use vortex_mask::Mask;
+use vortex_utils::parallelism::get_available_parallelism;
 
 use super::PreparedScan;
 use super::SegmentLocation;
@@ -112,6 +113,40 @@ impl Iterator for ScanChunks {
     }
 }
 
+/// The rows of a chunk of `scan`, given the rows zone pruning kept.
+///
+/// A scan is cut for throughput: chunks large enough that their fixed costs do not show. An
+/// engine gives the scans of a file's parts a core each, and pruning that drops a share of a
+/// scan's rows leaves about that share of the cores without rows of their own. So the rows it
+/// keeps are cut finer, down to the scan's finest chunk, until there is a chunk for each of
+/// those cores. A scan that pruning drops nothing of is cut as if it had no filter.
+fn chunk_rows(scan: &PreparedScan, kept: Option<&Mask>) -> usize {
+    let Some(kept) = kept else {
+        return scan.chunk_rows;
+    };
+    let cores = get_available_parallelism().unwrap_or(1);
+    let chunks = scan.fine_chunk_rows..=scan.chunk_rows;
+    pruned_chunk_rows(chunks, kept.len(), kept.true_count(), cores)
+}
+
+/// The rows of a chunk between the finest and the usual one, `chunks`, for a scan of `rows`
+/// rows of which pruning kept `kept`, on `cores` cores.
+pub(crate) fn pruned_chunk_rows(
+    chunks: RangeInclusive<usize>,
+    rows: usize,
+    kept: usize,
+    cores: usize,
+) -> usize {
+    let (fine, usual) = (*chunks.start(), *chunks.end());
+    if kept >= rows || fine >= usual {
+        return usual;
+    }
+    let idle = (cores * (rows - kept)).div_ceil(rows).max(1);
+    // The largest power of two that cuts the kept rows into a chunk or more for each.
+    let even = 1 << (kept / idle).max(1).ilog2();
+    even.clamp(fine, usual)
+}
+
 /// Emits one planner per chunk of a scan's rows, in row order, each spawned as independent so
 /// the driver may run it beside the others. A chunk none of whose rows is selected and kept is
 /// never planned.
@@ -140,7 +175,7 @@ impl ChunkPlanner {
         selection: Selection,
         kept: Option<Mask>,
     ) -> Self {
-        let chunks = scan_chunks(rows.clone(), scan.chunk_rows);
+        let chunks = scan_chunks(rows.clone(), chunk_rows(&scan, kept.as_ref()));
         let dynamic_versions = scan
             .filter
             .as_ref()
