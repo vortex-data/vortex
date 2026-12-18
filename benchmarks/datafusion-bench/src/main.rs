@@ -145,17 +145,6 @@ async fn main() -> anyhow::Result<()> {
     let scan_v2 = !args.scan_v1;
     let scan_api = args.scan_api;
 
-    if opts.get_as::<bool>("run-end-labels").unwrap_or(false) {
-        anyhow::ensure!(
-            !scan_api
-                && args
-                    .formats
-                    .iter()
-                    .all(|format| matches!(format, Format::OnDiskVortex | Format::VortexCompact)),
-            "run-end-labels requires Vortex through the file integration; the Scan API infers a different Arrow schema"
-        );
-    }
-
     set_join_set_tracer(get_static_tracer())?;
     setup_logging_and_tracing(args.verbose, args.tracing)?;
 
@@ -172,6 +161,19 @@ async fn main() -> anyhow::Result<()> {
             println!("{query_idx}");
         }
         return Ok(());
+    }
+
+    if matches!(args.benchmark, BenchmarkArg::PolarSignals)
+        && filtered_queries.iter().any(|(idx, _)| *idx == 13)
+    {
+        anyhow::ensure!(
+            !scan_api
+                && args
+                    .formats
+                    .iter()
+                    .all(|format| matches!(format, Format::OnDiskVortex | Format::VortexCompact)),
+            "PolarSignals Q13 requires Vortex through the file integration; exclude Q13 for other targets"
+        );
     }
 
     require_prepared_data(&*benchmark, &args.formats)?;
