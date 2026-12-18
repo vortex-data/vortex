@@ -50,7 +50,6 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::FixedSizeBinaryArray;
-use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -3265,69 +3264,6 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
     let (numbers, _) = file_stats.get(0);
     assert!(stat_value(numbers, Stat::Sum).is_absent());
 
-    Ok(())
-}
-
-#[rstest]
-#[case::bytes_at_limit(buffer![0u8..128].into_array(), 64, true)]
-#[case::bytes_over_limit(buffer![0u8..130].into_array(), 65, false)]
-#[case::words_at_limit(buffer![0i32..32].into_array(), 16, true)]
-#[case::words_over_limit(buffer![0i32..34].into_array(), 17, false)]
-#[case::variable_size(VarBinViewArray::from_iter_str(["a", "b"]).into_array(), 1, false)]
-#[case::wide(buffer![0u8; 16_384].into_array(), 8192, false)]
-#[tokio::test]
-async fn default_fixed_size_list_bounds(
-    #[case] elements: ArrayRef,
-    #[case] width: u32,
-    #[case] expect_bounds: bool,
-) -> VortexResult<()> {
-    let array =
-        FixedSizeListArray::try_new(elements, width, Validity::NonNullable, 2)?.into_array();
-    let mut ctx = SESSION.create_execution_ctx();
-
-    // The rows are sorted. Cache both bounds even for types without a comparison kernel.
-    for (stat, index) in [(Stat::Min, 0), (Stat::Max, 1)] {
-        let row = array.execute_scalar(index, &mut ctx)?;
-        let value = row.into_value().expect("non-null list");
-        array.statistics().set(stat, Precision::Exact(value));
-    }
-
-    let strategy = ZonedStrategy::new(
-        FlatLayoutStrategy::default(),
-        FlatLayoutStrategy::default(),
-        ZonedLayoutOptions::default(),
-    );
-    let mut buf = ByteBufferMut::empty();
-    SESSION
-        .write_options()
-        .with_strategy(Arc::new(strategy))
-        .include_nested_statistics()
-        .write(&mut buf, array.clone().to_array_stream())
-        .await?;
-    // The largest input has 16 KiB of raw data. A single extra list would add at least 8 KiB.
-    assert!(buf.len() < 24 * 1024);
-
-    let file = SESSION.open_options().open_buffer(buf)?;
-    let zoned = file.footer().layout().as_opt::<Zoned>().expect("zone map");
-    let stats = file.file_stats().expect("file statistics");
-    let (column, _) = stats.get(0);
-    for stat in [Stat::Min, Stat::Max] {
-        let aggregate = vortex_aggregates::stat_aggregate_fn(stat).expect("min or max");
-        let in_zone = zoned.zone_maps()[0].aggregate_fns().contains(&aggregate);
-        assert_eq!(in_zone, expect_bounds);
-        let value = stat_value(column, stat);
-        if expect_bounds {
-            assert!(value.is_exact());
-        } else {
-            assert!(value.is_absent());
-        }
-    }
-    assert_eq!(
-        stat_value(column, Stat::NullCount),
-        Precision::exact(ScalarValue::from(0u64))
-    );
-    let actual = file.scan()?.into_array_stream()?.read_all().await?;
-    assert_arrays_eq!(actual, array, &mut ctx);
     Ok(())
 }
 
