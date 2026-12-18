@@ -429,6 +429,10 @@ unwrap_in_result = "deny"
 unwrap_used = "deny"
 use_debug = "deny"
 
+[patch.crates-io]
+# `pivco::FormatVersion` is not released yet. Remove once a release includes it.
+pivco = { git = "https://github.com/spiraldb/pivco", branch = "ji/stoic-johnson-fn3knx" }
+
 [profile.release]
 codegen-units = 1
 # Our general performance should not be dependent on LTO since crates that use

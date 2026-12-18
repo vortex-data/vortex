@@ -127,8 +127,8 @@ impl ArrayPlugin for Pivco {
             Validity::from(dtype.nullability())
         };
 
-        // `Pivco::try_new` validates the geometry against `len` and, for host buffers, every
-        // block offset.
+        // `PivcoData` rejects a tree newer than `PIVCO_FORMAT_VERSION`. `Pivco::try_new`
+        // validates the geometry against `len` and, for host buffers, every block offset.
         let data = PivcoData::try_new_with_tree_bytes(
             block_size,
             offset,
