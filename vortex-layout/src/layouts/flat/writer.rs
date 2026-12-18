@@ -26,6 +26,7 @@ use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
+use crate::layouts::file_stats::omit_list_bounds;
 use crate::layouts::flat::FlatLayout;
 use crate::layouts::flat::flat_layout_inline_array_node;
 use crate::segments::SegmentSinkRef;
@@ -139,6 +140,10 @@ impl LayoutStrategy for FlatLayoutStrategy {
                         *n,
                     )
                 });
+            }
+            dtype if omit_list_bounds(dtype) => {
+                chunk.statistics().clear(Stat::Min);
+                chunk.statistics().clear(Stat::Max);
             }
             _ => {}
         }

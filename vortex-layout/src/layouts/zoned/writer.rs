@@ -10,12 +10,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use itertools::Itertools;
-use vortex_aggregates::bounded_max::BoundedMax;
-use vortex_aggregates::bounded_max::BoundedMaxOptions;
-use vortex_aggregates::bounded_min::BoundedMin;
-use vortex_aggregates::bounded_min::BoundedMinOptions;
-use vortex_aggregates::max::Max;
-use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::variant_keys::VariantKeys;
@@ -24,7 +18,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::dtype::DType;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -38,11 +31,11 @@ use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::VTable;
+use crate::layouts::file_stats::default_bounds;
 use crate::layouts::zoned::AggregateStatsAccumulator;
 use crate::layouts::zoned::LegacyStats;
 use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::legacy_stats::LegacyStatsStrategy;
-use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
 use crate::layouts::zoned::schema::zone_map_state_dtype;
 use crate::layouts::zoned::zoned_v1_id;
 use crate::layouts::zoned::zoned_v2_id;
@@ -65,8 +58,9 @@ type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
 pub enum ZoneMapAggregates {
     /// The default pruning aggregates that have a state for the dtype of the column: a null
     /// count, a NaN count for floating point columns, and a min and max where supported.
-    /// The writer omits min and max for fixed-size lists and truncates them for `Utf8` and
-    /// `Binary` columns. Variant fields at any depth can also track their
+    /// The writer truncates `Utf8` and `Binary` bounds to 64 bytes. It omits fixed-size list
+    /// bounds if the type has an unknown size or exceeds 64 bytes.
+    /// Variant fields at any depth can also track their
     /// object keys when the write edition permits it. Containers with Variant storage
     /// support only their own null count.
     ///
@@ -509,19 +503,8 @@ impl LayoutStrategy for ZonedStrategy {
 }
 
 fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
-    let (max, min) = match dtype {
-        DType::FixedSizeList(..) => return Arc::from([NullCount.bind(EmptyOptions)]),
-        DType::Utf8(_) | DType::Binary(_) => {
-            let max_bytes = default_bounded_stat_max_bytes();
-            (
-                BoundedMax.bind(BoundedMaxOptions { max_bytes }),
-                BoundedMin.bind(BoundedMinOptions { max_bytes }),
-            )
-        }
-        _ => (
-            Max.bind(NumericalAggregateOpts::skip_nans()),
-            Min.bind(NumericalAggregateOpts::skip_nans()),
-        ),
+    let Some([max, min]) = default_bounds(dtype) else {
+        return Arc::from([NullCount.bind(EmptyOptions)]);
     };
 
     // Zone maps store statistics that can rule out matches.
@@ -592,6 +575,7 @@ mod tests {
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::ZonedMetadata;
     use crate::layouts::zoned::schema::aggregate_state_dtype;
+    use crate::layouts::zoned::schema::default_bounded_stat_max_bytes;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;

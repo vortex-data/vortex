@@ -472,32 +472,39 @@ fn supports_file_stats(dtype: &DType) -> bool {
     !contains_variant(dtype)
 }
 
-fn is_varlen_dtype(dtype: &DType) -> bool {
-    matches!(dtype, DType::Utf8(_) | DType::Binary(_))
+/// A shorter prefix would have a different list type. Keep bounds only when a whole
+/// value has a known size within the byte limit.
+pub(super) fn omit_list_bounds(dtype: &DType) -> bool {
+    dtype.is_fixed_size_list()
+        && dtype
+            .element_size()
+            .is_none_or(|size| size > default_bounded_stat_max_bytes().get())
+}
+
+/// The default maximum and minimum for file statistics and zone maps.
+pub(super) fn default_bounds(dtype: &DType) -> Option<[AggregateFnRef; 2]> {
+    match dtype {
+        DType::Utf8(_) | DType::Binary(_) => {
+            let max_bytes = default_bounded_stat_max_bytes();
+            Some([
+                BoundedMax.bind(BoundedMaxOptions { max_bytes }),
+                BoundedMin.bind(BoundedMinOptions { max_bytes }),
+            ])
+        }
+        _ if omit_list_bounds(dtype) => None,
+        _ => Some([
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+        ]),
+    }
 }
 
 fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
-    // Each exact bound would store a scalar for every element of the list.
-    if dtype.is_fixed_size_list() {
+    let Some([max, min]) = default_bounds(dtype) else {
         return vec![
             NullCount.bind(EmptyOptions),
             UncompressedSizeInBytes.bind(EmptyOptions),
         ];
-    }
-
-    let (max, min) = if is_varlen_dtype(dtype) {
-        // These read back as inexact even when nothing was truncated, until a V2 of the bounded
-        // aggregates records that in its partial state.
-        let max_bytes = default_bounded_stat_max_bytes();
-        (
-            BoundedMax.bind(BoundedMaxOptions { max_bytes }),
-            BoundedMin.bind(BoundedMinOptions { max_bytes }),
-        )
-    } else {
-        (
-            Max.bind(NumericalAggregateOpts::skip_nans()),
-            Min.bind(NumericalAggregateOpts::skip_nans()),
-        )
     };
 
     // `Sum` is left out until the footer records the overflow-aware `SumV2`.

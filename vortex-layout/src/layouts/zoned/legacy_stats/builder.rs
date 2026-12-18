@@ -35,6 +35,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 
+use crate::layouts::file_stats::omit_list_bounds;
 use crate::layouts::variant::contains_variant;
 use crate::layouts::zoned::MAX_IS_TRUNCATED;
 use crate::layouts::zoned::MIN_IS_TRUNCATED;
@@ -55,7 +56,7 @@ pub(crate) struct LegacyStatsAccumulator {
 
 impl LegacyStatsAccumulator {
     pub(crate) fn new(dtype: &DType) -> Self {
-        let stats = if dtype.is_fixed_size_list() || contains_variant(dtype) {
+        let stats = if omit_list_bounds(dtype) || contains_variant(dtype) {
             &[Stat::NullCount][..]
         } else {
             LEGACY_ZONE_STATS

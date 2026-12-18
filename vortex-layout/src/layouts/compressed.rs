@@ -21,6 +21,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::file_stats::omit_list_bounds;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -92,7 +93,8 @@ impl CompressingStrategy {
     }
 
     /// Override the set of statistics computed on each chunk before compression.
-    /// By default, the writer skips min and max for fixed-size lists.
+    /// The default skips min and max for fixed-size lists that exceed the file statistics
+    /// limit or have an unknown size.
     pub fn with_stats(mut self, stats: &[Stat]) -> Self {
         self.stats = Some(stats.into());
         self
@@ -112,7 +114,7 @@ impl LayoutStrategy for CompressingStrategy {
         let dtype = stream.dtype().clone();
         let compressor = Arc::clone(&self.compressor);
         let stats = self.stats.clone().unwrap_or_else(|| {
-            let skip_bounds = dtype.is_fixed_size_list();
+            let skip_bounds = omit_list_bounds(&dtype);
             Stat::all()
                 .filter(|stat| !skip_bounds || !matches!(stat, Stat::Min | Stat::Max))
                 .collect()
