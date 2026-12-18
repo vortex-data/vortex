@@ -13,7 +13,6 @@ use std::slice::from_raw_parts;
 use fearless_simd::Simd;
 use fearless_simd::prelude::*;
 use fearless_simd::u8x16;
-#[cfg(target_arch = "x86_64")]
 use fearless_simd::u8x32;
 use fearless_simd::u8x64;
 use fearless_simd::u16x32;
@@ -109,25 +108,20 @@ fn take_u8<S: Simd>(simd: S, table: &[u8; 32], indices: &[u8]) -> BitBuffer {
 /// runs with the target features of `S`.
 #[simd]
 fn take_u8_words<S: Simd>(simd: S, table: &[u8; 32], chunks: &[[u8; 64]], words: &mut [u64]) {
-    // VBMI can select all 64 bytes with a single permutation. Shifting a u8 index
-    // right by three limits the lookup to the low 32 bytes of the register.
-    #[cfg(target_arch = "x86_64")]
-    if simd.level().as_avx512().is_some() {
-        let half = u8x32::from_slice(simd, table);
-        let wide = simd.combine_u8x32(half, half);
-        for (word, chunk) in words.iter_mut().zip(chunks) {
-            let indices = u8x64::from_slice(simd, chunk);
-            let bytes = wide.swizzle_dyn(indices >> 3);
-            *word = select_bits(simd, bytes, indices);
-        }
-        return;
-    }
-
+    let half = u8x32::from_slice(simd, table);
+    let wide = simd.combine_u8x32(half, half);
     let (low, high) = block_tables(simd, table);
 
     for (word, chunk) in words.iter_mut().zip(chunks) {
         let indices = u8x64::from_slice(simd, chunk);
-        let bytes = lookup_32(simd, low, high, indices >> 3);
+        // A native 64-byte shuffle can address the entire table in one permutation.
+        // Shifting a byte index by three bounds the lookup to its first 32 bytes.
+        let byte_indices = indices >> 3;
+        let bytes = if S::u8s::LEN == 64 {
+            wide.swizzle_dyn(byte_indices)
+        } else {
+            lookup_32(simd, low, high, byte_indices)
+        };
         *word = select_bits(simd, bytes, indices);
     }
 }
