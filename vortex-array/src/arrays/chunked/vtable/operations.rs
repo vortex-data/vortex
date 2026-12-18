@@ -46,11 +46,14 @@ mod tests {
     use rstest::rstest;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::ChunkedArray;
+    use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
@@ -143,6 +146,25 @@ mod tests {
             );
         }
         assert_arrays_eq!(array, PrimitiveArray::from_iter([1u64, 2, 3, 4]), &mut ctx);
+    }
+
+    #[test]
+    fn chunks_validity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::U64, Nullability::Nullable);
+        let const1 = ConstantArray::new(Scalar::primitive(1u64, Nullability::Nullable), 2);
+        let const2 = ConstantArray::new(Scalar::null(dtype.clone()), 2);
+        let prim = PrimitiveArray::from_option_iter([None, Some(2u64)]);
+        let chunks = vec![const1.into_array(), const2.into_array(), prim.into_array()];
+        let array = ChunkedArray::try_new(chunks, dtype)?;
+        let expected = [true, true, false, false, false, true];
+        let array = array.into_array();
+        let mask = array.validity()?.execute_mask(array.len(), &mut ctx)?;
+        assert_eq!(mask, Mask::from_iter(expected));
+        for (row, valid) in expected.into_iter().enumerate() {
+            assert_eq!(array.is_valid(row, &mut ctx)?, valid);
+        }
+        Ok(())
     }
 
     #[test]

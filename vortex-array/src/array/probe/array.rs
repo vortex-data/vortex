@@ -14,10 +14,8 @@ use crate::array::VTable;
 use crate::array::probe::RepeatedArrayProbe;
 use crate::array::probe::RepeatedState;
 use crate::array::probe::repeated::child_probe;
-use crate::array::probe::repeated::is_valid_scalar;
 use crate::arrays::Primitive;
 use crate::scalar::Scalar;
-use crate::validity::Validity;
 use crate::vtable::OperationsVTable;
 
 /// A borrowed row accessor.
@@ -107,11 +105,7 @@ fn is_valid_once(array: &ArrayRef, index: usize, ctx: &mut ExecutionCtx) -> Vort
     if !array.dtype().is_nullable() {
         return Ok(true);
     }
-    match array.validity()? {
-        Validity::NonNullable | Validity::AllValid => Ok(true),
-        Validity::AllInvalid => Ok(false),
-        Validity::Array(validity) => is_valid_scalar(validity.execute_scalar(index, ctx)?, index),
-    }
+    array.dyn_array().probe_is_valid(array, index, ctx)
 }
 
 /// Pass an encoding's result through, checking its dtype in debug builds.
