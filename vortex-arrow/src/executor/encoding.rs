@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Export through the encoding exporters of an [`ArrowSession`](crate::ArrowSession).
+//! Export through the encoding exporters of an [`ArrowSession`].
 
 use arrow_array::Array as _;
 use arrow_schema::DataType;
