@@ -45,7 +45,7 @@ void check_like(std::string_view pattern,
                 bool case_insensitive,
                 std::array<bool, NAMES.size()> expected) {
     vx_session *session = vx_session_new();
-    const vx_array *array = names_array(session);
+    const vx_array *array = names(session);
     vx_expression *root = vx_expression_root();
 
     vx_error *error = nullptr;
