@@ -104,7 +104,7 @@ fn bytes(value: &Scalar) -> (Vec<u8>, Vec<u8>) {
                     let decimal = VariantDecimal4::try_new(unscaled, scale);
                     builder.append_value(decimal.ok().vortex_expect(fits));
                 }
-                ..=18 => {
+                10..=18 => {
                     let unscaled = unscaled.cast::<i64>().vortex_expect(fits);
                     let decimal = VariantDecimal8::try_new(unscaled, scale);
                     builder.append_value(decimal.ok().vortex_expect(fits));

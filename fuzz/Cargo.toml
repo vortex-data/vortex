@@ -178,4 +178,3 @@ name = "wire_safety"
 path = "fuzz_targets/wire_safety.rs"
 test = false
 required-features = ["native"]
-

@@ -228,7 +228,7 @@ fn random_variant(u: &mut Unstructured, depth: usize) -> Result<Scalar> {
     let fields = StructFields::new(FieldNames::from(names), dtypes);
     let dtype = DType::Struct(fields, nn);
     let value = ScalarValue::Tuple(values);
-    return Ok(Scalar::try_new(dtype, Some(value)).vortex_expect("scalar"));
+    Ok(Scalar::try_new(dtype, Some(value)).vortex_expect("scalar"))
 }
 
 /// Generates an arbitrary [`PValue`] for the given [`PType`].
