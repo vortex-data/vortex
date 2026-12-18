@@ -22,6 +22,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
 use crate::Delta;
+use crate::MAX_STRIPS_PER_BLOCK;
 
 pub mod compress;
 pub mod decompress;
@@ -79,6 +80,10 @@ impl DeltaData {
         vortex_ensure!(
             block_size > 0 && block_size.is_multiple_of(STRIP_SIZE),
             "DeltaData block_size ({block_size}) must be a positive multiple of {STRIP_SIZE}"
+        );
+        vortex_ensure!(
+            block_size <= MAX_STRIPS_PER_BLOCK * STRIP_SIZE,
+            "Delta block_size ({block_size}) exceeds {MAX_STRIPS_PER_BLOCK} strips"
         );
         vortex_ensure!(
             offset < block_size,

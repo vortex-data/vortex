@@ -16,11 +16,12 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
+use crate::MAX_STRIPS_PER_BLOCK;
 use crate::STRIP_SIZE;
 use crate::array::fill_forward_nulls;
 
 /// Encode non-nullable `bases` and `deltas` for `array` with the given `order` (`1` or `2`) and
-/// `strips_per_block` (`>= 1`, where each strip is 1,024 elements).
+/// `strips_per_block` (`1..=MAX_STRIPS_PER_BLOCK`, where each strip is 1,024 elements).
 ///
 /// The caller retains the source array's validity.
 pub fn delta_compress(
@@ -34,8 +35,8 @@ pub fn delta_compress(
         "delta_compress order must be 1 or 2, got {order}"
     );
     vortex_ensure!(
-        strips_per_block >= 1,
-        "delta_compress strips_per_block must be >= 1, got {strips_per_block}"
+        (1..=MAX_STRIPS_PER_BLOCK).contains(&strips_per_block),
+        "strips_per_block must be in 1..={MAX_STRIPS_PER_BLOCK}, got {strips_per_block}"
     );
     let original_ptype = array.ptype();
     vortex_ensure!(

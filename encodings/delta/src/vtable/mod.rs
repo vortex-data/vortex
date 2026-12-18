@@ -79,7 +79,7 @@ pub struct DeltaMetadata {
     /// Number of lanes per block (`T::LANES`: 16 for 64b, 32 for 32b, 64 for 16b, 128 for 8b).
     #[prost(uint32, tag = "5")]
     pub lanes: u32,
-    /// Elements per lane per block; `lanes * strip_len` must be a positive multiple of 1,024.
+    /// Elements per lane per block; `lanes * strip_len` must be between 1 and 64 strips of 1,024 rows.
     #[prost(uint32, tag = "6")]
     pub strip_len: u32,
 }
@@ -205,7 +205,7 @@ impl Delta {
     }
 
     /// Compress a [`PrimitiveArray`] using `vortex.delta` with the given `order` (`1` or `2`) and
-    /// `strips_per_block` (`>= 1`).
+    /// `strips_per_block` (`1..=64`).
     pub fn try_from_primitive_array(
         array: &PrimitiveArray,
         order: u32,
