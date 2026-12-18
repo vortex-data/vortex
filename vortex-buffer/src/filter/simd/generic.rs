@@ -30,27 +30,21 @@ struct ShuffleTable<const ROWS: usize>([[u8; 16]; ROWS]);
 
 static IDX_LUT_8: ShuffleTable<256> = ShuffleTable(compress_lut::<256, 16>(8, 1));
 static IDX_LUT_16: ShuffleTable<256> = ShuffleTable(compress_lut::<256, 16>(8, 2));
-
-#[cfg(target_arch = "aarch64")]
 static IDX_LUT_32: ShuffleTable<16> = ShuffleTable(compress_lut::<16, 16>(4, 4));
-#[cfg(target_arch = "aarch64")]
 static IDX_LUT_64: ShuffleTable<4> = ShuffleTable(compress_lut::<4, 16>(2, 8));
 
-/// Compact one mask word of `ELEM`-byte elements, `LANES` elements per shuffle.
+/// Compact one mask word of `ELEM`-byte elements.
 ///
 /// # Safety
 ///
-/// The pointer contract of [`compress`](super::compress) /
-/// [`compress_in_place`](super::compress_in_place) must hold.
+/// The pointer and element size requirements of [`compress`] must hold.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "deliberate submask narrowing"
 )]
-#[allow(clippy::too_many_arguments)]
 #[simd]
-unsafe fn compress_word<S: Simd, const IN_PLACE: bool, const ELEM: usize, const LANES: usize>(
+unsafe fn compress_word<S: Simd, const ELEM: usize, const IN_PLACE: bool>(
     simd: S,
-    idx_lut: &[[u8; 16]],
     src: *const u8,
     dst: *mut u8,
     word: u64,
@@ -67,9 +61,21 @@ unsafe fn compress_word<S: Simd, const IN_PLACE: bool, const ELEM: usize, const 
         return write_pos + word_len;
     }
 
+    // A shuffle handles at most eight mask bits and at most 16 bytes of data.
+    let (lanes, idx_lut): (usize, &[[u8; 16]]) = const {
+        match ELEM {
+            1 => (8, &IDX_LUT_8.0),
+            2 => (8, &IDX_LUT_16.0),
+            4 => (4, &IDX_LUT_32.0),
+            8 => (2, &IDX_LUT_64.0),
+            _ => unreachable!(),
+        }
+    };
+
     // NEON counts all eight mask bytes in one instruction. On x86 the per-shuffle
     // scalar popcount is faster and keeps the write position in a general register.
-    let mut counts = if cfg!(target_arch = "aarch64") && LANES == 8 {
+    let batch_counts = cfg!(target_arch = "aarch64") && lanes == 8;
+    let mut counts = if batch_counts {
         let masks: u8x16<S> = u64x2::simd_from(simd, [word, 0]).bitcast();
         let counts: u64x2<S> = masks.count_ones().bitcast();
         counts.to_array()[0]
@@ -82,12 +88,12 @@ unsafe fn compress_word<S: Simd, const IN_PLACE: bool, const ELEM: usize, const 
     let mut sub = 0;
     while sub + 8 <= word_len {
         // Consume a mask byte at a time, even when it drives two or four shuffles.
-        for _ in 0..8 / LANES {
-            let m = ((word >> sub) & low_bits_mask(LANES)) as usize;
-            // SAFETY: the chunk holds `LANES` in-bounds source elements.
+        for _ in 0..8 / lanes {
+            let m = ((word >> sub) & low_bits_mask(lanes)) as usize;
+            // SAFETY: the chunk holds `lanes` in-bounds source elements.
             let chunk_ptr = unsafe { src.add((word_start + sub) * ELEM) };
             // Materializing the bytes ends the source read before an overlapping in-place store.
-            let bytes: [u8; 16] = if ELEM * LANES == 16 {
+            let bytes: [u8; 16] = if ELEM * lanes == 16 {
                 // SAFETY: see above; the chunk is exactly 16 bytes.
                 unsafe { chunk_ptr.cast::<[u8; 16]>().read_unaligned() }
             } else {
@@ -103,20 +109,20 @@ unsafe fn compress_word<S: Simd, const IN_PLACE: bool, const ELEM: usize, const 
             // SAFETY: out-of-place output has vector slack. In-place, the store ends within the
             // source chunk already loaded, and later stores overwrite trailing garbage.
             unsafe {
-                ptr::copy_nonoverlapping(packed.as_ptr(), dst.add(write_pos * ELEM), ELEM * LANES)
+                ptr::copy_nonoverlapping(packed.as_ptr(), dst.add(write_pos * ELEM), ELEM * lanes)
             };
-            write_pos += if LANES < 8 {
+            write_pos += if lanes < 8 {
                 // Two- and four-lane submasks fit in a nibble.
                 const POPCOUNT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
                 usize::from(POPCOUNT[m])
-            } else if cfg!(target_arch = "aarch64") {
+            } else if batch_counts {
                 let count = counts & 0xff;
                 counts >>= 8;
                 count as usize
             } else {
                 m.count_ones() as usize
             };
-            sub += LANES;
+            sub += lanes;
         }
     }
 
@@ -130,37 +136,27 @@ unsafe fn compress_word<S: Simd, const IN_PLACE: bool, const ELEM: usize, const 
     write_pos
 }
 
-/// Generate a mask-walking entry point for one element width.
-macro_rules! generic_compress_kernel {
-    ($walk_fn:ident,elem_size: $elem_size:literal,lanes: $lanes:literal,idx_lut: $idx_lut:ident) => {
-        /// # Safety
-        ///
-        /// The pointer contract of [`compress`](super::compress) /
-        /// [`compress_in_place`](super::compress_in_place) must hold.
-        pub(super) unsafe fn $walk_fn<const IN_PLACE: bool>(
-            src: *const u8,
-            dst: *mut u8,
-            bits: MaskBits<'_>,
-        ) -> usize {
-            dispatch!(Level::new(), simd => {
-                let mut write_pos = 0;
-                for_each_mask_word(bits, |word, word_start, word_len| {
-                    // SAFETY: forwarded from the caller contract.
-                    write_pos = unsafe {
-                        compress_word::<_, IN_PLACE, $elem_size, $lanes>(
-                            simd, &$idx_lut.0, src, dst, word, word_start, word_len, write_pos,
-                        )
-                    };
-                });
-                write_pos
-            })
-        }
-    };
+/// Compact selected `ELEM`-byte values with a byte shuffle.
+///
+/// # Safety
+///
+/// `ELEM` must match the input element size. The pointer contract of
+/// [`compress`](super::compress) or [`compress_in_place`](super::compress_in_place) must hold.
+pub(super) unsafe fn compress<const ELEM: usize, const IN_PLACE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    bits: MaskBits<'_>,
+) -> usize {
+    dispatch!(Level::new(), simd => {
+        let mut write_pos = 0;
+        for_each_mask_word(bits, |word, word_start, word_len| {
+            // SAFETY: The mask walk partitions the input into in-bounds words.
+            write_pos = unsafe {
+                compress_word::<_, ELEM, IN_PLACE>(
+                    simd, src, dst, word, word_start, word_len, write_pos,
+                )
+            };
+        });
+        write_pos
+    })
 }
-
-generic_compress_kernel!(compress_generic_8, elem_size: 1, lanes: 8, idx_lut: IDX_LUT_8);
-generic_compress_kernel!(compress_generic_16, elem_size: 2, lanes: 8, idx_lut: IDX_LUT_16);
-#[cfg(target_arch = "aarch64")]
-generic_compress_kernel!(compress_generic_32, elem_size: 4, lanes: 4, idx_lut: IDX_LUT_32);
-#[cfg(target_arch = "aarch64")]
-generic_compress_kernel!(compress_generic_64, elem_size: 8, lanes: 2, idx_lut: IDX_LUT_64);
