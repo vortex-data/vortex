@@ -63,9 +63,10 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// Returns exact extrema, or `None` only when no values remain after skipping nulls and any
 /// excluded NaNs.
 ///
-/// By default, the reduction skips NaNs and caches [`Stat::Min`] and [`Stat::Max`]. With
-/// `skip_nans = false`, any NaN makes both extrema NaN, including for extensions with float
-/// storage. An exact [`Stat::NaNCount`] avoids scanning for NaNs.
+/// By default, the reduction skips NaNs and caches [`Stat::Min`] and [`Stat::Max`]. When
+/// [`skip_nans`](NumericalAggregateOpts#structfield.skip_nans) is `false`, any NaN makes both
+/// extrema NaN, including for extensions with float storage. An exact [`Stat::NaNCount`] avoids
+/// scanning for NaNs.
 ///
 /// The result uses the non-nullable input dtype when possible. Fixed-size binary values compare
 /// lexicographically by unsigned byte.
