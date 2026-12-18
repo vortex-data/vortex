@@ -9,7 +9,7 @@ use vortex_mask::MaskValues;
 use crate::arrays::bool::compute::filter::filter_bitbuffer_by_mask;
 
 /// Filter a [`BitBuffer`] by [`MaskValues`], returning a new [`BitBuffer`].
-pub(super) fn filter_bit_buffer(bb: &BitBuffer, mask: &MaskValues) -> BitBuffer {
+pub(crate) fn filter_bit_buffer(bb: &BitBuffer, mask: &MaskValues) -> BitBuffer {
     assert_eq!(
         mask.len(),
         bb.len(),

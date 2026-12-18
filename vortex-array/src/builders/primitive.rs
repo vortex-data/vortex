@@ -175,6 +175,23 @@ impl<T: NativePType> PrimitiveBuilder<T> {
         self.nulls.append_validity_mask(validity);
     }
 
+    /// Append values that `f` writes to the end of the builder's values, and the validity of
+    /// those values that it returns.
+    pub(crate) fn append_with(
+        &mut self,
+        f: impl FnOnce(&mut BufferMut<T>) -> VortexResult<Mask>,
+    ) -> VortexResult<()> {
+        let before = self.values.len();
+        let validity = f(&mut self.values)?;
+        vortex_ensure_eq!(
+            validity.len(),
+            self.values.len() - before,
+            "appended validity covers the appended values"
+        );
+        self.nulls.append_validity_mask(&validity);
+        Ok(())
+    }
+
     pub(crate) fn append_primitive_array(
         &mut self,
         array: ArrayView<'_, Primitive>,

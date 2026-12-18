@@ -46,7 +46,7 @@ use crate::arrays::variant::VariantArraySlotsExt;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
-mod bitbuffer;
+pub(crate) mod bitbuffer;
 mod bool;
 pub(crate) mod buffer;
 mod fixed_size_list;

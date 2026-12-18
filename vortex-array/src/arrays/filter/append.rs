@@ -15,9 +15,13 @@ use crate::arrays::Primitive;
 use crate::arrays::VarBinView;
 use crate::arrays::filter::FilterArraySlotsExt;
 use crate::arrays::varbinview::VarBinViewArrayExt;
+use crate::block::FilterSink;
+use crate::block::FusedChain;
 use crate::builders::ArrayBuilder;
 use crate::builders::PrimitiveBuilder;
 use crate::builders::VarBinViewBuilder;
+use crate::dtype::DType;
+use crate::dtype::NativePType;
 use crate::match_each_native_ptype;
 use crate::matcher::Matcher;
 
@@ -74,20 +78,13 @@ pub(super) fn append_filter_to_builder(
     }
 
     // Execute the filter, not just its child, so encoded children such as RunEnd
-    // can still apply their own filter kernels before decoding.
-    if array.dtype().is_primitive() {
-        let result = array
-            .array()
-            .clone()
-            .execute_until::<FilteredPrimitive>(ctx)?;
-        let Some((values, selection)) = result.as_opt::<FilteredPrimitive>() else {
-            return result.append_to_builder(builder, ctx);
-        };
-        let validity = result.validity()?.execute_mask(result.len(), ctx)?;
-        match_each_native_ptype!(values.ptype(), |T| {
+    // can still apply their own filter kernels before decoding. A fused chain that decodes the
+    // child is handed to the builder, which runs the filter as the chain's last stage straight
+    // into its own buffer.
+    if let DType::Primitive(ptype, _) = array.dtype() {
+        match_each_native_ptype!(*ptype, |T| {
             if let Some(builder) = builder.as_any_mut().downcast_mut::<PrimitiveBuilder<T>>() {
-                builder.append_filtered(values.as_slice::<T>(), selection, &validity);
-                return Ok(());
+                return append_primitive_filter(array, builder, ctx);
             }
         });
     }
@@ -98,6 +95,47 @@ pub(super) fn append_filter_to_builder(
         .execute::<Canonical>(ctx)?
         .into_array();
     canonical.append_to_builder(builder, ctx)
+}
+
+/// Append a filter over primitives to `builder` without a temporary values buffer: a decoded
+/// child is gathered from, and a fused chain decoding one is filtered block by block into the
+/// builder.
+fn append_primitive_filter<T: NativePType>(
+    array: ArrayView<'_, Filter>,
+    builder: &mut PrimitiveBuilder<T>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    let mut sink = BuilderSink(builder);
+    let Some(result) = array
+        .array()
+        .clone()
+        .execute_until_or_sink::<FilteredPrimitive>(&mut sink, ctx)?
+    else {
+        return Ok(());
+    };
+    let builder = sink.0;
+    let Some((values, selection)) = result.as_opt::<FilteredPrimitive>() else {
+        return result.append_to_builder(builder, ctx);
+    };
+    let validity = result.validity()?.execute_mask(result.len(), ctx)?;
+    builder.append_filtered(values.as_slice::<T>(), selection, &validity);
+    Ok(())
+}
+
+/// Runs a fused chain under the filter being appended, with the filter as its last stage, into
+/// the builder's values.
+struct BuilderSink<'a, T>(&'a mut PrimitiveBuilder<T>);
+
+impl<T: NativePType> FilterSink for BuilderSink<'_, T> {
+    fn sink(
+        &mut self,
+        chain: FusedChain,
+        mask: &MaskValues,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        self.0
+            .append_with(|values| chain.drive_filtered_into(mask, values))
+    }
 }
 
 #[cfg(test)]
