@@ -30,6 +30,7 @@ use vortex_error::vortex_bail;
 
 use super::finish_run_end;
 use super::ree_parts;
+use super::to_arrow_run_end;
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
 use crate::executor::encoding::export_custom;
@@ -83,9 +84,17 @@ fn export_chunks(
                 }
                 ArrowExport::Unsupported(array) => chunk = array,
             }
-            if let Some(nested) = chunk.as_opt::<Chunked>()
-                && !nested.iter_chunks().all(|child| child.is::<AnyCanonical>())
-            {
+            if let Some(nested) = chunk.as_opt::<Chunked>() {
+                if nested.iter_chunks().all(|child| child.is::<AnyCanonical>()) {
+                    parts.push(to_arrow_run_end(
+                        chunk,
+                        ends_type,
+                        values_field,
+                        options,
+                        ctx,
+                    )?);
+                    continue;
+                }
                 pending.extend(
                     (0..nested.nchunks())
                         .rev()

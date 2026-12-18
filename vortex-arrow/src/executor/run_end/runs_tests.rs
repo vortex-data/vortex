@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef as ArrowArrayRef;
@@ -36,6 +39,8 @@ use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_session::SessionExt;
+use vortex_session::SessionVar;
 use vortex_session::VortexSession;
 
 use crate::ArrowEncodingExportFn;
@@ -363,8 +368,26 @@ fn canonical_chunks_merge_runs() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn nested_chunks_preserve_runs_and_custom_exporters() -> VortexResult<()> {
+#[rstest::rstest]
+#[case::accept(true)]
+#[case::decline(false)]
+fn nested_chunks_preserve_runs_and_custom_exporters(#[case] accept: bool) -> VortexResult<()> {
+    #[derive(Debug, Default)]
+    struct CustomExporter {
+        accept: bool,
+        calls: AtomicUsize,
+    }
+
+    impl SessionVar for CustomExporter {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
     let dtype = DType::Bool(NonNullable);
     let canonical = ChunkedArray::try_new(
         [
@@ -402,15 +425,22 @@ fn nested_chunks_preserve_runs_and_custom_exporters() -> VortexResult<()> {
     );
 
     let session = VortexSession::empty();
+    session.register(CustomExporter {
+        accept,
+        calls: AtomicUsize::new(0),
+    });
     session.arrow().register_encoding_exporter(
         ArrowTypeKind::run_end_encoded(),
         Chunked.id(),
         |array, data_type, options, ctx| {
             if array.len() == 3 {
-                export_boolean_rows(array, data_type, options, ctx)
-            } else {
-                Ok(ArrowExport::Unsupported(array))
+                let exporter = ctx.session().get::<CustomExporter>();
+                assert_eq!(exporter.calls.fetch_add(1, Ordering::Relaxed), 0);
+                if exporter.accept {
+                    return export_boolean_rows(array, data_type, options, ctx);
+                }
             }
+            Ok(ArrowExport::Unsupported(array))
         },
     );
     let exported = array.clone().execute_arrow(
@@ -426,7 +456,11 @@ fn nested_chunks_preserve_runs_and_custom_exporters() -> VortexResult<()> {
     )?;
     assert_eq!(
         ends_i32(&exported)?,
-        [vec![1, 2], (3..=259).step_by(2).collect()].concat()
+        [
+            if accept { vec![1, 2] } else { vec![] },
+            (3..=259).step_by(2).collect(),
+        ]
+        .concat()
     );
     assert_eq!(
         flat(&exported, &DataType::Boolean)?.as_ref(),
