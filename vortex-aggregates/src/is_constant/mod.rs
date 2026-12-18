@@ -735,6 +735,12 @@ mod tests {
         true
     )]
     #[case(
+        // [1, 2, 3], [1, 2], [3] have periodic elements but different lengths.
+        vec![1i32, 2, 3, 1, 2, 3],
+        vec![0u32, 3, 5, 6],
+        false
+    )]
+    #[case(
         // [1, 2], [3], [4, 5]
         vec![1i32, 2, 3, 4, 5],
         vec![0u32, 2, 3, 5],
