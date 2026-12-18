@@ -500,7 +500,7 @@ pub(crate) async fn load_variant_dtypes(
                 if let Some(child) = node.slot(slot)?
                     && contains_variant(child.dtype())
                 {
-                    let child_masks = if node.dtype().is_list() {
+                    let child_masks = if node.dtype().is_list() || node.dtype().is_extension() {
                         vec![FieldMask::All]
                     } else {
                         masks.clone()
