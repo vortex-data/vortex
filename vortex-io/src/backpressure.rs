@@ -171,6 +171,12 @@ impl Backpressure {
             .unwrap_or(DEFAULT_COMPRESSION_RATIO)
     }
 
+    /// Returns the compressed bytes divided by the uncompressed bytes for this scope or its
+    /// nearest ancestor with a sample, or `None` if neither has a sample.
+    pub fn scope_compression_ratio(&self) -> Option<f64> {
+        self.scope.ratio()
+    }
+
     /// Returns the estimated compressed size of the pending bytes in all the scopes.
     #[expect(
         clippy::cast_possible_truncation,
@@ -387,5 +393,23 @@ mod tests {
         });
 
         assert_eq!(root.estimated_pending_bytes(), 400);
+    }
+
+    #[test]
+    fn scope_compression_ratio_inherits_from_parent_until_recorded() {
+        let root = Backpressure::new();
+        let child = root.child();
+        let grandchild = child.child();
+
+        assert_eq!(grandchild.scope_compression_ratio(), None);
+
+        root.record_ratio(100, 50);
+        assert!((child.scope_compression_ratio().unwrap() - 0.5).abs() < 1e-12);
+        assert!((grandchild.scope_compression_ratio().unwrap() - 0.5).abs() < 1e-12);
+
+        child.record_ratio(100, 25);
+        assert!((child.scope_compression_ratio().unwrap() - 0.25).abs() < 1e-12);
+        assert!((grandchild.scope_compression_ratio().unwrap() - 0.25).abs() < 1e-12);
+        assert!((root.scope_compression_ratio().unwrap() - 0.5).abs() < 1e-12);
     }
 }

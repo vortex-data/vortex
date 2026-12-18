@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_stream::try_stream;
@@ -83,7 +84,9 @@ impl RepartitionWriterOptions {
 /// Repartition a stream of arrays into blocks.
 ///
 /// Each emitted block (except the last) is at least `block_size_minimum` bytes and contains a
-/// multiple of `block_len_multiple` rows.
+/// multiple of `block_len_multiple` rows, unless
+/// [`with_compressed_block_size_target`](Self::with_compressed_block_size_target) splits an
+/// oversized block into smaller parts.
 ///
 /// The strategy reserves the blocks that it holds as uncompressed bytes, because a repartition
 /// comes before compression in the default strategy. It counts them in a new child of its
@@ -94,6 +97,7 @@ impl RepartitionWriterOptions {
 pub struct RepartitionStrategy {
     child: Arc<dyn LayoutStrategy>,
     options: RepartitionWriterOptions,
+    compressed_block_size_target: Option<u64>,
 }
 
 impl RepartitionStrategy {
@@ -101,7 +105,19 @@ impl RepartitionStrategy {
         Self {
             child: Arc::new(child),
             options,
+            compressed_block_size_target: None,
         }
+    }
+
+    /// Sets the target compressed byte size for emitted blocks.
+    ///
+    /// A block whose estimated compressed bytes reach at least twice `target` (using this
+    /// strategy's backpressure scope compression ratio), or whose uncompressed bytes reach the
+    /// uncompressed safety cap (`16 * target`), is halved by rows until each part fits or is a
+    /// single row. Blocks of dtypes whose size cannot be measured, such as variant, are not split.
+    pub fn with_compressed_block_size_target(mut self, target: Option<u64>) -> Self {
+        self.compressed_block_size_target = target;
+        self
     }
 }
 
@@ -142,6 +158,10 @@ impl LayoutStrategy for RepartitionStrategy {
         // segments.
         let block_len = options.effective_block_len(&dtype);
         let block_size_minimum = options.block_size_minimum;
+        // Oversized blocks are split by their measured bytes, which variant arrays cannot report.
+        let split_target = self
+            .compressed_block_size_target
+            .filter(|&target| target > 0 && UncompressedSizeInBytes::supports_dtype(&dtype));
         let repartition_session = session.clone();
         let ctx = ctx.with_child_scope();
         let backpressure = ctx.backpressure().clone();
@@ -151,7 +171,8 @@ impl LayoutStrategy for RepartitionStrategy {
             pin_mut!(canonical_stream);
 
             let mut ctx = repartition_session.create_execution_ctx();
-            let mut chunks = ChunksBuffer::new(block_size_minimum, block_len, backpressure);
+            let mut chunks =
+                ChunksBuffer::new(block_size_minimum, block_len, backpressure.clone());
             while let Some(chunk) = canonical_stream.as_mut().next().await {
                 let (sequence_id, chunk, defined) = chunk?.into_parts();
                 let mut sequence_pointer = sequence_id.descend();
@@ -163,19 +184,29 @@ impl LayoutStrategy for RepartitionStrategy {
                     offset = end;
 
                     if chunks.have_enough() {
-                        let (output, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
+                        let (output, nbytes, reservations) = chunks.collect_exact_blocks(&mut ctx)?;
                         let (output_chunks, output_defined): (Vec<_>, Vec<_>) =
                             output.into_iter().unzip();
                         assert!(!output_chunks.is_empty());
-                        let chunked =
-                            ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
-                        if !chunked.is_empty() {
-                            let canonical = chunked.into_array().execute::<Canonical>(&mut ctx)?.into_array();
+                        let defined = Definedness::concat(output_defined.iter())?;
+                        let split_limit = split_target.map(|target| {
+                            uncompressed_split_limit(target, backpressure.scope_compression_ratio())
+                        });
+                        let mut start = 0;
+                        for part in emit_blocks(
+                            output_chunks,
+                            &dtype_clone,
+                            nbytes,
+                            split_limit,
+                            &mut ctx,
+                        )? {
+                            let end = start + part.len();
                             yield SequentialChunk::try_new(
                                 sequence_pointer.advance(),
-                                canonical,
-                                Definedness::concat(output_defined.iter())?,
-                            )?
+                                part,
+                                defined.slice(start..end),
+                            )?;
+                            start = end;
                         }
 
                         // The stream resumes when the child asks for the next block, so the
@@ -192,14 +223,30 @@ impl LayoutStrategy for RepartitionStrategy {
                         flush_defined.push(defined);
                         reservations.push(reservation);
                     }
-                    let to_flush = ChunkedArray::try_new(output_chunks, dtype_clone.clone())?;
-                    if !to_flush.is_empty() {
-                        let canonical = to_flush.into_array().execute::<Canonical>(&mut ctx)?.into_array();
-                        yield SequentialChunk::try_new(
-                            sequence_pointer.advance(),
-                            canonical,
-                            Definedness::concat(flush_defined.iter())?,
-                        )?
+                    let nbytes = chunks.nbytes;
+                    chunks.nbytes = 0;
+                    chunks.row_count = 0;
+                    if !output_chunks.is_empty() {
+                        let defined = Definedness::concat(flush_defined.iter())?;
+                        let split_limit = split_target.map(|target| {
+                            uncompressed_split_limit(target, backpressure.scope_compression_ratio())
+                        });
+                        let mut start = 0;
+                        for part in emit_blocks(
+                            output_chunks,
+                            &dtype_clone,
+                            nbytes,
+                            split_limit,
+                            &mut ctx,
+                        )? {
+                            let end = start + part.len();
+                            yield SequentialChunk::try_new(
+                                sequence_pointer.advance(),
+                                part,
+                                defined.slice(start..end),
+                            )?;
+                            start = end;
+                        }
                     }
 
                     drop(reservations);
@@ -220,7 +267,11 @@ impl LayoutStrategy for RepartitionStrategy {
 }
 
 /// Whole blocks removed from [`ChunksBuffer`], paired with their byte reservations.
-type ExactBlocks = (Vec<(ArrayRef, Definedness)>, Vec<BackpressureReservation>);
+type ExactBlocks = (
+    Vec<(ArrayRef, Definedness)>,
+    u64,
+    Vec<BackpressureReservation>,
+);
 
 /// Buffers blocks until they hold enough rows and bytes to emit.
 ///
@@ -255,12 +306,14 @@ impl ChunksBuffer {
         self.nbytes >= self.block_size_minimum && self.row_count >= self.block_len_multiple
     }
 
-    /// Removes the leading whole blocks, and returns them with the reservations of their bytes.
+    /// Removes the leading whole blocks, and returns them with their bytes and the reservations
+    /// of those bytes.
     ///
     /// A chunk that is split counts in full in the returned reservations, and its remainder gets
     /// a new reservation. So the bytes are counted twice until the caller drops the returned
     /// reservations, but they are never not counted.
     fn collect_exact_blocks(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<ExactBlocks> {
+        let nbytes_before = self.nbytes;
         let nblocks = self.row_count / self.block_len_multiple;
         let mut res = Vec::with_capacity(self.data.len());
         let mut reservations = Vec::with_capacity(self.data.len());
@@ -283,7 +336,8 @@ impl ChunksBuffer {
                 remaining -= len;
             }
         }
-        Ok((res, reservations))
+        let nbytes = nbytes_before.saturating_sub(self.nbytes);
+        Ok((res, nbytes, reservations))
     }
 
     fn push_back(
@@ -322,6 +376,96 @@ impl ChunksBuffer {
         }
         res
     }
+}
+
+/// Maximum multiplier over the compressed target allowed for an uncompressed block, capping peak
+/// memory and preventing `u32` segment overflow even for very highly compressible data.
+const MAX_UNCOMPRESSED_MULTIPLIER: u64 = 16;
+
+/// Assumed compression ratio for a scope that has not recorded a compressed sample yet (e.g.
+/// `List` columns that bypass dictionary probing on their first block). Avoids shattering highly
+/// compressible first blocks into sub-1 MiB segments while still bounding incompressible blocks to
+/// `8 * target` until the first measured ratio arrives.
+const COLD_START_COMPRESSION_RATIO: f64 = 0.25;
+
+/// Converts a compressed block byte target and measured compression ratio into the uncompressed
+/// byte ceiling at which a block is halved.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the ratio is positive and finite before division, and the result is clamped to u64"
+)]
+fn uncompressed_split_limit(compressed_target: u64, compression_ratio: Option<f64>) -> u64 {
+    let max_compressed = compressed_target.saturating_mul(2);
+    let hard_cap = compressed_target.saturating_mul(MAX_UNCOMPRESSED_MULTIPLIER);
+    let compression_ratio = compression_ratio.unwrap_or(COLD_START_COMPRESSION_RATIO);
+    if !compression_ratio.is_finite() || compression_ratio <= 0.0 {
+        return hard_cap;
+    }
+    let ratio = compression_ratio.clamp(0.01, 1.0);
+    let scaled = (max_compressed as f64 / ratio).floor() as u64;
+    scaled.clamp(max_compressed, hard_cap)
+}
+
+/// Converts `output_chunks` (holding `nbytes` uncompressed bytes) into one or more canonical
+/// blocks, splitting before canonicalizing when `nbytes` reaches `split_limit`.
+fn emit_blocks(
+    mut output_chunks: Vec<ArrayRef>,
+    dtype: &DType,
+    nbytes: u64,
+    split_limit: Option<u64>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<ArrayRef>> {
+    let block = if output_chunks.len() == 1 {
+        output_chunks.pop().vortex_expect("single chunk")
+    } else {
+        ChunkedArray::try_new(output_chunks, dtype.clone())?.into_array()
+    };
+    if block.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(limit) = split_limit.filter(|&limit| nbytes >= limit && block.len() > 1) else {
+        return Ok(vec![block.execute::<Canonical>(ctx)?.into_array()]);
+    };
+
+    let mut ranges = Vec::new();
+    halve_oversized(&block, 0..block.len(), nbytes, limit, &mut ranges, ctx)?;
+    if ranges.len() == 1 {
+        return Ok(vec![block.execute::<Canonical>(ctx)?.into_array()]);
+    }
+    // Slice before canonicalizing and compacting so each part copies only its own bytes once and
+    // drops any unreferenced buffers from the whole block.
+    ranges
+        .into_iter()
+        .map(|range| {
+            block
+                .slice(range)?
+                .execute::<Canonical>(ctx)?
+                .compact(ctx)
+                .map(IntoArray::into_array)
+        })
+        .collect()
+}
+
+/// Appends to `ranges` the parts produced by halving `rows` of `block` (`nbytes` uncompressed
+/// bytes) until each part holds less than `limit` bytes or is a single row.
+fn halve_oversized(
+    block: &ArrayRef,
+    rows: Range<usize>,
+    nbytes: u64,
+    limit: u64,
+    ranges: &mut Vec<Range<usize>>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    if nbytes < limit || rows.len() <= 1 {
+        ranges.push(rows);
+        return Ok(());
+    }
+    let mid = rows.start + rows.len() / 2;
+    let left_bytes = exact_size(&block.slice(rows.start..mid)?, ctx)?;
+    let right_bytes = nbytes.saturating_sub(left_bytes);
+    halve_oversized(block, rows.start..mid, left_bytes, limit, ranges, ctx)?;
+    halve_oversized(block, mid..rows.end, right_bytes, limit, ranges, ctx)
 }
 
 /// The bytes a block's rows reference, or the bytes it holds for a dtype that cannot be
@@ -372,6 +516,7 @@ mod tests {
     use crate::arrays::shared::Shared;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
@@ -688,11 +833,12 @@ mod tests {
 
         // The split chunk counts in full until the caller drops the returned reservations, and
         // its remainder has its own reservation.
-        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let (blocks, nbytes, reservations) = buf.collect_exact_blocks(&mut ctx)?;
         assert_eq!(
             blocks.iter().map(|(block, _)| block.len()).sum::<usize>(),
             6
         );
+        assert_eq!(nbytes, 48);
         assert_eq!(tracker.pending_bytes(), 80);
 
         drop(reservations);
@@ -764,7 +910,7 @@ mod tests {
             &mut ctx,
         )?;
 
-        let (blocks, _reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let (blocks, _, _reservations) = buf.collect_exact_blocks(&mut ctx)?;
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
             Definedness::concat(defined_masks.iter())?,
@@ -803,7 +949,7 @@ mod tests {
         )?;
         assert_eq!(tracker.pending_bytes(), 24);
 
-        let (blocks, reservations) = buf.collect_exact_blocks(&mut ctx)?;
+        let (blocks, _, reservations) = buf.collect_exact_blocks(&mut ctx)?;
         let defined_masks: Vec<_> = blocks.iter().map(|(_, defined)| defined.clone()).collect();
         assert_eq!(
             Definedness::concat(defined_masks.iter())?,
@@ -828,6 +974,131 @@ mod tests {
 
         drop(reservation);
         assert_eq!(tracker.pending_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn repartition_wide_binary_rows_meet_compressed_block_size_target() -> VortexResult<()> {
+        const ROW_BYTES: usize = 64 << 10;
+        const NUM_ROWS: usize = 64;
+
+        let value = vec![b'x'; ROW_BYTES];
+        let array = VarBinViewArray::from_iter_bin((0..NUM_ROWS).map(|_| &value)).into_array();
+
+        let writer_ctx = LayoutWriterContext::new(ArrayContext::empty());
+        // Record a 1.0 ratio (incompressible) so the split ceiling is 2 MiB for a 1 MiB target.
+        writer_ctx.backpressure().record_ratio(ONE_MEG, ONE_MEG);
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = RepartitionStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            RepartitionWriterOptions {
+                block_size_minimum: ONE_MEG,
+                block_len_multiple: 8192,
+                block_size_target: Some(ONE_MEG),
+                canonicalize: false,
+            },
+        )
+        .with_compressed_block_size_target(Some(ONE_MEG));
+
+        let stream = array.to_array_stream().sequenced(ptr);
+        let sink = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(writer_ctx, sink, stream, eof, &session)
+                .await
+        })?;
+
+        // With measured ratio 1.0 and compressed target 1 MiB, the split ceiling is 2 MiB:
+        // 64 rows * 64 KiB (~4 MiB) halves twice into four 16-row parts (~1 MiB each), each
+        // compacted so it writes only its own bytes.
+        assert_eq!(layout.row_count(), NUM_ROWS as u64);
+        assert_eq!(layout.nchildren(), 4);
+        for i in 0..4 {
+            let child = layout.slot(i)?.vortex_expect("chunk slot present");
+            assert_eq!(child.row_count(), 16);
+            for id in child.segment_ids() {
+                let segment = block_on(|_| segments.request(id))?;
+                assert!(
+                    segment.len() < 2 << 20,
+                    "part {i} writes {} bytes",
+                    segment.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repartition_scales_split_ceiling_by_scope_compression_ratio() -> VortexResult<()> {
+        const ROW_BYTES: usize = 64 << 10;
+        const NUM_ROWS: usize = 64;
+
+        let value = vec![b'x'; ROW_BYTES];
+        let array = VarBinViewArray::from_iter_bin((0..NUM_ROWS).map(|_| &value)).into_array();
+
+        // A 0.25 compression ratio raises the uncompressed split ceiling from 2 MiB to 8 MiB,
+        // so a 4 MiB uncompressed block (~1 MiB compressed) stays intact as 1 chunk.
+        let writer_ctx = LayoutWriterContext::new(ArrayContext::empty());
+        writer_ctx.backpressure().record_ratio(4 << 20, ONE_MEG);
+
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = RepartitionStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            RepartitionWriterOptions {
+                block_size_minimum: ONE_MEG,
+                block_len_multiple: 8192,
+                block_size_target: Some(ONE_MEG),
+                canonicalize: false,
+            },
+        )
+        .with_compressed_block_size_target(Some(ONE_MEG));
+
+        let stream = array.to_array_stream().sequenced(ptr);
+        let sink = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(writer_ctx, sink, stream, eof, &session)
+                .await
+        })?;
+
+        // ChunkedLayoutStrategy emits a single FlatLayout directly when only one chunk arrives.
+        assert_eq!(layout.row_count(), NUM_ROWS as u64);
+        assert_eq!(layout.nchildren(), 0);
+        assert_eq!(layout.segment_ids().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn emit_blocks_handles_skewed_and_giant_rows() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Mix tiny rows with a few oversized rows, including one larger than the split limit.
+        let lens = [8, 8, 8, 4096, 16, 16, 1024, 1024, 8, 8];
+        let rows =
+            VarBinViewArray::from_iter_bin(lens.iter().map(|&len| vec![b'z'; len])).into_array();
+        let nbytes = exact_size(&rows, &mut ctx)?;
+        let limit = 1024u64;
+
+        let parts = emit_blocks(
+            vec![rows.clone()],
+            rows.dtype(),
+            nbytes,
+            Some(limit),
+            &mut ctx,
+        )?;
+        for part in &parts {
+            let part_bytes = exact_size(part, &mut ctx)?;
+            assert!(
+                part.len() == 1 || part_bytes < limit,
+                "part of {} rows holds {part_bytes} bytes >= {limit}",
+                part.len()
+            );
+        }
+        let joined = ChunkedArray::try_new(parts, rows.dtype().clone())?.into_array();
+        assert_arrays_eq!(joined, rows, &mut ctx);
         Ok(())
     }
 }
