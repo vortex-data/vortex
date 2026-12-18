@@ -44,20 +44,21 @@ pub(super) unsafe fn undelta<T: FastLanes, const LANES: usize>(
             let input = deltas.as_ptr().cast::<u64>();
             let out = dst.as_mut_ptr().cast::<u64>();
             for first in [0, 8] {
-                let mut v = std::array::from_fn::<_, 4, _>(|k| {
-                    vld1q_u64(bases.as_ptr().cast::<u64>().add(first + 2 * k))
+                let mut values = std::array::from_fn::<_, 4, _>(|vector| {
+                    vld1q_u64(bases.as_ptr().cast::<u64>().add(first + 2 * vector))
                 });
                 for (group, &fl) in FL_ORDER.iter().enumerate() {
-                    for j in (0..8).step_by(2) {
-                        let src = input.add(fl * 16 + first + j * 128);
-                        for (k, acc) in v.iter_mut().enumerate() {
-                            let src = src.add(k * 2);
-                            let a = vaddq_u64(*acc, vld1q_u64(src));
-                            let b = vaddq_u64(a, vld1q_u64(src.add(128)));
-                            *acc = b;
-                            let dest = out.add(fastlanes::transpose(first + 2 * k) + group * 8 + j);
-                            vst1q_u64(dest, vzip1q_u64(a, b));
-                            vst1q_u64(dest.add(64), vzip2q_u64(a, b));
+                    for row in (0..8).step_by(2) {
+                        let src = input.add(fl * 16 + first + row * 128);
+                        for (vector, acc) in values.iter_mut().enumerate() {
+                            let src = src.add(vector * 2);
+                            let row0 = vaddq_u64(*acc, vld1q_u64(src));
+                            let row1 = vaddq_u64(row0, vld1q_u64(src.add(128)));
+                            *acc = row1;
+                            let dest =
+                                out.add(fastlanes::transpose(first + 2 * vector) + group * 8 + row);
+                            vst1q_u64(dest, vzip1q_u64(row0, row1));
+                            vst1q_u64(dest.add(64), vzip2q_u64(row0, row1));
                         }
                     }
                 }
@@ -67,28 +68,41 @@ pub(super) unsafe fn undelta<T: FastLanes, const LANES: usize>(
             let input = deltas.as_ptr().cast::<u32>();
             let out = dst.as_mut_ptr().cast::<u32>();
             for first in [0, 16] {
-                let mut v = std::array::from_fn::<_, 4, _>(|k| {
-                    vld1q_u32(bases.as_ptr().cast::<u32>().add(first + 4 * k))
+                let mut values = std::array::from_fn::<_, 4, _>(|vector| {
+                    vld1q_u32(bases.as_ptr().cast::<u32>().add(first + 4 * vector))
                 });
                 for (group, &fl) in FL_ORDER[..4].iter().enumerate() {
-                    for j in [0, 4] {
-                        let src = input.add(fl * 16 + first + j * 128);
-                        for (k, acc) in v.iter_mut().enumerate() {
-                            let src = src.add(k * 4);
-                            let a = vaddq_u32(*acc, vld1q_u32(src));
-                            let b = vaddq_u32(a, vld1q_u32(src.add(128)));
-                            let c = vaddq_u32(b, vld1q_u32(src.add(256)));
-                            let d = vaddq_u32(c, vld1q_u32(src.add(384)));
-                            *acc = d;
-                            let ab0 = vreinterpretq_u64_u32(vzip1q_u32(a, b));
-                            let ab1 = vreinterpretq_u64_u32(vzip2q_u32(a, b));
-                            let cd0 = vreinterpretq_u64_u32(vzip1q_u32(c, d));
-                            let cd1 = vreinterpretq_u64_u32(vzip2q_u32(c, d));
-                            let dest = out.add(fastlanes::transpose(first + 4 * k) + group * 8 + j);
-                            vst1q_u32(dest, vreinterpretq_u32_u64(vzip1q_u64(ab0, cd0)));
-                            vst1q_u32(dest.add(64), vreinterpretq_u32_u64(vzip2q_u64(ab0, cd0)));
-                            vst1q_u32(dest.add(128), vreinterpretq_u32_u64(vzip1q_u64(ab1, cd1)));
-                            vst1q_u32(dest.add(192), vreinterpretq_u32_u64(vzip2q_u64(ab1, cd1)));
+                    for row in [0, 4] {
+                        let src = input.add(fl * 16 + first + row * 128);
+                        for (vector, acc) in values.iter_mut().enumerate() {
+                            let src = src.add(vector * 4);
+                            let row0 = vaddq_u32(*acc, vld1q_u32(src));
+                            let row1 = vaddq_u32(row0, vld1q_u32(src.add(128)));
+                            let row2 = vaddq_u32(row1, vld1q_u32(src.add(256)));
+                            let row3 = vaddq_u32(row2, vld1q_u32(src.add(384)));
+                            *acc = row3;
+                            let rows01_lo = vreinterpretq_u64_u32(vzip1q_u32(row0, row1));
+                            let rows01_hi = vreinterpretq_u64_u32(vzip2q_u32(row0, row1));
+                            let rows23_lo = vreinterpretq_u64_u32(vzip1q_u32(row2, row3));
+                            let rows23_hi = vreinterpretq_u64_u32(vzip2q_u32(row2, row3));
+                            let dest =
+                                out.add(fastlanes::transpose(first + 4 * vector) + group * 8 + row);
+                            vst1q_u32(
+                                dest,
+                                vreinterpretq_u32_u64(vzip1q_u64(rows01_lo, rows23_lo)),
+                            );
+                            vst1q_u32(
+                                dest.add(64),
+                                vreinterpretq_u32_u64(vzip2q_u64(rows01_lo, rows23_lo)),
+                            );
+                            vst1q_u32(
+                                dest.add(128),
+                                vreinterpretq_u32_u64(vzip1q_u64(rows01_hi, rows23_hi)),
+                            );
+                            vst1q_u32(
+                                dest.add(192),
+                                vreinterpretq_u32_u64(vzip2q_u64(rows01_hi, rows23_hi)),
+                            );
                         }
                     }
                 }
