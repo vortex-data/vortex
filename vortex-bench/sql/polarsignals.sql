@@ -145,3 +145,5 @@ SELECT date_bin(INTERVAL '1 second', time_nanos) AS timestamp_bucket,
    AND NOT ends_with(lower(labels.node), '_0')
    AND lower(labels.comm) NOT IN ('comm_1', 'comm_2')
  GROUP BY timestamp_bucket;
+-- Q13: Label projection with run-end dictionary export.
+SELECT labels FROM stacktraces_run_end;
