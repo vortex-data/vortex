@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! AVX-512 `vpcompress` and AVX2 `vpermd` compress kernels. The 1- and 2-byte AVX2 paths use the
-//! portable kernels in [`generic`](super::generic).
+//! portable shuffle kernel in [`generic::compress`].
 //!
 //! See the [module docs](super) for how these fit the shared dispatch.
 
