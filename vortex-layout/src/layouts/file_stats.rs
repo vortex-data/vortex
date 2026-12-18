@@ -383,11 +383,12 @@ impl StatsAccumulator {
         // When no explicit list is requested, each leaf picks its own default the way
         // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
         // variable-length columns, exact min/max otherwise.
-        let default_stats;
+        let mut default_stats;
         let stats = match stats {
             Some(stats) => stats,
             None => {
                 default_stats = default_aggregate_fns(dtype);
+                default_stats.retain(|aggregate| !lacks_min_max_kernel(aggregate, dtype));
                 default_stats.as_slice()
             }
         };
@@ -401,8 +402,7 @@ impl StatsAccumulator {
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if lacks_min_max_kernel(aggregate_fn, &acc_dtype)
-                || aggregate_fn.return_dtype(&acc_dtype).is_none()
+            if aggregate_fn.return_dtype(&acc_dtype).is_none()
                 || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
@@ -1127,14 +1127,20 @@ mod tests {
     }
 
     #[test]
-    fn list_columns_omit_unsupported_bounds() {
+    fn list_bounds_require_an_explicit_file_stats_request() {
         let list = DType::list(i32_dtype(), Nullability::Nullable);
         let extension = DType::Extension(ordered_extension_dtype(list.clone()));
+        let bounds = [agg(Stat::Min), agg(Stat::Max)];
+
         for dtype in [list, extension] {
-            let stats = StatsAccumulator::new(&dtype, None, &|_| true);
-            assert!(!stats.aggregates.iter().any(|(f, _)| f.is::<Min>()));
-            assert!(!stats.aggregates.iter().any(|(f, _)| f.is::<Max>()));
-            assert!(stats.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+            let defaults = StatsAccumulator::new(&dtype, None, &|_| true);
+            let explicit = StatsAccumulator::new(&dtype, Some(&bounds), &|_| true);
+
+            assert!(defaults.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+            for bound in &bounds {
+                assert!(!defaults.aggregates.iter().any(|(f, _)| f == bound));
+                assert!(explicit.aggregates.iter().any(|(f, _)| f == bound));
+            }
         }
     }
 

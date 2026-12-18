@@ -14,6 +14,7 @@ use vortex_aggregates::bounded_max::BoundedMax;
 use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
+use vortex_aggregates::lacks_min_max_kernel;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
@@ -281,6 +282,7 @@ fn default_aggregates_with_state(
     default_zoned_aggregate_fns(dtype)
         .iter()
         .chain(keys.iter())
+        .filter(|aggregate_fn| !lacks_min_max_kernel(aggregate_fn, &column_dtype))
         .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect()
@@ -910,6 +912,18 @@ mod tests {
             error.to_string().contains("not permitted by ctx"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn list_bounds_require_an_explicit_zone_map_request() {
+        let dtype = DType::list(PType::I32, Nullability::Nullable);
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let defaults = default_aggregates_with_state(&dtype, &ctx);
+
+        for bound in [Min.bind(Default::default()), Max.bind(Default::default())] {
+            assert!(!defaults.contains(&bound));
+            assert_eq!(zone_map_state_dtype(&dtype, &bound), Some(dtype.clone()));
+        }
     }
 
     #[test]
