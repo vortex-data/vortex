@@ -39,6 +39,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
+/// Restricts nested expressions before the compressor first reads the array.
 pub(super) fn prepare_nested(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     if !array.dtype().is_nested() {
         return Ok(array.clone());
@@ -47,6 +48,7 @@ pub(super) fn prepare_nested(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vortex
     prepare_rows(array, &Mask::new_true(array.len()), ctx)
 }
 
+/// Checks whether a subtree needs row selection without executing its validity or type IDs.
 fn has_fallible_leaf(array: &ArrayRef) -> bool {
     if !array.dtype().is_nested() {
         return has_fallible_scalar_fn(array);
@@ -54,6 +56,7 @@ fn has_fallible_leaf(array: &ArrayRef) -> bool {
     array.children_iter().any(has_fallible_leaf)
 }
 
+/// Propagates ancestor visibility in each child's row coordinates, preserving its declared dtype.
 fn prepare_rows(
     array: &ArrayRef,
     visible: &Mask,
@@ -61,6 +64,12 @@ fn prepare_rows(
 ) -> VortexResult<ArrayRef> {
     if array.is_empty() || !has_fallible_leaf(array) {
         return Ok(array.clone());
+    }
+
+    if let Some(extension) = array.as_opt::<Extension>() {
+        // Even a primitive-backed extension may reject the default storage value as a scalar.
+        let storage = prepare_rows(extension.storage_array(), visible, ctx)?;
+        return Ok(ExtensionArray::try_new(extension.ext_dtype().clone(), storage)?.into_array());
     }
 
     if !array.dtype().is_nested() {
@@ -81,11 +90,6 @@ fn prepare_rows(
             validity,
         )?
         .into_array());
-    }
-
-    if let Some(extension) = array.as_opt::<Extension>() {
-        let storage = prepare_rows(extension.storage_array(), visible, ctx)?;
-        return Ok(ExtensionArray::try_new(extension.ext_dtype().clone(), storage)?.into_array());
     }
 
     if let Some(lists) = array.as_opt::<FixedSizeList>() {
@@ -123,6 +127,7 @@ fn prepare_rows(
     Ok(array.clone())
 }
 
+/// Keeps the leaf's length while excluding hidden inputs from the fallible expression.
 fn select_leaf(array: &ArrayRef, visible: &Mask) -> VortexResult<ArrayRef> {
     if visible.all_true() {
         return Ok(array.clone());
@@ -144,6 +149,7 @@ fn select_leaf(array: &ArrayRef, visible: &Mask) -> VortexResult<ArrayRef> {
     array.take(indices.into_array())
 }
 
+/// Expands each visible run of fixed-size lists into the corresponding run of elements.
 fn fixed_size_element_mask(rows: &Mask, width: usize) -> Mask {
     if width == 0 {
         return Mask::new_true(0);
@@ -161,6 +167,7 @@ fn fixed_size_element_mask(rows: &Mask, width: usize) -> Mask {
     }
 }
 
+/// An element is visible if any visible, valid list view references it.
 fn prepare_list_view(
     views: ArrayView<'_, ListView>,
     visible: &Mask,
@@ -172,7 +179,6 @@ fn prepare_list_view(
     let referenced = if rows.all_false() || elements.is_empty() {
         Mask::new_false(elements.len())
     } else {
-        // Overlapping views can expose an element even when another view hides it.
         views
             .array()
             .filter(rows)?
@@ -190,6 +196,7 @@ fn prepare_list_view(
     .into_array())
 }
 
+/// Restricts each child to visible rows whose non-null type ID selects that child.
 fn prepare_union(
     union: ArrayView<'_, Union>,
     visible: &Mask,
