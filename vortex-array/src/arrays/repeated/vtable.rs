@@ -293,4 +293,12 @@ impl ValidityVTable<Repeated> for Repeated {
     fn validity(array: ArrayView<'_, Repeated>) -> VortexResult<Validity> {
         repeat_validity(array.child().validity()?, array.len())
     }
+
+    fn is_valid(
+        array: ArrayView<'_, Repeated>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        array.child().is_valid(index % array.child().len(), ctx)
+    }
 }

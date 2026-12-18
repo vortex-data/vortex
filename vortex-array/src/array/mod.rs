@@ -537,11 +537,7 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
     ) -> VortexResult<bool> {
         // SAFETY: "this" stores ArrayData<V>
         let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
-        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(
-            &mut ProbeState::once(view),
-            index,
-            ctx,
-        )
+        <V::ValidityVTable as ValidityVTable<V>>::is_valid(view, index, ctx)
     }
 
     fn probe_scalar_retained(
@@ -564,10 +560,7 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
         state: &mut Option<Box<dyn Any>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        // SAFETY: "this" stores ArrayData<V>
-        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
-        let mut state = ProbeState::repeated(view, repeated_state(state)?);
-        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(&mut state, index, ctx)
+        repeated_state::<EncodingProbeState<V>>(state)?.is_valid(this, index, ctx)
     }
 }
 

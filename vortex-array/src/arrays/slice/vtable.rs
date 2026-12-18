@@ -211,6 +211,14 @@ impl ValidityVTable<Slice> for Slice {
     fn validity(array: ArrayView<'_, Slice>) -> VortexResult<Validity> {
         array.child().validity()?.slice(array.range.clone())
     }
+
+    fn is_valid(
+        array: ArrayView<'_, Slice>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        array.child().is_valid(array.range.start + index, ctx)
+    }
 }
 
 pub struct SliceMetadata(pub(super) Range<usize>);

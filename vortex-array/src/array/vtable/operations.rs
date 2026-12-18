@@ -50,14 +50,6 @@ pub trait OperationsVTable<V: VTable> {
         Self::scalar_at(state.array(), index, ctx)
     }
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, V>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        state.is_valid(index, ctx)
-    }
-
     // FIXME: Deprecate scalar_at once encodings have migrated to probe_scalar.
     /// Fetch the scalar at the given index.
     ///

@@ -29,19 +29,6 @@ impl OperationsVTable<Chunked> for Chunked {
             .execute_scalar(chunk_offset, ctx)
     }
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, Chunked>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let (index, offset) = state.array().find_chunk_idx(index)?;
-        let slot = ChunkedSlots::CHUNKS_OFFSET + index;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("Chunked slot {slot} missing"))?
-            .execute_is_valid(offset, ctx)
-    }
-
     fn scalar_at(
         array: ArrayView<'_, Chunked>,
         index: usize,
