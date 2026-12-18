@@ -36,6 +36,7 @@ use vortex_session::VortexSession;
 
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
+use crate::PassRelease;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
@@ -90,6 +91,8 @@ pub struct ScanBuilder<A> {
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
+    /// The release handle of a reader tree that only this scan uses.
+    pass_release: Option<PassRelease>,
 }
 
 impl ScanBuilder<ArrayRef> {
@@ -117,6 +120,7 @@ impl ScanBuilder<ArrayRef> {
             metrics: None,
             limit: None,
             row_offset: 0,
+            pass_release: None,
         }
     }
 
@@ -194,6 +198,15 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Set the root row offset used by row-index expressions.
     pub fn with_row_offset(mut self, row_offset: u64) -> Self {
         self.row_offset = row_offset;
+        self
+    }
+
+    /// Give the scan the [`PassRelease`] its reader tree was built with. Only for a tree that no
+    /// other scan uses: the scan enables the release when it runs only once, as with
+    /// [`build`](Self::build) or [`into_stream`](Self::into_stream). After
+    /// [`prepare`](Self::prepare), only [`RepeatedScan::with_release_after_pass`] enables it.
+    pub fn with_pass_release(mut self, release: PassRelease) -> Self {
+        self.pass_release = Some(release);
         self
     }
 
@@ -354,6 +367,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
+            pass_release: self.pass_release,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
         }
     }
@@ -428,7 +442,13 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.metrics,
             self.limit,
             dtype,
+            self.pass_release,
         ))
+    }
+
+    /// Prepare the scan for its only execution.
+    fn prepare_once(self) -> VortexResult<RepeatedScan<A>> {
+        Ok(self.prepare()?.with_release_after_pass())
     }
 
     /// Constructs a task per row split of the scan, returned as a vector of futures.
@@ -436,7 +456,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Scans with row limits must use [`Self::into_stream`] or [`Self::into_iter`] so the scan
     /// can coordinate the limit across splits.
     pub fn build(self) -> VortexResult<ScanTasks<A>> {
-        self.prepare()?.execute(None)
+        self.prepare_once()?.execute(None)
     }
 
     /// Returns a [`Stream`] with tasks spawned onto the session's runtime handle.
@@ -494,7 +514,8 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     // task: poll_next must only wait for and poll an already-constructed stream.
                     // This also keeps construction errors on the Preparing -> Error path rather
                     // than running construction on the caller's executor.
-                    let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
+                    let task =
+                        handle.spawn_cpu(move || builder.prepare_once()?.execute_stream(None));
                     self.state = LazyScanState::Preparing(task);
                 }
                 LazyScanState::Preparing(task) => match ready!(Pin::new(task).poll(cx)) {
@@ -589,6 +610,8 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::PassRelease;
+    use crate::PassSplits;
     use crate::RowSplits;
     use crate::SplitRange;
     use crate::scan::limit::RowLimit;
@@ -910,6 +933,54 @@ mod test {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(values.as_ref(), [0, 1, 2, 3]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn only_scans_that_run_once_enable_the_pass_release() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let reader = Arc::new(TestLayoutReader::new(8));
+        let filter = root().bind(reader.dtype())?;
+        let builder = |release: &PassRelease| {
+            ScanBuilder::new(session.clone(), Arc::clone(&reader) as _)
+                .with_pass_release(release.clone())
+        };
+        let up_front = Some(PassSplits::UpFront);
+
+        let release = PassRelease::default();
+        let scan = builder(&release).prepare()?;
+        scan.execute(None)?;
+        assert_eq!(release.enabled(), None);
+        scan.with_release_after_pass();
+        assert_eq!(release.enabled(), up_front);
+
+        let release = PassRelease::default();
+        builder(&release).build()?;
+        assert_eq!(release.enabled(), up_front);
+
+        let release = PassRelease::default();
+        builder(&release).map(Ok).build()?;
+        assert_eq!(release.enabled(), up_front);
+
+        // Only a stream with a limit and a filter builds its splits in row order.
+        for (filter, limit, splits) in [
+            (None, None, PassSplits::UpFront),
+            (None, Some(3), PassSplits::UpFront),
+            (Some(filter.clone()), None, PassSplits::UpFront),
+            (Some(filter), Some(3), PassSplits::InRowOrder),
+        ] {
+            let release = PassRelease::default();
+            let mut scan = builder(&release).with_some_filter(filter);
+            if let Some(limit) = limit {
+                scan = scan.with_limit(limit);
+            }
+            let stream = scan.into_stream()?;
+            runtime
+                .block_on_stream(stream)
+                .collect::<VortexResult<Vec<_>>>()?;
+            assert_eq!(release.enabled(), Some(splits));
+        }
         Ok(())
     }
 
