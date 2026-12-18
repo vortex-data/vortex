@@ -8,6 +8,10 @@
 //! second-order wrapping deltas along each lane. Within every 1,024-element strip, deltas are laid
 //! out in FastLanes `FL_ORDER` so the `deltas` child composes directly with `fastlanes.bitpacked`
 //! and `vortex.zigzag(fastlanes.bitpacked)`.
+//!
+//! First-order blocks of 1,024 values use exactly the `fastlanes.delta` bases and residuals.
+//! In this layout the first value of physical lane `l` is at `fastlanes::transpose(l)` in
+//! logical order. All other blocks number lanes consecutively in logical order.
 
 mod array;
 mod probe;
