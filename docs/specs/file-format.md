@@ -88,23 +88,16 @@ slot of the file's root `DType` in depth-first pre-order:
 * `Extension`: recurse into its storage dtype (emitting no slot for the extension wrapper itself).
 * Leaf dtypes emit zero slots.
 
-Binary layout (little-endian):
+FlatBuffers schema:
 
-```text
-Offset   Size               Field
-0        1                  version: u8 = 1
-1        1                  flags: u8
-                              bit 0 (0x01): has_validity_bitmap (0 = all slots present)
-                              bits 1..7: reserved (must be 0)
-2        4                  slot_count: u32, must equal the root DType's container slot count
-6        bitmap_len         validity_bitmap: [u8; ceil(slot_count / 8)] iff flags & 0x01 != 0
-                              bit i (LSB-first) is 1 iff slot i has a field ID;
-                              unused trailing padding bits must be 0
-6 + bm   4 * slot_count     ids: [i32; slot_count] (0 when the corresponding validity bit is 0)
-```
+:::{literalinclude} ../../vortex-file/flatbuffers/vortex-file/footer.fbs
+:start-after: [field_ids]
+:end-before: [field_ids]
+:::
 
-All present field IDs must be globally unique within the file. Writers omit the `vortex:field_ids`
-segment when no field IDs are configured, and readers that do not need field IDs ignore it.
+`ids.len()` must equal the root `DType`'s container slot count, and all present field IDs must be
+globally unique within the file. Writers omit the `vortex:field_ids` segment when no field IDs are
+configured, and readers that do not need field IDs ignore it.
 
 ## Data Type
 
