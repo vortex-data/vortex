@@ -61,35 +61,6 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         R: Copy + Default,
         F: Fn(Self::Item) -> Option<R>,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, R, F>(
-            values: &S,
-            out: &mut [MaybeUninit<R>],
-            f: &F,
-            src_chunk: u64,
-            base: usize,
-            count: usize,
-        ) -> Option<usize>
-        where
-            S: IndexedSource,
-            R: Copy + Default,
-            F: Fn(S::Item) -> Option<R>,
-        {
-            let fail_bits = pack_lanes(count, |bit_idx| {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees base + count <= len.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                let result = opt.unwrap_or_default();
-                // SAFETY: The output length matches the source length.
-                unsafe { out.get_unchecked_mut(idx).write(result) };
-                opt.is_none()
-            });
-            let valid_failures = fail_bits & src_chunk;
-            (valid_failures != 0).then_some(base + valid_failures.trailing_zeros() as usize)
-        }
-
         let values = self;
         let len = values.len();
         let mask = mask.into();
@@ -97,7 +68,20 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         assert_eq!(out.len(), len, "out must have the same length as values");
 
         try_for_each_mask_word(mask, |src_chunk, base, count| {
-            chunk(&values, out, &f, src_chunk, base, count).map_or(Ok(()), Err)
+            let failures = pack_lanes(count, |i| {
+                let idx = base + i;
+                // SAFETY: The mask has the same length as the source and output.
+                let value = unsafe { values.get_unchecked(idx) };
+                let result = f(value);
+                // SAFETY: The same index is in bounds for the output.
+                unsafe { out.get_unchecked_mut(idx).write(result.unwrap_or_default()) };
+                result.is_none()
+            });
+            let failures = failures & src_chunk;
+            if failures != 0 {
+                return Err(base + failures.trailing_zeros() as usize);
+            }
+            Ok(())
         })
     }
 

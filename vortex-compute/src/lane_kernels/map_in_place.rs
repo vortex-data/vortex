@@ -83,42 +83,14 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
         Self::Item: Default,
         F: FnMut(Self::Item) -> Option<Self::Item>,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, F>(values: &mut S, base: usize, count: usize, f: &mut F) -> Option<usize>
-        where
-            S: IndexedSink,
-            S::Item: Default,
-            F: FnMut(S::Item) -> Option<S::Item>,
-        {
-            let fail_bits = pack_lanes(count, |bit_idx| {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees base + count <= len.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                let failed = opt.is_none();
-                let result = opt.unwrap_or_default();
-                // SAFETY: caller guarantees base + count <= len.
-                unsafe { values.set_unchecked(idx, result) };
-                failed
-            });
-            (fail_bits != 0).then_some(base + fail_bits.trailing_zeros() as usize)
-        }
-
         let mut values = self;
         let len = values.len();
-        let chunks_count = len / 64;
-        let remainder = len % 64;
-
-        for chunk_idx in 0..chunks_count {
-            if let Some(failing) = chunk(&mut values, chunk_idx * 64, 64, &mut f) {
-                return Err(failing);
-            }
+        let full = len / 64;
+        for i in 0..full {
+            try_map_chunk(&mut values, i * 64, 64, u64::MAX, &mut f)?;
         }
-        if remainder != 0
-            && let Some(failing) = chunk(&mut values, chunks_count * 64, remainder, &mut f)
-        {
-            return Err(failing);
+        if !len.is_multiple_of(64) {
+            try_map_chunk(&mut values, full * 64, len % 64, u64::MAX, &mut f)?;
         }
         Ok(())
     }
@@ -135,15 +107,6 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
     /// parameter; the kernel AND-combines `is_none()` with the chunk's validity
     /// bitmap before folding it into the attribution accumulator.
     ///
-    /// ## Why in-place is slower at cache-resident sizes
-    ///
-    /// At sizes that fit in L1/L2 the in-place kernel is ~1.5× slower than the
-    /// out-of-place kernel despite having half the memory traffic, because
-    /// input and output share memory and the compiler must be conservative
-    /// reordering loads/stores across iterations. At sizes that exceed L2 the
-    /// in-place kernel wins back the gap by avoiding the second buffer's DRAM
-    /// read+write traffic.
-    ///
     /// [`IndexedSourceExt::try_map_masked_into`]: crate::lane_kernels::map_into::IndexedSourceExt::try_map_masked_into
     ///
     /// # Panics
@@ -159,47 +122,48 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
         Self::Item: Default,
         F: FnMut(Self::Item) -> Option<Self::Item>,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, F>(
-            values: &mut S,
-            src_chunk: u64,
-            base: usize,
-            count: usize,
-            f: &mut F,
-        ) -> Option<usize>
-        where
-            S: IndexedSink,
-            S::Item: Default,
-            F: FnMut(S::Item) -> Option<S::Item>,
-        {
-            let fail_bits = pack_lanes(count, |bit_idx| {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees `base + count <= values.len()`.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                let failed = opt.is_none();
-                let result = opt.unwrap_or_default();
-                // SAFETY: The same lane was read above.
-                unsafe { values.set_unchecked(idx, result) };
-                failed
-            });
-            let valid_failures = fail_bits & src_chunk;
-            (valid_failures != 0).then_some(base + valid_failures.trailing_zeros() as usize)
-        }
-
         let mut values = self;
         let len = values.len();
         let mask = mask.into();
         assert_eq!(len, mask.len(), "values and mask must have the same length");
 
         try_for_each_mask_word(mask, |src_chunk, base, count| {
-            chunk(&mut values, src_chunk, base, count, &mut f).map_or(Ok(()), Err)
+            try_map_chunk(&mut values, base, count, src_chunk, &mut f)
         })
     }
 }
 
 impl<S: IndexedSink> IndexedSinkExt for S {}
+
+/// Apply the callback once per lane, including nulls, before checking the validity word.
+#[inline]
+fn try_map_chunk<S: IndexedSink>(
+    values: &mut S,
+    base: usize,
+    count: usize,
+    valid: u64,
+    f: &mut impl FnMut(S::Item) -> Option<S::Item>,
+) -> Result<(), usize>
+where
+    S::Item: Default,
+{
+    debug_assert!(base + count <= values.len());
+    let failures = pack_lanes(count, |i| {
+        let idx = base + i;
+        // SAFETY: Both callers partition the sink into consecutive in-bounds chunks.
+        let value = unsafe { values.get_unchecked(idx) };
+        let result = f(value);
+        let failed = result.is_none();
+        // SAFETY: The same lane was read above.
+        unsafe { values.set_unchecked(idx, result.unwrap_or_default()) };
+        failed
+    });
+    let failures = failures & valid;
+    if failures != 0 {
+        return Err(base + failures.trailing_zeros() as usize);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
