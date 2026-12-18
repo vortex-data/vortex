@@ -20,6 +20,7 @@ use super::ELEMENTS_CHILD_INDEX;
 use super::List;
 use super::ListData;
 use super::ListElementIndex;
+use super::ListElementIndexMetadata;
 use super::ListLayout;
 use super::OFFSETS_CHILD_INDEX;
 use super::VALIDITY_CHILD_INDEX;
@@ -51,35 +52,25 @@ pub struct ListLayoutMetadata {
     /// The integer [`PType`] of the `offsets` child.
     #[prost(int32, tag = "1")]
     offsets_ptype: i32,
-    /// The list row of every entry of the layout's [`ListElementIndex`], each as its distance
-    /// from the one before, the first from list row zero. Never empty: the first entry is for
-    /// list row zero and the last is for the list count.
-    ///
-    /// Entry `i` maps the list row `index_list_rows[..=i]` sum to onto the element row
-    /// `index_element_rows[..=i]` sum to. A reader uses the entries to find the element rows a
-    /// run of lists can hold before it reads their offsets.
-    #[prost(uint64, repeated, tag = "2")]
-    index_list_rows: Vec<u64>,
-    /// The element row of every entry, each as its distance from the one before.
-    #[prost(uint64, repeated, tag = "3")]
-    index_element_rows: Vec<u64>,
+    /// The layout's [`ListElementIndex`]. A reader uses it to find the element rows a run of
+    /// lists can hold before it reads their offsets. Every list layout has one.
+    #[prost(message, required, tag = "2")]
+    index: ListElementIndexMetadata,
 }
 
 impl ListLayoutMetadata {
     /// Metadata for a list layout whose `offsets` child has integer type `offsets_ptype` and
     /// whose lists `index` maps to their elements.
     pub fn new(offsets_ptype: PType, index: &ListElementIndex) -> Self {
-        let (index_list_rows, index_element_rows) = index.to_deltas();
         Self {
             offsets_ptype: offsets_ptype as i32,
-            index_list_rows,
-            index_element_rows,
+            index: index.encode(),
         }
     }
 
     /// The recorded index.
     fn get_element_index(&self) -> VortexResult<ListElementIndex> {
-        ListElementIndex::try_from_deltas(&self.index_list_rows, &self.index_element_rows)
+        ListElementIndex::decode(&self.index)
     }
 
     fn get_offsets_ptype(&self) -> VortexResult<PType> {
@@ -217,6 +208,7 @@ mod tests {
 
     use super::List;
     use super::ListElementIndex;
+    use super::ListElementIndexMetadata;
     use super::ListLayout;
     use super::ListLayoutMetadata;
     use crate::LayoutBuildContext;
@@ -470,22 +462,17 @@ mod tests {
 
     /// The children are three lists of five elements.
     #[rstest]
-    #[case::missing(vec![], vec![], "start at list row zero")]
-    #[case::short_of_the_lists(vec![0, 2], vec![0, 5], "spans 2 lists of 3")]
-    #[case::past_the_lists(vec![0, 4], vec![0, 5], "spans 4 lists of 3")]
-    #[case::past_the_elements(vec![0, 3], vec![0, 6], "element row 6 of 5")]
-    #[case::unpaired(vec![0, 3], vec![0], "one element row per list row")]
-    #[case::repeated_list(vec![0, 0], vec![0, 1], "strictly increase")]
-    #[case::overflow(vec![0, 1], vec![u64::MAX, 1], "overflows")]
+    #[case::missing(ListElementIndexMetadata::default(), "start at list row zero")]
+    #[case::short_of_the_lists(ListElementIndex::trivial(2, 5).encode(), "spans 2 lists of 3")]
+    #[case::past_the_lists(ListElementIndex::trivial(4, 5).encode(), "spans 4 lists of 3")]
+    #[case::past_the_elements(ListElementIndex::trivial(3, 6).encode(), "element row 6 of 5")]
     fn test_deserialize_rejects_an_inconsistent_element_index(
-        #[case] index_list_rows: Vec<u64>,
-        #[case] index_element_rows: Vec<u64>,
+        #[case] index: ListElementIndexMetadata,
         #[case] message: &str,
     ) {
         let metadata = ListLayoutMetadata {
             offsets_ptype: PType::U64 as i32,
-            index_list_rows,
-            index_element_rows,
+            index,
         }
         .encode_to_vec();
         assert_deserialize_err(

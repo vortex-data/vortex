@@ -82,16 +82,20 @@ impl ListElementIndex {
         }
     }
 
-    /// The index as it is stored: the list row and the element row of every entry, each as its
-    /// distance from the one before, the first from row zero. The distances are small numbers,
-    /// which take few bytes as the varints the layout's metadata holds them in.
-    pub(crate) fn to_deltas(&self) -> (Vec<u64>, Vec<u64>) {
-        (deltas(&self.list_rows), deltas(&self.element_rows))
+    /// The index as a list layout's metadata stores it.
+    pub(crate) fn encode(&self) -> ListElementIndexMetadata {
+        ListElementIndexMetadata {
+            list_rows: deltas(&self.list_rows),
+            element_rows: deltas(&self.element_rows),
+        }
     }
 
-    /// The index stored as `list_rows` and `element_rows` by [`Self::to_deltas`].
-    pub(crate) fn try_from_deltas(list_rows: &[u64], element_rows: &[u64]) -> VortexResult<Self> {
-        Self::try_new(running_sums(list_rows)?, running_sums(element_rows)?)
+    /// The index that [`Self::encode`] stored as `metadata`.
+    pub(crate) fn decode(metadata: &ListElementIndexMetadata) -> VortexResult<Self> {
+        Self::try_new(
+            running_sums(&metadata.list_rows)?,
+            running_sums(&metadata.element_rows)?,
+        )
     }
 
     /// The list row of every entry, in order.
@@ -117,6 +121,21 @@ impl ListElementIndex {
         let start = self.element_rows[before.min(last)];
         start..self.element_rows[after.min(last)].max(start)
     }
+}
+
+/// A [`ListElementIndex`] as a list layout's metadata stores it.
+///
+/// Every row is stored as its distance from the row of the entry before, the first from row
+/// zero. The distances are small numbers, which take few bytes as varints.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct ListElementIndexMetadata {
+    /// The list row of every entry. Never empty: the first entry is for list row zero and the
+    /// last is for the list count.
+    #[prost(uint64, repeated, tag = "1")]
+    list_rows: Vec<u64>,
+    /// The element row of every entry, in the order of `list_rows`.
+    #[prost(uint64, repeated, tag = "2")]
+    element_rows: Vec<u64>,
 }
 
 /// Each of `values`, which never decrease, as its distance from the one before.
@@ -152,6 +171,7 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::ListElementIndex;
+    use super::ListElementIndexMetadata;
 
     /// Lists of these lengths, with empty lists at the ends and in runs.
     const LENGTHS: [u64; 16] = [0, 0, 5, 1, 0, 40, 3, 0, 0, 7, 1, 1, 0, 64, 2, 0];
@@ -230,17 +250,31 @@ mod tests {
     }
 
     #[test]
-    fn the_stored_distances_give_the_index_back() -> VortexResult<()> {
+    fn an_encoded_index_decodes_to_itself() -> VortexResult<()> {
         let index = ListElementIndex::try_new(vec![0, 3, 4, 900], vec![7, 7, 2_000, 1 << 40])?;
-        let (list_rows, element_rows) = index.to_deltas();
-        assert_eq!(list_rows, [0, 3, 1, 896]);
-        assert_eq!(element_rows, [7, 0, 1_993, (1 << 40) - 2_000]);
-        assert_eq!(
-            ListElementIndex::try_from_deltas(&list_rows, &element_rows)?,
-            index
-        );
-        assert!(ListElementIndex::try_from_deltas(&[0, 1], &[u64::MAX, 1]).is_err());
+        let metadata = index.encode();
+        assert_eq!(metadata.list_rows, [0, 3, 1, 896]);
+        assert_eq!(metadata.element_rows, [7, 0, 1_993, (1 << 40) - 2_000]);
+        assert_eq!(ListElementIndex::decode(&metadata)?, index);
         Ok(())
+    }
+
+    #[rstest]
+    #[case::missing(vec![], vec![], "start at list row zero")]
+    #[case::unpaired(vec![0, 3], vec![0], "one element row per list row")]
+    #[case::repeated_list(vec![0, 0], vec![0, 1], "strictly increase")]
+    #[case::overflow(vec![0, 1], vec![u64::MAX, 1], "overflows")]
+    fn decode_rejects_an_inconsistent_index(
+        #[case] list_rows: Vec<u64>,
+        #[case] element_rows: Vec<u64>,
+        #[case] message: &str,
+    ) {
+        let metadata = ListElementIndexMetadata {
+            list_rows,
+            element_rows,
+        };
+        let error = ListElementIndex::decode(&metadata).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[rstest]
