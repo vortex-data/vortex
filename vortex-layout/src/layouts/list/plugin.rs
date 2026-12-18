@@ -69,19 +69,17 @@ impl ListLayoutMetadata {
     /// Metadata for a list layout whose `offsets` child has integer type `offsets_ptype` and
     /// whose lists `index` maps to their elements.
     pub fn new(offsets_ptype: PType, index: &ListElementIndex) -> Self {
+        let (index_list_rows, index_element_rows) = index.to_deltas();
         Self {
             offsets_ptype: offsets_ptype as i32,
-            index_list_rows: deltas(index.list_rows()),
-            index_element_rows: deltas(index.element_rows()),
+            index_list_rows,
+            index_element_rows,
         }
     }
 
     /// The recorded index.
     fn get_element_index(&self) -> VortexResult<ListElementIndex> {
-        ListElementIndex::try_new(
-            running_sums(&self.index_list_rows)?,
-            running_sums(&self.index_element_rows)?,
-        )
+        ListElementIndex::try_from_deltas(&self.index_list_rows, &self.index_element_rows)
     }
 
     fn get_offsets_ptype(&self) -> VortexResult<PType> {
@@ -97,31 +95,6 @@ impl ListLayoutMetadata {
         );
         Ok(ptype)
     }
-}
-
-fn deltas(values: &[u64]) -> Vec<u64> {
-    let mut last = 0;
-    values
-        .iter()
-        .map(|&value| {
-            let delta = value - last;
-            last = value;
-            delta
-        })
-        .collect()
-}
-
-fn running_sums(deltas: &[u64]) -> VortexResult<Vec<u64>> {
-    let mut sum = 0u64;
-    deltas
-        .iter()
-        .map(|&delta| {
-            sum = sum
-                .checked_add(delta)
-                .ok_or_else(|| vortex_err!("List element index overflows"))?;
-            Ok(sum)
-        })
-        .collect()
 }
 
 impl LayoutPlugin for List {

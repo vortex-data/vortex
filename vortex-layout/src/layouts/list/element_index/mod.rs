@@ -13,6 +13,7 @@ pub use builder::ListElementIndexBuilder;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 
 /// A sparse mapping from the row domain of a list column to the row domain of its elements.
 ///
@@ -81,6 +82,18 @@ impl ListElementIndex {
         }
     }
 
+    /// The index as it is stored: the list row and the element row of every entry, each as its
+    /// distance from the one before, the first from row zero. The distances are small numbers,
+    /// which take few bytes as the varints the layout's metadata holds them in.
+    pub(crate) fn to_deltas(&self) -> (Vec<u64>, Vec<u64>) {
+        (deltas(&self.list_rows), deltas(&self.element_rows))
+    }
+
+    /// The index stored as `list_rows` and `element_rows` by [`Self::to_deltas`].
+    pub(crate) fn try_from_deltas(list_rows: &[u64], element_rows: &[u64]) -> VortexResult<Self> {
+        Self::try_new(running_sums(list_rows)?, running_sums(element_rows)?)
+    }
+
     /// The list row of every entry, in order.
     pub fn list_rows(&self) -> &[u64] {
         &self.list_rows
@@ -104,6 +117,33 @@ impl ListElementIndex {
         let start = self.element_rows[before.min(last)];
         start..self.element_rows[after.min(last)].max(start)
     }
+}
+
+/// Each of `values`, which never decrease, as its distance from the one before.
+fn deltas(values: &[u64]) -> Vec<u64> {
+    let mut last = 0;
+    values
+        .iter()
+        .map(|&value| {
+            let delta = value - last;
+            last = value;
+            delta
+        })
+        .collect()
+}
+
+/// The values whose distances from one another are `deltas`.
+fn running_sums(deltas: &[u64]) -> VortexResult<Vec<u64>> {
+    let mut sum = 0u64;
+    deltas
+        .iter()
+        .map(|&delta| {
+            sum = sum
+                .checked_add(delta)
+                .ok_or_else(|| vortex_err!("List element index overflows"))?;
+            Ok(sum)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -187,6 +227,20 @@ mod tests {
         let index = ListElementIndex::trivial(8, 100);
         assert_eq!(index.element_range(3..4), 0..100);
         assert_eq!(index.element_range(0..8), 0..100);
+    }
+
+    #[test]
+    fn the_stored_distances_give_the_index_back() -> VortexResult<()> {
+        let index = ListElementIndex::try_new(vec![0, 3, 4, 900], vec![7, 7, 2_000, 1 << 40])?;
+        let (list_rows, element_rows) = index.to_deltas();
+        assert_eq!(list_rows, [0, 3, 1, 896]);
+        assert_eq!(element_rows, [7, 0, 1_993, (1 << 40) - 2_000]);
+        assert_eq!(
+            ListElementIndex::try_from_deltas(&list_rows, &element_rows)?,
+            index
+        );
+        assert!(ListElementIndex::try_from_deltas(&[0, 1], &[u64::MAX, 1]).is_err());
+        Ok(())
     }
 
     #[rstest]
