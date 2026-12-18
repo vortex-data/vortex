@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::cell::Cell;
 use std::ops::BitAnd;
 use std::ops::Deref;
 use std::ops::Range;
@@ -38,6 +37,7 @@ use vortex_expr::transform::partition_bound;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
+use vortex_functions::ext_pack::ExtPack;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::select::Select;
 use vortex_mask::Mask;
@@ -384,22 +384,12 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
-    let parent_is_cast = Cell::new(false);
-    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
-        if under_cast && expanded.dtype() != node.dtype() {
-            cast(expanded, node.dtype().clone())
-        } else {
-            expanded
-        }
-    };
 
     Ok(expr
         .transform_down(|node| {
-            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
-            let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: with_dtype(expanded_root.clone(), &node, under_cast),
+                    value: expanded_root.clone(),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -408,6 +398,24 @@ fn expand_struct_root(
             let Some(scalar_fn) = node.as_scalar() else {
                 return Ok(Transformed::no(node));
             };
+
+            // Reading through a nullable struct widens its fields, even under a mask. Restore
+            // the argument dtype before rebinding a cast or packing an extension. Casting every
+            // root would prevent field reads from pushing through the mask into the pack.
+            if validity.is_some() && (scalar_fn.is::<Cast>() || scalar_fn.is::<ExtPack>()) {
+                let child = node.child(0);
+                let mut expanded = expand_struct_root(child.clone(), expanded_root, fields)?;
+                if expanded.dtype() != child.dtype() {
+                    expanded = cast(expanded, child.dtype().clone());
+                }
+
+                return Ok(Transformed {
+                    value: node.with_children([expanded])?,
+                    changed: true,
+                    order: TraversalOrder::Skip,
+                });
+            }
+
             if !node
                 .children()
                 .first()
@@ -441,7 +449,7 @@ fn expand_struct_root(
                     .collect();
                 let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_dtype(with_validity(selected), &node, under_cast),
+                    value: with_validity(selected),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -797,6 +805,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
@@ -813,6 +822,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
@@ -833,12 +843,14 @@ mod tests {
     use vortex_expr::or;
     use vortex_expr::pack;
     use vortex_expr::root;
+    use vortex_functions::expr::ext_pack;
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::select;
     use vortex_functions::expr::select_exclude;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_session::registry::CachedId;
     use vortex_session::registry::ReadContext;
 
     use super::ColumnarReader;
@@ -1481,6 +1493,31 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    fn masked_field_reads_only_the_field_and_struct_validity(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as _,
+            &SESSION,
+            &Default::default(),
+        )?;
+        let expr = get_item("b", mask(root(), is_not_null(col("b")))).bind(reader.dtype())?;
+        let project = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(|_| project)?;
+
+        assert_eq!(source.requests(), 2);
+        assert_arrays_eq!(
+            result,
+            PrimitiveArray::from_option_iter([None, Some(5i32), Some(6)]),
+            &mut SESSION.create_execution_ctx()
+        );
+
+        Ok(())
+    }
+
     /// Masking a nullable struct keeps the nullability of its fields.
     #[rstest]
     fn test_nullable_struct_projection_masked_to_null(
@@ -1882,6 +1919,46 @@ mod tests {
             Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
         )?;
         assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::root(root(), [true, false, true])]
+    #[case::masked(mask(root(), is_not_null(col("y"))), [true, false, false])]
+    fn test_ext_pack_projection_on_nullable_struct_layout(
+        #[case] input: Expression,
+        #[case] expected_validity: [bool; 3],
+    ) -> VortexResult<()> {
+        let fields = [
+            ("x", buffer![1i32, 99, 3].into_array()),
+            (
+                "y",
+                PrimitiveArray::from_option_iter([Some(4i32), Some(5), None]).into_array(),
+            ),
+        ];
+        let storage = StructArray::try_from_iter_with_validity(
+            fields.clone(),
+            Validity::from_iter([true, false, true]),
+        )?
+        .into_array();
+        let ext_dtype = ForeignExtDType::from_parts(
+            *CachedId::new("test.measurement"),
+            vec![],
+            storage.dtype().clone(),
+        )?;
+        let expected_storage = StructArray::try_from_iter_with_validity(
+            fields,
+            Validity::from_iter(expected_validity),
+        )?;
+        let expected = ExtensionArray::try_new(ext_dtype.clone(), expected_storage.into_array())?;
+
+        let reader = write_flat_table(storage)?;
+        let projection = ext_pack(ext_dtype, input).bind(reader.dtype())?;
+        let future = reader.projection_evaluation(&(0..3), &projection, MaskFuture::new_true(3))?;
+        let actual = block_on(|_| future)?;
+
+        assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
+
         Ok(())
     }
 
