@@ -42,7 +42,10 @@ use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
+use crate::layouts::list::ListElementIndex;
+use crate::layouts::list::ListElementIndexBuilder;
 use crate::layouts::list::ListLayout;
+use crate::layouts::repartition::exact_size;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -77,7 +80,17 @@ pub struct ListLayoutStrategy {
     offsets: Arc<dyn LayoutStrategy>,
     validity: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
+    index_spacing: u64,
 }
+
+/// How far apart the entries of a list's [`ListElementIndex`] are, by default: the writer adds
+/// entries each time the uncompressed bytes of the list's elements pass a multiple of this.
+///
+/// A read of some lists then fetches less than this many bytes of elements before the ones it
+/// needs and at most this many after. It is the size the file writer cuts a column into chunks
+/// at by default, so that is about a chunk at either end. The index costs about seven bytes
+/// for each multiple.
+pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {
     /// Routes every child (elements, offsets, validity) and the non-list fallback through
@@ -89,11 +102,20 @@ impl Default for ListLayoutStrategy {
             offsets: Arc::clone(&flat),
             validity: Arc::clone(&flat),
             fallback: flat,
+            index_spacing: INDEX_SPACING_BYTES,
         }
     }
 }
 
 impl ListLayoutStrategy {
+    /// Gives the element index an entry about every `bytes` uncompressed bytes of the list's
+    /// elements. The index always has its first and its last entry, and has only those when
+    /// `bytes` is zero.
+    pub fn with_element_index_spacing(mut self, bytes: u64) -> Self {
+        self.index_spacing = bytes;
+        self
+    }
+
     /// Strategy for the `elements` child.
     pub fn with_elements(mut self, elements: Arc<dyn LayoutStrategy>) -> Self {
         self.elements = elements;
@@ -184,6 +206,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             elements_tx,
             offsets_tx,
             validity_tx,
+            ListElementIndexBuilder::new(self.index_spacing),
         );
 
         // Spawn a writer per child sub-stream, concurrently.
@@ -220,14 +243,21 @@ impl LayoutStrategy for ListLayoutStrategy {
         // child writer's error, which is the cause, ahead of the transpose's.
         let (fanout, layouts) = join(fanout_fut, try_join_all(layout_futures)).await;
         let layouts = layouts?;
-        fanout?;
+        let index = fanout?;
         let mut layouts = layouts.into_iter();
         let elements_layout = layouts.next().vortex_expect("elements layout present");
         let offsets_layout = layouts.next().vortex_expect("offsets layout present");
         let validity_layout =
             is_nullable.then(|| layouts.next().vortex_expect("validity layout present"));
 
-        Ok(ListLayout::new(dtype, elements_layout, offsets_layout, validity_layout).into_layout())
+        Ok(ListLayout::try_new(
+            dtype,
+            elements_layout,
+            offsets_layout,
+            validity_layout,
+            index,
+        )?
+        .into_layout())
     }
 }
 
@@ -260,7 +290,8 @@ async fn transpose_list_column(
     elements_tx: Sender<ChildChunk>,
     offsets_tx: Sender<ChildChunk>,
     validity_tx: Option<Sender<ChildChunk>>,
-) -> VortexResult<()> {
+    mut index: ListElementIndexBuilder,
+) -> VortexResult<ListElementIndex> {
     let mut exec_ctx = session.create_execution_ctx();
     let mut element_base: u64 = 0;
     let mut first = true;
@@ -279,6 +310,10 @@ async fn transpose_list_column(
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
+        let bytes = exact_size(&elements, &mut exec_ctx)?;
+        // Every chunk after the first drops its first offset, which the chunk before it holds.
+        index.append(offsets.as_slice::<u64>(), bytes)?;
+        let offsets = offsets.into_array();
         element_base += n_elements;
         first = false;
 
@@ -317,7 +352,7 @@ async fn transpose_list_column(
             }
         }
     }
-    Ok(())
+    index.finish()
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
@@ -345,7 +380,7 @@ fn global_offsets(
     element_base: u64,
     first: bool,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<PrimitiveArray> {
     let widened = offsets.cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
     let based = if element_base == 0 {
         widened
@@ -359,7 +394,7 @@ fn global_offsets(
         based.slice(1..based.len())?
     };
     // Materialize so the child sub-stream carries a concrete array rather than a lazy expression.
-    Ok(based.execute::<PrimitiveArray>(exec_ctx)?.into_array())
+    based.execute::<PrimitiveArray>(exec_ctx)
 }
 
 /// Matcher for `Array<List>` or `Array<ListView>`.

@@ -3,6 +3,7 @@
 
 //! An experimental structural layout for list-typed columns.
 
+mod element_index;
 mod expr;
 mod plugin;
 mod reader;
@@ -10,6 +11,9 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub use element_index::ListElementIndex;
+pub use element_index::ListElementIndexBuilder;
+pub(crate) use element_index::ListElementIndexMetadata;
 pub use plugin::ListLayoutMetadata;
 use reader::ListReader;
 use vortex_array::dtype::DType;
@@ -18,6 +22,7 @@ use vortex_array::dtype::PType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
@@ -58,11 +63,18 @@ pub use List as ListLayoutEncoding;
 #[derive(Clone, Debug)]
 pub struct ListData {
     offsets_ptype: PType,
+    /// Which element rows hold which lists.
+    index: ListElementIndex,
 }
 
 impl std::fmt::Display for ListData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "offsets: {}", self.offsets_ptype)
+        write!(
+            f,
+            "offsets: {}, index: {} entries",
+            self.offsets_ptype,
+            self.index.list_rows().len()
+        )
     }
 }
 
@@ -151,27 +163,54 @@ impl VTable for List {
 }
 
 impl Layout<List> {
-    /// Construct a list layout from its children.
-    pub fn new(
+    /// Construct a list layout from its children and the index that maps its lists to their
+    /// elements, which must span the lists and lie within the elements.
+    pub fn try_new(
         dtype: DType,
         elements: LayoutRef,
         offsets: LayoutRef,
         validity: Option<LayoutRef>,
-    ) -> Self {
+        index: ListElementIndex,
+    ) -> VortexResult<Self> {
         let row_count = offsets.row_count().saturating_sub(1);
+        Self::validate_index(&index, row_count, elements.row_count())?;
         let offsets_ptype = offsets.dtype().as_ptype();
         let mut children = vec![elements, offsets];
         children.extend(validity);
-        Self::validate_children(&dtype, children.len()).vortex_expect("invalid list children");
-        LayoutParts::new(
+        Self::validate_children(&dtype, children.len())?;
+        Ok(LayoutParts::new(
             List,
             dtype,
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            ListData { offsets_ptype },
+            ListData {
+                offsets_ptype,
+                index,
+            },
         )
-        .into_typed()
+        .into_typed())
+    }
+
+    /// Checks that `index` spans `list_count` lists and lies within `element_count` elements.
+    fn validate_index(
+        index: &ListElementIndex,
+        list_count: u64,
+        element_count: u64,
+    ) -> VortexResult<()> {
+        // The last entry is for the list count and for the element row the last list ends at.
+        let spanned = index.list_rows().last().copied().unwrap_or_default();
+        vortex_ensure_eq!(
+            spanned,
+            list_count,
+            "List element index spans {spanned} lists of {list_count}"
+        );
+        let last = index.element_rows().last().copied().unwrap_or_default();
+        vortex_ensure!(
+            last <= element_count,
+            "List element index maps to element row {last} of {element_count}"
+        );
+        Ok(())
     }
 
     /// Returns the elements child.
@@ -194,6 +233,11 @@ impl Layout<List> {
     /// Returns the integer ptype used by offsets.
     pub fn offsets_ptype(&self) -> PType {
         self.offsets_ptype
+    }
+
+    /// Returns the index that maps the lists to the element rows that hold them.
+    pub fn element_index(&self) -> &ListElementIndex {
+        &self.index
     }
 
     /// Returns the list element dtype.
