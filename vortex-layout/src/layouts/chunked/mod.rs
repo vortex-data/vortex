@@ -132,7 +132,7 @@ impl Layout<Chunked> {
     }
 
     /// Concatenates child layouts in row order, eliding the wrapper for a single child.
-    pub(crate) fn from_chunks(dtype: DType, mut children: Vec<LayoutRef>) -> LayoutRef {
+    pub fn from_chunks(dtype: DType, mut children: Vec<LayoutRef>) -> LayoutRef {
         if children.len() == 1 {
             return children.pop().vortex_expect("one child");
         }

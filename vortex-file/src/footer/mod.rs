@@ -216,6 +216,11 @@ impl Footer {
         self.statistics.as_ref()
     }
 
+    /// Returns the array encoding read context stored in the footer.
+    pub fn array_read_ctx(&self) -> &ReadContext {
+        &self.array_read_ctx
+    }
+
     /// Returns the user-defined metadata segment locators stored in the postscript.
     pub fn metadata_segments(&self) -> impl Iterator<Item = (&str, &SegmentSpec)> {
         self.metadata

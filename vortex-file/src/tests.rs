@@ -3226,6 +3226,70 @@ async fn file_footer_contains_is_compound_sorted() -> VortexResult<()> {
 }
 
 #[tokio::test]
+async fn write_custom_raw_segment_passthrough() -> VortexResult<()> {
+    use vortex_layout::layouts::flat::FlatLayout;
+    use vortex_layout::plan::physical::SegmentScan;
+    use vortex_session::registry::ReadContext;
+
+    let expected = PrimitiveArray::from_iter([1i64, 2, 3, 4, 5]).into_array();
+    let mut src_buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut src_buf, expected.to_array_stream())
+        .await?;
+
+    let src_file = SESSION.open_options().open_buffer(src_buf.freeze())?;
+    let src_read_ctx = src_file.footer().array_read_ctx().clone();
+    let src_plan = src_file.footer().layout().new_plan()?;
+    let seg_scan = src_plan
+        .slot_required(0)?
+        .as_opt::<SegmentScan>()
+        .vortex_expect("flat layout lowers to Filter(SegmentScan)")
+        .clone();
+    let seg_id = seg_scan.data().segment_id();
+    let array_tree = seg_scan.data().array_tree().cloned();
+    let alignment = src_file.footer().segment_map()[*seg_id as usize].alignment;
+
+    let mut dst_buf = ByteBufferMut::empty();
+    let src_segments = src_file.segment_source();
+    let dtype = expected.dtype().clone();
+    let row_count = expected.len() as u64;
+
+    SESSION
+        .write_options()
+        .write_custom(
+            &mut dst_buf,
+            Some(src_read_ctx),
+            move |dst_ctx, dst_sink, mut seq_ptr| async move {
+                let raw = src_segments
+                    .request(seg_id)
+                    .await?
+                    .try_into_host_sync()?
+                    .aligned(alignment);
+                let new_seg_id = dst_sink.write(seq_ptr.advance(), vec![raw]).await?;
+                let dst_read_ctx = ReadContext::new(dst_ctx.array_ctx().to_ids());
+                let layout = FlatLayout::new_with_metadata(
+                    row_count,
+                    dtype,
+                    new_seg_id,
+                    dst_read_ctx,
+                    array_tree,
+                )
+                .into_layout();
+                Ok((layout, None))
+            },
+        )
+        .await?;
+
+    let dst_file = SESSION.open_options().open_buffer(dst_buf.freeze())?;
+    let actual = dst_file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
     let dtype = DType::Struct(
         StructFields::from_iter([("numbers", DType::from(PType::I64))]),

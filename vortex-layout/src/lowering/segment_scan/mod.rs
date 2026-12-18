@@ -62,6 +62,23 @@ impl SegmentScan {
     }
 }
 
+impl SegmentScanData {
+    /// Returns the segment ID read by this scan.
+    pub fn segment_id(&self) -> SegmentId {
+        self.segment_id
+    }
+
+    /// Returns the array read context used to decode this segment.
+    pub fn array_ctx(&self) -> &ReadContext {
+        &self.array_ctx
+    }
+
+    /// Returns the optional inline array encoding tree for this segment.
+    pub fn array_tree(&self) -> Option<&ByteBuffer> {
+        self.array_tree.as_ref()
+    }
+}
+
 impl PlanVTable for SegmentScan {
     type PlanData = SegmentScanData;
     type Metadata = EmptyMetadata;
