@@ -1899,6 +1899,137 @@ impl ::core::fmt::Debug for EncryptionSpec<'_> {
     }
 }
 
+pub enum FieldIdsOffset {}
+
+/// Standardized field ID mapping for a Vortex file's root `DType`, stored in the
+/// `vortex:field_ids` postscript metadata segment.
+#[derive(Copy, Clone, PartialEq)]
+pub struct FieldIds<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for FieldIds<'a> {
+    type Inner = FieldIds<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> FieldIds<'a> {
+    pub const VT_IDS: ::flatbuffers::VOffsetT = 4;
+    pub const VT_VALIDITY: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        FieldIds { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args FieldIdsArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<FieldIds<'bldr>> {
+        let mut builder = FieldIdsBuilder::new(_fbb);
+        if let Some(x) = args.validity { builder.add_validity(x); }
+        if let Some(x) = args.ids { builder.add_ids(x); }
+        builder.finish()
+    }
+
+
+    /// Pre-order field IDs aligned 1:1 with the container slots of the root `DType`.
+    /// Entries whose corresponding bit in `validity` is 0 are ignored (writers emit 0).
+    #[inline]
+    pub fn ids(&self) -> ::flatbuffers::Vector<'a, i32> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, i32>>>(FieldIds::VT_IDS, None).unwrap()}
+    }
+
+    /// Optional LSB-first validity bitmap of length `ceil(ids.len() / 8)`.
+    /// When absent, every slot in `ids` carries a field ID. When present, bit `i` is 1 iff
+    /// slot `i` has a field ID, and unused trailing padding bits in the final byte must be 0.
+    #[inline]
+    pub fn validity(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(FieldIds::VT_VALIDITY, None)}
+    }
+}
+
+impl ::flatbuffers::Verifiable for FieldIds<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, i32>>>("ids", Self::VT_IDS, true)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("validity", Self::VT_VALIDITY, false)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct FieldIdsArgs<'a> {
+    pub ids: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, i32>>>,
+    pub validity: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+}
+
+impl<'a> Default for FieldIdsArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        FieldIdsArgs {
+            ids: None, // required field
+            validity: None,
+        }
+    }
+}
+
+pub struct FieldIdsBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FieldIdsBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_ids(&mut self, ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , i32>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldIds::VT_IDS, ids);
+    }
+
+    #[inline]
+    pub fn add_validity(&mut self, validity: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldIds::VT_VALIDITY, validity);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> FieldIdsBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        FieldIdsBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<FieldIds<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, FieldIds::VT_IDS,"ids");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for FieldIds<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("FieldIds");
+        ds.field("ids", &self.ids());
+        ds.field("validity", &self.validity());
+        ds.finish()
+    }
+}
+
 /// Verifies that a buffer of bytes contains a `Postscript`
 /// and returns it.
 /// Note that verification is still experimental and may not

@@ -175,6 +175,21 @@ table EncryptionSpec {
 }
 // [footer]
 
+// [field_ids]
+/// Standardized field ID mapping for a Vortex file's root `DType`, stored in the
+/// `vortex:field_ids` postscript metadata segment.
+table FieldIds {
+    /// Pre-order field IDs aligned 1:1 with the container slots of the root `DType`.
+    /// Entries whose corresponding bit in `validity` is 0 are ignored (writers emit 0).
+    ids: [int32] (required);
+    /// Optional LSB-first validity bitmap of length `ceil(ids.len() / 8)`.
+    /// When absent, every slot in `ids` carries a field ID. When present, bit `i` is 1 iff
+    /// slot `i` has a field ID, and unused trailing padding bits in the final byte must be 0.
+    validity: [ubyte];
+}
+// [field_ids]
+
+root_type FieldIds;
 root_type FileStatistics;
 root_type Footer;
 root_type Postscript;
