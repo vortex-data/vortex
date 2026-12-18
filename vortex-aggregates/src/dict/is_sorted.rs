@@ -17,7 +17,8 @@ use crate::is_sorted::is_strict_sorted;
 
 /// Dict-specific is_sorted kernel.
 ///
-/// If both values and codes are sorted (with the same strictness), then the dict array is sorted.
+/// Sorted codes into sorted values produce sorted rows. Strict order also requires that null
+/// codes and null values do not combine into duplicate decoded nulls.
 #[derive(Debug)]
 pub(crate) struct DictIsSortedKernel;
 
@@ -41,6 +42,11 @@ impl DynAggregateKernel for DictIsSortedKernel {
         }
 
         let strict = acc.args().options.strict;
+
+        // Both sequences can start with one null, yet decode to two leading nulls.
+        if strict && dict.codes().dtype().is_nullable() && dict.values().dtype().is_nullable() {
+            return Ok(false);
+        }
 
         let result = if strict {
             is_strict_sorted(dict.values(), ctx)? && is_strict_sorted(dict.codes(), ctx)?

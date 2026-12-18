@@ -11120,9 +11120,13 @@ dependencies = [
  "vortex-compute",
  "vortex-error",
  "vortex-hegel",
+ "vortex-json",
  "vortex-mask",
  "vortex-session",
+ "vortex-temporal",
+ "vortex-tensor",
  "vortex-utils",
+ "vortex-uuid",
 ]
 
 [[package]]
@@ -12192,6 +12196,7 @@ dependencies = [
  "vortex-file",
  "vortex-functions",
  "vortex-io",
+ "vortex-json",
  "vortex-mask",
  "vortex-metrics",
  "vortex-scan",

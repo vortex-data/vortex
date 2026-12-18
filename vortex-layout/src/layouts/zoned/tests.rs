@@ -8,10 +8,22 @@ use std::sync::Arc;
 
 use prost::Message;
 use rstest::rstest;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
 use vortex_array::ArrayContext;
+use vortex_array::ArrayRef;
+use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
+use vortex_array::MaskFuture;
+use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -28,6 +40,7 @@ use vortex_io::runtime::Handle;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
+use vortex_json::Json;
 use vortex_mask::Mask;
 use vortex_scan::execution::zone_map::aggregate_stats_table_dtype;
 use vortex_session::VortexSession;
@@ -48,6 +61,7 @@ use crate::layouts::zoned::ZonedLayout;
 use crate::layouts::zoned::plugin::ZoneMapMetadata;
 use crate::layouts::zoned::plugin::ZonedMetadata;
 use crate::layouts::zoned::plugin::ZonedV2Metadata;
+use crate::layouts::zoned::schema::aggregate_specs_from_fns;
 use crate::layouts::zoned::schema::unknown_aggregate_spec;
 use crate::layouts::zoned::writer::ZoneMapOptions;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
@@ -395,6 +409,75 @@ fn an_unknown_aggregate_is_written_back(#[case] several: bool) -> VortexResult<(
     assert_eq!(written.serialized_id, serialized.serialized_id);
     assert_eq!(written.metadata, serialized.metadata);
     Ok(())
+}
+
+#[test]
+fn old_zoned_json_min_max_leaves_data_readable() -> VortexResult<()> {
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        vortex_json::initialize(&session);
+
+        let storage = VarBinViewArray::from_iter_nullable_str([Some("2"), None, Some("1")]);
+        let array = ExtensionArray::try_from_storage::<Json>(EmptyMetadata, storage.into_array())?
+            .into_array();
+
+        // The old writer ordered JSON by its UTF-8 storage. Its bounds were themselves JSON.
+        let mut exec = session.create_execution_ctx();
+        let max = array.slice(0..1)?.execute::<ExtensionArray>(&mut exec)?;
+        let min = array.slice(2..3)?.execute::<ExtensionArray>(&mut exec)?;
+        let options = NumericalAggregateOpts::skip_nans();
+        let max_fn = Max.bind(options);
+        let min_fn = Min.bind(options);
+        let bounds = StructArray::from_fields(&[
+            (max_fn.to_string(), max.into_array()),
+            (min_fn.to_string(), min.into_array()),
+        ])?;
+
+        let metadata = ZonedMetadata {
+            zone_len: 3,
+            logical_stats: true,
+            aggregate_specs: aggregate_specs_from_fns(&[max_fn, min_fn])?,
+        };
+        let serialized = LayoutSerialization {
+            serialized_id: zoned_v1_id(),
+            metadata: metadata.serialize(),
+        };
+
+        let segments = Arc::new(TestSegments::default());
+        let data = write_flat(array.clone(), &segments, &session).await?;
+        let zones = write_flat(bounds.into_array(), &segments, &session).await?;
+        let layout = read(&serialized, vec![data, zones], &session)?;
+        assert!(!layout.as_::<Zoned>().zone_maps()[0].is_readable());
+
+        let reader = layout.new_reader("col".into(), segments, &session, &Default::default())?;
+        let projection = root().bind(array.dtype())?;
+        let result = reader
+            .projection_evaluation(&(0..3), &projection, MaskFuture::new_true(3))?
+            .await?;
+
+        assert_arrays_eq!(result, array, &mut exec);
+
+        Ok(())
+    })
+}
+
+async fn write_flat(
+    array: ArrayRef,
+    segments: &Arc<TestSegments>,
+    session: &VortexSession,
+) -> VortexResult<LayoutRef> {
+    let (ptr, eof) = SequenceId::root().split();
+    let stream = array.to_array_stream().sequenced(ptr);
+
+    FlatLayoutStrategy::default()
+        .write_stream(
+            ArrayContext::empty().into(),
+            Arc::<TestSegments>::clone(segments),
+            stream,
+            eof,
+            session,
+        )
+        .await
 }
 
 /// The number of zones does not depend on the aggregates, so the table of a zone map whose

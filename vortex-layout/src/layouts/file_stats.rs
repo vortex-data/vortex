@@ -11,10 +11,8 @@ use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
-use vortex_aggregates::is_constant::IsConstant;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
-use vortex_aggregates::min_max::MinMax;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
@@ -31,7 +29,6 @@ use vortex_array::aggregate_fn::definedness::DefinedBatch;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldName;
@@ -51,7 +48,6 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
-use crate::layouts::zoned::aggregates::bloom_filter::BloomFilter;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -363,22 +359,6 @@ fn fills_legacy_stat_slot(aggregate_fn: &AggregateFnRef) -> bool {
 ///
 /// Readers may still need the state dtype to decode a statistic that writers now omit.
 pub(super) fn writable_stat_dtype(dtype: &DType, aggregate: &AggregateFnRef) -> Option<DType> {
-    let claim = if aggregate.is::<Min>()
-        || aggregate.is::<Max>()
-        || aggregate.is::<MinMax>()
-        || aggregate.is::<BoundedMin>()
-        || aggregate.is::<BoundedMax>()
-    {
-        Some(Claim::Ord)
-    } else if aggregate.is::<IsConstant>() || aggregate.is::<BloomFilter>() {
-        Some(Claim::Eq)
-    } else {
-        None
-    };
-    if claim.is_some_and(|claim| !dtype.holds(claim)) {
-        return None;
-    }
-
     aggregate.return_dtype(dtype)?;
     aggregate.state_dtype(dtype)
 }

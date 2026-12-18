@@ -57,10 +57,6 @@ use crate::layouts::zoned::aggregates::bloom_filter::is_bloom_valid_dtype;
 #[derive(Clone, Debug)]
 pub(super) struct BloomContains;
 
-fn supports_lookup(dtype: &DType) -> bool {
-    dtype.holds(Claim::Eq) && is_bloom_valid_dtype(dtype)
-}
-
 impl ScalarFnVTable for BloomContains {
     type Options = BloomOptions;
 
@@ -98,7 +94,7 @@ impl ScalarFnVTable for BloomContains {
         );
 
         vortex_ensure!(
-            supports_lookup(&args[1]),
+            is_bloom_valid_dtype(&args[1]),
             "bloom filter needle value type is unsupported"
         );
 
@@ -111,7 +107,7 @@ impl ScalarFnVTable for BloomContains {
         _options: &Self::Options,
         args: &[DType],
     ) -> bool {
-        matches!(args, [DType::Binary(_), needle] if supports_lookup(needle))
+        matches!(args, [DType::Binary(_), needle] if is_bloom_valid_dtype(needle))
     }
 
     fn execute(
@@ -282,7 +278,7 @@ impl StatsRewriteRule for BloomEqRewrite {
         };
 
         // Bloom filters omit nulls, so a null literal cannot prove inequality.
-        if literal.as_::<Literal>().is_null() || !supports_lookup(column.dtype()) {
+        if literal.as_::<Literal>().is_null() || !is_bloom_valid_dtype(column.dtype()) {
             return Ok(None);
         }
 

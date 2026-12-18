@@ -28,6 +28,7 @@ use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -109,8 +110,7 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         return Ok(false);
     }
 
-    // The aggregate does not support null and variant dtypes. Such an array is constant if it has
-    // one value, is constant-encoded or is all null. A null-dtype array is always all null.
+    // These cases establish constancy without comparing values.
     if IsConstant
         .return_dtype(&EmptyOptions, array.dtype())
         .is_none()
@@ -157,7 +157,8 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
     }
 
     let stats = batch.statistics();
-    if let Precision::Exact(min) = stats.get(Stat::Min)
+    if batch.dtype().holds(Claim::Ord)
+        && let Precision::Exact(min) = stats.get(Stat::Min)
         && let Precision::Exact(max) = stats.get(Stat::Max)
         && min == max
         // Extrema skip NaNs even for extensions whose storage is floating point.
@@ -331,17 +332,14 @@ impl AggregateFnVTable for IsConstant {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(DType::Bool(Nullability::NonNullable)),
-        }
+        (!matches!(input_dtype, DType::Null) && supports_is_constant(input_dtype))
+            .then_some(DType::Bool(Nullability::NonNullable))
     }
 
-    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(make_is_constant_partial_dtype(input_dtype)),
-        }
+    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        self.return_dtype(options, input_dtype)?;
+
+        Some(make_is_constant_partial_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -443,6 +441,8 @@ impl AggregateFnVTable for IsConstant {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Eq, "is_constant")?;
+
         if !partial.is_constant || batch.is_empty() {
             return Ok(());
         }

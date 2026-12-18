@@ -28,6 +28,7 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -56,6 +57,7 @@ use self::fixed_size_list::accumulate_fixed_size_list;
 use self::primitive::accumulate_primitive;
 use self::varbinview::accumulate_varbinview;
 use crate::fixed_size_bytes::is_fixed_size_bytes;
+use crate::supports_ordered_kernel;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
@@ -76,6 +78,10 @@ pub fn min_max(
     ctx: &mut ExecutionCtx,
     options: NumericalAggregateOpts,
 ) -> VortexResult<Option<MinMaxResult>> {
+    if !array.dtype().holds(Claim::Ord) {
+        return Ok(None);
+    }
+
     if !options.skip_nans && has_nan_values(array.dtype()) {
         match array.statistics().get_as::<u64>(Stat::NaNCount) {
             // NaN-free: identical to the NaN-skipping path below, including its stat caching.
@@ -115,7 +121,7 @@ pub fn min_max(
     }
 
     // Short-circuit for dtypes this helper cannot currently compute.
-    if !minmax_compute_supported_dtype(array.dtype()) {
+    if !supports_ordered_kernel(array.dtype()) {
         return Ok(None);
     }
 
@@ -156,7 +162,7 @@ pub fn columnar_min_max(
     options: NumericalAggregateOpts,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<MinMaxResult>> {
-    if !minmax_compute_supported_dtype(batch.dtype()) {
+    if !supports_ordered_kernel(batch.dtype()) {
         return Ok(None);
     }
 
@@ -330,6 +336,7 @@ fn minmax_value_dtype(dtype: &DType) -> DType {
     dtype.try_as_nonnullable().unwrap_or_else(|| dtype.clone())
 }
 
+/// Expression binding also supports list extrema, even when the kernels cannot compute them.
 fn minmax_supported_dtype(input_dtype: &DType) -> bool {
     match input_dtype {
         DType::Bool(_)
@@ -337,31 +344,13 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
         | DType::Decimal(..)
         | DType::Utf8(..)
         | DType::Binary(..)
-        | DType::FixedSizeBinary(..)
-        | DType::Extension(..) => true,
-        DType::List(element_dtype, _) => minmax_supported_dtype(element_dtype),
-        DType::FixedSizeList(element_dtype, ..) => minmax_supported_dtype(element_dtype),
+        | DType::FixedSizeBinary(..) => true,
+        DType::Extension(_) => input_dtype.holds(Claim::Ord),
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => {
+            minmax_supported_dtype(element)
+        }
         _ => false,
     }
-}
-
-/// Returns whether [`min_max`] can currently compute extrema for this logical dtype.
-///
-/// This is intentionally narrower than [`minmax_supported_dtype`]. List and fixed-size-list
-/// extrema have a defined output dtype for aggregate expression lowering, but the accumulator does
-/// not yet implement lexicographic list comparison. Fixed-size lists of non-nullable `u8` are the
-/// exception: they compare by byte.
-pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
-    matches!(
-        input_dtype,
-        DType::Bool(_)
-            | DType::Primitive(..)
-            | DType::Decimal(..)
-            | DType::Utf8(..)
-            | DType::Binary(..)
-            | DType::FixedSizeBinary(..)
-            | DType::Extension(..)
-    ) || is_fixed_size_bytes(input_dtype)
 }
 
 impl AggregateFnVTable for MinMax {
@@ -485,6 +474,8 @@ impl AggregateFnVTable for MinMax {
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        batch.dtype().require_claim(Claim::Ord, "min_max")?;
+
         match batch {
             Columnar::Constant(c) => {
                 if c.is_empty() {

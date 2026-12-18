@@ -12,10 +12,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use vortex_aggregates::max::Max;
-use vortex_aggregates::min::Min;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::Claim;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_session::VortexSession;
@@ -63,12 +60,6 @@ pub fn stat_expr(
     // A derivation can return a literal without reading a materialized state, but it still
     // cannot support an aggregate whose result type is undefined for this expression.
     aggregate_fn.return_dtype(expr.dtype())?;
-
-    // Even an equality predicate can turn into a range check during pruning. Check the
-    // logical order before deriving bounds from a literal or reading them from a column.
-    if (aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>()) && !expr.dtype().holds(Claim::Ord) {
-        return None;
-    }
 
     if let Some(scalar_fn) = expr.as_scalar()
         && let Some(derivation) = session.stats().stat_derivation_for(scalar_fn.id())
