@@ -483,6 +483,14 @@ pub(super) fn omit_list_bounds(dtype: &DType) -> bool {
     dtype.is_fixed_size_list() && exceeds_bound_limit(dtype)
 }
 
+/// The statistics the writer computes for each chunk before compression.
+pub(super) fn default_stats(dtype: &DType) -> Arc<[Stat]> {
+    let skip_bounds = omit_list_bounds(dtype);
+    Stat::all()
+        .filter(|stat| !skip_bounds || !matches!(stat, Stat::Min | Stat::Max))
+        .collect()
+}
+
 /// The default maximum and minimum for file statistics and zone maps.
 pub(super) fn default_bounds(dtype: &DType) -> Option<[AggregateFnRef; 2]> {
     match dtype {

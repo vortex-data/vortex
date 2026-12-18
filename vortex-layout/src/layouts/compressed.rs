@@ -21,7 +21,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
-use crate::layouts::file_stats::omit_list_bounds;
+use crate::layouts::file_stats::default_stats;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -113,12 +113,7 @@ impl LayoutStrategy for CompressingStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let compressor = Arc::clone(&self.compressor);
-        let stats = self.stats.clone().unwrap_or_else(|| {
-            let skip_bounds = omit_list_bounds(&dtype);
-            Stat::all()
-                .filter(|stat| !skip_bounds || !matches!(stat, Stat::Min | Stat::Max))
-                .collect()
-        });
+        let stats = self.stats.clone().unwrap_or_else(|| default_stats(&dtype));
         let session = session.clone();
         let compute_session = session.clone();
         let backpressure = ctx.backpressure().clone();
