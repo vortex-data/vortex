@@ -62,6 +62,11 @@ pub trait Benchmark: Send + Sync {
         None
     }
 
+    /// Expected number of rows for one query, or `None` to skip its row-count check.
+    fn expected_row_count(&self, query_idx: usize) -> Option<usize> {
+        self.expected_row_counts()?.get(query_idx).copied()
+    }
+
     fn dataset(&self) -> BenchmarkDataset;
 
     /// Repo-relative path of the markdown explainer for this benchmark suite, linked from the

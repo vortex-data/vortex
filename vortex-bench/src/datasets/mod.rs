@@ -88,6 +88,7 @@ pub enum BenchmarkDataset {
     StatPopGen { n_rows: u64 },
     #[serde(rename = "polarsignals")]
     PolarSignals { n_rows: usize },
+    /// Retained for results written before run-end export joined the main suite as Q13.
     #[serde(rename = "polarsignals-export")]
     PolarSignalsExport { n_rows: usize },
     #[serde(rename = "fineweb")]
