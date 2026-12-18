@@ -272,7 +272,7 @@ mod tests {
 
     /// Metadata for [`three_row_children`] with `u64` offsets.
     fn u64_offsets_metadata() -> Vec<u8> {
-        ListLayoutMetadata::new(PType::U64, &ListElementIndex::spanning(3, 5)).encode_to_vec()
+        ListLayoutMetadata::new(PType::U64, &ListElementIndex::trivial(3, 5)).encode_to_vec()
     }
 
     /// A flat layout that is only deserialized, never read.
@@ -460,7 +460,7 @@ mod tests {
     fn test_metadata_is_stable() -> VortexResult<()> {
         let children = || three_row_children(Nullability::NonNullable);
         let index = ListElementIndex::try_new(vec![0, 2, 3], vec![0, 4, 5])?;
-        let layout = ListLayout::try_new_indexed(
+        let layout = ListLayout::try_new(
             list_dtype(Nullability::NonNullable),
             children().remove(0),
             children().remove(1),
@@ -481,7 +481,7 @@ mod tests {
         let dtype = list_dtype(Nullability::NonNullable);
         let children = || three_row_children(Nullability::NonNullable);
         let index = ListElementIndex::try_new(vec![0, 2, 3], vec![1, 4, 5])?;
-        let layout = ListLayout::try_new_indexed(
+        let layout = ListLayout::try_new(
             dtype.clone(),
             children().remove(0),
             children().remove(1),
@@ -528,7 +528,7 @@ mod tests {
     fn test_deserialize_rejects_unknown_offsets_ptype() -> VortexResult<()> {
         let metadata = ListLayoutMetadata {
             offsets_ptype: 11,
-            ..ListLayoutMetadata::new(PType::U64, &ListElementIndex::spanning(3, 5))
+            ..ListLayoutMetadata::new(PType::U64, &ListElementIndex::trivial(3, 5))
         }
         .encode_to_vec();
         assert_deserialize_err(
@@ -540,7 +540,7 @@ mod tests {
         );
 
         assert_eq!(
-            ListLayoutMetadata::new(PType::U32, &ListElementIndex::spanning(3, 5))
+            ListLayoutMetadata::new(PType::U32, &ListElementIndex::trivial(3, 5))
                 .get_offsets_ptype()?,
             PType::U32
         );
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn test_deserialize_rejects_non_integer_offsets_ptype() {
         let metadata =
-            ListLayoutMetadata::new(PType::F32, &ListElementIndex::spanning(3, 5)).encode_to_vec();
+            ListLayoutMetadata::new(PType::F32, &ListElementIndex::trivial(3, 5)).encode_to_vec();
         let mut children = three_row_children(Nullability::NonNullable);
         children[1] = flat(4, DType::Primitive(PType::F32, Nullability::NonNullable));
         assert_deserialize_err(

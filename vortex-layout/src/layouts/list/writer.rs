@@ -251,7 +251,7 @@ impl LayoutStrategy for ListLayoutStrategy {
         let validity_layout =
             is_nullable.then(|| layouts.next().vortex_expect("validity layout present"));
 
-        Ok(ListLayout::try_new_indexed(
+        Ok(ListLayout::try_new(
             dtype,
             elements_layout,
             offsets_layout,

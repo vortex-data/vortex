@@ -63,8 +63,10 @@ impl ListElementIndex {
         })
     }
 
-    /// The index that says only that `list_count` lists lie among `element_count` elements.
-    pub fn spanning(list_count: u64, element_count: u64) -> Self {
+    /// The index with no entry between its first and its last: it says only that `list_count`
+    /// lists lie among `element_count` elements. It is the index of a column of no lists, and
+    /// of one whose elements are too few for a writer to give it another entry.
+    pub fn trivial(list_count: u64, element_count: u64) -> Self {
         let (list_rows, element_rows): (Vec<u64>, Vec<u64>) = match list_count {
             0 => (vec![0], vec![0]),
             _ => (vec![0, list_count], vec![0, element_count]),
@@ -172,13 +174,13 @@ mod tests {
     fn an_index_of_no_lists_has_one_entry() -> VortexResult<()> {
         let index = ListElementIndex::try_new(vec![0], vec![7])?;
         assert_eq!(index.element_range(0..0), 0..0);
-        assert_eq!(ListElementIndex::spanning(0, 5).list_rows(), &[0]);
+        assert_eq!(ListElementIndex::trivial(0, 5).list_rows(), &[0]);
         Ok(())
     }
 
     #[test]
-    fn a_spanning_index_maps_any_lists_to_every_element() {
-        let index = ListElementIndex::spanning(8, 100);
+    fn a_trivial_index_maps_any_lists_to_every_element() {
+        let index = ListElementIndex::trivial(8, 100);
         assert_eq!(index.element_range(3..4), 0..100);
         assert_eq!(index.element_range(0..8), 0..100);
     }

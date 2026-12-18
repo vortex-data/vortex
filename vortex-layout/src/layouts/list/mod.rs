@@ -161,51 +161,22 @@ impl VTable for List {
 }
 
 impl Layout<List> {
-    /// Construct a list layout from its children, with an index that says only that the lists
-    /// lie among all the elements.
-    pub fn new(
-        dtype: DType,
-        elements: LayoutRef,
-        offsets: LayoutRef,
-        validity: Option<LayoutRef>,
-    ) -> Self {
-        let index =
-            ListElementIndex::spanning(offsets.row_count().saturating_sub(1), elements.row_count());
-        Self::new_unchecked(dtype, elements, offsets, validity, index)
-    }
-
     /// Construct a list layout from its children and the index that maps its lists to their
     /// elements, which must span the lists and lie within the elements.
-    pub fn try_new_indexed(
+    pub fn try_new(
         dtype: DType,
         elements: LayoutRef,
         offsets: LayoutRef,
         validity: Option<LayoutRef>,
         index: ListElementIndex,
     ) -> VortexResult<Self> {
-        Self::validate_index(
-            &index,
-            offsets.row_count().saturating_sub(1),
-            elements.row_count(),
-        )?;
-        Ok(Self::new_unchecked(
-            dtype, elements, offsets, validity, index,
-        ))
-    }
-
-    fn new_unchecked(
-        dtype: DType,
-        elements: LayoutRef,
-        offsets: LayoutRef,
-        validity: Option<LayoutRef>,
-        index: ListElementIndex,
-    ) -> Self {
         let row_count = offsets.row_count().saturating_sub(1);
+        Self::validate_index(&index, row_count, elements.row_count())?;
         let offsets_ptype = offsets.dtype().as_ptype();
         let mut children = vec![elements, offsets];
         children.extend(validity);
-        Self::validate_children(&dtype, children.len()).vortex_expect("invalid list children");
-        LayoutParts::new(
+        Self::validate_children(&dtype, children.len())?;
+        Ok(LayoutParts::new(
             List,
             dtype,
             row_count,
@@ -216,7 +187,7 @@ impl Layout<List> {
                 index,
             },
         )
-        .into_typed()
+        .into_typed())
     }
 
     /// Checks that `index` spans `list_count` lists and lies within `element_count` elements.
