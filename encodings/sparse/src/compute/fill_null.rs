@@ -8,6 +8,7 @@ use vortex_array::IntoArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::fill_null::FillNullKernel;
+use vortex_array::scalar_fn::builtin::fill_null::filled_dtype;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -24,10 +25,11 @@ impl FillNullKernel for Sparse {
         fill_value: &Scalar,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let dtype = filled_dtype(array.dtype(), fill_value);
         let new_fill = if array.fill_scalar().is_null() {
-            fill_value.clone()
+            fill_value.cast(&dtype)?
         } else {
-            array.fill_scalar().cast(fill_value.dtype())?
+            array.fill_scalar().cast(&dtype)?
         };
 
         let new_patches = array
@@ -49,13 +51,17 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Sparse;
@@ -100,5 +106,49 @@ mod tests {
         let baseline = canonical_input.fill_null(fill).unwrap();
 
         assert_arrays_eq!(kernel, baseline, &mut ctx);
+    }
+
+    /// The result keeps the nested nullability of the input when the fill has a non-nullable field.
+    #[test]
+    fn fill_keeps_input_nested_nullability() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let struct_ = |nullability| DType::struct_([("a", nullable_i32())], nullability);
+        let values = StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            vec![PrimitiveArray::from_option_iter([Some(1i32), Some(2)]).into_array()],
+            2,
+            Validity::AllValid,
+        )?
+        .into_array();
+        let array = Sparse::try_new(
+            buffer![0u64, 2].into_array(),
+            values,
+            4,
+            Scalar::null(struct_(Nullability::Nullable)),
+            &mut ctx,
+        )?
+        .into_array();
+        let fill = Scalar::struct_(
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
+            [Scalar::from(7i32)],
+        );
+
+        let filled = array.fill_null(fill)?.execute::<Canonical>(&mut ctx)?;
+
+        let expected = StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            vec![
+                PrimitiveArray::from_option_iter([Some(1i32), Some(7), Some(2), Some(7)])
+                    .into_array(),
+            ],
+            4,
+            Validity::NonNullable,
+        )?;
+        assert_eq!(filled.dtype(), &struct_(Nullability::NonNullable));
+        assert_arrays_eq!(filled.into_array(), expected, &mut ctx);
+        Ok(())
     }
 }

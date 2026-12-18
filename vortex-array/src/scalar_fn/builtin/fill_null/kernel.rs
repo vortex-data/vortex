@@ -108,31 +108,42 @@ pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Opti
         return Ok(Some(array.clone()));
     }
 
+    let dtype = filled_dtype(array.dtype(), fill_value);
+
     // If the array has no nulls, fill_null is a no-op (just cast for nullability).
     if matches!(array.validity()?, Validity::AllValid) {
-        return array.clone().cast(fill_value.dtype().clone()).map(Some);
+        return array.clone().cast(dtype).map(Some);
     }
 
     // If all values are null, replace the entire array with the fill value.
     if array.validity()?.definitely_all_null() {
         return Ok(Some(
-            ConstantArray::new(fill_value.clone(), array.len()).into_array(),
+            ConstantArray::new(fill_value.cast(&dtype)?, array.len()).into_array(),
         ));
     }
 
     Ok(None)
 }
 
+/// Returns the dtype of filling the nulls of a nullable `input` with the non-null `fill_value`.
+///
+/// This is the return dtype of fill_null: the input dtype, with nested nullability included, and
+/// the top-level nullability of the fill.
+pub fn filled_dtype(input: &DType, fill_value: &Scalar) -> DType {
+    input.with_nullability(fill_value.dtype().nullability())
+}
+
 /// Fill null on a [`ConstantArray`] by replacing null scalars with the fill value,
-/// or casting non-null scalars to the fill value's dtype.
+/// or casting non-null scalars to the dtype of the result.
 pub(crate) fn fill_null_constant(
     array: ArrayView<Constant>,
     fill_value: &Scalar,
 ) -> VortexResult<ArrayRef> {
+    let dtype = filled_dtype(array.dtype(), fill_value);
     let scalar = if array.scalar().is_null() {
-        fill_value.clone()
+        fill_value.cast(&dtype)?
     } else {
-        array.scalar().cast(fill_value.dtype())?
+        array.scalar().cast(&dtype)?
     };
     Ok(ConstantArray::new(scalar, array.len()).into_array())
 }
@@ -234,13 +245,17 @@ mod tests {
 
     use super::short_circuit;
     use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
+    use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
@@ -254,6 +269,7 @@ mod tests {
     use crate::scalar_fn::EmptyOptions;
     use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::fill_null::FillNull;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
@@ -296,6 +312,60 @@ mod tests {
 
         assert_eq!(result.dtype(), &struct_(Nullable));
         Ok(())
+    }
+
+    /// Inputs that fill_null answers without an encoding-specific kernel take the nested
+    /// nullability of the input, not of the fill, as the declared return dtype does.
+    #[rstest]
+    #[case::all_valid(structs(Validity::AllValid), 1)]
+    #[case::all_null(structs(Validity::AllInvalid), 7)]
+    #[case::constant(
+        ConstantArray::new(Scalar::struct_(struct_(Nullable), [Scalar::from(Some(1i32))]), 2)
+            .into_array(),
+        1
+    )]
+    #[case::chunked(
+        ChunkedArray::try_new(
+            vec![structs(Validity::AllInvalid), structs(Validity::AllInvalid)],
+            struct_(Nullable),
+        )
+        .vortex_expect("valid chunks")
+        .into_array(),
+        7
+    )]
+    fn fill_keeps_input_nested_nullability(
+        #[case] input: ArrayRef,
+        #[case] expected_value: i32,
+        #[values(NonNullable, Nullable)] fill_nullability: Nullability,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fill = Scalar::struct_(
+            DType::struct_([("a", int(NonNullable))], fill_nullability),
+            [Scalar::from(7i32)],
+        );
+        let expected_dtype = struct_(fill_nullability);
+        let fill = ConstantArray::new(fill, input.len()).into_array();
+
+        let filled = FillNull::try_new(input, fill)?
+            .into_array()
+            .execute::<Canonical>(&mut ctx)?
+            .into_array();
+
+        assert_eq!(filled.dtype(), &expected_dtype);
+        let expected = ConstantArray::new(
+            Scalar::struct_(expected_dtype, [Scalar::from(Some(expected_value))]),
+            filled.len(),
+        );
+        assert_arrays_eq!(filled, expected, &mut ctx);
+        Ok(())
+    }
+
+    /// Two rows of `{a: 1}` with type [`struct_`] and the given validity.
+    fn structs(validity: Validity) -> ArrayRef {
+        let field = PrimitiveArray::from_option_iter([Some(1i32), Some(1)]).into_array();
+        StructArray::try_new(FieldNames::from_iter(["a"]), vec![field], 2, validity)
+            .vortex_expect("valid struct")
+            .into_array()
     }
 
     fn int(nullability: Nullability) -> DType {
