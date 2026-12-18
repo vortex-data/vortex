@@ -38,6 +38,7 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Patched;
+use vortex_array::arrays::PiecewiseSequence;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -91,6 +92,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -105,6 +107,7 @@ use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
+use crate::schemes::integer::PiecewiseSequenceScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
 #[cfg(feature = "zstd")]
@@ -355,12 +358,19 @@ fn test_delta_chosen_for_restarting_series() -> VortexResult<()> {
     }))
     .into_array();
 
-    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
-        .unrestricted()
+    // Preserve Delta coverage when the writer cannot use the unstable wire format.
+    let builder = BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
+    let without_piecewise = builder
+        .clone()
+        .exclude_schemes([PiecewiseSequenceScheme.id()])
         .build();
-    let compressed = assert_roundtrip(&compressor, &input)?;
-    assert!(compressed.is::<Delta>());
-    assert!(compressed.nbytes() * 16 < input.nbytes());
+    let delta = assert_roundtrip(&without_piecewise, &input)?;
+    assert!(delta.is::<Delta>());
+    assert!(delta.nbytes() * 16 < input.nbytes());
+
+    let piecewise = assert_roundtrip(&builder.build(), &input)?;
+    assert!(piecewise.is::<PiecewiseSequence>());
+    assert!(piecewise.nbytes() < delta.nbytes());
 
     Ok(())
 }
