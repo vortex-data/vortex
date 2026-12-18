@@ -14,6 +14,8 @@ use arrow_array::types::Int32Type;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayVTable;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -22,8 +24,11 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::Slice;
+use vortex_array::arrays::SliceArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability::NonNullable;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
@@ -32,6 +37,10 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::ArrowExport;
+use crate::ArrowExportOptions;
+use crate::ArrowSessionExt;
+use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -55,6 +64,91 @@ fn ends_i32(exported: &ArrowArrayRef) -> VortexResult<Vec<i32>> {
 
 fn flat(exported: &ArrowArrayRef, to: &DataType) -> VortexResult<ArrowArrayRef> {
     Ok(arrow_cast::cast(exported.as_ref(), to)?)
+}
+
+fn export_boolean_rows(
+    array: ArrayRef,
+    _: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let values = array.execute_arrow_with_options(
+        Some(&Field::new("values", DataType::Boolean, false)),
+        options,
+        ctx,
+    )?;
+    // Redundant run boundaries distinguish this exporter without changing logical values.
+    let ends = Int32Array::from_iter_values(1..=i32::try_from(values.len())?);
+    Ok(ArrowExport::Exported(Arc::new(
+        RunArray::<Int32Type>::try_new(&ends, &values)?,
+    )))
+}
+
+#[test]
+fn chunked_runs_use_registered_exporter() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    session.arrow().register_encoding_exporter(
+        ArrowTypeKind::run_end_encoded(),
+        Slice.id(),
+        export_boolean_rows,
+    );
+    let sliced = SliceArray::new(
+        BoolArray::from_iter([false, true, true, false, false, true]).into_array(),
+        1..5,
+    )
+    .into_array();
+    let chunked = ChunkedArray::try_new(
+        [sliced, ConstantArray::new(false, 2).into_array()],
+        DType::Bool(NonNullable),
+    )?
+    .into_array();
+    let data_type = super::ree_data_type(
+        &DataType::Int32,
+        &Field::new("values", DataType::Boolean, true),
+    );
+    let exported = chunked.execute_arrow(
+        Some(&Field::new("", data_type, false)),
+        &mut session.create_execution_ctx(),
+    )?;
+    assert_eq!(ends_i32(&exported)?, vec![1, 2, 3, 4, 6]);
+    assert_eq!(
+        flat(&exported, &DataType::Boolean)?.as_ref(),
+        &BooleanArray::from(vec![true, true, false, false, false, false]) as &dyn Array
+    );
+    Ok(())
+}
+
+#[test]
+fn masked_validity_uses_registered_exporter() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    session.arrow().register_encoding_exporter(
+        ArrowTypeKind::run_end_encoded(),
+        Slice.id(),
+        export_boolean_rows,
+    );
+    let mut ctx = session.create_execution_ctx();
+    let validity = SliceArray::new(
+        BoolArray::from_iter([false, true, true, false, false, true]).into_array(),
+        1..5,
+    )
+    .into_array();
+    let masked = MaskedArray::try_new(
+        ConstantArray::new(7i32, 4).into_array(),
+        Validity::Array(validity),
+        &mut ctx,
+    )?
+    .into_array();
+    let data_type = super::ree_data_type(
+        &DataType::Int32,
+        &Field::new("values", DataType::Int32, true),
+    );
+    let exported = masked.execute_arrow(Some(&Field::new("", data_type, true)), &mut ctx)?;
+    assert_eq!(ends_i32(&exported)?, vec![1, 2, 3, 4]);
+    assert_eq!(
+        flat(&exported, &DataType::Int32)?.as_ref(),
+        &Int32Array::from(vec![Some(7), Some(7), None, None]) as &dyn Array
+    );
+    Ok(())
 }
 
 #[test]
@@ -153,7 +247,7 @@ fn chunked_runs_rebase() -> VortexResult<()> {
     .into_array();
     let sliced_runs = RunEnd::try_new_offset_length(
         buffer![3u32, 5, 9, 12].into_array(),
-        PrimitiveArray::from_option_iter([Some(1i32), Some(50), Some(60), Some(99)]).into_array(),
+        PrimitiveArray::from_option_iter([Some(1i32), Some(50), Some(10), Some(99)]).into_array(),
         3,
         4,
         &mut ctx,
@@ -176,7 +270,8 @@ fn chunked_runs_rebase() -> VortexResult<()> {
 
     let exported = export(chunked, DataType::Int32, DataType::Int32)?;
     // Per chunk (rebased): masked [2,4], one_row [5], nested constant [8] and flat [9,10],
-    // sliced runs [12,14], single-run slice [16]. Nothing merges across chunk boundaries.
+    // sliced runs [12,14], single-run slice [16]. The last two chunks both meet at value 10,
+    // but their runs must remain separate.
     assert_eq!(ends_i32(&exported)?, vec![2, 4, 5, 8, 9, 10, 12, 14, 16]);
     let values = flat(&exported, &DataType::Int32)?;
     let expected = Int32Array::from(vec![
@@ -192,8 +287,8 @@ fn chunked_runs_rebase() -> VortexResult<()> {
         None,
         Some(50),
         Some(50),
-        Some(60),
-        Some(60),
+        Some(10),
+        Some(10),
         Some(10),
         Some(10),
     ]);

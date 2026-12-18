@@ -41,7 +41,7 @@ pub(super) fn export_by_encoding(
     let len = array.len();
     let max_iterations = ctx.session().get::<ExecutionConfig>().max_iterations;
     let mut current = array;
-    for _ in 0..max_iterations {
+    for iteration in 0..=max_iterations {
         for exporter in exporters.iter() {
             if exporter.encoding != current.encoding_id() {
                 continue;
@@ -62,6 +62,9 @@ pub(super) fn export_by_encoding(
         if current.is::<AnyCanonical>() {
             return Ok(ArrowExport::Unsupported(current));
         }
+        if iteration == max_iterations {
+            break;
+        }
         current = current.execute::<ArrayRef>(ctx)?;
     }
     vortex_bail!(
@@ -81,6 +84,7 @@ mod tests {
     use arrow_schema::Field;
     use vortex_array::ArrayRef;
     use vortex_array::ArrayVTable;
+    use vortex_array::ExecutionConfig;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -185,7 +189,30 @@ mod tests {
         let session = session_with(&[false_if_len_3]);
         let constant = ConstantArray::new(Scalar::from(true), 5).into_array();
         let sliced = SliceArray::new(constant, 1..4).into_array();
+
+        session.register(ExecutionConfig { max_iterations: 0 });
+        let error = export(sliced.clone(), &session).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Exceeded maximum iterations (0)")
+        );
+
+        session.register(ExecutionConfig { max_iterations: 1 });
         assert_eq!(true_count(&export(sliced, &session)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_result_at_iteration_limit() -> VortexResult<()> {
+        let session = session_with(&[pass]);
+        session.register(ExecutionConfig { max_iterations: 1 });
+        let array = BoolArray::from_iter([false, true, false, true, true]).into_array();
+        let sliced = SliceArray::new(array, 1..4).into_array();
+        assert_eq!(
+            export(sliced, &session)?.as_boolean(),
+            &BooleanArray::from(vec![true, false, true])
+        );
         Ok(())
     }
 
