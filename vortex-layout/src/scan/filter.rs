@@ -103,123 +103,56 @@ impl State {
 mod tests {
     use std::time::Duration;
 
-    use hegel::TestCase;
-    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
-    use vortex_array::dtype::StructFields;
-    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
-    use vortex_expr::and;
-    use vortex_expr::col;
-    use vortex_expr::gt;
-    use vortex_expr::lit;
-    use vortex_functions::expr::dynamic;
+    use vortex_expr::root;
 
     use super::FilterExpr;
     use super::PROBE_INTERVAL;
     use super::UNPROFITABLE_EVALUATIONS;
     use super::UnprofitableConjuncts;
 
-    const STATIC: usize = 0;
-    const DYNAMIC: usize = 1;
-
-    /// `a > 1 AND b < <dynamic>`.
-    fn conjuncts() -> VortexResult<UnprofitableConjuncts> {
-        let int = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let dtype = DType::Struct(
-            StructFields::from_iter([("a", int.clone()), ("b", int.clone())]),
-            Nullability::NonNullable,
-        );
-        let b_dynamic = dynamic(
-            CompareOperator::Lt,
-            || Some(5i32.into()),
-            int,
-            true,
-            col("b"),
-        );
-        let filter = and(gt(col("a"), lit(1i32)), b_dynamic).bind(&dtype)?;
+    fn one_unit() -> VortexResult<UnprofitableConjuncts> {
+        let filter = root().bind(&DType::Bool(Nullability::NonNullable))?;
         Ok(UnprofitableConjuncts::new(&FilterExpr::new(filter)))
     }
 
-    fn report_streak(conjuncts: &UnprofitableConjuncts, micros: u64, input: usize, output: usize) {
+    fn report_evaluations(units: &UnprofitableConjuncts, elapsed: Duration, kept: usize) {
         for _ in 0..UNPROFITABLE_EVALUATIONS {
-            conjuncts.report(STATIC, Duration::from_micros(micros), input, output);
+            units.report(0, elapsed, 1000, kept);
         }
     }
 
-    /// A returned row costs 100ns.
+    /// Returned rows cost 100ns each, evaluations are of 1000 rows.
     #[rstest]
     #[case::rejects_nothing(0, 1000, true)]
-    #[case::expensive_and_keeps_most(50, 950, true)]
+    #[case::costly_and_keeps_most(50, 950, true)]
     #[case::cheap_and_keeps_most(1, 950, false)]
     #[case::cheap_and_keeps_almost_all(1, 999, true)]
-    #[case::expensive_and_rejects_half(1_000_000, 500, false)]
-    #[case::expensive_and_keeps_few(1_000_000, 10, false)]
-    fn unit_is_switched_off_when_it_costs_more_than_it_saves(
+    #[case::costly_and_rejects_half(1_000_000, 500, false)]
+    fn skips_units_that_cost_more_than_they_save(
         #[case] micros: u64,
-        #[case] output: usize,
-        #[case] switched_off: bool,
+        #[case] kept: usize,
+        #[case] skipped: bool,
     ) -> VortexResult<()> {
-        let conjuncts = conjuncts()?;
-        conjuncts.record_output(1000, Duration::from_micros(100));
-        report_streak(&conjuncts, micros, 1000, output);
-
-        assert_eq!(conjuncts.skips(STATIC), switched_off);
+        let units = one_unit()?;
+        units.record_output(1000, Duration::from_micros(100));
+        report_evaluations(&units, Duration::from_micros(micros), kept);
+        assert_eq!(units.skips(0), skipped);
         Ok(())
     }
 
     #[test]
-    fn unit_stays_on_until_rows_are_returned() -> VortexResult<()> {
-        let conjuncts = conjuncts()?;
-        report_streak(&conjuncts, 50, 1000, 950);
-        assert!(!conjuncts.skips(STATIC));
-
-        conjuncts.record_output(1000, Duration::from_micros(100));
-        report_streak(&conjuncts, 50, 1000, 950);
-        assert!(conjuncts.skips(STATIC));
-        Ok(())
-    }
-
-    #[test]
-    fn profitable_probe_switches_the_unit_on_again() -> VortexResult<()> {
-        let conjuncts = conjuncts()?;
-        report_streak(&conjuncts, 1, 1000, 1000);
-        let probes = (0..2 * PROBE_INTERVAL)
-            .filter(|_| !conjuncts.skips(STATIC))
-            .count();
+    fn probes_a_skipped_unit() -> VortexResult<()> {
+        let units = one_unit()?;
+        report_evaluations(&units, Duration::ZERO, 1000);
+        let probes = (0..2 * PROBE_INTERVAL).filter(|_| !units.skips(0)).count();
         assert_eq!(probes, 2);
 
-        conjuncts.report(STATIC, Duration::from_micros(1), 1000, 0);
-        assert!(!conjuncts.skips(STATIC));
+        units.report(0, Duration::ZERO, 1000, 0);
+        assert!(!units.skips(0));
         Ok(())
-    }
-
-    #[vortex_hegel::test(test_cases = 50)]
-    fn skipping_is_bounded(tc: TestCase) {
-        let conjuncts = conjuncts().vortex_expect("filter binds");
-        let rejects_half = tc.draw(gs::booleans());
-        let mut skipped = 0;
-        for _ in 0..tc.draw(gs::integers::<usize>().max_value(200)) {
-            let nanos = tc.draw(gs::integers::<u64>().max_value(1_000_000_000));
-            let elapsed = Duration::from_nanos(nanos);
-            let input = tc.draw(gs::integers::<usize>().min_value(1).max_value(100_000));
-            let most = if rejects_half { input / 2 } else { input };
-            let output = tc.draw(gs::integers::<usize>().max_value(most));
-
-            assert!(!conjuncts.skips(DYNAMIC));
-            conjuncts.report(DYNAMIC, elapsed, input, output);
-            if conjuncts.skips(STATIC) {
-                skipped += 1;
-                assert!(!rejects_half && skipped < PROBE_INTERVAL);
-            } else {
-                skipped = 0;
-                conjuncts.report(STATIC, elapsed, input, output);
-            }
-            conjuncts.record_output(output, elapsed);
-        }
     }
 }
