@@ -219,6 +219,12 @@ pub trait PatchedArrayExt: TypedArrayRef<Patched> {
     fn strategy(&self) -> PatchStrategy {
         self.strategy
     }
+
+    /// Row of the unsliced array at which this view starts. Patch chunks are aligned to row zero
+    /// of the unsliced array, so the first chunk skips `offset % 1024` rows.
+    fn offset(&self) -> usize {
+        self.offset
+    }
 }
 
 impl<T: TypedArrayRef<Patched>> PatchedArrayExt for T {}
