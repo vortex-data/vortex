@@ -102,7 +102,7 @@ fn execute_is_valid_once(
     if !array.dtype().is_nullable() {
         return Ok(true);
     }
-    array.dyn_array().probe_is_valid_once(array, index, ctx)
+    array.dyn_array().probe_is_valid(array, index, ctx)
 }
 
 #[inline]
