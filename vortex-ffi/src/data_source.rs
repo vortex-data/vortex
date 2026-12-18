@@ -17,7 +17,7 @@ use vortex::error::vortex_ensure;
 use vortex::expr::stats::Precision::Absent;
 use vortex::expr::stats::Precision::Exact;
 use vortex::expr::stats::Precision::Inexact;
-use vortex::file::FieldIds;
+use vortex::file::FileFieldIds;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::io::compat::Compat;
@@ -33,6 +33,7 @@ use crate::RUNTIME;
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
 use crate::error::try_or;
+use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::scan::vx_estimate;
 use crate::scan::vx_estimate_type;
@@ -42,7 +43,7 @@ use crate::string::vx_view;
 #[derive(Clone)]
 pub(crate) struct DataSourceWithFieldIds {
     pub(crate) inner: MultiLayoutDataSource,
-    pub(crate) field_ids: Option<Arc<FieldIds>>,
+    pub(crate) field_ids: FileFieldIds,
 }
 
 // MultiLayoutDataSource's fields are Arc'd inside
@@ -171,7 +172,11 @@ pub unsafe extern "C" fn vx_data_source_new_buffer(
             unsafe { slice::from_raw_parts(buffer.cast::<u8>(), buffer_len) };
         let buffer = ByteBuffer::from(Bytes::from_static(bytes));
         let file = session.open_options().open_buffer(buffer)?;
-        let field_ids = file.field_ids().cloned().map(Arc::new);
+        let field_ids = match file.field_ids() {
+            Ok(Some(ids)) => FileFieldIds::Present(Arc::new(ids.clone())),
+            Ok(None) => FileFieldIds::Absent,
+            Err(err) => FileFieldIds::Unsupported(Arc::from(err.to_string())),
+        };
         let ds = MultiLayoutDataSource::new_with_first(
             file.layout_reader()?,
             Vec::new(),
@@ -204,77 +209,86 @@ pub unsafe extern "C" fn vx_data_source_dtype(ds: *const vx_data_source) -> *con
     vx_dtype::new(ds.inner.dtype().clone())
 }
 
-/// Returns true if the data source's first file carries standardized `vortex:field_ids` metadata.
+/// Returns true if the data source's first file carries a standardized `vortex:field_ids` segment
+/// (including if its encoding is newer than this reader supports).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_has_field_ids(ds: *const vx_data_source) -> bool {
     let Ok(ds) = vx_data_source::try_as_ref(ds) else {
         return false;
     };
-    ds.field_ids.is_some()
+    ds.field_ids.is_present()
 }
 
 /// Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
+///
+/// If the file carries a `vortex:field_ids` segment with an unsupported future encoding or invalid
+/// payload, returns 0 and sets `error_out`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vx_data_source_field_ids_len(ds: *const vx_data_source) -> usize {
-    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
-        return 0;
-    };
-    ds.field_ids.as_ref().map_or(0, |ids| ids.len())
+pub unsafe extern "C" fn vx_data_source_field_ids_len(
+    ds: *const vx_data_source,
+    error_out: *mut *mut vx_error,
+) -> usize {
+    try_or_default(error_out, || {
+        let ds = vx_data_source::try_as_ref(ds)?;
+        Ok(ds.field_ids.as_result()?.map_or(0, |ids| ids.len()))
+    })
 }
 
 /// Copies the data source's pre-order field IDs into caller-provided buffers.
 ///
-/// `len` must equal `vx_data_source_field_ids_len(ds)`. When `len > 0`, `ids_out` must point to a
-/// buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is non-NULL
-/// and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first validity
-/// bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
+/// `len` must equal `vx_data_source_field_ids_len(ds, error_out)`. When `len > 0`, `ids_out` must
+/// point to a buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is
+/// non-NULL and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first
+/// validity bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
 ///
-/// Returns `false` if `ds` is NULL, has no field IDs, `len` does not match, or `ids_out` is NULL
-/// when `len > 0`.
+/// Returns `false` if `ds` has no field IDs (without setting `error_out`), or returns `false` and
+/// sets `error_out` if `ds` is NULL, `len` does not match, `ids_out` is NULL when `len > 0`, or
+/// the file's `vortex:field_ids` segment uses an unsupported future encoding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_get_field_ids(
     ds: *const vx_data_source,
     ids_out: *mut i32,
     validity_out: *mut u8,
     len: usize,
+    error_out: *mut *mut vx_error,
 ) -> bool {
-    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
-        return false;
-    };
-    let Some(field_ids) = &ds.field_ids else {
-        return false;
-    };
-    if len != field_ids.len() {
-        return false;
-    }
-    if len == 0 {
-        return true;
-    }
-    if ids_out.is_null() {
-        return false;
-    }
+    try_or(error_out, false, || {
+        let ds = vx_data_source::try_as_ref(ds)?;
+        let Some(field_ids) = ds.field_ids.as_result()? else {
+            return Ok(false);
+        };
+        vortex_ensure!(
+            len == field_ids.len(),
+            "field_ids buffer length ({len}) does not match expected slot count ({})",
+            field_ids.len()
+        );
+        if len == 0 {
+            return Ok(true);
+        }
+        vortex_ensure!(!ids_out.is_null(), "null ids_out with non-zero length");
 
-    let ids_slice = unsafe { slice::from_raw_parts_mut(ids_out, len) };
-    let mut validity_slice = (!validity_out.is_null())
-        .then(|| unsafe { slice::from_raw_parts_mut(validity_out, len.div_ceil(8)) });
-    if let Some(bitmap) = &mut validity_slice {
-        bitmap.fill(0);
-    }
+        let ids_slice = unsafe { slice::from_raw_parts_mut(ids_out, len) };
+        let mut validity_slice = (!validity_out.is_null())
+            .then(|| unsafe { slice::from_raw_parts_mut(validity_out, len.div_ceil(8)) });
+        if let Some(bitmap) = &mut validity_slice {
+            bitmap.fill(0);
+        }
 
-    for (idx, slot) in field_ids.slots().iter().enumerate() {
-        match slot {
-            Some(id) => {
-                ids_slice[idx] = id.as_i32();
-                if let Some(bitmap) = &mut validity_slice {
-                    bitmap[idx / 8] |= 1u8 << (idx % 8);
+        for (idx, slot) in field_ids.slots().iter().enumerate() {
+            match slot {
+                Some(id) => {
+                    ids_slice[idx] = id.as_i32();
+                    if let Some(bitmap) = &mut validity_slice {
+                        bitmap[idx / 8] |= 1u8 << (idx % 8);
+                    }
+                }
+                None => {
+                    ids_slice[idx] = 0;
                 }
             }
-            None => {
-                ids_slice[idx] = 0;
-            }
         }
-    }
-    true
+        Ok(true)
+    })
 }
 
 /// Write data source's row count estimate into "row_count".

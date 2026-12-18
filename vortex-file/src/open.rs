@@ -32,6 +32,7 @@ use crate::DeserializeStep;
 use crate::EOF_SIZE;
 use crate::FIELD_IDS_METADATA_KEY;
 use crate::FieldIds;
+use crate::FileFieldIds;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
@@ -69,7 +70,7 @@ pub struct VortexOpenOptions {
     /// An optional, externally provided, file layout.
     footer: Option<Footer>,
     /// An optional, externally provided, [`FieldIds`] mapping.
-    field_ids: Option<Arc<FieldIds>>,
+    field_ids: Option<FileFieldIds>,
     /// Whether to include user-defined metadata segments when opening the file.
     include_metadata: bool,
     /// A metrics registry for the file.
@@ -194,7 +195,12 @@ impl VortexOpenOptions {
     /// When opening a file with a cached [`Footer`], supplying known field IDs avoids reading
     /// the [`FIELD_IDS_METADATA_KEY`] segment again.
     pub fn with_field_ids(mut self, field_ids: impl Into<Arc<FieldIds>>) -> Self {
-        self.field_ids = Some(field_ids.into());
+        self.field_ids = Some(FileFieldIds::Present(field_ids.into()));
+        self
+    }
+
+    pub(crate) fn with_cached_field_ids(mut self, field_ids: FileFieldIds) -> Self {
+        self.field_ids = Some(field_ids);
         self
     }
 
@@ -483,27 +489,29 @@ async fn resolve_metadata_and_field_ids(
     footer: &Footer,
     segment_source: Arc<dyn SegmentSource>,
     include_metadata: bool,
-    provided_field_ids: Option<Arc<FieldIds>>,
-) -> VortexResult<(Arc<HashMap<String, ByteBuffer>>, Option<Arc<FieldIds>>)> {
-    if let Some(ids) = &provided_field_ids {
+    provided_field_ids: Option<FileFieldIds>,
+) -> VortexResult<(Arc<HashMap<String, ByteBuffer>>, FileFieldIds)> {
+    if let Some(FileFieldIds::Present(ids)) = &provided_field_ids {
         ids.validate_for_dtype(footer.dtype())?;
     }
+
+    let decode_field_ids = |bytes: &[u8]| match FieldIds::from_bytes(bytes, footer.dtype()) {
+        Ok(ids) => FileFieldIds::Present(Arc::new(ids)),
+        Err(err) => FileFieldIds::Unsupported(Arc::from(err.to_string())),
+    };
 
     if include_metadata {
         let mut metadata = resolve_metadata(footer, segment_source).await?;
         let field_ids = match (provided_field_ids, metadata.remove(FIELD_IDS_METADATA_KEY)) {
-            (Some(ids), _) => Some(ids),
-            (None, Some(bytes)) => Some(Arc::new(FieldIds::from_bytes(
-                bytes.as_slice(),
-                footer.dtype(),
-            )?)),
-            (None, None) => None,
+            (Some(ids), _) => ids,
+            (None, Some(bytes)) => decode_field_ids(bytes.as_slice()),
+            (None, None) => FileFieldIds::Absent,
         };
         return Ok((Arc::new(metadata), field_ids));
     }
 
     if let Some(ids) = provided_field_ids {
-        return Ok((Arc::new(HashMap::new()), Some(ids)));
+        return Ok((Arc::new(HashMap::new()), ids));
     }
 
     let first_metadata_id = footer.segment_map().len();
@@ -512,14 +520,16 @@ async fn resolve_metadata_and_field_ids(
         .enumerate()
         .find(|(_, (key, _))| *key == FIELD_IDS_METADATA_KEY)
     else {
-        return Ok((Arc::new(HashMap::new()), None));
+        return Ok((Arc::new(HashMap::new()), FileFieldIds::Absent));
     };
 
     let id = u32::try_from(first_metadata_id + index).map(SegmentId::from)?;
     let handle = segment_source.request(id).await?;
     let buffer = handle.try_into_host()?.await?;
-    let field_ids = FieldIds::from_bytes(buffer.as_slice(), footer.dtype())?;
-    Ok((Arc::new(HashMap::new()), Some(Arc::new(field_ids))))
+    Ok((
+        Arc::new(HashMap::new()),
+        decode_field_ids(buffer.as_slice()),
+    ))
 }
 
 async fn resolve_metadata(

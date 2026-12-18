@@ -34,6 +34,7 @@ use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FieldIds;
+use crate::FileFieldIds;
 use crate::FileStatistics;
 use crate::footer::Footer;
 use crate::pruning::is_falsified_by_file_stats;
@@ -56,7 +57,7 @@ pub struct VortexFile {
     /// User-defined metadata values resolved for this file open.
     metadata: Arc<HashMap<String, ByteBuffer>>,
     /// Standardized field ID mapping resolved from the file, if present.
-    field_ids: Option<Arc<FieldIds>>,
+    field_ids: FileFieldIds,
     /// None id LayoutReader caching is turned off
     layout_reader_cache: Option<OnceLock<Arc<dyn LayoutReader>>>,
     /// None if V2 scan caching is turned off
@@ -106,7 +107,7 @@ impl VortexFile {
             segment_source,
             session,
             metadata: Arc::new(HashMap::new()),
-            field_ids: None,
+            field_ids: FileFieldIds::Absent,
             layout_reader_cache: None,
             scan_cache: None,
             usage: None,
@@ -118,7 +119,7 @@ impl VortexFile {
         self
     }
 
-    pub(crate) fn with_field_ids(mut self, field_ids: Option<Arc<FieldIds>>) -> Self {
+    pub(crate) fn with_field_ids(mut self, field_ids: FileFieldIds) -> Self {
         self.field_ids = field_ids;
         self
     }
@@ -168,11 +169,15 @@ impl VortexFile {
     }
 
     /// Returns the standardized field ID mapping for this file's schema, if present.
-    pub fn field_ids(&self) -> Option<&FieldIds> {
-        self.field_ids.as_deref()
+    ///
+    /// Returns `Ok(None)` when the file has no `vortex:field_ids` segment, `Ok(Some(&FieldIds))`
+    /// when decoded and validated against `self.dtype()`, or `Err` when the segment is present
+    /// but uses an unsupported future encoding or is malformed.
+    pub fn field_ids(&self) -> VortexResult<Option<&FieldIds>> {
+        self.field_ids.as_result()
     }
 
-    pub(crate) fn field_ids_arc(&self) -> Option<Arc<FieldIds>> {
+    pub(crate) fn file_field_ids(&self) -> FileFieldIds {
         self.field_ids.clone()
     }
 

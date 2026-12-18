@@ -25,7 +25,7 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::expr::stats::Precision;
-use vortex::file::FieldIds;
+use vortex::file::FileFieldIds;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::filesystem::FileSystemRef;
@@ -46,7 +46,7 @@ use crate::session::session_ref;
 /// Wraps an `Arc<dyn DataSource>` behind a single pointer.
 pub(crate) struct NativeDataSource {
     inner: DataSourceRef,
-    field_ids: Option<Arc<FieldIds>>,
+    field_ids: FileFieldIds,
 }
 
 impl NativeDataSource {
@@ -210,7 +210,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
         let session = unsafe { session_ref(session_ptr) }?;
         let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
         let mut arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
-        if let Some(field_ids) = &ds.field_ids {
+        if let Some(field_ids) = ds.field_ids.as_result()? {
             arrow_schema = field_ids.apply_to_arrow_schema(&arrow_schema)?;
         }
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;

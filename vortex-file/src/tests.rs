@@ -165,6 +165,7 @@ use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 use vortex_temporal::datetime::TimestampOptions;
+use vortex_utils::aliases::hash_map::HashMap;
 use vortex_zigzag::ZigZag;
 
 use crate::FIELD_IDS_METADATA_KEY;
@@ -4817,13 +4818,13 @@ async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
 
     // Default open loads `field_ids` automatically without loading unrelated user metadata.
     let file = SESSION.open_options().open_buffer(buf.clone())?;
-    assert_eq!(file.field_ids(), Some(&field_ids));
+    assert_eq!(file.field_ids()?, Some(&field_ids));
     assert_eq!(file.metadata_segments().count(), 0);
     assert!(file.metadata_segment("custom.key").is_none());
 
     // Open with `include_metadata()` exposes only user metadata while still populating `field_ids`.
     let with_meta = SESSION.open_options().include_metadata().open_buffer(buf)?;
-    assert_eq!(with_meta.field_ids(), Some(&field_ids));
+    assert_eq!(with_meta.field_ids()?, Some(&field_ids));
     assert_eq!(with_meta.metadata_segments().count(), 1);
     assert_eq!(
         with_meta
@@ -4834,7 +4835,7 @@ async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
     assert!(with_meta.metadata_segment(FIELD_IDS_METADATA_KEY).is_none());
 
     // Reconstruct Arrow schema with field IDs restored.
-    let loaded_ids = file.field_ids().vortex_expect("field IDs loaded");
+    let loaded_ids = file.field_ids()?.vortex_expect("field IDs loaded");
     let plain_arrow = SESSION.arrow().to_arrow_schema(file.dtype())?;
     assert!(FieldIds::from_arrow_schema(&plain_arrow)?.is_none());
     let restored_arrow = loaded_ids.apply_to_arrow_schema(&plain_arrow)?;
@@ -4944,5 +4945,71 @@ async fn test_field_ids_rejects_reserved_metadata_key_and_slot_mismatch() -> Vor
     assert!(write_err.to_string().contains("metadata segments"));
     assert!(buf.is_empty());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_field_ids_unknown_future_encoding_keeps_open_and_scan_working() -> VortexResult<()> {
+    let array =
+        StructArray::from_fields(&[("a", buffer![10i32, 20, 30].into_array())])?.into_array();
+
+    // Write a normal file with valid field IDs, then re-serialize its footer replacing
+    // `vortex:field_ids` with a FlatBuffer carrying an unknown future `FieldIdsEncoding(99)`.
+    let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(1))])?;
+    let mut base_buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_field_ids(ids)
+        .write(&mut base_buf, array.clone().to_array_stream())
+        .await?;
+
+    let mut fbb = FlatBufferBuilder::new();
+    let empty_dense = fb::DenseFieldIds::create(&mut fbb, &fb::DenseFieldIdsArgs::default());
+    let future_table = fb::FieldIds::create(
+        &mut fbb,
+        &fb::FieldIdsArgs {
+            encoding_type: fb::FieldIdsEncoding(99),
+            encoding: Some(empty_dense.as_union_value()),
+        },
+    );
+    fbb.finish_minimal(future_table);
+    let future_bytes = ByteBuffer::copy_from(fbb.finished_data());
+
+    let data_end = summary
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|s| s.offset + s.length as u64)
+        .max()
+        .unwrap_or(0) as usize;
+    let mut future_file = ByteBufferMut::with_capacity(base_buf.len() + future_bytes.len());
+    future_file.extend_from_slice(&base_buf[..data_end]);
+    let mut meta = HashMap::default();
+    meta.insert(FIELD_IDS_METADATA_KEY.to_owned(), future_bytes);
+    let (footer_buffers, ..) = summary
+        .footer()
+        .clone()
+        .into_serializer(&SESSION)
+        .with_metadata_segments(meta)
+        .with_offset(data_end as u64)
+        .serialize_with_metadata()?;
+    for buffer in footer_buffers {
+        future_file.extend_from_slice(buffer.as_ref());
+    }
+
+    // Old readers that do not inspect field IDs still open and scan all rows cleanly.
+    let file = SESSION.open_options().open_buffer(future_file)?;
+    let scanned = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(scanned, array, &mut SESSION.create_execution_ctx());
+
+    // Callers that DO inspect field IDs get an explicit error rather than `Ok(None)`.
+    let err = file
+        .field_ids()
+        .expect_err("unknown future FieldIdsEncoding must return an explicit error");
+    assert!(
+        err.to_string()
+            .contains("Unsupported FieldIds encoding variant 99"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }
