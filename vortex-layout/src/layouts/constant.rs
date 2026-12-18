@@ -15,10 +15,13 @@ use vortex_aggregates::is_constant::supports_is_constant;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::RepeatedArray;
 use vortex_array::scalar::Scalar;
@@ -45,7 +48,8 @@ use crate::sequence::SequentialStreamExt;
 /// The strategy keeps one non-null nested row in array form. If every chunk matches, it writes
 /// the row as the only value of a [`DictArray`]. On a mismatch, the child strategy gets the
 /// matching prefix as a [`RepeatedArray`], then the mismatched chunk and the rest of the stream.
-/// Flat values and nulls use a [`ConstantArray`] in both cases.
+/// Flat values and nulls use a [`ConstantArray`] in both cases. If the required encoding is
+/// disallowed, the child strategy writes the column instead.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -73,6 +77,14 @@ impl ConstantStrategy {
         self.compressor = Some(compressor);
         self
     }
+
+    fn allows_nested_dict(&self, ctx: &LayoutWriterContext) -> bool {
+        ctx.array_ctx().permits(&Dict.id())
+            && self
+                .compressor
+                .as_deref()
+                .is_none_or(CompressorPlugin::allows_nested_dict)
+    }
 }
 
 /// The constant prefix of the stream. Each chunk can have a different definedness mask even
@@ -91,8 +103,18 @@ enum RunValue {
 }
 
 impl RunValue {
-    fn from_chunk(chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Self>> {
+    fn from_chunk(
+        chunk: &ArrayRef,
+        allow_nested_dict: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Self>> {
         if chunk.dtype().is_nested() {
+            if !allow_nested_dict {
+                return Ok(chunk
+                    .all_invalid(ctx)?
+                    .then(|| Self::Scalar(Scalar::null(chunk.dtype().clone()))));
+            }
+
             let Some(row) = constant_row(chunk, ctx)? else {
                 return Ok(None);
             };
@@ -170,13 +192,14 @@ impl LayoutStrategy for ConstantStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
 
-        if !supports_is_constant(&dtype) {
+        if !supports_is_constant(&dtype) || !ctx.array_ctx().permits(&Constant.id()) {
             return self
                 .child
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
         }
 
+        let allow_nested_dict = dtype.is_nested() && self.allows_nested_dict(&ctx);
         let mut exec_ctx = session.create_execution_ctx();
         let mut run: Option<ConstantRun> = None;
         let mut mismatch = None;
@@ -188,7 +211,8 @@ impl LayoutStrategy for ConstantStrategy {
                 continue;
             }
 
-            let Some(value) = RunValue::from_chunk(&chunk, &mut exec_ctx)? else {
+            let Some(value) = RunValue::from_chunk(&chunk, allow_nested_dict, &mut exec_ctx)?
+            else {
                 mismatch = Some((sequence_id, chunk, defined));
                 break;
             };
@@ -267,8 +291,10 @@ mod tests {
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
+    use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Repeated;
+    use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::repeated::RepeatedArraySlotsExt;
     use vortex_array::assert_arrays_eq;
@@ -279,6 +305,7 @@ mod tests {
     use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::root;
@@ -359,6 +386,15 @@ mod tests {
     /// Writes `chunks` with a [`ConstantStrategy`] in front of an 8K row repartition, reads the
     /// layout back, and checks that it holds the same rows.
     fn round_trip(chunks: Vec<ArrayRef>, dtype: DType) -> VortexResult<LayoutRef> {
+        round_trip_with(chunks, dtype, ArrayContext::empty(), None)
+    }
+
+    fn round_trip_with(
+        chunks: Vec<ArrayRef>,
+        dtype: DType,
+        array_ctx: ArrayContext,
+        compressor: Option<Arc<dyn CompressorPlugin>>,
+    ) -> VortexResult<LayoutRef> {
         let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
 
         let child = RepartitionStrategy::new(
@@ -370,7 +406,10 @@ mod tests {
                 canonicalize: false,
             },
         );
-        let strategy = ConstantStrategy::new(child, FlatLayoutStrategy::default());
+        let mut strategy = ConstantStrategy::new(child, FlatLayoutStrategy::default());
+        if let Some(compressor) = compressor {
+            strategy = strategy.with_compressor(compressor);
+        }
 
         block_on(|handle| async move {
             let session = new_session().with_handle(handle);
@@ -379,7 +418,7 @@ mod tests {
 
             let layout = strategy
                 .write_stream(
-                    ArrayContext::empty().into(),
+                    array_ctx.into(),
                     Arc::<TestSegments>::clone(&segments),
                     array.clone().to_array_stream().sequenced(ptr),
                     eof,
@@ -495,6 +534,26 @@ mod tests {
         let layout = round_trip(vec![], i64_dtype())?;
 
         assert_eq!(layout.row_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_constants_respect_writer_and_compressor_restrictions() -> VortexResult<()> {
+        let chunk = StructArray::from_fields(&[("x", repeated(7, BLOCK_LEN))])?.into_array();
+        let chunks = vec![chunk.clone(), chunk.clone()];
+        let dtype = chunk.dtype().clone();
+        let allowed = [Constant.id(), Struct.id(), Primitive.id()];
+        let ctx = ArrayContext::empty().with_allowed_ids(allowed.into_iter().collect());
+
+        let layout = round_trip_with(chunks.clone(), dtype.clone(), ctx, None)?;
+        assert!(layout.is::<Chunked>());
+
+        let cuda = BtrBlocksCompressorBuilder::empty()
+            .only_cuda_compatible()
+            .build();
+        let layout = round_trip_with(chunks, dtype, ArrayContext::empty(), Some(Arc::new(cuda)))?;
+        assert!(layout.is::<Chunked>());
+
         Ok(())
     }
 
