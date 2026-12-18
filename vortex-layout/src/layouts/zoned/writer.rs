@@ -535,6 +535,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::aggregate_fn::AggregateFnVTable;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::aggregate_fn::definedness::Definedness;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
