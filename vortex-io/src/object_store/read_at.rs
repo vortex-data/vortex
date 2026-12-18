@@ -211,7 +211,8 @@ async fn read_object_store_coalesced(
             local_file,
         )
         .await?;
-        return Ok(CoalescedReadResult::Scattered(vec![Ok(buffer)]));
+        let bytes = buffer.len() as u64;
+        return Ok(CoalescedReadResult::Scattered(vec![Ok(buffer)], bytes));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -247,7 +248,7 @@ async fn read_object_store_coalesced(
                 )))
             })
             .collect();
-        return Ok(CoalescedReadResult::Scattered(buffers));
+        return Ok(CoalescedReadResult::Scattered(buffers, 0));
     }
 
     let wire_len = usize::try_from(wire_end - wire_start).map_err(|_| {
@@ -351,6 +352,7 @@ async fn read_object_store_coalesced(
                     .into_iter()
                     .map(|res| res.vortex_expect("every sub-range was initialized"))
                     .collect(),
+                written as u64,
             ))
         }
     }
@@ -868,9 +870,10 @@ mod tests {
 
         let (index, res) = results.pop().unwrap();
         assert_eq!(index, 0);
-        let CoalescedReadResult::Scattered(buffers) = res? else {
+        let CoalescedReadResult::Scattered(buffers, bytes) = res? else {
             panic!("expected scattered result");
         };
+        assert_eq!(bytes, 3064 - 37);
         assert_eq!(buffers.len(), sub_ranges.len());
 
         for (sub, buf_res) in sub_ranges.iter().zip(buffers) {
@@ -922,7 +925,7 @@ mod tests {
                 .read_coalesced(Arc::from([coalesced.clone()]))
                 .collect::<Vec<_>>()
                 .await;
-            let CoalescedReadResult::Scattered(buffers) = results.pop().unwrap().1? else {
+            let CoalescedReadResult::Scattered(buffers, _) = results.pop().unwrap().1? else {
                 panic!("expected scattered result");
             };
             for (sub, buf_res) in sub_ranges.iter().zip(buffers) {

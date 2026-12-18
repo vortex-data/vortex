@@ -85,8 +85,8 @@ impl CoalescedReadAtRequest {
 pub enum CoalescedReadResult {
     /// A single contiguous buffer covering the full physical `request`, to be sliced by the caller.
     Single(BufferHandle),
-    /// Per-sub-range results in the same order as `sub_ranges`.
-    Scattered(Vec<VortexResult<BufferHandle>>),
+    /// Results in `sub_ranges` order and the bytes read from the source, including any gaps read.
+    Scattered(Vec<VortexResult<BufferHandle>>, u64),
 }
 
 /// A stream of positional read results, yielded as each request completes.
@@ -473,13 +473,16 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         let total_size = self.metrics.total_size.clone();
         let start = Instant::now();
         self.read
-            .read_coalesced(Arc::clone(&requests))
-            .inspect(move |(index, _)| {
-                if let Some(coalesced) = requests.get(*index) {
-                    durations.update(start.elapsed());
-                    sizes.update(coalesced.request.length as f64);
-                    total_size.add(coalesced.request.length as u64);
-                }
+            .read_coalesced(requests)
+            .inspect(move |(_, result)| {
+                durations.update(start.elapsed());
+                let bytes = match result {
+                    Ok(CoalescedReadResult::Single(buf)) => buf.len() as u64,
+                    Ok(CoalescedReadResult::Scattered(_, bytes)) => *bytes,
+                    Err(_) => return,
+                };
+                sizes.update(bytes as f64);
+                total_size.add(bytes);
             })
             .boxed()
     }

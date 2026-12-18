@@ -139,15 +139,16 @@ pub(crate) async fn read_file_scattered(
                 all(target_os = "linux", target_pointer_width = "64"),
                 all(target_os = "macos", target_arch = "aarch64")
             ))]
-            vectored::read_entries(&file, &mut entries)?;
+            let bytes_read = vectored::read_entries(&file, &mut entries)?;
 
             #[cfg(not(any(
                 all(target_os = "linux", target_pointer_width = "64"),
                 all(target_os = "macos", target_arch = "aarch64")
             )))]
-            for entry in &mut entries {
+            let bytes_read = entries.iter_mut().try_fold(0, |bytes, entry| {
                 read_into(&file, &mut entry.buf, entry.offset, entry.length)?;
-            }
+                Ok::<_, io::Error>(bytes + entry.length as u64)
+            })?;
 
             let mut results: Vec<Option<VortexResult<BufferHandle>>> =
                 (0..entries.len()).map(|_| None).collect();
@@ -159,6 +160,7 @@ pub(crate) async fn read_file_scattered(
                     .into_iter()
                     .map(|res| res.vortex_expect("every sub-range was initialized"))
                     .collect(),
+                bytes_read,
             ))
         })
         .await
@@ -183,12 +185,13 @@ mod vectored {
     const MAX_GAP_TO_BRIDGE: usize = 64 * 1024;
     const MAX_IOV: usize = 512;
 
-    pub(super) fn read_entries(file: &File, entries: &mut [ReadEntry]) -> io::Result<()> {
+    pub(super) fn read_entries(file: &File, entries: &mut [ReadEntry]) -> io::Result<u64> {
         if !entries.is_sorted_by_key(|entry| entry.offset) {
             entries.sort_unstable_by_key(|entry| entry.offset);
         }
 
         let mut scratch = Vec::<u8>::new();
+        let mut bytes_read = 0;
         let mut idx = 0;
         while idx < entries.len() {
             let first = &entries[idx];
@@ -241,9 +244,10 @@ mod vectored {
                     iov_count,
                 )?;
             }
+            bytes_read += cursor - entries[idx].offset;
             idx = run_end;
         }
-        Ok(())
+        Ok(bytes_read)
     }
 
     fn iovec(bytes: &mut [MaybeUninit<u8>]) -> libc::iovec {
@@ -499,9 +503,16 @@ mod tests {
         assert_eq!(results.len(), 1);
         let (index, res) = results.pop().unwrap();
         assert_eq!(index, 0);
-        let CoalescedReadResult::Scattered(buffers) = res? else {
+        let CoalescedReadResult::Scattered(buffers, bytes) = res? else {
             panic!("expected scattered result from FileReadAt");
         };
+        let expected = 32 + 48 + 128 + 96 + 256;
+        #[cfg(any(
+            all(target_os = "linux", target_pointer_width = "64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        let expected = expected + (1024 - 180);
+        assert_eq!(bytes, expected);
         assert_eq!(buffers.len(), sub_ranges.len());
 
         for (sub, buf_res) in sub_ranges.iter().zip(buffers) {

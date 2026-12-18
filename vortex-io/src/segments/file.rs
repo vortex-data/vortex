@@ -261,7 +261,7 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
                         let result = validate_read_result(&req, Ok(buffer));
                         req.resolve(result);
                     }
-                    Ok(CoalescedReadResult::Scattered(buffers)) => {
+                    Ok(CoalescedReadResult::Scattered(buffers, _)) => {
                         req.resolve_scattered(buffers);
                     }
                     Err(e) => req.resolve(Err(e)),
@@ -621,7 +621,7 @@ mod tests {
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
         let results = futures::stream::iter([1, 0].map(|index| {
             let buffers = vec![Ok(buffer.clone()), Ok(buffer.clone())];
-            (index, Ok(CoalescedReadResult::Scattered(buffers)))
+            (index, Ok(CoalescedReadResult::Scattered(buffers, 8)))
         }));
         let mut batch = ReadRangeResults::new(results.boxed(), requests);
 
