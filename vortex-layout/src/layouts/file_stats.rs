@@ -380,9 +380,6 @@ impl StatsAccumulator {
             return Self::empty();
         }
 
-        // When no explicit list is requested, each leaf picks its own default the way
-        // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
-        // variable-length columns, exact min/max otherwise.
         let default_stats;
         let stats = match stats {
             Some(stats) => stats,
@@ -1126,25 +1123,20 @@ mod tests {
         assert!(!fns.iter().any(|f| f.is::<BoundedMin>()));
     }
 
-    #[test]
-    fn list_bounds_are_never_accumulated() {
+    #[rstest]
+    #[case::list(DType::list(i32_dtype(), Nullability::Nullable))]
+    #[case::extension({
         let list = DType::list(i32_dtype(), Nullability::Nullable);
-        let extension = DType::Extension(ordered_extension_dtype(list.clone()));
+        DType::Extension(ordered_extension_dtype(list))
+    })]
+    fn file_stats_omit_unsupported_list_bounds(#[case] dtype: DType) {
         let bounds = [agg(Stat::Min), agg(Stat::Max)];
+        let defaults = StatsAccumulator::new(&dtype, None, &|_| true);
+        let explicit = StatsAccumulator::new(&dtype, Some(&bounds), &|_| true);
 
-        for dtype in [list, extension] {
-            for stats in [None, Some(bounds.as_slice())] {
-                let acc = StatsAccumulator::new(&dtype, stats, &|_| true);
-
-                assert_eq!(
-                    acc.aggregates.iter().any(|(f, _)| f.is::<NullCount>()),
-                    stats.is_none()
-                );
-                for bound in &bounds {
-                    assert!(!acc.aggregates.iter().any(|(f, _)| f == bound));
-                }
-            }
-        }
+        assert!(defaults.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+        assert!(!defaults.aggregates.iter().any(|(f, _)| bounds.contains(f)));
+        assert!(explicit.aggregates.is_empty());
     }
 
     #[test]

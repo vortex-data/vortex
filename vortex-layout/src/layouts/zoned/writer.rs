@@ -14,7 +14,6 @@ use vortex_aggregates::bounded_max::BoundedMax;
 use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
-use vortex_aggregates::lacks_min_max_kernel;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
@@ -76,8 +75,8 @@ pub enum ZoneMapAggregates {
     Default,
     /// Exactly these aggregates.
     ///
-    /// They are not filtered by dtype: a write fails for a column whose dtype one of them has no
-    /// state for or cannot compute, rather than leaving it out. An empty list writes no zone map.
+    /// The write fails if the writer cannot compute or store an aggregate for the column's
+    /// dtype. An empty list writes no zone map.
     Explicit(Arc<[AggregateFnRef]>),
 }
 
@@ -282,7 +281,6 @@ fn default_aggregates_with_state(
     default_zoned_aggregate_fns(dtype)
         .iter()
         .chain(keys.iter())
-        .filter(|aggregate_fn| !lacks_min_max_kernel(aggregate_fn, &column_dtype))
         .filter(|aggregate_fn| zone_map_state_dtype(&column_dtype, aggregate_fn).is_some())
         .cloned()
         .collect()
@@ -385,8 +383,7 @@ impl LayoutStrategy for ZonedStrategy {
                 // worse than the caller asked for, with nothing in the output saying so.
                 for aggregate_fn in aggregates.iter() {
                     vortex_ensure!(
-                        !lacks_min_max_kernel(aggregate_fn, &column_dtype)
-                            && zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
+                        zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
                         "Aggregate {} has no zone map state for a column of dtype {}",
                         aggregate_fn.id(),
                         dtype
@@ -916,36 +913,13 @@ mod tests {
     }
 
     #[test]
-    fn list_bounds_are_not_default_zone_map_aggregates() {
+    fn default_zone_maps_omit_list_bounds() {
         let dtype = DType::list(PType::I32, Nullability::Nullable);
         let ctx = LayoutWriterContext::new(ArrayContext::empty());
         let defaults = default_aggregates_with_state(&dtype, &ctx);
 
-        for bound in [Min.bind(Default::default()), Max.bind(Default::default())] {
-            assert!(!defaults.contains(&bound));
-        }
-    }
-
-    #[test]
-    fn explicit_list_bounds_fail_the_write() {
-        let with_min = ZoneMapOptions::new(zone_len(3), [Min.bind(Default::default())]);
-        let strategy = ZonedStrategy::new(
-            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
-            FlatLayoutStrategy::default(),
-            zoned(3).with_default_zone_maps([with_min]),
-        );
-        let element = DType::Primitive(PType::I32, Nullability::NonNullable);
-        let list = Scalar::list(element, vec![1i32.into()], Nullability::Nullable);
-        let lists = ConstantArray::new(list, 3).into_array();
-
-        let error = write(strategy, lists)
-            .err()
-            .vortex_expect("a list column has no min kernel");
-
-        assert!(
-            error.to_string().contains("has no zone map state"),
-            "{error}"
-        );
+        assert!(!defaults.contains(&Min.bind(Default::default())));
+        assert!(!defaults.contains(&Max.bind(Default::default())));
     }
 
     #[test]
@@ -1379,22 +1353,30 @@ mod tests {
         Ok(())
     }
 
-    /// The zone maps name exactly the aggregates to store, so one that the column's dtype has
-    /// no state for fails the write and is not left out.
-    #[test]
-    fn an_aggregate_without_state_for_the_dtype_fails_the_write() {
-        let sum = Sum.bind(NumericalAggregateOpts::default());
-        let with_sum = ZoneMapOptions::new(zone_len(3), [sum]);
+    #[rstest]
+    #[case::string_sum(
+        Sum.bind(NumericalAggregateOpts::default()),
+        VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array(),
+    )]
+    #[case::list_min(Min.bind(NumericalAggregateOpts::default()), {
+        let element = DType::from(PType::I32);
+        let list = Scalar::list(element, vec![1i32.into()], Nullability::Nullable);
+        ConstantArray::new(list, 3).into_array()
+    })]
+    fn unsupported_explicit_aggregate_fails_the_write(
+        #[case] aggregate: AggregateFnRef,
+        #[case] array: ArrayRef,
+    ) {
+        let zone_map = ZoneMapOptions::new(zone_len(3), [aggregate]);
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned(3).with_default_zone_maps([with_sum]),
+            zoned(3).with_default_zone_maps([zone_map]),
         );
-        let strings = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
 
-        let error = write(strategy, strings)
+        let error = write(strategy, array)
             .err()
-            .vortex_expect("a string column has no sum");
+            .vortex_expect("the requested aggregate has no zone map state for this dtype");
 
         assert!(
             error.to_string().contains("has no zone map state"),

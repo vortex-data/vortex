@@ -551,15 +551,14 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
                 continue;
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
+
             if lacks_min_max_kernel(&aggregate, stored) {
                 let mut acc = aggregate.accumulator(stored)?;
                 let err = acc
                     .accumulate(batch, &mut ctx)
                     .expect_err("no canonical list kernel");
-                assert!(
-                    err.to_string().contains("Unsupported type for min_max"),
-                    "{err}"
-                );
+
+                assert!(err.to_string().contains("min_max kernel"), "{err}");
                 continue;
             }
 
