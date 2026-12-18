@@ -43,6 +43,7 @@ use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::Variant;
 use vortex_array::arrays::dict::TakeReduce;
 use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::extension::ExtensionArrayExt;
@@ -52,6 +53,7 @@ use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -90,6 +92,7 @@ use crate::extract::covers;
 use crate::extract::extract;
 use crate::extract::visit_object_keys;
 use crate::shred::shred;
+use crate::shred::shredding_type;
 
 /// A missing or incomplete key filter cannot rule out any lookups.
 #[derive(Debug)]
@@ -170,6 +173,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
+    kernels.register_execute_parent_kernel(VariantShred.id(), Variant, VariantShredKernel);
     kernels.register_execute_parent_kernel(
         JsonToVariant.id(),
         Extension,
@@ -188,8 +192,8 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
 }
 
-/// Shreds unshredded storage. Storage that is shredded already is left to
-/// [`VariantShred`] itself, which rejects it.
+/// Raw storage can be shredded directly. For typed storage let canonicalization lift
+/// the typed tree so both physical and logical inputs follow the same merge rules.
 #[derive(Default, Debug)]
 struct VariantShredKernel;
 
@@ -206,7 +210,9 @@ impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
             && parent
                 .as_opt::<ScalarFn>()
                 .and_then(|array| array.scalar_fn().as_opt::<VariantShred>())
-                .is_some_and(|options| crate::shred::shredding_type(options.schema()).is_ok())
+                .is_some_and(|options| {
+                    options.schema().is_variant() || shredding_type(options.schema()).is_ok()
+                })
     }
 
     fn execute_parent(
@@ -220,13 +226,24 @@ impl ExecuteParentKernel<ParquetVariant> for VariantShredKernel {
             return Ok(None);
         }
 
-        shred(
-            &array,
-            parent.options.schema(),
-            parent.dtype().is_nullable(),
-            ctx,
-        )
-        .map(Some)
+        shred(array.array().clone(), parent.options.schema(), ctx).map(Some)
+    }
+}
+
+impl ExecuteParentKernel<Variant> for VariantShredKernel {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Variant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 || array.shredded().is_none() {
+            return Ok(None);
+        }
+        shred(array.array().clone(), parent.options.schema(), ctx).map(Some)
     }
 }
 

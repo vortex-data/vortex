@@ -18,6 +18,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
@@ -27,6 +28,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
@@ -196,6 +198,17 @@ pub(crate) fn logical_shredded_from_parquet_typed_value(
     logical_shredded_with_residual(metadata, typed_value, ctx).map(|(shredded, _)| shredded)
 }
 
+/// Expose the offsets and element wrappers of a shredded list, including
+/// lists read back as views or chunked arrays.
+pub(crate) fn shredded_list(typed: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ListArray> {
+    match typed.as_opt::<List>() {
+        // Slices can retain unused elements. Every element we visit must
+        // belong to a row so its residual IDs use the correct dictionary.
+        Some(list) => list.reset_offsets(false, ctx),
+        None => list_from_list_view(typed.execute::<ListViewArray>(ctx)?, ctx),
+    }
+}
+
 /// Converts a Parquet `typed_value` tree and reports whether any nested field carries non-null
 /// residual `value` bytes that still reference `metadata`.
 fn logical_shredded_with_residual(
@@ -206,14 +219,8 @@ fn logical_shredded_with_residual(
     if typed_value.dtype().is_list() {
         // Lists keep their offsets and validity. Each element reads its row's metadata, so the
         // elements are taken from a `ListArray` whose offsets map elements to rows.
-        let list_array = match typed_value.as_opt::<List>() {
-            Some(list_array) => list_array.into_owned(),
-            None => list_from_list_view(typed_value.execute::<ListViewArray>(ctx)?, ctx)?,
-        };
+        let list_array = shredded_list(typed_value, ctx)?;
 
-        // A sliced list keeps elements that no row uses. Remove them, so that each element
-        // has the metadata of a row and no work is done for unused elements.
-        let list_array = list_array.reset_offsets(false, ctx)?;
         let elements = list_array.elements().clone();
         let element_metadata =
             element_metadata(metadata, list_array.offsets(), elements.len(), ctx)?;
@@ -395,7 +402,7 @@ fn collect_logical_field_names(shredded: &ArrayRef, names: &mut Vec<FieldName>) 
 }
 
 /// Returns the metadata of each list element: the metadata of the row whose list holds it.
-fn element_metadata(
+pub(crate) fn element_metadata(
     metadata: &ArrayRef,
     offsets: &ArrayRef,
     len: usize,
@@ -448,25 +455,38 @@ pub(crate) fn parquet_typed_value_from_logical_shredded(
     shredded: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    parquet_typed_value_from_logical_shredded_with_mode(shredded, PrepareMode::ExportShredded, ctx)
+    parquet_typed_value_from_logical_shredded_with_mode(
+        shredded,
+        PrepareMode::ExportShredded,
+        None,
+        ctx,
+    )
 }
 
 pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     shredded: ArrayRef,
     mode: PrepareMode,
+    owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    // A shredded list read from a file can be chunked, lazy or a list view, which hides its
-    // elements.
-    let shredded = if shredded.dtype().is_list() && !shredded.is::<List>() {
-        let list_view = shredded.execute::<ListViewArray>(ctx)?;
-        list_from_list_view(list_view, ctx)?.into_array()
-    } else {
-        shredded
-    };
-    if let Some(list_array) = shredded.as_opt::<List>() {
-        let elements =
-            parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
+    if shredded.dtype().is_list() {
+        let list_array = shredded_list(shredded, ctx)?;
+        let element_owner = owner
+            .map(|metadata| {
+                element_metadata(
+                    metadata,
+                    list_array.offsets(),
+                    list_array.elements().len(),
+                    ctx,
+                )
+            })
+            .transpose()?;
+        let elements = parquet_shredded_field_from_logical(
+            list_array.elements().clone(),
+            mode,
+            element_owner.as_ref(),
+            ctx,
+        )?;
         return Ok(ListArray::try_new(
             elements,
             list_array.offsets().clone(),
@@ -501,6 +521,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
         fields.push(parquet_shredded_field_from_logical(
             struct_array.unmasked_field(i).clone(),
             mode,
+            owner,
             ctx,
         )?);
     }
@@ -521,19 +542,35 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
 fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
     mode: PrepareMode,
+    owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if logical_field.dtype().is_variant() {
-        let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, ctx)?;
+        // A chunk missing this field contributes SQL-null padding, not a different
+        // schema. Align the padding before exporting the individual storage shells.
+        let logical_field = if matches!(mode, PrepareMode::Unify)
+            && let Some(chunks) = logical_field.as_opt::<Chunked>()
+            && chunks
+                .iter_chunks()
+                .any(|c| c.as_constant().is_some_and(|s| s.is_null()))
+            && chunks.iter_chunks().all(|c| {
+                c.as_constant().is_some_and(|s| s.is_null())
+                    || c.as_opt::<Variant>()
+                        .is_some_and(|v| v.shredded().is_some_and(|a| !a.dtype().is_nested()))
+            }) {
+            logical_field.execute::<VariantArray>(ctx)?.into_array()
+        } else {
+            logical_field
+        };
+        let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, owner, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
-        let value = storage.value().ok_or_else(|| {
-            vortex_err!("cannot rebuild Parquet shredded field: partially shredded Variant has no residual value")
-        })?;
-
         // A missing field has a non-null wrapper with both children null. Bytes and typed
         // values hidden under the nested Variant's validity must stay hidden in that wrapper.
         let validity = storage.parquet_variant_validity();
-        let mut fields = vec![("value", mask_shredded_child(value, &validity, ctx)?)];
+        let mut fields = Vec::with_capacity(2);
+        if let Some(value) = storage.value() {
+            fields.push(("value", mask_shredded_child(value, &validity, ctx)?));
+        }
         if let Some(typed) = storage.typed_value() {
             fields.push(("typed_value", mask_shredded_child(typed, &validity, ctx)?));
         }
@@ -541,7 +578,7 @@ fn parquet_shredded_field_from_logical(
     }
 
     let typed_value =
-        parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, ctx)?;
+        parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, owner, ctx)?;
     StructArray::try_from_iter([("typed_value", typed_value)]).map(IntoArray::into_array)
 }
 

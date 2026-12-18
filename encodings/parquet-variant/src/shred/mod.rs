@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Shreds unshredded Parquet Variant storage.
+//! Shreds Parquet Variant storage.
 //!
 //! A reader of an unshredded Variant decodes every value to extract one field of it. Shredding
 //! the fields that the values have in common moves each into a typed column of its own, which a
@@ -16,6 +16,8 @@
 //! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
 
 mod infer;
+mod metadata;
+mod object;
 #[cfg(test)]
 mod tests;
 
@@ -25,8 +27,15 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+pub(crate) use metadata::has_nested_variant;
+pub(crate) use metadata::nested_metadata;
+pub(crate) use metadata::prepare_unshredding;
+pub(crate) use metadata::visit_different_dictionaries;
+pub(crate) use object::try_promote_shadowed_fields;
+use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
+use parquet_variant_compute::unshred_variant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -37,60 +46,100 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
+use vortex_mask::Mask;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
+use crate::arrow::PrepareMode;
+use crate::arrow::prepare_variant_for_export_with_mode;
 
-/// Shreds the unshredded storage `array` by `schema`.
-///
-/// The result holds the same values as `array`, in Parquet Variant storage with a shredded
-/// child, and is `nullable` or not.
+/// Materialize the requested representation, preserving the input's logical dtype.
 pub(crate) fn shred(
-    array: &ArrayView<'_, ParquetVariant>,
+    input: ArrayRef,
     schema: &DType,
-    nullable: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let shredding = shredding_type(schema)?;
-    visit_rows(array, 0..array.len(), ctx, |_| Ok(()))?;
-    let variants = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
-    let shredded = shred_variant(&variants, &shredding)?;
-
-    ParquetVariant::from_arrow_variant_with_nullability(&shredded, nullable, &ctx.session().arrow())
+    let target = (!schema.is_variant())
+        .then(|| shredding_type(schema))
+        .transpose()?;
+    let storage = if input.is::<ParquetVariant>() {
+        input
+    } else {
+        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, None, ctx)?
+    };
+    let array = storage.as_::<ParquetVariant>();
+    if let Some(DataType::Struct(fields)) = &target
+        && let Some(result) = try_reshred_object(array, fields, ctx)?
+    {
+        return Ok(result);
+    }
+    let prepared = prepare_unshredding(array, None, ctx)?;
+    rewrite(prepared.as_view(), target.as_ref(), ctx)
 }
 
-/// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
-/// binary storage. Validate the bytes before handing them to the Arrow shredder.
-fn visit_rows(
-    array: &ArrayView<'_, ParquetVariant>,
-    rows: impl Iterator<Item = usize>,
+/// Fold any remaining typed values into the residual before shredding it.
+fn rewrite(
+    array: ArrayView<'_, ParquetVariant>,
+    target: Option<&DataType>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if array.typed_value().is_none() {
+        if target.is_none() {
+            return Ok(array.array().clone());
+        }
+        // Arrow's shredder uses the panicking Variant::new on binary storage.
+        let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+        visit_values(array.metadata(), array.value(), &valid, ctx, |_| Ok(()))?;
+    }
+    let mut rows = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
+    if array.typed_value().is_some() {
+        rows = unshred_variant(&rows)?;
+    }
+    if let Some(target) = target {
+        rows = shred_variant(&rows, target)?;
+    }
+    ParquetVariant::from_arrow_variant_with_nullability(
+        &rows,
+        array.dtype().is_nullable(),
+        &ctx.session().arrow(),
+    )
+}
+
+/// Visit only present residuals. Fully typed fields need neither their
+/// metadata nor a binary value buffer. Return the rows visited so a partial
+/// object with both residual and typed fields is counted just once.
+fn visit_values(
+    metadata: &ArrayRef,
+    value: Option<&ArrayRef>,
+    valid: &Mask,
     ctx: &mut ExecutionCtx,
     mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
-) -> VortexResult<()> {
-    let value = array
-        .value()
-        .ok_or_else(|| vortex_err!("missing Variant value"))?;
-    let valid = array
-        .parquet_variant_validity()
-        .execute_mask(array.len(), ctx)?;
-    let present = value.validity()?.execute_mask(array.len(), ctx)?;
-    let metadata = array.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+) -> VortexResult<Mask> {
+    let Some(value) = value else {
+        return Ok(Mask::new_false(valid.len()));
+    };
+    let present = valid & &value.validity()?.execute_mask(valid.len(), ctx)?;
+    if present.all_false() {
+        return Ok(present);
+    }
+    let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
     let metadata = metadata.resolved_views();
     let values = values.resolved_views();
-    for row in rows {
-        if valid.value(row) {
-            let value = if present.value(row) {
-                PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
-            } else {
-                PqVariant::Null
-            };
-            visit(value)?;
+    let mut visit_row = |row| visit(PqVariant::try_new(metadata.bytes(row), values.bytes(row))?);
+    if let Mask::Values(mask) = &present
+        && let Some(rows) = mask.cached_indices()
+    {
+        rows.iter().copied().try_for_each(visit_row)?;
+    } else {
+        for (row, present) in present.iter().enumerate() {
+            if present {
+                visit_row(row)?;
+            }
         }
     }
-    Ok(())
+    Ok(present)
 }
 
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
