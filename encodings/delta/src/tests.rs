@@ -57,6 +57,7 @@ use crate::DeltaArraySlotsExt;
 use crate::DeltaMetadata;
 use crate::STRIP_SIZE;
 use crate::array::decompress::PackedDeltas;
+use crate::array::decompress::delta_source;
 use crate::array::lane_count;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -229,6 +230,44 @@ fn wrapping_overflow_edge_cases(
             source.as_array().execute_scalar(idx, &mut ctx)?
         );
     }
+    Ok(())
+}
+
+#[rstest]
+fn zigzag_primitive_residuals(
+    #[values(PType::I32, PType::I64)] ptype: PType,
+    #[values(1, 2)] order: u32,
+    #[values(1, 3, 4)] strips_per_block: usize,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rng = StdRng::seed_from_u64(42);
+    // Exercise wrapping arithmetic, carries between strips, and a partial final block.
+    let source = match ptype {
+        PType::I32 => PrimitiveArray::from_iter((0..8197).map(|_| rng.random::<i32>())),
+        _ => PrimitiveArray::from_iter((0..8197).map(|_| rng.random::<i64>())),
+    };
+    let delta = Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?;
+    let residuals = delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?;
+    let zz = zigzag_encode(residuals.as_view())?;
+    let array = Delta::try_new(
+        delta.bases().clone(),
+        zz.into_array(),
+        delta.validity()?,
+        0,
+        source.len(),
+        order,
+        u32::try_from(delta.lanes())?,
+        u32::try_from(delta.strip_len())?,
+    )?
+    .into_array();
+    let blocks = delta_source(array.as_::<Delta>(), &mut ctx)?
+        .expect("ZigZag over primitive residuals supports block execution");
+    let program = vortex_array::block::BlockProgram::new(blocks, ptype, source.len());
+    let result = program.run(Nullability::NonNullable, &mut ctx)?;
+    assert_arrays_eq!(result, source, &mut ctx);
+    assert_arrays_eq!(array, source, &mut ctx);
+    let sliced = array.slice(1007..8123)?.optimize_ctx(&ctx)?;
+    assert_arrays_eq!(sliced, source.as_array().slice(1007..8123)?, &mut ctx);
     Ok(())
 }
 
