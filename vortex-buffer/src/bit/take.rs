@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use fearless_simd::Simd;
+use fearless_simd::mask8x64;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x64;
+use fearless_simd_macros::simd;
 use num_traits::AsPrimitive;
 use num_traits::Zero;
 use vortex_error::VortexExpect;
@@ -229,51 +234,23 @@ where
 ///
 /// The result is padded with `false` to a multiple of 64 bits, with at least one bit of padding.
 fn expand_bools(bits: BitBufferView<'_>) -> Vec<bool> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let level = crate::simd_level();
-        if let Some(simd) = level.as_avx512() {
-            return avx2::expand_bools(simd, bits);
-        }
-        if let Some(simd) = level.as_avx2() {
-            return avx2::expand_bools(simd, bits);
-        }
+    fearless_simd::dispatch!(crate::simd_level(), simd => expand_words(simd, bits))
+}
+
+/// Expands a word at a time, including an extra zero word for exact multiples of 64.
+#[simd]
+fn expand_words<S: Simd>(simd: S, bits: BitBufferView<'_>) -> Vec<bool> {
+    let words = bits.len() / 64 + 1;
+    let mut bools = Vec::<bool>::with_capacity(words * 64);
+    let out = bools.spare_capacity_mut().as_mut_ptr().cast::<[u8; 64]>();
+    for (i, word) in bits.chunks().iter_padded().take(words).enumerate() {
+        let lanes: u8x64<S> = mask8x64::from_bitmask(simd, word).to_vector().bitcast();
+        let bytes = lanes & u8x64::splat(simd, 1);
+        // SAFETY: Each iteration writes 64 reserved bytes. Masking leaves valid 0/1 bools.
+        unsafe { out.add(i).write(bytes.to_array()) };
     }
-
-    const PATTERNS: [[u8; 8]; 256] = {
-        let mut patterns = [[0u8; 8]; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            let mut bit = 0;
-            while bit < 8 {
-                if (byte >> bit) & 1 == 1 {
-                    patterns[byte][bit] = 1;
-                }
-                bit += 1;
-            }
-            byte += 1;
-        }
-        patterns
-    };
-
-    // iter_padded always adds a remainder word, also when the length is a multiple of 64.
-    let len = (bits.len() / 64 + 1) * 64;
-    let mut bools = Vec::<bool>::with_capacity(len);
-    let out = bools.spare_capacity_mut().as_mut_ptr().cast::<[u8; 8]>();
-    let words = bits.chunks().iter_padded().take(len / 64);
-    for (word_idx, word) in words.enumerate() {
-        for (byte_idx, byte) in word.to_le_bytes().into_iter().enumerate() {
-            // SAFETY: take keeps the writes below len. Each pattern byte is 0 or 1, which is a
-            // valid bool.
-            unsafe {
-                out.add(word_idx * 8 + byte_idx)
-                    .write(PATTERNS[usize::from(byte)])
-            };
-        }
-    }
-
-    // SAFETY: iter_padded gives len / 64 words, so the loop above wrote all len bools.
-    unsafe { bools.set_len(len) };
+    // SAFETY: iter_padded emits every full word and exactly one remainder word.
+    unsafe { bools.set_len(words * 64) };
     bools
 }
 

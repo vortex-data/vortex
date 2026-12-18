@@ -26,10 +26,6 @@ use std::slice::from_raw_parts;
 
 use fearless_simd::Level;
 use fearless_simd::Simd;
-use fearless_simd::mask8x64;
-use fearless_simd::prelude::*;
-use fearless_simd::u8x64;
-use fearless_simd_macros::simd;
 use num_traits::AsPrimitive;
 
 use crate::BitBuffer;
@@ -37,23 +33,6 @@ use crate::BitBufferView;
 use crate::BufferMut;
 use crate::bit::get_bit;
 use crate::bit::get_bit_unchecked;
-
-/// Expands a word at a time, including an extra zero word for exact multiples of 64.
-#[simd]
-pub(super) fn expand_bools<S: Simd>(simd: S, bits: BitBufferView<'_>) -> Vec<bool> {
-    let words = bits.len() / 64 + 1;
-    let mut bools = Vec::<bool>::with_capacity(words * 64);
-    let out = bools.spare_capacity_mut().as_mut_ptr().cast::<[u8; 64]>();
-    for (i, word) in bits.chunks().iter_padded().take(words).enumerate() {
-        let lanes: u8x64<S> = mask8x64::from_bitmask(simd, word).to_vector().bitcast();
-        let bytes = lanes & u8x64::splat(simd, 1);
-        // SAFETY: Each iteration writes 64 reserved bytes. Masking leaves valid 0/1 bools.
-        unsafe { out.add(i).write(bytes.to_array()) };
-    }
-    // SAFETY: iter_padded emits every full word and exactly one remainder word.
-    unsafe { bools.set_len(words * 64) };
-    bools
-}
 
 /// Caller must verify indices.len() == validity.len()
 pub(super) fn take<I: AsPrimitive<usize>>(
