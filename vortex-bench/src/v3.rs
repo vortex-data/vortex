@@ -281,7 +281,7 @@ fn canonical_tpc_scale_factor(scale_factor: &str) -> String {
 /// | `ClickBenchSorted`          | `clickbench-sorted` | `None`          | `None`                                              | New live-only suite; keep separate from unsorted ClickBench history. |
 /// | `StatPopGen { n_rows: _ }`  | `statpopgen`   | `None`              | `None`                                              | Migrate path carries no SF for this suite; live drops it for the same reason. |
 /// | `PolarSignals { n_rows: _ }`| `polarsignals` | `None`              | `None`                                              | Same as StatPopGen. |
-/// | `PolarSignalsExport { .. }` | `polarsignals-export` | `None` | `None` | REE export, separate from the SQL suite. |
+/// | `PolarSignalsExport { .. }` | `polarsignals-export` | `None` | `None` | Historical REE export results, before Q13 joined the SQL suite. |
 /// | `Fineweb`                   | `fineweb`      | `None`              | `None`                                              | |
 /// | `GhArchive`                 | `gharchive`    | `None`              | `None`                                              | |
 /// | `Appian`                    | `appian`       | `None`              | `None`                                              | Static dataset; no scale factor. |

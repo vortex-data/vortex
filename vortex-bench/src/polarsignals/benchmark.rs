@@ -36,7 +36,6 @@ pub struct PolarSignalsBenchmark {
     pub scale_factor: usize,
     /// Total number of rows in the dataset.
     pub n_rows: usize,
-    run_end_labels: bool,
 }
 
 impl PolarSignalsBenchmark {
@@ -53,14 +52,7 @@ impl PolarSignalsBenchmark {
             data_url,
             scale_factor,
             n_rows,
-            run_end_labels: false,
         })
-    }
-
-    /// Benchmark label export to REE dictionaries instead of the normal SQL suite.
-    pub fn with_run_end_labels(mut self, enabled: bool) -> Self {
-        self.run_end_labels = enabled;
-        self
     }
 
     fn parquet_path(&self) -> Result<std::path::PathBuf> {
@@ -79,9 +71,6 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn queries(&self) -> Result<Vec<(usize, String)>> {
-        if self.run_end_labels {
-            return Ok(vec![(0, "SELECT labels FROM stacktraces".into())]);
-        }
         let queries_file = workspace_root()
             .join("vortex-bench")
             .join("sql")
@@ -121,23 +110,13 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn dataset(&self) -> BenchmarkDataset {
-        if self.run_end_labels {
-            BenchmarkDataset::PolarSignalsExport {
-                n_rows: self.n_rows,
-            }
-        } else {
-            BenchmarkDataset::PolarSignals {
-                n_rows: self.n_rows,
-            }
+        BenchmarkDataset::PolarSignals {
+            n_rows: self.n_rows,
         }
     }
 
     fn dataset_name(&self) -> &str {
-        if self.run_end_labels {
-            "polarsignals-export"
-        } else {
-            "polarsignals"
-        }
+        "polarsignals"
     }
 
     fn dataset_display(&self) -> String {
@@ -150,25 +129,26 @@ impl Benchmark for PolarSignalsBenchmark {
 
     fn table_specs(&self) -> Vec<TableSpec> {
         let mut fields = STACKTRACES_SCHEMA.fields().to_vec();
-        if self.run_end_labels {
-            let labels = label_fields()
-                .iter()
-                .map(|label| {
-                    let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
-                    let values = Arc::new(Field::new("values", label.data_type().clone(), true));
-                    label
-                        .as_ref()
-                        .clone()
-                        .with_data_type(DataType::RunEndEncoded(run_ends, values))
-                })
-                .collect();
-            fields[0] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
-        }
-        vec![TableSpec::new("stacktraces", Some(Schema::new(fields)))]
+        let labels = label_fields()
+            .iter()
+            .map(|label| {
+                let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+                let values = Arc::new(Field::new("values", label.data_type().clone(), true));
+                label
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::RunEndEncoded(run_ends, values))
+            })
+            .collect();
+        fields[0] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
+        vec![
+            TableSpec::new("stacktraces", Some(STACKTRACES_SCHEMA.clone())),
+            TableSpec::new("stacktraces_run_end", Some(Schema::new(fields))),
+        ]
     }
 
-    fn expected_row_counts(&self) -> Option<Vec<usize>> {
-        self.run_end_labels.then(|| vec![self.n_rows])
+    fn expected_row_count(&self, query_idx: usize) -> Option<usize> {
+        (query_idx == 13).then_some(self.n_rows)
     }
 
     #[expect(clippy::expect_used)]
