@@ -3,6 +3,7 @@
 
 //! Admission, accounting and response pacing for simulated requests.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ use crate::pacing::Pacing;
 use crate::pacing::wait_until;
 
 /// Simulated operations shared between clones. Local GET and HEAD bypass accounting. LIST counts pages, including empty listings.
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Metrics {
     /// GETs admitted, including failures.
     pub get: u64,
@@ -53,8 +54,14 @@ pub struct Metrics {
     pub active: u64,
     /// GETs whose response is still being served. Used for empirical load bands.
     pub active_gets: u64,
-    /// Empirical draws by load band (1, 4, 16, 64, above 64, size-only fallback).
-    pub get_bands: [u64; 6],
+    /// Empirical draws by measured concurrency upper bound. Zero means size-only fallback.
+    pub get_bands: BTreeMap<u64, u64>,
+    /// Worst GET header deadline overshoot, including backing reads.
+    pub max_get_late_us: u128,
+    /// Body frames delivered, and those delivered later than the burst budget.
+    pub frames: u64,
+    /// Frame timer wakeups later than the burst budget, excluding delayed polling.
+    pub late_frames: u64,
     /// Maximum simultaneous admitted requests.
     pub peak_inflight: u64,
     /// Total time queued for logical connections and shards.
@@ -71,6 +78,14 @@ struct State {
     router: Arc<Router>,
     page_size: usize,
     metrics: Mutex<Metrics>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(report) = self.pacing.config.on_finish {
+            report(self.metrics.get_mut());
+        }
+    }
 }
 
 struct Request {
@@ -165,7 +180,7 @@ impl<T: ObjectStore> SimulatedStore<T> {
 
     /// Snapshot cumulative counts since creation.
     pub fn metrics(&self) -> Metrics {
-        *self.state.metrics.lock()
+        self.state.metrics.lock().clone()
     }
 
     fn pages(
@@ -248,10 +263,17 @@ impl<T: ObjectStore> ObjectStore for SimulatedStore<T> {
                 store: "s3-sim",
                 source: err.into(),
             })?;
+        // Count draws even if the consumer cancels during the header wait.
         if let Some(band) = schedule.load_band {
-            self.state.metrics.lock().get_bands[band] += 1;
+            *self.state.metrics.lock().get_bands.entry(band).or_default() += 1;
         }
         wait_until(schedule.header).await;
+        {
+            let mut metrics = self.state.metrics.lock();
+            metrics.max_get_late_us = metrics
+                .max_get_late_us
+                .max(schedule.header.elapsed().as_micros());
+        }
         let result = result?;
         let length = range.end - range.start;
         if length == 0 {
@@ -285,10 +307,13 @@ impl<T: ObjectStore> ObjectStore for SimulatedStore<T> {
                     };
                     let end = offset + frame.len() as u64;
                     if let Some(req) = &guard {
-                        req.state.pacing.pace(
+                        let late = req.state.pacing.pace(
                             &mut schedule, req.lease.shard, offset, end, length,
                         ).await;
-                        req.state.metrics.lock().bytes += end - offset;
+                        let mut metrics = req.state.metrics.lock();
+                        metrics.bytes += end - offset;
+                        metrics.frames += 1;
+                        metrics.late_frames += u64::from(late);
                     }
                     offset = end;
                     if offset == length {

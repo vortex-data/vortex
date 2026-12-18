@@ -137,7 +137,7 @@ It has no HEAD or LIST observations, so those use the S3 Standard table.
 Specify `{"mode":"fixed"}` to use the fixed defaults above.
 
 To train on two or more distinct real S3 measurement windows from the
-same hardware, region and commit, use the JSONL files from S3 Measurements.
+same hardware, region, runner availability zone and commit, use the JSONL files from S3 Measurements.
 
 ```bash
 python3 benchmarks/s3/learn.py window1.jsonl window2.jsonl --output profile.json
@@ -162,3 +162,68 @@ correlated stalls. Each profile records whether sweeps shared a host.
 
 Keep evaluation scans out of training. A per-stream limit in empirical mode
 caps the sampled transfer rate. Extra jitter and cold penalties are opt-in.
+
+### Checking SQL accuracy
+
+**Compare S3 and simulated S3** runs the regular `datafusion-bench tpch`
+harness at SF1 on Vortex files generated with the S3 row group size.
+Q1 aggregates, Q6 filters and Q14 and Q19 join lineitem with part.
+
+The calibration jobs pin one c8gd.16xlarge to each of `us-east-1a` and
+`us-east-1b` in the benchmark runner account. Each job fits a separate
+profile from two consecutive S3 sweeps on that host. Each sweep includes
+24 fresh-client trials to fit the one-time delay for new pool slots. The learner excludes
+the first and last waves at each concurrency and retains bands at 1, 4, 8, 16, 24, 32 and
+64 active GETs. To reproduce the fit from a calibration artifact, run
+`python3 benchmarks/s3/learn.py --steady-state comparison/probe-{1,2}.jsonl --output profile.json`.
+
+Leave `profile_run` empty to train both profiles. Enter the run ID of an
+earlier two-zone calibration to reuse its profile artifacts unchanged
+while they are retained. This skips the calibration jobs.
+
+Validation runs on a different instance in each zone. It replays both frozen
+profiles and the bundled baseline against the same SQL. The order rotates
+across rounds with paired seeds. Every SQL answer must match the first S3
+run. Each round excludes one warmup and reports the median of seven runs.
+The table gives median times and the median signed percentage error
+relative to the midpoint of the two S3 measurements bracketing each round.
+S3 spread is the median absolute difference between those measurements
+divided by the same midpoint. A small difference between zones within
+that spread cannot establish a placement effect. The summary also reports
+late frames and worst GET header overshoot. Each simulator metrics file
+includes request counts, peak concurrency, bytes and load bands. Each job removes its own S3 prefix. Download
+the per-zone profiles, traces, answers and I/O metrics within 30 days.
+
+Validation also compares a held-out sweep against the same-zone profile.
+It uses identical ranges on both stores at 1, 8 and 32 concurrent GETs.
+Each size and concurrency pair gets 96 GETs in each of three rounds. The
+report takes the median of the three values for each metric. The raw traces
+retain individual stalls that can dominate a single throughput measurement.
+The 24 client trials compare the first two 4 KiB reads on a new client and
+time a second key while a 1 MiB response remains open after a 1 ms body poll.
+The timeout count distinguishes pending streams from immediately readable ones.
+On a warmed client the trials measure a GET alongside LIST, a GET between
+two entries, and a delimiter listing. These timings include SDK overhead.
+They cannot isolate TCP setup or reveal S3's internal concurrency limits.
+The single-page fixtures exercise buffering. Paused-clock tests cover page
+boundaries and explicit connection and bandwidth limits.
+
+The final Q6 comparison runs Vortex and Parquet in both orders, with three
+fresh processes per order and backend. It includes the first timed query
+after table registration and checks for independent simulator instances.
+
+Zone names describe runner placement in the benchmark account. AWS can map
+the same name to different physical zones in other accounts. A zone may
+contain several data centers. These measurements cannot identify the
+facility serving an individual S3 request.
+
+For local replay, set `VORTEX_SIM_S3_ROOT` to your TPC-H data directory
+containing `vortex-file-compressed/`. Extract a profile artifact into
+the repository root and choose the runner zone you want to model.
+
+```bash
+echo '{"mode":"empirical","profile":"us-east-1a.json"}' > simulation.json
+export VORTEX_SIM_S3_CONFIG=$PWD/simulation.json
+target/release/datafusion-bench tpch --formats vortex --opt scale-factor=1.0 \
+  --opt remote-data-dir=sim-s3://local/ --queries 1,6,14,19 --iterations 8
+```

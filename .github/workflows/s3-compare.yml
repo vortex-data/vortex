@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+name: Compare S3 and simulated S3
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile_run:
+        description: "Reuse both frozen zone profiles from a prior run ID, or leave empty to train"
+        type: string
+        required: false
+      backing:
+        description: "Local storage for the simulator"
+        type: choice
+        options: ["memory", "disk"]
+        default: "memory"
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  calibrate:
+    if: github.repository == 'vortex-data/vortex' && !inputs.profile_run
+    strategy: &zones
+      fail-fast: false
+      matrix:
+        zone: [us-east-1a, us-east-1b]
+    runs-on: &host runs-on=${{ github.run_id }}/runner=bench-dedicated/family=c8gd.16xlarge/region=us-east-1/zone=${{ matrix.zone }}/spot=false/image=ubuntu26-full-arm64-pre-v2/tag=s3-compare/extras=s3-cache
+    timeout-minutes: 45
+    env: &settings
+      AWS_REGION: us-east-1
+      PROFILE_RUN: ${{ inputs.profile_run }}
+      EXPECTED_ZONE: ${{ matrix.zone }}
+      VORTEX_SIM_S3_BACKING: ${{ inputs.backing || 'memory' }}
+      VORTEX_SIM_S3_ROOT: fixtures
+    steps: &study
+      - uses: runs-on/action@v2
+        with:
+          sccache: s3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          enable-sccache: "true"
+      - name: Build benchmarks and generate TPC-H SF1 using the S3 layout
+        run: |
+          test "$RUNS_ON_AWS_REGION" = "$AWS_REGION"
+          test -n "$RUNS_ON_INSTANCE_ID"
+          test "$RUNS_ON_AWS_AZ" = "$EXPECTED_ZONE"
+          test "$RUNS_ON_INSTANCE_TYPE" = c8gd.16xlarge
+          echo "REMOTE_ROOT=s3://vortex-ci-benchmark-datasets/s3-measurements/compare-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$GITHUB_JOB-$EXPECTED_ZONE" >> "$GITHUB_ENV"
+          cargo build --release --locked -p datafusion-bench -p vortex-bench --bin datafusion-bench --bin s3-measure --bin data-gen
+          target/release/data-gen tpch --formats vortex,parquet --opt scale-factor=1.0,row-group-rows=1048576
+          mkdir -p fixtures/vortex-file-compressed fixtures/parquet
+          cp vortex-bench/data/tpch/1.0/parquet/{lineitem,part}_*.parquet fixtures/parquet/
+          cp vortex-bench/data/tpch/1.0/vortex-file-compressed/{lineitem,part}_*.vortex fixtures/vortex-file-compressed/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: github.job == 'validate'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.profile_run || github.run_id }}
+          pattern: s3-profile-*
+          merge-multiple: true
+          path: profiles
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+          role-duration-seconds: 7200
+      - name: Upload this run's fixtures
+        id: upload
+        run: |
+          aws s3 cp --recursive fixtures/ "$REMOTE_ROOT/" --only-show-errors
+      - name: Calibrate S3 or validate TPC-H on a separate host
+        shell: bash
+        run: |
+          python3 benchmarks/s3/compare.py "$GITHUB_JOB" | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove only this run's fixtures
+        if: always() && env.REMOTE_ROOT != '' && steps.upload.outcome != 'skipped'
+        run: aws s3 rm --recursive "$REMOTE_ROOT/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        if: github.job == 'calibrate'
+        with:
+          name: s3-profile-${{ matrix.zone }}
+          overwrite: true
+          path: comparison/${{ matrix.zone }}.json
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        if: always()
+        with:
+          name: s3-${{ github.job }}-${{ matrix.zone }}-${{ github.run_attempt }}
+          path: |
+            comparison/
+            summary.md
+          retention-days: 30
+      - name: Check shared bandwidth on the dedicated validation host
+        if: github.job == 'validate'
+        run: cargo test --locked -p s3-sim --test simulation sustained_shared_throughput -- --ignored --nocapture
+
+  validate:
+    needs: calibrate
+    if: >-
+      !cancelled() && github.repository == 'vortex-data/vortex' &&
+      (needs.calibrate.result == 'success' || (needs.calibrate.result == 'skipped' && inputs.profile_run != ''))
+    strategy: *zones
+    runs-on: *host
+    timeout-minutes: 45
+    env: *settings
+    steps: *study

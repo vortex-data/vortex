@@ -45,10 +45,17 @@ async fn resolve_s3(url: &Url, env: impl Fn(&str) -> Option<OsString>) -> Result
                 Some(value) if value == "disk" => false,
                 _ => anyhow::bail!("VORTEX_SIM_S3_BACKING must be memory or disk"),
             };
-            let config = match env("VORTEX_SIM_S3_CONFIG") {
+            let mut config = match env("VORTEX_SIM_S3_CONFIG") {
                 Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
                 None => Config::default(),
             };
+            if env("VORTEX_SIM_S3_METRICS").is_some() {
+                config.on_finish = Some(|metrics| {
+                    if let Ok(json) = serde_json::to_string(metrics) {
+                        eprintln!("sim-s3-metrics {json}");
+                    }
+                });
+            }
             let inner = s3_sim::backing(root.as_ref(), memory).await?;
             Ok(Box::new(move || {
                 Ok(Arc::new(SimulatedStore::new(

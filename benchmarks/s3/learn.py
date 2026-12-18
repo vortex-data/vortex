@@ -15,6 +15,7 @@ import measure
 
 SIZE_LIMITS = (4096, 65536, 262144, 1048576, 8388608, 2**64 - 1)
 INFLIGHT_LIMITS = (1, 4, 16, 64, 2**64 - 1)
+STEADY_INFLIGHT_LIMITS = (1, 4, 8, 16, 24, 32, 64, 2**64 - 1)
 
 
 def limit(value: int, limits: tuple[int, ...]) -> int:
@@ -52,7 +53,14 @@ def normalise(request: dict) -> tuple[int, ...]:
     return round(header * 1000), round((first - header) * 1000), round((end - first) * 1000), size, chunk
 
 
-def learn(paths: list[Path], buckets: int = 256, minimum_samples: int = 32, *, steady_state: bool = False) -> dict:
+def learn(
+    paths: list[Path],
+    buckets: int = 256,
+    minimum_samples: int = 32,
+    *,
+    steady_state: bool = False,
+    inflight_limits: tuple[int, ...] = INFLIGHT_LIMITS,
+) -> dict:
     if buckets < 1 or minimum_samples < 1:
         raise ValueError("Bucket and minimum sample counts must be positive")
     sizes, loads = defaultdict(list), defaultdict(list)
@@ -139,6 +147,7 @@ def learn(paths: list[Path], buckets: int = 256, minimum_samples: int = 32, *, s
         hardware.add(
             (
                 environment["region"],
+                environment.get("availability_zone"),
                 environment["cpus"],
                 environment.get("instance_type"),
                 environment["sha"],
@@ -153,13 +162,15 @@ def learn(paths: list[Path], buckets: int = 256, minimum_samples: int = 32, *, s
         for request in observations:
             sample = normalise(request)
             size = limit(sample[3], SIZE_LIMITS)
-            concurrency = limit(request["inflight_at_start"], INFLIGHT_LIMITS)
+            concurrency = limit(request["inflight_at_start"], inflight_limits)
             sizes[size].append(sample)
             loads[(size, concurrency)].append(sample)
     if len(windows) < 2:
         raise ValueError("Use at least two distinct real S3 measurement windows")
     if len(hardware) != 1 or max(memories) > min(memories) * 1.01:
-        raise ValueError("Train separate profiles for different regions, runner hardware or commits")
+        raise ValueError(
+            "Train separate profiles for different regions, availability zones, runner hardware or commits"
+        )
     bands = []
     for size, samples in sorted(sizes.items()):
         bands.append(
@@ -173,12 +184,12 @@ def learn(paths: list[Path], buckets: int = 256, minimum_samples: int = 32, *, s
                         "observations": len(loads[(size, upper)]),
                         "samples": compress(loads[(size, upper)], buckets),
                     }
-                    for upper in INFLIGHT_LIMITS
+                    for upper in inflight_limits
                     if len(loads[(size, upper)]) >= minimum_samples
                 ],
             }
         )
-    region, cpus, instance_type, sha, client, allocator = next(iter(hardware))
+    region, zone, cpus, instance_type, sha, client, allocator = next(iter(hardware))
     model = {
         "profile_version": 2,
         "steady_state": steady_state,
@@ -188,6 +199,7 @@ def learn(paths: list[Path], buckets: int = 256, minimum_samples: int = 32, *, s
         "bands": bands,
         "training": {
             "region": region,
+            "availability_zone": zone,
             "cpus": cpus,
             "instance_type": instance_type,
             "client": client,
@@ -219,8 +231,16 @@ def main():
     parser.add_argument("inputs", type=Path, nargs="+")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--buckets", type=int, default=256)
+    parser.add_argument(
+        "--steady-state", action="store_true", help="Fit the warm concurrency bands used by the SQL comparison"
+    )
     args = parser.parse_args()
-    profile = learn(args.inputs, buckets=args.buckets)
+    profile = learn(
+        args.inputs,
+        buckets=args.buckets,
+        steady_state=args.steady_state,
+        inflight_limits=STEADY_INFLIGHT_LIMITS if args.steady_state else INFLIGHT_LIMITS,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     # Compact sample tuples keep the measured data reviewable without a line per scalar.
     args.output.write_text(json.dumps(profile, separators=(",", ":")) + "\n")
