@@ -13,12 +13,14 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_error::VortexResult;
 
 use super::ree_data_type;
 use super::ree_parts;
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::ArrowSessionExt;
 use crate::ExecuteArrowExt;
 use crate::dtype::to_data_type_naive;
 use crate::executor::execute_arrow_naive;
@@ -52,11 +54,6 @@ fn dict_to_run_end(
 ) -> VortexResult<Option<ArrowArrayRef>> {
     let codes = dict.codes();
     let values = dict.values();
-    // A small slice of a large dictionary: exporting every value costs more than the flat
-    // fallback.
-    if values.len() > codes.len() {
-        return Ok(None);
-    }
     let (ends_type, values_field) = ree_parts(data_type)?;
 
     let codes_field = Field::new(
@@ -70,15 +67,24 @@ fn dict_to_run_end(
         options,
         ctx,
     )?;
-    let arrow_values =
-        values
-            .clone()
-            .execute_arrow_with_options(Some(values_field), options, ctx)?;
-
     let data = runs.to_data();
     let ends = data.child_data()[0].clone();
     let run_codes = make_array(data.child_data()[1].clone());
-    let taken = take(arrow_values.as_ref(), run_codes.as_ref(), None)?;
+    let taken = if values.len() > codes.len() {
+        let codes = ctx
+            .session()
+            .arrow()
+            .from_arrow_array(run_codes, &codes_field)?;
+        values
+            .take(codes)?
+            .execute_arrow_with_options(Some(values_field), options, ctx)?
+    } else {
+        let arrow_values =
+            values
+                .clone()
+                .execute_arrow_with_options(Some(values_field), options, ctx)?;
+        take(arrow_values.as_ref(), run_codes.as_ref(), None)?
+    };
     let data = data
         .into_builder()
         .data_type(ree_data_type(ends_type, values_field))
@@ -181,13 +187,19 @@ mod tests {
     }
 
     #[test]
-    fn values_longer_than_codes_fall_back() -> VortexResult<()> {
-        let codes = PrimitiveArray::from_iter([2u8, 1, 1]).into_array();
-        let values = VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e"]).into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
-        let exported = export(dict.slice(1..3)?)?;
-        assert_eq!(exported.data_type(), &ree_utf8());
-        assert_eq!(flat(&exported)?, StringArray::from(vec!["b", "b"]));
+    fn values_longer_than_codes_preserve_code_runs() -> VortexResult<()> {
+        let codes =
+            PrimitiveArray::from_option_iter([Some(1u8), Some(2), Some(0), None]).into_array();
+        let dict = DictArray::try_new(codes, values())?.into_array();
+        for (range, expected) in [
+            (1..3, vec![Some("a"), Some("a")]),
+            (2..4, vec![Some("a"), None]),
+        ] {
+            let exported = export(dict.slice(range)?)?;
+            assert_eq!(exported.data_type(), &ree_utf8());
+            assert_eq!(exported.as_run::<Int32Type>().run_ends().values(), &[1, 2]);
+            assert_eq!(flat(&exported)?, StringArray::from(expected));
+        }
         Ok(())
     }
 }
