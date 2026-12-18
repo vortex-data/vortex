@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use num_traits::AsPrimitive;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::ExecutionResult;
 use crate::IntoArray;
@@ -29,7 +31,11 @@ use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::VariantBuilder;
+use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::IntegerPType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
 use crate::match_each_integer_ptype;
 use crate::matcher::Matcher;
 use crate::validity::Validity;
@@ -113,6 +119,34 @@ pub(super) fn swizzle_list(array: ChunkedArray, ctx: &mut ExecutionCtx) -> Vorte
     let DType::List(element_dtype, _) = array.dtype() else {
         unreachable!("called only for a list dtype")
     };
+    let element_dtype = element_dtype.as_ref().clone();
+    if array.is_empty() {
+        return Ok(Canonical::empty(array.dtype()).into_array());
+    }
+
+    let all_zctl_list_views = array
+        .iter_chunks()
+        .filter(|chunk| !chunk.is_empty())
+        .all(|chunk| {
+            chunk
+                .as_opt::<ListView>()
+                .is_some_and(|list| list.is_zero_copy_to_list())
+        });
+    if all_zctl_list_views {
+        let fits_i32 = array
+            .iter_chunks()
+            .filter(|chunk| !chunk.is_empty())
+            .try_fold(0usize, |acc, chunk| {
+                acc.checked_add(chunk.as_::<ListView>().elements().len())
+            })
+            .is_some_and(|total| total <= i32::MAX as usize);
+        return if fits_i32 {
+            swizzle_zctl_list_views::<i32>(array, &element_dtype, ctx)
+        } else {
+            swizzle_zctl_list_views::<u64>(array, &element_dtype, ctx)
+        };
+    }
+
     let mut elements = Vec::with_capacity(array.nchunks());
     let mut offsets = ctx.allocator().zeroed::<u64>(array.len());
     let mut sizes = ctx.allocator().zeroed::<u64>(array.len());
@@ -153,8 +187,7 @@ pub(super) fn swizzle_list(array: ChunkedArray, ctx: &mut ExecutionCtx) -> Vorte
     // and the checked combined length prevents overflow. Validity comes from the parent. If every
     // chunk is zero-copyable, trimming makes adjacent chunks meet without gaps or overlaps.
     Ok(unsafe {
-        let elements =
-            ChunkedArray::new_unchecked(elements, element_dtype.as_ref().clone()).into_array();
+        let elements = ChunkedArray::new_unchecked(elements, element_dtype).into_array();
         let offsets =
             PrimitiveArray::new_unchecked(offsets.freeze(), Validity::NonNullable).into_array();
         let sizes =
@@ -163,6 +196,129 @@ pub(super) fn swizzle_list(array: ChunkedArray, ctx: &mut ExecutionCtx) -> Vorte
             .with_zero_copy_to_list(zero_copy_to_list)
             .into_array()
     })
+}
+
+/// Fast path for chunked zero-copy-to-list [`ListView`] arrays.
+///
+/// Rebases offsets in a single pass into an uninitialized buffer (sized with +1 spare element so
+/// Arrow `List` export can push the final offset without reallocating) and keeps `sizes` lazy as a
+/// [`ChunkedArray`] so Arrow `List` export only reads the final scalar of each chunk instead of
+/// decompressing every chunk's sizes.
+fn swizzle_zctl_list_views<OutOffset>(
+    array: ChunkedArray,
+    element_dtype: &DType,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef>
+where
+    OutOffset: IntegerPType,
+    u64: AsPrimitive<OutOffset>,
+{
+    let mut elements = Vec::with_capacity(array.nchunks());
+    let mut size_chunks = Vec::with_capacity(array.nchunks());
+    // Reserve one extra slot so downstream Arrow List export can append the final end offset in
+    // place without reallocating and copying the offsets buffer.
+    let mut offsets =
+        BufferMut::<OutOffset>::with_capacity_in(array.len() + 1, ctx.allocator().clone());
+    let mut element_base = 0usize;
+
+    for chunk in array.iter_chunks() {
+        if chunk.is_empty() {
+            continue;
+        }
+        let list = chunk.as_::<ListView>();
+        let chunk_offsets = list.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+        let last = chunk.len() - 1;
+        let last_size: u64 = list
+            .sizes()
+            .execute_scalar(last, ctx)?
+            .as_primitive()
+            .as_::<u64>()
+            .vortex_expect("list view sizes are non-nullable non-negative integers");
+
+        let (start, end) = match_each_integer_ptype!(chunk_offsets.ptype(), |O| {
+            let slice = chunk_offsets.as_slice::<O>();
+            let start: u64 = AsPrimitive::<u64>::as_(slice[0]);
+            let last_offset: u64 = AsPrimitive::<u64>::as_(slice[last]);
+            let end = last_offset
+                .checked_add(last_size)
+                .ok_or_else(|| vortex_err!("list view end overflow"))?;
+            let base = element_base as u64;
+            offsets.extend(slice.iter().map(|&offset| {
+                let offset_u64: u64 = AsPrimitive::<u64>::as_(offset);
+                AsPrimitive::<OutOffset>::as_((offset_u64 - start) + base)
+            }));
+            (start, end)
+        });
+
+        let start = usize::try_from(start).vortex_expect("offset is bounded by elements.len()");
+        let end = usize::try_from(end).vortex_expect("view end is bounded by elements.len()");
+        let next_base = element_base
+            .checked_add(end - start)
+            .ok_or_else(|| vortex_err!("combined list elements length overflow"))?;
+        elements.push(list.elements().slice(start..end)?);
+        size_chunks.push(list.sizes().clone());
+        element_base = next_base;
+    }
+
+    let sizes = join_list_sizes(size_chunks)?;
+    let validity = array.validity()?;
+    // SAFETY: element dtypes come from the common list dtype. Every chunk is validated as
+    // zero-copy-to-list, so trimming each chunk to `start..end` and rebasing offsets by
+    // `element_base` keeps views contiguous without gaps or overlaps, and `OutOffset` holds
+    // `element_base` without truncation (checked by caller). `sizes` has the exact length and
+    // non-nullable integer values of every chunk.
+    Ok(unsafe {
+        let elements = if elements.len() == 1 {
+            elements.pop().vortex_expect("single element chunk")
+        } else {
+            ChunkedArray::new_unchecked(elements, element_dtype.clone()).into_array()
+        };
+        let offsets =
+            PrimitiveArray::new_unchecked(offsets.freeze(), Validity::NonNullable).into_array();
+        ListViewArray::new_unchecked(elements, offsets, sizes, validity)
+            .with_zero_copy_to_list(true)
+            .into_array()
+    })
+}
+
+/// Joins non-empty list-view `sizes` chunks into one lazy integer array without decompressing them.
+fn join_list_sizes(mut size_chunks: Vec<ArrayRef>) -> VortexResult<ArrayRef> {
+    if size_chunks.len() == 1 {
+        return Ok(size_chunks.pop().vortex_expect("single sizes chunk"));
+    }
+
+    let first_ptype = size_chunks[0].dtype().as_ptype();
+    let target_ptype = if size_chunks
+        .iter()
+        .all(|chunk| chunk.dtype().as_ptype() == first_ptype)
+    {
+        first_ptype
+    } else {
+        let max_width = size_chunks
+            .iter()
+            .map(|chunk| chunk.dtype().as_ptype().byte_width())
+            .max()
+            .vortex_expect("non-empty sizes chunks");
+        match max_width {
+            1 => PType::U8,
+            2 => PType::U16,
+            4 => PType::U32,
+            _ => PType::U64,
+        }
+    };
+    let target_dtype = DType::Primitive(target_ptype, Nullability::NonNullable);
+    let cast_chunks: Vec<ArrayRef> = size_chunks
+        .into_iter()
+        .map(|chunk| {
+            if chunk.dtype() == &target_dtype {
+                Ok(chunk)
+            } else {
+                chunk.cast(target_dtype.clone())
+            }
+        })
+        .collect::<VortexResult<_>>()?;
+    // SAFETY: every chunk has been cast to `target_dtype`.
+    Ok(unsafe { ChunkedArray::new_unchecked(cast_chunks, target_dtype) }.into_array())
 }
 
 /// The range of child elements that one list chunk references.
@@ -274,17 +430,20 @@ mod tests {
     use crate::ExecutionCtx;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::Chunked;
     use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
     use crate::arrays::ListArray;
     use crate::arrays::ListViewArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::VariantArray;
+    use crate::arrays::listview::ListViewArraySlotsExt;
     use crate::arrays::listview::list_from_list_view;
     use crate::arrays::variant::VariantArraySlotsExt;
     use crate::assert_arrays_eq;
     use crate::dtype::DType::Variant as VariantDType;
     use crate::dtype::Nullability::NonNullable;
+    use crate::dtype::PType;
     use crate::scalar::Scalar;
     use crate::validity::Validity;
 
@@ -418,6 +577,49 @@ mod tests {
         let expected = ListArray::try_new(
             buffer![1i32, 2, 3].into_array(),
             buffer![0u32, 2, 3].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(list, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn zctl_list_chunks_keep_i32_offsets_and_lazy_sizes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Chunk 0 has u8 sizes; chunk 1 has u16 sizes and a non-zero starting offset (sliced).
+        let chunk0 = unsafe {
+            ListViewArray::new_unchecked(
+                buffer![10i32, 20, 30].into_array(),
+                buffer![0u32, 2].into_array(),
+                buffer![2u8, 1].into_array(),
+                Validity::NonNullable,
+            )
+            .with_zero_copy_to_list(true)
+        }
+        .into_array();
+        let chunk1 = unsafe {
+            ListViewArray::new_unchecked(
+                buffer![99i32, 40, 50, 60].into_array(),
+                buffer![1u32, 1, 3].into_array(),
+                buffer![0u16, 2, 1].into_array(),
+                Validity::NonNullable,
+            )
+            .with_zero_copy_to_list(true)
+        }
+        .into_array();
+        let dtype = chunk0.dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)?.into_array();
+
+        let swizzled = chunked.execute::<ListViewArray>(&mut ctx)?;
+        assert!(swizzled.is_zero_copy_to_list());
+        assert_eq!(swizzled.offsets().dtype().as_ptype(), PType::I32);
+        assert!(swizzled.sizes().is::<Chunked>());
+
+        let list = list_from_list_view(swizzled, &mut ctx)?;
+        let expected = ListArray::try_new(
+            buffer![10i32, 20, 30, 40, 50, 60].into_array(),
+            buffer![0u32, 2, 3, 3, 5, 6].into_array(),
             Validity::NonNullable,
             &mut ctx,
         )?;
