@@ -3,6 +3,11 @@
 
 //! Tests for `vortex.delta`: roundtrips, child fusion (`BitPacked`, `ZigZag(BitPacked)`),
 //! slicing, scalar probing, streaming `BlockSource`, and wire-contract validation.
+//!
+//! We keep separate cases for each integer type and order, exceeding 20 tests
+//! across this module. Width changes the lane boundaries, signedness changes
+//! the casts, and order determines the state carried between strips. Lengths
+//! and block sizes share test cases to keep the generated matrix small.
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 
@@ -23,6 +28,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::SliceArray;
+use vortex_array::arrays::slice::SliceKernel;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::compute::conformance::consistency::test_array_consistency;
@@ -445,13 +451,15 @@ fn patched_bitpacked_child_full_and_scalar() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::global(&[2], false, 1)]
-#[case::blocked(&[1, 3, 2, 4], true, 1)]
-#[case::second_order(&[1, 3, 2, 4], true, 2)]
+#[case::global(&[2], false, 1, 0)]
+#[case::offset(&[2], true, 2, 17)]
+#[case::blocked(&[1, 3, 2, 4], true, 1, 0)]
+#[case::second_order(&[1, 3, 2, 4], true, 2, 0)]
 fn lazy_sliced_bitpacked_child_fuses(
     #[case] widths: &[u8],
     #[case] patched: bool,
     #[case] order: u32,
+    #[case] offset: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     // Keep patches on either side of the slice as well as in both retained strips.
@@ -470,7 +478,15 @@ fn lazy_sliced_bitpacked_child_fuses(
     );
     assert_arrays_eq!(bp_delta, source, &mut ctx);
     let bases_per_block = lane_count(PType::U32) * order as usize;
-    let lazy_deltas = SliceArray::new(bp_delta.deltas().clone(), 1024..3072).into_array();
+    // Exercise both a physical BitPacked offset and an aligned lazy slice.
+    let child = if offset == 0 {
+        bp_delta.deltas().clone()
+    } else {
+        let packed = bp_delta.deltas().as_::<BitPacked>();
+        <BitPacked as SliceKernel>::slice(packed, offset..packed.len(), &mut ctx)?
+            .expect("global bit width supports physical slicing")
+    };
+    let lazy_deltas = SliceArray::new(child, 1024 - offset..3072 - offset).into_array();
     let sliced = Delta::try_new(
         bp_delta
             .bases()
@@ -486,11 +502,11 @@ fn lazy_sliced_bitpacked_child_fuses(
     assert!(PackedDeltas::try_new(sliced.deltas()).is_some());
     let sliced = sliced.into_array();
     assert_arrays_eq!(sliced, source.as_array().slice(1029..3029)?, &mut ctx);
+    let mut probe = sliced.repeated_probe();
     for row in [1029, 1136, 1137, 1138, 2047, 2048, 2499, 2500, 2501, 3028] {
-        assert_eq!(
-            sliced.execute_scalar(row - 1029, &mut ctx)?,
-            source.as_array().execute_scalar(row, &mut ctx)?
-        );
+        let expected = source.as_array().execute_scalar(row, &mut ctx)?;
+        assert_eq!(sliced.execute_scalar(row - 1029, &mut ctx)?, expected);
+        assert_eq!(probe.execute_scalar(row - 1029, &mut ctx)?, expected);
     }
     Ok(())
 }

@@ -635,42 +635,31 @@ fn strip_patches<T: NativePType>(
     let Some(patches) = bp.patches() else {
         return Ok(Vec::new());
     };
+    // Strip positions include the packed buffer's leading offset. Patches::slice
+    // expects logical positions and rebases the patch offset for us. Search the
+    // sorted indices before executing the values, even on a single-block probe.
+    let len = strips.len() * STRIP_SIZE;
+    let patches = if len == bp.len() {
+        patches
+    } else {
+        let start = strips.start * STRIP_SIZE - usize::from(bp.offset());
+        let Some(selected) = patches.slice(start..start + len, ctx)? else {
+            return Ok(Vec::new());
+        };
+        selected
+    };
+    let offset = patches.offset();
     let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
     let values = patches
-        .values()
-        .clone()
+        .into_values()
         .execute::<PrimitiveArray>(ctx)?
         .reinterpret_cast(T::PTYPE);
-    let values = values.as_slice::<T>();
-    let positions = strips.start * STRIP_SIZE..strips.end * STRIP_SIZE;
-    let shift = usize::from(bp.offset());
-    let mut result: Vec<(usize, T)> = match_each_unsigned_integer_ptype!(indices.ptype(), |P| {
-        patches_in_positions(
-            indices.as_slice::<P>(),
-            values,
-            patches.offset(),
-            shift,
-            positions,
-        )
-    });
-    result.sort_unstable_by_key(|&(pos, _)| pos);
-    Ok(result)
-}
-
-fn patches_in_positions<P: AsPrimitive<usize>, T: Copy>(
-    indices: &[P],
-    values: &[T],
-    patch_offset: usize,
-    shift: usize,
-    positions: Range<usize>,
-) -> Vec<(usize, T)> {
-    let start = positions.start;
-    indices
-        .iter()
-        .zip(values.iter())
-        .filter_map(|(&index, &value)| {
-            let pos = AsPrimitive::<usize>::as_(index) - patch_offset + shift;
-            positions.contains(&pos).then(|| (pos - start, value))
-        })
-        .collect()
+    Ok(match_each_unsigned_integer_ptype!(indices.ptype(), |P| {
+        indices
+            .as_slice::<P>()
+            .iter()
+            .zip(values.as_slice::<T>())
+            .map(|(&index, &value)| (AsPrimitive::<usize>::as_(index) - offset, value))
+            .collect()
+    }))
 }
