@@ -107,3 +107,21 @@ Prepare the random-access fixtures once with `random-access-bench --prepare-data
 --datasets nested-lists --formats vortex,parquet`. For `s3-measure`, use
 `--source sim-s3://local/prefix/` with the usual sweep options. Simulated
 traces are marked local and cannot train an S3 profile.
+
+Set `VORTEX_SIM_S3_CONFIG` to a JSON file to change the timing model.
+The fixed defaults are 26 ms per request, 125 MiB/s per stream and 128 slots.
+For example, to bound the shared link and add correlated jitter by key prefix,
+
+```json
+{
+  "mode": "fixed", "latency_ms": 20, "head_latency_ms": 10, "list_latency_ms": 40,
+  "connection_mib_s": 125, "total_mib_s": 1024, "max_connections": 32,
+  "network": {"shards": 8, "prefix_depth": 1, "shard_jitter_ms": 5, "shard_window_ms": 100}
+}
+```
+
+`distribution` samples the S3 Standard timing table from DataFusion, or a
+custom JSON file of the same shape specified by `profile`. Use `local` alone
+to disable pacing. See [Config and Network](../s3-sim/src/config.rs) for tuning options.
+Logical connections and prefix groups let you test sensitivity to contention.
+They do not identify real S3 partitions. Writes pass through to the backing store.

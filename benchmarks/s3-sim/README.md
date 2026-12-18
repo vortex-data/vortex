@@ -3,6 +3,10 @@
 
 # s3-sim
 
+Wrap a Rust `object_store::ObjectStore` to simulate GET, HEAD and LIST timing
+without AWS credentials. Writes pass through to the backing store. Clones
+share connection limits and bandwidth.
+
 Use a directory of object keys as a local bucket. `backing(root, false)`
 reads from disk. `backing(root, true)` copies the whole directory into
 memory before returning. Both implement the Rust `object_store` API.
@@ -20,17 +24,40 @@ tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
 ```rust
-use std::path::Path;
 use object_store::ObjectStoreExt;
-use object_store::path::Path as Key;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use s3_sim::{Config, Mode, SimulatedStore};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bucket = s3_sim::backing(Path::new("."), false).await?;
-    let meta = bucket.head(&Key::from("Cargo.toml")).await?;
-    assert!(meta.size > 0);
+    let config = Config {
+        mode: Mode::Fixed,
+        latency_ms: Some(20),
+        ..Config::default()
+    };
+    let store = SimulatedStore::new(InMemory::new(), config)?;
+    let key = Path::from("prefix/data");
+    store.put(&key, "hello".into()).await?;
+    let bytes = store.get_range(&key, 1..4).await?;
+    assert_eq!(bytes.as_ref(), b"ell");
+    assert_eq!(store.metrics().bytes, 3);
     Ok(())
 }
 ```
+
+Replace `InMemory::new()` with `s3_sim::backing(root, false).await?` to
+read existing keys from a directory. `root` is a `&std::path::Path`.
+The example writes a key, so use a scratch directory when trying it on disk.
+
+## Timing models
+
+- `Mode::Fixed` applies constant request delays and per-stream bandwidth.
+- `Mode::Distribution` samples the bundled S3 Standard latency table or a custom table.
+- `Mode::Local` bypasses simulated delays.
+
+Set `Config::total_mib_s` to cap shared throughput. Use `Config::network`
+for shard limits, jitter and connection setup costs. See `NOTICE` for the
+source of the bundled latency table.
 
 Run `cargo test` inside `s3-sim/` to check the crate and this example.
