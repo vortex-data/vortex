@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Instant;
 
 use futures::Future;
 use futures::FutureExt;
@@ -41,6 +42,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UnprofitableConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -79,6 +81,8 @@ pub struct RepeatedScan<A> {
     limit: Option<ScanLimit>,
     /// The dtype of the projected arrays.
     dtype: DType,
+    /// Set when the scan may skip unprofitable filter units.
+    unprofitable: Option<Arc<UnprofitableConjuncts>>,
 }
 
 /// Split tasks for one scan execution.
@@ -129,7 +133,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             return Ok(Vec::new());
         }
         masks
-            .map(|mask| Ok(map_split(split_exec(&ctx, mask)?, &self.map_fn)))
+            .map(|mask| Ok(map_split(&ctx, split_exec(&ctx, mask)?, &self.map_fn)))
             .collect()
     }
 
@@ -167,6 +171,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         metrics: Option<ScanMetrics>,
         limit: Option<ScanLimit>,
         dtype: DType,
+        unprofitable: Option<Arc<UnprofitableConjuncts>>,
     ) -> Self {
         Self {
             session,
@@ -183,6 +188,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             metrics,
             limit,
             dtype,
+            unprofitable,
         }
     }
 
@@ -193,6 +199,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 .filter
                 .clone()
                 .map(|filter| Arc::new(FilterExpr::new(filter))),
+            unprofitable: self.unprofitable.clone(),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
             session: self.session.clone(),
@@ -353,7 +360,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                         ),
                         None => row_mask,
                     };
-                    tasks.push(map_split(split_exec(&ctx, row_mask)?, map_fn));
+                    tasks.push(map_split(&ctx, split_exec(&ctx, row_mask)?, map_fn));
                 }
                 buffer(
                     stream::iter(tasks).map(move |task| handle.spawn(task)),
@@ -388,12 +395,25 @@ fn can_prune_file(ctx: &TaskContext) -> VortexResult<bool> {
 
 /// Apply `map_fn` to a split's array within the split's task.
 fn map_split<A: 'static + Send>(
+    ctx: &TaskContext,
     task: SplitFuture,
     map_fn: &MapFn<A>,
 ) -> BoxFuture<'static, VortexResult<Option<A>>> {
     let map_fn = Arc::clone(map_fn);
-    task.map(move |array| array?.map(|array| map_fn(array)).transpose())
-        .boxed()
+    let unprofitable = ctx.unprofitable.clone();
+    task.map(move |array| {
+        let Some(array) = array? else {
+            return Ok(None);
+        };
+        let Some(unprofitable) = &unprofitable else {
+            return map_fn(array).map(Some);
+        };
+        let start = Instant::now();
+        let mapped = map_fn(array);
+        unprofitable.record_output(0, start.elapsed());
+        mapped.map(Some)
+    })
+    .boxed()
 }
 
 /// Trim arrays to the budget and drop upstream work as soon as it is exhausted.

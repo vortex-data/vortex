@@ -39,6 +39,8 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
+use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UnprofitableConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -90,6 +92,8 @@ pub struct ScanBuilder<A> {
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
+    /// See [`Self::with_skip_unprofitable_conjuncts`].
+    skip_unprofitable_conjuncts: bool,
 }
 
 impl ScanBuilder<ArrayRef> {
@@ -117,6 +121,7 @@ impl ScanBuilder<ArrayRef> {
             metrics: None,
             limit: None,
             row_offset: 0,
+            skip_unprofitable_conjuncts: false,
         }
     }
 
@@ -317,6 +322,15 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self.with_some_limit(Some(limit))
     }
 
+    /// Lets the scan skip filter conjuncts that cost more than the rows they reject save. The scan
+    /// may then return rows the filter rejects and run the projection and [`map`](Self::map) on
+    /// them, so enable it only if the caller applies the filter again. The time of `map` counts as
+    /// the saving. Ignored with a row limit. Off by default.
+    pub fn with_skip_unprofitable_conjuncts(mut self, skip: bool) -> Self {
+        self.skip_unprofitable_conjuncts = skip;
+        self
+    }
+
     /// Draw rows from a budget shared with sibling partitions instead of a limit of its own.
     pub(crate) fn with_shared_limit(mut self, limit: RowLimit) -> Self {
         self.limit = Some(ScanLimit::Shared(limit));
@@ -354,6 +368,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
+            skip_unprofitable_conjuncts: self.skip_unprofitable_conjuncts,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
         }
     }
@@ -413,6 +428,14 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
+        // Extra rows would count against the limit.
+        let unprofitable = match &bound_filter {
+            Some(filter) if self.skip_unprofitable_conjuncts && self.limit.is_none() => Some(
+                Arc::new(UnprofitableConjuncts::new(&FilterExpr::new(filter.clone()))),
+            ),
+            _ => None,
+        };
+
         Ok(RepeatedScan::new(
             self.session.clone(),
             layout_reader,
@@ -428,6 +451,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.metrics,
             self.limit,
             dtype,
+            unprofitable,
         ))
     }
 
@@ -533,6 +557,7 @@ pub fn referenced_field_masks(
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -547,6 +572,8 @@ mod test {
     use futures::Stream;
     use futures::StreamExt;
     use futures::task::noop_waker_ref;
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_array::IntoArray;
@@ -559,12 +586,15 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_buffer::Buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
     use vortex_expr::BoundExpression;
     use vortex_expr::ExactBoundExpr;
+    use vortex_expr::Expression;
     use vortex_expr::and;
     use vortex_expr::col;
     use vortex_expr::eq;
@@ -577,6 +607,7 @@ mod test {
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::expr::dynamic;
     use vortex_io::runtime::BlockingRuntime;
     use vortex_io::runtime::single::SingleThreadRuntime;
     use vortex_io::runtime::tokio::TokioRuntime;
@@ -1442,5 +1473,156 @@ mod test {
         }
 
         Ok(())
+    }
+
+    fn keep_start(row: u64) -> bool {
+        row < 48
+    }
+
+    fn kept_rows(rows: u64, keep_row: fn(u64) -> bool) -> VortexResult<Vec<i32>> {
+        let kept = (0..rows).filter(|&row| keep_row(row));
+        Ok(kept.map(i32::try_from).collect::<Result<_, _>>()?)
+    }
+
+    fn bind_ab(expr: Expression) -> VortexResult<BoundExpression> {
+        let int = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let fields = StructFields::from_iter([("a", int.clone()), ("b", int)]);
+        expr.bind(&DType::Struct(fields, Nullability::NonNullable))
+    }
+
+    /// Each unit of `filter` keeps the rows of `keep_row`. Returns the rows and the evaluated units.
+    fn scan_skipping(
+        filter: Expression,
+        keep_row: fn(u64) -> bool,
+        rows: u64,
+        split_size: u64,
+        skip: bool,
+        limit: Option<u64>,
+    ) -> VortexResult<(Vec<i32>, Vec<BoundExpression>)> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let evaluated = Arc::new(Mutex::new(Vec::new()));
+        let projection = bind_ab(col("b"))?;
+        let reader = Arc::new(
+            TestLayoutReader::new(rows)
+                .with_dtype(bind_ab(root())?.dtype().clone())
+                .with_split_size(split_size)
+                .with_keep_row(keep_row)
+                .with_filter_exprs(Arc::clone(&evaluated)),
+        );
+        let values = collect_scan_values(
+            ScanBuilder::new(session, reader)
+                .with_projection(projection)
+                .with_filter(bind_ab(filter)?)
+                .with_some_limit(limit)
+                .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+                .with_skip_unprofitable_conjuncts(skip)
+                .into_array_iter(&runtime)?,
+        )?;
+        drain_runtime(&runtime);
+        let evaluated = evaluated.lock().clone();
+        Ok((values, evaluated))
+    }
+
+    #[test]
+    fn unprofitable_unit_is_skipped_until_a_probe() -> VortexResult<()> {
+        let filter = gt_eq(col("a"), lit(0_i32));
+        let (values, evaluated) = scan_skipping(filter, keep_start, 512, 8, true, None)?;
+
+        // Splits 1 to 4 reject nothing and switch the unit off, the probe on split 36 switches
+        // it on.
+        assert_eq!(values, kept_rows(280, keep_all)?);
+        assert_eq!(evaluated.len(), 4 + 1 + 28);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::off_by_default(keep_start, false, None)]
+    #[case::limited_scan(keep_start, true, Some(200))]
+    #[case::unit_that_rejects_half(keep_odd, true, None)]
+    fn filter_is_applied_exactly(
+        #[case] keep_row: fn(u64) -> bool,
+        #[case] skip: bool,
+        #[case] limit: Option<u64>,
+    ) -> VortexResult<()> {
+        let filter = gt_eq(col("a"), lit(0_i32));
+        let (values, _) = scan_skipping(filter, keep_row, 512, 8, skip, limit)?;
+
+        assert_eq!(values, kept_rows(512, keep_row)?);
+        Ok(())
+    }
+
+    #[test]
+    fn executions_share_switched_off_units() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let evaluated = Arc::new(Mutex::new(Vec::new()));
+        let reader = Arc::new(
+            TestLayoutReader::new(64)
+                .with_split_size(8)
+                .with_filter_exprs(Arc::clone(&evaluated)),
+        );
+        let filter = root().bind(reader.dtype())?;
+        let scan = ScanBuilder::new(session, reader)
+            .with_filter(filter)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+            .with_skip_unprofitable_conjuncts(true)
+            .prepare()?;
+
+        for _ in 0..2 {
+            let values = collect_scan_values(scan.execute_array_iter(None, &runtime)?)?;
+            drain_runtime(&runtime);
+            assert_eq!(values, kept_rows(64, keep_all)?);
+            assert_eq!(evaluated.lock().len(), 4);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_unit_is_evaluated_while_a_static_unit_is_skipped() -> VortexResult<()> {
+        let unit = gt_eq(col("a"), lit(0_i32));
+        let dynamic_unit = dynamic(
+            CompareOperator::Lt,
+            || Some(1000_i32.into()),
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            true,
+            col("b"),
+        );
+        let filter = and(unit.clone(), dynamic_unit.clone());
+        let (_, evaluated) = scan_skipping(filter, keep_all, 512, 8, true, None)?;
+
+        let count = |unit: Expression| -> VortexResult<usize> {
+            let unit = bind_ab(unit)?;
+            Ok(evaluated.iter().filter(|expr| **expr == unit).count())
+        };
+        assert_eq!(count(unit)?, 4 + 1);
+        assert_eq!(count(dynamic_unit)?, 64);
+        Ok(())
+    }
+
+    #[vortex_hegel::test(test_cases = 50)]
+    fn skipping_scan_returns_every_kept_row(tc: TestCase) {
+        let rows = tc.draw(gs::integers::<u64>().max_value(600));
+        let split_size = tc.draw(gs::integers::<u64>().min_value(1).max_value(40));
+        let keep_row = tc.draw(gs::sampled_from(&[
+            keep_all as fn(u64) -> bool,
+            keep_odd,
+            keep_start,
+        ]));
+        let skip = tc.draw(gs::booleans());
+
+        let filter = gt_eq(col("a"), lit(0_i32));
+        let (values, _) = scan_skipping(filter, keep_row, rows, split_size, skip, None)
+            .vortex_expect("scan succeeds");
+
+        let kept = kept_rows(rows, keep_row).vortex_expect("rows fit i32");
+        if skip {
+            let all = kept_rows(rows, keep_all).vortex_expect("rows fit i32");
+            assert!(values.is_sorted_by(|a, b| a < b));
+            assert!(values.iter().all(|row| all.binary_search(row).is_ok()));
+            assert!(kept.iter().all(|row| values.binary_search(row).is_ok()));
+        } else {
+            assert_eq!(values, kept);
+        }
     }
 }
