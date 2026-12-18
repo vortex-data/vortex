@@ -68,17 +68,15 @@ pub use self::stats::compute_stat;
 pub use self::stats::resolve_aggregate_fn;
 
 /// Whether `aggregate` needs extrema that the canonical kernel cannot compute for `dtype`.
-///
-/// Writers need to handle every chunk in the column. Individual batches may still have
-/// cached extrema or a specialized kernel, so reductions should call [`min_max::min_max`]
-/// directly.
+/// Individual batches may still have cached extrema or a specialized kernel.
 pub fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
-    (aggregate.is::<min::Min>()
+    let needs_extrema = aggregate.is::<min::Min>()
         || aggregate.is::<max::Max>()
         || aggregate.is::<min_max::MinMax>()
         || aggregate.is::<bounded_min::BoundedMin>()
-        || aggregate.is::<bounded_max::BoundedMax>())
-        && !min_max::minmax_compute_supported_dtype(dtype)
+        || aggregate.is::<bounded_max::BoundedMax>();
+
+    needs_extrema && !min_max::supports_canonical_min_max(dtype)
 }
 
 /// Register this crate's aggregate functions and kernels with the given session.

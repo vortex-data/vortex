@@ -44,10 +44,8 @@ static BUILTINS: LazyLock<VortexSession> = LazyLock::new(|| {
 /// that has [`initialize`](crate::initialize) applied, but it does not need the session to have
 /// the built-in aggregates registered. Encoding kernels are still found in the session.
 ///
-/// Returns the cached value if it is exact. For arrays with device-resident buffers, returns
-/// `None` unless the statistic is cached as exact.
-/// Uncached extrema are optional when the canonical kernel cannot compare the values.
-/// Constants can supply both extrema directly. Errors during computation propagate to the caller.
+/// Returns the exact cached value when available. On a cache miss, returns `None` for device
+/// buffers or unsupported extrema.
 pub fn compute_stat(
     array: &ArrayRef,
     stat: Stat,
