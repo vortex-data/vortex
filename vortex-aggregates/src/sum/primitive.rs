@@ -591,13 +591,19 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let len = SUM_CHUNK + 67;
         let values = Buffer::from(vec![u8::MAX; len]);
-        let array = PrimitiveArray::new(values.clone(), Validity::NonNullable).into_array();
+        let array = PrimitiveArray::new(values, Validity::NonNullable).into_array();
         let total = sum(&array, &mut ctx)?;
         let expected = len as u64 * 255;
         assert_eq!(total.as_primitive().typed_value::<u64>(), Some(expected));
 
-        let valid = BitBuffer::collect_bool(len + 5, |i| i % 7 == 0).slice(5..);
-        let expected = valid.true_count() as u64 * 255;
+        // Vary the selected lanes across words and include a valid byte in the last three.
+        let values: Buffer<u8> = (1..=u8::MAX).cycle().take(len).collect();
+        let valid = BitBuffer::collect_bool(len + 5, |i| i % 7 == 1).slice(5..);
+        let expected: u64 = values
+            .iter()
+            .zip(valid.iter())
+            .filter_map(|(&value, keep)| keep.then_some(u64::from(value)))
+            .sum();
         let array = PrimitiveArray::new(values, Validity::from(valid)).into_array();
         let total = sum(&array, &mut ctx)?;
         assert_eq!(total.as_primitive().typed_value::<u64>(), Some(expected));
