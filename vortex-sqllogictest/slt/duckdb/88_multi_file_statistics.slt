@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# DuckDB sees the minimum and maximum across all the files once their footers are cached.
+
+statement ok
+COPY (SELECT * FROM (VALUES (1), (2), (3)) t(numbers)) TO '${WORK_DIR}/multi_stats_a.vortex';
+
+statement ok
+COPY (SELECT * FROM (VALUES (4), (5), (6)) t(numbers)) TO '${WORK_DIR}/multi_stats_b.vortex';
+
+# Caches every footer.
+query I
+SELECT sum(numbers) FROM '${WORK_DIR}/multi_stats_*.vortex';
+----
+21
+
+query II
+SELECT stats(numbers)['min']::INTEGER, stats(numbers)['max']::INTEGER
+FROM '${WORK_DIR}/multi_stats_*.vortex' LIMIT 1;
+----
+1 6
+
+query I
+SELECT numbers FROM '${WORK_DIR}/multi_stats_*.vortex' WHERE numbers > 5;
+----
+6
+
+# The statistics of the second file say that adding one overflows, so DuckDB keeps its overflow
+# checks.
+
+statement ok
+COPY (SELECT * FROM (VALUES (1), (2), (3)) t(numbers)) TO '${WORK_DIR}/multi_overflow_a.vortex';
+
+statement ok
+COPY (SELECT * FROM (VALUES (2147483646), (2147483647)) t(numbers)) TO '${WORK_DIR}/multi_overflow_b.vortex';
+
+query I
+SELECT count(*) FROM '${WORK_DIR}/multi_overflow_*.vortex';
+----
+5
+
+statement error Overflow
+SELECT numbers + 1 FROM '${WORK_DIR}/multi_overflow_*.vortex';
+
+# Merging a non-null file with an all-null file drops min/max to unknown instead of passing NULL
+# bounds to DuckDB.
+
+statement ok
+COPY (SELECT * FROM (VALUES (1, 'a'), (2, 'b')) t(numbers, words)) TO '${WORK_DIR}/multi_nulls_a.vortex';
+
+statement ok
+COPY (SELECT NULL::INTEGER AS numbers, NULL::VARCHAR AS words) TO '${WORK_DIR}/multi_nulls_b.vortex';
+
+query I
+SELECT count(*) FROM '${WORK_DIR}/multi_nulls_*.vortex';
+----
+3
+
+query IIBTTB
+SELECT stats(numbers)['min']::INTEGER, stats(numbers)['max']::INTEGER, stats(numbers)['has_null']::BOOLEAN,
+       stats(words)['min']::VARCHAR, stats(words)['max']::VARCHAR, stats(words)['has_null']::BOOLEAN
+FROM '${WORK_DIR}/multi_nulls_*.vortex' LIMIT 1;
+----
+NULL NULL true NULL NULL true
+
+query IT
+SELECT numbers, words FROM '${WORK_DIR}/multi_nulls_*.vortex' ORDER BY numbers NULLS LAST;
+----
+1 a
+2 b
+NULL NULL
