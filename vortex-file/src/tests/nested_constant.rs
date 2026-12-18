@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -32,8 +33,10 @@ use vortex_array::validity::Validity;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_edition::EDITION_DECLARATIONS;
+use vortex_edition::EditionId;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
+use vortex_edition::declarations::core::CORE_2025_05_0;
 use vortex_edition::declarations::core::CORE_2025_10_0;
 use vortex_error::VortexResult;
 use vortex_io::session::RuntimeSession;
@@ -83,9 +86,7 @@ async fn write_and_read(
     file.scan()?.into_array_stream()?.read_all().await
 }
 
-#[tokio::test]
-async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
-    // The edition restricts which encodings the writer can use. The current reader reads the file.
+fn session_with_edition(edition: EditionId) -> VortexResult<VortexSession> {
     let session = VortexSession::empty()
         .with::<EditionSession>()
         .with::<LayoutSession>()
@@ -94,7 +95,46 @@ async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
     for declaration in EDITION_DECLARATIONS {
         session.register_edition(declaration)?;
     }
-    session.enable_edition(CORE_2025_10_0)?;
+    session.enable_edition(edition)?;
+
+    Ok(session)
+}
+
+#[rstest]
+#[case::packed(CORE_2025_05_0)]
+#[case::views(CORE_2025_10_0)]
+#[tokio::test]
+async fn overlapping_inner_lists_follow_the_write_edition(
+    #[case] edition: EditionId,
+) -> VortexResult<()> {
+    let session = session_with_edition(edition)?;
+    let mut ctx = session.create_execution_ctx();
+
+    // The two inner lists, [1] and [1, 2], share the first element.
+    let inner = ListViewArray::try_new(
+        buffer![1i32, 2].into_array(),
+        buffer![0u32, 0].into_array(),
+        buffer![1u32, 2].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    let row = ListViewArray::try_new(
+        inner.into_array(),
+        buffer![0u32].into_array(),
+        buffer![2u32].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let input = chunks(vec![row.clone(), row])?;
+
+    round_trip(&session, &input, &input, usize::MAX).await
+}
+
+#[tokio::test]
+async fn wide_u32_lists_use_core_2025_10_encodings() -> VortexResult<()> {
+    // The edition restricts which encodings the writer can use. The current reader reads the file.
+    let session = session_with_edition(CORE_2025_10_0)?;
 
     let elements = PrimitiveArray::from_iter((0..16_384u32).cycle().take(4 * 16_384));
     let batch = lists(elements.into_array(), 16_384)?;
