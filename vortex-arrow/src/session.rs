@@ -436,10 +436,13 @@ impl ArrowSession {
 
     /// Register `export` for arrays of `encoding` exported to Arrow types of `kind`.
     ///
-    /// Exporters for one pair are tried in registration order. Dict, Constant and Chunked arrays
-    /// have built-in exporters for [`DataType::Dictionary`] that always accept, so register
-    /// dictionary exporters for other encodings. A dictionary target whose field names an Arrow
-    /// extension type skips encoding exporters, since they receive only the Arrow type.
+    /// Exporters for one pair are tried in registration order, with built-ins registered first.
+    /// The built-ins always accept Dict, Constant and Chunked arrays for [`DataType::Dictionary`],
+    /// and RunEnd and Constant arrays for [`DataType::RunEndEncoded`]. Later registrations for
+    /// these pairs cannot override them. Built-in run-end exporters also handle Chunked, Masked
+    /// and Bool arrays; later registrations for these pairs run only when the built-in declines.
+    /// A dictionary target whose field names an Arrow extension type skips encoding exporters,
+    /// since they receive only the Arrow type.
     pub fn register_encoding_exporter(
         &self,
         kind: ArrowTypeKind,
