@@ -83,16 +83,16 @@ fn export_chunks(
                 }
                 ArrowExport::Unsupported(array) => chunk = array,
             }
-            if let Some(nested) = chunk.as_opt::<Chunked>() {
-                if !nested.iter_chunks().all(|child| child.is::<AnyCanonical>()) {
-                    pending.extend(
-                        (0..nested.nchunks())
-                            .rev()
-                            .map(|i| nested.chunk(i).clone())
-                            .filter(|child| !child.is_empty()),
-                    );
-                    continue;
-                }
+            if let Some(nested) = chunk.as_opt::<Chunked>()
+                && !nested.iter_chunks().all(|child| child.is::<AnyCanonical>())
+            {
+                pending.extend(
+                    (0..nested.nchunks())
+                        .rev()
+                        .map(|i| nested.chunk(i).clone())
+                        .filter(|child| !child.is_empty()),
+                );
+                continue;
             }
         }
         let arrow = execute_arrow_naive(chunk, Some(data_type), options, ctx)?;
