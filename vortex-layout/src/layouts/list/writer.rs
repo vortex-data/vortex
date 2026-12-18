@@ -84,11 +84,13 @@ pub struct ListLayoutStrategy {
     index_spacing: u64,
 }
 
-/// The uncompressed bytes of the heaviest column beneath a list between the entries of the
-/// [`ListElementIndex`] its layout records. It is the size the file writer cuts the chunks of
-/// a leaf column at by default, so an entry names about one chunk of each leaf whatever an
-/// element is: a byte, a string, a struct or a list of any of them. The index costs about
-/// seven bytes for each of these, next to the layout of the chunk it names.
+/// How far apart the entries of a list's [`ListElementIndex`] are, by default.
+///
+/// A list's elements are written as one or more leaf columns, each cut into chunks of about
+/// this many uncompressed bytes. The writer adds an index entry each time the largest of
+/// those columns (the "heaviest": the one with the most uncompressed bytes) passes this many
+/// bytes, so an entry falls at about every chunk of that column. Each entry costs about
+/// seven bytes.
 pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {
