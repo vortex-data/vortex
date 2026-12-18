@@ -86,11 +86,11 @@ pub struct ListLayoutStrategy {
 
 /// How far apart the entries of a list's [`ListElementIndex`] are, by default.
 ///
-/// A list's elements are written as one or more leaf columns, each cut into chunks of about
-/// this many uncompressed bytes. The writer adds an index entry each time the largest of
-/// those columns (the "heaviest": the one with the most uncompressed bytes) passes this many
-/// bytes, so an entry falls at about every chunk of that column. Each entry costs about
-/// seven bytes.
+/// A list's elements are written as one or more leaf columns, which the file writer cuts into
+/// chunks of about this many uncompressed bytes by default. The writer adds an index entry
+/// each time the largest of those columns (the "heaviest": the one with the most uncompressed
+/// bytes) passes this many bytes, so an entry falls at about every chunk of that column. Each
+/// entry costs about seven bytes.
 pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {

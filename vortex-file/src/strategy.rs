@@ -412,15 +412,9 @@ impl WriteStrategyBuilder {
         }
 
         if self.use_list_layout {
-            // A list's element index is laid on the grid its leaf columns are cut on.
-            let index_spacing = self.data_block_target_bytes;
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
-                    let list_layout = match index_spacing {
-                        Some(bytes) => list_layout.with_element_index_spacing(bytes),
-                        None => list_layout,
-                    };
                     let zoned =
                         ZonedStrategy::new(list_layout, compress_then_flat.clone(), zoned.clone());
                     Arc::new(RepartitionStrategy::new(
