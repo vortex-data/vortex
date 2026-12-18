@@ -10,8 +10,8 @@ mod decimal;
 pub use vortex_array::arrays::decimal::valid_range;
 mod extension;
 mod fixed_size_binary;
-mod fixed_size_list;
 mod primitive;
+mod uuid_shim;
 mod varbinview;
 
 use std::ops::Range;
@@ -53,10 +53,9 @@ use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
 use self::extension::accumulate_extension;
 use self::fixed_size_binary::accumulate_fixed_size_binary;
-use self::fixed_size_list::accumulate_fixed_size_list;
 use self::primitive::accumulate_primitive;
+use self::uuid_shim::is_list_backed_uuid;
 use self::varbinview::accumulate_varbinview;
-use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
@@ -68,8 +67,8 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// extrema NaN, including for extensions with float storage. An exact [`Stat::NaNCount`] avoids
 /// scanning for NaNs.
 ///
-/// Among lists, only fixed-size lists of non-nullable `u8` are supported. They compare
-/// lexicographically by unsigned byte, like fixed-size binary values.
+/// Lists and fixed-size lists are unsupported. UUID is a temporary exception: it compares by its
+/// storage bytes until it is backed by `FixedSizeBinary`.
 ///
 /// The result uses the non-nullable input dtype when possible.
 ///
@@ -343,11 +342,13 @@ fn supports_min_max_binding(dtype: &DType) -> bool {
 }
 
 /// Whether [`min_max`] can compute extrema for `dtype`.
+///
+/// Lists and fixed-size lists are unsupported, except as the storage of UUID.
 pub fn supports_min_max(dtype: &DType) -> bool {
     match dtype {
-        DType::Extension(ext) => supports_min_max(ext.storage_dtype()),
-        DType::List(..) => false,
-        DType::FixedSizeList(..) => is_fixed_size_bytes(dtype),
+        // TODO(connor)[FSB]: Remove the UUID shim once UUID is backed by `FixedSizeBinary`.
+        DType::Extension(ext) => is_list_backed_uuid(ext) || supports_min_max(ext.storage_dtype()),
+        DType::List(..) | DType::FixedSizeList(..) => false,
         _ => supports_min_max_binding(dtype),
     }
 }
@@ -518,9 +519,6 @@ impl AggregateFnVTable for MinMax {
                 Canonical::Extension(e) => accumulate_extension(args, partial, e, ctx),
                 Canonical::FixedSizeBinary(f) => {
                     accumulate_fixed_size_binary(args, partial, f, ctx)
-                }
-                Canonical::FixedSizeList(f) if is_fixed_size_bytes(f.dtype()) => {
-                    accumulate_fixed_size_list(args, partial, f, ctx)
                 }
                 Canonical::Null(_) => Ok(()),
                 Canonical::Union(_) => {
@@ -1370,6 +1368,14 @@ mod tests {
         )?
         .into_array();
 
+        let byte_list_array = FixedSizeListArray::try_new(
+            buffer![1u8, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+
         let constant = ConstantArray::new(list_scalar(1, false)?, 2).into_array();
         let all_null = ConstantArray::new(Scalar::null(constant.dtype().clone()), 2).into_array();
         let variant = Scalar::null(DType::Variant(Nullability::Nullable));
@@ -1378,6 +1384,7 @@ mod tests {
         for array in [
             list_array,
             fixed_size_list_array,
+            byte_list_array,
             constant,
             all_null,
             null_variant,

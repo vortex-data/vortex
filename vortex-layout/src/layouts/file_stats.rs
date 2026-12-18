@@ -1125,6 +1125,11 @@ mod tests {
 
     #[rstest]
     #[case::list(DType::list(i32_dtype(), Nullability::Nullable))]
+    #[case::fixed_size_bytes(DType::FixedSizeList(
+        Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
+        16,
+        Nullability::Nullable,
+    ))]
     #[case::extension({
         let list = DType::list(i32_dtype(), Nullability::Nullable);
         DType::Extension(ordered_extension_dtype(list))
