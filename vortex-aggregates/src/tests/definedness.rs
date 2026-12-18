@@ -78,12 +78,12 @@ use crate::first::First;
 use crate::is_constant::IsConstant;
 use crate::is_sorted::IsSorted;
 use crate::is_sorted::IsSortedOptions;
-use crate::lacks_min_max_kernel;
 use crate::last::Last;
 use crate::max::Max;
 use crate::mean::Mean;
 use crate::min::Min;
 use crate::min_max::MinMax;
+use crate::min_max::supports_min_max;
 use crate::nan_count::NanCount;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
@@ -157,6 +157,15 @@ fn from_defined(defined: Mask) -> Definedness {
 
 fn from_present(present: Mask) -> Definedness {
     Definedness::try_new(present.clone(), Mask::new_true(present.len())).expect("lengths match")
+}
+
+/// Whether `aggregate` reduces through `min_max`.
+fn needs_extrema(aggregate: &AggregateFnRef) -> bool {
+    aggregate.is::<Min>()
+        || aggregate.is::<Max>()
+        || aggregate.is::<MinMax>()
+        || aggregate.is::<BoundedMin>()
+        || aggregate.is::<BoundedMax>()
 }
 
 fn all_aggregates() -> Vec<AggregateFnRef> {
@@ -552,7 +561,7 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
 
-            if lacks_min_max_kernel(&aggregate, stored) {
+            if needs_extrema(&aggregate) && !supports_min_max(stored) {
                 let mut acc = aggregate.accumulator(stored)?;
                 let err = acc
                     .accumulate(batch, &mut ctx)

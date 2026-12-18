@@ -5,7 +5,12 @@
 
 use std::sync::Arc;
 
-use vortex_aggregates::lacks_min_max_kernel;
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::supports_min_max;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::aggregate_fn::AggregateFnId;
@@ -84,6 +89,17 @@ pub(crate) fn try_aggregate_fns_from_specs(
         .map(|aggregate_spec| aggregate_fn_from_spec(aggregate_spec, session))
         .collect::<VortexResult<Option<Vec<_>>>>()
         .map(|aggregate_fns| aggregate_fns.map(Arc::from))
+}
+
+/// Whether `aggregate` needs extrema that cannot be computed for `dtype`.
+pub(crate) fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
+    let needs_extrema = aggregate.is::<Min>()
+        || aggregate.is::<Max>()
+        || aggregate.is::<MinMax>()
+        || aggregate.is::<BoundedMin>()
+        || aggregate.is::<BoundedMax>();
+
+    needs_extrema && !supports_min_max(dtype)
 }
 
 /// The dtype of the state that a zone map of a `column_dtype` column stores for `aggregate_fn`,

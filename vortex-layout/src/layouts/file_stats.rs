@@ -11,7 +11,6 @@ use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
-use vortex_aggregates::lacks_min_max_kernel;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
@@ -50,6 +49,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
+use crate::layouts::zoned::lacks_min_max_kernel;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
