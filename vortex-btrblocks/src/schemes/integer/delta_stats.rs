@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Adjacent differences shared by Sequence and FastLanes Delta.
+//! Adjacent differences shared by Sequence, FastLanes Delta and PiecewiseSequence.
 
 use std::sync::Arc;
 
@@ -19,6 +19,16 @@ const LANE_LEN: usize = 64;
 pub(super) struct DeltaStats {
     pub(super) possible_sequence: bool,
     pub(super) lane_span: u64,
+    changes: usize,
+    rows: usize,
+}
+
+impl DeltaStats {
+    /// Allow two changes per 64 sampled rows on average. This only gates the size trial.
+    pub(super) fn has_long_runs(&self) -> bool {
+        // A single reset between equal-step runs changes the delta twice.
+        self.changes <= self.rows / (LANE_LEN / 2)
+    }
 }
 
 /// For i64, a FastLanes lane is 64 consecutive values. Other widths have a different
@@ -41,10 +51,14 @@ pub(super) fn delta_stats(data: &ArrayAndStats) -> Option<Arc<DeltaStats>> {
             .unwrap_or_else(|| vec![(0, values.len())]);
         for (start, end) in ranges {
             let sample = &values[start..end];
+            stats.rows += sample.len();
             // Never difference the end of one sample with the start of another.
+            let mut previous = None;
             for (i, pair) in sample.windows(2).enumerate() {
                 let delta = pair[1].wrapping_sub(pair[0]);
                 stats.possible_sequence &= delta == step;
+                stats.changes += usize::from(previous.is_some_and(|d| d != delta));
+                previous = Some(delta);
                 // Logical runs can cross lane boundaries. Delta restarts from a fresh base.
                 if (i + 1) % LANE_LEN != 0 {
                     min = min.min(delta);
