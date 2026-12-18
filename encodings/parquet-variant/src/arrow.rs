@@ -259,7 +259,7 @@ fn unshred_storage(
 
 /// Stop before canonicalization hides constant, masked, and chunked storage behind a Variant
 /// wrapper.
-pub(crate) struct ParquetVariantExportable;
+struct ParquetVariantExportable;
 
 impl Matcher for ParquetVariantExportable {
     type Match<'a> = &'a ArrayRef;
@@ -272,6 +272,26 @@ impl Matcher for ParquetVariantExportable {
             || is_non_empty_chunked(array))
         .then_some(array)
     }
+}
+
+/// Stop at storage we can export or a canonical Variant whose core we can visit recursively.
+pub(crate) fn execute_for_export(
+    input: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let array = input
+        .clone()
+        .execute_until::<ParquetVariantExportable>(ctx)?;
+    // A storage encoding can canonicalize to a Variant over itself.
+    if let Some(variant) = array.as_opt::<Variant>() {
+        let core = variant.core_storage();
+        vortex_ensure!(
+            !ArrayRef::ptr_eq(input, core),
+            "cannot export Variant with {} core storage to Arrow",
+            core.encoding_id()
+        );
+    }
+    Ok(array)
 }
 
 /// An empty `ChunkedArray` has no chunk storage to export, so it is left to canonicalize.
@@ -290,18 +310,9 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let array = input
-        .clone()
-        .execute_until::<ParquetVariantExportable>(ctx)?;
-
+    let array = execute_for_export(&input, ctx)?;
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();
-        // A storage encoding can canonicalize to a Variant over itself.
-        vortex_ensure!(
-            !ArrayRef::ptr_eq(&input, &core),
-            "cannot export Variant with {} core storage to Arrow",
-            core.encoding_id()
-        );
         let Some(shredded) = variant.shredded() else {
             return prepare_variant_for_export_with_mode(core, typed_value, mode, owner, ctx);
         };

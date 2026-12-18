@@ -564,14 +564,13 @@ fn parquet_shredded_field_from_logical(
         };
         let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, owner, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
-        let value = storage.value().ok_or_else(|| {
-            vortex_err!("cannot rebuild Parquet shredded field: partially shredded Variant has no residual value")
-        })?;
-
         // A missing field has a non-null wrapper with both children null. Bytes and typed
         // values hidden under the nested Variant's validity must stay hidden in that wrapper.
         let validity = storage.parquet_variant_validity();
-        let mut fields = vec![("value", mask_shredded_child(value, &validity, ctx)?)];
+        let mut fields = Vec::with_capacity(2);
+        if let Some(value) = storage.value() {
+            fields.push(("value", mask_shredded_child(value, &validity, ctx)?));
+        }
         if let Some(typed) = storage.typed_value() {
             fields.push(("typed_value", mask_shredded_child(typed, &validity, ctx)?));
         }
