@@ -49,7 +49,7 @@ impl<T: FastLanes> TransposeKernel<T> {
     pub(crate) fn untranspose(level: Level) -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            if level.as_avx512().is_some() {
+            if level.as_avx512().is_some() && !prefer_avx2_untranspose::<T>() {
                 return Self(avx512_or_dispatch(
                     fastlanes::untranspose_avx512::<T>,
                     <T as Transpose>::untranspose,
@@ -104,6 +104,30 @@ fn avx512_or_dispatch<T: FastLanes>(avx512: Kernel<T>, dispatch: Kernel<T>) -> K
     }
 }
 
+/// On Granite Rapids, AVX2 untransposes 8- and 64-bit Delta values faster than
+/// AVX-512. Keep the usual dispatch for the other widths and for encoding.
+#[cfg(target_arch = "x86_64")]
+fn prefer_avx2_untranspose<T: FastLanes>() -> bool {
+    use std::arch::x86_64::__cpuid;
+    use std::sync::LazyLock;
+
+    static GRANITE_RAPIDS: LazyLock<bool> = LazyLock::new(|| {
+        let vendor = __cpuid(0);
+        is_granite_rapids([vendor.ebx, vendor.edx, vendor.ecx], __cpuid(1).eax)
+    });
+
+    matches!(size_of::<T>(), 1 | 8) && *GRANITE_RAPIDS
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_granite_rapids(vendor: [u32; 3], signature: u32) -> bool {
+    let intel = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+    // CPUID leaf 1 splits the model across bits 19:16 and 7:4 for family 6.
+    let family = (signature >> 8) & 0xf;
+    let model = ((signature >> 12) & 0xf0) | ((signature >> 4) & 0xf);
+    vendor == intel && family == 6 && model == 0xad
+}
+
 #[cfg(test)]
 mod tests {
     use std::array;
@@ -137,6 +161,20 @@ mod tests {
         fastlanes::untranspose_scalar(&input, &mut expected);
         TransposeKernel::untranspose(level).apply(&input, &mut actual);
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn granite_rapids_matches_vendor_family_and_model() {
+        use super::is_granite_rapids;
+
+        let intel = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+        let amd = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+        assert!(is_granite_rapids(intel, 0x000a_06d1));
+        assert!(is_granite_rapids(intel, 0x000a_06df));
+        assert!(!is_granite_rapids(amd, 0x000a_06d1));
+        assert!(!is_granite_rapids(intel, 0x000a_0fd1));
+        assert!(!is_granite_rapids(intel, 0x0008_06f8));
     }
 
     #[rstest]
