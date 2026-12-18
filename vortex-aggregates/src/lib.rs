@@ -26,6 +26,7 @@ use vortex_array::arrays::Dict;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::Widen;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::stats::Stat;
 use vortex_session::VortexSession;
@@ -65,6 +66,20 @@ mod tests;
 
 pub use self::stats::compute_stat;
 pub use self::stats::resolve_aggregate_fn;
+
+/// Whether `aggregate` needs extrema that the canonical kernel cannot compute for `dtype`.
+///
+/// Writers need to handle every chunk in the column. Individual batches may still have
+/// cached extrema or a specialized kernel, so reductions should call [`min_max::min_max`]
+/// directly.
+pub fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
+    (aggregate.is::<min::Min>()
+        || aggregate.is::<max::Max>()
+        || aggregate.is::<min_max::MinMax>()
+        || aggregate.is::<bounded_min::BoundedMin>()
+        || aggregate.is::<bounded_max::BoundedMax>())
+        && !min_max::minmax_compute_supported_dtype(dtype)
+}
 
 /// Register this crate's aggregate functions and kernels with the given session.
 pub fn initialize(session: &VortexSession) {

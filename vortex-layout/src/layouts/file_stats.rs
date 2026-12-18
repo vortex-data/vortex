@@ -11,6 +11,7 @@ use vortex_aggregates::bounded_max::BoundedMaxOptions;
 use vortex_aggregates::bounded_min::BoundedMin;
 use vortex_aggregates::bounded_min::BoundedMinOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
+use vortex_aggregates::lacks_min_max_kernel;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
@@ -400,7 +401,8 @@ impl StatsAccumulator {
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if aggregate_fn.return_dtype(&acc_dtype).is_none()
+            if lacks_min_max_kernel(aggregate_fn, &acc_dtype)
+                || aggregate_fn.return_dtype(&acc_dtype).is_none()
                 || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
@@ -1014,6 +1016,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -1121,6 +1124,18 @@ mod tests {
         assert!(fns.iter().any(|f| f.is::<Min>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMax>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMin>()));
+    }
+
+    #[test]
+    fn list_columns_omit_unsupported_bounds() {
+        let list = DType::list(i32_dtype(), Nullability::Nullable);
+        let extension = DType::Extension(ordered_extension_dtype(list.clone()));
+        for dtype in [list, extension] {
+            let stats = StatsAccumulator::new(&dtype, None, &|_| true);
+            assert!(!stats.aggregates.iter().any(|(f, _)| f.is::<Min>()));
+            assert!(!stats.aggregates.iter().any(|(f, _)| f.is::<Max>()));
+            assert!(stats.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+        }
     }
 
     #[test]

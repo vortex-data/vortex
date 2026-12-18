@@ -25,6 +25,7 @@ use crate::is_sorted::is_sorted;
 use crate::is_sorted::is_strict_sorted;
 use crate::min_max::MinMaxResult;
 use crate::min_max::min_max;
+use crate::min_max::supports_min_max_stat;
 use crate::nan_count::nan_count;
 use crate::sum::sum;
 use crate::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
@@ -45,6 +46,8 @@ static BUILTINS: LazyLock<VortexSession> = LazyLock::new(|| {
 ///
 /// Returns the cached value if it is exact. For arrays with device-resident buffers, returns
 /// `None` unless the statistic is cached as exact.
+/// Uncached extrema are optional when the canonical kernel cannot compare the values.
+/// Constants can supply both extrema directly. Errors during computation propagate to the caller.
 pub fn compute_stat(
     array: &ArrayRef,
     stat: Stat,
@@ -71,6 +74,7 @@ pub(crate) fn compute_uncached(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
     Ok(match stat {
+        Stat::Min | Stat::Max if !supports_min_max_stat(array) => None,
         Stat::Min => min_max(array, ctx, NumericalAggregateOpts::default())?
             .map(|MinMaxResult { min, max: _ }| min),
         Stat::Max => min_max(array, ctx, NumericalAggregateOpts::default())?

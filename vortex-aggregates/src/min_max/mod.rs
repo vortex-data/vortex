@@ -4,6 +4,8 @@
 //! Extrema aggregates that ignore null values.
 //!
 //! Each batch contributes its extrema to the aggregate using the order defined by its dtype.
+//! An empty partial is the identity when merging batches. Treating an unsupported batch as
+//! empty would let callers publish extrema that cover only part of the input.
 
 mod bool;
 mod decimal;
@@ -28,6 +30,7 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::Constant;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -59,7 +62,11 @@ use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
-/// The minimum and maximum non-null values of an array, or `None` if there are no non-null values.
+/// Computes both exact extrema of an array.
+///
+/// Returns `None` only when the array is empty or every value is null or a skipped NaN.
+/// A constant array can supply both extrema even when the canonical array of the same dtype
+/// has no min/max kernel.
 ///
 /// NaN handling for float inputs is controlled by [`NumericalAggregateOpts`]: with `skip_nans` (the
 /// default) NaN values are ignored and the cached `Stat::Min`/`Stat::Max` statistics are consulted
@@ -70,7 +77,12 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// Fixed-size binary values are compared lexicographically by unsigned byte.
 ///
 /// The result scalars use the non-nullable form of the array dtype when one exists.
-/// This will update the stats set of the array as a side effect.
+///
+/// # Errors
+///
+/// Returns an error if the aggregate cannot bind to the dtype or no kernel can reduce the
+/// batch after dispatch tries its fallbacks. Execution and extension validation errors
+/// propagate to the caller. Use [`crate::compute_stat`] for an optional statistic.
 pub fn min_max(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
@@ -114,11 +126,6 @@ pub fn min_max(
         return Ok(None);
     }
 
-    // Short-circuit for dtypes this helper cannot currently compute.
-    if !minmax_compute_supported_dtype(array.dtype()) {
-        return Ok(None);
-    }
-
     // Compute using Accumulator<MinMax>.
     let mut acc = Accumulator::try_new(
         MinMax,
@@ -146,17 +153,19 @@ pub fn min_max(
     Ok(result)
 }
 
-/// Compute the min and max of an already-executed batch without touching any statistics.
+/// Computes exact extrema without caching them on the already-executed batch.
 ///
-/// Aggregates that delegate to [`MinMax`] use this on the columnar form of their input, so that
-/// results are only ever cached on the array the aggregate was requested for, never on a
-/// temporary canonical array.
+/// As with [`min_max`], `None` means that no value contributed to the reduction.
+///
+/// # Errors
+///
+/// Returns an error if [`MinMax`] cannot reduce this batch or evaluating the extrema fails.
 pub fn columnar_min_max(
     batch: &Columnar,
     options: NumericalAggregateOpts,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<MinMaxResult>> {
-    if !minmax_compute_supported_dtype(batch.dtype()) {
+    if matches!(batch.dtype(), DType::Null) {
         return Ok(None);
     }
 
@@ -244,7 +253,7 @@ impl MinMaxResult {
 ///
 /// Returns a nullable struct scalar `{min: T, max: T}`, where `T` is the non-nullable form of the
 /// input dtype when one exists.
-/// The struct is null when the array is empty or all-null.
+/// The struct is null when the array is empty or every value is null or a skipped NaN.
 ///
 /// NaN handling for float inputs is controlled by [`NumericalAggregateOpts`]: with `skip_nans` (the
 /// default) NaN values are ignored, otherwise any NaN value poisons both extrema to NaN.
@@ -330,6 +339,7 @@ fn minmax_value_dtype(dtype: &DType) -> DType {
     dtype.try_as_nonnullable().unwrap_or_else(|| dtype.clone())
 }
 
+/// List extrema bind for pruning. A particular batch still needs a cache hit or a kernel.
 fn minmax_supported_dtype(input_dtype: &DType) -> bool {
     match input_dtype {
         DType::Bool(_)
@@ -345,13 +355,18 @@ fn minmax_supported_dtype(input_dtype: &DType) -> bool {
     }
 }
 
-/// Returns whether [`min_max`] can currently compute extrema for this logical dtype.
-///
-/// This is intentionally narrower than [`minmax_supported_dtype`]. List and fixed-size-list
-/// extrema have a defined output dtype for aggregate expression lowering, but the accumulator does
-/// not yet implement lexicographic list comparison. Fixed-size lists of non-nullable `u8` are the
-/// exception: they compare by byte.
+/// Whether to request uncached extrema when computing optional statistics.
+pub(crate) fn supports_min_max_stat(array: &ArrayRef) -> bool {
+    minmax_compute_supported_dtype(array.dtype())
+        || (array.is::<Constant>() && minmax_supported_dtype(array.dtype()))
+}
+
+/// Whether the canonical kernel can compute extrema for arbitrary batches of this dtype.
 pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
+    if let DType::Extension(ext) = input_dtype {
+        return minmax_compute_supported_dtype(ext.storage_dtype());
+    }
+
     matches!(
         input_dtype,
         DType::Bool(_)
@@ -360,7 +375,6 @@ pub(crate) fn minmax_compute_supported_dtype(input_dtype: &DType) -> bool {
             | DType::Utf8(..)
             | DType::Binary(..)
             | DType::FixedSizeBinary(..)
-            | DType::Extension(..)
     ) || is_fixed_size_bytes(input_dtype)
 }
 
@@ -524,6 +538,10 @@ impl AggregateFnVTable for MinMax {
                     accumulate_fixed_size_list(args, partial, f, ctx)
                 }
                 Canonical::Null(_) => Ok(()),
+                Canonical::List(list) if list.is_empty() || list.all_invalid(ctx)? => Ok(()),
+                Canonical::FixedSizeList(list) if list.is_empty() || list.all_invalid(ctx)? => {
+                    Ok(())
+                }
                 Canonical::Union(_) => {
                     vortex_bail!("TODO(connor)[Union]: implement min_max for Union arrays")
                 }
@@ -594,6 +612,7 @@ mod tests {
 
     use rstest::rstest;
     use vortex_array::ArrayRef;
+    use vortex_array::Columnar;
     use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray as _;
     use vortex_array::VortexSessionExecute;
@@ -627,6 +646,7 @@ mod tests {
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
     use vortex_array::stats::StatsProvider;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_array::validity::Validity;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
@@ -639,8 +659,10 @@ mod tests {
     use crate::min_max::MinMax;
     use crate::min_max::MinMaxPartial;
     use crate::min_max::MinMaxResult;
+    use crate::min_max::columnar_min_max;
     use crate::min_max::make_minmax_dtype;
     use crate::min_max::min_max;
+    use crate::stat_aggregate_fn;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1274,6 +1296,51 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::min(Stat::Min, 9, 1)]
+    #[case::max(Stat::Max, 1, 9)]
+    fn merge_cached_extremum_with_uncached_list_constant(
+        #[values(false, true)] extension: bool,
+        #[case] stat: Stat,
+        #[case] cached_value: i32,
+        #[case] uncached_value: i32,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let list = |value: i32| -> VortexResult<Scalar> {
+            let element = DType::Primitive(PType::I32, Nullability::NonNullable);
+            let storage = Scalar::list(element, vec![value.into()], Nullability::Nullable);
+            if extension {
+                Scalar::try_extension_ref(ordered_extension_dtype(storage.dtype().clone()), storage)
+            } else {
+                Ok(storage)
+            }
+        };
+
+        let first = list(cached_value)?;
+        let cached = ConstantArray::new(first.clone(), 1).into_array();
+        cached.statistics().set(
+            stat,
+            Precision::Exact(first.value().expect("non-null list").clone()),
+        );
+        let expected = list(uncached_value)?;
+        let uncached = ConstantArray::new(expected.clone(), 1).into_array();
+
+        let aggregate = stat_aggregate_fn(stat).expect("min and max have aggregate functions");
+        let mut acc = aggregate.accumulator(cached.dtype())?;
+        acc.accumulate(&cached, &mut ctx)?;
+        assert_eq!(acc.final_scalar()?, first);
+        acc.accumulate(&uncached, &mut ctx)?;
+        assert_eq!(acc.finish()?, expected);
+
+        let batch = Columnar::constant(expected.clone(), 1);
+        let result = columnar_min_max(&batch, NumericalAggregateOpts::default(), &mut ctx)?
+            .expect("a non-null constant contributes both extrema");
+        assert_eq!(result.min, expected);
+        assert_eq!(result.max, expected);
+
+        Ok(())
+    }
+
     #[test]
     fn list_and_fixed_size_list_return_dtype() {
         let element_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
@@ -1292,8 +1359,9 @@ mod tests {
     }
 
     #[test]
-    fn list_and_fixed_size_list_min_max_returns_none() -> VortexResult<()> {
+    fn unsupported_list_extrema_are_errors_only_for_reductions() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+        let options = NumericalAggregateOpts::default();
 
         let list_array = ListArray::try_new(
             buffer![1i32, 2, 3].into_array(),
@@ -1302,11 +1370,6 @@ mod tests {
             &mut ctx,
         )?
         .into_array();
-        assert_eq!(
-            min_max(&list_array, &mut ctx, NumericalAggregateOpts::default())?,
-            None
-        );
-
         let fixed_size_list_array = FixedSizeListArray::try_new(
             buffer![1i32, 2, 3, 4].into_array(),
             2,
@@ -1314,14 +1377,15 @@ mod tests {
             2,
         )?
         .into_array();
-        assert_eq!(
-            min_max(
-                &fixed_size_list_array,
-                &mut ctx,
-                NumericalAggregateOpts::default()
-            )?,
-            None
-        );
+
+        for array in [list_array, fixed_size_list_array] {
+            assert!(min_max(&array, &mut ctx, options).is_err());
+            assert_eq!(crate::compute_stat(&array, Stat::Min, &mut ctx)?, None);
+            assert_eq!(crate::compute_stat(&array, Stat::Max, &mut ctx)?, None);
+
+            let batch = array.execute::<Columnar>(&mut ctx)?;
+            assert!(columnar_min_max(&batch, options, &mut ctx).is_err());
+        }
 
         Ok(())
     }

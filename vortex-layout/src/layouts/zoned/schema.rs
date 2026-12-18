@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::lacks_min_max_kernel;
 use vortex_aggregates::null_count::NullCount;
 use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::aggregate_fn::AggregateFnId;
@@ -91,6 +92,11 @@ pub(crate) fn zone_map_state_dtype(
     column_dtype: &DType,
     aggregate_fn: &AggregateFnRef,
 ) -> Option<DType> {
+    // List extrema can bind for pruning even when we cannot reduce arbitrary chunks.
+    if lacks_min_max_kernel(aggregate_fn, column_dtype) {
+        return None;
+    }
+
     // A Variant leaf, including a field of a struct, can store a binary key filter.
     // The enclosing container can only summarize its own null count.
     if !aggregate_fn.is::<NullCount>()

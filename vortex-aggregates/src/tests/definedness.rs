@@ -78,12 +78,12 @@ use crate::first::First;
 use crate::is_constant::IsConstant;
 use crate::is_sorted::IsSorted;
 use crate::is_sorted::IsSortedOptions;
+use crate::lacks_min_max_kernel;
 use crate::last::Last;
 use crate::max::Max;
 use crate::mean::Mean;
 use crate::min::Min;
 use crate::min_max::MinMax;
-use crate::min_max::minmax_compute_supported_dtype;
 use crate::nan_count::NanCount;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
@@ -551,8 +551,16 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
                 continue;
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
-            // MinMax declares list extrema for expression lowering ahead of kernel support.
-            if aggregate.id() == MinMax.id() && !minmax_compute_supported_dtype(stored) {
+            if lacks_min_max_kernel(&aggregate, stored) {
+                let mut acc = aggregate.accumulator(stored)?;
+                let err = acc
+                    .accumulate(batch, &mut ctx)
+                    .expect_err("no canonical list kernel");
+                assert!(
+                    err.to_string()
+                        .contains("Unsupported canonical type for min_max"),
+                    "{err}"
+                );
                 continue;
             }
 
