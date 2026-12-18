@@ -225,10 +225,21 @@ where
     BitBuffer::new(out.freeze(), total)
 }
 
-/// Expands each bit into a bool, with a table that holds the 8 bools of each byte value.
+/// Expands each bit into a bool.
 ///
 /// The result is padded with `false` to a multiple of 64 bits, with at least one bit of padding.
 fn expand_bools(bits: BitBufferView<'_>) -> Vec<bool> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let level = crate::simd_level();
+        if let Some(simd) = level.as_avx512() {
+            return avx2::expand_bools(simd, bits);
+        }
+        if let Some(simd) = level.as_avx2() {
+            return avx2::expand_bools(simd, bits);
+        }
+    }
+
     const PATTERNS: [[u8; 8]; 256] = {
         let mut patterns = [[0u8; 8]; 256];
         let mut byte = 0;
@@ -343,6 +354,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rstest::rstest;
 
+    use super::expand_bools;
     use super::take_bits;
     use crate::BitBuffer;
 
@@ -473,6 +485,19 @@ mod tests {
         let taken = take_bits(bits.as_view(), &indices, None);
         for (i, &idx) in indices.iter().enumerate() {
             assert_eq!(taken.value(i), expected(usize::from(idx)));
+        }
+    }
+
+    #[test]
+    fn expansion_pads_sliced_bitmaps() {
+        let bits = BitBuffer::collect_bool(4104, |i| i % 3 != 0);
+        for len in [1, 63, 64, 65, 4095, 4096] {
+            let view = bits.as_view().slice(5..5 + len);
+            let expanded = expand_bools(view);
+            assert_eq!(expanded.len(), (len / 64 + 1) * 64);
+            for (i, &value) in expanded.iter().enumerate() {
+                assert_eq!(value, i < len && view.value(i));
+            }
         }
     }
 
