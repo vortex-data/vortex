@@ -3,8 +3,8 @@
 
 //! Composable delta encoding (`vortex.delta`) for integer Vortex arrays.
 //!
-//! `vortex.delta` partitions each block of `block_size = lanes * strip_len` elements (a positive
-//! multiple of 1,024) into `lanes` contiguous slices of `strip_len` elements and encodes first- or
+//! `vortex.delta` partitions each block of `block_size = lanes * strip_len` elements (1 to 64
+//! strips of 1,024 rows) into `lanes` contiguous slices of `strip_len` elements and encodes first- or
 //! second-order wrapping deltas along each lane. Within every 1,024-element strip, deltas are laid
 //! out in FastLanes `FL_ORDER` so the `deltas` child composes directly with `fastlanes.bitpacked`
 //! and `vortex.zigzag(fastlanes.bitpacked)`.
@@ -31,6 +31,10 @@ use vortex_session::VortexSession;
 pub use vtable::Delta;
 pub use vtable::DeltaArray;
 pub use vtable::DeltaMetadata;
+
+/// Maximum strips per block. Even a one-row read may reconstruct a whole
+/// block, so cap its scratch buffer at 512 KiB for 64-bit values.
+pub const MAX_STRIPS_PER_BLOCK: usize = 64;
 
 /// Initialize `vortex.delta` encoding in the given session.
 pub fn initialize(session: &VortexSession) {

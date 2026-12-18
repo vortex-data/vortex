@@ -123,7 +123,7 @@ pub(crate) fn delta_source(
                 offset: array.offset(),
                 validity,
                 cached_blk: None,
-                cached_buf: if block_size > STRIP_SIZE {
+                cached_buf: if !array.is_empty() && block_size > STRIP_SIZE {
                     vec![T::default(); block_size]
                 } else {
                     Vec::new()
