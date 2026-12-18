@@ -8,6 +8,7 @@ use std::mem::MaybeUninit;
 use std::ops::BitOrAssign;
 
 use vortex_buffer::BitBufferView;
+use vortex_buffer::collect_bool_word;
 
 use crate::lane_kernels::CHUNK_LEN;
 use crate::lane_kernels::mask_words::for_each_mask_word;
@@ -60,35 +61,6 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         R: Copy + Default,
         F: Fn(Self::Item) -> Option<R>,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, R, F>(
-            values: &S,
-            out: &mut [MaybeUninit<R>],
-            f: &F,
-            src_chunk: u64,
-            base: usize,
-            count: usize,
-        ) -> Option<usize>
-        where
-            S: IndexedSource,
-            R: Copy + Default,
-            F: Fn(S::Item) -> Option<R>,
-        {
-            let mut fail_bits: u64 = 0;
-            for bit_idx in 0..count {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees base + count <= len.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                fail_bits |= (opt.is_none() as u64) << bit_idx;
-                let result = opt.unwrap_or_default();
-                unsafe { out.get_unchecked_mut(idx).write(result) };
-            }
-            let valid_failures = fail_bits & src_chunk;
-            (valid_failures != 0).then_some(base + valid_failures.trailing_zeros() as usize)
-        }
-
         let values = self;
         let len = values.len();
         let mask = mask.into();
@@ -96,7 +68,20 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         assert_eq!(out.len(), len, "out must have the same length as values");
 
         try_for_each_mask_word(mask, |src_chunk, base, count| {
-            chunk(&values, out, &f, src_chunk, base, count).map_or(Ok(()), Err)
+            let failures = collect_bool_word(count, |i| {
+                let idx = base + i;
+                // SAFETY: The mask has the same length as the source and output.
+                let value = unsafe { values.get_unchecked(idx) };
+                let result = f(value);
+                // SAFETY: The same index is in bounds for the output.
+                unsafe { out.get_unchecked_mut(idx).write(result.unwrap_or_default()) };
+                result.is_none()
+            });
+            let failures = failures & src_chunk;
+            if failures != 0 {
+                return Err(base + failures.trailing_zeros() as usize);
+            }
+            Ok(())
         })
     }
 
@@ -215,10 +200,8 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
     /// Apply the predicate `f(value)` lane-by-lane and bit-pack the results into
     /// `words`, LSB-first, 64 lanes per `u64`.
     ///
-    /// This is the kernel shape behind comparison operators: each lane read is an
-    /// independent indexed load (drive two columns via [`LaneZip`]) and the 64
-    /// per-lane booleans of a chunk reduce into a single word with `OR + shift`,
-    /// which the autovectorizer lowers to a vector compare plus movemask.
+    /// Comparisons read each lane independently (drive two columns via [`LaneZip`])
+    /// and pack one word of predicate results at a time.
     ///
     /// Words are written with `=` (not `|=`), so `words` need not be
     /// zero-initialised. Bits at positions `>= self.len()` in the last word are
@@ -238,22 +221,6 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
     where
         F: Fn(Self::Item) -> bool,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, F>(values: &S, f: &F, base: usize, count: usize) -> u64
-        where
-            S: IndexedSource,
-            F: Fn(S::Item) -> bool,
-        {
-            let mut packed: u64 = 0;
-            for bit_idx in 0..count {
-                // SAFETY: caller guarantees base + count <= len.
-                let val = unsafe { values.get_unchecked(base + bit_idx) };
-                packed |= (f(val) as u64) << bit_idx;
-            }
-            packed
-        }
-
         let values = self;
         let len = values.len();
         let num_words = len.div_ceil(64);
@@ -263,14 +230,18 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
             words.len(),
         );
 
+        let pack = |base, count| {
+            collect_bool_word(count, |i| {
+                // SAFETY: Each chunk lies within the source.
+                f(unsafe { values.get_unchecked(base + i) })
+            })
+        };
         let full = len / 64;
-        let remainder = len % 64;
-
-        for word_idx in 0..full {
-            words[word_idx] = chunk(&values, &f, word_idx * 64, 64);
+        for (i, word) in words[..full].iter_mut().enumerate() {
+            *word = pack(i * 64, 64);
         }
-        if remainder != 0 {
-            words[full] = chunk(&values, &f, full * 64, remainder);
+        if !len.is_multiple_of(64) {
+            words[full] = pack(full * 64, len % 64);
         }
     }
 

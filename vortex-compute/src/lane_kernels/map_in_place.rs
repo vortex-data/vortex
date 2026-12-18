@@ -7,6 +7,7 @@
 //! [`IndexedSink`]: crate::lane_kernels::sink::IndexedSink
 
 use vortex_buffer::BitBufferView;
+use vortex_buffer::collect_bool_word;
 
 use crate::lane_kernels::CHUNK_LEN;
 use crate::lane_kernels::mask_words::try_for_each_mask_word;
@@ -70,12 +71,9 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
     ///
     /// ## Error attribution
     ///
-    /// Per-lane `is_none()` flags are bit-packed into a `u64` at the lane's
-    /// position — `fail_bits |= (opt.is_none() as u64) << bit_idx`. After the
-    /// 64-lane loop, `trailing_zeros()` of `fail_bits` recovers the first
-    /// failing lane index. `OR + shift` per lane is friendlier to the
-    /// autovectorizer than `min`/`csel` — see [`try_map_masked_in_place`] for
-    /// the same scheme over a masked variant.
+    /// Each bit in the failure word records whether the corresponding lane returned
+    /// `None`. Counting trailing zeros locates the first failure. The masked variant
+    /// [`try_map_masked_in_place`] first clears failures at null lanes.
     ///
     /// [`try_map_masked_in_place`]: IndexedSinkExt::try_map_masked_in_place
     /// [`IndexedSourceExt::try_map_into`]: crate::lane_kernels::map_into::IndexedSourceExt::try_map_into
@@ -85,42 +83,14 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
         Self::Item: Default,
         F: FnMut(Self::Item) -> Option<Self::Item>,
     {
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, F>(values: &mut S, base: usize, count: usize, f: &mut F) -> Option<usize>
-        where
-            S: IndexedSink,
-            S::Item: Default,
-            F: FnMut(S::Item) -> Option<S::Item>,
-        {
-            let mut fail_bits: u64 = 0;
-            for bit_idx in 0..count {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees base + count <= len.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                fail_bits |= (opt.is_none() as u64) << bit_idx;
-                let result = opt.unwrap_or_default();
-                // SAFETY: caller guarantees base + count <= len.
-                unsafe { values.set_unchecked(idx, result) };
-            }
-            (fail_bits != 0).then_some(base + fail_bits.trailing_zeros() as usize)
-        }
-
         let mut values = self;
         let len = values.len();
-        let chunks_count = len / 64;
-        let remainder = len % 64;
-
-        for chunk_idx in 0..chunks_count {
-            if let Some(failing) = chunk(&mut values, chunk_idx * 64, 64, &mut f) {
-                return Err(failing);
-            }
+        let full = len / 64;
+        for i in 0..full {
+            try_map_chunk(&mut values, i * 64, 64, u64::MAX, &mut f)?;
         }
-        if remainder != 0
-            && let Some(failing) = chunk(&mut values, chunks_count * 64, remainder, &mut f)
-        {
-            return Err(failing);
+        if !len.is_multiple_of(64) {
+            try_map_chunk(&mut values, full * 64, len % 64, u64::MAX, &mut f)?;
         }
         Ok(())
     }
@@ -137,15 +107,6 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
     /// parameter; the kernel AND-combines `is_none()` with the chunk's validity
     /// bitmap before folding it into the attribution accumulator.
     ///
-    /// ## Why in-place is slower at cache-resident sizes
-    ///
-    /// At sizes that fit in L1/L2 the in-place kernel is ~1.5× slower than the
-    /// out-of-place kernel despite having half the memory traffic, because
-    /// input and output share memory and the compiler must be conservative
-    /// reordering loads/stores across iterations. At sizes that exceed L2 the
-    /// in-place kernel wins back the gap by avoiding the second buffer's DRAM
-    /// read+write traffic.
-    ///
     /// [`IndexedSourceExt::try_map_masked_into`]: crate::lane_kernels::map_into::IndexedSourceExt::try_map_masked_into
     ///
     /// # Panics
@@ -161,49 +122,48 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
         Self::Item: Default,
         F: FnMut(Self::Item) -> Option<Self::Item>,
     {
-        /// Bit-pack `is_none()` flags per lane, then AND with `src_chunk` post-loop to
-        /// drop null-lane failures. The per-lane attribution work is `OR + shift`
-        /// (no `min`/`csel`), giving LLVM more freedom to vectorize the value pipeline.
-        #[allow(clippy::inline_always)]
-        #[inline(always)]
-        fn chunk<S, F>(
-            values: &mut S,
-            src_chunk: u64,
-            base: usize,
-            count: usize,
-            f: &mut F,
-        ) -> Option<usize>
-        where
-            S: IndexedSink,
-            S::Item: Default,
-            F: FnMut(S::Item) -> Option<S::Item>,
-        {
-            let mut fail_bits: u64 = 0;
-            for bit_idx in 0..count {
-                let idx = base + bit_idx;
-                // SAFETY: caller guarantees `base + count <= values.len()`.
-                let val = unsafe { values.get_unchecked(idx) };
-                let opt = f(val);
-                fail_bits |= (opt.is_none() as u64) << bit_idx;
-                let result = opt.unwrap_or_default();
-                unsafe { values.set_unchecked(idx, result) };
-            }
-            let valid_failures = fail_bits & src_chunk;
-            (valid_failures != 0).then_some(base + valid_failures.trailing_zeros() as usize)
-        }
-
         let mut values = self;
         let len = values.len();
         let mask = mask.into();
         assert_eq!(len, mask.len(), "values and mask must have the same length");
 
         try_for_each_mask_word(mask, |src_chunk, base, count| {
-            chunk(&mut values, src_chunk, base, count, &mut f).map_or(Ok(()), Err)
+            try_map_chunk(&mut values, base, count, src_chunk, &mut f)
         })
     }
 }
 
 impl<S: IndexedSink> IndexedSinkExt for S {}
+
+/// Apply the callback once per lane, including nulls, before checking the validity word.
+#[inline]
+fn try_map_chunk<S: IndexedSink>(
+    values: &mut S,
+    base: usize,
+    count: usize,
+    valid: u64,
+    f: &mut impl FnMut(S::Item) -> Option<S::Item>,
+) -> Result<(), usize>
+where
+    S::Item: Default,
+{
+    debug_assert!(base + count <= values.len());
+    let failures = collect_bool_word(count, |i| {
+        let idx = base + i;
+        // SAFETY: Both callers partition the sink into consecutive in-bounds chunks.
+        let value = unsafe { values.get_unchecked(idx) };
+        let result = f(value);
+        let failed = result.is_none();
+        // SAFETY: The same lane was read above.
+        unsafe { values.set_unchecked(idx, result.unwrap_or_default()) };
+        failed
+    });
+    let failures = failures & valid;
+    if failures != 0 {
+        return Err(base + failures.trailing_zeros() as usize);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
@@ -212,6 +172,19 @@ mod tests {
     use vortex_buffer::BitBufferMut;
 
     use super::*;
+
+    #[test]
+    fn try_map_in_place_calls_each_lane_once_in_order() {
+        let mut values: Vec<usize> = (0..131).collect();
+        let mut next = 0;
+        let result = values.as_mut_slice().try_map_in_place(|value| {
+            assert_eq!(value, next);
+            next += 1;
+            (value != 127).then_some(value)
+        });
+        assert_eq!(result, Err(127));
+        assert_eq!(next, 128);
+    }
 
     #[test]
     fn try_map_masked_in_place_all_ok() {
