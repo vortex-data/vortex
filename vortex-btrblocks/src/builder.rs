@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::ListView;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::patched::bool_patches_id;
 use vortex_array::arrays::patched::float_patches_id;
@@ -298,12 +299,14 @@ impl BtrBlocksCompressorBuilder {
     pub fn build(self) -> BtrBlocksCompressor {
         let allowed = self.encoding_allowed();
         let allow_constant = allowed(&Constant.id());
+        let allow_list_view = allowed(&ListView.id());
         let allow_masked = allowed(&Masked.id());
 
         // The child policy and built-in allowlist apply to the Variant storage compressor too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
+                .with_allow_list_view(allow_list_view)
                 .with_allow_masked(allow_masked);
             match &self.child_policy {
                 Some(policy) => compressor.with_child_policy(Arc::clone(policy)),

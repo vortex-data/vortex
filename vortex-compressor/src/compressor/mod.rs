@@ -66,6 +66,9 @@ pub struct CascadingCompressor {
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
     allow_constant: bool,
 
+    /// Whether lists can retain overlapping views instead of storing each range separately.
+    allow_list_view: bool,
+
     /// Whether built-in masked-constant encoding (`vortex.masked`) is allowed.
     allow_masked: bool,
 
@@ -90,6 +93,7 @@ impl CascadingCompressor {
             root_exclusions,
             child_policy: None,
             allow_constant: true,
+            allow_list_view: true,
             allow_masked: true,
             variant_storage: None,
         }
@@ -104,6 +108,13 @@ impl CascadingCompressor {
     /// Configures whether the compressor may emit built-in constant arrays (`vortex.constant`).
     pub fn with_allow_constant(mut self, allow: bool) -> Self {
         self.allow_constant = allow;
+        self
+    }
+
+    /// Allows `vortex.listview` for list columns. When disabled, the compressor packs lists
+    /// into `vortex.list`, which stores shared elements once per occurrence.
+    pub fn with_allow_list_view(mut self, allow: bool) -> Self {
+        self.allow_list_view = allow;
         self
     }
 

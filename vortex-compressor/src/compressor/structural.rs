@@ -18,7 +18,6 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::Decimal;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
-use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::MapArray;
 use vortex_array::arrays::Primitive;
@@ -31,7 +30,10 @@ use vortex_array::arrays::decimal::DecimalSlots;
 use vortex_array::arrays::fixed_size_binary::FixedSizeBinarySlots;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::listview::DEFAULT_REBUILD_DENSITY_THRESHOLD;
+use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -40,7 +42,6 @@ use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
 use super::ROOT_SCHEME_ID;
@@ -101,7 +102,7 @@ pub(crate) fn leaf_validity_slot(array: &ArrayRef) -> Option<usize> {
 }
 
 impl CascadingCompressor {
-    /// Passes ancestor masks through structs and lists to their lazy leaves.
+    /// Passes ancestor masks through structs, lists, and maps to their lazy leaves.
     pub(super) fn compress_defined(
         &self,
         array: &ArrayRef,
@@ -126,7 +127,11 @@ impl CascadingCompressor {
             }
             DType::List(..) => {
                 let views = array.clone().execute::<ListViewArray>(exec_ctx)?;
-                self.compress_list_view_array(views, rows, compress_ctx, exec_ctx)
+                self.compress_lists(views, rows, compress_ctx, exec_ctx)
+            }
+            DType::Map(..) => {
+                let map = array.clone().execute::<MapArray>(exec_ctx)?;
+                self.compress_map_array(map, rows, compress_ctx, exec_ctx)
             }
             dtype if !dtype.is_nested() && !array.is_canonical() => {
                 // Sampling concatenates slices of a leaf. Replacing stored values under null
@@ -293,10 +298,34 @@ impl CascadingCompressor {
         unsafe { array.clone().with_slots(slots) }?.execute::<Canonical>(exec_ctx)
     }
 
+    /// Keeps dense views when permitted so that overlapping lists can share elements.
+    pub(super) fn compress_lists(
+        &self,
+        views: ListViewArray,
+        rows: &Definedness,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if !self.allow_list_view
+            || views.len() == 1
+            || views.is_zero_copy_to_list()
+            || views.elements().is_empty()
+            || views.upper_bound_density(exec_ctx)? < DEFAULT_REBUILD_DENSITY_THRESHOLD
+        {
+            let lists = list_from_list_view(views, exec_ctx)?;
+            return self.compress_list_array(lists, rows, compress_ctx, exec_ctx);
+        }
+
+        Ok(self
+            .compress_list_view_array(views, rows, compress_ctx, exec_ctx)?
+            .into_array())
+    }
+
     /// Compresses a [`ListArray`] by narrowing offsets and recursively compressing elements.
-    pub(super) fn compress_list_array(
+    fn compress_list_array(
         &self,
         list_array: ListArray,
+        rows: &Definedness,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
@@ -304,10 +333,9 @@ impl CascadingCompressor {
 
         let elements = list_array.elements();
         let child_ctx = compress_ctx.fresh_root();
-        let compressed_elems = if list_array.validity()?.definitely_no_nulls() {
+        let compressed_elems = if rows.all_true() && list_array.validity()?.definitely_no_nulls() {
             self.compress_with_ctx(elements, child_ctx, exec_ctx)?
         } else {
-            let rows = Definedness::new_true(list_array.len());
             let visible = rows.list_elements(&list_array, exec_ctx)?;
             self.compress_defined(elements, &visible, child_ctx, exec_ctx)?
         };
@@ -344,13 +372,13 @@ impl CascadingCompressor {
 
     /// Compresses a [`ListViewArray`] by narrowing offsets/sizes and recursively compressing
     /// elements.
-    pub(super) fn compress_list_view_array(
+    fn compress_list_view_array(
         &self,
         list_view: ListViewArray,
         rows: &Definedness,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<ListViewArray> {
         let elements = list_view.elements();
         let child_ctx = compress_ctx.fresh_root();
         let compressed_elems = if elements.is_canonical() && !elements.dtype().is_nested() {
@@ -391,7 +419,7 @@ impl CascadingCompressor {
             exec_ctx,
         )?;
 
-        Ok(ListViewArray::try_new(
+        ListViewArray::try_new(
             compressed_elems,
             compressed_offsets,
             compressed_sizes,
@@ -402,25 +430,20 @@ impl CascadingCompressor {
                 exec_ctx,
             )?,
             exec_ctx,
-        )?
-        .into_array())
+        )
     }
 
-    /// Compresses a [`MapArray`] by recursively compressing its entries [`ListViewArray`].
+    /// Map entries must remain a list view of key-value structs.
     pub(super) fn compress_map_array(
         &self,
         map_array: MapArray,
+        rows: &Definedness,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let data_parts = map_array.into_data_parts();
-        let rows = Definedness::new_true(data_parts.entries.len());
         let entries =
-            self.compress_list_view_array(data_parts.entries, &rows, compress_ctx, exec_ctx)?;
-        let entries = entries
-            .as_opt::<ListView>()
-            .ok_or_else(|| vortex_err!("Compressed map entries became {}", entries.encoding_id()))?
-            .into_owned();
+            self.compress_list_view_array(data_parts.entries, rows, compress_ctx, exec_ctx)?;
 
         Ok(MapArray::try_new(data_parts.map_dtype, entries)?.into_array())
     }

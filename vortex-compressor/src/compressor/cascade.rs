@@ -29,10 +29,6 @@ use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
-use vortex_array::arrays::listview::DEFAULT_REBUILD_DENSITY_THRESHOLD;
-use vortex_array::arrays::listview::ListViewArrayExt;
-use vortex_array::arrays::listview::ListViewArraySlotsExt;
-use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -325,23 +321,14 @@ impl CascadingCompressor {
                         .into_array(),
                 )
             }
-            Canonical::List(list_view_array) => {
-                // A single view can use a slice. Pack sparse views to drop gaps, but keep dense
-                // overlapping views so that shared elements are not copied for each list.
-                if list_view_array.len() == 1
-                    || list_view_array.is_zero_copy_to_list()
-                    || list_view_array.elements().is_empty()
-                    || list_view_array.upper_bound_density(exec_ctx)?
-                        < DEFAULT_REBUILD_DENSITY_THRESHOLD
-                {
-                    let list_array = list_from_list_view(list_view_array, exec_ctx)?;
-                    self.compress_list_array(list_array, compress_ctx, exec_ctx)
-                } else {
-                    let rows = Definedness::new_true(list_view_array.len());
-                    self.compress_list_view_array(list_view_array, &rows, compress_ctx, exec_ctx)
-                }
+            Canonical::List(lists) => {
+                let rows = Definedness::new_true(lists.len());
+                self.compress_lists(lists, &rows, compress_ctx, exec_ctx)
             }
-            Canonical::Map(map_array) => self.compress_map_array(map_array, compress_ctx, exec_ctx),
+            Canonical::Map(map) => {
+                let rows = Definedness::new_true(map.len());
+                self.compress_map_array(map, &rows, compress_ctx, exec_ctx)
+            }
             Canonical::FixedSizeList(fsl_array) => {
                 let rows = Definedness::new_true(fsl_array.len());
 

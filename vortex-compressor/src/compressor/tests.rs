@@ -32,11 +32,13 @@ use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Map;
+use vortex_array::arrays::MapArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RepeatedArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::SliceArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinView;
@@ -48,6 +50,7 @@ use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
@@ -1398,6 +1401,41 @@ fn map_compression_preserves_mixed_rows() -> VortexResult<()> {
 }
 
 #[test]
+fn null_struct_hides_casts_in_map_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef, ctx: &mut ExecutionCtx| {
+        let keys = buffer![1i32, 2, 3].into_array();
+        let dtype = MapDType::try_new(keys.dtype().clone(), values.dtype().clone(), false)?;
+        let entries = StructArray::from_fields(&[("key", keys), ("value", values)])?;
+        let lists = ListViewArray::try_new(
+            entries.into_array(),
+            buffer![0u32, 1, 2].into_array(),
+            buffer![1u32, 1, 1].into_array(),
+            Validity::NonNullable,
+            ctx,
+        )?;
+        let maps = MapArray::try_new(dtype, lists)?;
+
+        StructArray::try_new(
+            ["map"].into(),
+            [maps.into_array()],
+            3,
+            Validity::from_iter([true, false, true]),
+        )
+    };
+
+    let values = buffer![7i32, -1, 9]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values, &mut ctx)?.into_array();
+    let expected = nested(buffer![7u8, 0, 9].into_array(), &mut ctx)?;
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn all_null_map_compression_preserves_values() -> VortexResult<()> {
     let array = map_array_from_rows(&[None, None, None], false)?;
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1819,8 +1857,10 @@ fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn null_struct_hides_casts_in_list_elements() -> VortexResult<()> {
+#[rstest]
+#[case::packed(false)]
+#[case::views(true)]
+fn null_struct_hides_casts_in_list_elements(#[case] allow_list_view: bool) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let nested = |values: ArrayRef, ctx: &mut ExecutionCtx| {
         let fixed = FixedSizeListArray::try_new(values.clone(), 2, Validity::NonNullable, 3)?;
@@ -1847,7 +1887,12 @@ fn null_struct_hides_casts_in_list_elements() -> VortexResult<()> {
     let input = nested(values, &mut ctx)?.into_array();
     let expected = nested(buffer![5u8, 6, 0, 0, 7, 8].into_array(), &mut ctx)?;
 
-    let compressed = compressor().compress(&input, &mut ctx)?;
+    let compressed = compressor()
+        .with_allow_list_view(allow_list_view)
+        .compress(&input, &mut ctx)?;
+    let fields = compressed.as_::<Struct>();
+    let views = fields.unmasked_field_by_name("views")?;
+    assert_eq!(views.is::<ListView>(), allow_list_view);
     assert_arrays_eq!(&compressed, expected, &mut ctx);
 
     Ok(())
