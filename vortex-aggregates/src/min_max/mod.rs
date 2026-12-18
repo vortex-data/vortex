@@ -68,8 +68,11 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// extrema NaN, including for extensions with float storage. An exact [`Stat::NaNCount`] avoids
 /// scanning for NaNs.
 ///
-/// The result uses the non-nullable input dtype when possible. Fixed-size binary values compare
-/// lexicographically by unsigned byte.
+/// The canonical fixed-size list kernel requires non-nullable `u8` elements. It compares lists
+/// lexicographically by unsigned byte, just like fixed-size binary values. Constants and exact
+/// cached extrema can supply bounds for other list types.
+///
+/// The result uses the non-nullable input dtype when possible.
 ///
 /// # Errors
 ///
