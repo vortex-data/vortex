@@ -3,12 +3,30 @@
 
 //! Kernels that collect bits into a [`BitBuffer`].
 
+use fearless_simd::Level;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x64;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 
 use crate::lane_kernels::IndexedSourceExt;
 use crate::lane_kernels::LaneZip;
+
+/// Pack up to 64 predicate results in lane order, starting at the low bit.
+///
+/// Collecting bytes separates the per-lane work from the reduction. The build's
+/// baseline SIMD level keeps the predicate inline without runtime dispatch per word.
+#[inline]
+pub(super) fn pack_lanes(count: usize, mut predicate: impl FnMut(usize) -> bool) -> u64 {
+    if count != 64 {
+        return vortex_buffer::collect_bool_word_scalar(count, predicate);
+    }
+    let flags: [u8; 64] = std::array::from_fn(|i| u8::from(predicate(i)));
+    fearless_simd::dispatch!(Level::baseline(), simd => {
+        u8x64::from_slice(simd, &flags).simd_ne(0).to_bitmask()
+    })
+}
 
 /// Freeze `len` bits packed into `words` (LSB-first, 64 lanes per word) into a [`BitBuffer`].
 pub fn bit_buffer_from_words(words: BufferMut<u64>, len: usize) -> BitBuffer {

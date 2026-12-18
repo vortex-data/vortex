@@ -9,6 +9,7 @@
 use vortex_buffer::BitBufferView;
 
 use crate::lane_kernels::CHUNK_LEN;
+use crate::lane_kernels::collect_bits::pack_lanes;
 use crate::lane_kernels::mask_words::try_for_each_mask_word;
 use crate::lane_kernels::sink::IndexedSink;
 
@@ -70,12 +71,9 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
     ///
     /// ## Error attribution
     ///
-    /// Per-lane `is_none()` flags are bit-packed into a `u64` at the lane's
-    /// position — `fail_bits |= (opt.is_none() as u64) << bit_idx`. After the
-    /// 64-lane loop, `trailing_zeros()` of `fail_bits` recovers the first
-    /// failing lane index. `OR + shift` per lane is friendlier to the
-    /// autovectorizer than `min`/`csel` — see [`try_map_masked_in_place`] for
-    /// the same scheme over a masked variant.
+    /// Each bit in the failure word records whether the corresponding lane returned
+    /// `None`. Counting trailing zeros locates the first failure. The masked variant
+    /// [`try_map_masked_in_place`] first clears failures at null lanes.
     ///
     /// [`try_map_masked_in_place`]: IndexedSinkExt::try_map_masked_in_place
     /// [`IndexedSourceExt::try_map_into`]: crate::lane_kernels::map_into::IndexedSourceExt::try_map_into
@@ -93,17 +91,17 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
             S::Item: Default,
             F: FnMut(S::Item) -> Option<S::Item>,
         {
-            let mut fail_bits: u64 = 0;
-            for bit_idx in 0..count {
+            let fail_bits = pack_lanes(count, |bit_idx| {
                 let idx = base + bit_idx;
                 // SAFETY: caller guarantees base + count <= len.
                 let val = unsafe { values.get_unchecked(idx) };
                 let opt = f(val);
-                fail_bits |= (opt.is_none() as u64) << bit_idx;
+                let failed = opt.is_none();
                 let result = opt.unwrap_or_default();
                 // SAFETY: caller guarantees base + count <= len.
                 unsafe { values.set_unchecked(idx, result) };
-            }
+                failed
+            });
             (fail_bits != 0).then_some(base + fail_bits.trailing_zeros() as usize)
         }
 
@@ -161,9 +159,6 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
         Self::Item: Default,
         F: FnMut(Self::Item) -> Option<Self::Item>,
     {
-        /// Bit-pack `is_none()` flags per lane, then AND with `src_chunk` post-loop to
-        /// drop null-lane failures. The per-lane attribution work is `OR + shift`
-        /// (no `min`/`csel`), giving LLVM more freedom to vectorize the value pipeline.
         #[allow(clippy::inline_always)]
         #[inline(always)]
         fn chunk<S, F>(
@@ -178,16 +173,17 @@ pub trait IndexedSinkExt: IndexedSink + Sized {
             S::Item: Default,
             F: FnMut(S::Item) -> Option<S::Item>,
         {
-            let mut fail_bits: u64 = 0;
-            for bit_idx in 0..count {
+            let fail_bits = pack_lanes(count, |bit_idx| {
                 let idx = base + bit_idx;
                 // SAFETY: caller guarantees `base + count <= values.len()`.
                 let val = unsafe { values.get_unchecked(idx) };
                 let opt = f(val);
-                fail_bits |= (opt.is_none() as u64) << bit_idx;
+                let failed = opt.is_none();
                 let result = opt.unwrap_or_default();
+                // SAFETY: The same lane was read above.
                 unsafe { values.set_unchecked(idx, result) };
-            }
+                failed
+            });
             let valid_failures = fail_bits & src_chunk;
             (valid_failures != 0).then_some(base + valid_failures.trailing_zeros() as usize)
         }
@@ -212,6 +208,19 @@ mod tests {
     use vortex_buffer::BitBufferMut;
 
     use super::*;
+
+    #[test]
+    fn try_map_in_place_calls_each_lane_once_in_order() {
+        let mut values: Vec<usize> = (0..131).collect();
+        let mut next = 0;
+        let result = values.as_mut_slice().try_map_in_place(|value| {
+            assert_eq!(value, next);
+            next += 1;
+            (value != 127).then_some(value)
+        });
+        assert_eq!(result, Err(127));
+        assert_eq!(next, 128);
+    }
 
     #[test]
     fn try_map_masked_in_place_all_ok() {
