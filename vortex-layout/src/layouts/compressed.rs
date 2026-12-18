@@ -33,11 +33,21 @@ use crate::sequence::SequentialStreamExt;
 /// API consumers are free to implement this trait to provide new plugin compressors.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Whether the writer can wrap a compressed nested row in a dictionary with constant codes.
+    /// The writer also checks that the file permits both encodings.
+    fn allows_nested_dict(&self) -> bool {
+        true
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn allows_nested_dict(&self) -> bool {
+        self.as_ref().allows_nested_dict()
     }
 }
 
@@ -53,6 +63,10 @@ where
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn allows_nested_dict(&self) -> bool {
+        self.0.allows_nested_dict()
     }
 }
 
