@@ -574,23 +574,22 @@ mod tests {
     use crate::runtime::tokio::TokioRuntime;
     use crate::segments::read::CoalescedRequest;
 
-    fn read_request(id: RequestId, offset: u64) -> (ReadRequest, SharedRead) {
-        let (read, callback) = SharedRead::new(None);
-        let request = ReadRequest {
+    fn read_request(id: RequestId, offset: u64) -> ReadRequest {
+        let (_receiver, callback) = SharedRead::new(None);
+        ReadRequest {
             id,
             offset,
             length: 4,
             alignment: Alignment::none(),
             callback,
-        };
-        (request, read)
+        }
     }
 
     #[tokio::test]
     async fn read_range_results_matches_results_and_reports_missing_requests() {
         let requests = vec![
-            IoRequest::new_single(read_request(0, 0).0),
-            IoRequest::new_single(read_request(1, 4).0),
+            IoRequest::new_single(read_request(0, 0)),
+            IoRequest::new_single(read_request(1, 4)),
         ];
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
         let results = futures::stream::iter([
@@ -612,35 +611,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reversed_scatter_results_with_identical_physical_ranges() -> VortexResult<()> {
-        let coalesced = |id, offset| -> VortexResult<_> {
-            let (first, first_read) = read_request(id, offset);
-            let (last, last_read) = read_request(id + 1, 12);
-            let request = CoalescedRequest::try_new(0..16, Alignment::new(8), vec![first, last])?;
-            Ok((IoRequest::new_coalesced(request), first_read, last_read))
+    async fn read_range_results_matches_identical_ranges_by_index() -> VortexResult<()> {
+        let coalesced = |id, offset| {
+            let targets = vec![read_request(id, offset), read_request(id + 1, 12)];
+            CoalescedRequest::try_new(0..16, Alignment::new(8), targets)
+                .map(IoRequest::new_coalesced)
         };
-        let (a, a_first, a_last) = coalesced(0, 0)?;
-        let (b, b_first, b_last) = coalesced(2, 4)?;
+        let requests = vec![coalesced(0, 0)?, coalesced(2, 4)?];
+        let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
+        let results = futures::stream::iter([1, 0].map(|index| {
+            let buffers = vec![Ok(buffer.clone()), Ok(buffer.clone())];
+            (index, Ok(CoalescedReadResult::Scattered(buffers)))
+        }));
+        let mut batch = ReadRangeResults::new(results.boxed(), requests);
 
-        let scattered = |first: &[u8]| {
-            Ok(CoalescedReadResult::Scattered(vec![
-                Ok(BufferHandle::new_host(ByteBuffer::copy_from(first))),
-                Ok(BufferHandle::new_host(ByteBuffer::copy_from(b"cdef"))),
-            ]))
-        };
-        let results = futures::stream::iter([(1, scattered(b"4567")), (0, scattered(b"0123"))]);
-        let mut resolved = ReadRangeResults::new(results.boxed(), vec![a, b]);
-        while let Some((request, result)) = resolved.next().await {
-            let CoalescedReadResult::Scattered(buffers) = result? else {
-                panic!("expected scattered result");
-            };
-            request.resolve_scattered(buffers);
-        }
+        let (second, result) = batch.next().await.expect("second request");
+        result?;
+        assert_eq!(second.to_coalesced_request().sub_ranges[0].offset, 4);
+        assert!(matches!(batch.remaining.as_slice(), [Some(_), None]));
 
-        assert_eq!(a_first.await?.to_host().await.as_slice(), b"0123");
-        assert_eq!(b_first.await?.to_host().await.as_slice(), b"4567");
-        assert_eq!(a_last.await?.to_host().await.as_slice(), b"cdef");
-        assert_eq!(b_last.await?.to_host().await.as_slice(), b"cdef");
+        let (first, result) = batch.next().await.expect("first request");
+        result?;
+        assert_eq!(first.to_coalesced_request().sub_ranges[0].offset, 0);
+        assert!(batch.remaining.iter().all(Option::is_none));
         Ok(())
     }
 

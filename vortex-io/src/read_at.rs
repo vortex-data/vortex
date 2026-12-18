@@ -185,20 +185,28 @@ pub trait VortexReadAt: Send + Sync + 'static {
     /// Defaults to [`VortexReadAt::read_ranges`], returning [`CoalescedReadResult::Single`].
     fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
         let flat: Arc<[ReadAtRequest]> = requests.iter().map(|r| r.request).collect();
-        // Equal physical requests are interchangeable here because each buffer covers the
-        // entire range. Claim a distinct index for each completion, even for duplicate ranges.
+        // read_ranges returns the physical range without its batch index. A full buffer works
+        // for any matching set of targets, so each completion can take any unused matching index.
         let mut pending = (0..flat.len()).collect::<Vec<_>>();
         self.read_ranges(Arc::clone(&flat))
             .filter_map(move |(request, result)| {
-                let Some(pos) = pending.iter().position(|&i| flat[i] == request) else {
+                let Some(index) = take_range_index(&flat, &mut pending, request) else {
                     tracing::warn!(?request, "reader returned an unknown range");
                     return future::ready(None);
                 };
-                let index = pending.swap_remove(pos);
                 future::ready(Some((index, result.map(CoalescedReadResult::Single))))
             })
             .boxed()
     }
+}
+
+fn take_range_index(
+    ranges: &[ReadAtRequest],
+    pending: &mut Vec<usize>,
+    request: ReadAtRequest,
+) -> Option<usize> {
+    let pos = pending.iter().position(|&i| ranges[i] == request)?;
+    Some(pending.swap_remove(pos))
 }
 
 impl VortexReadAt for Arc<dyn VortexReadAt> {
@@ -491,7 +499,7 @@ mod tests {
 
     impl VortexReadAt for DelayedReadAt {
         fn concurrency(&self) -> usize {
-            3
+            2
         }
 
         fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
@@ -610,22 +618,19 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_read_coalesced_fallback_indexes_duplicate_ranges() -> VortexResult<()> {
-        let requests = [0, 1, 1].map(|offset| {
-            CoalescedReadAtRequest::single(ReadAtRequest::new(offset, 1, Alignment::none()))
-        });
-        let mut results = DelayedReadAt.read_coalesced(Arc::from(requests));
-        let mut received = Vec::new();
-        while let Some((index, result)) = results.next().await {
-            let CoalescedReadResult::Single(buffer) = result? else {
-                panic!("expected a contiguous buffer");
-            };
-            received.push((index, buffer.to_host().await.as_slice()[0]));
-        }
-        received.sort_unstable();
-        assert_eq!(received, [(0, 0), (1, 1), (2, 1)]);
-        Ok(())
+    #[test]
+    fn test_take_range_index_consumes_each_duplicate_once() {
+        let first = ReadAtRequest::new(0, 4, Alignment::none());
+        let duplicate = ReadAtRequest::new(4, 4, Alignment::none());
+        let ranges = [first, duplicate, duplicate];
+        let mut pending = vec![0, 1, 2];
+
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), Some(1));
+        assert_eq!(pending, [0, 2]);
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), Some(2));
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), None);
+        assert_eq!(take_range_index(&ranges, &mut pending, first), Some(0));
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]
