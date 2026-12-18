@@ -6,8 +6,8 @@
 //! The target Arrow schema (`STACKTRACES_SCHEMA`) is a simplified version of the
 //! production PolarSignals writer defined in `pkg/profile/schema.go`. Labels are
 //! reduced to 10 representative fields (from 84) covering five fill-rate tiers.
-//! RunEndEncoded wrappers are stripped (not yet supported in vortex Arrow
-//! execution); Dictionary types are preserved.
+//! The SQL table strips RunEndEncoded wrappers and preserves Dictionary types.
+//! The export query uses an alias with RunEndEncoded labels over the same files.
 
 use std::sync::Arc;
 use std::sync::LazyLock;
