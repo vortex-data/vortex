@@ -7,7 +7,6 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
 
 use futures::Future;
 use futures::FutureExt;
@@ -405,13 +404,11 @@ fn map_split<A: 'static + Send>(
         let Some(array) = array? else {
             return Ok(None);
         };
-        let Some(unprofitable) = &unprofitable else {
-            return map_fn(array).map(Some);
-        };
-        let start = Instant::now();
-        let mapped = map_fn(array);
-        unprofitable.record_output(0, start.elapsed());
-        mapped.map(Some)
+        match &unprofitable {
+            Some(unprofitable) => unprofitable.map_output(|| map_fn(array)),
+            None => map_fn(array),
+        }
+        .map(Some)
     })
     .boxed()
 }

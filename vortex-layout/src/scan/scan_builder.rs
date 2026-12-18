@@ -39,7 +39,6 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
-use crate::scan::filter::FilterExpr;
 use crate::scan::filter::UnprofitableConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
@@ -322,10 +321,11 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self.with_some_limit(Some(limit))
     }
 
-    /// Lets the scan skip filter conjuncts that cost more than the rows they reject save. The scan
-    /// may then return rows the filter rejects and run the projection and [`map`](Self::map) on
-    /// them, so enable it only if the caller applies the filter again. The time of `map` counts as
-    /// the saving. Ignored with a row limit. Off by default.
+    /// Lets the scan stop evaluating filter conjuncts that cost more than the rows they reject save.
+    /// The scan may then return rows the filter rejects and run the projection and
+    /// [`map`](Self::map) on them. Enable it only if the caller applies the filter again, the
+    /// projection cannot fail on rejected rows, and the rows are decoded in `map`, whose time the
+    /// scan counts as the saving. Ignored with a row limit and on wasm32. Off by default.
     pub fn with_skip_unprofitable_conjuncts(mut self, skip: bool) -> Self {
         self.skip_unprofitable_conjuncts = skip;
         self
@@ -428,13 +428,12 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
-        // Extra rows would count against the limit.
-        let unprofitable = match &bound_filter {
-            Some(filter) if self.skip_unprofitable_conjuncts && self.limit.is_none() => Some(
-                Arc::new(UnprofitableConjuncts::new(&FilterExpr::new(filter.clone()))),
-            ),
-            _ => None,
-        };
+        // Extra rows would count against the limit, and `Instant` panics on wasm32.
+        let skip = self.skip_unprofitable_conjuncts
+            && bound_filter.is_some()
+            && self.limit.is_none()
+            && cfg!(not(target_arch = "wasm32"));
+        let unprofitable = skip.then(Arc::<UnprofitableConjuncts>::default);
 
         Ok(RepeatedScan::new(
             self.session.clone(),

@@ -1,92 +1,132 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::time::Duration;
+use std::time::Instant;
 
 use parking_lot::Mutex;
+use tracing::debug;
+use vortex_array::ArrayRef;
+use vortex_array::MaskFuture;
+use vortex_error::VortexResult;
+use vortex_mask::Mask;
 pub(crate) use vortex_scan::execution::filter_expr::*;
 
-const UNPROFITABLE_EVALUATIONS: u32 = 4;
+const UNPROFITABLE_STREAK: u32 = 4;
 const PROBE_INTERVAL: u32 = 32;
 /// The caller's own check of a row, in evaluations of the unit on that row.
 const CALLER_CHECK_COST: usize = 2;
 
-/// Switches off the units of a filter that cost a scan more than the rows they reject save, for
-/// a caller that applies the filter to the returned rows again. Shared by all executions of a scan.
+/// Switches off the static units of a filter that cost a scan more than the rows they reject
+/// save, for a caller that applies the filter to the returned rows again. Shared by all
+/// executions of a scan.
+#[derive(Default)]
 pub(crate) struct UnprofitableConjuncts {
     state: Mutex<State>,
 }
 
+#[derive(Default)]
 struct State {
-    /// `None` for a unit with dynamic expressions, which is always evaluated.
-    units: Vec<Option<Unit>>,
+    units: Vec<Unit>,
     output_rows: u64,
     output_time: Duration,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Unit {
-    unprofitable_evaluations: u32,
-    skipped_splits: u32,
+    unprofitable_streak: u32,
+    splits_since_probe: u32,
 }
 
 impl UnprofitableConjuncts {
-    pub(crate) fn new(filter: &FilterExpr) -> Self {
-        let units = (0..filter.conjuncts().len())
-            .map(|unit| filter.dynamic_updates(unit).is_none().then(Unit::default))
-            .collect();
-        Self {
-            state: Mutex::new(State {
-                units,
-                output_rows: 0,
-                output_time: Duration::ZERO,
-            }),
-        }
-    }
-
-    /// Whether a split skips `unit`. A switched-off unit is still evaluated on every
-    /// `PROBE_INTERVAL`-th split.
-    pub(crate) fn skips(&self, unit: usize) -> bool {
+    /// Counts a split that reaches `unit` and returns whether that split skips it.
+    pub(crate) fn skip_split(&self, unit: usize) -> bool {
         let mut state = self.state.lock();
-        let Some(unit) = &mut state.units[unit] else {
-            return false;
-        };
-        if unit.unprofitable_evaluations < UNPROFITABLE_EVALUATIONS {
+        let unit = state.unit(unit);
+        if unit.unprofitable_streak < UNPROFITABLE_STREAK {
             return false;
         }
-        unit.skipped_splits = unit.skipped_splits.wrapping_add(1);
-        !unit.skipped_splits.is_multiple_of(PROBE_INTERVAL)
+        unit.splits_since_probe += 1;
+        if unit.splits_since_probe == PROBE_INTERVAL {
+            unit.splits_since_probe = 0;
+            return false;
+        }
+        true
     }
 
-    pub(crate) fn report(&self, unit: usize, elapsed: Duration, input: usize, output: usize) {
+    pub(crate) async fn evaluate(
+        &self,
+        unit: usize,
+        input: usize,
+        evaluation: MaskFuture,
+    ) -> VortexResult<Mask> {
+        let (mask, elapsed) = timed(evaluation).await;
+        let mask = mask?;
+        self.report(unit, elapsed, input, mask.true_count());
+        Ok(mask)
+    }
+
+    pub(crate) async fn project(
+        &self,
+        projection: impl Future<Output = VortexResult<ArrayRef>>,
+    ) -> VortexResult<ArrayRef> {
+        let (array, elapsed) = timed(projection).await;
+        let array = array?;
+        self.record_output(array.len(), elapsed);
+        Ok(array)
+    }
+
+    pub(crate) fn map_output<A>(&self, map: impl FnOnce() -> VortexResult<A>) -> VortexResult<A> {
+        let start = Instant::now();
+        let mapped = map();
+        self.record_output(0, start.elapsed());
+        mapped
+    }
+
+    fn report(&self, unit: usize, elapsed: Duration, input: usize, output: usize) {
         let mut state = self.state.lock();
-        let unprofitable = state.unprofitable(elapsed, input, output);
-        let Some(unit) = &mut state.units[unit] else {
-            return;
-        };
+        let unprofitable = state.is_unprofitable(elapsed, input, output);
+        let unit_state = state.unit(unit);
         if unprofitable {
-            unit.unprofitable_evaluations = unit.unprofitable_evaluations.saturating_add(1);
+            unit_state.unprofitable_streak = unit_state.unprofitable_streak.saturating_add(1);
+            if unit_state.unprofitable_streak == UNPROFITABLE_STREAK {
+                debug!(unit, "filter conjunct switched off");
+            }
         } else {
-            *unit = Unit::default();
+            if unit_state.unprofitable_streak >= UNPROFITABLE_STREAK {
+                debug!(unit, "filter conjunct switched on");
+            }
+            *unit_state = Unit::default();
         }
     }
 
-    /// Records `elapsed` of projecting or mapping returned rows, of which `rows` are new.
-    pub(crate) fn record_output(&self, rows: usize, elapsed: Duration) {
-        let mut state = self.state.lock();
-        state.output_rows += rows as u64;
-        state.output_time += elapsed;
+    fn record_output(&self, rows: usize, elapsed: Duration) {
+        self.state.lock().record_output(rows, elapsed);
     }
 }
 
 impl State {
-    fn unprofitable(&self, elapsed: Duration, input: usize, output: usize) -> bool {
-        let rejected = input.saturating_sub(output);
+    fn record_output(&mut self, rows: usize, elapsed: Duration) {
+        self.output_rows += rows as u64;
+        self.output_time += elapsed;
+    }
+
+    fn unit(&mut self, unit: usize) -> &mut Unit {
+        if self.units.len() <= unit {
+            self.units.resize_with(unit + 1, Unit::default);
+        }
+        &mut self.units[unit]
+    }
+
+    /// `elapsed > rejected * (row_cost + CALLER_CHECK_COST * elapsed / input)`.
+    fn is_unprofitable(&self, elapsed: Duration, input: usize, output: usize) -> bool {
+        let rejected = input - output;
         if rejected == 0 {
             return true;
         }
-        // The caller's checks that a rejected row spares repay part of the evaluation, the
-        // projection it spares must repay the rest.
+        // In integers, so that a unit that rejects at least half of its rows is never unprofitable.
         let Some(unpaid_rows) = input.checked_sub(CALLER_CHECK_COST * rejected) else {
             return false;
         };
@@ -99,28 +139,32 @@ impl State {
     }
 }
 
+/// Awaits `future` and sums the time of its polls, so that waits for I/O do not count.
+async fn timed<F: Future>(future: F) -> (F::Output, Duration) {
+    let mut future = pin!(future);
+    let mut elapsed = Duration::ZERO;
+    let output = poll_fn(|cx| {
+        let start = Instant::now();
+        let output = future.as_mut().poll(cx);
+        elapsed += start.elapsed();
+        output
+    })
+    .await;
+    (output, elapsed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use rstest::rstest;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_error::VortexResult;
-    use vortex_expr::root;
 
-    use super::FilterExpr;
     use super::PROBE_INTERVAL;
-    use super::UNPROFITABLE_EVALUATIONS;
+    use super::UNPROFITABLE_STREAK;
     use super::UnprofitableConjuncts;
 
-    fn one_unit() -> VortexResult<UnprofitableConjuncts> {
-        let filter = root().bind(&DType::Bool(Nullability::NonNullable))?;
-        Ok(UnprofitableConjuncts::new(&FilterExpr::new(filter)))
-    }
-
-    fn report_evaluations(units: &UnprofitableConjuncts, elapsed: Duration, kept: usize) {
-        for _ in 0..UNPROFITABLE_EVALUATIONS {
+    fn report_streak(units: &UnprofitableConjuncts, elapsed: Duration, kept: usize) {
+        for _ in 0..UNPROFITABLE_STREAK {
             units.report(0, elapsed, 1000, kept);
         }
     }
@@ -136,23 +180,23 @@ mod tests {
         #[case] micros: u64,
         #[case] kept: usize,
         #[case] skipped: bool,
-    ) -> VortexResult<()> {
-        let units = one_unit()?;
+    ) {
+        let units = UnprofitableConjuncts::default();
         units.record_output(1000, Duration::from_micros(100));
-        report_evaluations(&units, Duration::from_micros(micros), kept);
-        assert_eq!(units.skips(0), skipped);
-        Ok(())
+        report_streak(&units, Duration::from_micros(micros), kept);
+        assert_eq!(units.skip_split(0), skipped);
     }
 
     #[test]
-    fn probes_a_skipped_unit() -> VortexResult<()> {
-        let units = one_unit()?;
-        report_evaluations(&units, Duration::ZERO, 1000);
-        let probes = (0..2 * PROBE_INTERVAL).filter(|_| !units.skips(0)).count();
+    fn probes_a_skipped_unit() {
+        let units = UnprofitableConjuncts::default();
+        report_streak(&units, Duration::ZERO, 1000);
+        let probes = (0..2 * PROBE_INTERVAL)
+            .filter(|_| !units.skip_split(0))
+            .count();
         assert_eq!(probes, 2);
 
         units.report(0, Duration::ZERO, 1000, 0);
-        assert!(!units.skips(0));
-        Ok(())
+        assert!(!units.skip_split(0));
     }
 }

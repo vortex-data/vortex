@@ -6,13 +6,10 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use bit_vec::BitVec;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::future::poll_fn;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
 use vortex_array::expr::BoundExpression;
@@ -56,33 +53,18 @@ fn split_exec_inner<const TRACK_COUNTERS: bool>(
         ctx.reader
             .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
     let session = ctx.session.clone();
+    let projection = projection.map(move |array| array?.optimize_ctx(&session));
     let unprofitable = ctx.unprofitable.clone();
     Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
         if filter_mask.await?.all_false() {
             return Ok(None);
         }
-        let Some(unprofitable) = unprofitable else {
-            return projection.await?.optimize_ctx(&session).map(Some);
+        let array = match unprofitable {
+            Some(unprofitable) => unprofitable.project(projection).await?,
+            None => projection.await?,
         };
-        let (array, elapsed) = timed(projection).await;
-        let start = Instant::now();
-        let array = array?.optimize_ctx(&session)?;
-        unprofitable.record_output(array.len(), elapsed + start.elapsed());
         Ok(Some(array))
     }))
-}
-
-/// Awaits `future` and sums the time of its polls, so that waits for I/O do not count.
-async fn timed<F: Future + Unpin>(mut future: F) -> (F::Output, Duration) {
-    let mut elapsed = Duration::ZERO;
-    let output = poll_fn(|cx| {
-        let start = Instant::now();
-        let output = future.poll_unpin(cx);
-        elapsed += start.elapsed();
-        output
-    })
-    .await;
-    (output, elapsed)
 }
 
 /// Project the rows selected by an already-evaluated `mask`.
@@ -157,11 +139,12 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
         let mut remaining = BitVec::from_elem(filter.conjuncts().len(), true);
         while let Some(idx) = filter.next_conjunct(&remaining) {
             remaining.set(idx, false);
-            if ctx
+            // A unit with dynamic expressions is always evaluated.
+            let unprofitable = ctx
                 .unprofitable
-                .as_ref()
-                .is_some_and(|unprofitable| unprofitable.skips(idx))
-            {
+                .as_deref()
+                .filter(|_| dynamic_versions[idx].is_none());
+            if unprofitable.is_some_and(|unprofitable| unprofitable.skip_split(idx)) {
                 continue;
             }
             let conjunct = &filter.conjuncts()[idx];
@@ -184,12 +167,11 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
             let input_true_count = mask.true_count();
             let evaluation =
                 reader.filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?;
-            let conjunct_mask = match &ctx.unprofitable {
+            let conjunct_mask = match unprofitable {
                 Some(unprofitable) => {
-                    let (conjunct_mask, elapsed) = timed(evaluation).await;
-                    let conjunct_mask = conjunct_mask?;
-                    unprofitable.report(idx, elapsed, input_true_count, conjunct_mask.true_count());
-                    conjunct_mask
+                    unprofitable
+                        .evaluate(idx, input_true_count, evaluation)
+                        .await?
                 }
                 None => evaluation.await?,
             };
