@@ -8,9 +8,9 @@ use std::mem::MaybeUninit;
 use std::ops::BitOrAssign;
 
 use vortex_buffer::BitBufferView;
+use vortex_buffer::collect_bool_word;
 
 use crate::lane_kernels::CHUNK_LEN;
-use crate::lane_kernels::collect_bits::pack_lanes;
 use crate::lane_kernels::mask_words::for_each_mask_word;
 use crate::lane_kernels::mask_words::low_bits_mask;
 use crate::lane_kernels::mask_words::try_for_each_mask_word;
@@ -68,7 +68,7 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         assert_eq!(out.len(), len, "out must have the same length as values");
 
         try_for_each_mask_word(mask, |src_chunk, base, count| {
-            let failures = pack_lanes(count, |i| {
+            let failures = collect_bool_word(count, |i| {
                 let idx = base + i;
                 // SAFETY: The mask has the same length as the source and output.
                 let value = unsafe { values.get_unchecked(idx) };
@@ -231,7 +231,7 @@ pub trait IndexedSourceExt: IndexedSource + Sized {
         );
 
         let pack = |base, count| {
-            pack_lanes(count, |i| {
+            collect_bool_word(count, |i| {
                 // SAFETY: Each chunk lies within the source.
                 f(unsafe { values.get_unchecked(base + i) })
             })

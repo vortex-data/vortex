@@ -11517,7 +11517,6 @@ name = "vortex-compute"
 version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
- "fearless_simd",
  "mimalloc",
  "num-traits",
  "rand 0.10.4",

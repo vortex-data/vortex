@@ -28,6 +28,9 @@ pub use arrow_buffer::bit_iterator::BitIterator;
 pub use arrow_buffer::bit_iterator::BitSliceIterator;
 pub use buf::*;
 pub use buf_mut::*;
+use fearless_simd::Level;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x64;
 pub use index_iterator::BitIndexIterator;
 pub use meta::*;
 pub use pack::*;
@@ -36,18 +39,25 @@ pub use view::*;
 
 /// Packs up to 64 boolean values into a little-endian `u64` word.
 ///
-/// This is [`collect_bool_words`] for a single word. A full word uses the same inline pack
-/// operation. Shorter lengths use the bit-at-a-time [`collect_bool_word_scalar`] loop.
+/// The predicate runs once per index in ascending order. Collecting bytes keeps
+/// the per-lane work independent of the reduction. Use the build's baseline SIMD
+/// level so the caller can inline the predicate without dispatching per word.
+///
+/// # Panics
+///
+/// Panics if `len` exceeds 64.
 #[inline]
-pub fn collect_bool_word<F>(len: usize, f: F) -> u64
+pub fn collect_bool_word<F>(len: usize, mut f: F) -> u64
 where
     F: FnMut(usize) -> bool,
 {
-    assert!(len <= 64, "cannot pack {len} bits into a u64 word");
-
-    let mut word = [0u64; 1];
-    collect_bool_words_inline(&mut word, len, f);
-    word[0]
+    if len != 64 {
+        return collect_bool_word_scalar(len, f);
+    }
+    let flags: [u8; 64] = std::array::from_fn(|i| u8::from(f(i)));
+    fearless_simd::dispatch!(Level::baseline(), simd => {
+        u8x64::from_slice(simd, &flags).simd_ne(0).to_bitmask()
+    })
 }
 
 /// Pack `len` boolean values returned by `f` into the prefix of `words`, LSB-first,

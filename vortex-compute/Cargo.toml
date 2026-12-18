@@ -16,7 +16,6 @@ version = { workspace = true }
 all-features = true
 
 [dependencies]
-fearless_simd = { workspace = true }
 vortex-buffer = { workspace = true }
 
 [dev-dependencies]

@@ -7,9 +7,9 @@
 //! [`IndexedSink`]: crate::lane_kernels::sink::IndexedSink
 
 use vortex_buffer::BitBufferView;
+use vortex_buffer::collect_bool_word;
 
 use crate::lane_kernels::CHUNK_LEN;
-use crate::lane_kernels::collect_bits::pack_lanes;
 use crate::lane_kernels::mask_words::try_for_each_mask_word;
 use crate::lane_kernels::sink::IndexedSink;
 
@@ -148,7 +148,7 @@ where
     S::Item: Default,
 {
     debug_assert!(base + count <= values.len());
-    let failures = pack_lanes(count, |i| {
+    let failures = collect_bool_word(count, |i| {
         let idx = base + i;
         // SAFETY: Both callers partition the sink into consecutive in-bounds chunks.
         let value = unsafe { values.get_unchecked(idx) };
