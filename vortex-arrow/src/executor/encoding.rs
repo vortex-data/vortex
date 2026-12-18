@@ -44,7 +44,11 @@ pub(super) fn export_by_encoding(
     let max_iterations = ctx.session().get::<ExecutionConfig>().max_iterations;
     let mut current = array;
     for iteration in 0..=max_iterations {
-        for exporter in exporters.iter() {
+        for exporter in exporters
+            .iter()
+            .filter(|exporter| !exporter.builtin)
+            .chain(exporters.iter().filter(|exporter| exporter.builtin))
+        {
             if exporter.encoding != current.encoding_id() {
                 continue;
             }
@@ -101,8 +105,12 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::SliceArray;
     use vortex_array::scalar::Scalar;
     use vortex_error::VortexResult;
@@ -276,6 +284,71 @@ mod tests {
         let session = session_with(&[wrong_len]);
         let constant = ConstantArray::new(Scalar::from(true), 3).into_array();
         assert!(export(constant, &session).is_err());
+    }
+
+    #[test]
+    fn custom_exporters_precede_builtins() -> VortexResult<()> {
+        let constant = ConstantArray::new(true, 3).into_array();
+        let arrays = [
+            constant.clone(),
+            RunEnd::try_new(
+                PrimitiveArray::from_iter([3u32]).into_array(),
+                BoolArray::from_iter([true]).into_array(),
+                &mut VortexSession::empty().create_execution_ctx(),
+            )?
+            .into_array(),
+            DictArray::try_new(
+                PrimitiveArray::from_iter([0u8, 0, 0]).into_array(),
+                BoolArray::from_iter([true]).into_array(),
+            )?
+            .into_array(),
+            ChunkedArray::try_new(
+                [
+                    ConstantArray::new(true, 1).into_array(),
+                    ConstantArray::new(true, 2).into_array(),
+                ],
+                constant.dtype().clone(),
+            )?
+            .into_array(),
+        ];
+        for target in [
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Boolean)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Boolean, true)),
+            ),
+        ] {
+            let session = VortexSession::empty();
+            for array in &arrays {
+                session.arrow().register_encoding_exporter(
+                    ArrowTypeKind::of(&target),
+                    array.encoding_id(),
+                    |array, target, _, _| {
+                        if matches!(target, DataType::Dictionary(..)) {
+                            return Ok(ArrowExport::Exported(Arc::new(DictionaryArray::<
+                                Int32Type,
+                            >::try_new(
+                                Int32Array::from(vec![0; array.len()]),
+                                Arc::new(BooleanArray::from(vec![false])),
+                            )?)));
+                        }
+                        Ok(ArrowExport::Exported(arrow_cast::cast(
+                            &BooleanArray::from(vec![false; array.len()]),
+                            target,
+                        )?))
+                    },
+                );
+                let exported = array.clone().execute_arrow(
+                    Some(&Field::new("", target.clone(), false)),
+                    &mut session.create_execution_ctx(),
+                )?;
+                assert_eq!(
+                    true_count(&arrow_cast::cast(&exported, &DataType::Boolean)?),
+                    0
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

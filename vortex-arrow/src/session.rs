@@ -342,6 +342,7 @@ pub type ArrowEncodingExportFn =
 pub(crate) struct EncodingExporter {
     pub(crate) encoding: ArrayId,
     pub(crate) export: ArrowEncodingExportFn,
+    pub(crate) builtin: bool,
 }
 
 impl Debug for EncodingExporter {
@@ -436,10 +437,7 @@ impl ArrowSession {
 
     /// Register `export` for arrays of `encoding` exported to Arrow types of `kind`.
     ///
-    /// Exporters for one pair are tried in registration order, with built-ins registered first.
-    /// The built-ins always accept Dict, Constant and Chunked arrays for [`DataType::Dictionary`],
-    /// and RunEnd, Constant, Chunked and Masked arrays for [`DataType::RunEndEncoded`]. Later
-    /// registrations for these pairs cannot override them; register exporters for other encodings.
+    /// Custom exporters are tried in registration order before built-in fallbacks.
     /// A dictionary target whose field names an Arrow extension type skips encoding exporters,
     /// since they receive only the Arrow type.
     pub fn register_encoding_exporter(
@@ -448,8 +446,30 @@ impl ArrowSession {
         encoding: ArrayId,
         export: ArrowEncodingExportFn,
     ) {
-        self.encoding_exporters
-            .push(kind, EncodingExporter { encoding, export });
+        self.encoding_exporters.push(
+            kind,
+            EncodingExporter {
+                encoding,
+                export,
+                builtin: false,
+            },
+        );
+    }
+
+    pub(crate) fn register_builtin_encoding_exporter(
+        &self,
+        kind: ArrowTypeKind,
+        encoding: ArrayId,
+        export: ArrowEncodingExportFn,
+    ) {
+        self.encoding_exporters.push(
+            kind,
+            EncodingExporter {
+                encoding,
+                export,
+                builtin: true,
+            },
+        );
     }
 
     /// All exporters registered for `kind`, or `None` if there are none.
