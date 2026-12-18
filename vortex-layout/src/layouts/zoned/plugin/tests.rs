@@ -110,8 +110,10 @@ fn test_metadata_serialization_preserves_aggregate_options() -> VortexResult<()>
     let deserialized = ZonedMetadata::deserialize(&metadata.serialize())?;
     let session = VortexSession::empty().with::<AggregateFnSession>();
     vortex_aggregates::initialize(&session);
-    let aggregate_fns = try_aggregate_fns_from_specs(&deserialized.aggregate_specs, &session)?
-        .expect("known aggregates resolve");
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let aggregate_fns =
+        try_aggregate_fns_from_specs(&deserialized.aggregate_specs, &dtype, &session)?
+            .expect("known aggregates resolve");
 
     assert_eq!(aggregate_fns.as_ref(), std::slice::from_ref(&aggregate_fn));
     Ok(())
@@ -130,7 +132,8 @@ fn test_metadata_without_options_field_resolves() -> VortexResult<()> {
 
     let session = VortexSession::empty().with::<AggregateFnSession>();
     vortex_aggregates::initialize(&session);
-    let aggregate_fns = try_aggregate_fns_from_specs(&metadata.aggregate_specs, &session)?
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let aggregate_fns = try_aggregate_fns_from_specs(&metadata.aggregate_specs, &dtype, &session)?
         .expect("known aggregates resolve");
     assert_eq!(
         aggregate_fns.as_ref(),
