@@ -100,12 +100,12 @@ fn finish_run_end(
 /// Registers the encoding-specific run-end exporters.
 pub(super) fn register_run_end_exporters(session: &ArrowSession) {
     let kind = ArrowTypeKind::run_end_encoded();
-    session.register_encoding_exporter(kind, RunEnd.id(), export_run_end);
-    session.register_encoding_exporter(kind, Constant.id(), export_constant);
-    session.register_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
-    session.register_encoding_exporter(kind, Masked.id(), masked::export_masked);
-    session.register_encoding_exporter(kind, Dict.id(), dict::export_dict);
-    session.register_encoding_exporter(kind, Bool.id(), export_bool);
+    session.register_builtin_encoding_exporter(kind, RunEnd.id(), export_run_end);
+    session.register_builtin_encoding_exporter(kind, Constant.id(), export_constant);
+    session.register_builtin_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
+    session.register_builtin_encoding_exporter(kind, Masked.id(), masked::export_masked);
+    session.register_builtin_encoding_exporter(kind, Dict.id(), dict::export_dict);
+    session.register_builtin_encoding_exporter(kind, Bool.id(), export_bool);
 }
 
 fn export_bool(
