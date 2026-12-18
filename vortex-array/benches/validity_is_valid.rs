@@ -97,7 +97,8 @@ fn chunked_constants(chunks: usize) -> ArrayRef {
     let dtype = DType::Primitive(PType::I32, Nullable);
     let constants = (0..chunks).map(|i| {
         let scalar = if i.is_multiple_of(2) {
-            Scalar::primitive(i as i32, Nullable)
+            let i = i32::try_from(i).unwrap();
+            Scalar::primitive(i, Nullable)
         } else {
             Scalar::null(dtype.clone())
         };
