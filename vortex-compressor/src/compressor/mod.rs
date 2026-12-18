@@ -66,6 +66,9 @@ pub struct CascadingCompressor {
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
     allow_constant: bool,
 
+    /// Whether a dictionary can store a repeated nested row.
+    allow_nested_dict: bool,
+
     /// Whether lists can retain overlapping views instead of storing each range separately.
     allow_list_view: bool,
 
@@ -93,6 +96,7 @@ impl CascadingCompressor {
             root_exclusions,
             child_policy: None,
             allow_constant: true,
+            allow_nested_dict: true,
             allow_list_view: true,
             allow_masked: true,
             variant_storage: None,
@@ -109,6 +113,18 @@ impl CascadingCompressor {
     pub fn with_allow_constant(mut self, allow: bool) -> Self {
         self.allow_constant = allow;
         self
+    }
+
+    /// Allows dictionaries for non-null nested constants. Flat dictionary schemes and null
+    /// constants are independent of this setting.
+    pub fn with_allow_nested_dict(mut self, allow: bool) -> Self {
+        self.allow_nested_dict = allow;
+        self
+    }
+
+    /// Whether a nested row can be repeated with a dictionary and constant codes.
+    pub fn allows_nested_dict(&self) -> bool {
+        self.allow_constant && self.allow_nested_dict
     }
 
     /// Allows `vortex.listview` for list columns. When disabled, the compressor packs lists

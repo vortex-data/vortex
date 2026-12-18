@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::patched::bool_patches_id;
@@ -302,10 +303,14 @@ impl BtrBlocksCompressorBuilder {
         let allow_list_view = allowed(&ListView.id());
         let allow_masked = allowed(&Masked.id());
 
+        // CUDA supports some flat dictionary values but no nested ones.
+        let allow_nested_dict = allowed(&Dict.id()) && self.mode != CompressionMode::Cuda;
+
         // The child policy and built-in allowlist apply to the Variant storage compressor too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
+                .with_allow_nested_dict(allow_nested_dict)
                 .with_allow_list_view(allow_list_view)
                 .with_allow_masked(allow_masked);
             match &self.child_policy {
@@ -384,11 +389,12 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
-    use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
     use vortex_array::arrays::Patched;
     use vortex_array::arrays::PiecewiseSequence;
+    use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
     use vortex_array::arrays::VarBinViewArray;
@@ -1042,6 +1048,44 @@ mod tests {
             assert!(!slot.is::<Masked>());
         }
         assert_arrays_eq!(compressed, array, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::allowed(CompressionMode::Default, &[Constant.id(), Dict.id()], Validity::NonNullable, Dict.id())]
+    #[case::no_dict(CompressionMode::Default, &[Constant.id()],            Validity::NonNullable, Struct.id())]
+    #[case::no_codes(CompressionMode::Default, &[Dict.id()],               Validity::NonNullable, Struct.id())]
+    #[case::cuda(CompressionMode::Cuda,       &[Constant.id(), Dict.id()], Validity::NonNullable, Struct.id())]
+    #[case::null(CompressionMode::Default,    &[Constant.id()],            Validity::AllInvalid,  Constant.id())]
+    fn nested_constants_respect_encoding_rules(
+        #[case] mode: CompressionMode,
+        #[case] allowed: &[ArrayId],
+        #[case] validity: Validity,
+        #[case] expected: ArrayId,
+    ) -> VortexResult<()> {
+        let mut builder = BtrBlocksCompressorBuilder::empty();
+        builder.mode = mode;
+        builder.allowed.editions = Some(
+            [Struct.id(), Primitive.id()]
+                .into_iter()
+                .chain(allowed.iter().copied())
+                .collect(),
+        );
+
+        let input = StructArray::try_new(
+            FieldNames::from(["x"]),
+            vec![buffer![7i32; 1024].into_array()],
+            1024,
+            validity,
+        )?
+        .into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressed = builder.build().compress(&input, &mut ctx)?;
+
+        assert_eq!(compressed.encoding_id(), expected);
+        assert_arrays_eq!(compressed, input, &mut ctx);
+
         Ok(())
     }
 

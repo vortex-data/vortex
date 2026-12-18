@@ -168,7 +168,7 @@ impl CascadingCompressor {
     /// Compresses an array using cascading adaptive compression.
     ///
     /// For a non-null nested constant, the compressor tries a dictionary with one compressed
-    /// row. It falls back to compressing the full array if the dictionary saves no space.
+    /// row. It compresses the full array if the dictionary is disallowed or saves no space.
     ///
     /// # Errors
     ///
@@ -188,36 +188,12 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        // A dictionary with one code can supply the selected row before we decode its values.
-        let row = if self.allow_constant
-            && !compress_ctx.is_sample()
-            && array.len() > 1
-            && array.dtype().is_nested()
-        {
-            constant_row(array, exec_ctx)?
-        } else {
-            None
-        };
-
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
 
-        let candidate = match row {
-            None => None,
-            Some(row) if row.is_invalid(0, exec_ctx)? => {
-                let null = Scalar::null(array.dtype().clone());
-                Some(ConstantArray::new(null, array.len()).into_array())
-            }
-            Some(row) => {
-                let compressed =
-                    self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
-                let repeated = DictArray::repeat(compressed, array.len())?.into_array();
-
-                (repeated.nbytes() < before_nbytes).then_some(repeated)
-            }
-        };
-
+        let candidate =
+            self.try_compress_nested_constant(array, before_nbytes, &compress_ctx, exec_ctx)?;
         let compressed = match candidate {
             Some(compressed) => compressed,
             None => {
@@ -230,6 +206,46 @@ impl CascadingCompressor {
         trace::record_compress_outcome(&span, before_nbytes, compressed.nbytes());
 
         Ok(compressed)
+    }
+
+    /// Tries a null constant or a dictionary with one compressed row before canonicalizing
+    /// the full array. Both encodings need `vortex.constant` for the value or the codes.
+    fn try_compress_nested_constant(
+        &self,
+        array: &ArrayRef,
+        before_nbytes: u64,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !self.allow_constant
+            || compress_ctx.is_sample()
+            || array.len() <= 1
+            || !array.dtype().is_nested()
+        {
+            return Ok(None);
+        }
+
+        let null_column = || {
+            let null = Scalar::null(array.dtype().clone());
+            ConstantArray::new(null, array.len()).into_array()
+        };
+
+        if !self.allows_nested_dict() {
+            return Ok(array.all_invalid(exec_ctx)?.then(null_column));
+        }
+
+        let Some(row) = constant_row(array, exec_ctx)? else {
+            return Ok(None);
+        };
+
+        if row.is_invalid(0, exec_ctx)? {
+            return Ok(Some(null_column()));
+        }
+
+        let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+        let repeated = DictArray::repeat(compressed, array.len())?.into_array();
+
+        Ok((repeated.nbytes() < before_nbytes).then_some(repeated))
     }
 
     /// Compresses a child array of a cascading scheme.
