@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
 use crate::ArrayRef;
+use crate::IntoArray;
 use crate::array::Array;
 use crate::array::ArrayId;
 use crate::array::ArrayParts;
@@ -18,9 +18,9 @@ use crate::array::VTable;
 use crate::array::ValidityVTable;
 use crate::array::with_empty_buffers;
 use crate::array_slots;
+use crate::arrays::BoolArray;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
-use crate::dtype::Nullability;
 use crate::executor::ExecutionCtx;
 use crate::executor::ExecutionResult;
 use crate::scalar::Scalar;
@@ -114,11 +114,14 @@ impl OperationsVTable<ScalarFnValidity> for ScalarFnValidity {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let value = state
-            .slot(ValiditySlots::CHILD)?
-            .vortex_expect("ScalarFnValidity child slot is present")
-            .execute_scalar(index, ctx)?;
-        Ok(Scalar::bool(!value.is_null(), Nullability::NonNullable))
+        // Reading the child's value would evaluate inputs that only its validity skips, such as the
+        // fields of a valid struct, so resolve the validity of this row as execution does.
+        let row = state.array().child().slice(index..index + 1)?;
+        ValidityArray::new(row)
+            .into_array()
+            .execute::<BoolArray>(ctx)?
+            .into_array()
+            .execute_scalar(0, ctx)
     }
 
     fn scalar_at(
