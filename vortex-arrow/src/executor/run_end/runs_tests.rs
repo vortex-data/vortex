@@ -37,6 +37,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::ArrowEncodingExportFn;
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
 use crate::ArrowSessionExt;
@@ -84,13 +85,31 @@ fn export_boolean_rows(
     )))
 }
 
-#[test]
-fn chunked_runs_use_registered_exporter() -> VortexResult<()> {
+fn export_sliced_boolean_runs(
+    _: ArrayRef,
+    _: &DataType,
+    _: &ArrowExportOptions,
+    _: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![1, 4, 5, 8, 9]),
+        &BooleanArray::from(vec![false, true, false, false, true]),
+    )?;
+    Ok(ArrowExport::Exported(Arc::new(runs.slice(2, 4))))
+}
+
+#[rstest::rstest]
+#[case::rows(export_boolean_rows, &[1, 2, 3, 4, 5, 7])]
+#[case::sliced(export_sliced_boolean_runs, &[1, 3, 4, 5, 7])]
+fn chunked_runs_use_registered_exporter(
+    #[case] exporter: ArrowEncodingExportFn,
+    #[case] expected_ends: &[i32],
+) -> VortexResult<()> {
     let session = VortexSession::empty();
     session.arrow().register_encoding_exporter(
         ArrowTypeKind::run_end_encoded(),
         Slice.id(),
-        export_boolean_rows,
+        exporter,
     );
     let sliced = SliceArray::new(
         BoolArray::from_iter([false, true, true, false, false, true]).into_array(),
@@ -98,7 +117,11 @@ fn chunked_runs_use_registered_exporter() -> VortexResult<()> {
     )
     .into_array();
     let chunked = ChunkedArray::try_new(
-        [sliced, ConstantArray::new(false, 2).into_array()],
+        [
+            ConstantArray::new(false, 1).into_array(),
+            sliced,
+            ConstantArray::new(false, 2).into_array(),
+        ],
         DType::Bool(NonNullable),
     )?
     .into_array();
@@ -110,21 +133,28 @@ fn chunked_runs_use_registered_exporter() -> VortexResult<()> {
         Some(&Field::new("", data_type, false)),
         &mut session.create_execution_ctx(),
     )?;
-    assert_eq!(ends_i32(&exported)?, vec![1, 2, 3, 4, 6]);
+    assert_eq!(ends_i32(&exported)?, expected_ends);
+    assert_eq!(exported.offset(), 0);
     assert_eq!(
         flat(&exported, &DataType::Boolean)?.as_ref(),
-        &BooleanArray::from(vec![true, true, false, false, false, false]) as &dyn Array
+        &BooleanArray::from(vec![false, true, true, false, false, false, false]) as &dyn Array
     );
     Ok(())
 }
 
-#[test]
-fn masked_validity_uses_registered_exporter() -> VortexResult<()> {
+#[rstest::rstest]
+#[case::rows(export_boolean_rows, &[1, 2, 3, 4], 0)]
+#[case::sliced(export_sliced_boolean_runs, &[1, 4, 5, 8, 9], 2)]
+fn masked_validity_uses_registered_exporter(
+    #[case] exporter: ArrowEncodingExportFn,
+    #[case] expected_ends: &[i32],
+    #[case] expected_offset: usize,
+) -> VortexResult<()> {
     let session = VortexSession::empty();
     session.arrow().register_encoding_exporter(
         ArrowTypeKind::run_end_encoded(),
         Slice.id(),
-        export_boolean_rows,
+        exporter,
     );
     let mut ctx = session.create_execution_ctx();
     let validity = SliceArray::new(
@@ -143,7 +173,8 @@ fn masked_validity_uses_registered_exporter() -> VortexResult<()> {
         &Field::new("values", DataType::Int32, true),
     );
     let exported = masked.execute_arrow(Some(&Field::new("", data_type, true)), &mut ctx)?;
-    assert_eq!(ends_i32(&exported)?, vec![1, 2, 3, 4]);
+    assert_eq!(ends_i32(&exported)?, expected_ends);
+    assert_eq!(exported.offset(), expected_offset);
     assert_eq!(
         flat(&exported, &DataType::Int32)?.as_ref(),
         &Int32Array::from(vec![Some(7), Some(7), None, None]) as &dyn Array
