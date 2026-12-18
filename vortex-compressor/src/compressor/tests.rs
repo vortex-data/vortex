@@ -51,6 +51,7 @@ use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
 use vortex_array::builders::dict::dict_encode;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
@@ -1557,6 +1558,108 @@ impl ExtVTable for BytesExtension {
     ) -> VortexResult<&'a ScalarValue> {
         Ok(value)
     }
+}
+
+#[rstest]
+#[case::extension(true)]
+#[case::union(false)]
+fn nested_cast_under_nullable_struct(#[case] extension: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = compressor();
+    let make_array = |middle: i64, valid: [bool; 3]| -> VortexResult<ArrayRef> {
+        let width = if extension { 16 } else { 1 };
+        let values = PrimitiveArray::from_iter(
+            [1, middle, 3]
+                .into_iter()
+                .flat_map(|value| iter::repeat_n(value, width)),
+        )
+        .into_array()
+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
+        let field = if extension {
+            let storage = FixedSizeListArray::new(values, 16, Validity::NonNullable, 3);
+            let dtype = ExtDType::<BytesExtension>::try_new(7, Nullability::NonNullable)?;
+            ExtensionArray::new(dtype.erased(), storage.into_array()).into_array()
+        } else {
+            let variants =
+                UnionVariants::try_new(["a"].into(), vec![values.dtype().clone()], vec![5])?;
+            let ids = PrimitiveArray::from_iter([5u8; 3]).into_array();
+            UnionArray::try_new(ids, variants, vec![values])?.into_array()
+        };
+        let validity = Validity::from_iter(valid);
+        Ok(StructArray::try_new(["field"].into(), vec![field], 3, validity)?.into_array())
+    };
+
+    let visible = make_array(-1, [false, true, true])?;
+    let error = compressor
+        .compress(&visible, &mut ctx)
+        .expect_err("the negative value is visible");
+    assert!(
+        error.to_string().contains("values exceed target range"),
+        "{error}"
+    );
+
+    for valid in [[true, false, true], [false; 3]] {
+        let hidden = make_array(-1, valid)?;
+        let compressed = compressor.compress(&hidden, &mut ctx)?;
+        assert_eq!(compressed.dtype(), hidden.dtype());
+        assert_arrays_eq!(&compressed, &make_array(0, valid)?, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn union_cast_only_reads_selected_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let make_union = |values: ArrayRef| -> VortexResult<ArrayRef> {
+        let other = PrimitiveArray::from_iter([9u8; 3]).into_array();
+        let variants = UnionVariants::try_new(
+            ["a", "b"].into(),
+            vec![values.dtype().clone(), other.dtype().clone()],
+            vec![5, 7],
+        )?;
+        let ids = PrimitiveArray::from_option_iter([None, Some(7u8), Some(5)]).into_array();
+        Ok(UnionArray::try_new(ids, variants, vec![values, other])?.into_array())
+    };
+    let values = PrimitiveArray::from_iter([-1i64, -1, 3])
+        .into_array()
+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
+    let input = make_union(values)?;
+    let expected = make_union(PrimitiveArray::from_iter([0u64, 0, 3]).into_array())?;
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_eq!(compressed.dtype(), input.dtype());
+    assert_arrays_eq!(&compressed, &expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::list(false)]
+#[case::list_view(true)]
+fn union_cast_under_nullable_lists(#[case] view: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut make_lists = |values: ArrayRef| -> VortexResult<ArrayRef> {
+        let variants = UnionVariants::new(["a"].into(), vec![values.dtype().clone()])?;
+        let ids = PrimitiveArray::from_iter([0u8; 3]).into_array();
+        let elements = UnionArray::try_new(ids, variants, vec![values])?.into_array();
+        let validity = Validity::from_iter([false, true]);
+        if view {
+            // Both views reference element 1. Only the null view references element 0.
+            let offsets = PrimitiveArray::from_iter([0u32, 1]).into_array();
+            let sizes = PrimitiveArray::from_iter([2u32, 2]).into_array();
+            Ok(ListViewArray::try_new(elements, offsets, sizes, validity, &mut ctx)?.into_array())
+        } else {
+            let offsets = PrimitiveArray::from_iter([0u32, 1, 3]).into_array();
+            Ok(ListArray::try_new(elements, offsets, validity, &mut ctx)?.into_array())
+        }
+    };
+    let values = PrimitiveArray::from_iter([-1i64, 2, 3])
+        .into_array()
+        .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
+    let input = make_lists(values)?;
+    let expected = make_lists(PrimitiveArray::from_iter([0u64, 2, 3]).into_array())?;
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_eq!(compressed.dtype(), input.dtype());
+    assert_arrays_eq!(&compressed, &expected, &mut ctx);
+    Ok(())
 }
 
 /// Canonicalizing an extension array only canonicalizes its storage's top level, so the elements
