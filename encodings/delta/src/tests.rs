@@ -162,32 +162,34 @@ fn roundtrip_all_ptypes_orders_and_blocks(
     )]
     ptype: PType,
     #[values(1, 2)] order: u32,
-    #[values(1, 4)] strips_per_block: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    for (len, nullable) in [
-        (0, false),
-        (1, false),
-        (100, true),
-        (1023, false),
-        (1025, true),
-        (4097, false),
-    ] {
-        let source = make_sequence(ptype, len, nullable);
-        let delta = Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?;
-        assert_eq!(delta.len(), source.len());
-        assert_eq!(delta.order(), order);
-        assert_eq!(delta.strips_per_block(), strips_per_block);
-        assert!(!delta.bases().dtype().is_nullable());
-        assert!(!delta.deltas().dtype().is_nullable());
+    for strips_per_block in [1, 4] {
+        for (len, nullable) in [
+            (0, false),
+            (1, false),
+            (100, true),
+            (1023, false),
+            (1025, true),
+            (4097, false),
+        ] {
+            let source = make_sequence(ptype, len, nullable);
+            let delta =
+                Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?;
+            assert_eq!(delta.len(), source.len());
+            assert_eq!(delta.order(), order);
+            assert_eq!(delta.strips_per_block(), strips_per_block);
+            assert!(!delta.bases().dtype().is_nullable());
+            assert!(!delta.deltas().dtype().is_nullable());
 
-        let array = delta.into_array();
-        assert_arrays_eq!(array, source, &mut ctx);
+            let array = delta.into_array();
+            assert_arrays_eq!(array, source, &mut ctx);
 
-        // Serde roundtrip
-        let roundtripped = serde_roundtrip(&array, &SESSION)?;
-        assert!(roundtripped.is::<Delta>());
-        assert_arrays_eq!(roundtripped, source, &mut ctx);
+            // Serde roundtrip
+            let roundtripped = serde_roundtrip(&array, &SESSION)?;
+            assert!(roundtripped.is::<Delta>());
+            assert_arrays_eq!(roundtripped, source, &mut ctx);
+        }
     }
     Ok(())
 }
@@ -283,31 +285,32 @@ fn null_patterns(
 fn slicing_and_serde_with_offset(
     #[case] range: Range<usize>,
     #[values(1, 2)] order: u32,
-    #[values(1, 4)] strips_per_block: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let source = make_sequence(PType::I32, 5000, true);
-    let delta =
-        Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?.into_array();
+    for strips_per_block in [1, 4] {
+        let source = make_sequence(PType::I32, 5000, true);
+        let delta = Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?
+            .into_array();
 
-    let sliced = delta.slice(range.clone())?.optimize_ctx(&ctx)?;
-    if !range.is_empty() {
-        assert!(sliced.is::<Delta>());
-    }
-    let expected = source.as_array().slice(range.clone())?;
-    assert_arrays_eq!(sliced, expected, &mut ctx);
+        let sliced = delta.slice(range.clone())?.optimize_ctx(&ctx)?;
+        if !range.is_empty() {
+            assert!(sliced.is::<Delta>());
+        }
+        let expected = source.as_array().slice(range.clone())?;
+        assert_arrays_eq!(sliced, expected, &mut ctx);
 
-    let roundtripped = serde_roundtrip(&sliced, &SESSION)?;
-    if !range.is_empty() {
-        assert!(roundtripped.is::<Delta>());
-    }
-    assert_arrays_eq!(roundtripped, expected, &mut ctx);
+        let roundtripped = serde_roundtrip(&sliced, &SESSION)?;
+        if !range.is_empty() {
+            assert!(roundtripped.is::<Delta>());
+        }
+        assert_arrays_eq!(roundtripped, expected, &mut ctx);
 
-    // Nested slice
-    if sliced.len() > 20 {
-        let nested = sliced.slice(5..sliced.len() - 5)?.optimize_ctx(&ctx)?;
-        let nested_expected = expected.slice(5..expected.len() - 5)?;
-        assert_arrays_eq!(nested, nested_expected, &mut ctx);
+        // Nested slice
+        if sliced.len() > 20 {
+            let nested = sliced.slice(5..sliced.len() - 5)?.optimize_ctx(&ctx)?;
+            let nested_expected = expected.slice(5..expected.len() - 5)?;
+            assert_arrays_eq!(nested, nested_expected, &mut ctx);
+        }
     }
     Ok(())
 }
@@ -338,33 +341,34 @@ fn wrap_bitpacked(
 fn fused_bitpacked_child(
     #[values(PType::U8, PType::U16, PType::U32, PType::U64, PType::I32, PType::I64)] ptype: PType,
     #[values(1, 2)] order: u32,
-    #[values(1, 4)] strips_per_block: usize,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    // Use an aligned length for order-2 signed BitPacked (without ZigZag) because repeating the
-    // last value in a jagged tail produces a -1 second difference at the boundary.
-    let len = if order == 2 && ptype.is_signed_int() {
-        4096
-    } else {
-        4500
-    };
-    let source = make_nonneg_deltas(ptype, len, order);
-    let delta = Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?;
-    let bp_delta = wrap_bitpacked(&delta, &[2], &mut ctx)?;
-    assert!(PackedDeltas::try_new(bp_delta.deltas()).is_some());
-    assert!(
-        !PackedDeltas::try_new(bp_delta.deltas())
-            .unwrap()
-            .is_zigzag()
-    );
-
-    let array = bp_delta.into_array();
-    assert_arrays_eq!(array, source, &mut ctx);
-    for idx in [0, 1, 63, 1023, 1024, 2500, len - 1] {
-        assert_eq!(
-            array.execute_scalar(idx, &mut ctx)?,
-            source.as_array().execute_scalar(idx, &mut ctx)?
+    for strips_per_block in [1, 4] {
+        // Use an aligned length for order-2 signed BitPacked (without ZigZag) because repeating the
+        // last value in a jagged tail produces a -1 second difference at the boundary.
+        let len = if order == 2 && ptype.is_signed_int() {
+            4096
+        } else {
+            4500
+        };
+        let source = make_nonneg_deltas(ptype, len, order);
+        let delta = Delta::try_from_primitive_array(&source, order, strips_per_block, &mut ctx)?;
+        let bp_delta = wrap_bitpacked(&delta, &[2], &mut ctx)?;
+        assert!(PackedDeltas::try_new(bp_delta.deltas()).is_some());
+        assert!(
+            !PackedDeltas::try_new(bp_delta.deltas())
+                .unwrap()
+                .is_zigzag()
         );
+
+        let array = bp_delta.into_array();
+        assert_arrays_eq!(array, source, &mut ctx);
+        for idx in [0, 1, 63, 1023, 1024, 2500, len - 1] {
+            assert_eq!(
+                array.execute_scalar(idx, &mut ctx)?,
+                source.as_array().execute_scalar(idx, &mut ctx)?
+            );
+        }
     }
     Ok(())
 }
@@ -441,11 +445,13 @@ fn patched_bitpacked_child_full_and_scalar() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::global(&[2], false)]
-#[case::blocked(&[1, 3, 2, 4], true)]
+#[case::global(&[2], false, 1)]
+#[case::blocked(&[1, 3, 2, 4], true, 1)]
+#[case::second_order(&[1, 3, 2, 4], true, 2)]
 fn lazy_sliced_bitpacked_child_fuses(
     #[case] widths: &[u8],
     #[case] patched: bool,
+    #[case] order: u32,
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     // Keep patches on either side of the slice as well as in both retained strips.
@@ -456,23 +462,25 @@ fn lazy_sliced_bitpacked_child_fuses(
             i / 4
         }
     }));
-    let delta = Delta::try_from_primitive_array(&source, 1, 1, &mut ctx)?;
+    let delta = Delta::try_from_primitive_array(&source, order, 1, &mut ctx)?;
     let bp_delta = wrap_bitpacked(&delta, widths, &mut ctx)?;
     assert_eq!(
         bp_delta.deltas().as_::<BitPacked>().patches().is_some(),
         patched
     );
     assert_arrays_eq!(bp_delta, source, &mut ctx);
-    let lanes = lane_count(PType::U32);
+    let bases_per_block = lane_count(PType::U32) * order as usize;
     let lazy_deltas = SliceArray::new(bp_delta.deltas().clone(), 1024..3072).into_array();
     let sliced = Delta::try_new(
-        bp_delta.bases().slice(lanes..3 * lanes)?,
+        bp_delta
+            .bases()
+            .slice(bases_per_block..3 * bases_per_block)?,
         lazy_deltas,
         Validity::NonNullable,
         5,
         2000,
-        1,
-        u32::try_from(lanes)?,
+        order,
+        u32::try_from(lane_count(PType::U32))?,
         32,
     )?;
     assert!(PackedDeltas::try_new(sliced.deltas()).is_some());
@@ -484,6 +492,20 @@ fn lazy_sliced_bitpacked_child_fuses(
             source.as_array().execute_scalar(row, &mut ctx)?
         );
     }
+    Ok(())
+}
+
+#[test]
+fn block_size_limits() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let max = crate::MAX_STRIPS_PER_BLOCK;
+    let source = PrimitiveArray::from_iter([42u64]);
+    let largest = Delta::try_from_primitive_array(&source, 2, max, &mut ctx)?;
+    assert_arrays_eq!(largest, source, &mut ctx);
+    for strips in [0, max + 1, usize::MAX] {
+        assert!(Delta::try_from_primitive_array(&source, 1, strips, &mut ctx).is_err());
+    }
+    assert!(crate::DeltaData::try_new(0, 1, 16, u32::try_from((max + 1) * 64)?).is_err());
     Ok(())
 }
 
@@ -670,6 +692,14 @@ fn trailing_extra_child_is_ignored() -> VortexResult<()> {
     0,
     2,
     "multiple of 1024"
+)]
+#[case::oversized_empty_block(
+    DType::Primitive(PType::U64, Nullability::NonNullable),
+    0,
+    DeltaMetadata { deltas_len: 0, offset: 0, has_validity: false, order: 1, lanes: 16, strip_len: 65 * 64 },
+    0,
+    2,
+    "exceeds"
 )]
 #[case::offset_out_of_bounds(
     DType::Primitive(PType::U32, Nullability::NonNullable),

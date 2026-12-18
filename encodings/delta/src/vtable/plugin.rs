@@ -24,7 +24,6 @@ use vortex_session::VortexSession;
 use super::Delta;
 use super::DeltaMetadata;
 use crate::DeltaData;
-use crate::STRIP_SIZE;
 use crate::array::DeltaArrayExt;
 use crate::array::DeltaArraySlotsExt;
 use crate::array::DeltaSlots;
@@ -109,11 +108,6 @@ impl ArrayPlugin for Delta {
             !metadata.has_validity || dtype.is_nullable(),
             "DeltaArray validity child requires a nullable dtype, got {dtype}"
         );
-        vortex_ensure!(
-            metadata.order == 1 || metadata.order == 2,
-            "DeltaArray order must be 1 or 2, got {}",
-            metadata.order
-        );
         let expected_lanes = lane_count(PType::try_from(dtype)?);
         vortex_ensure_eq!(
             metadata.lanes as usize,
@@ -121,25 +115,9 @@ impl ArrayPlugin for Delta {
             "DeltaArray lanes ({}) must equal T::LANES ({expected_lanes}) for {dtype}",
             metadata.lanes
         );
-        vortex_ensure!(
-            metadata.strip_len > 0 && metadata.strip_len >= metadata.order,
-            "DeltaArray strip_len ({}) must be > 0 and >= order ({})",
-            metadata.strip_len,
-            metadata.order
-        );
-        let block_size = (metadata.lanes as usize)
-            .checked_mul(metadata.strip_len as usize)
-            .ok_or_else(|| vortex_err!("DeltaArray lanes * strip_len overflowed usize"))?;
-        vortex_ensure!(
-            block_size > 0 && block_size.is_multiple_of(STRIP_SIZE),
-            "DeltaArray block_size ({block_size}) must be a positive multiple of {STRIP_SIZE}"
-        );
-
         let offset = metadata.offset as usize;
-        vortex_ensure!(
-            offset < block_size,
-            "DeltaArray offset ({offset}) must be less than block_size ({block_size})"
-        );
+        let data = DeltaData::try_new(offset, metadata.order, metadata.lanes, metadata.strip_len)?;
+        let block_size = data.block_size();
 
         let deltas_len = usize::try_from(metadata.deltas_len)
             .map_err(|_| vortex_err!("deltas_len {} overflowed usize", metadata.deltas_len))?;
@@ -166,7 +144,6 @@ impl ArrayPlugin for Delta {
             .then(|| children.get(2, &Validity::DTYPE, len))
             .transpose()?;
 
-        let data = DeltaData::try_new(offset, metadata.order, metadata.lanes, metadata.strip_len)?;
         let slots = DeltaSlots {
             bases,
             deltas,
