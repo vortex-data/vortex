@@ -18,8 +18,10 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::Extension;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RepeatedArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::block::MAX_UNFUSED_LEN;
+use crate::builtins::ArrayBuiltins;
 use crate::kernel::ExecuteParentKernel;
 use crate::matcher::Matcher;
 use crate::optimizer::rules::ArrayParentReduceRule;
@@ -253,11 +255,11 @@ pub(crate) fn propagate_take_stats(
     })
 }
 
-/// Executes a dictionary whose codes are constant by expanding the one value they select, rather
-/// than materializing the codes and gathering through them.
+/// Executes a dictionary whose codes are constant.
 ///
-/// The executor offers the codes child to its parent's kernels before the values child, so this
-/// runs ahead of the values' take kernel, whatever their encoding.
+/// The executor visits codes before values, so the kernel can select one row before the values
+/// encoding handles the take. [`RepeatedArray`] keeps a nested row in array form instead of
+/// constructing a scalar for every element.
 #[derive(Debug)]
 pub(crate) struct DictConstantCodesKernel;
 
@@ -274,7 +276,24 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
         if child_idx != 0 || parent.is_empty() {
             return Ok(None);
         }
+
         let value = match array.scalar().as_primitive().as_::<usize>() {
+            Some(code) if parent.dtype().is_nested() => {
+                vortex_ensure!(
+                    code < parent.values().len(),
+                    "Dictionary code must be less than {}, got {code}",
+                    parent.values().len()
+                );
+
+                let row = parent
+                    .values()
+                    .slice(code..code + 1)?
+                    .cast(parent.dtype().clone())?;
+
+                return Ok(Some(
+                    RepeatedArray::try_new(row, parent.len())?.into_array(),
+                ));
+            }
             Some(code) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
                 // Invalid extension values must not prevent storage access or structural

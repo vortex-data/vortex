@@ -5,7 +5,10 @@
 //!
 //! These helpers are available to this crate's tests and to crates that enable `_test-harness`.
 
+use std::any::Any;
 use std::io::Write;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use goldenfile::Mint;
 use goldenfile::differs::binary_diff;
@@ -13,6 +16,8 @@ use itertools::Itertools;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_session::SessionExt;
+use vortex_session::SessionVar;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -40,6 +45,36 @@ pub use execution_paths::assert_execution_paths;
 pub mod fusion;
 #[cfg(not(codspeed))]
 pub mod trace;
+
+/// Counts fixed-size list scalar probes across workers that share a test session.
+///
+/// Call `session.get::<FixedSizeListProbes>()` before the operation under test. Sessions without
+/// a registered counter do not record probes.
+#[derive(Debug, Default)]
+pub struct FixedSizeListProbes(AtomicUsize);
+
+impl SessionVar for FixedSizeListProbes {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl FixedSizeListProbes {
+    pub(crate) fn record(ctx: &ExecutionCtx) {
+        if let Some(probes) = ctx.session().get_opt::<Self>() {
+            probes.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the number of probes since registration.
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// Check that a named metadata matches its previous versioning.
 ///

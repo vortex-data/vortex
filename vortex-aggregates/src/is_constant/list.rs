@@ -1,73 +1,85 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Detects constant lists and fixed-size lists.
+//!
+//! Packed lists of equal length are identical if shifting the elements by one list leaves
+//! every overlapping pair equal. List views with gaps or overlaps require separate comparisons.
+
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::RecursiveCanonical;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_error::VortexResult;
 
-use super::arrays_value_equal;
 use super::is_constant;
 
-/// Check if a list view array is constant by comparing each list's elements.
-///
-/// A list view array is constant if all lists have the same size and the same elements.
-/// Uses `compare(CompareOperator::Eq)` for element-wise value comparison with null-safe equality.
 pub(super) fn check_listview_constant(
-    l: &ListViewArray,
+    array: &ListViewArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
-    if l.len() <= 1 {
+    if array.len() <= 1 {
         return Ok(true);
     }
 
-    if !is_constant(l.sizes(), ctx)? {
-        // If sizes aren't all equal, can't be constant.
+    if !is_constant(array.sizes(), ctx)? {
         return Ok(false);
     }
 
-    let first_size = l.size_at(0, ctx);
-    if first_size == 0 {
+    let size = array.size_at(0, ctx);
+    if size == 0 || is_constant(array.offsets(), ctx)? {
         return Ok(true);
     }
 
-    if is_constant(l.offsets(), ctx)? {
-        // If all offsets are identical, every list references the same slice.
-        return Ok(true);
+    if array.is_zero_copy_to_list() {
+        let start = array.offset_at(0, ctx);
+        let end = start + array.len() * size;
+        return packed_lists_equal(&array.elements().slice(start..end)?, size, ctx);
     }
 
-    // Lists that differ usually differ in the first two.
-    let first_elements = l.list_elements_at(0, ctx)?;
-    if !arrays_value_equal(&first_elements, &l.list_elements_at(1, ctx)?, ctx)? {
-        return Ok(false);
-    }
+    let first = array.list_elements_at(0, ctx)?;
 
-    if l.is_zero_copy_to_list() {
-        // Packed lists of equal size are equal iff the elements repeat every `first_size` values.
-        let start = l.offset_at(0, ctx);
-        let end = start + l.len() * first_size;
-        // Canonicalize once so the two overlapping slices do not decode the same elements twice.
-        let elements = l
-            .elements()
-            .slice(start..end)?
-            .execute::<RecursiveCanonical>(ctx)?
-            .0
-            .into_array();
-        let current = elements.slice(first_size..elements.len())?;
-        let previous = elements.slice(0..elements.len() - first_size)?;
-        return arrays_value_equal(&previous, &current, ctx);
-    }
-
-    // Check each list individually, this can be expensive.
-    for i in 2..l.len() {
-        let current_elements = l.list_elements_at(i, ctx)?;
-        if !arrays_value_equal(&first_elements, &current_elements, ctx)? {
+    for i in 1..array.len() {
+        if !all_non_distinct(&first, &array.list_elements_at(i, ctx)?, ctx)? {
             return Ok(false);
         }
     }
 
     Ok(true)
+}
+
+/// Compares adjacent lists in a packed array of elements.
+///
+/// `elements` must contain only complete, consecutive lists of `size` elements each.
+pub(super) fn packed_lists_equal(
+    elements: &ArrayRef,
+    size: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    if elements.len() <= size {
+        return Ok(true);
+    }
+
+    // If the first two lists differ, the remaining elements can stay encoded.
+    let first = elements.slice(0..size)?;
+    let second = elements.slice(size..2 * size)?;
+    let equal = all_non_distinct(&first, &second, ctx)?;
+    if !equal || elements.len() == 2 * size {
+        return Ok(equal);
+    }
+
+    // Decode the shared range once, but leave its children lazy. Recursive decoding could run
+    // casts on fields that `all_non_distinct` skips because their parent struct is null.
+    let rest = elements
+        .slice(size..elements.len())?
+        .execute::<Canonical>(ctx)?
+        .into_array();
+    let previous = rest.slice(0..rest.len() - size)?;
+    let current = rest.slice(size..rest.len())?;
+
+    all_non_distinct(&previous, &current, ctx)
 }

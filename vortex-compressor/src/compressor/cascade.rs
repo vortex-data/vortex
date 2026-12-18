@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Core cascading compression flow.
+//! Chooses compression schemes for an array and its children.
+//!
+//! The compressor can reuse a single nested row before it decodes the full array. Otherwise,
+//! schemes compete on samples of the compacted array.
 
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
@@ -12,21 +16,19 @@ use vortex_array::CanonicalValidity;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Extension;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
-use vortex_array::arrays::listview::ListViewArraySlotsExt;
-use vortex_array::arrays::listview::list_from_list_view;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
@@ -99,7 +101,8 @@ impl Scheme for FixedSizeListDenseScheme {
             .array()
             .clone()
             .execute::<FixedSizeListArray>(exec_ctx)?;
-        compressor.compress_fsl_dense(&fsl_array, &compress_ctx, exec_ctx)
+        let rows = Definedness::new_true(fsl_array.len());
+        compressor.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx)
     }
 }
 
@@ -164,7 +167,8 @@ impl Selection {
 impl CascadingCompressor {
     /// Compresses an array using cascading adaptive compression.
     ///
-    /// First canonicalizes and compacts the array, then applies optimal compression schemes.
+    /// For a non-null nested constant, the compressor tries a dictionary with one compressed
+    /// row. It compresses the full array if the dictionary is disallowed or saves no space.
     ///
     /// # Errors
     ///
@@ -188,13 +192,60 @@ impl CascadingCompressor {
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
 
-        let canonical = array.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
-        let compact = canonical.compact(exec_ctx)?;
-        let compressed = self.compress_canonical(compact, compress_ctx, exec_ctx)?;
+        let candidate =
+            self.try_compress_nested_constant(array, before_nbytes, &compress_ctx, exec_ctx)?;
+        let compressed = match candidate {
+            Some(compressed) => compressed,
+            None => {
+                let canonical = array.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
+                let compact = canonical.compact(exec_ctx)?;
+                self.compress_canonical(compact, compress_ctx, exec_ctx)?
+            }
+        };
 
         trace::record_compress_outcome(&span, before_nbytes, compressed.nbytes());
 
         Ok(compressed)
+    }
+
+    /// Tries a null constant or a dictionary with one compressed row before canonicalizing
+    /// the full array. Both encodings need `vortex.constant` for the value or the codes.
+    fn try_compress_nested_constant(
+        &self,
+        array: &ArrayRef,
+        before_nbytes: u64,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !self.allow_constant
+            || compress_ctx.is_sample()
+            || array.len() <= 1
+            || !array.dtype().is_nested()
+        {
+            return Ok(None);
+        }
+
+        let null_column = || {
+            let null = Scalar::null(array.dtype().clone());
+            ConstantArray::new(null, array.len()).into_array()
+        };
+
+        if !self.allows_nested_dict() {
+            return Ok(array.all_invalid(exec_ctx)?.then(null_column));
+        }
+
+        let Some(row) = constant_row(array, exec_ctx)? else {
+            return Ok(None);
+        };
+
+        if row.is_invalid(0, exec_ctx)? {
+            return Ok(Some(null_column()));
+        }
+
+        let compressed = self.compress_with_ctx(&row, compress_ctx.fresh_root(), exec_ctx)?;
+        let repeated = DictArray::repeat(compressed, array.len())?.into_array();
+
+        Ok((repeated.nbytes() < before_nbytes).then_some(repeated))
     }
 
     /// Compresses a child array of a cascading scheme.
@@ -230,12 +281,16 @@ impl CascadingCompressor {
                 .into_array());
         }
 
-        let canonical = child.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
-        let compact = canonical.compact(exec_ctx)?;
-
         let child_ctx = parent_ctx
             .clone()
             .descend_with_scheme(parent_id, child_index);
+
+        if child.dtype().is_nested() {
+            return self.compress_with_ctx(child, child_ctx, exec_ctx);
+        }
+
+        let canonical = child.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
+        let compact = canonical.compact(exec_ctx)?;
         self.compress_canonical(compact, child_ctx, exec_ctx)
     }
 
@@ -260,25 +315,12 @@ impl CascadingCompressor {
             leaf @ Canonical::FixedSizeBinary(_) => Ok(self
                 .compress_leaf_validity(leaf, None, &compress_ctx, exec_ctx)?
                 .into_array()),
-            Canonical::Struct(struct_array) => {
-                let fields = struct_array
-                    .iter_unmasked_fields()
-                    .map(|field| self.compress_with_ctx(field, compress_ctx.fresh_root(), exec_ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                Ok(StructArray::try_new(
-                    struct_array.names().clone(),
-                    fields,
-                    struct_array.len(),
-                    self.resolve_validity_with_len(
-                        struct_array.validity()?,
-                        struct_array.len(),
-                        &compress_ctx,
-                        exec_ctx,
-                    )?,
-                )?
-                .into_array())
-            }
+            Canonical::Struct(array) => self.compress_struct(
+                &array,
+                &Definedness::new_true(array.len()),
+                compress_ctx,
+                exec_ctx,
+            ),
             Canonical::Union(union_array) => {
                 let type_ids = self.compress_with_ctx(
                     union_array.type_ids(),
@@ -295,16 +337,24 @@ impl CascadingCompressor {
                         .into_array(),
                 )
             }
-            Canonical::List(list_view_array) => {
-                if list_view_array.is_zero_copy_to_list() || list_view_array.elements().is_empty() {
-                    let list_array = list_from_list_view(list_view_array, exec_ctx)?;
-                    self.compress_list_array(list_array, compress_ctx, exec_ctx)
-                } else {
-                    self.compress_list_view_array(list_view_array, compress_ctx, exec_ctx)
-                }
+            Canonical::List(lists) => {
+                let rows = Definedness::new_true(lists.len());
+                self.compress_lists(lists, &rows, compress_ctx, exec_ctx)
             }
-            Canonical::Map(map_array) => self.compress_map_array(map_array, compress_ctx, exec_ctx),
+            Canonical::Map(map) => {
+                let rows = Definedness::new_true(map.len());
+                self.compress_map_array(map, &rows, compress_ctx, exec_ctx)
+            }
             Canonical::FixedSizeList(fsl_array) => {
+                let rows = Definedness::new_true(fsl_array.len());
+
+                // Whole-list schemes decode every element, including casts hidden by null lists.
+                if !fsl_array.validity()?.definitely_no_nulls()
+                    && !fsl_array.elements().is_canonical()
+                {
+                    return self.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx);
+                }
+
                 // Canonicalize the elements first, so that schemes see the list's real size and
                 // their output is accepted only if it beats it.
                 let elements = fsl_array
@@ -332,7 +382,7 @@ impl CascadingCompressor {
                     return Ok(compressed);
                 }
 
-                self.compress_fsl_dense(&fsl_array, &compress_ctx, exec_ctx)
+                self.compress_fsl_dense(&fsl_array, &rows, &compress_ctx, exec_ctx)
             }
             Canonical::Extension(ext_array) => {
                 // Extension schemes (such as temporal) compete on a sample against
@@ -456,13 +506,11 @@ impl CascadingCompressor {
             ));
         }
 
-        // Constant detection is built into the compressor: a constant leaf always short-circuits
-        // scheme selection. Samples are exempt because a constant sample does not imply that the
-        // full array is constant.
-        //
-        // Compare valid values directly so even nullable constants avoid distinct-value counting.
+        // A constant sample does not imply a constant column. Only flat values can use scalar
+        // compression, even when a dictionary did not save space for a nested value.
         if self.allow_constant
             && !compress_ctx.is_sample()
+            && !array.dtype().is_nested()
             && constant::is_constant_for_compression(&array, self.allow_masked, exec_ctx)?
         {
             let compressed = constant::compress_as_constant(
@@ -557,16 +605,23 @@ impl CascadingCompressor {
 }
 
 impl CascadingCompressor {
-    /// Compresses a `FixedSizeList` densely by compressing its elements from a fresh root context
-    /// (preserving sampling mode) and resolving its validity.
-    fn compress_fsl_dense(
+    /// Keeps all fixed-size list slots, including those hidden by a null list or ancestor.
+    pub(super) fn compress_fsl_dense(
         &self,
         fsl_array: &FixedSizeListArray,
+        rows: &Definedness,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(fsl_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let elements = fsl_array.elements();
+        let child_ctx = compress_ctx.fresh_root();
+        let compressed_elems = if elements.is_canonical() && !elements.dtype().is_nested() {
+            self.compress_with_ctx(elements, child_ctx, exec_ctx)?
+        } else {
+            let visible = rows.fixed_size_list_elements(fsl_array, exec_ctx)?;
+            self.compress_defined(elements, &visible, child_ctx, exec_ctx)?
+        };
+
         Ok(FixedSizeListArray::try_new(
             compressed_elems,
             fsl_array.list_size(),
