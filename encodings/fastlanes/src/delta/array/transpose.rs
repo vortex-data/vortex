@@ -113,19 +113,19 @@ fn prefer_avx2_untranspose<T: FastLanes>() -> bool {
 
     static GRANITE_RAPIDS: LazyLock<bool> = LazyLock::new(|| {
         let vendor = __cpuid(0);
-        is_granite_rapids([vendor.ebx, vendor.edx, vendor.ecx], __cpuid(1).eax)
+        let name = [vendor.ebx, vendor.edx, vendor.ecx].map(u32::to_le_bytes);
+        is_granite_rapids(name.as_flattened(), __cpuid(1).eax)
     });
 
     matches!(size_of::<T>(), 1 | 8) && *GRANITE_RAPIDS
 }
 
 #[cfg(target_arch = "x86_64")]
-fn is_granite_rapids(vendor: [u32; 3], signature: u32) -> bool {
-    let intel = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
+fn is_granite_rapids(vendor: &[u8], signature: u32) -> bool {
     // CPUID leaf 1 splits the model across bits 19:16 and 7:4 for family 6.
     let family = (signature >> 8) & 0xf;
     let model = ((signature >> 12) & 0xf0) | ((signature >> 4) & 0xf);
-    vendor == intel && family == 6 && model == 0xad
+    vendor == b"GenuineIntel" && family == 6 && model == 0xad
 }
 
 #[cfg(test)]
@@ -168,13 +168,11 @@ mod tests {
     fn granite_rapids_matches_vendor_family_and_model() {
         use super::is_granite_rapids;
 
-        let intel = [*b"Genu", *b"ineI", *b"ntel"].map(u32::from_le_bytes);
-        let amd = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
-        assert!(is_granite_rapids(intel, 0x000a_06d1));
-        assert!(is_granite_rapids(intel, 0x000a_06df));
-        assert!(!is_granite_rapids(amd, 0x000a_06d1));
-        assert!(!is_granite_rapids(intel, 0x000a_0fd1));
-        assert!(!is_granite_rapids(intel, 0x0008_06f8));
+        assert!(is_granite_rapids(b"GenuineIntel", 0x000a_06d1));
+        assert!(is_granite_rapids(b"GenuineIntel", 0x000a_06df));
+        assert!(!is_granite_rapids(b"AuthenticAMD", 0x000a_06d1));
+        assert!(!is_granite_rapids(b"GenuineIntel", 0x000a_0fd1));
+        assert!(!is_granite_rapids(b"GenuineIntel", 0x0008_06f8));
     }
 
     #[rstest]
