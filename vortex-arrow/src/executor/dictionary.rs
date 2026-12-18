@@ -24,6 +24,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -51,7 +52,9 @@ use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
 use crate::executor::primitive::canonical_primitive_to_arrow;
 
-/// Registers the Dict, Constant and Chunked dictionary exporters.
+mod run_end;
+
+/// Registers the Dict, Constant, Chunked and RunEnd dictionary exporters.
 pub(super) fn register_dictionary_exporters(session: &ArrowSession) {
     let kind = ArrowTypeKind::of(&DataType::Dictionary(
         Box::new(DataType::Int32),
@@ -60,6 +63,7 @@ pub(super) fn register_dictionary_exporters(session: &ArrowSession) {
     session.register_builtin_encoding_exporter(kind, Dict.id(), export_dictionary);
     session.register_builtin_encoding_exporter(kind, Constant.id(), export_dictionary);
     session.register_builtin_encoding_exporter(kind, Chunked.id(), export_dictionary);
+    session.register_builtin_encoding_exporter(kind, RunEnd.id(), run_end::export_run_end);
 }
 
 /// Export a dictionary, a constant, or a chunked array to a dictionary target by joining its
