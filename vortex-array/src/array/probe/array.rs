@@ -99,7 +99,10 @@ fn execute_is_valid_once(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     check_bounds(array, index)?;
-    is_valid_once(array, index, ctx)
+    if !array.dtype().is_nullable() {
+        return Ok(true);
+    }
+    array.dyn_array().probe_is_valid_once(array, index, ctx)
 }
 
 #[inline]

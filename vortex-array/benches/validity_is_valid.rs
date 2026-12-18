@@ -18,8 +18,18 @@ use std::sync::LazyLock;
 
 use divan::Bencher;
 use mimalloc::MiMalloc;
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Chunked;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability::Nullable;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::kernels::KernelSession;
+use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::mark_optimized;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
@@ -34,6 +44,7 @@ fn main() {
 }
 
 const SIZES: &[usize] = &[256, 1024];
+const CHUNKS: usize = 64;
 
 /// Build an array-backed validity (~10% nulls so it is `Validity::Array`).
 fn array_validity(len: usize) -> Validity {
@@ -80,4 +91,41 @@ fn execute_mask_then_value(bencher: Bencher, len: usize) {
             }
             count
         });
+}
+
+fn chunked_constants(chunks: usize) -> ArrayRef {
+    let dtype = DType::Primitive(PType::I32, Nullable);
+    let constants = (0..chunks).map(|i| {
+        let scalar = if i.is_multiple_of(2) {
+            Scalar::primitive(i as i32, Nullable)
+        } else {
+            Scalar::null(dtype.clone())
+        };
+        ConstantArray::new(scalar, 1).into_array()
+    });
+    ChunkedArray::try_new(constants.collect::<Vec<_>>(), dtype.clone())
+        .unwrap()
+        .into_array()
+}
+
+#[divan::bench]
+fn chunked_is_valid(bencher: Bencher) {
+    let array = chunked_constants(CHUNKS);
+    bencher
+        .with_inputs(|| SESSION.create_execution_ctx())
+        .bench_refs(|ctx| {
+            let mut count = 0usize;
+            for i in 0..CHUNKS {
+                count += array.is_valid(i, ctx).unwrap() as usize;
+            }
+            count
+        });
+}
+
+#[divan::bench]
+fn chunked_validity_mask(bencher: Bencher) {
+    let array = chunked_constants(CHUNKS);
+    bencher
+        .with_inputs(|| SESSION.create_execution_ctx())
+        .bench_refs(|ctx| array.as_::<Chunked>().validity_mask(ctx).unwrap());
 }
