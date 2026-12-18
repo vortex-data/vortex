@@ -172,11 +172,14 @@ where
     T: NativePType + FastLanes + BitPacking + WrappingAdd + WrappingSub + AsPrimitive<u64>,
 {
     let strip_len = array.strip_len();
-    let lane = within / strip_len;
-    let target_row = within % strip_len;
     let rows_per_strip = T::T;
     let strips_per_block = array.strips_per_block();
     let order = array.order();
+    let (lane, target_row) = if order == 1 && strips_per_block == 1 {
+        fastlanes::delta_lane_row::<T>(fastlanes::untranspose(within))
+    } else {
+        (within / strip_len, within % strip_len)
+    };
     let lanes = T::LANES;
 
     // Inspect deltas source before reading bases so unsupported encodings bail out cheaply.

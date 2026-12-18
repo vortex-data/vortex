@@ -43,6 +43,10 @@ pub fn delta_compress(
         "delta_compress expects an integer primitive array, got {original_ptype}"
     );
 
+    if order == 1 && strips_per_block == 1 {
+        return vortex_fastlanes::delta_compress(array, ctx);
+    }
+
     let block_size = strips_per_block
         .checked_mul(STRIP_SIZE)
         .ok_or_else(|| vortex_err!("delta_compress block_size overflowed usize"))?;

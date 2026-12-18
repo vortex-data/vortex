@@ -12,6 +12,8 @@ use num_traits::WrappingSub;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Slice;
@@ -32,6 +34,7 @@ use vortex_error::vortex_ensure;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedArrayExt;
 use vortex_fastlanes::BitWidthsView;
+use vortex_fastlanes::Delta as FastLanesDelta;
 use vortex_mask::Mask;
 use vortex_zigzag::ZigZag;
 use vortex_zigzag::ZigZagArraySlotsExt;
@@ -42,11 +45,37 @@ use crate::DeltaArrayExt;
 use crate::DeltaArraySlotsExt;
 use crate::STRIP_SIZE;
 
+/// Reuse FastLanes' native decode and block source when the children have its layout.
+/// Keep ZigZag on our fused path, including when wrapped in a lazy slice.
+fn fastlanes_view(
+    array: ArrayView<'_, Delta>,
+) -> VortexResult<Option<vortex_fastlanes::DeltaArray>> {
+    if array.order() != 1 || array.strips_per_block() != 1 {
+        return Ok(None);
+    }
+    if !array.deltas().is::<Primitive>()
+        && PackedDeltas::try_new(array.deltas()).is_none_or(|packed| packed.is_zigzag())
+    {
+        return Ok(None);
+    }
+    FastLanesDelta::try_new(
+        array.bases().clone(),
+        array.deltas().clone(),
+        array.validity()?,
+        array.offset(),
+        array.len(),
+    )
+    .map(Some)
+}
+
 /// Decompress a [`DeltaArray`] into a [`PrimitiveArray`].
 pub fn delta_decompress(
     array: &DeltaArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<PrimitiveArray> {
+    if let Some(fastlanes) = fastlanes_view(array.as_view())? {
+        return fastlanes.into_array().execute::<PrimitiveArray>(ctx);
+    }
     let bases = array.bases().clone().execute::<PrimitiveArray>(ctx)?;
     let start = array.offset();
     let end = start + array.len();
@@ -74,6 +103,9 @@ pub(crate) fn delta_source(
     array: ArrayView<'_, Delta>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+    if let Some(fastlanes) = fastlanes_view(array)? {
+        return FastLanesDelta::block_source(fastlanes.as_view(), ctx);
+    }
     if !array.deltas().is::<Primitive>() && PackedDeltas::try_new(array.deltas()).is_none() {
         return Ok(None);
     }
@@ -433,7 +465,12 @@ fn undelta_strip_8way<
         }
 
         for (k, lane_vals) in tile.iter().enumerate() {
-            let dst_start = (l_base + k) * strip_len + row_offset;
+            let lane = l_base + k;
+            let dst_start = if ORDER == 1 && strip_len == ROWS {
+                fastlanes::transpose(lane)
+            } else {
+                lane * strip_len + row_offset
+            };
             output[dst_start..dst_start + ROWS].copy_from_slice(lane_vals);
         }
 
