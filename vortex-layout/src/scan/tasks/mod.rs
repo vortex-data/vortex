@@ -22,7 +22,7 @@ use vortex_session::VortexSession;
 
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
-use crate::scan::filter::UnprofitableConjuncts;
+use crate::scan::filter::UselessConjuncts;
 use crate::scan::metrics::ScanRecorder;
 
 /// This future returns the projected rows of one split or `None`.
@@ -53,17 +53,11 @@ fn split_exec_inner<const TRACK_COUNTERS: bool>(
         ctx.reader
             .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
     let session = ctx.session.clone();
-    let projection = projection.map(move |array| array?.optimize_ctx(&session));
-    let unprofitable = ctx.unprofitable.clone();
     Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
         if filter_mask.await?.all_false() {
             return Ok(None);
         }
-        let array = match unprofitable {
-            Some(unprofitable) => unprofitable.project(projection).await?,
-            None => projection.await?,
-        };
-        Ok(Some(array))
+        projection.await?.optimize_ctx(&session).map(Some)
     }))
 }
 
@@ -140,11 +134,13 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
         while let Some(idx) = filter.next_conjunct(&remaining) {
             remaining.set(idx, false);
             // A unit with dynamic expressions is always evaluated.
-            let unprofitable = ctx
-                .unprofitable
+            let skippable = ctx
+                .useless_conjuncts
                 .as_deref()
                 .filter(|_| dynamic_versions[idx].is_none());
-            if unprofitable.is_some_and(|unprofitable| unprofitable.skip_split(idx)) {
+            if skippable.is_some_and(|useless| useless.skips(idx)) {
+                // It has kept every row. `FilterExpr` reorders units only once each has a sample.
+                filter.report_selectivity(idx, 1.0);
                 continue;
             }
             let conjunct = &filter.conjuncts()[idx];
@@ -165,16 +161,12 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
             }
 
             let input_true_count = mask.true_count();
-            let evaluation =
-                reader.filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?;
-            let conjunct_mask = match unprofitable {
-                Some(unprofitable) => {
-                    unprofitable
-                        .evaluate(idx, input_true_count, evaluation)
-                        .await?
-                }
-                None => evaluation.await?,
-            };
+            let conjunct_mask = reader
+                .filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?
+                .await?;
+            if let Some(useless) = skippable {
+                useless.report(idx, conjunct_mask.true_count() < input_true_count);
+            }
             filter.report_selectivity(
                 idx,
                 conditional_selectivity(input_true_count, conjunct_mask.true_count()),
@@ -237,8 +229,8 @@ fn conditional_selectivity(input_true_count: usize, output_true_count: usize) ->
 pub(crate) struct TaskContext {
     /// The shared filter expression.
     pub filter: Option<Arc<FilterExpr>>,
-    /// Set when the scan may skip unprofitable filter units.
-    pub(crate) unprofitable: Option<Arc<UnprofitableConjuncts>>,
+    /// Set when the scan may skip filter units that reject no rows.
+    pub(crate) useless_conjuncts: Option<Arc<UselessConjuncts>>,
     /// The layout reader.
     pub reader: LayoutReaderRef,
     /// The projection expression to apply to gather the scanned rows.

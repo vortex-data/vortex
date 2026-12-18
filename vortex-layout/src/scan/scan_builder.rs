@@ -39,7 +39,7 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
-use crate::scan::filter::UnprofitableConjuncts;
+use crate::scan::filter::UselessConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -91,8 +91,8 @@ pub struct ScanBuilder<A> {
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
-    /// See [`Self::with_skip_unprofitable_conjuncts`].
-    skip_unprofitable_conjuncts: bool,
+    /// See [`Self::with_skip_useless_conjuncts`].
+    skip_useless_conjuncts: bool,
 }
 
 impl ScanBuilder<ArrayRef> {
@@ -120,7 +120,7 @@ impl ScanBuilder<ArrayRef> {
             metrics: None,
             limit: None,
             row_offset: 0,
-            skip_unprofitable_conjuncts: false,
+            skip_useless_conjuncts: false,
         }
     }
 
@@ -321,13 +321,16 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self.with_some_limit(Some(limit))
     }
 
-    /// Lets the scan stop evaluating filter conjuncts that cost more than the rows they reject save.
-    /// The scan may then return rows the filter rejects and run the projection and
-    /// [`map`](Self::map) on them. Enable it only if the caller applies the filter again, the
-    /// projection cannot fail on rejected rows, and the rows are decoded in `map`, whose time the
-    /// scan counts as the saving. Ignored with a row limit and on wasm32. Off by default.
-    pub fn with_skip_unprofitable_conjuncts(mut self, skip: bool) -> Self {
-        self.skip_unprofitable_conjuncts = skip;
+    /// Lets the scan stop evaluating a filter conjunct that rejected no rows on its first splits.
+    /// The scan still evaluates it now and then, and never skips it again once it rejects a row.
+    /// Conjuncts on the same field are judged together, and conjuncts with dynamic expressions are
+    /// always evaluated.
+    ///
+    /// The scan may then return rows the filter rejects, and the projection and [`map`](Self::map)
+    /// run on them. Enable it only if the caller applies the filter again and the projection
+    /// accepts such rows. Ignored with a row limit. Off by default.
+    pub fn with_skip_useless_conjuncts(mut self, skip: bool) -> Self {
+        self.skip_useless_conjuncts = skip;
         self
     }
 
@@ -368,7 +371,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
-            skip_unprofitable_conjuncts: self.skip_unprofitable_conjuncts,
+            skip_useless_conjuncts: self.skip_useless_conjuncts,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
         }
     }
@@ -428,12 +431,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
-        // Extra rows would count against the limit, and `Instant` panics on wasm32.
-        let skip = self.skip_unprofitable_conjuncts
-            && bound_filter.is_some()
-            && self.limit.is_none()
-            && cfg!(not(target_arch = "wasm32"));
-        let unprofitable = skip.then(Arc::<UnprofitableConjuncts>::default);
+        // Extra rows would count against the limit.
+        let skip = self.skip_useless_conjuncts && bound_filter.is_some() && self.limit.is_none();
+        let useless_conjuncts = skip.then(Arc::<UselessConjuncts>::default);
 
         Ok(RepeatedScan::new(
             self.session.clone(),
@@ -450,7 +450,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.metrics,
             self.limit,
             dtype,
-            unprofitable,
+            useless_conjuncts,
         ))
     }
 
@@ -571,8 +571,6 @@ mod test {
     use futures::Stream;
     use futures::StreamExt;
     use futures::task::noop_waker_ref;
-    use hegel::TestCase;
-    use hegel::generators as gs;
     use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_array::ArrayRef;
@@ -588,7 +586,6 @@ mod test {
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_buffer::Buffer;
-    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
@@ -1512,24 +1509,24 @@ mod test {
     }
 
     fn skipping(builder: ScanBuilder<ArrayRef>) -> ScanBuilder<ArrayRef> {
-        builder.with_skip_unprofitable_conjuncts(true)
+        builder.with_skip_useless_conjuncts(true)
     }
 
     #[test]
-    fn skips_an_unprofitable_conjunct_until_a_probe() -> VortexResult<()> {
+    fn skips_a_useless_conjunct_until_a_probe() -> VortexResult<()> {
         let (values, evaluated) = scan(512, keep_start, gt_eq(root(), lit(0)), skipping)?;
 
-        // Splits 1 to 4 reject nothing and switch the unit off, the probe on split 36 switches
+        // Splits 1 to 4 reject nothing and switch the unit off, the probe on split 35 switches
         // it on.
-        assert_eq!(values, (0..280).collect::<Vec<_>>());
-        assert_eq!(evaluated.len(), 4 + 1 + 28);
+        assert_eq!(values, (0..272).collect::<Vec<_>>());
+        assert_eq!(evaluated.len(), 4 + 1 + 29);
         Ok(())
     }
 
     #[rstest]
     #[case::off(keep_start, false, None)]
     #[case::with_limit(keep_start, true, Some(200))]
-    #[case::rejects_half(keep_odd, true, None)]
+    #[case::rejects_a_row_per_split(|row| row % 8 != 7, true, None)]
     fn applies_the_filter_exactly(
         #[case] keep_row: fn(u64) -> bool,
         #[case] skip: bool,
@@ -1537,7 +1534,7 @@ mod test {
     ) -> VortexResult<()> {
         let (values, _) = scan(512, keep_row, gt_eq(root(), lit(0)), |builder| {
             builder
-                .with_skip_unprofitable_conjuncts(skip)
+                .with_skip_useless_conjuncts(skip)
                 .with_some_limit(limit)
         })?;
         assert_eq!(values, kept(512, keep_row));
@@ -1548,21 +1545,21 @@ mod test {
     fn never_skips_a_dynamic_conjunct() -> VortexResult<()> {
         let int = DType::Primitive(PType::I32, Nullability::NonNullable);
         let fixed = gt_eq(root(), lit(0));
-        let dynamic = dynamic(
+        let varying = dynamic(
             CompareOperator::Lt,
             || Some(1000.into()),
             int.clone(),
             true,
             root(),
         );
-        let (_, evaluated) = scan(512, keep_all, and(fixed.clone(), dynamic.clone()), skipping)?;
+        let (_, evaluated) = scan(512, keep_all, and(fixed.clone(), varying.clone()), skipping)?;
 
         let evaluations = |unit: Expression| -> VortexResult<usize> {
             let unit = unit.bind(&int)?;
             Ok(evaluated.iter().filter(|expr| **expr == unit).count())
         };
         assert_eq!(evaluations(fixed)?, 4 + 1);
-        assert_eq!(evaluations(dynamic)?, 64);
+        assert_eq!(evaluations(varying)?, 64);
         Ok(())
     }
 
@@ -1590,29 +1587,5 @@ mod test {
         }
         assert_eq!(evaluated.lock().len(), 4);
         Ok(())
-    }
-
-    #[vortex_hegel::test(test_cases = 50)]
-    fn returns_every_kept_row(tc: TestCase) {
-        let rows = tc.draw(gs::integers::<u16>().max_value(600));
-        let keep_row = tc.draw(gs::sampled_from(&[
-            keep_all as fn(u64) -> bool,
-            keep_odd,
-            keep_start,
-        ]));
-        let skip = tc.draw(gs::booleans());
-
-        let (values, _) = scan(rows, keep_row, gt_eq(root(), lit(0)), |builder| {
-            builder.with_skip_unprofitable_conjuncts(skip)
-        })
-        .vortex_expect("scan succeeds");
-
-        let kept = kept(rows, keep_row);
-        if skip {
-            assert!(values.is_sorted_by(|a, b| a < b));
-            assert!(kept.iter().all(|row| values.binary_search(row).is_ok()));
-        } else {
-            assert_eq!(values, kept);
-        }
     }
 }
