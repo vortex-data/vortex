@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::Metrics;
+
 /// Select the timing model independently of the backing store.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -47,6 +49,9 @@ pub struct Config {
     pub network: Network,
     /// Deterministic draw seed (default from profile or 20261027).
     pub seed: Option<u64>,
+    /// Receive final counters when the last store handle and response are released.
+    #[serde(skip)]
+    pub on_finish: Option<fn(&Metrics)>,
 }
 
 /// Equal-weight operation latency samples for a simple custom model.

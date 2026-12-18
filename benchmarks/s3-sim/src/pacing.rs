@@ -51,7 +51,7 @@ pub(crate) struct Schedule {
     first_chunk_bytes: u64,
     transfer: Duration,
     cap: Option<u32>,
-    pub load_band: Option<usize>,
+    pub load_band: Option<u64>,
 }
 
 fn transfer_time(bytes: u64, mib_s: u32) -> Duration {
@@ -245,7 +245,7 @@ impl Pacing {
         offset: u64,
         end: u64,
         length: u64,
-    ) {
+    ) -> bool {
         let mut deadline = schedule.deadline(end, length);
         if let Some(rate) = schedule.cap {
             // Empirical time-to-first-byte includes the first chunk. Count
@@ -259,9 +259,15 @@ impl Pacing {
         // Track service on this stream independently of the shared link.
         // Contention must not bank credit for a later uncapped burst.
         let nominal = deadline;
-        let now = Instant::now();
-        let floor = now.checked_sub(budget).unwrap_or(schedule.start);
-        if let Some((previous, reserved)) = schedule.cursor {
+        // Uncapped empirical samples describe absolute arrival times. If the
+        // reader stops polling, already arrived bytes stay available to it.
+        if let Some((previous, reserved)) = schedule.cursor
+            && (schedule.load_band.is_none()
+                || schedule.cap.is_some()
+                || self.link.is_some()
+                || !self.shards.is_empty())
+        {
+            let floor = Instant::now().checked_sub(budget).unwrap_or(schedule.start);
             let cost = nominal.duration_since(previous);
             deadline = deadline.max(reserved.max(floor) + cost);
         }
@@ -295,17 +301,26 @@ impl Pacing {
                 if let Some(shard) = &mut reservations[0] {
                     *shard.0 = deadline;
                 }
+                let waited = deadline > Instant::now();
                 wait_until(deadline).await;
-                deadline
+                (deadline, waited && deadline.elapsed() > budget)
             });
-            deadline = match frame.join_next().await {
-                Some(Ok(delivered)) => delivered,
+            let (delivered, late) = match frame.join_next().await {
+                Some(Ok(result)) => result,
                 Some(Err(err)) => std::panic::resume_unwind(err.into_panic()),
                 None => unreachable!("one frame was scheduled"),
             };
+            schedule.cursor = Some((nominal, delivered));
+            return late;
         }
         schedule.cursor = Some((nominal, deadline));
-        wait_until(deadline).await;
+        // A deadline already past on entry is consumer backpressure, not
+        // timer overshoot. Only count late wakeups from a scheduled wait.
+        if deadline <= Instant::now() {
+            return false;
+        }
+        sleep_until(deadline).await;
+        deadline.elapsed() > budget
     }
 }
 

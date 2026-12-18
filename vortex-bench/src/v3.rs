@@ -124,7 +124,7 @@ pub struct QueryMeasurementRecord {
     /// matches it by parsing literal digits out of `q07`-style v2 chart
     /// names.
     pub query_idx: u32,
-    /// Storage backend the run targeted (`nvme` or `s3`).
+    /// Storage backend the run targeted, including `nvme`, `s3` and `sim-s3`.
     pub storage: String,
     /// Query engine (`datafusion`, `duckdb`, `vortex`).
     pub engine: String,
