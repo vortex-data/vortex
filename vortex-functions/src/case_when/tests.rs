@@ -840,6 +840,52 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
 }
 
 #[rstest]
+#[case::with_else(true, [true, true, false])]
+#[case::without_else(false, [true, false, false])]
+fn null_checks_read_branch_validity_without_evaluating_fields(
+    #[case] has_else: bool,
+    #[case] expected: [bool; 3],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let division = || {
+        buffer![1i32, 2, 3]
+            .into_array()
+            .numeric(buffer![0i32, 0, 0].into_array(), NumericOperator::Div)
+    };
+    let mut children = vec![
+        BoolArray::from_iter([Some(true), Some(false), None]).into_array(),
+        StructArray::try_from_iter([("value", division()?)])?.into_array(),
+    ];
+    if has_else {
+        children.push(
+            StructArray::try_new(
+                ["value"].into(),
+                [division()?],
+                3,
+                Validity::from_iter([false, true, false]),
+            )?
+            .into_array(),
+        );
+    }
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else,
+        }),
+        children,
+    )?
+    .into_array();
+
+    let valid = case.is_not_null()?;
+    assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+    for (row, expected) in expected.into_iter().enumerate() {
+        assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+        assert_eq!(case.probe().execute_is_valid(row, &mut ctx)?, expected);
+    }
+    Ok(())
+}
+
+#[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]
 fn fallible_branch_over_dictionary_runs_only_on_selected_rows(

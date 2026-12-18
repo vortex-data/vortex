@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -261,6 +263,21 @@ impl ScalarFnVTable for Zip {
         }
 
         Ok(None)
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch it selects is valid. Reading the branches' validity
+        // leaves their values unevaluated.
+        let if_true = is_not_null_node(&node.child(0))?;
+        let if_false = is_not_null_node(&node.child(1))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[if_true, if_false, node.child(2)],
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -569,6 +586,35 @@ mod tests {
             .execute_scalar(2, &mut ctx)
             .expect_err("selected division by zero");
         assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn null_checks_read_branch_validity_without_evaluating_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = || {
+            buffer![1u32, 2, 3]
+                .into_array()
+                .numeric(buffer![0u32, 0, 0].into_array(), NumericOperator::Div)
+        };
+        let if_true = StructArray::try_from_iter([("value", division()?)])?.into_array();
+        let if_false = StructArray::try_new(
+            ["value"].into(),
+            [division()?],
+            3,
+            Validity::from_iter([false, true, false]),
+        )?
+        .into_array();
+        let mask = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+        let zipped = mask.zip(if_true, if_false)?;
+
+        let expected = [true, true, false];
+        let valid = zipped.is_not_null()?;
+        assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+        for (row, expected) in expected.into_iter().enumerate() {
+            assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+            assert_eq!(zipped.probe().execute_is_valid(row, &mut ctx)?, expected);
+        }
         Ok(())
     }
 
