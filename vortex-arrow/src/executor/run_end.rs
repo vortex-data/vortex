@@ -54,7 +54,7 @@ use crate::executor::execute_arrow_naive;
 pub(super) fn register_run_end_exporters(session: &ArrowSession) {
     let kind = ArrowTypeKind::run_end_encoded();
     for encoding in [RunEnd.id(), Constant.id(), Chunked.id(), Masked.id()] {
-        session.register_encoding_exporter(kind, encoding, export_runs);
+        session.register_builtin_encoding_exporter(kind, encoding, export_runs);
     }
 }
 
