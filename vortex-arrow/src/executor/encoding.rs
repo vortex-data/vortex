@@ -16,6 +16,7 @@ use vortex_session::SessionExt;
 
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::ArrowSession;
 use crate::ArrowTypeKind;
 use crate::session::ArrowSessionExt;
 
@@ -30,10 +31,10 @@ pub(super) fn export_by_encoding(
     if array.is_empty() {
         return Ok(ArrowExport::Unsupported(array));
     }
+    let kind = ArrowTypeKind::of(data_type);
     let Some(exporters) = ctx
-        .session()
-        .arrow()
-        .encoding_exporters(ArrowTypeKind::of(data_type))
+        .read_session_var::<ArrowSession, _>(|arrow| arrow.encoding_exporters(kind))
+        .unwrap_or_else(|| ctx.session().arrow().encoding_exporters(kind))
     else {
         return Ok(ArrowExport::Unsupported(array));
     };
@@ -225,6 +226,37 @@ mod tests {
 
         let session = session_with(&[false_if_len_3, wrong_len]);
         assert_eq!(true_count(&export(constant, &session)?), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_context_observes_exporter_and_session_registration() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let constant = ConstantArray::new(Scalar::from(true), 3).into_array();
+        let field = Field::new("b", DataType::Boolean, false);
+        assert_eq!(
+            true_count(&constant.clone().execute_arrow(Some(&field), &mut ctx)?),
+            3
+        );
+
+        session.arrow().register_encoding_exporter(
+            ArrowTypeKind::of(&DataType::Boolean),
+            Constant.id(),
+            false_if_len_3,
+        );
+        assert_eq!(
+            true_count(&constant.clone().execute_arrow(Some(&field), &mut ctx)?),
+            0
+        );
+        let mut clone = ctx.clone();
+        session.register(VortexSession::empty().arrow().clone());
+        for ctx in [&mut ctx, &mut clone] {
+            assert_eq!(
+                true_count(&constant.clone().execute_arrow(Some(&field), ctx)?),
+                3
+            );
+        }
         Ok(())
     }
 
