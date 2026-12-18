@@ -11,7 +11,9 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub use element_index::HeaviestColumn;
 pub use element_index::ListElementIndex;
+pub use element_index::ListElementIndexBuilder;
 pub use plugin::ListLayoutMetadata;
 use reader::ListReader;
 use vortex_array::dtype::DType;

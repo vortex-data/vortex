@@ -3,9 +3,13 @@
 
 //! A sparse mapping from the rows of a list column to the rows of its elements.
 
+mod builder;
+
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use builder::HeaviestColumn;
+pub use builder::ListElementIndexBuilder;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -22,7 +26,7 @@ use vortex_error::vortex_ensure_eq;
 /// The first entry is for list row zero and the last is for the list count, the row after the
 /// last list, so every run of lists lies between two entries. A column of no lists has the one
 /// entry that is both. Which lists lie between the first and the last entry is for the writer
-/// to choose.
+/// to choose: [`ListElementIndexBuilder`] spaces them by the chunks the elements are cut into.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListElementIndex {
     list_rows: Arc<[u64]>,

@@ -44,7 +44,9 @@ use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
+use crate::layouts::list::HeaviestColumn;
 use crate::layouts::list::ListElementIndex;
+use crate::layouts::list::ListElementIndexBuilder;
 use crate::layouts::list::ListLayout;
 use crate::layouts::repartition::exact_size;
 use crate::segments::SegmentSinkRef;
@@ -207,7 +209,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             elements_tx,
             offsets_tx,
             validity_tx,
-            IndexEntries::new(self.index_spacing),
+            ListElementIndexBuilder::new(self.index_spacing),
         );
 
         // Spawn a writer per child sub-stream, concurrently.
@@ -262,123 +264,6 @@ impl LayoutStrategy for ListLayoutStrategy {
     }
 }
 
-/// The entries of a [`ListElementIndex`], chosen as the offsets are written.
-///
-/// The rows of the heaviest column the elements are written as (see [`heaviest_column`]) are
-/// laid on a grid, and at every grid point two lists get an entry: the first whose rows of
-/// that column start at or after it, and the list before that one when it holds the point. So
-/// the elements the index gives for a run of lists lie in the grid cells that hold the run's
-/// rows of the column: they start less than one cell before them and end at most one cell
-/// after.
-///
-/// A cell is a power of two of rows: the one whose bytes come nearest the bytes a column is
-/// cut into chunks at. A column of values of one width is cut into chunks of that many rows, so
-/// its chunks start on grid points and the index names exactly the chunks that hold a run's
-/// elements, however many lists lie between the run and the column. Lighter columns are cut
-/// into more rows, a multiple of the cell.
-struct IndexEntries {
-    /// The bytes of the heaviest column in a grid cell. No grid is laid when zero.
-    spacing: u64,
-    list_rows: Vec<u64>,
-    element_rows: Vec<u64>,
-    /// The offset of list zero.
-    first: u64,
-    /// The last offset written: where the last list ends.
-    last: u64,
-}
-
-impl IndexEntries {
-    fn new(spacing: u64) -> Self {
-        Self {
-            spacing,
-            list_rows: Vec::new(),
-            element_rows: Vec::new(),
-            first: 0,
-            last: 0,
-        }
-    }
-
-    /// The rows of a grid cell for a column whose rows are `row_bytes` each.
-    fn cell(&self, row_bytes: f64) -> u64 {
-        if self.spacing == 0 || row_bytes <= 0.0 {
-            return 0;
-        }
-        let rows = (self.spacing as f64 / row_bytes).max(1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "saturating cast of a logarithm that is not negative"
-        )]
-        let exponent = (rows.log2().round() as u32).min(62);
-        1 << exponent
-    }
-
-    /// Records the entries among the lists from `first_list` on, which start at `offsets`.
-    /// `before` is the offset of the list before them. `position` gives the row of the grid's
-    /// column an offset stands at, and a cell of the grid is `cell` of those rows.
-    fn extend(
-        &mut self,
-        first_list: u64,
-        before: u64,
-        offsets: &[u64],
-        cell: u64,
-        position: impl Fn(u64) -> u64,
-    ) {
-        let Some(&last) = offsets.last() else {
-            return;
-        };
-        if first_list == 0 {
-            self.first = offsets[0];
-        }
-        self.last = last;
-        if cell == 0 {
-            return;
-        }
-        let last = position(last);
-        let mut from = 0;
-        // The first grid point past the list before.
-        let mut point = (position(before) / cell + 1).saturating_mul(cell);
-        while point <= last {
-            // The first list to start at or after the point.
-            let at = from + offsets[from..].partition_point(|&offset| position(offset) < point);
-            let (list, offset) = (first_list + at as u64, offsets[at]);
-            let start = position(offset);
-            if start > point && list > 0 {
-                let previous = if at == 0 { before } else { offsets[at - 1] };
-                self.push(list - 1, previous);
-            }
-            self.push(list, offset);
-            from = at;
-            point = (start / cell + 1).saturating_mul(cell);
-        }
-    }
-
-    fn push(&mut self, list: u64, element: u64) {
-        if self.list_rows.last() != Some(&list) {
-            self.list_rows.push(list);
-            self.element_rows.push(element);
-        }
-    }
-
-    /// The index of `list_count` lists: the entries on the grid between an entry for the first
-    /// offset and one for the last.
-    fn finish(self, list_count: u64) -> VortexResult<ListElementIndex> {
-        let mut list_rows = vec![0];
-        let mut element_rows = vec![self.first];
-        for (list, element) in self.list_rows.into_iter().zip(self.element_rows) {
-            if 0 < list && list < list_count {
-                list_rows.push(list);
-                element_rows.push(element);
-            }
-        }
-        if list_count > 0 {
-            list_rows.push(list_count);
-            element_rows.push(self.last);
-        }
-        ListElementIndex::try_new(list_rows, element_rows)
-    }
-}
-
 /// Transpose a list column into its `elements`, `offsets`, and (when present) `validity` child
 /// sub-streams, rebasing each chunk's local `offsets` to global `u64` positions so the single
 /// `offsets` child indexes into the concatenated `elements` child.
@@ -408,13 +293,10 @@ async fn transpose_list_column(
     elements_tx: Sender<ChildChunk>,
     offsets_tx: Sender<ChildChunk>,
     validity_tx: Option<Sender<ChildChunk>>,
-    mut entries: IndexEntries,
+    mut index: ListElementIndexBuilder,
 ) -> VortexResult<ListElementIndex> {
     let mut exec_ctx = session.create_execution_ctx();
     let mut element_base: u64 = 0;
-    // The rows of the grid's column written before this chunk.
-    let mut column_base: u64 = 0;
-    let mut list_rows: u64 = 0;
     let mut first = true;
     let mut chunks = futures::stream::iter([Ok(first_chunk)]).chain(stream);
     while let Some(chunk) = chunks.next().await {
@@ -432,23 +314,10 @@ async fn transpose_list_column(
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
         // Every chunk after the first drops its first offset, which the chunk before it holds.
-        let first_list = if first { 0 } else { list_rows + 1 };
         let column = heaviest_column(&elements, &mut exec_ctx)?;
-        let cell = match column.rows {
-            0 => 0,
-            rows => entries.cell(column.bytes as f64 / rows as f64),
-        };
-        entries.extend(
-            first_list,
-            element_base,
-            offsets.as_slice::<u64>(),
-            cell,
-            |offset| column_base + column.start(offset - element_base),
-        );
-        column_base += column.rows;
+        index.append(offsets.as_slice::<u64>(), &column)?;
         let offsets = offsets.into_array();
         element_base += n_elements;
-        list_rows += row_count as u64;
         first = false;
 
         if elements_tx
@@ -486,39 +355,7 @@ async fn transpose_list_column(
             }
         }
     }
-    entries.finish(list_rows)
-}
-
-/// The heaviest column some elements are written as.
-struct Heaviest {
-    /// Its uncompressed bytes.
-    bytes: u64,
-    /// Its rows.
-    rows: u64,
-    /// The rows of the column before each of the elements, and after the last of them. `None`
-    /// when the column has a row for each element.
-    starts: Option<Vec<u64>>,
-}
-
-impl Heaviest {
-    /// A column of `bytes` with a row for each of `rows` elements.
-    fn own(bytes: u64, rows: u64) -> Self {
-        Self {
-            bytes,
-            rows,
-            starts: None,
-        }
-    }
-
-    /// The rows of the column before the element `element`.
-    fn start(&self, element: u64) -> u64 {
-        match &self.starts {
-            Some(starts) => {
-                starts[usize::try_from(element).vortex_expect("an element of a chunk fits usize")]
-            }
-            None => element,
-        }
-    }
+    index.finish()
 }
 
 /// The heaviest column `elements` is written as, by uncompressed bytes: the elements
@@ -530,15 +367,15 @@ impl Heaviest {
 /// So the entries of a list are laid on the rows of the column beneath it that is cut most often:
 /// not on a struct, whose bytes no chunk holds together, and not on the lists of a nested
 /// list, whose elements are what is cut.
-fn heaviest_column(elements: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Heaviest> {
+fn heaviest_column(elements: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<HeaviestColumn> {
     let rows = elements.len() as u64;
     match elements.dtype() {
         DType::Struct(..) => {
             let fields = elements.clone().execute::<StructArray>(ctx)?;
-            let mut heaviest = Heaviest::own(0, rows);
+            let mut heaviest = HeaviestColumn::new(0, rows);
             for field in fields.iter_unmasked_fields() {
                 let column = heaviest_column(field, ctx)?;
-                if column.bytes > heaviest.bytes {
+                if column.bytes() > heaviest.bytes() {
                     heaviest = column;
                 }
             }
@@ -548,25 +385,17 @@ fn heaviest_column(elements: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<
             let ListDataParts {
                 elements, offsets, ..
             } = canonicalize_to_list(elements.clone(), ctx)?.into_data_parts();
-            let own = Heaviest::own(exact_size(&offsets, ctx)?, rows);
+            let own = HeaviestColumn::new(exact_size(&offsets, ctx)?, rows);
             let column = heaviest_column(&elements, ctx)?;
-            if column.bytes <= own.bytes {
+            if column.bytes() <= own.bytes() {
                 return Ok(own);
             }
             let offsets = offsets
                 .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
                 .execute::<PrimitiveArray>(ctx)?;
-            let starts = offsets
-                .as_slice::<u64>()
-                .iter()
-                .map(|&offset| column.start(offset))
-                .collect();
-            Ok(Heaviest {
-                starts: Some(starts),
-                ..column
-            })
+            Ok(column.beneath(offsets.as_slice::<u64>()))
         }
-        _ => Ok(Heaviest::own(exact_size(elements, ctx)?, rows)),
+        _ => Ok(HeaviestColumn::new(exact_size(elements, ctx)?, rows)),
     }
 }
 
@@ -629,9 +458,6 @@ mod tests {
     use std::sync::LazyLock;
 
     use futures::stream;
-    use hegel::Generator;
-    use hegel::TestCase;
-    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_aggregates::max::Max;
     use vortex_aggregates::min::Min;
@@ -669,120 +495,6 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
     use crate::test::new_session;
     use crate::test::read_zone_stats;
-
-    /// However the lists are sized and cut into chunks, and however many rows of the grid's
-    /// column an element holds, every entry names a list and the offset it starts at, the first
-    /// and the last entry are for the first and the last offset, and the
-    /// elements the index gives for any run of lists hold the run's elements and lie in the
-    /// grid cells that hold their rows of the column: but for the cell that starts where the
-    /// run ends, which is read when an empty list starts there before the run's end.
-    #[vortex_hegel::test(test_cases = 200)]
-    fn entries_bound_the_elements_of_any_lists(tc: TestCase) {
-        let short = gs::integers::<u64>().max_value(6);
-        let long = gs::integers::<u64>().min_value(20).max_value(200);
-        let lengths = tc.draw(gs::vecs(gs::one_of(vec![short.boxed(), long.boxed()])).max_size(64));
-        let base = tc.draw(gs::integers::<u64>().max_value(40));
-        let cell = 1u64 << tc.draw(gs::integers::<u32>().max_value(6));
-        let mut offsets = vec![base];
-        for length in &lengths {
-            offsets.push(offsets[offsets.len() - 1] + length);
-        }
-        let element_rows = offsets[lengths.len()];
-        // The rows of the column before each element: one an element, or as many as the
-        // lists the elements are hold.
-        let nested = tc.draw(gs::booleans());
-        let mut starts = vec![0u64];
-        for _ in 0..element_rows {
-            let rows = if nested {
-                tc.draw(gs::integers::<u64>().max_value(9))
-            } else {
-                1
-            };
-            starts.push(starts[starts.len() - 1] + rows);
-        }
-        let position = |offset: u64| starts[usize::try_from(offset).unwrap()];
-
-        // The writer sees the offsets a chunk at a time: the first chunk whole, and every later
-        // one without its first offset. A chunk of a lighter column has a grid of larger cells,
-        // whose points are points of the smallest cell's grid too.
-        let mut entries = IndexEntries::new(1);
-        let mut list = 0;
-        while list < lengths.len() || list == 0 {
-            let chunk = tc.draw(
-                gs::integers::<usize>()
-                    .min_value(usize::from(list < lengths.len()))
-                    .max_value(lengths.len() - list),
-            );
-            let cell = cell << tc.draw(gs::integers::<u32>().max_value(2));
-            if list == 0 {
-                entries.extend(0, 0, &offsets[..=chunk], cell, position);
-            } else {
-                let after = &offsets[list + 1..=list + chunk];
-                entries.extend(list as u64 + 1, offsets[list], after, cell, position);
-            }
-            list += chunk;
-            if lengths.is_empty() {
-                break;
-            }
-        }
-        let index = entries.finish(lengths.len() as u64).unwrap();
-        assert_eq!(index.list_rows().first(), Some(&0));
-        assert_eq!(index.list_rows().last(), Some(&(lengths.len() as u64)));
-        assert_eq!(index.element_rows().first(), Some(&base));
-        assert_eq!(index.element_rows().last(), Some(&element_rows));
-        // The largest cell a chunk was given.
-        let widest = cell << 2;
-
-        for (&list, &element) in index.list_rows().iter().zip(index.element_rows()) {
-            assert_eq!(
-                element,
-                offsets[usize::try_from(list).unwrap()],
-                "{index:?}"
-            );
-        }
-        for start in 0..lengths.len() {
-            for end in start + 1..=lengths.len() {
-                let range = index.element_range(start as u64..end as u64);
-                let (first, last) = (offsets[start], offsets[end]);
-                assert!(
-                    range.start <= first
-                        && position(range.start) >= position(first) / widest * widest,
-                    "{start}..{end} @ {cell}: {range:?} {index:?}"
-                );
-                assert!(
-                    last <= range.end
-                        && position(range.end) <= (position(last) / widest + 1) * widest,
-                    "{start}..{end} @ {cell}: {range:?} {index:?}"
-                );
-            }
-        }
-    }
-
-    /// Lists of one length whose elements are of one width: the index names exactly the grid
-    /// cells, which are the chunks the elements are cut into, that hold a run's elements.
-    #[test]
-    fn entries_of_even_lists_name_whole_cells() {
-        let (length, cell, lists) = (3u64, 16u64, 100u64);
-        let offsets: Vec<u64> = (0..=lists).map(|list| list * length).collect();
-        let mut entries = IndexEntries::new(1);
-        entries.extend(0, 0, &offsets[..=40], cell, |offset| offset);
-        entries.extend(41, offsets[40], &offsets[41..], cell, |offset| offset);
-        let index = entries.finish(lists).unwrap();
-        for start in 0..lists {
-            for end in start + 1..=lists {
-                let range = index.element_range(start..end);
-                let (first, last) = (start * length, end * length);
-                assert!(
-                    first / cell * cell <= range.start && range.start <= first,
-                    "{start}..{end}: {range:?}"
-                );
-                assert!(
-                    last <= range.end && range.end <= last.div_ceil(cell) * cell,
-                    "{start}..{end}: {range:?}"
-                );
-            }
-        }
-    }
 
     fn layout_test_session() -> VortexSession {
         VortexSession::empty()
