@@ -21,11 +21,14 @@ impl FillNullReduce for Chunked {
     ) -> VortexResult<Option<ArrayRef>> {
         let chunks = array.iter_chunks().map(|c| c.fill_null(fill_value.clone()));
         chunks.process_results(|chunks| {
-            // SAFETY: filling nulls gives every chunk the fill value's dtype.
+            // SAFETY: filling nulls gives every chunk the chunked dtype with the nullability of
+            // the fill value.
             Some(unsafe {
                 ChunkedArray::new_unchecked_sized(
                     chunks,
-                    fill_value.dtype().clone(),
+                    array
+                        .dtype()
+                        .with_nullability(fill_value.dtype().nullability()),
                     array.nchunks(),
                 )
                 .into_array()

@@ -355,19 +355,30 @@ fn fill_null_canonical(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::FillNull;
+    use crate::ArrayRef;
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ChunkedArray;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+    use crate::scalar::Scalar;
+    use crate::validity::Validity;
 
     /// The expression optimizer simplifies `fill_null(x, fill)` to `x` when `x` is non-nullable,
     /// so execution must not evaluate a fill that would fail, or an unoptimized scan errors where
@@ -383,6 +394,59 @@ mod tests {
         let result = FillNull::try_new(input, fill)?.into_array();
 
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+        Ok(())
+    }
+
+    fn nullable_field_struct(nullability: Nullability) -> DType {
+        DType::struct_([("a", DType::Primitive(PType::I32, Nullable))], nullability)
+    }
+
+    fn nullable_field_input(validity: Validity) -> ArrayRef {
+        StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            [PrimitiveArray::from_option_iter([Some(7i32), None]).into_array()],
+            2,
+            validity,
+        )
+        .vortex_expect("valid struct")
+        .into_array()
+    }
+
+    /// fill_null returns the input dtype with the nullability of the fill, even when the fill's
+    /// fields have other nullabilities than the input's fields.
+    #[rstest]
+    #[case::null_constant(ConstantArray::new(Scalar::null(nullable_field_struct(Nullable)), 2).into_array())]
+    #[case::valid_constant(ConstantArray::new(
+        Scalar::struct_(nullable_field_struct(Nullable), [Scalar::from(Some(7i32))]),
+        2,
+    ).into_array())]
+    #[case::all_valid(nullable_field_input(Validity::AllValid))]
+    #[case::all_null(nullable_field_input(Validity::AllInvalid))]
+    #[case::chunked(ChunkedArray::try_new(
+        vec![
+            nullable_field_input(Validity::AllValid),
+            nullable_field_input(Validity::AllInvalid),
+        ],
+        nullable_field_struct(Nullable),
+    ).vortex_expect("valid chunked").into_array())]
+    fn fill_with_other_field_nullability_keeps_input_fields(
+        #[case] input: ArrayRef,
+        #[values(NonNullable, Nullable)] fill_nullability: Nullability,
+    ) -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let fill = Scalar::struct_(
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, NonNullable))],
+                fill_nullability,
+            ),
+            [Scalar::from(1i32)],
+        );
+        let expected_dtype = nullable_field_struct(fill_nullability);
+
+        let result = input.fill_null(fill)?;
+        assert_eq!(result.dtype(), &expected_dtype);
+        let result = result.execute::<Canonical>(&mut ctx)?.into_array();
+        assert_eq!(result.dtype(), &expected_dtype);
         Ok(())
     }
 
