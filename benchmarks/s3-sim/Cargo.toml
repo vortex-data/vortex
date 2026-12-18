@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+[package]
+name = "s3-sim"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Local S3 simulator for object store benchmarks"
+license = "Apache-2.0"
+repository = "https://github.com/vortex-data/vortex"
+readme = "README.md"
+publish = false
+
+# The same manifest must work when copied out of the parent workspace.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+expect_used = "deny"
+unwrap_used = "deny"
+
+[dependencies]
+anyhow = "1"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

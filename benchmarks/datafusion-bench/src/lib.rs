@@ -16,13 +16,13 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionConfig;
 use datafusion::prelude::SessionContext;
 use datafusion_common::GetExt;
-use object_store::ObjectStore;
-use object_store::aws::AmazonS3Builder;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::local::LocalFileSystem;
 use url::Url;
 use vortex_bench::Format;
 use vortex_bench::SESSION;
+use vortex_bench::utils::s3::StoreFactory;
+use vortex_bench::utils::s3::s3_clients;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexFormatFactory;
 use vortex_datafusion::VortexTableOptions;
@@ -69,43 +69,28 @@ pub fn get_session_context() -> SessionContext {
     SessionContext::new_with_state(session_state_builder.build())
 }
 
-pub fn make_object_store(
-    session: &SessionContext,
-    source: &Url,
-) -> anyhow::Result<Arc<dyn ObjectStore>> {
+pub async fn object_store_factory(source: &Url) -> anyhow::Result<(Url, StoreFactory)> {
     match source.scheme() {
-        "s3" => {
-            let bucket_name = &source[url::Position::BeforeHost..url::Position::AfterHost];
-            let s3 = Arc::new(
-                AmazonS3Builder::from_env()
-                    .with_bucket_name(bucket_name)
-                    .build()?,
-            );
-            session.register_object_store(
-                &Url::parse(&format!("s3://{bucket_name}/"))?,
-                Arc::<object_store::aws::AmazonS3>::clone(&s3),
-            );
-            Ok(s3)
-        }
+        "s3" | "sim-s3" => Ok((source.clone(), s3_clients(source).await?)),
         "gs" => {
             let bucket_name = &source[url::Position::BeforeHost..url::Position::AfterHost];
-            let gcs = Arc::new(
-                GoogleCloudStorageBuilder::from_env()
-                    .with_bucket_name(bucket_name)
-                    .build()?,
-            );
-            session.register_object_store(
-                &Url::parse(&format!("gs://{bucket_name}/"))?,
-                Arc::<object_store::gcp::GoogleCloudStorage>::clone(&gcs),
-            );
-            Ok(gcs)
+            let url = Url::parse(&format!("gs://{bucket_name}/"))?;
+            let bucket = bucket_name.to_owned();
+            Ok((
+                url,
+                Box::new(move || {
+                    Ok(Arc::new(
+                        GoogleCloudStorageBuilder::from_env()
+                            .with_bucket_name(&bucket)
+                            .build()?,
+                    ))
+                }),
+            ))
         }
-        _ => {
-            let fs = Arc::new(LocalFileSystem::default());
-            session
-                .register_object_store(&Url::parse("file:/")?, Arc::<LocalFileSystem>::clone(&fs));
-            Ok(fs)
-        }
+        _ => Ok((
+            Url::parse("file:/")?,
+            Box::new(|| Ok(Arc::new(LocalFileSystem::default()))),
+        )),
     }
 }
 
