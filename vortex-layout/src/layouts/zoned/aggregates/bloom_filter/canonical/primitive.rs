@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::Simd;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::ToBytes;
 use vortex_array::match_each_float_ptype;
 use vortex_array::match_each_integer_ptype;
+#[cfg(target_arch = "x86_64")]
+use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -65,7 +69,24 @@ fn insert_primitive_slice<T>(
 where
     T: ToBytes,
 {
-    match array.validity()?.execute_mask(slice.len(), ctx)? {
+    let mask = array.validity()?.execute_mask(slice.len(), ctx)?;
+
+    // Each block has eight u32 lanes. Dispatch once for the batch so the compiler can
+    // vectorize mask construction and the block update even for short runs of valid rows.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = simd_level().as_avx2() {
+        avx2.vectorize(|| insert_valid(partial, slice, &mask));
+        return Ok(());
+    }
+
+    insert_valid(partial, slice, &mask);
+    Ok(())
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn insert_valid<T: ToBytes>(partial: &mut BloomPartial, slice: &[T], mask: &Mask) {
+    match mask {
         Mask::AllTrue(_) => {
             for value in slice {
                 partial.insert(value.to_le_bytes());
@@ -79,9 +100,7 @@ where
                 }
             }
         }
-    };
-
-    Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +123,27 @@ mod tests {
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
     use crate::layouts::zoned::aggregates::bloom_filter::test_utils::build_filter;
     use crate::layouts::zoned::aggregates::bloom_filter::test_utils::setup;
+
+    #[test]
+    fn batch_insertion_matches_individual_inserts() -> VortexResult<()> {
+        let values: Buffer<i64> = (-2048..2048).collect();
+        let valid = |i: usize| i % 5 != 2;
+        let mut expected = BloomPartial::from(&BloomOptions::default());
+        for (i, value) in values.iter().enumerate() {
+            if valid(i) {
+                expected.insert(value.to_le_bytes());
+            }
+        }
+        let validity = Validity::from_iter((0..values.len()).map(valid));
+        let array = PrimitiveArray::new(values, validity).into_array();
+        let actual = build_filter(
+            array,
+            DType::Primitive(PType::I64, Nullability::Nullable),
+            setup()?,
+        )?;
+        assert!(actual == expected);
+        Ok(())
+    }
 
     #[rstest]
     #[case(&[10i8, 20, 30], 99i8)]
