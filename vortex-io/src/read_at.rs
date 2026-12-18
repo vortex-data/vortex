@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -91,9 +92,8 @@ pub enum CoalescedReadResult {
 /// A stream of positional read results, yielded as each request completes.
 pub type ReadAtStream = BoxStream<'static, (ReadAtRequest, VortexResult<BufferHandle>)>;
 
-/// A stream of coalesced read results, yielded as each physical request completes.
-pub type CoalescedReadAtStream =
-    BoxStream<'static, (ReadAtRequest, VortexResult<CoalescedReadResult>)>;
+/// Coalesced read results paired with their zero-based index in the submitted batch.
+pub type CoalescedReadAtStream = BoxStream<'static, (usize, VortexResult<CoalescedReadResult>)>;
 
 impl CoalesceConfig {
     /// Creates a new coalesce configuration.
@@ -179,11 +179,24 @@ pub trait VortexReadAt: Send + Sync + 'static {
 
     /// Request multiple physical reads that may each scatter into target sub-ranges.
     ///
+    /// Yield each request's index exactly once, as the read completes. Requests with the same
+    /// physical range can have different targets.
+    ///
     /// Defaults to [`VortexReadAt::read_ranges`], returning [`CoalescedReadResult::Single`].
     fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
         let flat: Arc<[ReadAtRequest]> = requests.iter().map(|r| r.request).collect();
-        self.read_ranges(flat)
-            .map(|(req, result)| (req, result.map(CoalescedReadResult::Single)))
+        // Equal physical requests are interchangeable here because each buffer covers the
+        // entire range. Claim a distinct index for each completion, even for duplicate ranges.
+        let mut pending = (0..flat.len()).collect::<Vec<_>>();
+        self.read_ranges(Arc::clone(&flat))
+            .filter_map(move |(request, result)| {
+                let Some(pos) = pending.iter().position(|&i| flat[i] == request) else {
+                    tracing::warn!(?request, "reader returned an unknown range");
+                    return future::ready(None);
+                };
+                let index = pending.swap_remove(pos);
+                future::ready(Some((index, result.map(CoalescedReadResult::Single))))
+            })
             .boxed()
     }
 }
@@ -452,12 +465,13 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         let total_size = self.metrics.total_size.clone();
         let start = Instant::now();
         self.read
-            .read_coalesced(requests)
-            .map(move |(request, result)| {
-                durations.update(start.elapsed());
-                sizes.update(request.length as f64);
-                total_size.add(request.length as u64);
-                (request, result)
+            .read_coalesced(Arc::clone(&requests))
+            .inspect(move |(index, _)| {
+                if let Some(coalesced) = requests.get(*index) {
+                    durations.update(start.elapsed());
+                    sizes.update(coalesced.request.length as f64);
+                    total_size.add(coalesced.request.length as u64);
+                }
             })
             .boxed()
     }
@@ -477,7 +491,7 @@ mod tests {
 
     impl VortexReadAt for DelayedReadAt {
         fn concurrency(&self) -> usize {
-            2
+            3
         }
 
         fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
@@ -593,6 +607,24 @@ mod tests {
         assert_eq!(first_request.offset, 1);
         assert_eq!(first_result?.to_host().await.as_ref(), &[1]);
         assert_eq!(results.count().await, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_coalesced_fallback_indexes_duplicate_ranges() -> VortexResult<()> {
+        let requests = [0, 1, 1].map(|offset| {
+            CoalescedReadAtRequest::single(ReadAtRequest::new(offset, 1, Alignment::none()))
+        });
+        let mut results = DelayedReadAt.read_coalesced(Arc::from(requests));
+        let mut received = Vec::new();
+        while let Some((index, result)) = results.next().await {
+            let CoalescedReadResult::Single(buffer) = result? else {
+                panic!("expected a contiguous buffer");
+            };
+            received.push((index, buffer.to_host().await.as_slice()[0]));
+        }
+        received.sort_unstable();
+        assert_eq!(received, [(0, 0), (1, 1), (2, 1)]);
         Ok(())
     }
 

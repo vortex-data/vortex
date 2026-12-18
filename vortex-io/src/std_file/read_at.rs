@@ -427,14 +427,14 @@ impl VortexReadAt for FileReadAt {
         let reads = requests
             .iter()
             .cloned()
-            .map(|coalesced| {
+            .enumerate()
+            .map(|(index, coalesced)| {
                 let file = Arc::clone(&self.file);
                 let handle = self.handle.clone();
                 let allocator = self.allocator.clone();
                 async move {
-                    let request = coalesced.request;
                     let result = read_file_coalesced(file, handle, allocator, coalesced).await;
-                    (request, result)
+                    (index, result)
                 }
             })
             .collect::<Vec<_>>();
@@ -493,12 +493,12 @@ mod tests {
         );
 
         let mut results = reader
-            .read_coalesced(Arc::from([coalesced.clone()]))
+            .read_coalesced(Arc::from([coalesced]))
             .collect::<Vec<_>>()
             .await;
         assert_eq!(results.len(), 1);
-        let (req, res) = results.pop().unwrap();
-        assert_eq!(req, coalesced.request);
+        let (index, res) = results.pop().unwrap();
+        assert_eq!(index, 0);
         let CoalescedReadResult::Scattered(buffers) = res? else {
             panic!("expected scattered result from FileReadAt");
         };

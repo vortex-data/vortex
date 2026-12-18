@@ -26,7 +26,6 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
@@ -146,20 +145,11 @@ impl Stream for ReadRangeResults {
         loop {
             match &mut self.state {
                 ReadRangeResultsState::Reading(results) => match results.poll_next_unpin(cx) {
-                    Poll::Ready(Some((request, result))) => {
-                        let Some(position) = self.remaining.iter().position(|req| {
-                            req.as_ref().is_some_and(|req| {
-                                req.offset() == request.offset
-                                    && req.len() == request.length
-                                    && req.alignment() == request.alignment
-                            })
-                        }) else {
-                            tracing::warn!(?request, "reader returned an unknown range");
+                    Poll::Ready(Some((index, result))) => {
+                        let Some(req) = self.remaining.get_mut(index).and_then(Option::take) else {
+                            tracing::warn!(index, "reader returned an unknown or duplicate index");
                             continue;
                         };
-                        let req = self.remaining[position]
-                            .take()
-                            .vortex_expect("matched request is present");
                         return Poll::Ready(Some((req, result)));
                     }
                     Poll::Ready(None) => self.state = ReadRangeResultsState::Missing,
@@ -170,7 +160,7 @@ impl Stream for ReadRangeResults {
                         return Poll::Ready(None);
                     };
                     let error = vortex_err!(
-                        "FileSegmentSource: read_ranges ended before resolving request. {:?}",
+                        "FileSegmentSource: read_coalesced ended before resolving request. {:?}",
                         req
                     );
                     return Poll::Ready(Some((req, Err(error))));
@@ -582,27 +572,31 @@ mod tests {
     use crate::ReadAtRequest;
     use crate::ReadAtStream;
     use crate::runtime::tokio::TokioRuntime;
+    use crate::segments::read::CoalescedRequest;
 
-    fn io_request(id: RequestId, offset: u64, length: usize) -> IoRequest {
-        let (_receiver, callback) = SharedRead::new(None);
-        IoRequest::new_single(ReadRequest {
+    fn read_request(id: RequestId, offset: u64) -> (ReadRequest, SharedRead) {
+        let (read, callback) = SharedRead::new(None);
+        let request = ReadRequest {
             id,
             offset,
-            length,
+            length: 4,
             alignment: Alignment::none(),
             callback,
-        })
+        };
+        (request, read)
     }
 
     #[tokio::test]
     async fn read_range_results_matches_results_and_reports_missing_requests() {
-        let requests = vec![io_request(0, 0, 4), io_request(1, 4, 4)];
-        let unknown = ReadAtRequest::new(8, 4, Alignment::none());
-        let returned = ReadAtRequest::new(4, 4, Alignment::none());
+        let requests = vec![
+            IoRequest::new_single(read_request(0, 0).0),
+            IoRequest::new_single(read_request(1, 4).0),
+        ];
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
         let results = futures::stream::iter([
-            (unknown, Ok(CoalescedReadResult::Single(buffer.clone()))),
-            (returned, Ok(CoalescedReadResult::Single(buffer))),
+            (2, Ok(CoalescedReadResult::Single(buffer.clone()))),
+            (1, Ok(CoalescedReadResult::Single(buffer.clone()))),
+            (1, Ok(CoalescedReadResult::Single(buffer))),
         ])
         .boxed();
 
@@ -615,6 +609,39 @@ mod tests {
         assert!(resolved[0].1.is_ok());
         assert_eq!(resolved[1].0.offset(), 0);
         assert!(resolved[1].1.is_err());
+    }
+
+    #[tokio::test]
+    async fn reversed_scatter_results_with_identical_physical_ranges() -> VortexResult<()> {
+        let coalesced = |id, offset| -> VortexResult<_> {
+            let (first, first_read) = read_request(id, offset);
+            let (last, last_read) = read_request(id + 1, 12);
+            let request = CoalescedRequest::try_new(0..16, Alignment::new(8), vec![first, last])?;
+            Ok((IoRequest::new_coalesced(request), first_read, last_read))
+        };
+        let (a, a_first, a_last) = coalesced(0, 0)?;
+        let (b, b_first, b_last) = coalesced(2, 4)?;
+
+        let scattered = |first: &[u8]| {
+            Ok(CoalescedReadResult::Scattered(vec![
+                Ok(BufferHandle::new_host(ByteBuffer::copy_from(first))),
+                Ok(BufferHandle::new_host(ByteBuffer::copy_from(b"cdef"))),
+            ]))
+        };
+        let results = futures::stream::iter([(1, scattered(b"4567")), (0, scattered(b"0123"))]);
+        let mut resolved = ReadRangeResults::new(results.boxed(), vec![a, b]);
+        while let Some((request, result)) = resolved.next().await {
+            let CoalescedReadResult::Scattered(buffers) = result? else {
+                panic!("expected scattered result");
+            };
+            request.resolve_scattered(buffers);
+        }
+
+        assert_eq!(a_first.await?.to_host().await.as_slice(), b"0123");
+        assert_eq!(b_first.await?.to_host().await.as_slice(), b"4567");
+        assert_eq!(a_last.await?.to_host().await.as_slice(), b"cdef");
+        assert_eq!(b_last.await?.to_host().await.as_slice(), b"cdef");
+        Ok(())
     }
 
     #[derive(Clone)]
