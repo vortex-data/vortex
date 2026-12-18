@@ -10,8 +10,8 @@ mod decimal;
 pub use vortex_array::arrays::decimal::valid_range;
 mod extension;
 mod fixed_size_binary;
-mod ordered_bytes;
 mod primitive;
+mod uuid_shim;
 mod varbinview;
 
 use std::ops::Range;
@@ -53,8 +53,8 @@ use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
 use self::extension::accumulate_extension;
 use self::fixed_size_binary::accumulate_fixed_size_binary;
-use self::ordered_bytes::is_ordered_bytes;
 use self::primitive::accumulate_primitive;
+use self::uuid_shim::is_list_backed_uuid;
 use self::varbinview::accumulate_varbinview;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
@@ -67,8 +67,8 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// extrema NaN, including for extensions with float storage. An exact [`Stat::NaNCount`] avoids
 /// scanning for NaNs.
 ///
-/// Lists and fixed-size lists are unsupported. An extension over fixed-size bytes that claims
-/// `Ord`, such as UUID, compares by its storage bytes like a fixed-size binary value.
+/// Lists and fixed-size lists are unsupported. UUID is a temporary exception: it compares by its
+/// storage bytes until it is backed by `FixedSizeBinary`.
 ///
 /// The result uses the non-nullable input dtype when possible.
 ///
@@ -343,11 +343,11 @@ fn supports_min_max_binding(dtype: &DType) -> bool {
 
 /// Whether [`min_max`] can compute extrema for `dtype`.
 ///
-/// Lists and fixed-size lists are unsupported, except as the byte storage of an extension that
-/// claims `Ord`.
+/// Lists and fixed-size lists are unsupported, except as the storage of UUID.
 pub fn supports_min_max(dtype: &DType) -> bool {
     match dtype {
-        DType::Extension(ext) => is_ordered_bytes(dtype) || supports_min_max(ext.storage_dtype()),
+        // TODO(connor)[FSB]: Remove the UUID shim once UUID is backed by `FixedSizeBinary`.
+        DType::Extension(ext) => is_list_backed_uuid(ext) || supports_min_max(ext.storage_dtype()),
         DType::List(..) | DType::FixedSizeList(..) => false,
         _ => supports_min_max_binding(dtype),
     }
