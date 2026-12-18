@@ -75,8 +75,7 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. The device write is ordered on this stream
-    /// but may still be in flight; the driver can fall back to waiting for the copy.
+    /// Waits for the upload so callers can reuse or free `data` on return.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF
