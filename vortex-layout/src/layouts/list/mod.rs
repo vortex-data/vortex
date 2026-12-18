@@ -3,6 +3,7 @@
 
 //! An experimental structural layout for list-typed columns.
 
+mod element_index;
 mod expr;
 mod plugin;
 mod reader;
@@ -10,6 +11,7 @@ pub mod writer;
 
 use std::sync::Arc;
 
+pub use element_index::ListElementIndex;
 pub use plugin::ListLayoutMetadata;
 use reader::ListReader;
 use vortex_array::dtype::DType;
@@ -35,7 +37,6 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::lowering::slots_from_layout;
-use crate::plan::physical::ListElementIndex;
 use crate::plan::physical::ListPackPlan;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentSource;

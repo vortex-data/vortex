@@ -19,6 +19,7 @@ use vortex_session::VortexSession;
 use super::ELEMENTS_CHILD_INDEX;
 use super::List;
 use super::ListData;
+use super::ListElementIndex;
 use super::ListLayout;
 use super::OFFSETS_CHILD_INDEX;
 use super::VALIDITY_CHILD_INDEX;
@@ -30,7 +31,6 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
-use crate::plan::physical::ListElementIndex;
 
 /// Serialized metadata for the `vortex.list` layout.
 ///

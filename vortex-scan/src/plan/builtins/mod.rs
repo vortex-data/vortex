@@ -4,7 +4,6 @@
 pub(crate) mod concat;
 pub(crate) mod eval;
 pub(crate) mod filter;
-mod list_element_index;
 pub(crate) mod list_pack;
 pub(crate) mod pack;
 pub(crate) mod row_idx;
@@ -25,7 +24,6 @@ pub use eval::EvalPlan;
 pub use filter::Filter;
 pub use filter::FilterData;
 pub use filter::FilterPlan;
-pub use list_element_index::ListElementIndex;
 pub use list_pack::ListPack;
 pub use list_pack::ListPackData;
 pub use list_pack::ListPackPlan;
