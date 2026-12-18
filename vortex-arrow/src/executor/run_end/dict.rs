@@ -72,7 +72,7 @@ fn dict_to_run_end(
     let ends = data.child_data()[0].clone();
     let run_codes = make_array(data.child_data()[1].clone());
     let dictionary_target = matches!(values_field.data_type(), DataType::Dictionary(..));
-    let taken = if dictionary_target || values.len() > codes.len() {
+    let taken = if dictionary_target || values.len() > run_codes.len() {
         let codes = ctx
             .session()
             .arrow()
@@ -113,15 +113,20 @@ mod tests {
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use vortex_array::ArrayRef;
+    use vortex_array::ArrayVTable;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinView;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
     use vortex_session::VortexSession;
 
+    use crate::ArrowExport;
+    use crate::ArrowSessionExt;
+    use crate::ArrowTypeKind;
     use crate::ExecuteArrowExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -244,19 +249,49 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn values_longer_than_codes_preserve_code_runs() -> VortexResult<()> {
-        let codes =
-            PrimitiveArray::from_option_iter([Some(1u8), Some(2), Some(0), None]).into_array();
+    #[rstest::rstest]
+    #[case::one_row_runs(1)]
+    #[case::repeated_codes(3)]
+    fn values_longer_than_runs_preserve_code_runs(#[case] run_len: usize) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        session.arrow().register_encoding_exporter(
+            ArrowTypeKind::of(&DataType::Utf8),
+            VarBinView.id(),
+            |array, _, _, _| {
+                assert_eq!(array.len(), 2, "export only the selected run values");
+                Ok(ArrowExport::Unsupported(array))
+            },
+        );
+        let codes = PrimitiveArray::from_option_iter(
+            [Some(1u8), Some(2), Some(0), None]
+                .into_iter()
+                .flat_map(|code| std::iter::repeat_n(code, run_len)),
+        )
+        .into_array();
         let dict = DictArray::try_new(codes, values())?.into_array();
         for (range, expected) in [
             (1..3, vec![Some("a"), Some("a")]),
             (2..4, vec![Some("a"), None]),
         ] {
-            let exported = export(dict.slice(range)?)?;
+            let exported = dict
+                .slice(range.start * run_len..range.end * run_len)?
+                .execute_arrow(
+                    Some(&Field::new("", ree_utf8(), true)),
+                    &mut session.create_execution_ctx(),
+                )?;
             assert_eq!(exported.data_type(), &ree_utf8());
-            assert_eq!(exported.as_run::<Int32Type>().run_ends().values(), &[1, 2]);
-            assert_eq!(flat(&exported)?, StringArray::from(expected));
+            assert_eq!(
+                exported.as_run::<Int32Type>().run_ends().values(),
+                &[i32::try_from(run_len)?, i32::try_from(2 * run_len)?]
+            );
+            assert_eq!(
+                flat(&exported)?,
+                StringArray::from_iter(
+                    expected
+                        .into_iter()
+                        .flat_map(|value| std::iter::repeat_n(value, run_len))
+                )
+            );
         }
         Ok(())
     }
