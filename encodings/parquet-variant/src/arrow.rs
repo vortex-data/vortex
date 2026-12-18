@@ -84,6 +84,7 @@ use crate::extract::find_object_field_conflicts;
 use crate::shred::has_nested_variant;
 use crate::shred::nested_metadata;
 use crate::shred::prepare_unshredding;
+use crate::shred::try_promote_shadowed_fields;
 use crate::shred::visit_different_dictionaries;
 
 /// Arrow canonical extension name for Parquet Variant storage.
@@ -582,7 +583,8 @@ fn ensure_no_shadowed_residual_rows(
 }
 
 /// Parquet Variant forbids a residual object in `value` from repeating a field in `typed_value`.
-/// Merges conflicting rows into `value` and masks `typed_value` on those rows.
+/// Fill compatible typed fields first. Otherwise merge the conflicting rows into `value`
+/// and mask `typed_value` on those rows.
 fn resolve_shadowed_residual_rows(
     storage: ParquetVariantArray,
     ctx: &mut ExecutionCtx,
@@ -600,9 +602,25 @@ fn resolve_shadowed_residual_rows(
     }
 
     let len = value.len();
+    let conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
+    if let Some((value, typed)) = try_promote_shadowed_fields(
+        typed_value,
+        &row_metadata,
+        &residual,
+        &conflict_mask,
+        &conflict_rows,
+        ctx,
+    )? {
+        return ParquetVariant::try_new(
+            storage.validity()?,
+            storage.metadata().clone(),
+            Some(value),
+            Some(typed),
+        );
+    }
+
     let residual_views = residual.resolved_views();
     let metadata_views = row_metadata.resolved_views();
-    let conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
     let typed_only = ParquetVariant::try_new(
         Validity::NonNullable,
         row_metadata
