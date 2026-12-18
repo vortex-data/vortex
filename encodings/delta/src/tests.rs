@@ -57,6 +57,7 @@ use crate::DeltaArraySlotsExt;
 use crate::DeltaMetadata;
 use crate::STRIP_SIZE;
 use crate::array::decompress::PackedDeltas;
+use crate::array::decompress::delta_source;
 use crate::array::lane_count;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -259,7 +260,7 @@ fn zigzag_primitive_residuals(
         u32::try_from(delta.strip_len())?,
     )?
     .into_array();
-    let blocks = crate::array::decompress::delta_source(array.as_::<Delta>(), &mut ctx)?
+    let blocks = delta_source(array.as_::<Delta>(), &mut ctx)?
         .expect("ZigZag over primitive residuals supports block execution");
     let program = vortex_array::block::BlockProgram::new(blocks, ptype, source.len());
     let result = program.run(Nullability::NonNullable, &mut ctx)?;

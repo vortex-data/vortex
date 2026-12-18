@@ -94,93 +94,143 @@ pub(super) unsafe fn reconstruct_uninit<
     unsafe {
         if size_of::<T>() == 4 {
             const V: usize = 4;
-            for l in (0..32).step_by(4 * V) {
-                let mut d = [vdupq_n_u32(0); 4];
-                let mut v = d;
-                for k in 0..4 {
+            for first_lane in (0..32).step_by(4 * V) {
+                let mut slopes = [vdupq_n_u32(0); 4];
+                let mut values = slopes;
+                for vector in 0..4 {
                     if ORDER == 2 {
-                        d[k] = vld1q_u32(slope.as_ptr().cast::<u32>().add(l + k * V));
+                        slopes[vector] =
+                            vld1q_u32(slope.as_ptr().cast::<u32>().add(first_lane + vector * V));
                     }
-                    v[k] = vld1q_u32(acc.as_ptr().cast::<u32>().add(l + k * V));
+                    values[vector] =
+                        vld1q_u32(acc.as_ptr().cast::<u32>().add(first_lane + vector * V));
                 }
-                for (o, &fl) in FL_ORDER[..4].iter().enumerate() {
-                    for j in (0..8).step_by(V) {
-                        let src = strip.as_ptr().cast::<u32>().add(fl * 16 + j * 128 + l);
+                for (group, &fl) in FL_ORDER[..4].iter().enumerate() {
+                    for row in (0..8).step_by(V) {
+                        let src = strip
+                            .as_ptr()
+                            .cast::<u32>()
+                            .add(fl * 16 + row * 128 + first_lane);
                         let dst = output
                             .as_mut_ptr()
                             .cast::<u32>()
-                            .add(l * stride + offset + o * 8 + j);
-                        for k in 0..4 {
-                            let a = step32::<ORDER, ZZ>(src.add(k * V), &mut d[k], &mut v[k]);
-                            let b = step32::<ORDER, ZZ>(src.add(k * V + 128), &mut d[k], &mut v[k]);
+                            .add(first_lane * stride + offset + group * 8 + row);
+                        for vector in 0..4 {
+                            let row0 = step32::<ORDER, ZZ>(
+                                src.add(vector * V),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
+                            let row1 = step32::<ORDER, ZZ>(
+                                src.add(vector * V + 128),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
 
-                            let c =
-                                step32::<ORDER, ZZ>(src.add(k * V + 2 * 128), &mut d[k], &mut v[k]);
-                            let e =
-                                step32::<ORDER, ZZ>(src.add(k * V + 3 * 128), &mut d[k], &mut v[k]);
-                            let ab0 = vreinterpretq_u64_u32(vzip1q_u32(a, b));
-                            let ab1 = vreinterpretq_u64_u32(vzip2q_u32(a, b));
-                            let ce0 = vreinterpretq_u64_u32(vzip1q_u32(c, e));
-                            let ce1 = vreinterpretq_u64_u32(vzip2q_u32(c, e));
+                            let row2 = step32::<ORDER, ZZ>(
+                                src.add(vector * V + 2 * 128),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
+                            let row3 = step32::<ORDER, ZZ>(
+                                src.add(vector * V + 3 * 128),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
+                            let rows01_lo = vreinterpretq_u64_u32(vzip1q_u32(row0, row1));
+                            let rows01_hi = vreinterpretq_u64_u32(vzip2q_u32(row0, row1));
+                            let rows23_lo = vreinterpretq_u64_u32(vzip1q_u32(row2, row3));
+                            let rows23_hi = vreinterpretq_u64_u32(vzip2q_u32(row2, row3));
                             vst1q_u32(
-                                dst.add(k * 4 * stride),
-                                vreinterpretq_u32_u64(vzip1q_u64(ab0, ce0)),
+                                dst.add(vector * 4 * stride),
+                                vreinterpretq_u32_u64(vzip1q_u64(rows01_lo, rows23_lo)),
                             );
                             vst1q_u32(
-                                dst.add((k * 4 + 1) * stride),
-                                vreinterpretq_u32_u64(vzip2q_u64(ab0, ce0)),
+                                dst.add((vector * 4 + 1) * stride),
+                                vreinterpretq_u32_u64(vzip2q_u64(rows01_lo, rows23_lo)),
                             );
                             vst1q_u32(
-                                dst.add((k * 4 + 2) * stride),
-                                vreinterpretq_u32_u64(vzip1q_u64(ab1, ce1)),
+                                dst.add((vector * 4 + 2) * stride),
+                                vreinterpretq_u32_u64(vzip1q_u64(rows01_hi, rows23_hi)),
                             );
                             vst1q_u32(
-                                dst.add((k * 4 + 3) * stride),
-                                vreinterpretq_u32_u64(vzip2q_u64(ab1, ce1)),
+                                dst.add((vector * 4 + 3) * stride),
+                                vreinterpretq_u32_u64(vzip2q_u64(rows01_hi, rows23_hi)),
                             );
                         }
                     }
                 }
-                for k in 0..4 {
+                for vector in 0..4 {
                     if ORDER == 2 {
-                        vst1q_u32(slope.as_mut_ptr().cast::<u32>().add(l + k * V), d[k]);
+                        vst1q_u32(
+                            slope
+                                .as_mut_ptr()
+                                .cast::<u32>()
+                                .add(first_lane + vector * V),
+                            slopes[vector],
+                        );
                     }
-                    vst1q_u32(acc.as_mut_ptr().cast::<u32>().add(l + k * V), v[k]);
+                    vst1q_u32(
+                        acc.as_mut_ptr().cast::<u32>().add(first_lane + vector * V),
+                        values[vector],
+                    );
                 }
             }
         } else {
             assert_eq!(size_of::<T>(), 8);
             const V: usize = 2;
-            for l in (0..16).step_by(4 * V) {
-                let mut d = [vdupq_n_u64(0); 4];
-                let mut v = d;
-                for k in 0..4 {
+            for first_lane in (0..16).step_by(4 * V) {
+                let mut slopes = [vdupq_n_u64(0); 4];
+                let mut values = slopes;
+                for vector in 0..4 {
                     if ORDER == 2 {
-                        d[k] = vld1q_u64(slope.as_ptr().cast::<u64>().add(l + k * V));
+                        slopes[vector] =
+                            vld1q_u64(slope.as_ptr().cast::<u64>().add(first_lane + vector * V));
                     }
-                    v[k] = vld1q_u64(acc.as_ptr().cast::<u64>().add(l + k * V));
+                    values[vector] =
+                        vld1q_u64(acc.as_ptr().cast::<u64>().add(first_lane + vector * V));
                 }
-                for (o, &fl) in FL_ORDER[..8].iter().enumerate() {
-                    for j in (0..8).step_by(V) {
-                        let src = strip.as_ptr().cast::<u64>().add(fl * 16 + j * 128 + l);
+                for (group, &fl) in FL_ORDER[..8].iter().enumerate() {
+                    for row in (0..8).step_by(V) {
+                        let src = strip
+                            .as_ptr()
+                            .cast::<u64>()
+                            .add(fl * 16 + row * 128 + first_lane);
                         let dst = output
                             .as_mut_ptr()
                             .cast::<u64>()
-                            .add(l * stride + offset + o * 8 + j);
-                        for k in 0..4 {
-                            let a = step64::<ORDER, ZZ>(src.add(k * V), &mut d[k], &mut v[k]);
-                            let b = step64::<ORDER, ZZ>(src.add(k * V + 128), &mut d[k], &mut v[k]);
+                            .add(first_lane * stride + offset + group * 8 + row);
+                        for vector in 0..4 {
+                            let row0 = step64::<ORDER, ZZ>(
+                                src.add(vector * V),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
+                            let row1 = step64::<ORDER, ZZ>(
+                                src.add(vector * V + 128),
+                                &mut slopes[vector],
+                                &mut values[vector],
+                            );
 
-                            vst1q_u64(dst.add(k * 2 * stride), vzip1q_u64(a, b));
-                            vst1q_u64(dst.add((k * 2 + 1) * stride), vzip2q_u64(a, b));
+                            vst1q_u64(dst.add(vector * 2 * stride), vzip1q_u64(row0, row1));
+                            vst1q_u64(dst.add((vector * 2 + 1) * stride), vzip2q_u64(row0, row1));
                         }
                     }
                 }
-                for k in 0..4 {
+                for vector in 0..4 {
                     if ORDER == 2 {
-                        vst1q_u64(slope.as_mut_ptr().cast::<u64>().add(l + k * V), d[k]);
+                        vst1q_u64(
+                            slope
+                                .as_mut_ptr()
+                                .cast::<u64>()
+                                .add(first_lane + vector * V),
+                            slopes[vector],
+                        );
                     }
-                    vst1q_u64(acc.as_mut_ptr().cast::<u64>().add(l + k * V), v[k]);
+                    vst1q_u64(
+                        acc.as_mut_ptr().cast::<u64>().add(first_lane + vector * V),
+                        values[vector],
+                    );
                 }
             }
         }
@@ -191,52 +241,52 @@ pub(super) unsafe fn reconstruct_uninit<
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn step32<const ORDER: u32, const ZZ: bool>(
-    r: *const u32,
-    d: &mut uint32x4_t,
-    v: &mut uint32x4_t,
+    residuals: *const u32,
+    slope: &mut uint32x4_t,
+    value: &mut uint32x4_t,
 ) -> uint32x4_t {
     // SAFETY: the caller provides a full vector.
-    let z = unsafe { vld1q_u32(r) };
+    let encoded = unsafe { vld1q_u32(residuals) };
     let diff = if ZZ {
         veorq_u32(
-            vshrq_n_u32::<1>(z),
-            vsubq_u32(vdupq_n_u32(0), vandq_u32(z, vdupq_n_u32(1))),
+            vshrq_n_u32::<1>(encoded),
+            vsubq_u32(vdupq_n_u32(0), vandq_u32(encoded, vdupq_n_u32(1))),
         )
     } else {
-        z
+        encoded
     };
     if ORDER == 2 {
-        *d = vaddq_u32(*d, diff);
-        *v = vaddq_u32(*v, *d);
+        *slope = vaddq_u32(*slope, diff);
+        *value = vaddq_u32(*value, *slope);
     } else {
-        *v = vaddq_u32(*v, diff);
+        *value = vaddq_u32(*value, diff);
     }
-    *v
+    *value
 }
 
 // SAFETY: the pointer must cover one vector of residuals.
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn step64<const ORDER: u32, const ZZ: bool>(
-    r: *const u64,
-    d: &mut uint64x2_t,
-    v: &mut uint64x2_t,
+    residuals: *const u64,
+    slope: &mut uint64x2_t,
+    value: &mut uint64x2_t,
 ) -> uint64x2_t {
     // SAFETY: the caller provides a full vector.
-    let z = unsafe { vld1q_u64(r) };
+    let encoded = unsafe { vld1q_u64(residuals) };
     let diff = if ZZ {
         veorq_u64(
-            vshrq_n_u64::<1>(z),
-            vsubq_u64(vdupq_n_u64(0), vandq_u64(z, vdupq_n_u64(1))),
+            vshrq_n_u64::<1>(encoded),
+            vsubq_u64(vdupq_n_u64(0), vandq_u64(encoded, vdupq_n_u64(1))),
         )
     } else {
-        z
+        encoded
     };
     if ORDER == 2 {
-        *d = vaddq_u64(*d, diff);
-        *v = vaddq_u64(*v, *d);
+        *slope = vaddq_u64(*slope, diff);
+        *value = vaddq_u64(*value, *slope);
     } else {
-        *v = vaddq_u64(*v, diff);
+        *value = vaddq_u64(*value, diff);
     }
-    *v
+    *value
 }
