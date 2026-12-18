@@ -16,6 +16,8 @@ use crate::array::probe::array::child_of;
 use crate::arrays::BoolArray;
 use crate::arrays::ScalarFn;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::ReduceNode;
 use crate::validity::Validity;
 
 /// A row accessor that owns its array and keeps preparation between reads.
@@ -103,13 +105,15 @@ impl ResolvedValidity {
             Validity::NonNullable | Validity::AllValid => Self::Uniform(true),
             Validity::AllInvalid => Self::Uniform(false),
             Validity::Array(validity) => {
-                // ScalarFn validity is lazy; materialize it once instead of once per row.
-                // TODO(myrrc): remove this once the probing API can specify validity.
-                let validity = if array.is::<ScalarFn>() {
+                // Materializing fallible validity here could raise an error from another row.
+                let can_materialize =
+                    array.is::<ScalarFn>() && ArrayReduceNode::new(array).is_infallible()?;
+                let validity = if can_materialize {
                     validity.execute::<BoolArray>(ctx)?.into_array()
                 } else {
                     validity
                 };
+
                 Self::Array(RepeatedArrayProbe::new(validity))
             }
         })

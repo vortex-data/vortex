@@ -21,6 +21,7 @@ use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::is_not_null::reduce_null_check;
+use vortex_array::scalar_fn::validity_for_null_check;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
@@ -88,14 +89,11 @@ impl ScalarFnVTable for IsNull {
         &self,
         _data: &Self::Options,
         args: &dyn ExecutionArgs,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let child = args.get(0)?;
-        if let Some(scalar) = child.as_constant() {
-            return Ok(ConstantArray::new(scalar.is_null(), args.row_count()).into_array());
-        }
+        let validity = validity_for_null_check(args.get(0)?, ctx)?;
 
-        match child.validity()? {
+        match validity {
             Validity::NonNullable | Validity::AllValid => {
                 Ok(ConstantArray::new(false, args.row_count()).into_array())
             }
