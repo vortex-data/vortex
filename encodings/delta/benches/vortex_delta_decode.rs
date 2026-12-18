@@ -200,9 +200,13 @@ fn decode_primitive_d2(bencher: Bencher) {
 /// Rows in the arrays the probe benchmarks read: one 4-strip block.
 const PROBE_LEN: usize = 4096;
 
-/// Rows the probe benchmarks read, in order: every 512th row (8 rows total).
+/// Probe eight different lanes of the same block. A fixed stride of 512 would only read
+/// lane starts, so spread the offsets across the entire 256-row i64 lane as well.
 fn probe_rows() -> impl Iterator<Item = usize> {
-    (0..PROBE_LEN).step_by(512)
+    [0, 36, 73, 109, 146, 182, 219, 255]
+        .into_iter()
+        .enumerate()
+        .map(|(i, offset)| i * (PROBE_LEN / 8) + offset)
 }
 
 /// Reads each row with a one-off probe.
