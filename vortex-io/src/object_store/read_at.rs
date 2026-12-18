@@ -40,7 +40,7 @@ use crate::ReadAtStream;
 use crate::VortexReadAt;
 use crate::runtime::Handle;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::std_file::read_exact_at;
+use crate::std_file::read_file_range;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_file_scattered;
 
@@ -122,14 +122,14 @@ async fn read_object_store_range(
         length,
         alignment,
     } = request;
-    let range = offset..(offset + length as u64);
-    let mut buffer = allocator.with_capacity_aligned::<u8>(length, alignment);
-    // SAFETY: each return path checks that every byte was initialized.
-    unsafe { buffer.set_len(length) };
+    let end = offset
+        .checked_add(length as u64)
+        .ok_or_else(|| vortex_err!("Read range overflow: offset {offset} length {length}"))?;
+    let range = offset..end;
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(file) = local_file.get() {
-        return read_file_range(Arc::clone(file), io_handle, buffer, offset).await;
+        return read_file_range(Arc::clone(file), io_handle, allocator, request).await;
     }
 
     let response = store
@@ -148,30 +148,26 @@ async fn read_object_store_range(
             // Resolve the path through the store once, preserving prefixed/custom stores.
             // Concurrent first reads all use the same opened file once it is published.
             let file = local_file.get_or_init(|| Arc::new(file));
-            read_file_range(Arc::clone(file), io_handle, buffer, offset).await
+            read_file_range(Arc::clone(file), io_handle, allocator, request).await
         }
         #[cfg(target_arch = "wasm32")]
         GetResultPayload::File(..) => {
             unreachable!("File payload not supported on wasm32")
         }
         GetResultPayload::Stream(mut byte_stream) => {
-            let mut written = 0usize;
+            let mut buffer = allocator.with_capacity_aligned::<u8>(length, alignment);
             while let Some(bytes) = byte_stream.next().await {
                 let bytes = bytes?;
-                let end = written + bytes.len();
                 vortex_ensure!(
-                    end <= length,
-                    "Object store stream returned too many bytes: {} > expected {} (range: {:?})",
-                    end,
-                    length,
+                    bytes.len() <= length - buffer.len(),
+                    "Object store stream returned too many bytes (range: {:?})",
                     range
                 );
-                buffer.as_mut_slice()[written..end].copy_from_slice(&bytes);
-                written = end;
+                buffer.extend_from_slice(&bytes);
             }
 
             vortex_ensure_eq!(
-                written,
+                buffer.len(),
                 length,
                 "Object store stream returned too few bytes (range: {:?})",
                 range
@@ -180,21 +176,6 @@ async fn read_object_store_range(
             Ok(BufferHandle::new_host(buffer.freeze()))
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn read_file_range(
-    file: Arc<File>,
-    handle: Handle,
-    mut buffer: BufferMut<u8>,
-    offset: u64,
-) -> VortexResult<BufferHandle> {
-    handle
-        .spawn_blocking(move || {
-            read_exact_at(&file, buffer.as_mut_slice(), offset)?;
-            Ok(BufferHandle::new_host(buffer.freeze()))
-        })
-        .await
 }
 
 async fn read_object_store_coalesced(
@@ -304,16 +285,7 @@ async fn read_object_store_coalesced(
                 .enumerate()
                 .map(|(idx, sub)| {
                     let end = sub.offset + sub.length as u64;
-                    let buf = if sub.length == 0 {
-                        BufferMut::empty_aligned_in(sub.alignment, allocator.clone())
-                    } else {
-                        let mut buf =
-                            allocator.with_capacity_aligned::<u8>(sub.length, sub.alignment);
-                        // SAFETY: every non-empty sub-range lies within `wire_start..wire_end` and
-                        // `written == wire_len` is verified before returning `Ok`.
-                        unsafe { buf.set_len(sub.length) };
-                        buf
-                    };
+                    let buf = allocator.with_capacity_aligned::<u8>(sub.length, sub.alignment);
                     (idx, sub.offset, end, buf)
                 })
                 .collect();
@@ -328,12 +300,9 @@ async fn read_object_store_coalesced(
             while let Some(bytes) = byte_stream.next().await {
                 let bytes = bytes?;
                 let chunk_len = bytes.len();
-                let next_written = written + chunk_len;
                 vortex_ensure!(
-                    next_written <= wire_len,
-                    "Object store stream returned too many bytes: {} > expected {} (range: {:?})",
-                    next_written,
-                    wire_len,
+                    chunk_len <= wire_len - written,
+                    "Object store stream returned too many bytes (range: {:?})",
                     range
                 );
 
@@ -359,15 +328,10 @@ async fn read_object_store_coalesced(
                         .vortex_expect("chunk offset fits in usize");
                     let src_end = usize::try_from(copy_end - chunk_start)
                         .vortex_expect("chunk end fits in usize");
-                    let dst_start = usize::try_from(copy_start - sub_start)
-                        .vortex_expect("sub offset fits in usize");
-                    let dst_end = usize::try_from(copy_end - sub_start)
-                        .vortex_expect("sub end fits in usize");
-                    buf.as_mut_slice()[dst_start..dst_end]
-                        .copy_from_slice(&bytes[src_start..src_end]);
+                    buf.extend_from_slice(&bytes[src_start..src_end]);
                 }
 
-                written = next_written;
+                written += chunk_len;
             }
 
             vortex_ensure_eq!(
@@ -676,6 +640,36 @@ mod tests {
         assert_eq!(executor.spawn_io_count.load(Ordering::SeqCst), 1);
         assert_eq!(executor.spawn_count.load(Ordering::SeqCst), 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_coalesced_rejects_short_streams() -> VortexResult<()> {
+        let executor = Arc::new(CountingExecutor::default()) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&executor));
+        let store = Arc::new(InMemory::new());
+        let path = ObjectPath::from("test.bin");
+        store.put(&path, PutPayload::from_static(TEST_DATA)).await?;
+        let reader = ObjectStoreReadAt::new(store, path, handle);
+
+        // InMemory truncates bounded reads at EOF, leaving the final target partially filled.
+        let alignment = Alignment::new(64);
+        let tail = ReadAtRequest::new(20, 4, alignment);
+        let requests = Arc::from([
+            CoalescedReadAtRequest::single(tail),
+            CoalescedReadAtRequest::coalesced(
+                ReadAtRequest::new(0, 24, alignment),
+                Arc::from([ReadAtRequest::new(0, 6, alignment), tail]),
+            ),
+        ]);
+        let results = reader.read_coalesced(requests).collect::<Vec<_>>().await;
+        assert_eq!(results.len(), 2);
+        for (_, result) in results {
+            let Err(err) = result else {
+                panic!("expected a short read");
+            };
+            assert!(err.to_string().contains("too few bytes"));
+        }
         Ok(())
     }
 

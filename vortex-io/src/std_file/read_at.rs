@@ -66,40 +66,53 @@ pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<
 }
 
 #[cfg(unix)]
-const MAX_GAP_TO_BRIDGE: usize = 64 * 1024;
-
-#[cfg(unix)]
-const MAX_IOV: usize = 512;
-
-#[cfg(unix)]
-fn preadv_exact(
-    file: &File,
-    mut iovecs: &mut [io::IoSliceMut<'_>],
-    mut offset: u64,
-) -> io::Result<()> {
-    while !iovecs.is_empty() {
-        match rustix::io::preadv(file, iovecs, offset) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole vectored buffer",
-                ));
-            }
-            Ok(mut read) => {
-                offset += read as u64;
-                while !iovecs.is_empty() && read >= iovecs[0].len() {
-                    read -= iovecs[0].len();
-                    iovecs = &mut iovecs[1..];
-                }
-                if !iovecs.is_empty() && read > 0 {
-                    iovecs[0].advance(read);
-                }
-            }
+fn read_into(file: &File, buf: &mut BufferMut<u8>, offset: u64, length: usize) -> io::Result<()> {
+    let dst = &mut buf.spare_capacity_mut()[..length];
+    let mut filled = 0;
+    while filled < length {
+        let pos = offset
+            .checked_add(filled as u64)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        match rustix::io::pread(file, &mut dst[filled..], pos) {
+            Ok(([], _)) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok((bytes, _)) => filled += bytes.len(),
             Err(rustix::io::Errno::INTR) => continue,
             Err(err) => return Err(err.into()),
         }
     }
+    // SAFETY: pread filled exactly `length` bytes of spare capacity.
+    unsafe { buf.set_len(buf.len() + filled) };
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_into(file: &File, buf: &mut BufferMut<u8>, offset: u64, length: usize) -> io::Result<()> {
+    let start = buf.len();
+    buf.push_n(0, length);
+    read_exact_at(file, &mut buf.as_mut_slice()[start..], offset)
+}
+
+/// Reads exactly the requested range into an aligned host buffer.
+pub(crate) async fn read_file_range(
+    file: Arc<File>,
+    handle: Handle,
+    allocator: BufferAllocatorRef,
+    request: ReadAtRequest,
+) -> VortexResult<BufferHandle> {
+    handle
+        .spawn_blocking(move || {
+            let mut buf = allocator.with_capacity_aligned(request.length, request.alignment);
+            read_into(&file, &mut buf, request.offset, request.length)?;
+            Ok(BufferHandle::new_host(buf.freeze()))
+        })
+        .await
+}
+
+struct ReadEntry {
+    index: usize,
+    offset: u64,
+    length: usize,
+    buf: BufferMut<u8>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,42 +124,35 @@ pub(crate) async fn read_file_scattered(
 ) -> VortexResult<CoalescedReadResult> {
     handle
         .spawn_blocking(move || {
-            let mut entries: Vec<(usize, u64, BufferMut<u8>)> = sub_ranges
+            let mut entries: Vec<_> = sub_ranges
                 .iter()
                 .enumerate()
-                .map(|(idx, sub)| {
-                    let buf = if sub.length == 0 {
-                        BufferMut::empty_aligned_in(sub.alignment, allocator.clone())
-                    } else {
-                        let mut buf =
-                            allocator.with_capacity_aligned::<u8>(sub.length, sub.alignment);
-                        // SAFETY: every byte in `buf` is initialized by `read_exact_at` or
-                        // `preadv_exact` before this closure returns `Ok`.
-                        unsafe { buf.set_len(sub.length) };
-                        buf
-                    };
-                    (idx, sub.offset, buf)
+                .map(|(index, sub)| ReadEntry {
+                    index,
+                    offset: sub.offset,
+                    length: sub.length,
+                    buf: allocator.with_capacity_aligned(sub.length, sub.alignment),
                 })
                 .collect();
 
-            if !entries.is_sorted_by_key(|(_, offset, _)| *offset) {
-                entries.sort_unstable_by_key(|(_, offset, _)| *offset);
-            }
+            #[cfg(any(
+                all(target_os = "linux", target_pointer_width = "64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            vectored::read_entries(&file, &mut entries)?;
 
-            #[cfg(unix)]
-            read_entries_vectored(&file, &mut entries)?;
-
-            #[cfg(not(unix))]
-            for (_, offset, buf) in &mut entries {
-                if !buf.is_empty() {
-                    read_exact_at(&file, buf.as_mut_slice(), *offset)?;
-                }
+            #[cfg(not(any(
+                all(target_os = "linux", target_pointer_width = "64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )))]
+            for entry in &mut entries {
+                read_into(&file, &mut entry.buf, entry.offset, entry.length)?;
             }
 
             let mut results: Vec<Option<VortexResult<BufferHandle>>> =
                 (0..entries.len()).map(|_| None).collect();
-            for (orig_idx, _, buf) in entries {
-                results[orig_idx] = Some(Ok(BufferHandle::new_host(buf.freeze())));
+            for entry in entries {
+                results[entry.index] = Some(Ok(BufferHandle::new_host(entry.buf.freeze())));
             }
             Ok(CoalescedReadResult::Scattered(
                 results
@@ -158,88 +164,158 @@ pub(crate) async fn read_file_scattered(
         .await
 }
 
-#[cfg(unix)]
-fn read_entries_vectored(
-    file: &File,
-    entries: &mut [(usize, u64, BufferMut<u8>)],
-) -> io::Result<()> {
-    let mut scratch = Vec::new();
-    let mut idx = 0;
+// preadv is available on macOS starting with 11.0, the first Apple Silicon release.
+#[cfg(any(
+    all(target_os = "linux", target_pointer_width = "64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod vectored {
+    use std::fs::File;
+    use std::io;
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
 
-    while idx < entries.len() {
-        if entries[idx].2.is_empty() {
-            idx += 1;
-            continue;
+    use vortex_error::VortexExpect;
+
+    use super::ReadEntry;
+    use super::read_into;
+
+    const MAX_GAP_TO_BRIDGE: usize = 64 * 1024;
+    const MAX_IOV: usize = 512;
+
+    pub(super) fn read_entries(file: &File, entries: &mut [ReadEntry]) -> io::Result<()> {
+        if !entries.is_sorted_by_key(|entry| entry.offset) {
+            entries.sort_unstable_by_key(|entry| entry.offset);
         }
 
-        let run_start = idx;
-        let run_offset = entries[run_start].1;
-        let mut cursor = run_offset + entries[run_start].2.len() as u64;
-        let mut iov_count = 1usize;
-        let mut scratch_used = 0usize;
-        let mut run_end = run_start + 1;
-
-        while run_end < entries.len() {
-            let (_, offset, buf) = &entries[run_end];
-            let offset = *offset;
-            if buf.is_empty() {
-                run_end += 1;
+        let mut scratch = Vec::<u8>::new();
+        let mut idx = 0;
+        while idx < entries.len() {
+            let first = &entries[idx];
+            if first.length == 0 {
+                idx += 1;
                 continue;
             }
-            if offset < cursor {
-                break;
-            }
-            let Ok(gap) = usize::try_from(offset - cursor) else {
-                break;
-            };
-            if gap == 0 {
-                if iov_count + 1 > MAX_IOV {
-                    break;
-                }
-                iov_count += 1;
-            } else if scratch_used.saturating_add(gap) <= MAX_GAP_TO_BRIDGE
-                && iov_count + 2 <= MAX_IOV
-            {
-                scratch_used += gap;
-                iov_count += 2;
-            } else {
-                break;
-            }
-            cursor = offset + buf.len() as u64;
-            run_end += 1;
-        }
 
-        if iov_count == 1 {
-            read_exact_at(file, entries[run_start].2.as_mut_slice(), run_offset)?;
-        } else {
-            if scratch.len() < scratch_used {
-                scratch.resize(scratch_used, 0);
-            }
-            let mut scratch_rest = &mut scratch[..scratch_used];
-            let mut iovecs = Vec::with_capacity(iov_count);
-            let mut pos = run_offset;
-            for (_, offset, buf) in &mut entries[run_start..run_end] {
-                if buf.is_empty() {
+            let mut cursor = first
+                .offset
+                .checked_add(first.length as u64)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            let mut iov_count = 1;
+            let mut scratch_used = 0;
+            let mut run_end = idx + 1;
+            while run_end < entries.len() {
+                let entry = &entries[run_end];
+                if entry.length == 0 {
+                    run_end += 1;
                     continue;
                 }
-                let offset = *offset;
-                let gap = usize::try_from(offset - pos).vortex_expect("gap checked above");
-                if gap > 0 {
-                    let (gap_slice, rest) = scratch_rest.split_at_mut(gap);
-                    scratch_rest = rest;
-                    iovecs.push(io::IoSliceMut::new(gap_slice));
+                let Some(gap) = entry.offset.checked_sub(cursor) else {
+                    break;
+                };
+                let Ok(gap) = usize::try_from(gap) else {
+                    break;
+                };
+                let next_count = iov_count + 1 + usize::from(gap > 0);
+                if next_count > MAX_IOV || gap > MAX_GAP_TO_BRIDGE - scratch_used {
+                    break;
                 }
-                let len = buf.len() as u64;
-                iovecs.push(io::IoSliceMut::new(buf.as_mut_slice()));
-                pos = offset + len;
+                scratch_used += gap;
+                iov_count = next_count;
+                cursor = entry
+                    .offset
+                    .checked_add(entry.length as u64)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                run_end += 1;
             }
-            preadv_exact(file, &mut iovecs, run_offset)?;
-        }
 
-        idx = run_end;
+            if iov_count == 1 {
+                let entry = &mut entries[idx];
+                read_into(file, &mut entry.buf, entry.offset, entry.length)?;
+            } else {
+                scratch.reserve(scratch_used);
+                preadv_exact(
+                    file,
+                    &mut entries[idx..run_end],
+                    &mut scratch.spare_capacity_mut()[..scratch_used],
+                    iov_count,
+                )?;
+            }
+            idx = run_end;
+        }
+        Ok(())
     }
 
-    Ok(())
+    fn iovec(bytes: &mut [MaybeUninit<u8>]) -> libc::iovec {
+        libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        }
+    }
+
+    fn preadv_exact(
+        file: &File,
+        entries: &mut [ReadEntry],
+        mut scratch: &mut [MaybeUninit<u8>],
+        iov_count: usize,
+    ) -> io::Result<()> {
+        let mut iovecs = Vec::with_capacity(iov_count);
+        let mut offset = entries[0].offset;
+        let mut pos = offset;
+        for entry in entries.iter_mut() {
+            if entry.length == 0 {
+                continue;
+            }
+            let gap = usize::try_from(entry.offset - pos).vortex_expect("gap checked above");
+            if gap > 0 {
+                let (gap_slice, rest) = scratch.split_at_mut(gap);
+                scratch = rest;
+                iovecs.push(iovec(gap_slice));
+            }
+            iovecs.push(iovec(&mut entry.buf.spare_capacity_mut()[..entry.length]));
+            pos = entry.offset + entry.length as u64;
+        }
+
+        let mut remaining = iovecs.as_mut_slice();
+        while !remaining.is_empty() {
+            let count = remaining
+                .len()
+                .try_into()
+                .vortex_expect("bounded by MAX_IOV");
+            let pos = libc::off_t::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
+            // SAFETY: The iovecs borrow disjoint, writable regions of the buffers and scratch.
+            // All allocations stay live and untouched until the synchronous read completes.
+            let read = unsafe { libc::preadv(file.as_raw_fd(), remaining.as_ptr(), count, pos) };
+            if read < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+
+            offset += read as u64;
+            let mut read = usize::try_from(read).vortex_expect("positive byte count");
+            while !remaining.is_empty() && read >= remaining[0].iov_len {
+                read -= remaining[0].iov_len;
+                remaining = &mut remaining[1..];
+            }
+            if read > 0 {
+                remaining[0].iov_base = remaining[0].iov_base.wrapping_byte_add(read);
+                remaining[0].iov_len -= read;
+            }
+        }
+
+        for entry in entries {
+            // SAFETY: preadv consumed every iovec, including exactly `length` spare bytes
+            // for each non-empty entry. Errors return before any lengths are advanced.
+            unsafe { entry.buf.set_len(entry.buf.len() + entry.length) };
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,16 +326,7 @@ pub(crate) async fn read_file_coalesced(
     coalesced: CoalescedReadAtRequest,
 ) -> VortexResult<CoalescedReadResult> {
     if coalesced.sub_ranges.is_empty() {
-        let req = coalesced.request;
-        let buffer = handle
-            .spawn_blocking(move || {
-                let mut buffer = allocator.with_capacity_aligned::<u8>(req.length, req.alignment);
-                // SAFETY: read_exact_at initializes every byte before the buffer is frozen.
-                unsafe { buffer.set_len(req.length) };
-                read_exact_at(&file, buffer.as_mut_slice(), req.offset)?;
-                VortexResult::Ok(BufferHandle::new_host(buffer.freeze()))
-            })
-            .await?;
+        let buffer = read_file_range(file, handle, allocator, coalesced.request).await?;
         Ok(CoalescedReadResult::Single(buffer))
     } else {
         read_file_scattered(file, handle, allocator, coalesced.sub_ranges).await
@@ -347,20 +414,12 @@ impl VortexReadAt for FileReadAt {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        let file = Arc::clone(&self.file);
-        let handle = self.handle.clone();
-        let allocator = self.allocator.clone();
-        async move {
-            handle
-                .spawn_blocking(move || {
-                    let mut buffer = allocator.with_capacity_aligned::<u8>(length, alignment);
-                    // SAFETY: read_exact_at initializes every byte before the buffer is frozen.
-                    unsafe { buffer.set_len(length) };
-                    read_exact_at(&file, buffer.as_mut_slice(), offset)?;
-                    Ok(BufferHandle::new_host(buffer.freeze()))
-                })
-                .await
-        }
+        read_file_range(
+            Arc::clone(&self.file),
+            self.handle.clone(),
+            self.allocator.clone(),
+            ReadAtRequest::new(offset, length, alignment),
+        )
         .boxed()
     }
 
@@ -456,12 +515,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_read_coalesced_reports_eof() -> VortexResult<()> {
+    async fn file_reads_at_eof() -> VortexResult<()> {
         let dir = tempdir()?;
         let path = dir.path().join("short.bin");
         fs::write(&path, b"0123456789")?;
 
         let reader = FileReadAt::open(&path, TokioRuntime::current())?;
+        let alignment = Alignment::new(4096);
+        let tail = reader.read_at(8, 2, alignment).await?.to_host().await;
+        assert_eq!(tail.as_slice(), b"89");
+        assert!(alignment.is_ptr_aligned(tail.as_ptr()));
+        assert!(reader.read_at(8, 3, alignment).await.is_err());
+
         let coalesced = CoalescedReadAtRequest::coalesced(
             ReadAtRequest::new(0, 16, Alignment::none()),
             Arc::from([
