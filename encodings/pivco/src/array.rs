@@ -17,6 +17,7 @@ use pivco::ByteOptions;
 use pivco::BytePredicate;
 use pivco::BytesView;
 use pivco::EncodedBytes;
+use pivco::FormatVersion;
 use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
 use vortex_array::Array;
@@ -69,6 +70,13 @@ use vortex_session::registry::CachedId;
 /// Fixed rather than [`pivco::DEFAULT_BYTE_BLOCK_SIZE`], which differs by target, so that a column
 /// encodes to the same bytes on every machine.
 pub const DEFAULT_BLOCK_SIZE: usize = 16_384;
+
+/// The `pivco` wire format version that `vortex.pivco` stores.
+///
+/// Readers reject a tree that needs a newer version, and the encoders never write one. A later
+/// version needs a new wire ID, such as `vortex.pivco.v2`, so that readers of this one never
+/// see it.
+pub const PIVCO_FORMAT_VERSION: FormatVersion = FormatVersion::V1;
 
 pub(crate) fn map_pivco_err(e: pivco::Error) -> VortexError {
     vortex_err!("PIVCO: {e}")
@@ -256,6 +264,13 @@ impl PivcoData {
         vortex_ensure!(
             last_block_len <= block_size,
             "Pivco last_block_len {last_block_len} must be <= block_size {block_size}"
+        );
+        // A single tree and no feature bits: the tree alone decides the stream's version.
+        vortex_ensure!(
+            tree.version() <= PIVCO_FORMAT_VERSION,
+            "vortex.pivco stores pivco format version {PIVCO_FORMAT_VERSION}, but its tree needs \
+             version {}",
+            tree.version()
         );
         Ok(Self {
             block_size,
@@ -864,8 +879,9 @@ impl Pivco {
     /// Encodes a `u8` [`PrimitiveArray`] with explicit [`ByteOptions`].
     ///
     /// A `block_size` of `0` selects [`DEFAULT_BLOCK_SIZE`]. `segment_blocks` is ignored: the
-    /// array is always coded with a single tree, which its metadata holds. Null slots are coded
-    /// as the most common valid byte, the cheapest symbol to store.
+    /// array is always coded with a single tree, which its metadata holds. `version` is replaced
+    /// by [`PIVCO_FORMAT_VERSION`]. Null slots are coded as the most common valid byte, the
+    /// cheapest symbol to store.
     pub fn encode_with_options(
         array: ArrayView<'_, Primitive>,
         opts: ByteOptions,
@@ -881,7 +897,10 @@ impl Pivco {
         } else {
             opts.block_size
         };
-        let opts = opts.with_block_size(block_size).with_segment_blocks(0);
+        let opts = opts
+            .with_block_size(block_size)
+            .with_segment_blocks(0)
+            .with_version(PIVCO_FORMAT_VERSION);
         let len = array.len();
         let validity = array.validity()?;
         let values = array.as_slice::<u8>();
@@ -921,7 +940,8 @@ impl Pivco {
     /// Encodes a [`BoolArray`] with explicit [`ByteOptions`].
     ///
     /// A `block_size` of `0` selects [`DEFAULT_BLOCK_SIZE`]. `segment_blocks` is ignored: the
-    /// array is always coded with a single tree. Null slots are filled with the majority valid bit.
+    /// array is always coded with a single tree. `version` is replaced by
+    /// [`PIVCO_FORMAT_VERSION`]. Null slots are filled with the majority valid bit.
     pub fn encode_bool_with_options(
         array: ArrayView<'_, Bool>,
         opts: ByteOptions,
@@ -937,7 +957,10 @@ impl Pivco {
         } else {
             opts.block_size
         };
-        let opts = opts.with_block_size(block_size).with_segment_blocks(0);
+        let opts = opts
+            .with_block_size(block_size)
+            .with_segment_blocks(0)
+            .with_version(PIVCO_FORMAT_VERSION);
         let len = array.len();
         let validity = array.validity()?;
         let bits = array.to_bit_buffer();

@@ -23,8 +23,9 @@
 //! | `<`, `<=`, `>`, `>=`, `between` against constants | Spine walk on order-preserving trees |
 //! | Widening `cast` | Decodes directly into the target primitive type |
 //!
-//! The encoding is a member of the `unstable` edition: its wire format may change. Register it
-//! with [`initialize`]:
+//! The buffers and tree use `pivco` wire format version [`PIVCO_FORMAT_VERSION`]. The encoding is
+//! a member of the `unstable` edition: its wire format may change. Register it with
+//! [`initialize`]:
 //!
 //! ```rust
 //! use vortex_session::VortexSession;
@@ -45,6 +46,7 @@ mod compute;
 mod plugin;
 
 pub use array::DEFAULT_BLOCK_SIZE;
+pub use array::PIVCO_FORMAT_VERSION;
 pub use array::Pivco;
 pub use array::PivcoArray;
 pub use array::PivcoArrayExt;
@@ -54,6 +56,7 @@ pub use array::PivcoSlots;
 pub use array::pivco_id;
 pub use pivco::ByteOptions;
 pub use pivco::BytePredicate;
+pub use pivco::FormatVersion;
 pub use pivco::MAX_BYTE_BLOCK_SIZE;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
