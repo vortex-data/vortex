@@ -18,6 +18,8 @@ use crate::Delta;
 pub(crate) mod chunks;
 pub mod delta_compress;
 pub mod delta_decompress;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod transpose;
 
 #[array_slots(Delta)]

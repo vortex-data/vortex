@@ -43,6 +43,8 @@ pub(crate) struct DeltaChunks<T, const LANES: usize> {
     deltas: Deltas<T>,
     num_chunks: usize,
     untranspose: TransposeKernel<T>,
+    #[cfg(target_arch = "aarch64")]
+    neon: bool,
     /// Reused buffers for one chunk. A fresh stack buffer per chunk made decoding about 1.7x
     /// slower.
     scratch: RefCell<Box<Scratch<T>>>,
@@ -120,6 +122,8 @@ where
             deltas,
             num_chunks,
             untranspose: TransposeKernel::untranspose(simd_level()),
+            #[cfg(target_arch = "aarch64")]
+            neon: matches!(size_of::<T>(), 4 | 8) && simd_level().as_neon().is_some(),
             scratch: RefCell::new(Box::new(Scratch {
                 transposed: [T::default(); FL_CHUNK_SIZE],
                 logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],
@@ -127,8 +131,13 @@ where
         })
     }
 
-    /// Decode chunk `chunk` into `output`, in the transposed order of the deltas.
-    fn decode_transposed(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
+    /// Reconstruct one chunk in logical order. The NEON path transposes in registers.
+    fn decode_logical(
+        &self,
+        chunk: usize,
+        scratch: &mut [T; FL_CHUNK_SIZE],
+        output: &mut [MaybeUninit<T>; FL_CHUNK_SIZE],
+    ) {
         let base = self.bases[chunk * LANES..]
             .first_chunk::<LANES>()
             .vortex_expect("one base per lane");
@@ -137,32 +146,46 @@ where
                 let deltas = deltas[chunk * FL_CHUNK_SIZE..]
                     .first_chunk::<FL_CHUNK_SIZE>()
                     .vortex_expect("deltas hold whole chunks");
-                Delta::undelta::<LANES>(deltas, base, output);
+                #[cfg(target_arch = "aarch64")]
+                if self.neon {
+                    // SAFETY: The constructor checked that this CPU supports NEON.
+                    return unsafe { super::neon::undelta(deltas, base, output) };
+                }
+                Delta::undelta::<LANES>(deltas, base, scratch);
             }
             Deltas::Packed(packed) => {
                 let (block, bit_width) = packed.block(chunk);
                 let patches = packed.patches(chunk);
                 if patches.is_empty() {
-                    // SAFETY: `PackedChunks::new` checked that every block holds one chunk at its
-                    // bit width.
-                    unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, output) };
+                    // SAFETY: PackedChunks validated one chunk at this width.
+                    unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, scratch) };
                 } else {
-                    let mut unpacked = [T::default(); FL_CHUNK_SIZE];
-                    // SAFETY: as above.
-                    unsafe { BitPacking::unchecked_unpack(bit_width, block, &mut unpacked) };
-                    for &(index, value) in patches {
-                        unpacked[index] = value;
+                    let unpack = |values: &mut [T; FL_CHUNK_SIZE]| {
+                        // SAFETY: PackedChunks validated one chunk at this width.
+                        unsafe { BitPacking::unchecked_unpack(bit_width, block, values) };
+                        for &(index, value) in patches {
+                            values[index] = value;
+                        }
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    if self.neon {
+                        unpack(scratch);
+                        // SAFETY: The constructor checked that this CPU supports NEON.
+                        return unsafe { super::neon::undelta(scratch, base, output) };
                     }
-                    Delta::undelta::<LANES>(&unpacked, base, output);
+                    let mut unpacked = [T::default(); FL_CHUNK_SIZE];
+                    unpack(&mut unpacked);
+                    Delta::undelta::<LANES>(&unpacked, base, scratch);
                 }
             }
         }
+        self.untranspose.apply_uninit(scratch, output);
     }
 
     pub(crate) fn decode_into(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
-        let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk, transposed);
-        self.untranspose.apply(transposed, output);
+        // SAFETY: MaybeUninit has the same layout as T. T is an unsigned integer and
+        // decode_chunk initializes every element.
+        self.decode_chunk(chunk, unsafe { &mut *output.as_mut_ptr().cast() });
     }
 
     /// Decode every chunk into a buffer of `num_chunks * 1024` values.
@@ -187,8 +210,7 @@ where
 {
     fn decode_chunk(&self, chunk_idx: usize, dst: &mut [MaybeUninit<T>; FL_CHUNK_SIZE]) {
         let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, dst);
+        self.decode_logical(chunk_idx, transposed, dst);
     }
 
     fn decode_indices(&self, chunk_idx: usize, indices: &[usize], dst: &mut [MaybeUninit<T>]) {
@@ -198,8 +220,7 @@ where
             transposed,
             logical,
         } = &mut **scratch;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, logical);
+        self.decode_logical(chunk_idx, transposed, logical);
         for (dst, &index) in dst.iter_mut().zip_eq(indices) {
             // SAFETY: the untranspose initialized every value of the chunk.
             dst.write(unsafe { logical[index].assume_init() });
