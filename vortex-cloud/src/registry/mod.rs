@@ -161,6 +161,21 @@ impl ObjectStoreRegistry for Registry {
     }
 
     fn resolve(&self, to_resolve: &Url) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
+        if to_resolve.query().is_some() {
+            return Err(object_store::Error::Generic {
+                store: "ObjectStoreRegistry",
+                source: "Unsupported URL query. Encode a literal '?' in the object key as %3F."
+                    .into(),
+            });
+        }
+        if to_resolve.fragment().is_some() {
+            return Err(object_store::Error::Generic {
+                store: "ObjectStoreRegistry",
+                source: "Unsupported URL fragment. Encode a literal '#' in the object key as %23."
+                    .into(),
+            });
+        }
+
         let key = url_key(to_resolve);
 
         // 1. Look up the user-registered map first. Every other scheme does this, so an explicit

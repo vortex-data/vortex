@@ -48,6 +48,7 @@ use crate::hash::ArrayEq;
 use crate::hash::ArrayHash;
 use crate::patches::Patches;
 use crate::scalar::ScalarValue;
+use crate::serde::ArrayChildren;
 use crate::validity::Validity;
 
 /// The array [`VTable`] encapsulates logic for an Array type within Vortex.
@@ -313,6 +314,58 @@ pub fn validity_nchildren(validity: &Validity) -> usize {
     match validity {
         Validity::NonNullable | Validity::AllValid => 0,
         Validity::AllInvalid | Validity::Array(_) => 1,
+    }
+}
+
+/// Decodes a validity child at `index`, rejecting non-nullable dtypes.
+///
+/// # Errors
+///
+/// Returns an error if `nullability` is non-nullable, or if the child at `index` cannot be
+/// decoded as a [`Validity::DTYPE`] array of length `len`.
+pub fn deserialize_validity_child(
+    children: &dyn ArrayChildren,
+    index: usize,
+    nullability: Nullability,
+    len: usize,
+) -> VortexResult<Validity> {
+    // A non-nullable node never has a validity child. Accepting one would build an array
+    // whose validity does not match its dtype.
+    vortex_ensure!(
+        nullability.is_nullable(),
+        "A validity child requires a nullable dtype, got a non-nullable dtype"
+    );
+
+    Ok(Validity::Array(children.get(
+        index,
+        &Validity::DTYPE,
+        len,
+    )?))
+}
+
+/// Returns the optional trailing validity child stored at index `required_children` in
+/// `children`, or the validity implied by `nullability` when `children` has only the
+/// `required_children` data children.
+///
+/// # Errors
+///
+/// Returns an error if `children.len()` is neither `required_children` nor
+/// `required_children + 1`, if a non-nullable node has a validity child, or if the validity
+/// child fails to decode.
+pub fn deserialize_validity(
+    children: &dyn ArrayChildren,
+    required_children: usize,
+    nullability: Nullability,
+    len: usize,
+) -> VortexResult<Validity> {
+    match children.len().checked_sub(required_children) {
+        Some(0) => Ok(Validity::from(nullability)),
+        Some(1) => deserialize_validity_child(children, required_children, nullability, len),
+        _ => vortex_bail!(
+            "Expected {required_children} or {} children, got {}",
+            required_children + 1,
+            children.len()
+        ),
     }
 }
 

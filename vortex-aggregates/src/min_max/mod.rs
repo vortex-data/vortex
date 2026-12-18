@@ -258,6 +258,16 @@ pub struct MinMaxPartial {
 }
 
 impl MinMaxPartial {
+    /// Apply the aggregate's NaN policy to extrema returned by an encoding kernel.
+    pub fn from_result(
+        args: AggregateArgs<'_, NumericalAggregateOpts>,
+        result: Option<MinMaxResult>,
+    ) -> VortexResult<Self> {
+        let mut partial = MinMax.empty_partial(args)?;
+        partial.merge(args, result)?;
+        Ok(partial)
+    }
+
     /// Merge a local `MinMaxResult` into this partial state.
     fn merge(
         &mut self,
@@ -390,13 +400,7 @@ impl AggregateFnVTable for MinMax {
         args: AggregateArgs<'_, Self::Options>,
         scalar: &Scalar,
     ) -> VortexResult<Self::Partial> {
-        let mut partial = MinMaxPartial {
-            min: None,
-            max: None,
-        };
-        // `merge` normalizes the parsed extrema: nulls stay empty and NaNs poison or drop.
-        partial.merge(args, MinMaxResult::from_scalar(scalar)?)?;
-        Ok(partial)
+        MinMaxPartial::from_result(args, MinMaxResult::from_scalar(scalar)?)
     }
 
     fn merge_partials(
@@ -631,6 +635,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::is_constant::is_constant;
     use crate::min_max::MinMax;
     use crate::min_max::MinMaxPartial;
     use crate::min_max::MinMaxResult;
@@ -1555,6 +1560,17 @@ mod tests {
             .vortex_expect("should have result");
         assert_eq!(ext_storage_f64(&result.min)?, 1.0);
         assert_eq!(ext_storage_f64(&result.max)?, 3.0);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_cached_extrema_do_not_hide_extension_nans() -> VortexResult<()> {
+        let array = f64_ext_array(buffer![1.0f64, f64::NAN])?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let extrema = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
+            .vortex_expect("one finite value");
+        assert_eq!(extrema.min, extrema.max);
+        assert!(!is_constant(&array, &mut ctx)?);
         Ok(())
     }
 

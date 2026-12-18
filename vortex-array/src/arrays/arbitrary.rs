@@ -80,10 +80,13 @@ impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig<'_>> for ArbitraryArray {
             return Err(IncorrectFormat);
         }
 
-        // When the input runs out, every value reads as zero. Rows past the remaining input
-        // bytes are therefore not controlled by the input, so they only make each run slower.
+        // Wide values can exhaust the input before we finish a chunk. For variable-width and
+        // zero-width values, keep the row count bounded by the number of input bytes.
+        let bytes_per_row = config.dtype.element_size().unwrap_or(1).max(1);
+        let input_rows = u.len() / bytes_per_row;
+
         let min_len = *config.len.start();
-        let max_len = (*config.len.end()).min(u.len()).max(min_len);
+        let max_len = input_rows.clamp(min_len, *config.len.end());
         let len = u.int_in_range(min_len..=max_len)?;
 
         random_array(u, &config.dtype, Some(len), config.ext_generators).map(ArbitraryArray)

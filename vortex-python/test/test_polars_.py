@@ -624,7 +624,7 @@ def test_to_polars_with_predicate_vortex_rejects(tmp_path, predicate):
 
 
 # `vortex.enum`, which keeps the order of a Polars `Enum`, is in the unstable edition.
-UNSTABLE_EDITION = "unstable2026.10.0"
+UNSTABLE_EDITION = "unstable"
 ENUM = pl.Enum(["d", "c", "b", "a"])
 _POLARS_ENUM_ARROW_TYPE = pl.Series("e", ["d"], dtype=ENUM).to_arrow().type
 _NEEDS_ORDERED_POLARS_ENUM = pytest.mark.skipif(

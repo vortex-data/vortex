@@ -409,12 +409,29 @@ fn patched_bitpacked_child_full_and_scalar() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn lazy_sliced_bitpacked_child_fuses() -> VortexResult<()> {
+#[rstest]
+#[case::global(&[2], false)]
+#[case::blocked(&[1, 3, 2, 4], true)]
+fn lazy_sliced_bitpacked_child_fuses(
+    #[case] widths: &[u8],
+    #[case] patched: bool,
+) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let source = make_nonneg_deltas(PType::U32, 4096, 1);
+    // Keep patches on either side of the slice as well as in both retained strips.
+    let source = PrimitiveArray::from_iter((0..4096u32).map(|i| {
+        if patched && matches!(i, 100 | 1137 | 2500 | 3201) {
+            i * 17
+        } else {
+            i / 4
+        }
+    }));
     let delta = Delta::try_from_primitive_array(&source, 1, 1, &mut ctx)?;
-    let bp_delta = wrap_bitpacked(&delta, &[2], &mut ctx)?;
+    let bp_delta = wrap_bitpacked(&delta, widths, &mut ctx)?;
+    assert_eq!(
+        bp_delta.deltas().as_::<BitPacked>().patches().is_some(),
+        patched
+    );
+    assert_arrays_eq!(bp_delta, source, &mut ctx);
     let lanes = lane_count(PType::U32);
     let lazy_deltas = SliceArray::new(bp_delta.deltas().clone(), 1024..3072).into_array();
     let sliced = Delta::try_new(
@@ -428,7 +445,14 @@ fn lazy_sliced_bitpacked_child_fuses() -> VortexResult<()> {
         32,
     )?;
     assert!(PackedDeltas::try_new(sliced.deltas()).is_some());
+    let sliced = sliced.into_array();
     assert_arrays_eq!(sliced, source.as_array().slice(1029..3029)?, &mut ctx);
+    for row in [1029, 1136, 1137, 1138, 2047, 2048, 2499, 2500, 2501, 3028] {
+        assert_eq!(
+            sliced.execute_scalar(row - 1029, &mut ctx)?,
+            source.as_array().execute_scalar(row, &mut ctx)?
+        );
+    }
     Ok(())
 }
 
