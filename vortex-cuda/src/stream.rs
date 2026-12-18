@@ -290,16 +290,21 @@ mod tests {
             .new_stream()
             .map_err(VortexError::external)?;
 
-        // An exact padding multiple leaves the upload as the last device write.
-        let expected = [0x5a_u8; CUDF_VALIDITY_BUFFER_PADDING];
-        let mut source = expected;
-        let handle = ctx.copy_to_device(&source)?;
-        source.fill(0);
+        // Exact padding multiples leave the upload as the last device write. Exercise both
+        // small uploads and pageable buffers that extend past the first 64 KiB.
+        let padding = CUDF_VALIDITY_BUFFER_PADDING;
+        for len in [padding, (64 << 10) + padding, 4 << 20] {
+            let mut source = vec![0x5a_u8; len];
+            let handle = ctx.copy_to_device(&source)?;
+            source.fill(0);
 
-        reader
-            .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
-            .map_err(VortexError::external)?;
-        assert_eq!(source, expected);
+            reader
+                .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
+                .map_err(VortexError::external)?;
+            for (i, byte) in source.into_iter().enumerate() {
+                assert_eq!(byte, 0x5a, "byte {i} of {len}");
+            }
+        }
         Ok(())
     }
 
