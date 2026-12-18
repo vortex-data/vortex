@@ -243,13 +243,28 @@ impl<T: NativePType> PatchReplace<T> {
                 .get(lane + 1)
                 .map_or(self.indices.len(), |n| n.as_());
             let base = chunk * PATCH_CHUNK_SIZE;
-            for (i, &index) in self.indices[first..last].iter().enumerate() {
-                let row = base + usize::from(index);
-                if (begin..end).contains(&row) {
-                    values[row - begin] = self.values[first + i];
-                    if !keep_validity {
-                        validity.set(row - begin, self.valid.value(first + i));
-                    }
+            let positions = &self.indices[first..last];
+            let from = if begin > base {
+                positions.partition_point(|&p| usize::from(p) < begin - base)
+            } else {
+                0
+            };
+            let to = if end - base < PATCH_CHUNK_SIZE {
+                positions.partition_point(|&p| usize::from(p) < end - base)
+            } else {
+                positions.len()
+            };
+            let positions = &positions[from..to];
+            let replacements = &self.values[first + from..first + to];
+            for (&p, &value) in positions.iter().zip(replacements) {
+                values[base + usize::from(p) - begin] = value;
+            }
+            if !keep_validity {
+                for (index, &p) in positions.iter().enumerate() {
+                    validity.set(
+                        base + usize::from(p) - begin,
+                        self.valid.value(first + from + index),
+                    );
                 }
             }
         }
