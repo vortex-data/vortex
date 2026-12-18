@@ -1,3 +1,4 @@
 scratch/
 *.vortex
+!slt/duckdb/data/legacy_geometry_bounds.vortex
 *.parquet

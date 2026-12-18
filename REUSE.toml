@@ -67,6 +67,11 @@ path = "vortex-sqllogictest/slt/clickbench/**/results/*.slt.no"
 SPDX-FileCopyrightText = "Copyright the Vortex contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
+[[annotations]]
+path = "vortex-sqllogictest/slt/duckdb/data/legacy_geometry_bounds.vortex"
+SPDX-FileCopyrightText = "Copyright the Vortex contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
 # Golden files are licensed under CC-BY-4.0.
 [[annotations]]
 path = "**/goldenfiles/**"

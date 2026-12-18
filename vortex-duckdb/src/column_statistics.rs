@@ -11,6 +11,7 @@ use vortex::aggregates::nan_count::NanCount;
 use vortex::aggregates::null_count::NullCount;
 use vortex::aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex::array::match_each_float_ptype;
+use vortex::array::scalar_fn::builtin::operators::contains_float;
 use vortex::dtype::DType;
 use vortex::error::VortexExpect as _;
 use vortex::error::VortexResult;
@@ -39,17 +40,6 @@ impl ColumnStatistics {
                 .and_then(|scalar| scalar.try_to_duckdb_scalar())
                 .ok()
         };
-        let min = stats.min.and_then(to_value);
-        // Vortex's max skips NaN, while DuckDB orders NaN above every other value.
-        let max = if !dtype.is_float() || stats.nan_count == Some(0) {
-            stats.max.and_then(to_value)
-        } else if stats.nan_count.is_some() {
-            to_value(match_each_float_ptype!(dtype.as_ptype(), |F| {
-                ScalarValue::from(F::NAN)
-            }))
-        } else {
-            None
-        };
 
         let max_string_length = stats
             .max_string_length
@@ -58,6 +48,9 @@ impl ColumnStatistics {
         // Useful estimate if we didn't get null count stats
         let has_null = stats.has_null && dtype.is_nullable();
 
+        let (min, max) = stats.into_bounds(&dtype);
+        let min = min.and_then(to_value);
+        let max = max.and_then(to_value);
         let logical_type = LogicalType::try_from(dtype)?;
 
         Ok(Self {
@@ -81,6 +74,32 @@ pub struct ColumnStatisticsAggregate {
 }
 
 impl ColumnStatisticsAggregate {
+    /// Returns the bounds DuckDB can use for the logical column.
+    ///
+    /// DuckDB orders NaN above every number. Vortex skips NaNs, so a stored minimum remains
+    /// valid even when the NaN count is unknown. Any positive count makes NaN the maximum.
+    fn into_bounds(self, dtype: &DType) -> (Option<ScalarValue>, Option<ScalarValue>) {
+        if !contains_float(dtype) {
+            return (self.min, self.max);
+        }
+
+        // Only primitive floats have a NaN count. For nested types and extensions, either
+        // bound could omit a value that contains a NaN.
+        if !dtype.is_float() {
+            return (None, None);
+        }
+
+        let max = match self.nan_count {
+            None => None,
+            Some(0) => self.max,
+            Some(_) => Some(match_each_float_ptype!(dtype.as_ptype(), |F| {
+                ScalarValue::from(F::NAN)
+            })),
+        };
+
+        (self.min, max)
+    }
+
     pub fn new(aggregates: &AggregateStats) -> Self {
         let exact = |aggregate_fn: AggregateFnRef| match aggregates.get(&aggregate_fn) {
             Precision::Exact(value) => value.into_value(),
