@@ -42,7 +42,6 @@ use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
-#[cfg(debug_assertions)]
 use crate::arrays::primitive::integer_is_strict_sorted;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -340,13 +339,8 @@ impl Patches {
                 "Patch indices {max:?}, offset {offset} are longer than the array length {array_len}"
             );
 
-            #[cfg(debug_assertions)]
-            {
-                assert!(
-                    integer_is_strict_sorted(&indices, ctx).unwrap_or(false),
-                    "Patch indices must be strictly increasing"
-                );
-            }
+            let is_sorted = ctx.without_stats(|ctx| integer_is_strict_sorted(&indices, ctx))?;
+            vortex_ensure!(is_sorted, "Patch indices must be strictly increasing");
         }
 
         Ok(Self {
@@ -1934,6 +1928,8 @@ mod test {
     use crate::patches::PatchesMetadata;
     use crate::patches::PrimitiveArray;
     use crate::search_sorted::SearchResult;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -2026,20 +2022,38 @@ mod test {
         Ok(())
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "Patch indices must be strictly increasing")]
-    fn test_new_rejects_repeated_indices() {
+    fn test_new_rejects_repeated_and_unsorted_indices() {
         let mut ctx = SESSION.create_execution_ctx();
-        Patches::new(
+        let repeated = Patches::new(
             5,
             0,
             buffer![1u32, 1].into_array(),
             buffer![10i32, 20].into_array(),
             None,
             &mut ctx,
-        )
-        .unwrap();
+        );
+        assert!(repeated.is_err_and(|err| {
+            err.to_string()
+                .contains("Patch indices must be strictly increasing")
+        }));
+
+        let unsorted_indices = buffer![3u32, 1].into_array();
+        unsorted_indices
+            .statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+        let unsorted = Patches::new(
+            5,
+            0,
+            unsorted_indices,
+            buffer![10i32, 20].into_array(),
+            None,
+            &mut ctx,
+        );
+        assert!(unsorted.is_err_and(|err| {
+            err.to_string()
+                .contains("Patch indices must be strictly increasing")
+        }));
     }
 
     #[test]
