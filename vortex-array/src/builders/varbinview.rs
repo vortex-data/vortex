@@ -35,7 +35,7 @@ use crate::arrays::varbinview::build_views::BinaryView;
 use crate::arrays::varbinview::build_views::MAX_BUFFER_LEN;
 use crate::arrays::varbinview::build_views::extend_views;
 use crate::arrays::varbinview::compact::BufferUtilization;
-use crate::arrays::varbinview::compact::VarBinViewCompactExt;
+use crate::arrays::varbinview::compact::buffer_utilizations_for_mask;
 use crate::builders::ArrayBuilder;
 use crate::builders::LazyBitBufferBuilder;
 use crate::canonical::Canonical;
@@ -368,7 +368,7 @@ impl VarBinViewBuilder {
             .into_iter()
             .zip(utilizations)
             .map(|(buffer, utilization)| {
-                match compaction_strategy(utilization, self.compaction_threshold) {
+                match compaction_strategy(utilization, self.compaction_threshold, false) {
                     CompactionStrategy::KeepFull => CompactedSlot::Kept {
                         index: self.completed.push(buffer),
                     },
@@ -864,32 +864,89 @@ impl VarBinViewBuilder {
         }
     }
 
+    pub(crate) fn all_buffers_kept(
+        utilizations: &[BufferUtilization],
+        threshold: f64,
+        slice_subranges: bool,
+    ) -> bool {
+        threshold <= 0.0
+            || utilizations.iter().all(|u| {
+                compaction_strategy(u, threshold, slice_subranges) == CompactionStrategy::KeepFull
+            })
+    }
+
     pub(crate) fn append_varbinview_array(
         &mut self,
         array: ArrayView<'_, VarBinView>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
+        let mask = array.varbinview_validity().execute_mask(array.len(), ctx)?;
+        let buffers = if self.compaction_threshold <= 0.0 {
+            BuffersWithOffsets::all_kept_unmodified(array)
+        } else {
+            let utilizations =
+                buffer_utilizations_for_mask(array.views(), array.data_buffers(), &mask);
+            BuffersWithOffsets::from_utilizations(
+                array,
+                &utilizations,
+                self.compaction_threshold,
+                false,
+            )
+        };
+        self.append_varbinview_array_with_buffers(array, &mask, buffers);
+        Ok(())
+    }
+
+    pub(crate) fn append_varbinview_array_with_utilizations(
+        &mut self,
+        array: ArrayView<'_, VarBinView>,
+        mask: &Mask,
+        utilizations: &[BufferUtilization],
+        slice_subranges: bool,
+    ) {
+        let buffers = BuffersWithOffsets::from_utilizations(
+            array,
+            utilizations,
+            self.compaction_threshold,
+            slice_subranges,
+        );
+        self.append_varbinview_array_with_buffers(array, mask, buffers);
+    }
+
+    fn append_varbinview_array_with_buffers(
+        &mut self,
+        array: ArrayView<'_, VarBinView>,
+        mask: &Mask,
+        buffers: BuffersWithOffsets,
+    ) {
         self.flush_in_progress();
 
-        let mask = array.varbinview_validity().execute_mask(array.len(), ctx)?;
+        self.nulls.append_validity_mask(mask);
 
-        self.nulls.append_validity_mask(&mask);
-
-        let view_adjustment =
-            self.completed
-                .extend_from_compaction(BuffersWithOffsets::from_array(
-                    array,
-                    self.compaction_threshold,
-                    ctx,
-                ));
+        let view_adjustment = self.completed.extend_from_compaction(buffers);
 
         match view_adjustment {
-            ViewAdjustment::Precomputed(adjustment) => self.views_builder.extend_trusted(
-                array
-                    .views()
-                    .iter()
-                    .map(|view| adjustment.adjust_view(view)),
-            ),
+            ViewAdjustment::Precomputed(adjustment) => match mask {
+                Mask::AllTrue(_) => self.views_builder.extend_trusted(
+                    array
+                        .views()
+                        .iter()
+                        .map(|view| adjustment.adjust_view(view)),
+                ),
+                Mask::AllFalse(_) => {
+                    self.views_builder
+                        .push_n(BinaryView::empty_view(), array.len());
+                }
+                Mask::Values(v) => {
+                    let views = array.views();
+                    let start = self.views_builder.len();
+                    self.views_builder
+                        .push_n(BinaryView::empty_view(), array.len());
+                    v.bit_buffer().for_each_set_index(|idx| {
+                        self.views_builder[start + idx] = adjustment.adjust_view(&views[idx]);
+                    });
+                }
+            },
             ViewAdjustment::Rewriting(adjustment) => match mask {
                 Mask::AllTrue(_) => {
                     for (idx, &view) in array.views().iter().enumerate() {
@@ -913,8 +970,6 @@ impl VarBinViewBuilder {
                 }
             },
         }
-
-        Ok(())
     }
 }
 
@@ -1279,32 +1334,20 @@ enum BuffersWithOffsets {
 }
 
 impl BuffersWithOffsets {
-    pub fn from_array(
+    pub fn from_utilizations(
         array: ArrayView<'_, VarBinView>,
+        buffer_utilizations: &[BufferUtilization],
         compaction_threshold: f64,
-        ctx: &mut ExecutionCtx,
+        slice_subranges: bool,
     ) -> Self {
-        if compaction_threshold == 0.0 {
-            return Self::AllKept {
-                buffers: Arc::from(
-                    array
-                        .data_buffers()
-                        .iter()
-                        .cloned()
-                        .map(|b| b.unwrap_host())
-                        .collect_vec(),
-                ),
-                offsets: None,
-            };
+        if compaction_threshold <= 0.0 {
+            return Self::all_kept_unmodified(array);
         }
 
-        let buffer_utilizations = array
-            .buffer_utilizations(ctx)
-            .vortex_expect("buffer_utilizations in BuffersWithOffsets::from_array");
         let mut has_rewrite = false;
         let mut has_nonzero_offset = false;
         for utilization in buffer_utilizations.iter() {
-            match compaction_strategy(utilization, compaction_threshold) {
+            match compaction_strategy(utilization, compaction_threshold, slice_subranges) {
                 CompactionStrategy::KeepFull => continue,
                 CompactionStrategy::Slice { .. } => has_nonzero_offset = true,
                 CompactionStrategy::Rewrite => has_rewrite = true,
@@ -1315,7 +1358,7 @@ impl BuffersWithOffsets {
             .iter()
             .zip(array.data_buffers().iter())
             .map(|(utilization, buffer)| {
-                match compaction_strategy(utilization, compaction_threshold) {
+                match compaction_strategy(utilization, compaction_threshold, slice_subranges) {
                     CompactionStrategy::KeepFull => (Some(buffer.as_host().clone()), 0),
                     CompactionStrategy::Slice { start, end } => (
                         Some(buffer.as_host().slice(start as usize..end as usize)),
@@ -1366,6 +1409,20 @@ impl BuffersWithOffsets {
             }
         }
     }
+
+    pub fn all_kept_unmodified(array: ArrayView<'_, VarBinView>) -> Self {
+        Self::AllKept {
+            buffers: Arc::from(
+                array
+                    .data_buffers()
+                    .iter()
+                    .cloned()
+                    .map(|b| b.unwrap_host())
+                    .collect_vec(),
+            ),
+            offsets: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1383,16 +1440,21 @@ enum CompactionStrategy {
 fn compaction_strategy(
     buffer_utilization: &BufferUtilization,
     threshold: f64,
+    slice_subranges: bool,
 ) -> CompactionStrategy {
-    match buffer_utilization.overall_utilization() {
-        // rewrite empty or not used buffers TODO(os): maybe keep them
-        0.0 => CompactionStrategy::Rewrite,
-        utilised if utilised >= threshold => CompactionStrategy::KeepFull,
-        _ if buffer_utilization.range_utilization() >= threshold => {
-            let Range { start, end } = buffer_utilization.range();
-            CompactionStrategy::Slice { start, end }
-        }
-        _ => CompactionStrategy::Rewrite,
+    if buffer_utilization.used() == 0 {
+        return CompactionStrategy::Rewrite;
+    }
+    let Range { start, end } = buffer_utilization.range();
+    let is_strict_subrange = start > 0 || end < buffer_utilization.len();
+    if (!slice_subranges || !is_strict_subrange)
+        && buffer_utilization.overall_utilization() >= threshold
+    {
+        CompactionStrategy::KeepFull
+    } else if buffer_utilization.range_utilization() >= threshold {
+        CompactionStrategy::Slice { start, end }
+    } else {
+        CompactionStrategy::Rewrite
     }
 }
 
