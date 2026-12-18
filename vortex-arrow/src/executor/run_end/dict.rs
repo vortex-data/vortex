@@ -13,7 +13,6 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_error::VortexResult;
 
 use super::ree_data_type;
