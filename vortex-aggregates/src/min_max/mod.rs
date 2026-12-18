@@ -61,11 +61,11 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 
 /// The minimum and maximum non-null values of an array, or `None` if there are no non-null values.
 ///
-/// NaN handling for float inputs is controlled by [`NumericalAggregateOpts`]: with `skip_nans` (the
-/// default) NaN values are ignored and the cached `Stat::Min`/`Stat::Max` statistics are consulted
-/// and updated. With `skip_nans=false`, any NaN value in a float array poisons both extrema to
-/// NaN; an exact `Stat::NaNCount` statistic shortcircuits the NaN scan in either direction. The
-/// same applies to extension arrays stored as floats.
+/// With the default [`NumericalAggregateOpts`], this function skips NaNs and caches [`Stat::Min`]
+/// and [`Stat::Max`]. With `skip_nans=false`, any NaN makes both extrema NaN.
+///
+/// Extensions backed by floats follow the same rules through their storage arrays. Only primitive
+/// float arrays support [`Stat::NaNCount`].
 ///
 /// Fixed-size binary values are compared lexicographically by unsigned byte.
 ///
@@ -613,6 +613,8 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::dtype::BigCast;
+    use vortex_array::dtype::Claim;
+    use vortex_array::dtype::Claims;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
@@ -1521,6 +1523,10 @@ mod tests {
             DType::Primitive(PType::F64, Nullability::NonNullable)
         }
 
+        fn claims(_metadata: &Self::Metadata) -> Claims {
+            Claims::none().with(Claim::Ord)
+        }
+
         fn unpack_native<'a>(
             _extension_dtype: &'a ExtDType<Self>,
             storage_value: &'a ScalarValue,
@@ -1567,10 +1573,23 @@ mod tests {
     fn equal_cached_extrema_do_not_hide_extension_nans() -> VortexResult<()> {
         let array = f64_ext_array(buffer![1.0f64, f64::NAN])?;
         let mut ctx = SESSION.create_execution_ctx();
+
         let extrema = min_max(&array, &mut ctx, NumericalAggregateOpts::default())?
-            .vortex_expect("one finite value");
+            .vortex_expect("the extension contains one finite value");
         assert_eq!(extrema.min, extrema.max);
+
+        // Simulate a raw cache with an invalid zero count on the extension.
+        array
+            .statistics()
+            .set(Stat::NaNCount, Precision::exact(0u64));
+
+        assert!(array.statistics().get(Stat::NaNCount).is_absent());
         assert!(!is_constant(&array, &mut ctx)?);
+
+        let extrema = min_max(&array, &mut ctx, KEEP_NANS)?
+            .vortex_expect("the extension contains a finite value and a NaN");
+        assert!(ext_storage_f64(&extrema.max)?.is_nan());
+
         Ok(())
     }
 

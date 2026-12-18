@@ -20,6 +20,8 @@ use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -102,6 +104,10 @@ impl ExtVTable for NonZero {
 
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
         DType::Primitive(*metadata, Nullability::NonNullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {
@@ -223,6 +229,10 @@ impl ExtVTable for NullableOnlyI32 {
 
     fn storage_dtype(_metadata: &Self::Metadata) -> DType {
         DType::Primitive(PType::I32, Nullability::Nullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn allows_non_nullable(_metadata: &Self::Metadata) -> bool {

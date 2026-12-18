@@ -14,22 +14,26 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
+use vortex_array::stats::StatsSet;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -193,6 +197,36 @@ fn min_of_nulls_is_not_panic() -> VortexResult<()> {
         .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
 
     assert_eq!(min, None);
+    Ok(())
+}
+
+#[test]
+fn cached_storage_stats_require_logical_claims() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let storage = PrimitiveArray::from_iter([1i32, 2]).into_array();
+    let dtype = ForeignExtDType::from_parts(
+        *CachedId::new("test.opaque"),
+        vec![],
+        storage.dtype().clone(),
+    )?;
+    let array = ExtensionArray::try_new(dtype, storage)?.into_array();
+    let stats = array.statistics();
+
+    let mut stored = StatsSet::of(Stat::Min, Precision::exact(1i32));
+    stored.set(Stat::IsSorted, Precision::exact(true));
+    stored.set(Stat::IsConstant, Precision::exact(false));
+    stats.set_all(stored);
+
+    for stat in [Stat::Min, Stat::IsSorted, Stat::IsConstant] {
+        assert!(stats.get(stat).is_absent());
+        assert_eq!(stats.compute_stat(stat, &mut ctx)?, None);
+        assert_eq!(crate::compute_stat(&array, stat, &mut ctx)?, None);
+    }
+
+    assert_eq!(stats.compute_is_sorted(&mut ctx), None);
+    assert_eq!(stats.compute_is_constant(&mut ctx), None);
+    assert_eq!(stats.compute_null_count(&mut ctx), Some(0));
+
     Ok(())
 }
 

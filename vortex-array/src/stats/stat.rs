@@ -15,6 +15,7 @@ use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnRef;
 use crate::aggregate_fn::EmptyOptions;
 use crate::aggregate_fn::NumericalAggregateOpts;
+use crate::dtype::Claim;
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::MAX_PRECISION;
@@ -158,6 +159,23 @@ impl Stat {
     /// Whether the statistic has the same dtype as the array it's computed on
     pub fn has_same_dtype_as_array(&self) -> bool {
         matches!(self, Stat::Min | Stat::Max)
+    }
+
+    /// Returns whether `dtype` holds the claims that this statistic requires.
+    ///
+    /// Bounds and sortedness require [`Claim::Ord`]. Constancy requires [`Claim::Eq`].
+    /// Other statistics require neither claim.
+    ///
+    /// Readers use [`Self::dtype`] to decode old storage bounds even when the logical type lacks
+    /// [`Claim::Ord`]. They must check the claims before using those bounds.
+    pub fn has_required_claims(&self, dtype: &DType) -> bool {
+        match self {
+            Self::IsConstant => dtype.holds(Claim::Eq),
+            Self::Min | Self::Max | Self::IsSorted | Self::IsStrictSorted => {
+                dtype.holds(Claim::Ord)
+            }
+            Self::NullCount | Self::NaNCount | Self::Sum | Self::UncompressedSizeInBytes => true,
+        }
     }
 
     /// Return the [`DType`] of the statistic scalar assuming the array is of the given [`DType`].

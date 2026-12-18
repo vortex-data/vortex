@@ -16,6 +16,7 @@ use vortex_error::vortex_bail;
 pub(crate) use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_session::VortexSession;
 
+use crate::layouts::file_stats::writable_stat_dtype;
 use crate::layouts::variant::contains_variant;
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
@@ -99,7 +100,7 @@ pub(crate) fn zone_map_state_dtype(
     {
         return None;
     }
-    aggregate_state_dtype(column_dtype, aggregate_fn)
+    writable_stat_dtype(column_dtype, aggregate_fn)
         .filter(|state_dtype| !contains_variant(state_dtype))
 }
 

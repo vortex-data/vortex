@@ -9,6 +9,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::scalar::Scalar;
@@ -21,6 +22,8 @@ use vortex_session::VortexSession;
 
 use crate::is_constant::is_constant;
 use crate::is_constant::supports_is_constant;
+use crate::is_sorted::IsSorted;
+use crate::is_sorted::IsSortedOptions;
 use crate::is_sorted::is_sorted;
 use crate::is_sorted::is_strict_sorted;
 use crate::min_max::MinMaxResult;
@@ -43,13 +46,17 @@ static BUILTINS: LazyLock<VortexSession> = LazyLock::new(|| {
 /// that has [`initialize`](crate::initialize) applied, but it does not need the session to have
 /// the built-in aggregates registered. Encoding kernels are still found in the session.
 ///
-/// Returns the cached value if it is exact. For arrays with device-resident buffers, returns
-/// `None` unless the statistic is cached as exact.
+/// Returns `None` when the logical dtype lacks a required claim, even for an exact cache hit.
+/// For arrays with device-resident buffers, returns `None` unless the statistic is cached as exact.
 pub fn compute_stat(
     array: &ArrayRef,
     stat: Stat,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
+    if !stat.has_required_claims(array.dtype()) {
+        return Ok(None);
+    }
+
     if let Precision::Exact(value) = array.statistics().get(stat) {
         return Ok(Some(value));
     }
@@ -88,8 +95,26 @@ pub(crate) fn compute_uncached(
                 Some(is_constant(array, ctx)?.into())
             }
         }
-        Stat::IsSorted => Some(is_sorted(array, ctx)?.into()),
-        Stat::IsStrictSorted => Some(is_strict_sorted(array, ctx)?.into()),
+        Stat::IsSorted | Stat::IsStrictSorted => {
+            let options = IsSortedOptions {
+                strict: stat == Stat::IsStrictSorted,
+            };
+            let dtype = array.dtype();
+
+            // The boolean helpers return false for unsupported storage. Caching that result
+            // would mark the extension as unsorted.
+            if dtype.is_extension() && IsSorted.return_dtype(&options, dtype).is_none() {
+                return Ok(None);
+            }
+
+            let sorted = if options.strict {
+                is_strict_sorted(array, ctx)?
+            } else {
+                is_sorted(array, ctx)?
+            };
+
+            Some(sorted.into())
+        }
         Stat::UncompressedSizeInBytes => Stat::UncompressedSizeInBytes
             .dtype(array.dtype())
             .is_some()

@@ -60,6 +60,10 @@ pub fn stat_expr(
     aggregate_fn: &AggregateFnRef,
     session: &VortexSession,
 ) -> Option<BoundExpression> {
+    // A derivation can return a literal without reading a materialized state, but it still
+    // cannot support an aggregate whose result type is undefined for this expression.
+    aggregate_fn.return_dtype(expr.dtype())?;
+
     // Even an equality predicate can turn into a range check during pruning. Check the
     // logical order before deriving bounds from a literal or reading them from a column.
     if (aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>()) && !expr.dtype().holds(Claim::Ord) {
@@ -72,11 +76,8 @@ pub fn stat_expr(
         return derivation.derive_stat(expr, aggregate_fn, session);
     }
 
-    // The aggregate may not support the expression's dtype, e.g. min/max over structs,
-    // even when the predicate itself is well-typed. Such stats cannot be lowered later,
-    // so do not reference them in the rewrite.
-    aggregate_fn
-        .return_dtype(expr.dtype())
-        .is_some()
-        .then(|| bound::stat(expr.clone(), aggregate_fn.clone()))
+    // A direct reference reads a materialized state, so the state dtype must exist as well.
+    aggregate_fn.state_dtype(expr.dtype())?;
+
+    Some(bound::stat(expr.clone(), aggregate_fn.clone()))
 }

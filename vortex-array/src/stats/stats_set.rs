@@ -17,6 +17,7 @@ use vortex_error::vortex_panic;
 use crate::dtype::DType;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::scalar_fn::builtin::operators::contains_float;
 use crate::stats::IsConstant;
 use crate::stats::IsSorted;
 use crate::stats::IsStrictSorted;
@@ -239,15 +240,19 @@ impl StatsSet {
 
 /// Builds the typed [`Scalar`] for `stat` over an array of `dtype` from its stored value.
 fn stat_scalar(values: &StatsSet, stat: Stat, dtype: &DType) -> Precision<Scalar> {
-    values.get_ref(stat).map(|value| {
-        let stat_dtype = stat
-            .dtype(dtype)
-            .vortex_expect("Must have valid dtype if value is present");
+    if !stat.has_required_claims(dtype) {
+        return Precision::Absent;
+    }
+
+    values.get_ref(stat).and_then(|value| {
+        // A raw cache can contain a statistic that the column does not support, such as
+        // `NaNCount` on an extension backed by floats.
+        let stat_dtype = stat.dtype(dtype)?;
         Scalar::validate(&stat_dtype, Some(value))
             .vortex_expect("failed to construct a scalar statistic");
 
         // SAFETY: The value was validated against the dtype above.
-        unsafe { Scalar::new_unchecked(stat_dtype, Some(value.clone())) }
+        Some(unsafe { Scalar::new_unchecked(stat_dtype, Some(value.clone())) })
     })
 }
 
@@ -505,30 +510,35 @@ impl MutTypedStatsSetRef<'_, '_> {
     }
 
     fn merge_is_constant(&mut self, other: &TypedStatsSetRef) {
-        let self_const = self.values.get_bool(Stat::IsConstant);
-        let other_const = other.values.get_bool(Stat::IsConstant);
+        if !Stat::IsConstant.has_required_claims(self.dtype) {
+            self.clear(Stat::IsConstant);
+            return;
+        }
 
-        match (self_const, other_const) {
-            // A non-constant part makes the whole array non-constant.
-            (Precision::Exact(false), _) | (_, Precision::Exact(false)) => {
-                self.set(Stat::IsConstant, Precision::exact(false));
-            }
-            (Precision::Exact(true), Precision::Exact(true)) => {
-                // Both mins have the same dtype, so comparing the values is the same as comparing
-                // scalars.
-                let self_min = self.values.get_ref(Stat::Min).as_exact();
-                let other_min = other.values.get_ref(Stat::Min).as_exact();
+        let left = self.values.get_bool(Stat::IsConstant).as_exact();
+        let right = other.values.get_bool(Stat::IsConstant).as_exact();
 
-                match (self_min, other_min) {
-                    (Some(self_min), Some(other_min)) => {
-                        let is_constant = self_min == other_min;
-                        self.set(Stat::IsConstant, Precision::exact(is_constant));
-                    }
-                    // Without both exact mins, e.g. for an all-null part, the parts cannot be
-                    // compared.
-                    _ => self.clear(Stat::IsConstant),
-                }
+        if left == Some(false) || right == Some(false) {
+            self.set(Stat::IsConstant, Precision::exact(false));
+            return;
+        }
+
+        // Two constant chunks can hold different values. Using their minima to compare those
+        // values requires ordering.
+        let both_constant = left == Some(true) && right == Some(true);
+        if !both_constant || !Stat::Min.has_required_claims(self.dtype) {
+            self.clear(Stat::IsConstant);
+            return;
+        }
+
+        let left_min = self.values.get_ref(Stat::Min).as_exact();
+        let right_min = other.values.get_ref(Stat::Min).as_exact();
+
+        match (left_min, right_min) {
+            (Some(left), Some(right)) => {
+                self.set(Stat::IsConstant, Precision::exact(left == right));
             }
+            // An all-null chunk has no minimum to compare.
             _ => self.clear(Stat::IsConstant),
         }
     }
@@ -547,46 +557,42 @@ impl MutTypedStatsSetRef<'_, '_> {
         stat: Stat,
         cmp: F,
     ) {
-        if (Precision::Exact(true), Precision::Exact(true))
-            == (self.values.get_bool(stat), other.values.get_bool(stat))
-        {
-            // There might be no stat because it was dropped, or it doesn't exist
-            // (e.g. an all null array).
-            // We assume that it was the dropped case since the doesn't exist might imply sorted,
-            // but this in-precision is correct.
-            if let (Some(self_max), Some(other_min)) = (
-                self.get_scalar_bound::<Max>().and_then(|v| v.max_value()),
-                other.get_scalar_bound::<Min>().and_then(|v| v.min_value()),
-            ) {
-                if cmp(&self_max, &other_min) {
-                    // Min and Max skip nulls and NaNs, so boundary order only proves sortedness
-                    // when `other` cannot start with a null (nulls sort first) and neither chunk
-                    // can hide a NaN (+NaN sorts after max, -NaN sorts before min under total
-                    // float ordering).
-                    let other_no_nulls = !other.dtype.is_nullable()
-                        || matches!(
-                            other.values.get_usize(Stat::NullCount),
-                            Precision::Exact(0) | Precision::Inexact(0)
-                        );
-                    let no_nans = !(has_nan_values(self.dtype) || has_nan_values(other.dtype))
-                        || (matches!(
-                            self.values.get_usize(Stat::NaNCount),
-                            Precision::Exact(0) | Precision::Inexact(0)
-                        ) && matches!(
-                            other.values.get_usize(Stat::NaNCount),
-                            Precision::Exact(0) | Precision::Inexact(0)
-                        ));
-                    if other_no_nulls && no_nans {
-                        // keep value
-                        return;
-                    }
-                } else {
-                    self.set(stat, Precision::inexact(false));
-                    return;
-                }
-            }
+        let left = self.values.get_bool(stat);
+        let right = other.values.get_bool(stat);
+
+        if left != Precision::Exact(true) || right != Precision::Exact(true) {
+            self.clear(stat);
+            return;
         }
-        self.clear(stat);
+
+        // A missing bound can mean that the chunk is all null or that the writer omitted it.
+        let left_max = self.get_scalar_bound::<Max>().and_then(|v| v.max_value());
+        let right_min = other.get_scalar_bound::<Min>().and_then(|v| v.min_value());
+
+        let (Some(left_max), Some(right_min)) = (left_max, right_min) else {
+            self.clear(stat);
+            return;
+        };
+
+        if !cmp(&left_max, &right_min) {
+            self.set(stat, Precision::inexact(false));
+            return;
+        }
+
+        // Bounds skip nulls and NaNs. Nulls sort first, so a leading null in the right chunk
+        // can break the order. A NaN can sort outside the bounds of either chunk.
+        let right_has_no_nulls = !other.dtype.is_nullable()
+            || matches!(
+                other.values.get_usize(Stat::NullCount),
+                Precision::Exact(0) | Precision::Inexact(0)
+            );
+
+        if !right_has_no_nulls
+            || !is_nan_free(self.dtype, self.values)
+            || !is_nan_free(other.dtype, other.values)
+        {
+            self.clear(stat);
+        }
     }
 
     fn merge_null_count(&mut self, other: &TypedStatsSetRef) {
@@ -616,21 +622,25 @@ impl MutTypedStatsSetRef<'_, '_> {
     }
 }
 
-fn has_nan_values(dtype: &DType) -> bool {
-    match dtype {
-        DType::Extension(ext_dtype) => has_nan_values(ext_dtype.storage_dtype()),
-        _ => dtype.is_float(),
+/// Only primitive floats support [`Stat::NaNCount`]. For those columns, even an inexact count
+/// of zero rules out NaNs because the count is an upper bound.
+fn is_nan_free(dtype: &DType, stats: &StatsSet) -> bool {
+    if !dtype.is_float() {
+        return !contains_float(dtype);
     }
+
+    matches!(
+        stats.get_usize(Stat::NaNCount),
+        Precision::Exact(0) | Precision::Inexact(0)
+    )
 }
 
 #[cfg(test)]
-mod test {
-
+mod tests {
     use rstest::rstest;
     use smallvec::smallvec;
     use vortex_error::VortexResult;
 
-    use super::has_nan_values;
     use crate::dtype::DType;
     use crate::dtype::DecimalDType;
     use crate::dtype::MAX_PRECISION;
@@ -642,6 +652,7 @@ mod test {
     use crate::dtype::i256;
     use crate::scalar::DecimalValue;
     use crate::scalar::ScalarValue;
+    use crate::scalar_fn::builtin::operators::contains_float;
     use crate::stats::IsConstant;
     use crate::stats::Precision;
     use crate::stats::Stat;
@@ -1225,7 +1236,7 @@ mod test {
         #[case] right_extra: Option<(Stat, Precision<ScalarValue>)>,
         #[case] expected: Precision<ScalarValue>,
     ) -> VortexResult<()> {
-        let (max, min) = if has_nan_values(&dtype) {
+        let (max, min) = if contains_float(&dtype) {
             (ScalarValue::from(1.0f64), ScalarValue::from(2.0f64))
         } else {
             (ScalarValue::from(2i32), ScalarValue::from(3i32))

@@ -226,6 +226,13 @@ impl StatBinder for ZoneMapStatsBinder<'_> {
             "Stats predicate root dtype does not match zone-map column dtype"
         );
 
+        // An old zone map can contain storage bounds that would prune matching rows.
+        if let Some(stat) = Stat::from_aggregate_fn(aggregate_fn)
+            && !stat.has_required_claims(self.column_dtype)
+        {
+            return Ok(None);
+        }
+
         if let Some(stat_expr) = self.aggregate_field_expr(aggregate_fn) {
             return Ok(Some(self.bind_target(stat_expr)?));
         }
