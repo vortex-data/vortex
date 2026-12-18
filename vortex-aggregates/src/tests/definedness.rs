@@ -557,8 +557,7 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
                     .accumulate(batch, &mut ctx)
                     .expect_err("no canonical list kernel");
                 assert!(
-                    err.to_string()
-                        .contains("Unsupported canonical type for min_max"),
+                    err.to_string().contains("Unsupported type for min_max"),
                     "{err}"
                 );
                 continue;

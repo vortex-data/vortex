@@ -25,7 +25,7 @@ use crate::is_sorted::is_sorted;
 use crate::is_sorted::is_strict_sorted;
 use crate::min_max::MinMaxResult;
 use crate::min_max::min_max;
-use crate::min_max::supports_min_max_stat;
+use crate::min_max::supports_min_max;
 use crate::nan_count::nan_count;
 use crate::sum::sum;
 use crate::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
@@ -72,7 +72,7 @@ pub(crate) fn compute_uncached(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
     Ok(match stat {
-        Stat::Min | Stat::Max if !supports_min_max_stat(array) => None,
+        Stat::Min | Stat::Max if !supports_min_max(array.dtype()) => None,
         Stat::Min => min_max(array, ctx, NumericalAggregateOpts::default())?
             .map(|MinMaxResult { min, max: _ }| min),
         Stat::Max => min_max(array, ctx, NumericalAggregateOpts::default())?

@@ -77,7 +77,7 @@ pub enum ZoneMapAggregates {
     /// Exactly these aggregates.
     ///
     /// They are not filtered by dtype: a write fails for a column whose dtype one of them has no
-    /// state for, rather than leaving it out. An empty list writes no zone map.
+    /// state for or cannot compute, rather than leaving it out. An empty list writes no zone map.
     Explicit(Arc<[AggregateFnRef]>),
 }
 
@@ -385,7 +385,8 @@ impl LayoutStrategy for ZonedStrategy {
                 // worse than the caller asked for, with nothing in the output saying so.
                 for aggregate_fn in aggregates.iter() {
                     vortex_ensure!(
-                        zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
+                        !lacks_min_max_kernel(aggregate_fn, &column_dtype)
+                            && zone_map_state_dtype(&column_dtype, aggregate_fn).is_some(),
                         "Aggregate {} has no zone map state for a column of dtype {}",
                         aggregate_fn.id(),
                         dtype
@@ -915,15 +916,36 @@ mod tests {
     }
 
     #[test]
-    fn list_bounds_require_an_explicit_zone_map_request() {
+    fn list_bounds_are_not_default_zone_map_aggregates() {
         let dtype = DType::list(PType::I32, Nullability::Nullable);
         let ctx = LayoutWriterContext::new(ArrayContext::empty());
         let defaults = default_aggregates_with_state(&dtype, &ctx);
 
         for bound in [Min.bind(Default::default()), Max.bind(Default::default())] {
             assert!(!defaults.contains(&bound));
-            assert_eq!(zone_map_state_dtype(&dtype, &bound), Some(dtype.clone()));
         }
+    }
+
+    #[test]
+    fn explicit_list_bounds_fail_the_write() {
+        let with_min = ZoneMapOptions::new(zone_len(3), [Min.bind(Default::default())]);
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            zoned(3).with_default_zone_maps([with_min]),
+        );
+        let element = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let list = Scalar::list(element, vec![1i32.into()], Nullability::Nullable);
+        let lists = ConstantArray::new(list, 3).into_array();
+
+        let error = write(strategy, lists)
+            .err()
+            .vortex_expect("a list column has no min kernel");
+
+        assert!(
+            error.to_string().contains("has no zone map state"),
+            "{error}"
+        );
     }
 
     #[test]
