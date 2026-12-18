@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -91,9 +92,8 @@ pub enum CoalescedReadResult {
 /// A stream of positional read results, yielded as each request completes.
 pub type ReadAtStream = BoxStream<'static, (ReadAtRequest, VortexResult<BufferHandle>)>;
 
-/// A stream of coalesced read results, yielded as each physical request completes.
-pub type CoalescedReadAtStream =
-    BoxStream<'static, (ReadAtRequest, VortexResult<CoalescedReadResult>)>;
+/// Coalesced read results paired with their zero-based index in the submitted batch.
+pub type CoalescedReadAtStream = BoxStream<'static, (usize, VortexResult<CoalescedReadResult>)>;
 
 impl CoalesceConfig {
     /// Creates a new coalesce configuration.
@@ -179,13 +179,34 @@ pub trait VortexReadAt: Send + Sync + 'static {
 
     /// Request multiple physical reads that may each scatter into target sub-ranges.
     ///
+    /// Yield each request's index exactly once, as the read completes. Requests with the same
+    /// physical range can have different targets.
+    ///
     /// Defaults to [`VortexReadAt::read_ranges`], returning [`CoalescedReadResult::Single`].
     fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
         let flat: Arc<[ReadAtRequest]> = requests.iter().map(|r| r.request).collect();
-        self.read_ranges(flat)
-            .map(|(req, result)| (req, result.map(CoalescedReadResult::Single)))
+        // read_ranges returns the physical range without its batch index. A full buffer works
+        // for any matching set of targets, so each completion can take any unused matching index.
+        let mut pending = (0..flat.len()).collect::<Vec<_>>();
+        self.read_ranges(Arc::clone(&flat))
+            .filter_map(move |(request, result)| {
+                let Some(index) = take_range_index(&flat, &mut pending, request) else {
+                    tracing::warn!(?request, "reader returned an unknown range");
+                    return future::ready(None);
+                };
+                future::ready(Some((index, result.map(CoalescedReadResult::Single))))
+            })
             .boxed()
     }
+}
+
+fn take_range_index(
+    ranges: &[ReadAtRequest],
+    pending: &mut Vec<usize>,
+    request: ReadAtRequest,
+) -> Option<usize> {
+    let pos = pending.iter().position(|&i| ranges[i] == request)?;
+    Some(pending.swap_remove(pos))
 }
 
 impl VortexReadAt for Arc<dyn VortexReadAt> {
@@ -452,12 +473,13 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         let total_size = self.metrics.total_size.clone();
         let start = Instant::now();
         self.read
-            .read_coalesced(requests)
-            .map(move |(request, result)| {
-                durations.update(start.elapsed());
-                sizes.update(request.length as f64);
-                total_size.add(request.length as u64);
-                (request, result)
+            .read_coalesced(Arc::clone(&requests))
+            .inspect(move |(index, _)| {
+                if let Some(coalesced) = requests.get(*index) {
+                    durations.update(start.elapsed());
+                    sizes.update(coalesced.request.length as f64);
+                    total_size.add(coalesced.request.length as u64);
+                }
             })
             .boxed()
     }
@@ -594,6 +616,21 @@ mod tests {
         assert_eq!(first_result?.to_host().await.as_ref(), &[1]);
         assert_eq!(results.count().await, 1);
         Ok(())
+    }
+
+    #[test]
+    fn test_take_range_index_consumes_each_duplicate_once() {
+        let first = ReadAtRequest::new(0, 4, Alignment::none());
+        let duplicate = ReadAtRequest::new(4, 4, Alignment::none());
+        let ranges = [first, duplicate, duplicate];
+        let mut pending = vec![0, 1, 2];
+
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), Some(1));
+        assert_eq!(pending, [0, 2]);
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), Some(2));
+        assert_eq!(take_range_index(&ranges, &mut pending, duplicate), None);
+        assert_eq!(take_range_index(&ranges, &mut pending, first), Some(0));
+        assert!(pending.is_empty());
     }
 
     #[tokio::test]

@@ -481,7 +481,7 @@ impl VortexReadAt for ObjectStoreReadAt {
         let local_file = Arc::clone(&self.local_file);
 
         let task = handle.spawn_io(async move {
-            let reads = requests.iter().cloned().map(|coalesced| {
+            let reads = requests.iter().cloned().enumerate().map(|(index, req)| {
                 let store = Arc::clone(&store);
                 let path = path.clone();
                 let io_handle = io_handle.clone();
@@ -489,18 +489,17 @@ impl VortexReadAt for ObjectStoreReadAt {
                 #[cfg(not(target_arch = "wasm32"))]
                 let local_file = Arc::clone(&local_file);
                 async move {
-                    let request = coalesced.request;
                     let result = read_object_store_coalesced(
                         store,
                         path,
                         io_handle,
                         allocator,
-                        coalesced,
+                        req,
                         #[cfg(not(target_arch = "wasm32"))]
                         local_file,
                     )
                     .await;
-                    (request, result)
+                    (index, result)
                 }
             });
 
@@ -856,7 +855,7 @@ mod tests {
         );
 
         let mut results = reader
-            .read_coalesced(Arc::from([coalesced.clone()]))
+            .read_coalesced(Arc::from([coalesced]))
             .collect::<Vec<_>>()
             .await;
         assert_eq!(results.len(), 1);
@@ -867,8 +866,8 @@ mod tests {
             assert_eq!(ranges[0], 37..3064);
         }
 
-        let (req, res) = results.pop().unwrap();
-        assert_eq!(req, coalesced.request);
+        let (index, res) = results.pop().unwrap();
+        assert_eq!(index, 0);
         let CoalescedReadResult::Scattered(buffers) = res? else {
             panic!("expected scattered result");
         };
