@@ -17,6 +17,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Bool;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Constant;
@@ -1950,6 +1951,37 @@ fn nullable_struct_preserves_encoded_union_fields() -> VortexResult<()> {
     .into_array();
 
     let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
+    Ok(())
+}
+
+/// A bitmap that compression cannot shrink must still be stored in a serializable encoding.
+#[test]
+fn incompressible_repeated_validity_is_stored_as_bitmap() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let pair = StructArray::try_new(
+        ["value"].into(),
+        vec![buffer![1i32, 2].into_array()],
+        2,
+        Validity::from_iter([true, false]),
+    )?;
+    let nested = RepeatedArray::try_new(pair.into_array(), 4)?;
+    let input = StructArray::try_new(
+        ["nested"].into(),
+        vec![nested.into_array()],
+        4,
+        Validity::from_iter([true, true, true, false]),
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+
+    let nested = compressed.as_::<Struct>().unmasked_field(0).clone();
+    let Validity::Array(bitmap) = nested.as_::<Struct>().struct_validity() else {
+        return Err(vortex_err!("expected the nested validity to stay a bitmap"));
+    };
+    assert!(bitmap.is::<Bool>(), "got {}", bitmap.encoding_id());
     assert_arrays_eq!(&compressed, &input, &mut ctx);
 
     Ok(())

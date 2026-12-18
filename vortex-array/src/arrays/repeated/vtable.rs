@@ -147,7 +147,10 @@ impl VTable for Repeated {
         }
 
         // A single nested row can contain arbitrarily many elements. Keep its children as arrays.
-        if array.child().len() == 1 && !array.dtype().is_nested() {
+        // Variant core storage executes to a Variant over itself, so repeating it as a child would
+        // never reach a leaf.
+        let keeps_children = array.dtype().is_nested() && !array.dtype().is_variant();
+        if array.child().len() == 1 && !keeps_children {
             let scalar = array.child().execute_scalar(0, ctx)?;
             return Ok(ExecutionResult::done(
                 ConstantArray::new(scalar, array.len()).into_array(),
