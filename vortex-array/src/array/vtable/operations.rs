@@ -36,36 +36,29 @@ pub trait OperationsVTable<V: VTable> {
     /// children through [`ProbeState::slot`], which follows the read's policy without the
     /// encoding having to know it. Take encoding state from [`ProbeState::retained`]. The scalar
     /// must retain the source's logical dtype, including nullability.
-    ///
-    /// The default checks validity and then reads through [`Self::scalar_at`].
     fn probe_scalar(
         state: &mut ProbeState<'_, V>,
         index: usize,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar> {
-        // FIXME: Remove this default once all encodings have migrated to probe_scalar.
-        if !state.is_valid(index, ctx)? {
-            return Ok(Scalar::null(state.array().dtype().clone()));
-        }
-        Self::scalar_at(state.array(), index, ctx)
-    }
+    ) -> VortexResult<Scalar>;
 
-    // FIXME: Deprecate scalar_at once encodings have migrated to probe_scalar.
+    // TODO(0.100.0): Remove `scalar_at` once 0.99.0 has been released, along with every
+    // remaining override. The overrides are unreachable: nothing dispatches to this method.
     /// Fetch the scalar at the given index.
     ///
-    /// ## Preconditions
-    ///
-    /// Bounds-checking has already been performed by the time this function is called,
-    /// and the index is guaranteed to be non-null. Implementations may assume `index < len`.
-    ///
-    /// ## Postconditions
-    ///
-    /// The returned [`Scalar`] must have the same logical dtype as the array's element dtype.
+    /// Nothing dispatches to this method any more: reads go through [`Self::probe_scalar`].
+    /// The default forwards to [`Self::probe_scalar`] with a one-off [`ProbeState`].
+    #[deprecated(
+        since = "0.99.0",
+        note = "implement `probe_scalar` instead; `scalar_at` is no longer called and will be removed"
+    )]
     fn scalar_at(
         array: ArrayView<'_, V>,
         index: usize,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar>;
+    ) -> VortexResult<Scalar> {
+        Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
+    }
 }
 
 impl<V: VTable> OperationsVTable<V> for NotSupported {
@@ -73,20 +66,12 @@ impl<V: VTable> OperationsVTable<V> for NotSupported {
 
     fn probe_scalar(
         state: &mut ProbeState<'_, V>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar> {
-        Self::scalar_at(state.array(), index, ctx)
-    }
-
-    fn scalar_at(
-        array: ArrayView<'_, V>,
         _index: usize,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         vortex_bail!(
-            "Legacy scalar_at operation is not supported for {} arrays",
-            array.encoding_id()
+            "Scalar access is not supported for {} arrays",
+            state.array().encoding_id()
         )
     }
 }

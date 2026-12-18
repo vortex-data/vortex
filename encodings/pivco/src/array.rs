@@ -30,6 +30,7 @@ use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
+use vortex_array::ProbeState;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Bool;
@@ -1157,11 +1158,15 @@ impl ValidityVTable<Pivco> for Pivco {
 impl OperationsVTable<Pivco> for Pivco {
     type ProbeState = ();
 
-    fn scalar_at(
-        array: ArrayView<'_, Pivco>,
+    fn probe_scalar(
+        state: &mut ProbeState<'_, Pivco>,
         index: usize,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
+        if !state.is_valid(index, ctx)? {
+            return Ok(Scalar::null(state.array().dtype().clone()));
+        }
+        let array = state.array();
         if index >= array.len() {
             vortex_bail!(
                 "PivcoArray index {index} out of bounds for len {}",

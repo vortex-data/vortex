@@ -164,8 +164,8 @@ pub struct ProbeState<'a, V: VTable> {
 impl<'a, V: VTable> ProbeState<'a, V> {
     /// State for a single read of `array`.
     ///
-    /// Encodings use it to run their `probe_scalar` path from the deprecated `scalar_at`; it
-    /// goes away with `scalar_at`.
+    /// One-off reads through [`ArrayRef`](crate::ArrayRef) use this, as does the deprecated
+    /// `scalar_at`.
     #[inline]
     pub fn once(array: ArrayView<'a, V>) -> Self {
         Self {
@@ -320,10 +320,10 @@ mod tests {
         check_reads(array.probe(), &mut ctx)
     }
 
-    /// Bool has no `probe_scalar` of its own, so this reads through the default that checks
-    /// validity before `scalar_at`.
+    /// Bool's `probe_scalar` resolves nulls through its own validity, for one-off and repeated
+    /// reads.
     #[test]
-    fn default_probe_scalar_resolves_nulls() -> VortexResult<()> {
+    fn bool_probe_scalar_resolves_nulls() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let array = BoolArray::from_iter([Some(true), None, Some(false)]).into_array();
         check_bool_reads(array.probe(), &mut ctx)?;

@@ -632,6 +632,7 @@ mod tests {
     use vortex_array::EqMode;
     use vortex_array::ExecutionResult;
     use vortex_array::OperationsVTable;
+    use vortex_array::ProbeState;
     use vortex_array::VTable;
     use vortex_array::ValidityVTable;
     use vortex_array::VortexSessionExecute;
@@ -732,12 +733,12 @@ mod tests {
     impl OperationsVTable<CountingEncoding> for CountingEncoding {
         type ProbeState = ();
 
-        fn scalar_at(
-            array: ArrayView<'_, CountingEncoding>,
+        fn probe_scalar(
+            state: &mut ProbeState<'_, CountingEncoding>,
             index: usize,
             ctx: &mut ExecutionCtx,
         ) -> VortexResult<Scalar> {
-            array.values.execute_scalar(index, ctx)
+            state.array().values.execute_scalar(index, ctx)
         }
     }
 
