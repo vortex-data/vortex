@@ -31,6 +31,8 @@ use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
@@ -44,6 +46,8 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
@@ -51,8 +55,10 @@ use vortex_arrow::test_harness::check_containers;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_fuzz::variant::VariantRow;
+use vortex_fuzz::variant::encode;
+use vortex_fuzz::variant::unshredded;
 use vortex_json::Json;
+use vortex_parquet_variant::unify_variant_shredding;
 use vortex_session::VortexSession;
 use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::LineString;
@@ -196,11 +202,43 @@ impl EnumInput {
 /// Input decoding errors are returned to the fuzz engine. Failures to construct the selected
 /// dtype or wrap its generated storage are generator defects and panic.
 #[derive(Debug)]
+struct VariantInput {
+    rows: Vec<Scalar>,
+    chunks: Vec<ArrayRef>,
+    nullability: Nullability,
+}
+
+impl VariantInput {
+    fn arbitrary(
+        u: &mut Unstructured<'_>,
+        len: usize,
+        nullability: Nullability,
+    ) -> arbitrary::Result<Self> {
+        let dtype = DType::Variant(nullability);
+        let rows = (0..len).map(|_| random_scalar(u, &dtype, &[]));
+        let rows = rows.collect::<arbitrary::Result<Vec<_>>>()?;
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < len {
+            let end = start + u.int_in_range(1..=len - start)?;
+            chunks.push(encode(u, &rows[start..end], nullability)?);
+            start = end;
+        }
+        Ok(Self {
+            rows,
+            chunks,
+            nullability,
+        })
+    }
+}
+
+#[derive(Debug)]
 enum ArrowRoundTrip {
     /// Storage was generated from this array's dtype.
     Array(ArrayRef),
     /// An enum with an independent record of its codes and declared variants.
     Enum(EnumInput),
+    Variant(VariantInput),
 }
 
 impl<'a> Arbitrary<'a> for ArrowRoundTrip {
@@ -217,8 +255,7 @@ impl<'a> Arbitrary<'a> for ArrowRoundTrip {
         let len = u.int_in_range(0..=MAX_LEN)?;
 
         if matches!(kind, LogicalKind::Variant) {
-            let rows = VariantRow::arbitrary_rows(u, nullability, len)?;
-            return Ok(Self::Array(VariantRow::array(rows.iter(), nullability)));
+            return VariantInput::arbitrary(u, len, nullability).map(Self::Variant);
         }
 
         if matches!(kind, LogicalKind::Enum) {
@@ -245,6 +282,7 @@ impl ArrowRoundTrip {
                 check_containers(array, &mut ARROW_ROUND_TRIP_SESSION.create_execution_ctx())
             }
             Self::Enum(input) => check_enum(&input),
+            Self::Variant(input) => check_variant(input),
         }
         .vortex_expect("Arrow transport must preserve dtype and stored values");
     }
@@ -284,6 +322,30 @@ fn check_enum(input: &EnumInput) -> VortexResult<()> {
         let exported = exported.as_dictionary::<UInt32Type>();
         assert_eq!(exported.keys(), expected.keys());
         assert_eq!(exported.values().to_data(), expected.values().to_data());
+    }
+
+    Ok(())
+}
+
+fn check_variant(input: VariantInput) -> VortexResult<()> {
+    let mut ctx = ARROW_ROUND_TRIP_SESSION.create_execution_ctx();
+    let arrow = ARROW_ROUND_TRIP_SESSION.arrow();
+    let dtype = DType::Variant(input.nullability);
+    let plain = unshredded(&input.rows, input.nullability);
+    check_containers(plain, &mut ctx)?;
+
+    let field = arrow.to_arrow_field("value", &dtype)?;
+    let chunked = ChunkedArray::try_new(input.chunks, dtype)?.into_array();
+    let unified = unify_variant_shredding(chunked, &mut ctx)?;
+    let exported = unified.execute_arrow(Some(&field), &mut ctx)?;
+    let restored = arrow.from_arrow_array(exported, &field)?;
+    assert_eq!(restored.len(), input.rows.len());
+    for (row, expected) in input.rows.iter().enumerate() {
+        let actual = restored.execute_scalar(row, &mut ctx)?;
+        assert!(
+            variant_scalars_equal(&actual, expected),
+            "row {row}: {actual} vs {expected}"
+        );
     }
 
     Ok(())
@@ -490,7 +552,7 @@ fn arbitrary_array(
     let config = ArbitraryArrayConfig {
         dtype,
         len,
-        ext_generators: &[],
+        ..Default::default()
     };
 
     Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
