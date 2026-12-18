@@ -32,6 +32,7 @@ use super::finish_run_end;
 use super::ree_parts;
 use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::executor::encoding::export_custom;
 use crate::executor::execute_arrow_naive;
 
 /// Export a chunked array to a run-end type by exporting each chunk and concatenating the runs.
@@ -67,13 +68,36 @@ fn export_chunks(
     }
     let (ends_type, values_field) = ree_parts(data_type)?;
 
-    let mut parts = chunked
-        .non_empty_chunks()
-        .map(|chunk| {
-            let arrow = execute_arrow_naive(chunk.clone(), Some(data_type), options, ctx)?;
-            finish_run_end(arrow, ends_type, values_field)
-        })
-        .collect::<VortexResult<Vec<_>>>()?;
+    let mut pending: Vec<_> = (0..chunked.nchunks())
+        .rev()
+        .map(|i| chunked.chunk(i).clone())
+        .filter(|chunk| !chunk.is_empty())
+        .collect();
+    let mut parts = Vec::with_capacity(pending.len());
+    while let Some(mut chunk) = pending.pop() {
+        if chunk.is::<Chunked>() {
+            match export_custom(chunk, data_type, options, ctx)? {
+                ArrowExport::Exported(arrow) => {
+                    parts.push(finish_run_end(arrow, ends_type, values_field)?);
+                    continue;
+                }
+                ArrowExport::Unsupported(array) => chunk = array,
+            }
+            if let Some(nested) = chunk.as_opt::<Chunked>() {
+                if !nested.iter_chunks().all(|child| child.is::<AnyCanonical>()) {
+                    pending.extend(
+                        (0..nested.nchunks())
+                            .rev()
+                            .map(|i| nested.chunk(i).clone())
+                            .filter(|child| !child.is_empty()),
+                    );
+                    continue;
+                }
+            }
+        }
+        let arrow = execute_arrow_naive(chunk, Some(data_type), options, ctx)?;
+        parts.push(finish_run_end(arrow, ends_type, values_field)?);
+    }
 
     if parts.len() == 1 {
         return Ok(parts.pop());
