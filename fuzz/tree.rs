@@ -74,7 +74,6 @@ fn grow_step(
     rng: &mut Xoshiro256PlusPlus,
 ) -> Option<BoundExpression> {
     let current = expressions[expressions.len() - 1].clone();
-    let wraps = |arg: &DType| current.dtype().eq_ignore_nullability(arg);
     for _ in 0..MAX_RULE_ATTEMPTS {
         let Ok((_, rule)) = REGISTRY.rules.choose_weighted(rng, |(weight, _)| *weight) else {
             return None;
@@ -82,18 +81,22 @@ fn grow_step(
         let calls = rule(pool)
             .into_iter()
             .filter(|call| {
-                call.args.iter().any(wraps)
+                call.matching_arg_indices(current.dtype()).next().is_some()
                     && SESSION.kernels().supports(&call.function, &call.args)
             })
             .collect_vec();
         let Some(call) = calls.choose(rng) else {
             continue;
         };
-        let places = call.args.iter().positions(wraps).collect_vec();
-        let place = places.choose(rng).copied();
+        let indices = call.matching_arg_indices(current.dtype()).collect_vec();
+        let current_index = indices.choose(rng).copied();
+        let literal_indices = call.function.signature().literal_indices();
         let children = call.args.iter().enumerate().map(|(index, arg)| {
-            if Some(index) == place {
+            if Some(index) == current_index {
                 return Some(current.clone());
+            }
+            if literal_indices.contains(&index) {
+                return literal(leaves, data, rng, arg);
             }
 
             let allow_same = rng.random_range(0..20) == 0;

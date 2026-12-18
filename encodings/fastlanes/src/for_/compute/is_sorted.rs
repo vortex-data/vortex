@@ -7,10 +7,9 @@ use vortex_aggregates::is_sorted::is_strict_sorted;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::FoR;
@@ -21,22 +20,22 @@ use crate::for_::array::FoRArraySlotsExt;
 pub(crate) struct FoRIsSortedKernel;
 
 impl DynAggregateKernel for FoRIsSortedKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<IsSorted>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsSorted>() else {
+            return Ok(false);
         };
 
         let Some(array) = batch.as_opt::<FoR>() else {
-            return Ok(None);
+            return Ok(false);
         };
         // TODO(mk): support many references.
         if !array.references().is_global() {
-            return Ok(None);
+            return Ok(false);
         }
 
         let encoded = array.encoded().clone().execute::<PrimitiveArray>(ctx)?;
@@ -47,18 +46,15 @@ impl DynAggregateKernel for FoRIsSortedKernel {
         )
         .into_array();
 
-        let result = if options.strict {
+        let strict = acc.args().options.strict;
+        let result = if strict {
             is_strict_sorted(&unsigned_array, ctx)?
         } else {
             is_sorted(&unsigned_array, ctx)?
         };
 
-        Ok(Some(IsSorted::make_partial(
-            batch,
-            result,
-            options.strict,
-            ctx,
-        )?))
+        acc.fold_partial(IsSorted::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 

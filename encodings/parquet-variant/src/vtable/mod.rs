@@ -218,6 +218,8 @@ impl VTable for ParquetVariant {
 
 #[cfg(test)]
 mod tests {
+    mod shredding;
+
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -261,6 +263,7 @@ mod tests {
     use vortex_array::session::ArraySessionExt;
     use vortex_array::stream::ArrayStreamAdapter;
     use vortex_array::stream::ArrayStreamExt;
+    use vortex_array::test_harness::assert_decode_rejects_non_nullable;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
@@ -508,6 +511,20 @@ mod tests {
         parts.decode(&dtype, len, &ReadContext::new(ctx.to_ids()), &session)
     }
 
+    #[test]
+    fn test_decode_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let metadata = VarBinViewArray::from_iter_bin([b"\x01\x00", b"\x01\x00"]).into_array();
+        let value = VarBinViewArray::from_iter_nullable_bin([Some(b"\x00"), None]).into_array();
+        let array = ParquetVariant::try_new(
+            Validity::from_iter([true, false]),
+            metadata,
+            Some(value),
+            None,
+        )?
+        .into_array();
+        assert_decode_rejects_non_nullable(&array, &SESSION)
+    }
+
     #[fixture]
     fn typed_value_variant_array() -> VortexResult<ArrayRef> {
         let mut metadata = BinaryViewBuilder::new();
@@ -592,6 +609,7 @@ mod tests {
             "vortex.min",
             "vortex.nan_count",
             "vortex.null_count",
+            "vortex.variant_keys",
         ] {
             editions.declare_inclusion(EditionInclusion::new(
                 ComponentKind::Aggregate,

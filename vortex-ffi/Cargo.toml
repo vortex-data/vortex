@@ -26,6 +26,7 @@ futures = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 object_store = { workspace = true }
 paste = { workspace = true }
+roaring = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { workspace = true }

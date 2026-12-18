@@ -5,6 +5,7 @@
 
 from datetime import date, datetime, time
 from typing import TYPE_CHECKING, Literal, TypeAlias
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -38,6 +39,7 @@ UNSIGNED_NULL_CASES: list[UnsignedNullCase] = [
 
 TEMPORAL_CASES: list[tuple[pa.DataType, object, object]] = [
     (pa.timestamp("us"), datetime(2024, 1, 2, 3, 4, 5, 6), datetime(2024, 1, 2)),
+    (pa.timestamp("us", tz="UTC"), -1, 1),
     (pa.date32(), date(2024, 1, 2), date(2024, 1, 3)),
     (pa.time64("us"), time(3, 4, 5, 6), time(3, 4)),
 ]
@@ -162,6 +164,27 @@ class TestArrowToVortexWithViews:
             [True, False, None], type=pa.bool_()
         )
 
+    @pytest.mark.parametrize("data_type", [pa.binary_view(), pa.binary()])
+    def test_view_literals_from_arrow_columns(self, data_type: pa.DataType) -> None:
+        table = pa.table(
+            {
+                "name": pa.array(["alice", "alice", "bob", None], type=pa.string_view()),
+                "data": pa.array([b"\xff", b"other", b"\xff", b"\xff"], type=data_type),
+            }
+        )
+        expr = (pc.field("name") == table["name"][0]) & (pc.field("data") == table["data"][0])
+        predicate = arrow_to_vortex(expr, table.schema)
+        result = vx.array(table).apply(predicate).to_arrow_array(combine_chunks=True)
+        assert result == pa.array([True, False, False, None])
+
+    def test_mixed_view_and_python_literals_on_one_field(self) -> None:
+        table = pa.table({"name": pa.array(["alice", "bob", "carol", None], type=pa.string_view())})
+        name = pc.field("name")
+        expr = (name == table["name"][0]) | (name == "bob")
+        predicate = arrow_to_vortex(expr, table.schema)
+        result = vx.array(table).apply(predicate).to_arrow_array(combine_chunks=True)
+        assert result == pa.array([True, True, False, None])
+
     def test_null_literal_expression(self) -> None:
         schema = pa.schema([("id", pa.int64())])
         expr = pc.field("id") == pa.scalar(None, type=pa.int64())
@@ -183,7 +206,10 @@ class TestArrowToVortexWithViews:
 class TestArrowToVortexTemporal:
     """Temporal literals are built as typed values, since Vortex does not cast integers to them."""
 
-    @pytest.mark.parametrize(("arrow_type", "value", "other"), TEMPORAL_CASES)
+    @pytest.mark.parametrize(
+        ("arrow_type", "value", "other"),
+        [*TEMPORAL_CASES, (pa.timestamp("s", tz="UTC"), -1, 1), (pa.timestamp("ms", tz="UTC"), 1, -1)],
+    )
     def test_equality(self, arrow_type: pa.DataType, value: object, other: object) -> None:
         schema = pa.schema([("col", arrow_type)])
         vortex_expr = arrow_to_vortex(pc.field("col") == pa.scalar(value, type=arrow_type), schema)
@@ -202,6 +228,16 @@ class TestArrowToVortexTemporal:
         )
 
 
+def test_substrait_precision_timestamp_tz_literal() -> None:
+    literal = Expression.Literal()
+    literal.precision_timestamp_tz.precision = 9
+    literal.precision_timestamp_tz.value = -1
+    values = pa.array([-1, 0, None], type=pa.timestamp("ns", tz="UTC"))
+    predicate = ve.column("ts") == vx_substrait.literal(literal)
+    result = vx.array(pa.table({"ts": values})).apply(predicate).to_arrow_array(combine_chunks=True)
+    assert result == pa.array([True, False, None])
+
+
 def test_substrait_typed_null_literal() -> None:
     literal: Expression.Literal = Expression.Literal()
     literal.null.i64.nullability = Type.NULLABILITY_NULLABLE
@@ -210,3 +246,91 @@ def test_substrait_typed_null_literal() -> None:
     expected = ve.literal(vx.int_(64, nullable=True), None)
 
     assert str(actual) == str(expected)
+
+
+def test_substrait_character_literals() -> None:
+    fixed = Expression.Literal(fixed_char="é ")
+    varying = Expression.Literal()
+    varying.var_char.value = "é "
+    varying.var_char.length = 2
+    for literal in (fixed, varying):
+        result = vx.array([0]).apply(vx_substrait.literal(literal))
+        assert result.dtype == vx.utf8()
+        assert result.scalar_at(0).as_py() == "é "
+
+
+def test_substrait_varchar_rejects_overflow() -> None:
+    literal = Expression.Literal()
+    literal.var_char.value = "abc"
+    literal.var_char.length = 2
+    with pytest.raises(ValueError, match="var_char length"):
+        vx_substrait.literal(literal)
+
+
+def test_substrait_uuid_literal() -> None:
+    value = UUID("00112233-4455-6677-8899-aabbccddeeff")
+    result = vx.array([0]).apply(vx_substrait.literal(Expression.Literal(uuid=value.bytes)))
+    assert result.dtype == vx.scalar(value).dtype
+    assert result.scalar_at(0).as_py() == value
+
+
+def test_substrait_uuid_rejects_invalid_width() -> None:
+    with pytest.raises(ValueError, match="16 bytes"):
+        vx_substrait.literal(Expression.Literal(uuid=b"short"))
+
+
+@pytest.mark.parametrize("null_index", [0, 1])
+def test_substrait_list_with_typed_null(null_index: int) -> None:
+    literal = Expression.Literal()
+    values = [Expression.Literal(i32=7), Expression.Literal(i32=7)]
+    values[null_index].null.i32.nullability = Type.NULLABILITY_NULLABLE
+    literal.list.values.extend(values)
+    result = vx.array([0]).apply(vx_substrait.literal(literal))
+    assert result.dtype == vx.list_(vx.int_(32, nullable=True))
+    assert result.scalar_at(0).as_py() == ([None, 7] if null_index == 0 else [7, None])
+
+
+@pytest.mark.parametrize("nullable", [True, False])
+def test_substrait_nested_list_with_empty_list(nullable: bool) -> None:
+    literal = Expression.Literal()
+    empty = literal.list.values.add().empty_list
+    empty.nullability = Type.NULLABILITY_REQUIRED
+    empty.type.i16.nullability = Type.NULLABILITY_NULLABLE if nullable else Type.NULLABILITY_REQUIRED
+    literal.list.values.add().list.values.add(i16=-1)
+    result = vx.array([0]).apply(vx_substrait.literal(literal))
+    assert result.dtype == vx.list_(vx.list_(vx.int_(16, nullable=nullable)))
+    assert result.scalar_at(0).as_py() == [[], [-1]]
+
+
+def test_substrait_list_rejects_mixed_types() -> None:
+    literal = Expression.Literal()
+    literal.list.values.add(i32=7)
+    literal.list.values.add(string="7")
+    with pytest.raises(ValueError, match="share a type"):
+        vx_substrait.literal(literal)
+
+
+def test_substrait_empty_list_requires_element_type() -> None:
+    literal = Expression.Literal()
+    literal.list.SetInParent()
+    with pytest.raises(ValueError, match="empty_list"):
+        vx_substrait.literal(literal)
+
+
+def test_substrait_nullable_empty_list() -> None:
+    literal = Expression.Literal()
+    literal.empty_list.nullability = Type.NULLABILITY_NULLABLE
+    literal.empty_list.type.varchar.length = 5
+    literal.empty_list.type.varchar.nullability = Type.NULLABILITY_REQUIRED
+    result = vx.array([0]).apply(vx_substrait.literal(literal))
+    assert result.dtype == vx.list_(vx.utf8(), nullable=True)
+    assert result.scalar_at(0).as_py() == []
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pa.uuid() requires pyarrow >= 18")
+def test_substrait_null_uuid() -> None:
+    literal = Expression.Literal()
+    literal.null.uuid.nullability = Type.NULLABILITY_NULLABLE
+    result = vx.array([0]).apply(vx_substrait.literal(literal))
+    assert result.dtype == vx.DType.from_arrow(pa.uuid())
+    assert result.scalar_at(0).as_py() is None
