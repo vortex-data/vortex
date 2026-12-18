@@ -36,7 +36,18 @@ jobs:
     name: "Python (wheel build)"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=python-wheel-build', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'python-wheel-build')
           || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -162,7 +173,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-min-deps', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-min-deps')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -346,17 +368,17 @@ jobs:
         config:
           - name: avx2
             runner: amd64-ci-medium
-            family: c6a.2xlarge
+            family: c6a.xlarge
             image: ubuntu26-full-x64-pre-v2
             expect: "sse2,popcnt,bmi1,bmi2,avx,avx2"
           - name: avx512
             runner: amd64-ci-medium
-            family: c6i.2xlarge
+            family: c6i.xlarge
             image: ubuntu26-full-x64-pre-v2
             expect: "sse2,popcnt,bmi1,bmi2,avx,avx2,avx512f,avx512bw,avx512vbmi2,avx512vpopcntdq"
           - name: sve
             runner: arm64-medium
-            family: c8g.2xlarge
+            family: c8g.xlarge
             image: ubuntu26-full-arm64-pre-v2
             expect: "neon,sve,sve2,sve2-bitperm"
     runs-on: >-
@@ -479,7 +501,18 @@ jobs:
       RUST_LIB_BACKTRACE: 0
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/tag=rust-ffi-test-sanitizer', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-ffi-test-sanitizer')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -565,7 +598,7 @@ jobs:
       matrix:
         config:
           - name: "all-features"
-            runner: amd64-ci-large
+            runner: amd64-ci-small
             args: "--all-features --all-targets"
           - name: "with tokio dispatcher"
             runner: amd64-ci-small
@@ -601,7 +634,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-lint-no-default', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-lint-no-default')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
