@@ -10,12 +10,10 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use futures::stream;
-use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
@@ -99,21 +97,6 @@ pub trait ChunkedArrayExt: TypedArrayRef<Chunked> {
         let chunk_start = chunk_offset_values[index_chunk];
         let index_in_chunk = index - chunk_start;
         Ok((index_chunk, index_in_chunk))
-    }
-
-    fn validity_mask(&self, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
-        if !self.dtype().is_nullable() {
-            return Ok(Mask::new_true(self.len()));
-        }
-        let mut bits = BitBufferMut::with_capacity(self.len());
-        for chunk in self.iter_chunks() {
-            match chunk.validity()?.execute_mask(chunk.len(), ctx)? {
-                Mask::AllTrue(len) => bits.append_n(true, len),
-                Mask::AllFalse(len) => bits.append_n(false, len),
-                Mask::Values(values) => bits.append_buffer(values.bit_buffer()),
-            }
-        }
-        Ok(Mask::from_buffer(bits.freeze()))
     }
 
     fn array_iterator(&self) -> impl ArrayIterator + '_ {

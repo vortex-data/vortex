@@ -159,8 +159,9 @@ mod tests {
         let chunks = vec![const1.into_array(), const2.into_array(), prim.into_array()];
         let array = ChunkedArray::try_new(chunks, dtype)?;
         let expected = [true, true, false, false, false, true];
-        assert_eq!(array.validity_mask(&mut ctx)?, Mask::from_iter(expected));
         let array = array.into_array();
+        let mask = array.validity()?.execute_mask(array.len(), &mut ctx)?;
+        assert_eq!(mask, Mask::from_iter(expected));
         for (row, valid) in expected.into_iter().enumerate() {
             assert_eq!(array.is_valid(row, &mut ctx)?, valid);
         }

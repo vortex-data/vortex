@@ -128,5 +128,11 @@ fn chunked_validity_mask(bencher: Bencher) {
     let array = chunked_constants(CHUNKS);
     bencher
         .with_inputs(|| SESSION.create_execution_ctx())
-        .bench_refs(|ctx| array.as_::<Chunked>().validity_mask(ctx).unwrap());
+        .bench_refs(|ctx| {
+            array
+                .validity()
+                .unwrap()
+                .execute_mask(array.len(), ctx)
+                .unwrap()
+        });
 }
