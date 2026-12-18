@@ -288,6 +288,7 @@ impl VortexOpenOptions {
             Arc::clone(&segment_source),
             include_metadata,
             provided_field_ids,
+            &opts.session,
         ))?;
         let file = VortexFile::new(footer, segment_source, opts.session)
             .with_metadata(metadata)
@@ -368,6 +369,7 @@ impl VortexOpenOptions {
             Arc::clone(&segment_source),
             self.include_metadata,
             self.field_ids,
+            &self.session,
         )
         .await?;
         let file = VortexFile::new(footer, segment_source, self.session.clone())
@@ -484,6 +486,7 @@ async fn resolve_metadata_and_field_ids(
     segment_source: Arc<dyn SegmentSource>,
     include_metadata: bool,
     provided_field_ids: Option<Arc<FieldIds>>,
+    session: &VortexSession,
 ) -> VortexResult<(Arc<HashMap<String, ByteBuffer>>, Option<Arc<FieldIds>>)> {
     if let Some(ids) = &provided_field_ids {
         ids.validate_for_dtype(footer.dtype())?;
@@ -493,9 +496,11 @@ async fn resolve_metadata_and_field_ids(
         let mut metadata = resolve_metadata(footer, segment_source).await?;
         let field_ids = match (provided_field_ids, metadata.remove(FIELD_IDS_METADATA_KEY)) {
             (Some(ids), _) => Some(ids),
-            (None, Some(bytes)) => Some(Arc::new(FieldIds::from_bytes(
-                bytes.as_slice(),
+            (None, Some(bytes)) => Some(Arc::new(FieldIds::deserialize(
+                bytes,
                 footer.dtype(),
+                footer.array_read_ctx(),
+                session,
             )?)),
             (None, None) => None,
         };
@@ -518,7 +523,8 @@ async fn resolve_metadata_and_field_ids(
     let id = u32::try_from(first_metadata_id + index).map(SegmentId::from)?;
     let handle = segment_source.request(id).await?;
     let buffer = handle.try_into_host()?.await?;
-    let field_ids = FieldIds::from_bytes(buffer.as_slice(), footer.dtype())?;
+    let field_ids =
+        FieldIds::deserialize(buffer, footer.dtype(), footer.array_read_ctx(), session)?;
     Ok((Arc::new(HashMap::new()), Some(Arc::new(field_ids))))
 }
 

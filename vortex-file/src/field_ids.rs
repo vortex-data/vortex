@@ -26,20 +26,11 @@
 //!
 //! # Wire Encoding
 //!
-//! The [`FIELD_IDS_METADATA_KEY`] metadata segment uses a compact, little-endian binary format:
-//!
-//! ```text
-//! Offset   Size               Field
-//! 0        1                  version: u8 = 1
-//! 1        1                  flags: u8
-//!                               bit 0 (0x01): has_validity_bitmap (0 = all slots present)
-//!                               bits 1..7: reserved, must be 0
-//! 2        4                  slot_count: u32 (little-endian), must match root DType slot count
-//! 6        bitmap_len         validity_bitmap: [u8; ceil(slot_count / 8)] iff flags & 0x01 != 0
-//!                               bit i (LSB-first) is 1 iff slot i has a field ID;
-//!                               trailing padding bits must be 0
-//! 6 + bm   4 * slot_count     ids: [i32; slot_count] (little-endian; 0 when validity bit is 0)
-//! ```
+//! The [`FIELD_IDS_METADATA_KEY`] metadata segment holds an ordinary serialized Vortex array of
+//! dtype `i32?` with one row per slot, encoded against the file's array context (the same
+//! [`ReadContext`] the footer uses for the data). A null row means the slot has no field ID.
+//! Vortex array serialization already versions encodings and represents nullability, so the
+//! segment needs no format of its own.
 
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -51,10 +42,19 @@ use arrow_schema::Field;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
 use arrow_schema::UnionFields;
+use vortex_array::ArrayContext;
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field as DTypeField;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::serde::SerializeOptions;
+use vortex_array::serde::SerializedArray;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -62,6 +62,8 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -71,9 +73,8 @@ pub const FIELD_IDS_METADATA_KEY: &str = "vortex:field_ids";
 /// Default Arrow field metadata key used when extracting or applying [`FieldIds`] to Arrow schemas.
 pub const VORTEX_FIELD_ID_ARROW_META_KEY: &str = "vortex:field_id";
 
-const FORMAT_VERSION: u8 = 1;
-const FLAG_HAS_VALIDITY: u8 = 0x01;
-const HEADER_LEN: usize = 6;
+/// The [`DType`] of the array stored under [`FIELD_IDS_METADATA_KEY`]: one nullable `i32` per slot.
+const FIELD_IDS_DTYPE: DType = DType::Primitive(PType::I32, Nullability::Nullable);
 
 /// Stable integer column identifier assigned by a table format (e.g., Apache Iceberg).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -364,111 +365,69 @@ impl FieldIds {
         Ok(())
     }
 
-    /// Encodes this mapping into the standardized [`FIELD_IDS_METADATA_KEY`] binary format.
-    pub fn to_bytes(&self) -> VortexResult<ByteBuffer> {
-        let slot_count = u32::try_from(self.slots.len())
-            .map_err(|_| vortex_err!("FieldIds slot count exceeds u32::MAX"))?;
-        let has_validity = self.slots.iter().any(Option::is_none);
-        let bitmap_len = if has_validity {
-            self.slots.len().div_ceil(8)
-        } else {
-            0
-        };
-        let total_len = HEADER_LEN + bitmap_len + self.slots.len() * size_of::<i32>();
-        let mut buf = ByteBufferMut::with_capacity(total_len);
-
-        buf.push(FORMAT_VERSION);
-        buf.push(if has_validity { FLAG_HAS_VALIDITY } else { 0 });
-        buf.extend_from_slice(&slot_count.to_le_bytes());
-
-        if has_validity {
-            let mut bitmap = vec![0u8; bitmap_len];
-            for (idx, id) in self.slots.iter().enumerate() {
-                if id.is_some() {
-                    bitmap[idx / 8] |= 1u8 << (idx % 8);
-                }
-            }
-            buf.extend_from_slice(&bitmap);
-        }
-
-        for id in self.slots.iter() {
-            let raw = id.map_or(0, FieldId::as_i32);
-            buf.extend_from_slice(&raw.to_le_bytes());
-        }
-
-        Ok(buf.freeze())
+    /// Returns this mapping as a nullable `i32` array with one row per slot, null where the slot
+    /// has no field ID.
+    pub fn to_array(&self) -> ArrayRef {
+        PrimitiveArray::from_option_iter(self.slots.iter().map(|id| id.map(FieldId::as_i32)))
+            .into_array()
     }
 
-    /// Decodes a [`FIELD_IDS_METADATA_KEY`] binary buffer and validates it against `dtype`.
-    pub fn from_bytes(bytes: &[u8], dtype: &DType) -> VortexResult<Self> {
+    /// Builds a [`FieldIds`] from a nullable `i32` array with one row per slot of `dtype`, as
+    /// produced by [`Self::to_array`].
+    pub fn from_array(
+        array: ArrayRef,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
         vortex_ensure!(
-            bytes.len() >= HEADER_LEN,
-            "FieldIds metadata is truncated ({} bytes, expected at least {HEADER_LEN})",
-            bytes.len()
+            array.dtype().eq_ignore_nullability(&FIELD_IDS_DTYPE),
+            "FieldIds array must have dtype {FIELD_IDS_DTYPE}, got {}",
+            array.dtype()
         );
-        let version = bytes[0];
-        vortex_ensure_eq!(
-            version,
-            FORMAT_VERSION,
-            "Unsupported FieldIds metadata version {version} (expected {FORMAT_VERSION})"
-        );
-        let flags = bytes[1];
-        vortex_ensure!(
-            flags & !FLAG_HAS_VALIDITY == 0,
-            "Unsupported FieldIds metadata flags 0x{flags:02x}"
-        );
-        let has_validity = (flags & FLAG_HAS_VALIDITY) != 0;
-        let slot_count = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        let mut ctx = session.create_execution_ctx();
+        let len = array.len();
+        let ids = array.execute::<PrimitiveArray>(&mut ctx)?;
+        let validity = ids.validity()?.execute_mask(len, &mut ctx)?;
+        let slots: Arc<[Option<FieldId>]> = ids
+            .as_slice::<i32>()
+            .iter()
+            .enumerate()
+            .map(|(idx, &raw)| validity.value(idx).then_some(FieldId::new(raw)))
+            .collect();
+        let field_ids = Self::from_slots_unchecked(slots)?;
+        field_ids.validate_for_dtype(dtype)?;
+        Ok(field_ids)
+    }
 
-        let expected_slots = count_dtype_slots(dtype);
-        vortex_ensure_eq!(
-            slot_count,
-            expected_slots,
-            "FieldIds metadata has {slot_count} slots, but file dtype has {expected_slots} slots"
-        );
-
-        let bitmap_len = if has_validity {
-            slot_count.div_ceil(8)
-        } else {
-            0
-        };
-        let ids_len = slot_count
-            .checked_mul(size_of::<i32>())
-            .ok_or_else(|| vortex_err!("FieldIds byte length overflow"))?;
-        let expected_len = HEADER_LEN
-            .checked_add(bitmap_len)
-            .and_then(|n| n.checked_add(ids_len))
-            .ok_or_else(|| vortex_err!("FieldIds byte length overflow"))?;
-        vortex_ensure_eq!(
-            bytes.len(),
-            expected_len,
-            "FieldIds metadata byte length ({}) does not match expected length ({expected_len})",
-            bytes.len()
-        );
-
-        let bitmap = &bytes[HEADER_LEN..HEADER_LEN + bitmap_len];
-        if has_validity && !slot_count.is_multiple_of(8) {
-            let trailing_mask = !((1u8 << (slot_count % 8)) - 1);
-            let last_byte = bitmap[bitmap_len - 1];
-            vortex_ensure!(
-                last_byte & trailing_mask == 0,
-                "FieldIds validity bitmap has non-zero trailing padding bits"
-            );
+    /// Serializes [`Self::to_array`] against the file's array context, for the
+    /// [`FIELD_IDS_METADATA_KEY`] segment.
+    pub(crate) fn serialize(
+        &self,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+    ) -> VortexResult<ByteBuffer> {
+        let buffers = self
+            .to_array()
+            .serialize(ctx, session, &SerializeOptions::default())?;
+        let mut out = ByteBufferMut::with_capacity(buffers.iter().map(ByteBuffer::len).sum());
+        for buffer in buffers {
+            out.extend_from_slice(buffer.as_slice());
         }
+        Ok(out.freeze())
+    }
 
-        let ids_bytes = &bytes[HEADER_LEN + bitmap_len..];
-        let mut slots = Vec::with_capacity(slot_count);
-        for (idx, chunk) in ids_bytes.as_chunks::<4>().0.iter().enumerate() {
-            let is_valid = !has_validity || ((bitmap[idx / 8] >> (idx % 8)) & 1) != 0;
-            if is_valid {
-                let raw = i32::from_le_bytes(*chunk);
-                slots.push(Some(FieldId::new(raw)));
-            } else {
-                slots.push(None);
-            }
-        }
-
-        Self::from_slots_unchecked(Arc::from(slots))
+    /// Decodes the [`FIELD_IDS_METADATA_KEY`] segment with the file's array [`ReadContext`] and
+    /// validates it against `dtype`.
+    pub(crate) fn deserialize(
+        bytes: ByteBuffer,
+        dtype: &DType,
+        ctx: &ReadContext,
+        session: &VortexSession,
+    ) -> VortexResult<Self> {
+        let len = count_dtype_slots(dtype);
+        let array =
+            SerializedArray::try_from(bytes)?.decode(&FIELD_IDS_DTYPE, len, ctx, session)?;
+        Self::from_array(array, dtype, session)
     }
 
     /// Returns all `(path, id)` pairs present in this mapping for `dtype` in pre-order.
@@ -908,15 +867,19 @@ mod tests {
         ))
     }
 
+    fn round_trip(field_ids: &FieldIds, dtype: &DType) -> VortexResult<FieldIds> {
+        let session = VortexSession::empty();
+        let ctx = ArrayContext::empty();
+        let bytes = field_ids.serialize(&ctx, &session)?;
+        FieldIds::deserialize(bytes, dtype, &ReadContext::new(ctx.to_ids()), &session)
+    }
+
     #[test]
-    fn round_trip_dense_and_partial_binary() -> VortexResult<()> {
+    fn round_trip_dense_and_partial() -> VortexResult<()> {
         let dtype = sample_nested_dtype()?;
         // Slots: id(1), items(2), items[](3), items[].x(4), items[].y(5), attrs(6), attrs.key(7), attrs.value(8)
         let dense = FieldIds::from_pre_order(&dtype, (1..=8).map(|i| Some(FieldId::new(i))))?;
-        let dense_bytes = dense.to_bytes()?;
-        assert_eq!(dense_bytes[1], 0); // no validity bitmap
-        assert_eq!(dense_bytes.len(), HEADER_LEN + 8 * 4);
-        assert_eq!(FieldIds::from_bytes(&dense_bytes, &dtype)?, dense);
+        assert_eq!(round_trip(&dense, &dtype)?, dense);
 
         let partial = FieldIds::from_pre_order(
             &dtype,
@@ -931,10 +894,7 @@ mod tests {
                 Some(FieldId::new(80)),
             ],
         )?;
-        let partial_bytes = partial.to_bytes()?;
-        assert_eq!(partial_bytes[1], FLAG_HAS_VALIDITY);
-        assert_eq!(partial_bytes.len(), HEADER_LEN + 1 + 8 * 4);
-        assert_eq!(FieldIds::from_bytes(&partial_bytes, &dtype)?, partial);
+        assert_eq!(round_trip(&partial, &dtype)?, partial);
         Ok(())
     }
 
@@ -989,47 +949,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corrupt_wire_inputs() -> VortexResult<()> {
+    fn rejects_invalid_arrays() -> VortexResult<()> {
+        let session = VortexSession::empty();
         let dtype = sample_nested_dtype()?;
         let valid = FieldIds::from_pre_order(&dtype, (1..=8).map(|i| Some(FieldId::new(i))))?;
-        let bytes = valid.to_bytes()?;
 
-        // Wrong version
-        let mut bad = bytes.to_vec();
-        bad[0] = 2;
-        assert!(FieldIds::from_bytes(&bad, &dtype).is_err());
-
-        // Reserved flags set
-        let mut bad = bytes.to_vec();
-        bad[1] = 0x02;
-        assert!(FieldIds::from_bytes(&bad, &dtype).is_err());
-
-        // Truncated
-        assert!(FieldIds::from_bytes(&bytes[..bytes.len() - 1], &dtype).is_err());
-
-        // Duplicate field IDs
-        assert!(
-            FieldIds::from_pre_order(
-                &dtype,
-                [1, 2, 3, 4, 5, 6, 7, 1].map(|i| Some(FieldId::new(i)))
-            )
-            .is_err()
-        );
-
-        // Non-zero trailing validity padding bits (on a 3-slot dtype)
+        // Slot count does not match the dtype.
         let small = DType::Struct(
-            StructFields::from_iter([
-                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("b", DType::Primitive(PType::I32, Nullability::NonNullable)),
-                ("c", DType::Primitive(PType::I32, Nullability::NonNullable)),
-            ]),
+            StructFields::from_iter([(
+                "a",
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            )]),
             Nullability::NonNullable,
         );
-        let partial =
-            FieldIds::from_pre_order(&small, [Some(FieldId::new(1)), None, Some(FieldId::new(3))])?;
-        let mut bad_pad = partial.to_bytes()?.to_vec();
-        bad_pad[HEADER_LEN] |= 0x80;
-        assert!(FieldIds::from_bytes(&bad_pad, &small).is_err());
+        assert!(FieldIds::from_array(valid.to_array(), &small, &session).is_err());
+
+        // Not an i32 array.
+        let wrong_type = PrimitiveArray::from_iter(1i64..=8).into_array();
+        assert!(FieldIds::from_array(wrong_type, &dtype, &session).is_err());
+
+        // Duplicate field IDs.
+        let duplicate = PrimitiveArray::from_iter([1i32, 2, 3, 4, 5, 6, 7, 1]).into_array();
+        assert!(FieldIds::from_array(duplicate, &dtype, &session).is_err());
 
         Ok(())
     }

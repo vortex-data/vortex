@@ -414,14 +414,9 @@ impl VortexWriteOptions {
         if enforce_editions {
             validate_dtype_editions(&self.session, &dtype)?;
         }
-        let encoded_field_ids = self
-            .field_ids
-            .as_ref()
-            .map(|ids| {
-                ids.validate_for_dtype(&dtype)?;
-                ids.to_bytes()
-            })
-            .transpose()?;
+        if let Some(field_ids) = &self.field_ids {
+            field_ids.validate_for_dtype(&dtype)?;
+        }
 
         let (mut ptr, eof) = SequenceId::root().split();
 
@@ -506,9 +501,14 @@ impl VortexWriteOptions {
         // The input stream has ended, so the deferred segments are complete.
         let mut metadata = self.metadata;
         metadata.extend(self.deferred_metadata.take());
-        validate_metadata_segments(&metadata, usize::from(encoded_field_ids.is_some()))?;
-        if let Some(encoded_field_ids) = encoded_field_ids {
-            metadata.insert(FIELD_IDS_METADATA_KEY.to_owned(), encoded_field_ids);
+        validate_metadata_segments(&metadata, usize::from(self.field_ids.is_some()))?;
+        // Field IDs are a Vortex array serialized against the file's array context, so this must
+        // run before the footer snapshots that context.
+        if let Some(field_ids) = &self.field_ids {
+            metadata.insert(
+                FIELD_IDS_METADATA_KEY.to_owned(),
+                field_ids.serialize(ctx.array_ctx(), &self.session)?,
+            );
         }
 
         // Assemble the Footer object now that we have all the segments.

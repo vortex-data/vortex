@@ -187,6 +187,11 @@ impl Footer {
         })
     }
 
+    /// The array read context of the file: the encodings its serialized arrays refer to.
+    pub(crate) fn array_read_ctx(&self) -> &ReadContext {
+        &self.array_read_ctx
+    }
+
     /// Returns the root [`LayoutRef`] of the file.
     pub fn layout(&self) -> &LayoutRef {
         &self.root_layout

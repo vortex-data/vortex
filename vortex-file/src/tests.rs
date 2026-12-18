@@ -4886,6 +4886,33 @@ async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
     Ok(())
 }
 
+/// Partial field IDs are stored as a nullable array, so its validity must survive a file written
+/// with the default, edition-restricted array context.
+#[tokio::test]
+async fn test_partial_field_ids_round_trip_through_file() -> VortexResult<()> {
+    let array = StructArray::from_fields(&[
+        ("a", buffer![1i32, 2, 3].into_array()),
+        ("b", buffer![4i32, 5, 6].into_array()),
+        ("c", buffer![7i32, 8, 9].into_array()),
+    ])?
+    .into_array();
+    let field_ids = FieldIds::from_pre_order(
+        array.dtype(),
+        [Some(FieldId::new(1)), None, Some(FieldId::new(3))],
+    )?;
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_field_ids(field_ids.clone())
+        .write(&mut buf, array.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    assert_eq!(file.field_ids(), Some(&field_ids));
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_field_ids_rejects_reserved_metadata_key_and_slot_mismatch() -> VortexResult<()> {
     let array = StructArray::from_fields(&[("a", buffer![1i32, 2, 3].into_array())])?.into_array();
