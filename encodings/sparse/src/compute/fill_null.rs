@@ -16,19 +16,23 @@ use crate::SparseExt as _;
 /// Sparse-specific fill_null kernel.
 ///
 /// `fill_null(Sparse{ F, patches }, v)` replaces nulls in the fill and in each patch value
-/// with the (non-null) `v`, staying sparse: the new fill is `v` if `F` was null, else `F`
-/// cast to the non-nullable result dtype. The work is `O(P)`.
+/// with the (non-null) `v`, staying sparse: the new fill is `v` if `F` was null, else `F`, cast
+/// to the input dtype with the nullability of `v`. The work is `O(P)`.
 impl FillNullKernel for Sparse {
     fn fill_null(
         array: ArrayView<'_, Self>,
         fill_value: &Scalar,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let result_dtype = array
+            .dtype()
+            .with_nullability(fill_value.dtype().nullability());
         let new_fill = if array.fill_scalar().is_null() {
-            fill_value.clone()
+            fill_value
         } else {
-            array.fill_scalar().cast(fill_value.dtype())?
+            array.fill_scalar()
         };
+        let new_fill = new_fill.cast(&result_dtype)?;
 
         let new_patches = array
             .patches()
@@ -49,13 +53,17 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Sparse;
@@ -100,5 +108,45 @@ mod tests {
         let baseline = canonical_input.fill_null(fill).unwrap();
 
         assert_arrays_eq!(kernel, baseline, &mut ctx);
+    }
+
+    /// The result keeps the input's field dtypes when the fill's fields have other nullabilities.
+    #[rstest]
+    #[case::null_fill(Scalar::null(nullable_field_struct()))]
+    #[case::valid_fill(Scalar::struct_(nullable_field_struct(), [Scalar::from(Some(2i32))]))]
+    fn fill_with_other_field_nullability_keeps_input_fields(
+        #[case] sparse_fill: Scalar,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let patches = StructArray::try_new(
+            FieldNames::from_iter(["a"]),
+            [PrimitiveArray::from_option_iter([Some(7i32), None]).into_array()],
+            2,
+            Validity::AllValid,
+        )?
+        .into_array();
+        let array = Sparse::try_new(
+            buffer![0u64, 2].into_array(),
+            patches,
+            4,
+            sparse_fill,
+            &mut ctx,
+        )?
+        .into_array();
+        let fill = Scalar::struct_(
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::Nullable,
+            ),
+            [Scalar::from(1i32)],
+        );
+
+        let result = array.fill_null(fill)?.execute::<Canonical>(&mut ctx)?;
+        assert_eq!(result.dtype(), &nullable_field_struct());
+        Ok(())
+    }
+
+    fn nullable_field_struct() -> DType {
+        DType::struct_([("a", nullable_i32())], Nullability::Nullable)
     }
 }
