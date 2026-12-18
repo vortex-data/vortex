@@ -29,6 +29,25 @@ pub(super) fn export_by_encoding(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowExport> {
+    export_registered(array, data_type, options, ctx, false)
+}
+
+pub(super) fn export_custom(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    export_registered(array, data_type, options, ctx, true)
+}
+
+fn export_registered(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+    custom_only: bool,
+) -> VortexResult<ArrowExport> {
     if array.is_empty() {
         return Ok(ArrowExport::Unsupported(array));
     }
@@ -44,11 +63,11 @@ pub(super) fn export_by_encoding(
     let max_iterations = ctx.session().get::<ExecutionConfig>().max_iterations;
     let mut current = array;
     for iteration in 0..=max_iterations {
-        for exporter in exporters
-            .iter()
-            .filter(|exporter| !exporter.builtin)
-            .chain(exporters.iter().filter(|exporter| exporter.builtin))
-        {
+        for exporter in exporters.iter().filter(|exporter| !exporter.builtin).chain(
+            exporters
+                .iter()
+                .filter(|exporter| exporter.builtin && !custom_only),
+        ) {
             if exporter.encoding != current.encoding_id() {
                 continue;
             }
@@ -70,7 +89,7 @@ pub(super) fn export_by_encoding(
                 ArrowExport::Unsupported(array) => current = array,
             }
         }
-        if current.is::<AnyCanonical>() {
+        if custom_only || current.is::<AnyCanonical>() {
             return Ok(ArrowExport::Unsupported(current));
         }
         if iteration == max_iterations {
