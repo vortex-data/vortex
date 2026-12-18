@@ -1638,24 +1638,27 @@ fn union_cast_under_nullable_lists(#[case] view: bool) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let mut make_lists = |values: ArrayRef| -> VortexResult<ArrayRef> {
         let variants = UnionVariants::new(["a"].into(), vec![values.dtype().clone()])?;
-        let ids = PrimitiveArray::from_iter([0u8; 3]).into_array();
-        let elements = UnionArray::try_new(ids, variants, vec![values])?.into_array();
+        let ids = PrimitiveArray::from_iter([0u8; 4]).into_array();
+        let union = UnionArray::try_new(ids, variants, vec![values])?.into_array();
+        // The null list makes element 0 absent. The null struct makes element 2 undefined.
+        let fields = Validity::from_iter([true, true, false, true]);
+        let elements = StructArray::try_new(["field"].into(), vec![union], 4, fields)?.into_array();
         let validity = Validity::from_iter([false, true]);
         if view {
             // Both views reference element 1. Only the null view references element 0.
             let offsets = PrimitiveArray::from_iter([0u32, 1]).into_array();
-            let sizes = PrimitiveArray::from_iter([2u32, 2]).into_array();
+            let sizes = PrimitiveArray::from_iter([2u32, 3]).into_array();
             Ok(ListViewArray::try_new(elements, offsets, sizes, validity, &mut ctx)?.into_array())
         } else {
-            let offsets = PrimitiveArray::from_iter([0u32, 1, 3]).into_array();
+            let offsets = PrimitiveArray::from_iter([0u32, 1, 4]).into_array();
             Ok(ListArray::try_new(elements, offsets, validity, &mut ctx)?.into_array())
         }
     };
-    let values = PrimitiveArray::from_iter([-1i64, 2, 3])
+    let values = PrimitiveArray::from_iter([-1i64, 2, -1, 4])
         .into_array()
         .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
     let input = make_lists(values)?;
-    let expected = make_lists(PrimitiveArray::from_iter([0u64, 2, 3]).into_array())?;
+    let expected = make_lists(PrimitiveArray::from_iter([0u64, 2, 0, 4]).into_array())?;
     let compressed = compressor().compress(&input, &mut ctx)?;
     assert_eq!(compressed.dtype(), input.dtype());
     assert_arrays_eq!(&compressed, &expected, &mut ctx);

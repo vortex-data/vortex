@@ -45,7 +45,7 @@ pub(super) fn prepare_nested(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vortex
         return Ok(array.clone());
     }
 
-    prepare_rows(array, &Mask::new_true(array.len()), ctx)
+    prepare_rows(array, &Definedness::new_true(array.len()), ctx)
 }
 
 /// Checks whether a subtree needs row selection without executing its validity or type IDs.
@@ -59,7 +59,7 @@ fn has_fallible_leaf(array: &ArrayRef) -> bool {
 /// Propagates ancestor visibility in each child's row coordinates, preserving its declared dtype.
 fn prepare_rows(
     array: &ArrayRef,
-    visible: &Mask,
+    rows: &Definedness,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if array.is_empty() || !has_fallible_leaf(array) {
@@ -68,52 +68,48 @@ fn prepare_rows(
 
     if let Some(extension) = array.as_opt::<Extension>() {
         // Even a primitive-backed extension may reject the default storage value as a scalar.
-        let storage = prepare_rows(extension.storage_array(), visible, ctx)?;
+        let storage = prepare_rows(extension.storage_array(), rows, ctx)?;
         return Ok(ExtensionArray::try_new(extension.ext_dtype().clone(), storage)?.into_array());
     }
 
     if !array.dtype().is_nested() {
-        return select_leaf(array, visible);
+        return select_leaf(array, rows);
     }
 
     if let Some(structure) = array.as_opt::<Struct>() {
-        let validity = structure.struct_validity();
-        let rows = visible & &validity.execute_mask(array.len(), ctx)?;
+        let field_rows = rows.struct_fields(&structure.into_owned(), ctx)?;
         let fields = structure
             .iter_unmasked_fields()
-            .map(|field| prepare_rows(field, &rows, ctx))
+            .map(|field| prepare_rows(field, &field_rows, ctx))
             .collect::<VortexResult<Vec<_>>>()?;
         return Ok(StructArray::try_new_with_dtype(
             fields,
             structure.struct_fields().clone(),
             array.len(),
-            validity,
+            structure.struct_validity(),
         )?
         .into_array());
     }
 
     if let Some(lists) = array.as_opt::<FixedSizeList>() {
-        let validity = lists.fixed_size_list_validity();
-        let rows = visible & &validity.execute_mask(array.len(), ctx)?;
-        let element_rows = fixed_size_element_mask(&rows, lists.list_size() as usize);
+        let element_rows = rows.fixed_size_list_elements(&lists.into_owned(), ctx)?;
         let elements = prepare_rows(lists.elements(), &element_rows, ctx)?;
         return Ok(FixedSizeListArray::try_new(
             elements,
             lists.list_size(),
-            validity,
+            lists.fixed_size_list_validity(),
             array.len(),
         )?
         .into_array());
     }
 
     if let Some(union) = array.as_opt::<Union>() {
-        return prepare_union(union, visible, ctx);
+        return prepare_union(union, rows, ctx);
     }
 
     if let Some(lists) = array.as_opt::<List>() {
-        let rows = Definedness::try_new(visible.clone(), Mask::new_true(array.len()))?;
         let element_rows = rows.list_elements(&lists.into_owned(), ctx)?;
-        let elements = prepare_rows(lists.elements(), element_rows.present(), ctx)?;
+        let elements = prepare_rows(lists.elements(), &element_rows, ctx)?;
         return Ok(
             ListArray::try_new(elements, lists.offsets().clone(), array.validity()?, ctx)?
                 .into_array(),
@@ -121,20 +117,30 @@ fn prepare_rows(
     }
 
     if let Some(views) = array.as_opt::<ListView>() {
-        return prepare_list_view(views, visible, ctx);
+        let element_rows = rows.list_view_elements(&views.into_owned(), ctx)?;
+        let elements = prepare_rows(views.elements(), &element_rows, ctx)?;
+        return Ok(ListViewArray::try_new(
+            elements,
+            views.offsets().clone(),
+            views.sizes().clone(),
+            views.listview_validity(),
+            ctx,
+        )?
+        .into_array());
     }
 
     Ok(array.clone())
 }
 
 /// Keeps the leaf's length while excluding hidden inputs from the fallible expression.
-fn select_leaf(array: &ArrayRef, visible: &Mask) -> VortexResult<ArrayRef> {
-    if visible.all_true() {
+fn select_leaf(array: &ArrayRef, rows: &Definedness) -> VortexResult<ArrayRef> {
+    if rows.all_true() {
         return Ok(array.clone());
     }
 
     // A null index would widen a non-nullable field. Redirect hidden rows to a visible row
     // instead. Take pushes the selection through fallible functions before evaluating them.
+    let visible = rows.present() & rows.defined();
     let Some(first) = visible.first() else {
         return Ok(
             ConstantArray::new(Scalar::default_value(array.dtype()), array.len()).into_array(),
@@ -149,70 +155,24 @@ fn select_leaf(array: &ArrayRef, visible: &Mask) -> VortexResult<ArrayRef> {
     array.take(indices.into_array())
 }
 
-/// Expands each visible run of fixed-size lists into the corresponding run of elements.
-fn fixed_size_element_mask(rows: &Mask, width: usize) -> Mask {
-    if width == 0 {
-        return Mask::new_true(0);
-    }
-    match rows {
-        Mask::AllTrue(len) => Mask::new_true(len * width),
-        Mask::AllFalse(len) => Mask::new_false(len * width),
-        Mask::Values(bits) => Mask::from_slices(
-            rows.len() * width,
-            bits.bit_buffer()
-                .set_slices()
-                .map(|(start, end)| (start * width, end * width))
-                .collect(),
-        ),
-    }
-}
-
-/// An element is visible if any visible, valid list view references it.
-fn prepare_list_view(
-    views: ArrayView<'_, ListView>,
-    visible: &Mask,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    let validity = views.listview_validity();
-    let rows = visible & &validity.execute_mask(views.len(), ctx)?;
-    let elements = views.elements();
-    let referenced = if rows.all_false() || elements.is_empty() {
-        Mask::new_false(elements.len())
-    } else {
-        views
-            .array()
-            .filter(rows)?
-            .execute::<ListViewArray>(ctx)?
-            .compute_referenced_elements_mask(ctx)?
-    };
-    let elements = prepare_rows(elements, &referenced, ctx)?;
-    Ok(ListViewArray::try_new(
-        elements,
-        views.offsets().clone(),
-        views.sizes().clone(),
-        validity,
-        ctx,
-    )?
-    .into_array())
-}
-
 /// Restricts each child to visible rows whose non-null type ID selects that child.
 fn prepare_union(
     union: ArrayView<'_, Union>,
-    visible: &Mask,
+    rows: &Definedness,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let variants = union.variants();
     let ids = union.type_ids();
+    let visible = rows.present() & rows.defined();
     let ids = if visible.all_false() && !ids.dtype().is_nullable() {
         // Zero need not be a declared type ID.
         let tag = Scalar::primitive(variants.child_index_to_tag(0), ids.dtype().nullability());
         ConstantArray::new(tag, union.len()).into_array()
     } else {
-        prepare_rows(ids, visible, ctx)?
+        prepare_rows(ids, rows, ctx)?
     };
     let ids = ids.execute::<PrimitiveArray>(ctx)?;
-    let rows = visible & &ids.validity()?.execute_mask(union.len(), ctx)?;
+    let valid = rows.defined() & &ids.validity()?.execute_mask(union.len(), ctx)?;
     let mut children = Vec::with_capacity(union.children().len());
     for (&tag, child) in variants.type_ids().iter().zip(union.iter_children()) {
         if !has_fallible_leaf(child) {
@@ -220,7 +180,7 @@ fn prepare_union(
             continue;
         }
         let selected = Mask::from_iter(ids.as_slice::<u8>().iter().map(|&id| id == tag));
-        let child_rows = &rows & &selected;
+        let child_rows = Definedness::try_new(rows.present().clone(), &valid & &selected)?;
         children.push(prepare_rows(child, &child_rows, ctx)?);
     }
     Ok(UnionArray::try_new(ids.into_array(), variants.clone(), children)?.into_array())
