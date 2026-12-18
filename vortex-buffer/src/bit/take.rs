@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use fearless_simd::Simd;
+use fearless_simd::mask8x64;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x64;
+use fearless_simd_macros::simd;
 use num_traits::AsPrimitive;
 use num_traits::Zero;
 use vortex_error::VortexExpect;
@@ -225,44 +230,27 @@ where
     BitBuffer::new(out.freeze(), total)
 }
 
-/// Expands each bit into a bool, with a table that holds the 8 bools of each byte value.
+/// Expands each bit into a bool.
 ///
 /// The result is padded with `false` to a multiple of 64 bits, with at least one bit of padding.
 fn expand_bools(bits: BitBufferView<'_>) -> Vec<bool> {
-    const PATTERNS: [[u8; 8]; 256] = {
-        let mut patterns = [[0u8; 8]; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            let mut bit = 0;
-            while bit < 8 {
-                if (byte >> bit) & 1 == 1 {
-                    patterns[byte][bit] = 1;
-                }
-                bit += 1;
-            }
-            byte += 1;
-        }
-        patterns
-    };
+    fearless_simd::dispatch!(crate::simd_level(), simd => expand_words(simd, bits))
+}
 
-    // iter_padded always adds a remainder word, also when the length is a multiple of 64.
-    let len = (bits.len() / 64 + 1) * 64;
-    let mut bools = Vec::<bool>::with_capacity(len);
-    let out = bools.spare_capacity_mut().as_mut_ptr().cast::<[u8; 8]>();
-    let words = bits.chunks().iter_padded().take(len / 64);
-    for (word_idx, word) in words.enumerate() {
-        for (byte_idx, byte) in word.to_le_bytes().into_iter().enumerate() {
-            // SAFETY: take keeps the writes below len. Each pattern byte is 0 or 1, which is a
-            // valid bool.
-            unsafe {
-                out.add(word_idx * 8 + byte_idx)
-                    .write(PATTERNS[usize::from(byte)])
-            };
-        }
+/// Expands a word at a time, including an extra zero word for exact multiples of 64.
+#[simd]
+fn expand_words<S: Simd>(simd: S, bits: BitBufferView<'_>) -> Vec<bool> {
+    let words = bits.len() / 64 + 1;
+    let mut bools = Vec::<bool>::with_capacity(words * 64);
+    let out = bools.spare_capacity_mut().as_mut_ptr().cast::<[u8; 64]>();
+    for (i, word) in bits.chunks().iter_padded().take(words).enumerate() {
+        let lanes: u8x64<S> = mask8x64::from_bitmask(simd, word).to_vector().bitcast();
+        let bytes = lanes & u8x64::splat(simd, 1);
+        // SAFETY: Each iteration writes 64 reserved bytes. Masking leaves valid 0/1 bools.
+        unsafe { out.add(i).write(bytes.to_array()) };
     }
-
-    // SAFETY: iter_padded gives len / 64 words, so the loop above wrote all len bools.
-    unsafe { bools.set_len(len) };
+    // SAFETY: iter_padded emits every full word and exactly one remainder word.
+    unsafe { bools.set_len(words * 64) };
     bools
 }
 
@@ -343,6 +331,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rstest::rstest;
 
+    use super::expand_bools;
     use super::take_bits;
     use crate::BitBuffer;
 
@@ -473,6 +462,19 @@ mod tests {
         let taken = take_bits(bits.as_view(), &indices, None);
         for (i, &idx) in indices.iter().enumerate() {
             assert_eq!(taken.value(i), expected(usize::from(idx)));
+        }
+    }
+
+    #[test]
+    fn expansion_pads_sliced_bitmaps() {
+        let bits = BitBuffer::collect_bool(4104, |i| i % 3 != 0);
+        for len in [1, 63, 64, 65, 4095, 4096] {
+            let view = bits.as_view().slice(5..5 + len);
+            let expanded = expand_bools(view);
+            assert_eq!(expanded.len(), (len / 64 + 1) * 64);
+            for (i, &value) in expanded.iter().enumerate() {
+                assert_eq!(value, i < len && view.value(i));
+            }
         }
     }
 
