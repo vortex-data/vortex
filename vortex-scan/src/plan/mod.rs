@@ -33,6 +33,7 @@ pub use builtins::EvalPlan;
 pub use builtins::Filter;
 pub use builtins::FilterData;
 pub use builtins::FilterPlan;
+pub use builtins::ListElementIndex;
 pub use builtins::ListPack;
 pub use builtins::ListPackData;
 pub use builtins::ListPackPlan;

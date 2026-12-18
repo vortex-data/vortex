@@ -30,6 +30,7 @@ use crate::LayoutPlugin;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::plan::physical::ListElementIndex;
 
 /// Serialized metadata for the `vortex.list` layout.
 ///
@@ -50,14 +51,37 @@ pub struct ListLayoutMetadata {
     /// The integer [`PType`] of the `offsets` child.
     #[prost(int32, tag = "1")]
     offsets_ptype: i32,
+    /// The list row of every entry of the layout's [`ListElementIndex`], each as its distance
+    /// from the one before, the first from list row zero. Never empty: the first entry is for
+    /// list row zero and the last is for the list count.
+    ///
+    /// Entry `i` maps the list row `index_list_rows[..=i]` sum to onto the element row
+    /// `index_element_rows[..=i]` sum to. A reader uses the entries to find the element rows a
+    /// run of lists can hold before it reads their offsets.
+    #[prost(uint64, repeated, tag = "2")]
+    index_list_rows: Vec<u64>,
+    /// The element row of every entry, each as its distance from the one before.
+    #[prost(uint64, repeated, tag = "3")]
+    index_element_rows: Vec<u64>,
 }
 
 impl ListLayoutMetadata {
-    /// Metadata for a list layout whose `offsets` child has integer type `offsets_ptype`.
-    pub fn new(offsets_ptype: PType) -> Self {
+    /// Metadata for a list layout whose `offsets` child has integer type `offsets_ptype` and
+    /// whose lists `index` maps to their elements.
+    pub fn new(offsets_ptype: PType, index: &ListElementIndex) -> Self {
         Self {
             offsets_ptype: offsets_ptype as i32,
+            index_list_rows: deltas(index.list_rows()),
+            index_element_rows: deltas(index.element_rows()),
         }
+    }
+
+    /// The recorded index.
+    fn get_element_index(&self) -> VortexResult<ListElementIndex> {
+        ListElementIndex::try_new(
+            running_sums(&self.index_list_rows)?,
+            running_sums(&self.index_element_rows)?,
+        )
     }
 
     fn get_offsets_ptype(&self) -> VortexResult<PType> {
@@ -73,6 +97,31 @@ impl ListLayoutMetadata {
         );
         Ok(ptype)
     }
+}
+
+fn deltas(values: &[u64]) -> Vec<u64> {
+    let mut last = 0;
+    values
+        .iter()
+        .map(|&value| {
+            let delta = value - last;
+            last = value;
+            delta
+        })
+        .collect()
+}
+
+fn running_sums(deltas: &[u64]) -> VortexResult<Vec<u64>> {
+    let mut sum = 0u64;
+    deltas
+        .iter()
+        .map(|&delta| {
+            sum = sum
+                .checked_add(delta)
+                .ok_or_else(|| vortex_err!("List element index overflows"))?;
+            Ok(sum)
+        })
+        .collect()
 }
 
 impl LayoutPlugin for List {
@@ -95,7 +144,7 @@ impl LayoutPlugin for List {
                 LayoutPlugin::id(self)
             );
         };
-        let metadata = ListLayoutMetadata::new(layout.offsets_ptype);
+        let metadata = ListLayoutMetadata::new(layout.offsets_ptype, layout.element_index());
         Ok(LayoutSerialization {
             serialized_id: LayoutPlugin::id(self),
             metadata: metadata.encode_to_vec(),
@@ -127,7 +176,7 @@ impl LayoutPlugin for List {
             parts.dtype,
             parts.children.nchildren()
         );
-        parts.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
+        let elements = parts.children.child(ELEMENTS_CHILD_INDEX, elements_dtype)?;
         let offsets_dtype = DType::Primitive(offsets_ptype, Nullability::NonNullable);
         let offsets = parts.children.child(OFFSETS_CHILD_INDEX, &offsets_dtype)?;
         let offsets_row_count = parts.row_count.checked_add(1).ok_or_else(|| {
@@ -151,7 +200,15 @@ impl LayoutPlugin for List {
                 "List validity row count does not match parent"
             );
         }
-        Ok(parts.into_layout(self, ListData { offsets_ptype }))
+        let index = metadata.get_element_index()?;
+        ListLayout::validate_index(&index, parts.row_count, elements.row_count())?;
+        Ok(parts.into_layout(
+            self,
+            ListData {
+                offsets_ptype,
+                index,
+            },
+        ))
     }
 
     fn is_indivisible(&self) -> bool {
@@ -176,6 +233,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::test_harness::check_metadata;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -185,6 +243,8 @@ mod tests {
     use vortex_session::registry::ReadContext;
 
     use super::List;
+    use super::ListElementIndex;
+    use super::ListLayout;
     use super::ListLayoutMetadata;
     use crate::LayoutBuildContext;
     use crate::LayoutDeserialization;
@@ -210,8 +270,9 @@ mod tests {
         )
     }
 
+    /// Metadata for [`three_row_children`] with `u64` offsets.
     fn u64_offsets_metadata() -> Vec<u8> {
-        ListLayoutMetadata::new(PType::U64).encode_to_vec()
+        ListLayoutMetadata::new(PType::U64, &ListElementIndex::spanning(3, 5)).encode_to_vec()
     }
 
     /// A flat layout that is only deserialized, never read.
@@ -394,9 +455,82 @@ mod tests {
         Ok(())
     }
 
+    /// The metadata bytes of a list, every field set.
+    #[test]
+    fn test_metadata_is_stable() -> VortexResult<()> {
+        let children = || three_row_children(Nullability::NonNullable);
+        let index = ListElementIndex::try_new(vec![0, 2, 3], vec![0, 4, 5])?;
+        let layout = ListLayout::try_new_indexed(
+            list_dtype(Nullability::NonNullable),
+            children().remove(0),
+            children().remove(1),
+            None,
+            index,
+        )?
+        .into_layout();
+        check_metadata(
+            "list.metadata",
+            &LayoutPlugin::serialize(&List, layout.as_ref(), &SESSION)?.metadata,
+        );
+        Ok(())
+    }
+
+    /// An element index comes back as it was written.
+    #[test]
+    fn test_element_index_round_trips() -> VortexResult<()> {
+        let dtype = list_dtype(Nullability::NonNullable);
+        let children = || three_row_children(Nullability::NonNullable);
+        let index = ListElementIndex::try_new(vec![0, 2, 3], vec![1, 4, 5])?;
+        let layout = ListLayout::try_new_indexed(
+            dtype.clone(),
+            children().remove(0),
+            children().remove(1),
+            None,
+            index.clone(),
+        )?
+        .into_layout();
+        let metadata = LayoutPlugin::serialize(&List, layout.as_ref(), &SESSION)?.metadata;
+        let read = deserialize(&SESSION, &dtype, 3, &metadata, children())?;
+        assert_eq!(read.as_::<List>().element_index(), &index);
+        Ok(())
+    }
+
+    /// The children are three lists of five elements.
+    #[rstest]
+    #[case::missing(vec![], vec![], "start at list row zero")]
+    #[case::short_of_the_lists(vec![0, 2], vec![0, 5], "spans 2 lists of 3")]
+    #[case::past_the_lists(vec![0, 4], vec![0, 5], "spans 4 lists of 3")]
+    #[case::past_the_elements(vec![0, 3], vec![0, 6], "element row 6 of 5")]
+    #[case::unpaired(vec![0, 3], vec![0], "one element row per list row")]
+    #[case::repeated_list(vec![0, 0], vec![0, 1], "strictly increase")]
+    #[case::overflow(vec![0, 1], vec![u64::MAX, 1], "overflows")]
+    fn test_deserialize_rejects_an_inconsistent_element_index(
+        #[case] index_list_rows: Vec<u64>,
+        #[case] index_element_rows: Vec<u64>,
+        #[case] message: &str,
+    ) {
+        let metadata = ListLayoutMetadata {
+            offsets_ptype: PType::U64 as i32,
+            index_list_rows,
+            index_element_rows,
+        }
+        .encode_to_vec();
+        assert_deserialize_err(
+            &list_dtype(Nullability::NonNullable),
+            3,
+            &metadata,
+            three_row_children(Nullability::NonNullable),
+            message,
+        );
+    }
+
     #[test]
     fn test_deserialize_rejects_unknown_offsets_ptype() -> VortexResult<()> {
-        let metadata = ListLayoutMetadata { offsets_ptype: 11 }.encode_to_vec();
+        let metadata = ListLayoutMetadata {
+            offsets_ptype: 11,
+            ..ListLayoutMetadata::new(PType::U64, &ListElementIndex::spanning(3, 5))
+        }
+        .encode_to_vec();
         assert_deserialize_err(
             &list_dtype(Nullability::NonNullable),
             3,
@@ -406,7 +540,8 @@ mod tests {
         );
 
         assert_eq!(
-            ListLayoutMetadata::new(PType::U32).get_offsets_ptype()?,
+            ListLayoutMetadata::new(PType::U32, &ListElementIndex::spanning(3, 5))
+                .get_offsets_ptype()?,
             PType::U32
         );
         Ok(())
@@ -414,7 +549,8 @@ mod tests {
 
     #[test]
     fn test_deserialize_rejects_non_integer_offsets_ptype() {
-        let metadata = ListLayoutMetadata::new(PType::F32).encode_to_vec();
+        let metadata =
+            ListLayoutMetadata::new(PType::F32, &ListElementIndex::spanning(3, 5)).encode_to_vec();
         let mut children = three_row_children(Nullability::NonNullable);
         children[1] = flat(4, DType::Primitive(PType::F32, Nullability::NonNullable));
         assert_deserialize_err(

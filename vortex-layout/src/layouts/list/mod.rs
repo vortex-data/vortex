@@ -18,6 +18,7 @@ use vortex_array::dtype::PType;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
@@ -34,6 +35,7 @@ use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
 use crate::lowering::slots_from_layout;
+use crate::plan::physical::ListElementIndex;
 use crate::plan::physical::ListPackPlan;
 use crate::plan::physical::PlanRef;
 use crate::segments::SegmentSource;
@@ -58,11 +60,18 @@ pub use List as ListLayoutEncoding;
 #[derive(Clone, Debug)]
 pub struct ListData {
     offsets_ptype: PType,
+    /// Which element rows hold which lists.
+    index: ListElementIndex,
 }
 
 impl std::fmt::Display for ListData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "offsets: {}", self.offsets_ptype)
+        write!(
+            f,
+            "offsets: {}, index: {} entries",
+            self.offsets_ptype,
+            self.index.list_rows().len()
+        )
     }
 }
 
@@ -151,12 +160,44 @@ impl VTable for List {
 }
 
 impl Layout<List> {
-    /// Construct a list layout from its children.
+    /// Construct a list layout from its children, with an index that says only that the lists
+    /// lie among all the elements.
     pub fn new(
         dtype: DType,
         elements: LayoutRef,
         offsets: LayoutRef,
         validity: Option<LayoutRef>,
+    ) -> Self {
+        let index =
+            ListElementIndex::spanning(offsets.row_count().saturating_sub(1), elements.row_count());
+        Self::new_unchecked(dtype, elements, offsets, validity, index)
+    }
+
+    /// Construct a list layout from its children and the index that maps its lists to their
+    /// elements, which must span the lists and lie within the elements.
+    pub fn try_new_indexed(
+        dtype: DType,
+        elements: LayoutRef,
+        offsets: LayoutRef,
+        validity: Option<LayoutRef>,
+        index: ListElementIndex,
+    ) -> VortexResult<Self> {
+        Self::validate_index(
+            &index,
+            offsets.row_count().saturating_sub(1),
+            elements.row_count(),
+        )?;
+        Ok(Self::new_unchecked(
+            dtype, elements, offsets, validity, index,
+        ))
+    }
+
+    fn new_unchecked(
+        dtype: DType,
+        elements: LayoutRef,
+        offsets: LayoutRef,
+        validity: Option<LayoutRef>,
+        index: ListElementIndex,
     ) -> Self {
         let row_count = offsets.row_count().saturating_sub(1);
         let offsets_ptype = offsets.dtype().as_ptype();
@@ -169,9 +210,33 @@ impl Layout<List> {
             row_count,
             Vec::new(),
             OwnedLayoutChildren::layout_children(children),
-            ListData { offsets_ptype },
+            ListData {
+                offsets_ptype,
+                index,
+            },
         )
         .into_typed()
+    }
+
+    /// Checks that `index` spans `list_count` lists and lies within `element_count` elements.
+    fn validate_index(
+        index: &ListElementIndex,
+        list_count: u64,
+        element_count: u64,
+    ) -> VortexResult<()> {
+        // The last entry is for the list count and for the element row the last list ends at.
+        let spanned = index.list_rows().last().copied().unwrap_or_default();
+        vortex_ensure_eq!(
+            spanned,
+            list_count,
+            "List element index spans {spanned} lists of {list_count}"
+        );
+        let last = index.element_rows().last().copied().unwrap_or_default();
+        vortex_ensure!(
+            last <= element_count,
+            "List element index maps to element row {last} of {element_count}"
+        );
+        Ok(())
     }
 
     /// Returns the elements child.
@@ -194,6 +259,11 @@ impl Layout<List> {
     /// Returns the integer ptype used by offsets.
     pub fn offsets_ptype(&self) -> PType {
         self.offsets_ptype
+    }
+
+    /// Returns the index that maps the lists to the element rows that hold them.
+    pub fn element_index(&self) -> &ListElementIndex {
+        &self.index
     }
 
     /// Returns the list element dtype.
