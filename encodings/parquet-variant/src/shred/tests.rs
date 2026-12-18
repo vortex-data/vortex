@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod unsupported;
+
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -426,6 +428,29 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
         &mut ctx
     );
     assert_arrays_eq!(shred_into(result, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unshreds_fully_typed_nested_storage_without_a_value_column() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parse = |rows: [&str; 2]| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())
+    };
+    let core = parse([r#"{"id":1}"#, r#"{"id":2}"#])?;
+    // The second physical string is hidden by the nested Variant's validity.
+    let child = ParquetVariant::try_new(
+        Validity::from_iter([true, false]),
+        core.as_::<ParquetVariant>().metadata().clone(),
+        None,
+        Some(VarBinViewArray::from_iter_str(["click", "hidden"]).into_array()),
+    )?;
+    let fields = StructArray::try_from_iter([("event", child)])?;
+    let input = VariantArray::try_new(core, Some(fields.into_array()))?.into_array();
+    let plain = shred_into(input.clone(), input.dtype().clone())?;
+    let expected = parse([r#"{"id":1,"event":"click"}"#, r#"{"id":2}"#])?;
+    assert_arrays_eq!(plain, expected, &mut ctx);
     Ok(())
 }
 

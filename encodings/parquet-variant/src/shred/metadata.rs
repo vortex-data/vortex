@@ -34,7 +34,7 @@ use crate::ParquetVariantArray;
 use crate::ParquetVariantArraySlotsExt;
 use crate::array::element_metadata;
 use crate::array::shredded_list;
-use crate::arrow::ParquetVariantExportable;
+use crate::arrow::execute_for_export;
 
 /// Arrow looks up each field name in a read-only dictionary and panics if a
 /// name is missing. Complete the dictionary before projecting the fields to
@@ -247,9 +247,7 @@ fn collect_nested(
     }
     match array.dtype() {
         DType::Variant(_) => {
-            let array = array
-                .clone()
-                .execute_until::<ParquetVariantExportable>(ctx)?;
+            let array = execute_for_export(array, ctx)?;
             if let Some(chunks) = array.as_opt::<Chunked>() {
                 let mut offset = 0;
                 for chunk in chunks.iter_chunks() {
