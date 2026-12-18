@@ -13,6 +13,8 @@ use super::MinMaxPartial;
 use super::MinMaxResult;
 use super::min_max;
 use super::minmax_value_dtype;
+use super::uuid::is_uuid;
+use super::uuid::uuid_storage_extrema;
 
 pub(super) fn accumulate_extension(
     args: AggregateArgs<'_, NumericalAggregateOpts>,
@@ -20,9 +22,13 @@ pub(super) fn accumulate_extension(
     array: &ExtensionArray,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
-    // A NaN in float storage comes back as NaN extrema, which `merge` skips or poisons with.
-    let Some(MinMaxResult { min, max }) = min_max(array.storage_array(), ctx, *args.options)?
-    else {
+    let extrema = if is_uuid(array.ext_dtype()) {
+        uuid_storage_extrema(array.storage_array(), ctx)?
+    } else {
+        // A NaN in float storage comes back as NaN extrema, which `merge` skips or poisons with.
+        min_max(array.storage_array(), ctx, *args.options)?
+    };
+    let Some(MinMaxResult { min, max }) = extrema else {
         return Ok(());
     };
 

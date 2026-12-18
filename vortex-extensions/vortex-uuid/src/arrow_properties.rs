@@ -175,7 +175,7 @@ mod tests {
         }
 
         let mut acc = Accumulator::try_new(
-            ExtensionStoragePushdown::new(MinMax, Uuid),
+            MinMax,
             NumericalAggregateOpts::default(),
             case.array.dtype().clone(),
         )?;
