@@ -55,7 +55,7 @@ pub(crate) struct LegacyStatsAccumulator {
 
 impl LegacyStatsAccumulator {
     pub(crate) fn new(dtype: &DType) -> Self {
-        let stats = if contains_variant(dtype) {
+        let stats = if dtype.is_fixed_size_list() || contains_variant(dtype) {
             &[Stat::NullCount][..]
         } else {
             LEGACY_ZONE_STATS

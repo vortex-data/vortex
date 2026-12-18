@@ -179,7 +179,8 @@ impl VortexWriteOptions {
     ///
     /// Pass an empty vector to record no statistics outside those fields; with no field
     /// configured either, file-level statistics are omitted. If left unset, the writer chooses
-    /// pruning aggregates from each field's dtype.
+    /// pruning aggregates from each field's dtype. The defaults omit min and max for fixed-size
+    /// lists.
     ///
     /// Like zone maps, file statistics only record aggregates the enabled editions include: the
     /// write fails if this asks for one they don't, while the defaults leave such aggregates out.

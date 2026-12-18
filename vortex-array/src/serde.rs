@@ -562,9 +562,24 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
         let buffers = (nbuffers > 0)
             .then(|| fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
         let statistics = array.source.statistics();
-        let stats = (!statistics.with_typed_stats_set(|stats| stats.values.is_empty()))
-            .then(|| statistics.write_flatbuffer(fbb))
-            .transpose()?;
+        let stats = statistics.with_typed_stats_set(|stats| {
+            // A caller may have cached a whole list as a bound. Leave its cache intact.
+            let filtered;
+            let values = if stats.dtype.is_fixed_size_list() {
+                filtered = stats
+                    .values
+                    .iter()
+                    .filter(|(stat, _)| !matches!(stat, Stat::Min | Stat::Max))
+                    .cloned()
+                    .collect::<StatsSet>();
+                &filtered
+            } else {
+                stats.values
+            };
+            (!values.is_empty())
+                .then(|| values.write_flatbuffer(fbb))
+                .transpose()
+        })?;
 
         Ok(fba::ArrayNode::create(
             fbb,

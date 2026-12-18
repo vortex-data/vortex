@@ -68,7 +68,7 @@ impl CompressorPlugin for BtrBlocksCompressor {
 pub struct CompressingStrategy {
     child: Arc<dyn LayoutStrategy>,
     compressor: Arc<dyn CompressorPlugin>,
-    stats: Arc<[Stat]>,
+    stats: Option<Arc<[Stat]>>,
     concurrency: usize,
 }
 
@@ -78,7 +78,7 @@ impl CompressingStrategy {
         Self {
             child: Arc::new(child),
             compressor: Arc::new(compressor),
-            stats: Stat::all().collect(),
+            stats: None,
             concurrency: get_available_parallelism().unwrap_or(1),
         }
     }
@@ -92,9 +92,9 @@ impl CompressingStrategy {
     }
 
     /// Override the set of statistics computed on each chunk before compression.
-    /// Defaults to `Stat::all()`.
+    /// By default, the writer skips min and max for fixed-size lists.
     pub fn with_stats(mut self, stats: &[Stat]) -> Self {
-        self.stats = stats.into();
+        self.stats = Some(stats.into());
         self
     }
 }
@@ -111,7 +111,12 @@ impl LayoutStrategy for CompressingStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let compressor = Arc::clone(&self.compressor);
-        let stats = Arc::clone(&self.stats);
+        let stats = self.stats.clone().unwrap_or_else(|| {
+            let skip_bounds = dtype.is_fixed_size_list();
+            Stat::all()
+                .filter(|stat| !skip_bounds || !matches!(stat, Stat::Min | Stat::Max))
+                .collect()
+        });
         let session = session.clone();
         let compute_session = session.clone();
         let backpressure = ctx.backpressure().clone();

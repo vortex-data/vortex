@@ -30,6 +30,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::compute_stat;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
@@ -50,6 +51,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::FixedSizeBinaryArray;
+use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -83,6 +85,7 @@ use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
@@ -3264,6 +3267,47 @@ async fn file_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()> {
     let (numbers, _) = file_stats.get(0);
     assert!(stat_value(numbers, Stat::Sum).is_absent());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_stats_omit_fixed_size_list_bounds() -> VortexResult<()> {
+    const WIDTH: u32 = 8192;
+    let elements = PrimitiveArray::from_iter((0..2 * WIDTH).map(|i| u8::from(i >= WIDTH)));
+    let array = FixedSizeListArray::try_new(elements.into_array(), WIDTH, Validity::NonNullable, 2)?
+        .into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    assert!(compute_stat(&array, Stat::Min, &mut ctx)?.is_some());
+
+    // Write the data and the zone map uncompressed so that a stored bound costs at least WIDTH.
+    let strategy = ZonedStrategy::new(
+        FlatLayoutStrategy::default(),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions::default(),
+    );
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .include_nested_statistics()
+        .write(&mut buf, array.clone().to_array_stream())
+        .await?;
+    assert!(buf.len() < 3 * WIDTH as usize);
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    assert!(file.footer().layout().is::<Zoned>());
+    let stats = file.file_stats().expect("file statistics");
+    let (column, _) = stats.get(0);
+    for stat in [Stat::Min, Stat::Max] {
+        assert!(stat_value(column, stat).is_absent());
+        assert!(array.statistics().get(stat).is_exact());
+    }
+    assert_eq!(
+        stat_value(column, Stat::NullCount),
+        Precision::exact(ScalarValue::from(0u64))
+    );
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut ctx);
     Ok(())
 }
 

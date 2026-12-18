@@ -64,8 +64,9 @@ type DTypeMatcher = Arc<dyn Fn(&DType) -> bool + Send + Sync>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ZoneMapAggregates {
     /// The default pruning aggregates that have a state for the dtype of the column: a null
-    /// count, a NaN count for floating point columns, and a min and max, which are truncated for
-    /// `Utf8` and `Binary` columns. Variant fields at any depth can also track their
+    /// count, a NaN count for floating point columns, and a min and max where supported.
+    /// The writer omits min and max for fixed-size lists and truncates them for `Utf8` and
+    /// `Binary` columns. Variant fields at any depth can also track their
     /// object keys when the write edition permits it. Containers with Variant storage
     /// support only their own null count.
     ///
@@ -509,6 +510,7 @@ impl LayoutStrategy for ZonedStrategy {
 
 fn default_zoned_aggregate_fns(dtype: &DType) -> Arc<[AggregateFnRef]> {
     let (max, min) = match dtype {
+        DType::FixedSizeList(..) => return Arc::from([NullCount.bind(EmptyOptions)]),
         DType::Utf8(_) | DType::Binary(_) => {
             let max_bytes = default_bounded_stat_max_bytes();
             (

@@ -379,9 +379,6 @@ impl StatsAccumulator {
             return Self::empty();
         }
 
-        // When no explicit list is requested, each leaf picks its own default the way
-        // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
-        // variable-length columns, exact min/max otherwise.
         let default_stats;
         let stats = match stats {
             Some(stats) => stats,
@@ -479,11 +476,15 @@ fn is_varlen_dtype(dtype: &DType) -> bool {
     matches!(dtype, DType::Utf8(_) | DType::Binary(_))
 }
 
-/// Default file-level aggregates for `dtype`. The pruning aggregates are chosen the way
-/// `default_zoned_aggregate_fns` picks zoned aggregates: a byte-bounded min/max (capped at
-/// [`default_bounded_stat_max_bytes`]) for variable-length columns, and exact min/max otherwise.
-/// Callers wanting a different bound pass their own `BoundedMax`/`BoundedMin` instead.
 fn default_aggregate_fns(dtype: &DType) -> Vec<AggregateFnRef> {
+    // Each exact bound would store a scalar for every element of the list.
+    if dtype.is_fixed_size_list() {
+        return vec![
+            NullCount.bind(EmptyOptions),
+            UncompressedSizeInBytes.bind(EmptyOptions),
+        ];
+    }
+
     let (max, min) = if is_varlen_dtype(dtype) {
         // These read back as inexact even when nothing was truncated, until a V2 of the bounded
         // aggregates records that in its partial state.
