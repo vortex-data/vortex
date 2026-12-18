@@ -7,7 +7,6 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::ToBytes;
 use vortex_array::match_each_float_ptype;
 use vortex_array::match_each_integer_ptype;
-use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -68,9 +67,7 @@ where
 {
     let mask = array.validity()?.execute_mask(slice.len(), ctx)?;
 
-    // Dispatch once per array so the compiler can vectorize the eight u32 splits
-    // in each Bloom block, even when validity breaks the input into short runs.
-    fearless_simd::dispatch!(simd_level(), _ => insert_valid(partial, slice, &mask));
+    insert_valid(partial, slice, &mask);
     Ok(())
 }
 

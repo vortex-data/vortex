@@ -12155,7 +12155,6 @@ dependencies = [
  "async-trait",
  "bit-vec 0.10.2",
  "codspeed-divan-compat",
- "fearless_simd",
  "flatbuffers 26.12.11",
  "futures",
  "goldenfile",
