@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use fastlanes::BitPacking;
 use fastlanes::Delta;
+use fastlanes::Transpose;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayView;
@@ -20,7 +21,6 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::filter::ChunkDecoder;
-use vortex_buffer::simd_level;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -32,7 +32,6 @@ use crate::FL_CHUNK_SIZE;
 use crate::bitpack_decompress::execute_block_offsets;
 use crate::delta::array::DeltaArraySlotsExt;
 use crate::delta::array::delta_decompress::PackedDeltas;
-use crate::delta::array::transpose::TransposeKernel;
 
 /// Decodes any chunk of a Delta array into its 1024 values in logical order.
 ///
@@ -42,7 +41,6 @@ pub(crate) struct DeltaChunks<T, const LANES: usize> {
     bases: Buffer<T>,
     deltas: Deltas<T>,
     num_chunks: usize,
-    untranspose: TransposeKernel<T>,
     /// Reused buffers for one chunk. A fresh stack buffer per chunk made decoding about 1.7x
     /// slower.
     scratch: RefCell<Box<Scratch<T>>>,
@@ -119,7 +117,6 @@ where
             bases,
             deltas,
             num_chunks,
-            untranspose: TransposeKernel::untranspose(simd_level()),
             scratch: RefCell::new(Box::new(Scratch {
                 transposed: [T::default(); FL_CHUNK_SIZE],
                 logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],
@@ -148,7 +145,7 @@ where
                 if patches.is_empty() {
                     // SAFETY: PackedChunks validated one chunk at this width.
                     unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, scratch) };
-                    return self.untranspose.apply_uninit(scratch, output);
+                    return T::untranspose_uninit(scratch, output);
                 }
                 unpacked = [T::default(); FL_CHUNK_SIZE];
                 // SAFETY: PackedChunks validated one chunk at this width.
@@ -159,8 +156,7 @@ where
                 &unpacked
             }
         };
-        self.untranspose
-            .apply_with_undelta(deltas, base, scratch, output);
+        T::undelta_untranspose_uninit(deltas, base, scratch, output);
     }
 
     pub(crate) fn decode_into(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {

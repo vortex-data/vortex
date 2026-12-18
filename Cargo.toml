@@ -168,7 +168,7 @@ datafusion-sqllogictest = { version = "56.0.0" }
 divan = { package = "codspeed-divan-compat", version = "6.0.0" }
 enum-iterator = "2.0.0"
 env_logger = "0.11"
-fastlanes = { version = "0.8.3", features = ["runtime"] }
+fastlanes = { version = "0.8.3", git = "https://github.com/spiraldb/fastlanes.git", rev = "0256fe9ce9dd1c5da44b3a4b5f951768eed9ccb7", features = ["runtime"] }
 fearless_simd = "1.2.0"
 fearless_simd_macros = "0.1.0"
 flatbuffers = "26.12.11"
