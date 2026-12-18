@@ -38,7 +38,7 @@ use crate::array::DeltaArraySlotsExt;
 use crate::array::DeltaSlots;
 use crate::array::DeltaSlotsView;
 use crate::array::compress::delta_compress;
-use crate::array::decompress::PackedDeltas;
+use crate::array::decompress::can_decode_directly;
 use crate::array::decompress::delta_decompress;
 use crate::array::decompress::delta_source;
 use crate::array::lane_count;
@@ -167,8 +167,7 @@ impl VTable for Delta {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let array = require_child!(array, array.bases(), DeltaSlots::BASES => Primitive);
-        let fused = PackedDeltas::try_new(array.deltas()).is_some();
-        let array = if fused {
+        let array = if can_decode_directly(array.deltas()) {
             array
         } else {
             require_child!(array, array.deltas(), DeltaSlots::DELTAS => Primitive)

@@ -45,6 +45,9 @@ use crate::DeltaArrayExt;
 use crate::DeltaArraySlotsExt;
 use crate::STRIP_SIZE;
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
 /// Reuse FastLanes' native decode and block source when the children have its layout.
 /// Keep ZigZag on our fused path, including when wrapped in a lazy slice.
 fn fastlanes_view(
@@ -98,6 +101,15 @@ pub fn delta_decompress(
     Ok(decoded.reinterpret_cast(original_ptype))
 }
 
+/// Residuals that Delta can consume directly without materializing a child first.
+pub(crate) fn can_decode_directly(deltas: &ArrayRef) -> bool {
+    deltas.is::<Primitive>()
+        || deltas
+            .as_opt::<ZigZag>()
+            .is_some_and(|zz| zz.encoded().is::<Primitive>())
+        || PackedDeltas::try_new(deltas).is_some()
+}
+
 /// Stream decoded blocks into a parent without allocating Delta's full logical output.
 pub(crate) fn delta_source(
     array: ArrayView<'_, Delta>,
@@ -106,7 +118,7 @@ pub(crate) fn delta_source(
     if let Some(fastlanes) = fastlanes_view(array)? {
         return FastLanesDelta::block_source(fastlanes.as_view(), ctx);
     }
-    if !array.deltas().is::<Primitive>() && PackedDeltas::try_new(array.deltas()).is_none() {
+    if !can_decode_directly(array.deltas()) {
         return Ok(None);
     }
     let bases = array.bases().clone().execute::<PrimitiveArray>(ctx)?;
@@ -251,7 +263,7 @@ pub(crate) struct DeltaBlocks<T, const LANES: usize, const ROWS: usize> {
 }
 
 enum DeltasSource<T> {
-    Primitive(Buffer<T>),
+    Primitive { values: Buffer<T>, zigzag: bool },
     Packed(PackedStrips<T>),
 }
 
@@ -285,11 +297,20 @@ where
             let num_strips = num_blocks * strips_per_block;
             DeltasSource::Packed(PackedStrips::new(packed, num_strips, ctx)?)
         } else {
-            let executed = delta_child
+            // Leave the residuals unsigned until reconstruction. This also works when
+            // ZigZag wraps a compressed child that materializes as a primitive array.
+            let (child, zigzag) = match delta_child.as_opt::<ZigZag>() {
+                Some(zz) => (zz.encoded(), true),
+                None => (delta_child, false),
+            };
+            let executed = child
                 .clone()
                 .execute::<PrimitiveArray>(ctx)?
                 .reinterpret_cast(T::PTYPE);
-            DeltasSource::Primitive(executed.into_buffer())
+            DeltasSource::Primitive {
+                values: executed.into_buffer(),
+                zigzag,
+            }
         };
 
         Ok(Self {
@@ -348,11 +369,11 @@ where
         for s in 0..self.strips_per_block {
             let strip_idx = blk * self.strips_per_block + s;
             let (strip, zigzag): (&[T; STRIP_SIZE], bool) = match &self.deltas {
-                DeltasSource::Primitive(buf) => {
-                    let slice = buf[strip_idx * STRIP_SIZE..]
+                DeltasSource::Primitive { values, zigzag } => {
+                    let slice = values[strip_idx * STRIP_SIZE..]
                         .first_chunk::<STRIP_SIZE>()
                         .vortex_expect("deltas hold whole strips");
-                    (slice, false)
+                    (slice, *zigzag)
                 }
                 DeltasSource::Packed(packed) => {
                     let (block, bit_width) = packed.strip(strip_idx);
@@ -409,6 +430,25 @@ fn undelta_strip_8way<
 ) where
     T: NativePType + FastLanes + WrappingAdd + WrappingSub,
 {
+    // First-order 1K uses FastLanes' lane numbering, including for ZigZag.
+    #[cfg(target_arch = "aarch64")]
+    if matches!(size_of::<T>(), 4 | 8)
+        && (ORDER == 2 || strip_len != ROWS)
+        && vortex_buffer::simd_level().as_neon().is_some()
+    {
+        // SAFETY: NEON support was checked above.
+        return unsafe {
+            neon::reconstruct::<T, LANES, ROWS, ORDER, ZIGZAG>(
+                strip,
+                acc,
+                slope,
+                output,
+                strip_len,
+                strip_in_block,
+            )
+        };
+    }
+
     let order_groups = ROWS / 8;
     let mut tile = [[T::zero(); ROWS]; 8];
     let row_offset = strip_in_block * ROWS;
