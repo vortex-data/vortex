@@ -68,18 +68,13 @@ pub fn filter_fixed_size_list(
     }
 }
 
-/// Given a mask for a fixed-size list array, creates a new mask for the underlying elements.
-///
-/// This function simply "expands" out the input `selection_mask` by duplicating each bit
-/// `list_size` times.
-///
-/// The output `Mask` is guaranteed to have a length equal to `selection_mask.len() * list_size`.
-///
-/// The element bitmap is built directly rather than from a list of ranges: each run of selected
-/// lists is filled a word at a time.
-fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) -> Mask {
+/// Repeats each list's selection bit `list_size` times, once per stored element.
+pub(crate) fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) -> Mask {
     let selection = selection_mask.bit_buffer();
-    let len = selection.len() * list_size;
+    let len = selection
+        .len()
+        .checked_mul(list_size)
+        .vortex_expect("the element mask must fit in the source elements array");
 
     if list_size == 1 {
         return Mask::from_buffer(selection.clone());
@@ -90,7 +85,8 @@ fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) 
     let mut slices = Vec::new();
     for (start, end) in selection.set_slices() {
         let (start, end) = (start * list_size, end * list_size);
-        // SAFETY: selected lists lie within the selection, so `start <= end <= len`.
+        // SAFETY: The checked product bounds both scaled endpoints. Each run lies within
+        // `selection`, so `start <= end <= len`.
         unsafe { elements.fill_range_unchecked(start, end, true) };
         if cache_slices {
             slices.push((start, end));

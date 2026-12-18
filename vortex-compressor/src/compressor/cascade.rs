@@ -36,6 +36,7 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
+use super::visibility::prepare_nested;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -174,7 +175,8 @@ impl CascadingCompressor {
         array: &ArrayRef,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
+        let array = prepare_nested(array, exec_ctx)?;
+        self.compress_with_ctx(&array, CompressorContext::new(), exec_ctx)
     }
 
     /// Compresses `array` starting from `compress_ctx`.
@@ -230,7 +232,8 @@ impl CascadingCompressor {
                 .into_array());
         }
 
-        let canonical = child.clone().execute::<CanonicalValidity>(exec_ctx)?.0;
+        let child = prepare_nested(child, exec_ctx)?;
+        let canonical = child.execute::<CanonicalValidity>(exec_ctx)?.0;
         let compact = canonical.compact(exec_ctx)?;
 
         let child_ctx = parent_ctx
