@@ -18,6 +18,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
@@ -27,6 +28,7 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::list_from_list_view;
@@ -544,6 +546,22 @@ fn parquet_shredded_field_from_logical(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     if logical_field.dtype().is_variant() {
+        // A chunk missing this field contributes SQL-null padding, not a different
+        // schema. Align the padding before exporting the individual storage shells.
+        let logical_field = if matches!(mode, PrepareMode::Unify)
+            && let Some(chunks) = logical_field.as_opt::<Chunked>()
+            && chunks
+                .iter_chunks()
+                .any(|c| c.as_constant().is_some_and(|s| s.is_null()))
+            && chunks.iter_chunks().all(|c| {
+                c.as_constant().is_some_and(|s| s.is_null())
+                    || c.as_opt::<Variant>()
+                        .is_some_and(|v| v.shredded().is_some_and(|a| !a.dtype().is_nested()))
+            }) {
+            logical_field.execute::<VariantArray>(ctx)?.into_array()
+        } else {
+            logical_field
+        };
         let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, owner, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
         let value = storage.value().ok_or_else(|| {
