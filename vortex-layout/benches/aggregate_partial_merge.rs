@@ -129,7 +129,9 @@ fn bloom_accumulate(bencher: Bencher) {
         .counter(ItemsCount::new(ZONE_LEN))
         .with_inputs(|| (bloom_accumulator(256), SESSION.create_execution_ctx()))
         .bench_local_refs(|(accumulator, ctx)| {
-            accumulator.accumulate(&array, ctx).expect("accumulate zone");
+            accumulator
+                .accumulate(&array, ctx)
+                .expect("accumulate zone");
         });
 }
 
