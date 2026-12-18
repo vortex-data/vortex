@@ -335,12 +335,12 @@ pub unsafe extern "C" fn vx_expression_get_item(
     vx_expression::new(get_item(item, child.clone()))
 }
 
-/// Create a SQL LIKE expression: `child LIKE pattern`.
+/// Create a "child" LIKE "pattern" expression akin to SQL LIKE.
+/// "negated" gives NOT LIKE.
+/// "case_insensitive" gives ILIKE.
 ///
-/// `pattern` is an expression producing the pattern string, usually a UTF-8 literal.
-/// `negated` gives NOT LIKE and `case_insensitive` gives ILIKE.
-///
-/// Returns NULL if `child` or `pattern` is NULL.
+/// Returns a boolean array indicating which child matches pattern.
+/// Returns NULL if "child" or "pattern" are NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_expression_like(
     child: *const vx_expression,
@@ -385,6 +385,7 @@ mod tests {
     use std::ptr;
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::BoolArray;
@@ -678,7 +679,29 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_like() {
+    fn test_invalid_like() {
+        unsafe {
+            let root = vx_expression_root();
+            assert!(vx_expression_like(ptr::null(), root, false, false).is_null());
+            assert!(vx_expression_like(root, ptr::null(), true, true).is_null());
+            vx_expression_free(root);
+        }
+    }
+
+    #[rstest]
+    #[case("%li%", false, false, [Some(true), Some(false), None, Some(true)])]
+    #[case("%li%", true, false, [Some(false), Some(true), None, Some(false)])]
+    #[case("%LI%", false, false, [Some(false), Some(false), None, Some(false)])]
+    #[case("%LI%", false, true, [Some(true), Some(false), None, Some(true)])]
+    #[case("%LI%", true, true, [Some(false), Some(true), None, Some(false)])]
+    #[case("_ob", false, false, [Some(false), Some(true), None, Some(false)])]
+    #[cfg_attr(miri, ignore)]
+    fn test_like(
+        #[case] pattern: &str,
+        #[case] negated: bool,
+        #[case] case_insensitive: bool,
+        #[case] expected: [Option<bool>; 4],
+    ) {
         let mut ctx = SESSION.create_execution_ctx();
         let values = VarBinViewArray::from_iter_nullable_str([
             Some("Alice"),
@@ -687,73 +710,32 @@ mod tests {
             Some("Charlie"),
         ]);
 
-        // Expected per row for (negated, case_insensitive); the null row stays null.
-        let cases = [
-            (
-                "%li%",
-                false,
-                false,
-                [Some(true), Some(false), None, Some(true)],
-            ),
-            (
-                "%li%",
-                true,
-                false,
-                [Some(false), Some(true), None, Some(false)],
-            ),
-            (
-                "%LI%",
-                false,
-                false,
-                [Some(false), Some(false), None, Some(false)],
-            ),
-            (
-                "%LI%",
-                false,
-                true,
-                [Some(true), Some(false), None, Some(true)],
-            ),
-            (
-                "%LI%",
-                true,
-                true,
-                [Some(false), Some(true), None, Some(false)],
-            ),
-            (
-                "_ob",
-                false,
-                false,
-                [Some(false), Some(true), None, Some(false)],
-            ),
-        ];
-        for (pattern, negated, case_insensitive, expected) in cases {
-            unsafe {
-                let root = vx_expression_root();
-                let array = vx_array::new(values.clone().into_array());
-                let mut error = ptr::null_mut();
-                let scalar = vx_scalar_new_utf8(vx_view::from_str(pattern), false, &raw mut error);
-                assert!(error.is_null());
-                let literal = vx_expression_literal(scalar, &raw mut error);
-                assert!(error.is_null());
-                vx_scalar_free(scalar);
+        unsafe {
+            let root = vx_expression_root();
+            let array = vx_array::new(values.into_array());
+            let mut error = ptr::null_mut();
+            let scalar = vx_scalar_new_utf8(vx_view::from_str(pattern), false, &raw mut error);
+            assert!(error.is_null());
+            let literal = vx_expression_literal(scalar, &raw mut error);
+            assert!(error.is_null());
+            vx_scalar_free(scalar);
 
-                let expression = vx_expression_like(root, literal, negated, case_insensitive);
-                assert!(!expression.is_null());
-                let applied = vx_array_apply(array, expression, &raw mut error);
-                assert!(error.is_null());
-                assert!(!applied.is_null());
-                assert_arrays_eq!(
-                    vx_array::as_ref(applied),
-                    BoolArray::from_iter(expected),
-                    &mut ctx
-                );
+            let expression = vx_expression_like(root, literal, negated, case_insensitive);
+            assert!(!expression.is_null());
+            let applied = vx_array_apply(array, expression, &raw mut error);
+            assert!(error.is_null());
+            assert!(!applied.is_null());
+            assert_arrays_eq!(
+                vx_array::as_ref(applied),
+                BoolArray::from_iter(expected),
+                &mut ctx
+            );
 
-                vx_array_free(applied);
-                vx_expression_free(expression);
-                vx_expression_free(literal);
-                vx_array_free(array);
-                vx_expression_free(root);
-            }
+            vx_array_free(applied);
+            vx_expression_free(expression);
+            vx_expression_free(literal);
+            vx_array_free(array);
+            vx_expression_free(root);
         }
     }
 
@@ -786,8 +768,6 @@ mod tests {
             );
             assert!(vx_expression_list_contains(ptr::null(), root).is_null());
             assert!(vx_expression_list_contains(root, ptr::null()).is_null());
-            assert!(vx_expression_like(ptr::null(), root, false, false).is_null());
-            assert!(vx_expression_like(root, ptr::null(), true, true).is_null());
 
             let name = vx_view::from_str("a");
             assert!(vx_expression_select(&raw const name, 1, ptr::null()).is_null());
