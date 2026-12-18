@@ -19,6 +19,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::MaskedArray;
@@ -85,7 +86,7 @@ fn export_boolean_rows(
     )))
 }
 
-fn export_sliced_boolean_runs(
+fn export_sliced_boolean_runs<const NULL_RUN: usize>(
     _: ArrayRef,
     _: &DataType,
     _: &ArrowExportOptions,
@@ -93,14 +94,19 @@ fn export_sliced_boolean_runs(
 ) -> VortexResult<ArrowExport> {
     let runs = RunArray::<Int32Type>::try_new(
         &Int32Array::from(vec![1, 4, 5, 8, 9]),
-        &BooleanArray::from(vec![false, true, false, false, true]),
+        &BooleanArray::from_iter(
+            [false, true, false, false, true]
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| (i != NULL_RUN).then_some(value)),
+        ),
     )?;
     Ok(ArrowExport::Exported(Arc::new(runs.slice(2, 4))))
 }
 
 #[rstest::rstest]
 #[case::rows(export_boolean_rows, &[1, 2, 3, 4, 5, 7])]
-#[case::sliced(export_sliced_boolean_runs, &[1, 3, 4, 5, 7])]
+#[case::sliced(export_sliced_boolean_runs::<5>, &[1, 3, 4, 5, 7])]
 fn chunked_runs_use_registered_exporter(
     #[case] exporter: ArrowEncodingExportFn,
     #[case] expected_ends: &[i32],
@@ -143,12 +149,15 @@ fn chunked_runs_use_registered_exporter(
 }
 
 #[rstest::rstest]
-#[case::rows(export_boolean_rows, &[1, 2, 3, 4], 0)]
-#[case::sliced(export_sliced_boolean_runs, &[1, 4, 5, 8, 9], 2)]
+#[case::rows(export_boolean_rows, &[1, 2, 3, 4], 0, false)]
+#[case::sliced(export_sliced_boolean_runs::<5>, &[1, 4, 5, 8, 9], 2, false)]
+#[case::hidden_null(export_sliced_boolean_runs::<0>, &[1, 4, 5, 8, 9], 2, false)]
+#[case::visible_null(export_sliced_boolean_runs::<1>, &[], 0, true)]
 fn masked_validity_uses_registered_exporter(
     #[case] exporter: ArrowEncodingExportFn,
     #[case] expected_ends: &[i32],
     #[case] expected_offset: usize,
+    #[case] expect_error: bool,
 ) -> VortexResult<()> {
     let session = VortexSession::empty();
     session.arrow().register_encoding_exporter(
@@ -172,7 +181,17 @@ fn masked_validity_uses_registered_exporter(
         &DataType::Int32,
         &Field::new("values", DataType::Int32, true),
     );
-    let exported = masked.execute_arrow(Some(&Field::new("", data_type, true)), &mut ctx)?;
+    let exported = masked.execute_arrow(Some(&Field::new("", data_type, true)), &mut ctx);
+    if expect_error {
+        assert!(
+            exported
+                .unwrap_err()
+                .to_string()
+                .contains("must not hold nulls")
+        );
+        return Ok(());
+    }
+    let exported = exported?;
     assert_eq!(ends_i32(&exported)?, expected_ends);
     assert_eq!(exported.offset(), expected_offset);
     assert_eq!(
@@ -341,6 +360,79 @@ fn canonical_chunks_merge_runs() -> VortexResult<()> {
         values.as_ref(),
         &Int32Array::from(vec![1, 1, 1, 2]) as &dyn Array
     );
+    Ok(())
+}
+
+#[test]
+fn nested_chunks_preserve_runs_and_custom_exporters() -> VortexResult<()> {
+    let dtype = DType::Bool(NonNullable);
+    let canonical = ChunkedArray::try_new(
+        [
+            BoolArray::from_iter([true, true]).into_array(),
+            BoolArray::from_iter([true]).into_array(),
+        ],
+        dtype.clone(),
+    )?
+    .into_array();
+    let mut levels = vec![canonical];
+    for _ in 0..128 {
+        levels.push(
+            ChunkedArray::try_new(
+                [
+                    levels.last().unwrap().clone(),
+                    ConstantArray::new(false, 2).into_array(),
+                ],
+                dtype.clone(),
+            )?
+            .into_array(),
+        );
+    }
+    let array = levels.last().unwrap();
+    let exported = export(array.clone(), DataType::Int32, DataType::Boolean)?;
+    assert_eq!(
+        ends_i32(&exported)?,
+        (3..=259).step_by(2).collect::<Vec<_>>()
+    );
+    let expected = BooleanArray::from_iter(
+        std::iter::repeat_n(Some(true), 3).chain(std::iter::repeat_n(Some(false), 256)),
+    );
+    assert_eq!(
+        flat(&exported, &DataType::Boolean)?.as_ref(),
+        &expected as &dyn Array
+    );
+
+    let session = VortexSession::empty();
+    session.arrow().register_encoding_exporter(
+        ArrowTypeKind::run_end_encoded(),
+        Chunked.id(),
+        |array, data_type, options, ctx| {
+            if array.len() == 3 {
+                export_boolean_rows(array, data_type, options, ctx)
+            } else {
+                Ok(ArrowExport::Unsupported(array))
+            }
+        },
+    );
+    let exported = array.clone().execute_arrow(
+        Some(&Field::new(
+            "",
+            super::ree_data_type(
+                &DataType::Int32,
+                &Field::new("values", DataType::Boolean, true),
+            ),
+            false,
+        )),
+        &mut session.create_execution_ctx(),
+    )?;
+    assert_eq!(
+        ends_i32(&exported)?,
+        [vec![1, 2], (3..=259).step_by(2).collect()].concat()
+    );
+    assert_eq!(
+        flat(&exported, &DataType::Boolean)?.as_ref(),
+        &expected as &dyn Array
+    );
+    while levels.pop().is_some() {}
     Ok(())
 }
 

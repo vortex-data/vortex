@@ -7,6 +7,9 @@ use arrow_array::Array as _;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::cast::AsArray;
 use arrow_array::new_null_array;
+use arrow_array::types::Int16Type;
+use arrow_array::types::Int32Type;
+use arrow_array::types::Int64Type;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use vortex_array::ArrayRef;
@@ -23,6 +26,7 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 
 use super::constant_to_run_end;
@@ -93,8 +97,14 @@ fn masked_to_run_end(
     );
     let runs = execute_arrow_naive(validity, Some(&bool_type), options, ctx)?;
     let bools = runs.as_any_ree().values().as_boolean();
+    let visible = match ends_type {
+        DataType::Int16 => runs.as_run::<Int16Type>().values_slice(),
+        DataType::Int32 => runs.as_run::<Int32Type>().values_slice(),
+        DataType::Int64 => runs.as_run::<Int64Type>().values_slice(),
+        _ => vortex_bail!("Unsupported run-end index type: {ends_type:?}"),
+    };
     vortex_ensure!(
-        bools.null_count() == 0,
+        visible.null_count() == 0,
         "Run-end validity of a masked array must not hold nulls"
     );
     let mask = BoolArray::new(
