@@ -13,6 +13,18 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use arrow_array::Array as ArrowArray;
+use arrow_array::Int64Array;
+use arrow_array::ListArray as ArrowListArray;
+use arrow_array::RecordBatch;
+use arrow_array::StringArray;
+use arrow_array::StructArray as ArrowStructArray;
+use arrow_array::builder::ListBuilder;
+use arrow_array::builder::StringBuilder;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
+use arrow_schema::Fields as ArrowFields;
+use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
 use futures::StreamExt;
@@ -86,6 +98,8 @@ use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
+use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::ExecuteArrowExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::string::StringDictScheme;
@@ -155,13 +169,20 @@ use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 use vortex_temporal::datetime::TimestampOptions;
+use vortex_utils::aliases::hash_map::HashMap;
 use vortex_zigzag::ZigZag;
 
+use crate::FIELD_IDS_METADATA_KEY;
+use crate::FieldId;
+use crate::FieldIdPath;
+use crate::FieldIdStep;
+use crate::FieldIds;
 use crate::MAX_METADATA_SEGMENTS;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::OpenOptionsSessionExt;
 use crate::V1_FOOTER_FBS_SIZE;
 use crate::VERSION;
+use crate::VORTEX_FIELD_ID_ARROW_META_KEY;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
 use crate::flatbuffers::footer as fb;
@@ -4820,6 +4841,272 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         .expect_err("is_nan over fallible float-to-int cast must not shortcut via NaNCount");
     assert!(
         err.to_string().contains("Cannot cast f64 to i32"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
+    fn with_id(mut field: ArrowField, id: i32) -> ArrowField {
+        field
+            .metadata_mut()
+            .insert(VORTEX_FIELD_ID_ARROW_META_KEY.to_owned(), id.to_string());
+        field
+    }
+
+    let nested_fields = ArrowFields::from(vec![
+        with_id(ArrowField::new("street", ArrowDataType::Utf8, false), 10),
+        with_id(ArrowField::new("zip", ArrowDataType::Int64, true), 11),
+    ]);
+    let tag_item = Arc::new(with_id(
+        ArrowField::new("item", ArrowDataType::Utf8, true),
+        21,
+    ));
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        with_id(ArrowField::new("user_id", ArrowDataType::Int64, false), 1),
+        with_id(
+            ArrowField::new(
+                "address",
+                ArrowDataType::Struct(nested_fields.clone()),
+                true,
+            ),
+            2,
+        ),
+        with_id(
+            ArrowField::new("tags", ArrowDataType::List(Arc::clone(&tag_item)), true),
+            20,
+        ),
+    ]));
+
+    let field_ids =
+        FieldIds::from_arrow_schema(&arrow_schema)?.vortex_expect("arrow schema carries field IDs");
+
+    let user_ids = Arc::new(Int64Array::from(vec![100, 200, 300]));
+    let address = Arc::new(ArrowStructArray::new(
+        nested_fields,
+        vec![
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            Arc::new(Int64Array::from(vec![Some(10001), None, Some(94107)])),
+        ],
+        None,
+    ));
+    let mut tags_builder = ListBuilder::new(StringBuilder::new()).with_field(tag_item);
+    tags_builder.values().append_value("vip");
+    tags_builder.append(true);
+    tags_builder.append(true);
+    tags_builder.values().append_value("beta");
+    tags_builder.values().append_value("staff");
+    tags_builder.append(true);
+    let tags: Arc<ArrowListArray> = Arc::new(tags_builder.finish());
+
+    let batch = RecordBatch::try_new(Arc::clone(&arrow_schema), vec![user_ids, address, tags])?;
+    let vx_array = SESSION
+        .arrow()
+        .from_arrow_record_batch(batch, &arrow_schema)?;
+
+    // Write file with standardized field IDs + an unrelated user metadata segment.
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_field_ids(field_ids.clone())
+        .with_metadata_segment("custom.key", ByteBuffer::copy_from(b"custom-value"))
+        .write(&mut buf, vx_array.to_array_stream())
+        .await?;
+
+    // Default open loads `field_ids` automatically without loading unrelated user metadata.
+    let file = SESSION.open_options().open_buffer(buf.clone())?;
+    assert_eq!(file.field_ids()?, Some(&field_ids));
+    assert_eq!(file.metadata_segments().count(), 0);
+    assert!(file.metadata_segment("custom.key").is_none());
+
+    // Open with `include_metadata()` exposes only user metadata while still populating `field_ids`.
+    let with_meta = SESSION.open_options().include_metadata().open_buffer(buf)?;
+    assert_eq!(with_meta.field_ids()?, Some(&field_ids));
+    assert_eq!(with_meta.metadata_segments().count(), 1);
+    assert_eq!(
+        with_meta
+            .metadata_segment("custom.key")
+            .map(ByteBuffer::as_slice),
+        Some(b"custom-value".as_slice())
+    );
+    assert!(with_meta.metadata_segment(FIELD_IDS_METADATA_KEY).is_none());
+
+    // Reconstruct Arrow schema with field IDs restored.
+    let loaded_ids = file.field_ids()?.vortex_expect("field IDs loaded");
+    let plain_arrow = SESSION.arrow().to_arrow_schema(file.dtype())?;
+    assert!(FieldIds::from_arrow_schema(&plain_arrow)?.is_none());
+    let restored_arrow = loaded_ids.apply_to_arrow_schema(&plain_arrow)?;
+    assert_eq!(
+        FieldIds::from_arrow_schema(&restored_arrow)?,
+        Some(field_ids)
+    );
+
+    // Nested path resolution works for nested structs and list elements.
+    assert_eq!(
+        loaded_ids.path_for_id(file.dtype(), FieldId::new(11)),
+        Some(FieldIdPath::from_iter([
+            FieldIdStep::Struct("address".into()),
+            FieldIdStep::Struct("zip".into()),
+        ]))
+    );
+    assert_eq!(
+        loaded_ids.path_for_id(file.dtype(), FieldId::new(21)),
+        Some(FieldIdPath::from_iter([
+            FieldIdStep::Struct("tags".into()),
+            FieldIdStep::ListElement,
+        ]))
+    );
+
+    // Iceberg-style scan: resolve requested top-level field IDs (skipping an evolved column 999
+    // absent from this file) and project directly on the untouched Vortex DType.
+    let projected_names = loaded_ids.resolve_top_level_names(
+        file.dtype(),
+        [FieldId::new(20), FieldId::new(999), FieldId::new(1)],
+    );
+    assert_eq!(projected_names, vec!["tags", "user_id"]);
+
+    let scanned = file
+        .scan()?
+        .with_projection(select(projected_names, root()).bind(file.dtype())?)
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    let out_arrow = scanned.execute_arrow(None, &mut SESSION.create_execution_ctx())?;
+    let out_struct = out_arrow
+        .as_any()
+        .downcast_ref::<ArrowStructArray>()
+        .vortex_expect("struct arrow output");
+    assert_eq!(out_struct.len(), 3);
+    assert_eq!(out_struct.num_columns(), 2);
+    assert_eq!(out_struct.fields()[0].name(), "tags");
+    assert_eq!(out_struct.fields()[1].name(), "user_id");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_field_ids_rejects_reserved_metadata_key_and_slot_mismatch() -> VortexResult<()> {
+    let array = StructArray::from_fields(&[("a", buffer![1i32, 2, 3].into_array())])?.into_array();
+
+    // Direct writes to the reserved key fail.
+    let mut buf = ByteBufferMut::empty();
+    let reserved_err = SESSION
+        .write_options()
+        .with_metadata_segment(FIELD_IDS_METADATA_KEY, ByteBuffer::copy_from(b"raw"))
+        .write(&mut buf, array.clone().to_array_stream())
+        .await
+        .err()
+        .vortex_expect("reserved field_ids metadata key must be rejected");
+    assert!(reserved_err.to_string().contains(FIELD_IDS_METADATA_KEY));
+
+    // Slot-count mismatch between FieldIds and stream DType fails before writing data.
+    let two_col_dtype = DType::Struct(
+        StructFields::from_iter([
+            ("a", DType::Primitive(I32, Nullability::NonNullable)),
+            ("b", DType::Primitive(I32, Nullability::NonNullable)),
+        ]),
+        Nullability::NonNullable,
+    );
+    let wrong_ids = FieldIds::from_pre_order(
+        &two_col_dtype,
+        [Some(FieldId::new(1)), Some(FieldId::new(2))],
+    )?;
+    let mut buf = ByteBufferMut::empty();
+    let mismatch_err = SESSION
+        .write_options()
+        .with_field_ids(wrong_ids)
+        .write(&mut buf, array.clone().to_array_stream())
+        .await
+        .err()
+        .vortex_expect("mismatched field IDs slot count must fail write");
+    assert!(mismatch_err.to_string().contains("slot count"));
+    assert!(buf.is_empty());
+
+    // Preflight validation counts the reserved field IDs segment against MAX_METADATA_SEGMENTS.
+    let one_col_ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(1))])?;
+    let mut options = SESSION.write_options().with_field_ids(one_col_ids);
+    for idx in 0..MAX_METADATA_SEGMENTS {
+        options = options.with_metadata_segment(format!("k{idx}"), ByteBuffer::copy_from(b"v"));
+    }
+    let preflight_err = options
+        .validate_metadata()
+        .expect_err("MAX_METADATA_SEGMENTS user entries plus field IDs must fail preflight");
+    assert!(preflight_err.to_string().contains("metadata segments"));
+
+    let mut buf = ByteBufferMut::empty();
+    let write_err = options
+        .write(&mut buf, array.to_array_stream())
+        .await
+        .err()
+        .vortex_expect("MAX_METADATA_SEGMENTS user entries plus field IDs must fail write");
+    assert!(write_err.to_string().contains("metadata segments"));
+    assert!(buf.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_field_ids_unknown_future_encoding_keeps_open_and_scan_working() -> VortexResult<()> {
+    let array =
+        StructArray::from_fields(&[("a", buffer![10i32, 20, 30].into_array())])?.into_array();
+
+    // Write a normal file with valid field IDs, then re-serialize its footer replacing
+    // `vortex:field_ids` with a FlatBuffer carrying an unknown future `FieldIdsEncoding(99)`.
+    let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(1))])?;
+    let mut base_buf = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .with_field_ids(ids)
+        .write(&mut base_buf, array.clone().to_array_stream())
+        .await?;
+
+    let mut fbb = FlatBufferBuilder::new();
+    let empty_dense = fb::DenseFieldIds::create(&mut fbb, &fb::DenseFieldIdsArgs::default());
+    let future_table = fb::FieldIds::create(
+        &mut fbb,
+        &fb::FieldIdsArgs {
+            encoding_type: fb::FieldIdsEncoding(99),
+            encoding: Some(empty_dense.as_union_value()),
+        },
+    );
+    fbb.finish_minimal(future_table);
+    let future_bytes = ByteBuffer::copy_from(fbb.finished_data());
+
+    let data_end = summary
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|s| s.offset + s.length as u64)
+        .max()
+        .unwrap_or(0) as usize;
+    let mut future_file = ByteBufferMut::with_capacity(base_buf.len() + future_bytes.len());
+    future_file.extend_from_slice(&base_buf[..data_end]);
+    let mut meta = HashMap::default();
+    meta.insert(FIELD_IDS_METADATA_KEY.to_owned(), future_bytes);
+    let (footer_buffers, ..) = summary
+        .footer()
+        .clone()
+        .into_serializer(&SESSION)
+        .with_metadata_segments(meta)
+        .with_offset(data_end as u64)
+        .serialize_with_metadata()?;
+    for buffer in footer_buffers {
+        future_file.extend_from_slice(buffer.as_ref());
+    }
+
+    // Old readers that do not inspect field IDs still open and scan all rows cleanly.
+    let file = SESSION.open_options().open_buffer(future_file)?;
+    let scanned = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(scanned, array, &mut SESSION.create_execution_ctx());
+
+    // Callers that DO inspect field IDs get an explicit error rather than `Ok(None)`.
+    let err = file
+        .field_ids()
+        .expect_err("unknown future FieldIdsEncoding must return an explicit error");
+    assert!(
+        err.to_string()
+            .contains("Unsupported FieldIds encoding variant 99"),
         "unexpected error: {err}"
     );
     Ok(())

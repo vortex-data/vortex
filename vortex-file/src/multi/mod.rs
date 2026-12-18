@@ -29,6 +29,7 @@ use vortex_layout::scan::multi::MultiLayoutDataSource;
 use vortex_scan::DataSource;
 use vortex_session::VortexSession;
 
+use crate::FileFieldIds;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
@@ -123,6 +124,11 @@ impl MultiFileDataSource {
     /// Discovers files via glob, opens the first file eagerly to determine the schema,
     /// and creates lazy factories for the remaining files.
     pub async fn build(self) -> VortexResult<MultiLayoutDataSource> {
+        self.build_with_field_ids().await.map(|(ds, _)| ds)
+    }
+
+    /// Build the [`DataSource`] and return the [`FileFieldIds`] state of the first discovered file.
+    pub async fn build_with_field_ids(self) -> VortexResult<(MultiLayoutDataSource, FileFieldIds)> {
         if self.glob_sources.is_empty() {
             vortex_bail!("MultiFileDataSource requires at least one glob pattern");
         }
@@ -174,6 +180,7 @@ impl MultiFileDataSource {
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
         let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
+        let first_field_ids = first_file.file_field_ids();
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes: Vec<Option<u64>> = all_files.iter().map(|(file, _)| file.size).collect();
@@ -199,7 +206,7 @@ impl MultiFileDataSource {
 
         debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
 
-        Ok(inner)
+        Ok((inner, first_field_ids))
     }
 }
 
@@ -275,12 +282,15 @@ pub async fn open_cached(
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
+                field_ids: file.file_field_ids(),
             },
         );
         return Ok(file);
     };
 
-    options = options.with_footer(cached.footer.clone());
+    options = options
+        .with_footer(cached.footer.clone())
+        .with_cached_field_ids(cached.field_ids.clone());
     if !wants_metadata {
         return options.open(source).await;
     }
@@ -296,6 +306,7 @@ pub async fn open_cached(
         CachedFile {
             footer: cached.footer,
             metadata: Some(Arc::clone(file.metadata())),
+            field_ids: file.file_field_ids(),
         },
     );
     Ok(file)
@@ -415,6 +426,7 @@ mod tests {
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: None,
+                field_ids: file.file_field_ids(),
             },
         );
         let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;

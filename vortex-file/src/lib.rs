@@ -103,6 +103,7 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
+mod field_ids;
 mod file;
 pub mod flatbuffers;
 mod footer;
@@ -119,6 +120,7 @@ mod tests;
 pub mod v2;
 mod writer;
 
+pub use field_ids::*;
 pub use file::*;
 pub use footer::*;
 pub use forever_constant::*;

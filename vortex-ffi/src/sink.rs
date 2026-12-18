@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::slice;
 use std::sync::Arc;
 
 use futures::SinkExt;
@@ -15,6 +16,7 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
+use vortex::file::FieldIds;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
 use vortex::file::WriteSummary;
@@ -67,6 +69,16 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     dtype: *const vx_dtype,
     strategy: Arc<dyn LayoutStrategy>,
 ) -> VortexResult<*mut vx_array_sink> {
+    unsafe { open_file_sink(session, path, dtype, strategy, None) }
+}
+
+unsafe fn open_file_sink(
+    session: *const vx_session,
+    path: vx_view,
+    dtype: *const vx_dtype,
+    strategy: Arc<dyn LayoutStrategy>,
+    field_ids: Option<FieldIds>,
+) -> VortexResult<*mut vx_array_sink> {
     vortex_ensure!(!session.is_null(), "null session");
     let session = vx_session::as_ref(session).clone();
 
@@ -77,9 +89,13 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
 
     vortex_ensure!(!dtype.is_null(), "null dtype");
     let file_dtype = vx_dtype::as_ref(dtype);
-    let write_options = session.write_options().with_strategy(strategy);
+    let mut write_options = session.write_options().with_strategy(strategy);
+    if let Some(field_ids) = field_ids {
+        write_options = write_options.with_field_ids(field_ids);
+    }
     // Creating the file truncates any existing one, so reject the schema first.
     write_options.validate_dtype(file_dtype)?;
+    write_options.validate_field_ids(file_dtype)?;
 
     // The channel size 32 was chosen arbitrarily.
     let (sink, rx) = mpsc::channel(32);
@@ -111,7 +127,43 @@ pub unsafe extern "C" fn vx_array_sink_open_file(
     try_or_default(error_out, || {
         vortex_ensure!(!session.is_null(), "null session");
         let strategy = WriteStrategyBuilder::from_session(vx_session::try_as_ref(session)?).build();
-        unsafe { vx_array_sink_open_file_with_strategy(session, path, dtype, strategy) }
+        unsafe { open_file_sink(session, path, dtype, strategy, None) }
+    })
+}
+
+/// Opens a writable array stream with standardized pre-order `vortex:field_ids` metadata.
+///
+/// `field_ids` points to `field_ids_len` `int32_t` values aligned with the canonical DFS pre-order
+/// container walk of `dtype` (may be NULL only when `field_ids_len == 0`). When `validity` is
+/// non-NULL, it points to `ceil(field_ids_len / 8)` LSB-first bitmask bytes where bit `i` is 1 iff
+/// slot `i` has a field ID (trailing padding bits must be 0); when NULL, every slot is present.
+///
+/// The field ID buffers are copied before this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_sink_open_file_with_field_ids(
+    session: *const vx_session,
+    path: vx_view,
+    dtype: *const vx_dtype,
+    field_ids: *const i32,
+    validity: *const u8,
+    field_ids_len: usize,
+    error_out: *mut *mut vx_error,
+) -> *mut vx_array_sink {
+    try_or_default(error_out, || {
+        vortex_ensure!(!session.is_null(), "null session");
+        vortex_ensure!(!dtype.is_null(), "null dtype");
+        let file_dtype = vx_dtype::as_ref(dtype);
+        let ids_slice = if field_ids_len == 0 {
+            &[]
+        } else {
+            vortex_ensure!(!field_ids.is_null(), "null field_ids with non-zero length");
+            unsafe { slice::from_raw_parts(field_ids, field_ids_len) }
+        };
+        let validity_slice = (!validity.is_null())
+            .then(|| unsafe { slice::from_raw_parts(validity, field_ids_len.div_ceil(8)) });
+        let parsed = FieldIds::from_raw_parts(file_dtype, ids_slice, validity_slice)?;
+        let strategy = WriteStrategyBuilder::from_session(vx_session::try_as_ref(session)?).build();
+        unsafe { open_file_sink(session, path, dtype, strategy, Some(parsed)) }
     })
 }
 
@@ -180,6 +232,7 @@ mod tests {
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
     use vortex::array::assert_arrays_eq;
     use vortex::array::stream::ArrayStreamExt;
     use vortex::array::validity::Validity;
@@ -191,6 +244,10 @@ mod tests {
     use super::*;
     use crate::array::vx_array;
     use crate::array::vx_array_free;
+    use crate::data_source::vx_data_source_field_ids_len;
+    use crate::data_source::vx_data_source_free;
+    use crate::data_source::vx_data_source_get_field_ids;
+    use crate::data_source::vx_data_source_has_field_ids;
     use crate::data_source::vx_data_source_new;
     use crate::data_source::vx_data_source_options;
     use crate::dtype::vx_dtype;
@@ -518,6 +575,77 @@ mod tests {
             vx_error_free(error);
 
             vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_and_data_source_field_ids_round_trip() {
+        unsafe {
+            let session = vx_session_new();
+            let temp_file = NamedTempFile::new().unwrap();
+            let path = vx_view::from_str(temp_file.path().to_str().unwrap());
+
+            let array = StructArray::from_fields(&[
+                ("a", buffer![1i32, 2, 3].into_array()),
+                ("b", buffer![4i64, 5, 6].into_array()),
+                ("c", buffer![7i32, 8, 9].into_array()),
+            ])
+            .unwrap()
+            .into_array();
+            let vx_dtype_ptr = vx_dtype::new(array.dtype().clone());
+            let vx_array_ptr = vx_array::new(array);
+
+            // Partial field IDs: a=10, b=absent, c=30 (validity bitmask = 0b101 = 5).
+            let ids = [10i32, 0, 30];
+            let validity = [0b0000_0101u8];
+            let mut error = std::ptr::null_mut();
+            let sink = vx_array_sink_open_file_with_field_ids(
+                session,
+                path,
+                vx_dtype_ptr,
+                ids.as_ptr(),
+                validity.as_ptr(),
+                ids.len(),
+                &raw mut error,
+            );
+            assert!(error.is_null());
+            assert!(!sink.is_null());
+
+            vx_array_sink_push(sink, vx_array_ptr, &raw mut error);
+            assert!(error.is_null());
+            vx_array_sink_close(sink, &raw mut error);
+            assert!(error.is_null());
+
+            let opts = vx_data_source_options {
+                paths: &raw const path,
+                paths_len: 1,
+            };
+            let ds = vx_data_source_new(session, &raw const opts, &raw mut error);
+            assert!(error.is_null());
+            assert!(!ds.is_null());
+
+            assert!(vx_data_source_has_field_ids(ds));
+            assert_eq!(vx_data_source_field_ids_len(ds, &raw mut error), 3);
+            assert!(error.is_null());
+
+            let mut out_ids = [0i32; 3];
+            let mut out_validity = [0u8; 1];
+            assert!(vx_data_source_get_field_ids(
+                ds,
+                out_ids.as_mut_ptr(),
+                out_validity.as_mut_ptr(),
+                3,
+                &raw mut error,
+            ));
+            assert!(error.is_null());
+            assert_eq!(out_ids, [10, 0, 30]);
+            assert_eq!(out_validity, [0b0000_0101]);
+
+            vx_data_source_free(ds);
+            vx_array_free(vx_array_ptr);
+            vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);
         }
     }
