@@ -9,6 +9,7 @@
   },
   "vortex-aggregates": {
     "accumulator_construction": 2,
+    "aggregate_approx_distinct": 9,
     "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
@@ -85,7 +86,7 @@
   },
   "vortex-arrow": {
     "null_buffer": 2,
-    "to_arrow": 140
+    "to_arrow": 145
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -108,7 +109,7 @@
     "lane_kernels": 7
   },
   "vortex-datafusion": {
-    "nested_schema": 2
+    "nested_schema": 4
   },
   "vortex-datetime-parts": {
     "date_time_parts_decode": 3,
@@ -196,7 +197,8 @@
   },
   "vortex-parquet-variant": {
     "parquet_variant_extract": 6,
-    "parquet_variant_probe": 12
+    "parquet_variant_probe": 12,
+    "parquet_variant_shredding": 3
   },
   "vortex-pco": {
     "pco_decode": 1,
@@ -237,5 +239,9 @@
   },
   "vortex-zigzag": {
     "zigzag_decode": 1
+  },
+  "vortex-zstd": {
+    "filter_zstd": 2,
+    "take_zstd": 2
   }
 }

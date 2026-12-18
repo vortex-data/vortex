@@ -22,6 +22,7 @@ rand = { workspace = true }
 vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
+vortex-binned = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compressor = { workspace = true }
 vortex-datetime-parts = { workspace = true }

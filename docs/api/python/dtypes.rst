@@ -59,8 +59,8 @@ DType Classes
 .. autoclass:: vortex.FixedSizeBinaryDType
      :members:
 
-Writing files with fixed-size binary columns requires passing
-``edition="unstable2026.10.0"`` to :func:`vortex.io.write`.
+To write fixed-size binary columns, pass ``edition="preview"``
+to :func:`vortex.io.write`. Reading these files requires no opt-in.
 
 
 .. autoclass:: vortex.StructDType

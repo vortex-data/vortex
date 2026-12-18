@@ -1152,13 +1152,22 @@ mod tests {
     use crate::arrays::Bool;
     use crate::arrays::BoolArray;
     use crate::arrays::DictArray;
+    use crate::arrays::FixedSizeListArray;
+    use crate::arrays::ListArray;
+    use crate::arrays::ListViewArray;
+    use crate::arrays::MaskedArray;
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::RunEnd;
     use crate::arrays::Struct;
     use crate::arrays::StructArray;
+    use crate::arrays::VarBinArray;
+    use crate::arrays::VarBinViewArray;
     use crate::assert_arrays_eq;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
     use crate::session::ArraySession;
+    use crate::test_harness::assert_decode_rejects_non_nullable;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -1777,6 +1786,59 @@ mod tests {
             err.to_string().contains("exceeds"),
             "unexpected error: {err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::from_iter([true, false]);
+        let arrays = [
+            BoolArray::from_iter([Some(true), None]).into_array(),
+            VarBinViewArray::from_iter_nullable_str([Some("a"), None]).into_array(),
+            VarBinArray::from_iter([Some("a"), None], DType::Utf8(Nullability::Nullable))
+                .into_array(),
+            ListArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                PrimitiveArray::from_iter([0u32, 2, 2]).into_array(),
+                validity.clone(),
+                &mut ctx,
+            )?
+            .into_array(),
+            ListViewArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                PrimitiveArray::from_iter([0u32, 0]).into_array(),
+                PrimitiveArray::from_iter([2u32, 0]).into_array(),
+                validity.clone(),
+                &mut ctx,
+            )?
+            .into_array(),
+            FixedSizeListArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array(),
+                2,
+                validity.clone(),
+                2,
+            )?
+            .into_array(),
+            StructArray::try_new(
+                FieldNames::from(["a"]),
+                vec![PrimitiveArray::from_iter([1i32, 2]).into_array()],
+                2,
+                validity.clone(),
+            )?
+            .into_array(),
+            MaskedArray::try_new(
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+                validity,
+                &mut ctx,
+            )?
+            .into_array(),
+        ];
+
+        for array in arrays {
+            assert_decode_rejects_non_nullable(&array, &SESSION)?;
+        }
 
         Ok(())
     }

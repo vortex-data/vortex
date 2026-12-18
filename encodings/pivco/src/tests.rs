@@ -4,7 +4,10 @@
 use std::sync::LazyLock;
 
 use pivco::ByteOptions;
+use pivco::BytePredicate;
+use pivco::EncodedBytes;
 use pivco::FormatFeatures;
+use pivco::PivcoTree;
 use prost::Message as _;
 use rand::RngExt;
 use rand::SeedableRng;
@@ -56,7 +59,9 @@ use vortex_session::registry::ReadContext;
 
 use crate::Pivco;
 use crate::PivcoArray;
+use crate::PivcoData;
 use crate::PivcoMetadata;
+use crate::array::map_pivco_err;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -213,6 +218,41 @@ fn slices_scalars_and_nested_slices_match_canonical() -> VortexResult<()> {
 }
 
 #[test]
+fn vertical_blocks_share_buffers_and_roundtrip_slices() -> VortexResult<()> {
+    // A vertical two-bit subtree (0x12) and a right leaf exercise both headers and bodies.
+    let tree = PivcoTree::from_bytes(&[1, 0x12, 0, 1, 2, 3, 0, 4]).map_err(map_pivco_err)?;
+    let values = [0, 1, 2, 3, 4].repeat(800);
+    let encoded =
+        EncodedBytes::encode_with_tree(&values, tree, ByteOptions::ph().with_block_size(1000))
+            .map_err(map_pivco_err)?;
+    let pointers = [
+        encoded.block_offsets_le().as_ptr(),
+        encoded.headers().as_ptr(),
+        encoded.bodies().as_ptr(),
+    ];
+    let data = PivcoData::try_from_encoded(encoded)?;
+    let buffers = [data.block_offsets(), data.headers(), data.bodies()];
+    for (buffer, ptr) in buffers.into_iter().zip(pointers) {
+        assert_eq!(buffer.try_to_host_sync()?.as_slice().as_ptr(), ptr);
+    }
+    let expected = primitive(&values, None);
+    let array = Pivco::try_new(
+        expected.dtype().clone(),
+        values.len(),
+        data,
+        Validity::NonNullable,
+    )?;
+    let sliced = slice_reduce(&array.into_array(), 1007..3399)?;
+    let rebuilt = serde_roundtrip(&sliced)?;
+    assert_arrays_eq!(
+        rebuilt,
+        expected.into_array().slice(1007..3399)?,
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
+#[test]
 fn sliced_array_serializes_only_its_blocks() -> VortexResult<()> {
     let values = skewed_bytes(20_000, 5);
     let encoded = encode(
@@ -223,8 +263,11 @@ fn sliced_array_serializes_only_its_blocks() -> VortexResult<()> {
         .vortex_expect("slice pushes down");
     let full = serde_roundtrip(&encoded.into_array())?;
     let part = serde_roundtrip(&sliced)?;
-    let payload_len = |a: &ArrayRef| a.as_::<Pivco>().data().payload().len();
-    assert!(payload_len(&part) * 5 < payload_len(&full));
+    let part = part.as_::<Pivco>().data();
+    let full = full.as_::<Pivco>().data();
+    assert!(part.bodies().len() * 5 < full.bodies().len());
+    assert!(part.headers().len() * 5 < full.headers().len());
+    assert_eq!(part.block_offsets().len(), 4 * 8);
     Ok(())
 }
 
@@ -240,7 +283,7 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
     let prim = PrimitiveArray::from_iter(values);
     let encoded = encode(&prim, ByteOptions::pha().with_block_size(1_000));
     let raw_offsets = encoded.data().block_offsets().to_host_sync();
-    let entry1 = u32::from_le_bytes(raw_offsets.as_slice().as_chunks::<4>().0[1]);
+    let entry1 = u32::from_le_bytes(raw_offsets.as_slice().as_chunks::<4>().0[3]);
     assert_ne!(
         entry1 & (1u32 << 31),
         0,
@@ -254,8 +297,7 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
         .data()
         .block_offsets()
         .to_host_sync();
-    let entry0 = u32::from_le_bytes(rebased_offsets.as_slice().as_chunks::<4>().0[0]);
-    assert_eq!(entry0, 0);
+    assert_eq!(&rebased_offsets.as_slice()[..8], &[0; 8]);
     assert_arrays_eq!(
         roundtripped,
         prim.into_array().slice(1_000..2_000)?,
@@ -330,6 +372,18 @@ fn pushdowns_execute_without_fallback() -> VortexResult<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn predicate_length_excludes_the_sliced_prefix() -> VortexResult<()> {
+    let input = primitive(&skewed_bytes(16, 5), None);
+    let encoded = encode(&input, ByteOptions::pha().with_block_size(16));
+    let sliced = slice_reduce(encoded.as_array(), 5..16)?;
+    let data = sliced.as_::<Pivco>().data();
+    let result = data.evaluate_predicate(12, BytePredicate::Eq(0));
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("predicate length"));
     Ok(())
 }
 
@@ -620,12 +674,14 @@ fn deserialize_with(
     array: &PivcoArray,
     metadata: &PivcoMetadata,
     offsets: &[u8],
-    payload: &[u8],
+    headers: &[u8],
+    bodies: &[u8],
 ) -> VortexResult<ArrayRef> {
     let bytes = metadata.encode_to_vec();
     let buffers = [
         BufferHandle::new_host(ByteBuffer::copy_from(offsets)),
-        BufferHandle::new_host(ByteBuffer::copy_from(payload)),
+        BufferHandle::new_host(ByteBuffer::copy_from(headers)),
+        BufferHandle::new_host(ByteBuffer::copy_from(bodies)),
     ];
     Pivco.deserialize(
         ArrayDeserialization::new(
@@ -649,8 +705,9 @@ fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
     );
     let good = array.data().to_metadata(false)?;
     let offsets = array.data().block_offsets().to_host_sync().to_vec();
-    let payload = array.data().payload().to_host_sync().to_vec();
-    deserialize_with(&array, &good, &offsets, &payload)?;
+    let headers = array.data().headers().to_host_sync().to_vec();
+    let bodies = array.data().bodies().to_host_sync().to_vec();
+    deserialize_with(&array, &good, &offsets, &headers, &bodies)?;
 
     let bad_metadata = [
         PivcoMetadata {
@@ -700,19 +757,19 @@ fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
     ];
     for metadata in &bad_metadata {
         assert!(
-            deserialize_with(&array, metadata, &offsets, &payload).is_err(),
+            deserialize_with(&array, metadata, &offsets, &headers, &bodies).is_err(),
             "{metadata:?}"
         );
     }
 
     // Truncated, unaligned, decreasing or out-of-range block offsets.
     let mut unaligned = offsets.clone();
-    unaligned[4] += 1;
+    unaligned[12] += 1;
     let mut decreasing = offsets.clone();
-    decreasing[8..12].copy_from_slice(&0u32.to_le_bytes());
+    decreasing[20..24].copy_from_slice(&0u32.to_le_bytes());
     let mut past_end = offsets.clone();
     let n = past_end.len();
-    past_end[n - 4..].copy_from_slice(&u32::try_from(payload.len() + 4)?.to_le_bytes());
+    past_end[n - 4..].copy_from_slice(&u32::try_from(bodies.len() + 4)?.to_le_bytes());
     for bad in [
         &offsets[..offsets.len() - 4],
         &offsets[..offsets.len() - 1],
@@ -720,16 +777,38 @@ fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
         &decreasing,
         &past_end,
     ] {
-        assert!(deserialize_with(&array, &good, bad, &payload).is_err());
+        assert!(deserialize_with(&array, &good, bad, &headers, &bodies).is_err());
     }
-    assert!(deserialize_with(&array, &good, &offsets, &payload[..payload.len() - 4]).is_err());
+    assert!(
+        deserialize_with(
+            &array,
+            &good,
+            &offsets,
+            &headers,
+            &bodies[..bodies.len() - 4]
+        )
+        .is_err()
+    );
+    assert!(
+        deserialize_with(
+            &array,
+            &good,
+            &offsets,
+            &headers[..headers.len() - 1],
+            &bodies
+        )
+        .is_err()
+    );
 
-    // A corrupt payload deserializes, then fails to decode cleanly rather than panicking.
-    let mut corrupt = payload;
-    corrupt[..8].fill(0xFF);
-    if let Ok(decoded) = deserialize_with(&array, &good, &offsets, &corrupt) {
-        drop(decoded.execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx()));
-    }
+    // Header markers are checked when the corresponding block is decoded.
+    let mut corrupt = headers;
+    corrupt[0] = 0xff;
+    let decoded = deserialize_with(&array, &good, &offsets, &corrupt, &bodies)?;
+    assert!(
+        decoded
+            .execute::<PrimitiveArray>(&mut SESSION.create_execution_ctx())
+            .is_err()
+    );
     Ok(())
 }
 
@@ -764,7 +843,8 @@ fn deserialize_ignores_trailing_children() -> VortexResult<()> {
     let meta = encoded.data().to_metadata(false)?.encode_to_vec();
     let buffers = [
         encoded.data().block_offsets().clone(),
-        encoded.data().payload().clone(),
+        encoded.data().headers().clone(),
+        encoded.data().bodies().clone(),
     ];
     let rebuilt = Pivco.deserialize(
         ArrayDeserialization::new(
@@ -785,7 +865,8 @@ fn deserialize_ignores_trailing_children() -> VortexResult<()> {
     let meta_null = encoded_null.data().to_metadata(true)?.encode_to_vec();
     let buffers_null = [
         encoded_null.data().block_offsets().clone(),
-        encoded_null.data().payload().clone(),
+        encoded_null.data().headers().clone(),
+        encoded_null.data().bodies().clone(),
     ];
     let validity_child = encoded_null
         .as_array()
@@ -944,4 +1025,24 @@ fn test_bool_roundtrip_ops_and_serde() -> VortexResult<()> {
         assert_arrays_eq!(enc.as_array(), arr.into_array(), &mut ctx);
     }
     Ok(())
+}
+
+#[test]
+fn selected_blocks_stop_at_callback_error() {
+    let input = primitive(&skewed_bytes(4096, 42), None);
+    let encoded = encode(&input, ByteOptions::pha().with_block_size(1024));
+    let mut visited = Vec::new();
+    let result = encoded.data().try_for_each_selected_block(
+        input.len(),
+        |block, _, _| block != 0,
+        |block, start, bytes| {
+            visited.push((block, start, bytes.len()));
+            if block == 2 {
+                vortex_bail!("stop after block 2");
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(visited, [(1, 1024, 1024), (2, 2048, 1024)]);
 }

@@ -3,16 +3,15 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::runend::RunEnd;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::active_physical_range;
 use crate::min_max::MinMax;
-use crate::min_max::make_minmax_dtype;
+use crate::min_max::MinMaxPartial;
 use crate::min_max::min_max;
 
 /// RunEnd-specific min/max kernel.
@@ -23,41 +22,35 @@ use crate::min_max::min_max;
 pub(crate) struct RunEndMinMaxKernel;
 
 impl DynAggregateKernel for RunEndMinMaxKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<MinMax>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<MinMax>() else {
+            return Ok(false);
         };
 
         let Some(run_end) = batch.as_opt::<RunEnd>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
-        let struct_dtype = make_minmax_dtype(batch.dtype());
         if run_end.is_empty() {
-            return Ok(Some(Scalar::null(struct_dtype)));
+            return Ok(true);
         }
 
         let active_range = active_physical_range(run_end, ctx)?;
         let values = run_end.values();
         let result = if active_range == (0..values.len()) {
-            min_max(values, ctx, *options)?
+            min_max(values, ctx, *acc.args().options)?
         } else {
             let sliced_values = values.slice(active_range)?;
-            min_max(&sliced_values, ctx, *options)?
+            min_max(&sliced_values, ctx, *acc.args().options)?
         };
 
-        match result {
-            Some(result) => Ok(Some(Scalar::struct_(
-                struct_dtype,
-                vec![result.min, result.max],
-            ))),
-            None => Ok(Some(Scalar::null(struct_dtype))),
-        }
+        acc.fold_partial(MinMaxPartial::from_result(acc.args(), result)?)?;
+        Ok(true)
     }
 }
 

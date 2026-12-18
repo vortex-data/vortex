@@ -71,11 +71,14 @@ impl Default for CompressionSession {
             &integer::IntDictScheme,
             &integer::RunEndScheme,
             &integer::SequenceScheme,
+            &integer::PiecewiseSequenceScheme,
             &integer::IntRLEScheme,
             &DELTA_SCHEME,
             &integer::VORTEX_DELTA_SCHEME,
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
             &integer::PivcoScheme,
+            // Unified `Pow2` + DP-learned `Explicit` binned integers (`unstable` edition).
+            &integer::BinnedIntScheme,
             #[cfg(feature = "pco")]
             &integer::PcoScheme,
             ////////////////////////////////////////////////////////////////////////////////////
@@ -83,6 +86,7 @@ impl Default for CompressionSession {
             ////////////////////////////////////////////////////////////////////////////////////
             &float::ALPScheme,
             &float::ALPRDScheme,
+            &float::BinnedFloatScheme,
             &float::FloatDictScheme,
             &float::NullDominatedSparseScheme,
             &float::FloatRLEScheme,
