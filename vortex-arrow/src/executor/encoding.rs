@@ -11,6 +11,7 @@ use vortex_array::ExecutionConfig;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::SessionExt;
 
@@ -55,6 +56,11 @@ pub(super) fn export_by_encoding(
                         "Arrow array length does not match Vortex array length after conversion to {:?}",
                         arrow
                     );
+                    vortex_ensure!(
+                        arrow.data_type().equals_datatype(data_type),
+                        "Arrow exporter returned {} instead of {data_type}",
+                        arrow.data_type()
+                    );
                     return Ok(ArrowExport::Exported(arrow));
                 }
                 ArrowExport::Unsupported(array) => current = array,
@@ -80,7 +86,12 @@ mod tests {
 
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::BooleanArray;
+    use arrow_array::DictionaryArray;
+    use arrow_array::Int32Array;
+    use arrow_array::RunArray;
+    use arrow_array::StringArray;
     use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
     use arrow_schema::DataType;
     use arrow_schema::Field;
     use vortex_array::ArrayRef;
@@ -265,5 +276,48 @@ mod tests {
         let session = session_with(&[wrong_len]);
         let constant = ConstantArray::new(Scalar::from(true), 3).into_array();
         assert!(export(constant, &session).is_err());
+    }
+
+    #[test]
+    fn exporter_checks_nested_types_but_allows_field_names() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        session.arrow().register_encoding_exporter(
+            ArrowTypeKind::run_end_encoded(),
+            Constant.id(),
+            |_, _, _, _| {
+                let values = DictionaryArray::<Int32Type>::try_new(
+                    Int32Array::from(vec![0]),
+                    Arc::new(StringArray::from(vec!["a"])),
+                )?;
+                Ok(ArrowExport::Exported(Arc::new(
+                    RunArray::<Int32Type>::try_new(&Int32Array::from(vec![3]), &values)?,
+                )))
+            },
+        );
+        for keys in [DataType::Int32, DataType::Int64] {
+            let target = DataType::RunEndEncoded(
+                Arc::new(Field::new("ends", DataType::Int32, false)),
+                Arc::new(Field::new(
+                    "dictionary",
+                    DataType::Dictionary(Box::new(keys.clone()), Box::new(DataType::Utf8)),
+                    true,
+                )),
+            );
+            let result = ConstantArray::new("a", 3).execute_arrow(
+                Some(&Field::new("", target, false)),
+                &mut session.create_execution_ctx(),
+            );
+            if keys == DataType::Int32 {
+                assert_eq!(result?.len(), 3);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Arrow exporter returned")
+                );
+            }
+        }
+        Ok(())
     }
 }
