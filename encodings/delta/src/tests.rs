@@ -124,6 +124,37 @@ fn make_quadratic_signed(ptype: PType, len: usize) -> PrimitiveArray {
 }
 
 #[rstest]
+fn single_strip_first_order_matches_fastlanes(
+    #[values(
+        PType::U8, PType::U16, PType::U32, PType::U64, PType::I8, PType::I16, PType::I32,
+        PType::I64
+    )]
+    ptype: PType,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Include leading nulls, different slopes across lanes, wrapping and a padded tail.
+    let source = match_each_integer_ptype!(ptype, |T| {
+        PrimitiveArray::from_option_iter(
+            (0..2123u32).map(|i| (i % 17 != 0).then_some((i * i + i / 11) as T)),
+        )
+    });
+    let (bases, deltas) = vortex_fastlanes::delta_compress(&source, &mut ctx)?;
+    let delta = Delta::try_from_primitive_array(&source, 1, 1, &mut ctx)?;
+    assert_arrays_eq!(delta.bases(), bases, &mut ctx);
+    assert_arrays_eq!(delta.deltas(), deltas, &mut ctx);
+
+    let array = serde_roundtrip(&delta.into_array(), &SESSION)?;
+    assert_arrays_eq!(array, source, &mut ctx);
+    let mut probe = array.repeated_probe();
+    for row in [1, 32, 63, 64, 1023, 1024, 1039, 2049, 2122] {
+        let expected = source.as_array().execute_scalar(row, &mut ctx)?;
+        assert_eq!(array.execute_scalar(row, &mut ctx)?, expected);
+        assert_eq!(probe.execute_scalar(row, &mut ctx)?, expected);
+    }
+    Ok(())
+}
+
+#[rstest]
 fn roundtrip_all_ptypes_orders_and_blocks(
     #[values(
         PType::U8, PType::U16, PType::U32, PType::U64, PType::I8, PType::I16, PType::I32,
