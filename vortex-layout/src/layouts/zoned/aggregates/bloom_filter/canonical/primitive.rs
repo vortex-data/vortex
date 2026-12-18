@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Simd;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::ToBytes;
 use vortex_array::match_each_float_ptype;
 use vortex_array::match_each_integer_ptype;
-#[cfg(target_arch = "x86_64")]
 use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
@@ -71,15 +68,9 @@ where
 {
     let mask = array.validity()?.execute_mask(slice.len(), ctx)?;
 
-    // Each block has eight u32 lanes. Dispatch once for the batch so the compiler can
-    // vectorize mask construction and the block update even for short runs of valid rows.
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = simd_level().as_avx2() {
-        avx2.vectorize(|| insert_valid(partial, slice, &mask));
-        return Ok(());
-    }
-
-    insert_valid(partial, slice, &mask);
+    // Dispatch once per array so the compiler can vectorize the eight u32 splits
+    // in each Bloom block, even when validity breaks the input into short runs.
+    fearless_simd::dispatch!(simd_level(), _ => insert_valid(partial, slice, &mask));
     Ok(())
 }
 
@@ -87,17 +78,11 @@ where
 #[inline(always)]
 fn insert_valid<T: ToBytes>(partial: &mut BloomPartial, slice: &[T], mask: &Mask) {
     match mask {
-        Mask::AllTrue(_) => {
-            for value in slice {
-                partial.insert(value.to_le_bytes());
-            }
-        }
+        Mask::AllTrue(_) => partial.insert_slice(slice),
         Mask::AllFalse(_) => {}
         Mask::Values(mask_values) => {
             for &(start, end) in mask_values.slices() {
-                for value in &slice[start..end] {
-                    partial.insert(value.to_le_bytes());
-                }
+                partial.insert_slice(&slice[start..end]);
             }
         }
     }
