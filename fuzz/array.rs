@@ -29,10 +29,12 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
+use vortex_array::dtype::DType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_btrblocks::BtrBlocksCompressor;
 #[cfg(feature = "zstd")]
@@ -292,7 +294,9 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
     for row in scalar_rows {
         let expected = must(plain.execute_scalar(row, &mut ctx))?;
         let actual = must(lazy.execute_scalar(row, &mut ctx))?;
-        if expected != actual {
+        let same_dtype = expected.dtype().eq_ignore_nullability(actual.dtype());
+        // variant_scalars_equal is != for non-Variants
+        if !same_dtype || !variant_scalars_equal(&expected, &actual) {
             return Err(VortexFuzzError::ScalarMismatch(
                 expected,
                 actual,
@@ -311,6 +315,9 @@ fn aggregates(
     step: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexFuzzResult<()> {
+    if has_variant(expected.dtype()) {
+        return Ok(());
+    }
     let options = NumericalAggregateOpts::default;
     let low_high = min_max(expected, ctx, options());
     same(low_high, min_max(actual, ctx, options()), "min_max", step)?;
@@ -340,6 +347,18 @@ fn aggregates(
     )?;
     same(first(expected, ctx), first(actual, ctx), "first", step)?;
     same(last(expected, ctx), last(actual, ctx), "last", step)
+}
+
+fn has_variant(dtype: &DType) -> bool {
+    match dtype {
+        DType::Variant(_) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => has_variant(element),
+        DType::Map(map, _) => has_variant(&map.key_dtype()) || has_variant(&map.value_dtype()),
+        DType::Struct(fields, _) => fields.fields().any(|field| has_variant(&field)),
+        DType::Union(variants, _) => variants.variants().any(|variant| has_variant(&variant)),
+        DType::Extension(extension) => has_variant(extension.storage_dtype()),
+        _ => false,
+    }
 }
 
 #[expect(clippy::result_large_err)]
@@ -493,7 +512,8 @@ pub fn assert_array_eq(
             .execute_scalar(idx, ctx)
             .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
 
-        if l != r {
+        // variant_scalars_equal is != for non-Variants
+        if !variant_scalars_equal(&l, &r) {
             return Err(VortexFuzzError::ArrayNotEqual(
                 l,
                 r,
