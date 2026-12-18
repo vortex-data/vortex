@@ -57,9 +57,9 @@ pub(super) fn register_dictionary_exporters(session: &ArrowSession) {
         Box::new(DataType::Int32),
         Box::new(DataType::Null),
     ));
-    session.register_encoding_exporter(kind, Dict.id(), export_dictionary);
-    session.register_encoding_exporter(kind, Constant.id(), export_dictionary);
-    session.register_encoding_exporter(kind, Chunked.id(), export_dictionary);
+    session.register_builtin_encoding_exporter(kind, Dict.id(), export_dictionary);
+    session.register_builtin_encoding_exporter(kind, Constant.id(), export_dictionary);
+    session.register_builtin_encoding_exporter(kind, Chunked.id(), export_dictionary);
 }
 
 /// Export a dictionary, a constant, or a chunked array to a dictionary target by joining its
