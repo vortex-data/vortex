@@ -4,6 +4,12 @@
 use std::ops::Add;
 use std::ops::BitOr;
 
+use fearless_simd::Simd;
+use fearless_simd::mask8x64;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x64;
+use fearless_simd::u32x16;
+use fearless_simd_macros::simd;
 use num_traits::AsPrimitive;
 use num_traits::ToPrimitive;
 use vortex_array::ExecutionCtx;
@@ -12,6 +18,7 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_native_ptype;
 use vortex_buffer::BitBuffer;
+use vortex_buffer::simd_level;
 use vortex_compute::lane_kernels::IndexedFoldExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -40,13 +47,64 @@ pub(crate) fn accumulate_primitive(
     ctx: &mut ExecutionCtx,
     skip_nans: bool,
 ) -> VortexResult<bool> {
-    Ok(
-        match p.as_ref().validity()?.execute_mask(p.as_ref().len(), ctx)? {
-            Mask::AllFalse(_) => false,
-            Mask::AllTrue(_) => accumulate_primitive_all(inner, p, skip_nans),
-            Mask::Values(valid) => accumulate_primitive_valid(inner, p, &valid, skip_nans),
-        },
-    )
+    let validity = p.as_ref().validity()?.execute_mask(p.as_ref().len(), ctx)?;
+    if let SumState::Unsigned(acc) = inner
+        && p.ptype() == PType::U8
+        && p.as_ref().len() >= 64
+    {
+        let valid = match &validity {
+            Mask::AllFalse(_) => return Ok(false),
+            Mask::AllTrue(_) => None,
+            Mask::Values(mask) => Some(mask.bit_buffer()),
+        };
+        let values = p.as_slice::<u8>();
+        return Ok(fearless_simd::dispatch!(simd_level(), simd => {
+            sum_bytes(simd, acc, values, valid)
+        }));
+    }
+
+    Ok(match validity {
+        Mask::AllFalse(_) => false,
+        Mask::AllTrue(_) => accumulate_primitive_all(inner, p, skip_nans),
+        Mask::Values(valid) => accumulate_primitive_valid(inner, p, &valid, skip_nans),
+    })
+}
+
+/// Each chunk sums to at most 65,536 × 255, so even the final reduction fits in u32.
+#[simd]
+fn sum_bytes<S: Simd>(simd: S, acc: &mut u64, values: &[u8], valid: Option<&BitBuffer>) -> bool {
+    const {
+        assert!(SUM_CHUNK.is_multiple_of(64));
+        assert!(SUM_CHUNK <= u32::MAX as usize / 255);
+    }
+    let mut masks = valid.map(|bits| bits.chunks().iter());
+    for chunk in values.chunks(SUM_CHUNK) {
+        let (blocks, tail) = chunk.as_chunks::<64>();
+        let mut sums = u32x16::splat(simd, 0);
+        for block in blocks {
+            let mut bytes = u8x64::from_slice(simd, block);
+            if let Some(masks) = &mut masks {
+                let word = masks.next().vortex_expect("one validity word per block");
+                bytes = mask8x64::from_bitmask(simd, word).select(bytes, u8x64::splat(simd, 0));
+            }
+            sums += bytes.pairwise_widening_add().pairwise_widening_add();
+        }
+
+        let mut total = u64::from(sums.reduce_sum());
+        // SUM_CHUNK is a multiple of 64, so only the final chunk can have a tail.
+        if !tail.is_empty() {
+            let bits = valid.map_or(u64::MAX, |mask| mask.chunks().remainder_bits());
+            for (i, &value) in tail.iter().enumerate() {
+                if bits & (1 << i) != 0 {
+                    total += u64::from(value);
+                }
+            }
+        }
+        if checked_add_u64(acc, total) {
+            return true;
+        }
+    }
+    false
 }
 
 fn accumulate_primitive_all(inner: &mut SumState, p: &PrimitiveArray, skip_nans: bool) -> bool {
@@ -468,6 +526,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use super::SUM_CHUNK;
     use super::SignedBound;
     use super::SumBound;
     use super::UnsignedBound;
@@ -524,6 +583,30 @@ mod tests {
             .sum();
         let result = sum(&arr, &mut SESSION.create_execution_ctx())?;
         assert_eq!(result.as_primitive().typed_value::<f64>(), Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn sum_u8_across_chunks() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let len = SUM_CHUNK + 67;
+        let values = Buffer::from(vec![u8::MAX; len]);
+        let array = PrimitiveArray::new(values, Validity::NonNullable).into_array();
+        let total = sum(&array, &mut ctx)?;
+        let expected = len as u64 * 255;
+        assert_eq!(total.as_primitive().typed_value::<u64>(), Some(expected));
+
+        // Vary the selected lanes across words and include a valid byte in the last three.
+        let values: Buffer<u8> = (1..=u8::MAX).cycle().take(len).collect();
+        let valid = BitBuffer::collect_bool(len + 5, |i| i % 7 == 1).slice(5..);
+        let expected: u64 = values
+            .iter()
+            .zip(valid.iter())
+            .filter_map(|(&value, keep)| keep.then_some(u64::from(value)))
+            .sum();
+        let array = PrimitiveArray::new(values, Validity::from(valid)).into_array();
+        let total = sum(&array, &mut ctx)?;
+        assert_eq!(total.as_primitive().typed_value::<u64>(), Some(expected));
         Ok(())
     }
 
