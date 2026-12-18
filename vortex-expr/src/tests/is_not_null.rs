@@ -9,10 +9,17 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::dict::has_fallible_scalar_fn;
 use vortex_array::assert_arrays_eq;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar_fn::ArrayReduceNode;
+use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -182,6 +189,31 @@ fn test_display() {
 
     let expr2 = is_not_null(root());
     assert_eq!(expr2.to_string(), "is_not_null($)");
+}
+
+#[test]
+fn shared_dag_infallibility_is_linear() -> VortexResult<()> {
+    let mut expr_dag = root();
+    for _ in 0..30 {
+        expr_dag = and(expr_dag.clone(), expr_dag);
+    }
+    assert!(expr_dag.is_infallible());
+
+    let mut bound_dag = root().bind(&DType::Bool(Nullability::NonNullable))?;
+    let and_fn = Boolean.bind(BooleanOperator::And);
+    for _ in 0..30 {
+        bound_dag = BoundExpression::try_new(and_fn.clone(), [bound_dag.clone(), bound_dag])?;
+    }
+    assert!(bound_dag.is_infallible());
+
+    let mut array_dag = BoolArray::from_iter([true, false]).into_array();
+    for _ in 0..30 {
+        array_dag = array_dag.boolean(array_dag.clone(), BooleanOperator::And)?;
+    }
+    assert!(ArrayReduceNode::new(&array_dag).is_infallible()?);
+    assert!(!has_fallible_scalar_fn(&array_dag));
+
+    Ok(())
 }
 
 #[test]

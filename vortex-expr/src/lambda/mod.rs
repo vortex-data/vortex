@@ -124,19 +124,7 @@ impl Lambda {
     /// Whether nothing in the body can fail, so that the body may run over values whose results
     /// are never read, such as dictionary values that no row uses.
     pub fn is_infallible(&self) -> bool {
-        let mut infallible = true;
-        pre_order_visit_down(&self.body, |node: &Expression| {
-            infallible &= node
-                .as_scalar()
-                .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible());
-            Ok(if infallible {
-                TraversalOrder::Continue
-            } else {
-                TraversalOrder::Stop
-            })
-        })
-        .vortex_expect("expression traversal cannot fail");
-        infallible
+        self.body.is_infallible()
     }
 
     fn param_fields(&self, param_dtypes: &[DType]) -> VortexResult<StructFields> {
@@ -217,19 +205,7 @@ impl BoundLambda {
 
     /// Whether nothing in the body can fail. See [`Lambda::is_infallible`].
     pub fn is_infallible(&self) -> bool {
-        let mut infallible = true;
-        pre_order_visit_down(&self.body, |node: &BoundExpression| {
-            infallible &= node
-                .as_scalar()
-                .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible());
-            Ok(if infallible {
-                TraversalOrder::Continue
-            } else {
-                TraversalOrder::Stop
-            })
-        })
-        .vortex_expect("bound expression traversal cannot fail");
-        infallible
+        self.body.is_infallible()
     }
 
     /// How many times the body reads a parameter.

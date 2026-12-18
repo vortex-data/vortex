@@ -114,7 +114,9 @@ pub trait ExpressionConverter: Send + Sync {
         expr: &Arc<dyn PhysicalExpr>,
         schema: &Schema,
     ) -> DFResult<Option<Expression>> {
-        Ok(self.try_convert(expr, schema)?.filter(is_infallible))
+        Ok(self
+            .try_convert(expr, schema)?
+            .filter(Expression::is_infallible))
     }
 
     /// Split a projection into Vortex expressions that can be pushed down and leftover
@@ -396,13 +398,6 @@ impl ExpressionConverter for DefaultExpressionConverter {
         }
         self.convert_checked(expr, schema)
     }
-}
-
-/// Whether evaluating `expr` cannot fail, so Vortex may evaluate it on rows DataFusion skips.
-pub(crate) fn is_infallible(expr: &Expression) -> bool {
-    expr.as_scalar()
-        .is_none_or(|scalar_fn| scalar_fn.signature().is_infallible())
-        && expr.children().iter().all(is_infallible)
 }
 
 fn column_field<'a>(column: &df_expr::Column, schema: &'a Schema) -> DFResult<&'a Field> {

@@ -22,6 +22,7 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
@@ -416,6 +417,14 @@ pub trait ReduceNode: Clone {
     /// Returns whether this node is known to evaluate to the same value as `other` for every
     /// row. `false` is always a sound answer.
     fn is_same(&self, other: &Self) -> bool;
+
+    /// Returns whether evaluation of the entire subtree is free of value-dependent errors.
+    ///
+    /// A reduction that skips evaluation needs this guarantee for the node and all of its children.
+    /// Implementations that cannot prove it can always return `false`.
+    fn is_infallible(&self) -> VortexResult<bool> {
+        Ok(false)
+    }
 }
 
 /// A [`ReduceNode`] over a bound expression tree.
@@ -493,6 +502,10 @@ impl ReduceNode for ExpressionReduceNode<'_> {
 
     fn is_same(&self, other: &Self) -> bool {
         self.expression == other.expression
+    }
+
+    fn is_infallible(&self) -> VortexResult<bool> {
+        Ok(self.expression.is_infallible())
     }
 }
 
@@ -592,6 +605,13 @@ impl ReduceNode for ArrayReduceNode<'_> {
 
     fn is_same(&self, other: &Self) -> bool {
         ArrayRef::ptr_eq(&self.array, &other.array)
+    }
+
+    fn is_infallible(&self) -> VortexResult<bool> {
+        Ok(self.array.all_scalar_fns(|node| {
+            node.scalar_fn()
+                .is_infallible_for(|| node.get_child(0).dtype())
+        }))
     }
 }
 

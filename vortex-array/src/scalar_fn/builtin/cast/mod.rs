@@ -54,6 +54,45 @@ use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
 
+/// Returns whether every value of `from`, including null, can be cast to `to`.
+///
+/// A lossless conversion also needs a canonical cast kernel for the underlying storage.
+pub(crate) fn cast_is_infallible(from: &DType, to: &DType) -> bool {
+    cast_is_infallible_with_validity(from, to, || false)
+}
+
+/// A nullable input can lose nullability if its validity proves that every row is valid.
+/// Ask for that proof only when the types alone cannot rule out nulls.
+pub(crate) fn cast_is_infallible_with_validity(
+    from: &DType,
+    to: &DType,
+    definitely_no_nulls: impl FnOnce() -> bool,
+) -> bool {
+    if from == to {
+        return true;
+    }
+
+    // An extension shares its validity with its storage and casts the storage first.
+    if let (DType::Extension(source), DType::Extension(target)) = (from, to) {
+        return source.eq_ignore_nullability(target)
+            && cast_is_infallible_with_validity(
+                source.storage_dtype(),
+                target.storage_dtype(),
+                definitely_no_nulls,
+            );
+    }
+
+    // Union and Variant have no canonical cast kernel even for outer nullability changes.
+    if matches!(from, DType::Union(..) | DType::Variant(..))
+        || matches!(to, DType::Union(..) | DType::Variant(..))
+    {
+        return false;
+    }
+
+    cast_is_infallible_for_values(from, to)
+        && (to.is_nullable() || !from.is_nullable() || definitely_no_nulls())
+}
+
 /// Returns whether casting from `from` to `to` cannot fail on any non-null value, assuming a cast
 /// kernel supports the `(from, to)` pair.
 ///
@@ -360,16 +399,57 @@ fn cast_constant(array: ArrayView<Constant>, dtype: &DType) -> VortexResult<Opti
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use vortex_error::VortexResult;
     use vortex_session::registry::CachedId;
 
+    use super::Cast;
     use super::check_extension_cast;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::extension::ForeignExtDType;
+    use crate::expr::BoundExpression;
+    use crate::scalar_fn::ScalarFnVTableExt;
 
     static TEST_EXT_ID: CachedId = CachedId::new("test.ext");
+
+    const I8: DType = DType::Primitive(PType::I8, Nullability::NonNullable);
+    const I64: DType = DType::Primitive(PType::I64, Nullability::NonNullable);
+
+    #[rstest]
+    #[case::widen(I8.as_nullable(), I64.as_nullable(), true)]
+    #[case::narrow(I64, I8, false)]
+    #[case::drop_nulls(I8.as_nullable(), I64, false)]
+    fn bound_cast_infallibility(
+        #[case] from: DType,
+        #[case] to: DType,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let cast = BoundExpression::try_new(Cast.bind(to), [BoundExpression::new_root(from)])?;
+
+        assert_eq!(cast.is_infallible(), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn extension_nullability_cast_requires_a_storage_kernel() -> VortexResult<()> {
+        let source = DType::Extension(ForeignExtDType::from_parts(
+            *TEST_EXT_ID,
+            vec![],
+            DType::Variant(Nullability::NonNullable),
+        )?);
+
+        let cast = BoundExpression::try_new(
+            Cast.bind(source.as_nullable()),
+            [BoundExpression::new_root(source)],
+        )?;
+
+        assert!(!cast.is_infallible());
+
+        Ok(())
+    }
 
     #[test]
     fn test_extension_to_primitive_cast_suggests_ext_storage() -> VortexResult<()> {
