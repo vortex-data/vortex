@@ -112,6 +112,108 @@ impl<'a> ::flatbuffers::Verifiable for CompressionScheme {
 
 impl ::flatbuffers::SimpleToVerifyInSlice for CompressionScheme {}
 
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_FIELD_IDS_ENCODING: u8 = 0;
+
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_FIELD_IDS_ENCODING: u8 = 1;
+
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_FIELD_IDS_ENCODING: [FieldIdsEncoding; 2] = [
+    FieldIdsEncoding::NONE,
+    FieldIdsEncoding::DenseFieldIds,
+];
+
+/// Representation of a `FieldIds` payload.
+///
+/// New encoding variants may be appended here in future versions; older readers that inspect
+/// field IDs reject unknown variants instead of misinterpreting them, while readers that do not
+/// inspect field IDs ignore the segment.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct FieldIdsEncoding(pub u8);
+
+#[allow(non_upper_case_globals)]
+impl FieldIdsEncoding {
+    pub const NONE: Self = Self(0);
+    pub const DenseFieldIds: Self = Self(1);
+
+    pub const ENUM_MIN: u8 = 0;
+    pub const ENUM_MAX: u8 = 1;
+    pub const ENUM_VALUES: &'static [Self] = &[
+        Self::NONE,
+        Self::DenseFieldIds,
+    ];
+
+    /// Returns the variant's name or "" if unknown.
+    pub fn variant_name(self) -> Option<&'static str> {
+        match self {
+            Self::NONE => Some("NONE"),
+            Self::DenseFieldIds => Some("DenseFieldIds"),
+            _ => None,
+        }
+    }
+}
+
+impl ::core::fmt::Debug for FieldIdsEncoding {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+        if let Some(name) = self.variant_name() {
+            f.write_str(name)
+        } else {
+            f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+        }
+    }
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for FieldIdsEncoding {
+    type Inner = Self;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        let b = unsafe { ::flatbuffers::read_scalar_at::<u8>(buf, loc) };
+        Self(b)
+    }
+}
+
+impl ::flatbuffers::Push for FieldIdsEncoding {
+    type Output = FieldIdsEncoding;
+
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { ::flatbuffers::emplace_scalar::<u8>(dst, self.0) };
+    }
+}
+
+impl ::flatbuffers::EndianScalar for FieldIdsEncoding {
+    type Scalar = u8;
+
+    #[inline]
+    fn to_little_endian(self) -> u8 {
+        self.0.to_le()
+    }
+
+    #[inline]
+    #[allow(clippy::wrong_self_convention)]
+    fn from_little_endian(v: u8) -> Self {
+        let b = u8::from_le(v);
+        Self(b)
+    }
+}
+
+impl<'a> ::flatbuffers::Verifiable for FieldIdsEncoding {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        u8::run_verifier(v, pos)
+    }
+}
+
+impl ::flatbuffers::SimpleToVerifyInSlice for FieldIdsEncoding {}
+
+pub struct FieldIdsEncodingUnionTableOffset {}
+
 /// A `SegmentSpec` acts as the locator for a buffer within the file.
 // struct SegmentSpec, aligned to 8
 #[repr(transparent)]
@@ -1899,10 +2001,142 @@ impl ::core::fmt::Debug for EncryptionSpec<'_> {
     }
 }
 
+pub enum DenseFieldIdsOffset {}
+
+/// Dense pre-order field IDs aligned 1:1 with the root `DType` container walk.
+#[derive(Copy, Clone, PartialEq)]
+pub struct DenseFieldIds<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for DenseFieldIds<'a> {
+    type Inner = DenseFieldIds<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> DenseFieldIds<'a> {
+    pub const VT_IDS: ::flatbuffers::VOffsetT = 4;
+    pub const VT_VALIDITY: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        DenseFieldIds { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args DenseFieldIdsArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<DenseFieldIds<'bldr>> {
+        let mut builder = DenseFieldIdsBuilder::new(_fbb);
+        if let Some(x) = args.validity { builder.add_validity(x); }
+        if let Some(x) = args.ids { builder.add_ids(x); }
+        builder.finish()
+    }
+
+
+    /// Pre-order field IDs aligned 1:1 with the container slots of the root `DType`.
+    /// Entries whose corresponding bit in `validity` is 0 are ignored (writers emit 0).
+    #[inline]
+    pub fn ids(&self) -> Option<::flatbuffers::Vector<'a, i32>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, i32>>>(DenseFieldIds::VT_IDS, None)}
+    }
+
+    /// Optional LSB-first validity bitmap of length `ceil(ids.len() / 8)`.
+    /// When absent, every slot in `ids` carries a field ID. When present, bit `i` is 1 iff
+    /// slot `i` has a field ID, and unused trailing padding bits in the final byte must be 0.
+    #[inline]
+    pub fn validity(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(DenseFieldIds::VT_VALIDITY, None)}
+    }
+}
+
+impl ::flatbuffers::Verifiable for DenseFieldIds<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, i32>>>("ids", Self::VT_IDS, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("validity", Self::VT_VALIDITY, false)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct DenseFieldIdsArgs<'a> {
+    pub ids: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, i32>>>,
+    pub validity: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+}
+
+impl<'a> Default for DenseFieldIdsArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        DenseFieldIdsArgs {
+            ids: None,
+            validity: None,
+        }
+    }
+}
+
+pub struct DenseFieldIdsBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> DenseFieldIdsBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_ids(&mut self, ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , i32>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(DenseFieldIds::VT_IDS, ids);
+    }
+
+    #[inline]
+    pub fn add_validity(&mut self, validity: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(DenseFieldIds::VT_VALIDITY, validity);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> DenseFieldIdsBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        DenseFieldIdsBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<DenseFieldIds<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for DenseFieldIds<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("DenseFieldIds");
+        ds.field("ids", &self.ids());
+        ds.field("validity", &self.validity());
+        ds.finish()
+    }
+}
+
 pub enum FieldIdsOffset {}
 
 /// Standardized field ID mapping for a Vortex file's root `DType`, stored in the
 /// `vortex:field_ids` postscript metadata segment.
+///
+/// New optional metadata fields appended to this table (or to `DenseFieldIds`) are safely ignored
+/// by older readers.
 #[derive(Copy, Clone, PartialEq)]
 pub struct FieldIds<'a> {
     pub _tab: ::flatbuffers::Table<'a>,
@@ -1918,8 +2152,8 @@ impl<'a> ::flatbuffers::Follow<'a> for FieldIds<'a> {
 }
 
 impl<'a> FieldIds<'a> {
-    pub const VT_IDS: ::flatbuffers::VOffsetT = 4;
-    pub const VT_VALIDITY: ::flatbuffers::VOffsetT = 6;
+    pub const VT_ENCODING_TYPE: ::flatbuffers::VOffsetT = 4;
+    pub const VT_ENCODING: ::flatbuffers::VOffsetT = 6;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -1929,34 +2163,45 @@ impl<'a> FieldIds<'a> {
     #[allow(unused_mut)]
     pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
         _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-        args: &'args FieldIdsArgs<'args>
+        args: &'args FieldIdsArgs
     ) -> ::flatbuffers::WIPOffset<FieldIds<'bldr>> {
         let mut builder = FieldIdsBuilder::new(_fbb);
-        if let Some(x) = args.validity { builder.add_validity(x); }
-        if let Some(x) = args.ids { builder.add_ids(x); }
+        if let Some(x) = args.encoding { builder.add_encoding(x); }
+        builder.add_encoding_type(args.encoding_type);
         builder.finish()
     }
 
 
-    /// Pre-order field IDs aligned 1:1 with the container slots of the root `DType`.
-    /// Entries whose corresponding bit in `validity` is 0 are ignored (writers emit 0).
     #[inline]
-    pub fn ids(&self) -> ::flatbuffers::Vector<'a, i32> {
+    pub fn encoding_type(&self) -> FieldIdsEncoding {
         // Safety:
         // Created from valid Table for this object
         // which contains a valid value in this slot
-        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, i32>>>(FieldIds::VT_IDS, None).unwrap()}
+        unsafe { self._tab.get::<FieldIdsEncoding>(FieldIds::VT_ENCODING_TYPE, Some(FieldIdsEncoding::NONE)).unwrap()}
     }
 
-    /// Optional LSB-first validity bitmap of length `ceil(ids.len() / 8)`.
-    /// When absent, every slot in `ids` carries a field ID. When present, bit `i` is 1 iff
-    /// slot `i` has a field ID, and unused trailing padding bits in the final byte must be 0.
+    /// Encoding of the field ID values.
     #[inline]
-    pub fn validity(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
+    pub fn encoding(&self) -> Option<::flatbuffers::Table<'a>> {
         // Safety:
         // Created from valid Table for this object
         // which contains a valid value in this slot
-        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(FieldIds::VT_VALIDITY, None)}
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Table<'a>>>(FieldIds::VT_ENCODING, None)}
+    }
+
+    #[inline]
+    #[allow(non_snake_case)]
+    pub fn encoding_as_dense_field_ids(&self) -> Option<DenseFieldIds<'a>> {
+        if self.encoding_type() == FieldIdsEncoding::DenseFieldIds {
+            self.encoding().map(|t| {
+                // Safety:
+                // Created from a valid Table for this object
+                // Which contains a valid union in this slot
+                unsafe { DenseFieldIds::init_from_table(t) }
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -1966,24 +2211,28 @@ impl ::flatbuffers::Verifiable for FieldIds<'_> {
         v: &mut ::flatbuffers::Verifier, pos: usize
     ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
         v.visit_table(pos)?
-            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, i32>>>("ids", Self::VT_IDS, true)?
-            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("validity", Self::VT_VALIDITY, false)?
+            .visit_union::<FieldIdsEncoding, _>("encoding_type", Self::VT_ENCODING_TYPE, "encoding", Self::VT_ENCODING, false, |key, v, pos| {
+                match key {
+                    FieldIdsEncoding::DenseFieldIds => v.verify_union_variant::<::flatbuffers::ForwardsUOffset<DenseFieldIds>>("FieldIdsEncoding::DenseFieldIds", pos),
+                    _ => Ok(()),
+                }
+            })?
             .finish();
         Ok(())
     }
 }
 
-pub struct FieldIdsArgs<'a> {
-    pub ids: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, i32>>>,
-    pub validity: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+pub struct FieldIdsArgs {
+    pub encoding_type: FieldIdsEncoding,
+    pub encoding: Option<::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>>,
 }
 
-impl<'a> Default for FieldIdsArgs<'a> {
+impl<'a> Default for FieldIdsArgs {
     #[inline]
     fn default() -> Self {
         FieldIdsArgs {
-            ids: None, // required field
-            validity: None,
+            encoding_type: FieldIdsEncoding::NONE,
+            encoding: None,
         }
     }
 }
@@ -1995,13 +2244,13 @@ pub struct FieldIdsBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
 
 impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FieldIdsBuilder<'a, 'b, A> {
     #[inline]
-    pub fn add_ids(&mut self, ids: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , i32>>) {
-        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldIds::VT_IDS, ids);
+    pub fn add_encoding_type(&mut self, encoding_type: FieldIdsEncoding) {
+        self.fbb_.push_slot::<FieldIdsEncoding>(FieldIds::VT_ENCODING_TYPE, encoding_type, FieldIdsEncoding::NONE);
     }
 
     #[inline]
-    pub fn add_validity(&mut self, validity: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
-        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldIds::VT_VALIDITY, validity);
+    pub fn add_encoding(&mut self, encoding: ::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(FieldIds::VT_ENCODING, encoding);
     }
 
     #[inline]
@@ -2016,7 +2265,6 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FieldIdsBuilder<'a, 'b, A> {
     #[inline]
     pub fn finish(self) -> ::flatbuffers::WIPOffset<FieldIds<'a>> {
         let o = self.fbb_.end_table(self.start_);
-        self.fbb_.required(o, FieldIds::VT_IDS,"ids");
         ::flatbuffers::WIPOffset::new(o.value())
     }
 }
@@ -2024,8 +2272,20 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> FieldIdsBuilder<'a, 'b, A> {
 impl ::core::fmt::Debug for FieldIds<'_> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut ds = f.debug_struct("FieldIds");
-        ds.field("ids", &self.ids());
-        ds.field("validity", &self.validity());
+        ds.field("encoding_type", &self.encoding_type());
+        match self.encoding_type() {
+            FieldIdsEncoding::DenseFieldIds => {
+                if let Some(x) = self.encoding_as_dense_field_ids() {
+                    ds.field("encoding", &x)
+                } else {
+                    ds.field("encoding", &"InvalidFlatbuffer: Union discriminant does not match value.")
+                }
+            },
+            _ => {
+                let x: Option<()> = None;
+                ds.field("encoding", &x)
+            },
+        };
         ds.finish()
     }
 }

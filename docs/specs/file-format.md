@@ -97,7 +97,14 @@ FlatBuffers schema:
 
 `ids.len()` must equal the root `DType`'s container slot count, and all present field IDs must be
 globally unique within the file. Writers omit the `vortex:field_ids` segment when no field IDs are
-configured, and readers that do not need field IDs ignore it.
+configured.
+
+Forward compatibility:
+
+* Appending new optional fields to `FieldIds` or `DenseFieldIds` is ignored by older readers.
+* Appending a new encoding variant to `FieldIdsEncoding` does not break older readers that open
+  and scan the file without inspecting field IDs; older readers that do request field IDs return
+  an explicit unsupported-encoding error instead of treating the segment as absent.
 
 ## Data Type
 

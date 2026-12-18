@@ -27,8 +27,11 @@
 //! # Wire Encoding
 //!
 //! The [`FIELD_IDS_METADATA_KEY`] metadata segment stores a FlatBuffers `FieldIds` table (defined
-//! in `vortex-file/flatbuffers/vortex-file/footer.fbs`) with `ids: [int32]` in canonical pre-order
-//! and an optional `validity: [ubyte]` LSB-first bitmask (omitted when every slot carries an ID).
+//! in `vortex-file/flatbuffers/vortex-file/footer.fbs`) wrapping a `FieldIdsEncoding` union
+//! (currently `DenseFieldIds { ids: [int32], validity: [ubyte] }`). New optional fields appended
+//! to `FieldIds` or `DenseFieldIds` are ignored by older readers, and new union variants leave
+//! readers that do not inspect field IDs unaffected while failing explicitly on older readers that
+//! do call [`crate::VortexFile::field_ids`].
 
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -189,6 +192,51 @@ impl Display for FieldIdPath {
             }
         }
         Ok(())
+    }
+}
+
+/// State of a file's standardized [`FIELD_IDS_METADATA_KEY`] segment after open.
+///
+/// Opening a file succeeds even when `vortex:field_ids` uses a future encoding variant that this
+/// reader cannot decode; readers that inspect field IDs observe the error explicitly instead of
+/// mistaking an unsupported encoding for an absent segment.
+#[derive(Debug, Clone, Default)]
+pub enum FileFieldIds {
+    /// The file has no `vortex:field_ids` metadata segment.
+    #[default]
+    Absent,
+    /// The file's `vortex:field_ids` segment was decoded and validated against the file's `DType`.
+    Present(Arc<FieldIds>),
+    /// The file carries a `vortex:field_ids` segment that this reader could not decode (for
+    /// example, a newer `FieldIdsEncoding` variant or malformed bytes).
+    Unsupported(Arc<str>),
+}
+
+impl FileFieldIds {
+    /// Returns `Ok(None)` when absent, `Ok(Some(&FieldIds))` when present and valid, or `Err` when
+    /// the segment is present but could not be decoded.
+    pub fn as_result(&self) -> VortexResult<Option<&FieldIds>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(ids) => Ok(Some(ids.as_ref())),
+            Self::Unsupported(msg) => Err(vortex_err!("{msg}")),
+        }
+    }
+
+    /// Returns whether a `vortex:field_ids` segment is present on the file (including when its
+    /// encoding is unsupported by this reader).
+    pub fn is_present(&self) -> bool {
+        !matches!(self, Self::Absent)
+    }
+
+    /// Returns `Ok(None)` when absent, `Ok(Some(Arc<FieldIds>))` when present and valid, or `Err`
+    /// when the segment is present but could not be decoded.
+    pub fn to_arc_result(&self) -> VortexResult<Option<Arc<FieldIds>>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(ids) => Ok(Some(Arc::clone(ids))),
+            Self::Unsupported(msg) => Err(vortex_err!("{msg}")),
+        }
     }
 }
 
@@ -373,11 +421,18 @@ impl FieldIds {
             fbb.create_vector(&bitmap)
         });
 
+        let dense = fb::DenseFieldIds::create(
+            &mut fbb,
+            &fb::DenseFieldIdsArgs {
+                ids: Some(ids),
+                validity,
+            },
+        );
         let table = fb::FieldIds::create(
             &mut fbb,
             &fb::FieldIdsArgs {
-                ids: Some(ids),
-                validity,
+                encoding_type: fb::FieldIdsEncoding::DenseFieldIds,
+                encoding: Some(dense.as_union_value()),
             },
         );
         fbb.finish_minimal(table);
@@ -391,9 +446,25 @@ impl FieldIds {
     /// against `dtype`.
     pub fn from_bytes(bytes: &[u8], dtype: &DType) -> VortexResult<Self> {
         let fb_field_ids = root::<fb::FieldIds>(bytes)?;
-        let ids: Vec<i32> = fb_field_ids.ids().iter().collect();
-        let validity = fb_field_ids.validity().map(|v| v.bytes());
-        Self::from_raw_parts(dtype, &ids, validity)
+        match fb_field_ids.encoding_type() {
+            fb::FieldIdsEncoding::DenseFieldIds => {
+                let dense = fb_field_ids
+                    .encoding_as_dense_field_ids()
+                    .ok_or_else(|| vortex_err!("FieldIds DenseFieldIds table is missing"))?;
+                let ids: Vec<i32> = dense.ids().map(|v| v.iter().collect()).unwrap_or_default();
+                let validity = dense.validity().map(|v| v.bytes());
+                Self::from_raw_parts(dtype, &ids, validity)
+            }
+            fb::FieldIdsEncoding::NONE => {
+                vortex_bail!("FieldIds table has no encoding")
+            }
+            other => {
+                vortex_bail!(
+                    "Unsupported FieldIds encoding variant {} (file may require a newer Vortex reader)",
+                    other.0
+                )
+            }
+        }
     }
 
     /// Returns all `(path, id)` pairs present in this mapping for `dtype` in pre-order.
@@ -840,8 +911,15 @@ mod tests {
         let dense = FieldIds::from_pre_order(&dtype, (1..=8).map(|i| Some(FieldId::new(i))))?;
         let dense_bytes = dense.to_bytes()?;
         let dense_fb = root::<fb::FieldIds>(&dense_bytes)?;
-        assert!(dense_fb.validity().is_none());
-        assert_eq!(dense_fb.ids().len(), 8);
+        assert_eq!(
+            dense_fb.encoding_type(),
+            fb::FieldIdsEncoding::DenseFieldIds
+        );
+        let dense_inner = dense_fb
+            .encoding_as_dense_field_ids()
+            .ok_or_else(|| vortex_err!("missing DenseFieldIds"))?;
+        assert!(dense_inner.validity().is_none());
+        assert_eq!(dense_inner.ids().map(|v| v.len()), Some(8));
         assert_eq!(FieldIds::from_bytes(&dense_bytes, &dtype)?, dense);
 
         let partial = FieldIds::from_pre_order(
@@ -859,7 +937,10 @@ mod tests {
         )?;
         let partial_bytes = partial.to_bytes()?;
         let partial_fb = root::<fb::FieldIds>(&partial_bytes)?;
-        assert_eq!(partial_fb.validity().map(|v| v.len()), Some(1));
+        let partial_inner = partial_fb
+            .encoding_as_dense_field_ids()
+            .ok_or_else(|| vortex_err!("missing DenseFieldIds"))?;
+        assert_eq!(partial_inner.validity().map(|v| v.len()), Some(1));
         assert_eq!(FieldIds::from_bytes(&partial_bytes, &dtype)?, partial);
         Ok(())
     }
@@ -944,11 +1025,18 @@ mod tests {
         let mut fbb = FlatBufferBuilder::new();
         let ids = fbb.create_vector(&[1i32, 0, 3]);
         let bad_validity = fbb.create_vector(&[0b1000_0101u8]);
+        let dense = fb::DenseFieldIds::create(
+            &mut fbb,
+            &fb::DenseFieldIdsArgs {
+                ids: Some(ids),
+                validity: Some(bad_validity),
+            },
+        );
         let table = fb::FieldIds::create(
             &mut fbb,
             &fb::FieldIdsArgs {
-                ids: Some(ids),
-                validity: Some(bad_validity),
+                encoding_type: fb::FieldIdsEncoding::DenseFieldIds,
+                encoding: Some(dense.as_union_value()),
             },
         );
         fbb.finish_minimal(table);
@@ -958,13 +1046,45 @@ mod tests {
         let mut fbb = FlatBufferBuilder::new();
         let ids = fbb.create_vector(&[1i32, 2, 3]);
         let wrong_len = fbb.create_vector(&[0b0000_0111u8, 0u8]);
-        let table = fb::FieldIds::create(
+        let dense = fb::DenseFieldIds::create(
             &mut fbb,
-            &fb::FieldIdsArgs {
+            &fb::DenseFieldIdsArgs {
                 ids: Some(ids),
                 validity: Some(wrong_len),
             },
         );
+        let table = fb::FieldIds::create(
+            &mut fbb,
+            &fb::FieldIdsArgs {
+                encoding_type: fb::FieldIdsEncoding::DenseFieldIds,
+                encoding: Some(dense.as_union_value()),
+            },
+        );
+        fbb.finish_minimal(table);
+        assert!(FieldIds::from_bytes(fbb.finished_data(), &small).is_err());
+
+        // Unknown future FieldIdsEncoding union variant fails explicitly
+        let mut fbb = FlatBufferBuilder::new();
+        let empty = fb::DenseFieldIds::create(&mut fbb, &fb::DenseFieldIdsArgs::default());
+        let table = fb::FieldIds::create(
+            &mut fbb,
+            &fb::FieldIdsArgs {
+                encoding_type: fb::FieldIdsEncoding(99),
+                encoding: Some(empty.as_union_value()),
+            },
+        );
+        fbb.finish_minimal(table);
+        let err = FieldIds::from_bytes(fbb.finished_data(), &small)
+            .expect_err("unknown FieldIdsEncoding variant must fail");
+        assert!(
+            err.to_string()
+                .contains("Unsupported FieldIds encoding variant 99"),
+            "unexpected error: {err}"
+        );
+
+        // Missing encoding (NONE) fails explicitly
+        let mut fbb = FlatBufferBuilder::new();
+        let table = fb::FieldIds::create(&mut fbb, &fb::FieldIdsArgs::default());
         fbb.finish_minimal(table);
         assert!(FieldIds::from_bytes(fbb.finished_data(), &small).is_err());
 

@@ -627,7 +627,8 @@ mod tests {
             assert!(!ds.is_null());
 
             assert!(vx_data_source_has_field_ids(ds));
-            assert_eq!(vx_data_source_field_ids_len(ds), 3);
+            assert_eq!(vx_data_source_field_ids_len(ds, &raw mut error), 3);
+            assert!(error.is_null());
 
             let mut out_ids = [0i32; 3];
             let mut out_validity = [0u8; 1];
@@ -636,7 +637,9 @@ mod tests {
                 out_ids.as_mut_ptr(),
                 out_validity.as_mut_ptr(),
                 3,
+                &raw mut error,
             ));
+            assert!(error.is_null());
             assert_eq!(out_ids, [10, 0, 30]);
             assert_eq!(out_validity, [0b0000_0101]);
 

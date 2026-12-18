@@ -14,7 +14,7 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::FieldIds;
+use crate::FileFieldIds;
 use crate::footer::Footer;
 
 /// The largest user-defined metadata, in bytes, that the cache keeps for one file.
@@ -45,8 +45,8 @@ pub(crate) struct CachedFile {
     pub(crate) footer: Footer,
     /// The user-defined metadata segments, when an open has loaded them.
     pub(crate) metadata: Option<Arc<HashMap<String, ByteBuffer>>>,
-    /// Standardized field ID mapping, when present on the file.
-    pub(crate) field_ids: Option<Arc<FieldIds>>,
+    /// Standardized field ID mapping state for the file.
+    pub(crate) field_ids: FileFieldIds,
 }
 
 impl CachedFile {
@@ -117,7 +117,11 @@ impl MultiFileSession {
                     CachedFile {
                         footer: file.footer,
                         metadata: prev.metadata,
-                        field_ids: file.field_ids.or(prev.field_ids),
+                        field_ids: if file.field_ids.is_present() {
+                            file.field_ids
+                        } else {
+                            prev.field_ids
+                        },
                     }
                 }
                 _ => file,

@@ -927,30 +927,36 @@ const vx_data_source *vx_data_source_clone(const vx_data_source *ptr);
 const vx_dtype *vx_data_source_dtype(const vx_data_source *ds);
 
 /**
- * Returns true if the data source's first file carries standardized `vortex:field_ids` metadata.
+ * Returns true if the data source's first file carries a standardized `vortex:field_ids` segment
+ * (including if its encoding is newer than this reader supports).
  */
 bool vx_data_source_has_field_ids(const vx_data_source *ds);
 
 /**
  * Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
+ *
+ * If the file carries a `vortex:field_ids` segment with an unsupported future encoding or invalid
+ * payload, returns 0 and sets `error_out`.
  */
-size_t vx_data_source_field_ids_len(const vx_data_source *ds);
+size_t vx_data_source_field_ids_len(const vx_data_source *ds, vx_error **error_out);
 
 /**
  * Copies the data source's pre-order field IDs into caller-provided buffers.
  *
- * `len` must equal `vx_data_source_field_ids_len(ds)`. When `len > 0`, `ids_out` must point to a
- * buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is non-NULL
- * and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first validity
- * bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
+ * `len` must equal `vx_data_source_field_ids_len(ds, error_out)`. When `len > 0`, `ids_out` must
+ * point to a buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is
+ * non-NULL and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first
+ * validity bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
  *
- * Returns `false` if `ds` is NULL, has no field IDs, `len` does not match, or `ids_out` is NULL
- * when `len > 0`.
+ * Returns `false` if `ds` has no field IDs (without setting `error_out`), or returns `false` and
+ * sets `error_out` if `ds` is NULL, `len` does not match, `ids_out` is NULL when `len > 0`, or
+ * the file's `vortex:field_ids` segment uses an unsupported future encoding.
  */
 bool vx_data_source_get_field_ids(const vx_data_source *ds,
                                   int32_t *ids_out,
                                   uint8_t *validity_out,
-                                  size_t len);
+                                  size_t len,
+                                  vx_error **error_out);
 
 /**
  * Write data source's row count estimate into "row_count".
