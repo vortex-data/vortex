@@ -8,7 +8,6 @@ mod builder;
 use std::ops::Range;
 use std::sync::Arc;
 
-pub use builder::HeaviestColumn;
 pub use builder::ListElementIndexBuilder;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;

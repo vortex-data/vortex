@@ -11,7 +11,6 @@ pub mod writer;
 
 use std::sync::Arc;
 
-pub use element_index::HeaviestColumn;
 pub use element_index::ListElementIndex;
 pub use element_index::ListElementIndexBuilder;
 pub(crate) use element_index::ListElementIndexMetadata;

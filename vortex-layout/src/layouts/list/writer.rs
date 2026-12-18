@@ -20,11 +20,9 @@ use vortex_array::arrays::List;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::StructArray;
 use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListDataParts;
 use vortex_array::arrays::listview::list_from_list_view;
-use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -44,7 +42,6 @@ use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
-use crate::layouts::list::HeaviestColumn;
 use crate::layouts::list::ListElementIndex;
 use crate::layouts::list::ListElementIndexBuilder;
 use crate::layouts::list::ListLayout;
@@ -86,13 +83,13 @@ pub struct ListLayoutStrategy {
     index_spacing: u64,
 }
 
-/// How far apart the entries of a list's [`ListElementIndex`] are, by default.
+/// How far apart the entries of a list's [`ListElementIndex`] are, by default: the writer adds
+/// entries each time the uncompressed bytes of the list's elements pass a multiple of this.
 ///
-/// A list's elements are written as one or more leaf columns, which the file writer cuts into
-/// chunks of about this many uncompressed bytes by default. The writer adds an index entry
-/// each time the largest of those columns (the "heaviest": the one with the most uncompressed
-/// bytes) passes this many bytes, so an entry falls at about every chunk of that column. Each
-/// entry costs about seven bytes.
+/// A read of some lists then fetches less than this many bytes of elements before the ones it
+/// needs and at most this many after. It is the size the file writer cuts a column into chunks
+/// at by default, so that is about a chunk at either end. The index costs about seven bytes
+/// for each multiple.
 pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {
@@ -111,9 +108,9 @@ impl Default for ListLayoutStrategy {
 }
 
 impl ListLayoutStrategy {
-    /// Gives the element index an entry about every `bytes` uncompressed bytes of the heaviest
-    /// column beneath the list. The index always has its first and its last entry, and has
-    /// only those when `bytes` is zero.
+    /// Gives the element index an entry about every `bytes` uncompressed bytes of the list's
+    /// elements. The index always has its first and its last entry, and has only those when
+    /// `bytes` is zero.
     pub fn with_element_index_spacing(mut self, bytes: u64) -> Self {
         self.index_spacing = bytes;
         self
@@ -313,9 +310,9 @@ async fn transpose_list_column(
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
+        let bytes = exact_size(&elements, &mut exec_ctx)?;
         // Every chunk after the first drops its first offset, which the chunk before it holds.
-        let column = heaviest_column(&elements, &mut exec_ctx)?;
-        index.append(offsets.as_slice::<u64>(), &column)?;
+        index.append(offsets.as_slice::<u64>(), bytes)?;
         let offsets = offsets.into_array();
         element_base += n_elements;
         first = false;
@@ -356,47 +353,6 @@ async fn transpose_list_column(
         }
     }
     index.finish()
-}
-
-/// The heaviest column `elements` is written as, by uncompressed bytes: the elements
-/// themselves, the heaviest column of a field when they are structs, whose fields are written
-/// as columns of their own, and the heavier of the offsets and the heaviest column of the
-/// elements when they are lists.
-///
-/// An index entry is for finding chunks, and every column is cut into chunks by its own bytes.
-/// So the entries of a list are laid on the rows of the column beneath it that is cut most often:
-/// not on a struct, whose bytes no chunk holds together, and not on the lists of a nested
-/// list, whose elements are what is cut.
-fn heaviest_column(elements: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<HeaviestColumn> {
-    let rows = elements.len() as u64;
-    match elements.dtype() {
-        DType::Struct(..) => {
-            let fields = elements.clone().execute::<StructArray>(ctx)?;
-            let mut heaviest = HeaviestColumn::new(0, rows);
-            for field in fields.iter_unmasked_fields() {
-                let column = heaviest_column(field, ctx)?;
-                if column.bytes() > heaviest.bytes() {
-                    heaviest = column;
-                }
-            }
-            Ok(heaviest)
-        }
-        DType::List(..) => {
-            let ListDataParts {
-                elements, offsets, ..
-            } = canonicalize_to_list(elements.clone(), ctx)?.into_data_parts();
-            let own = HeaviestColumn::new(exact_size(&offsets, ctx)?, rows);
-            let column = heaviest_column(&elements, ctx)?;
-            if column.bytes() <= own.bytes() {
-                return Ok(own);
-            }
-            let offsets = offsets
-                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
-                .execute::<PrimitiveArray>(ctx)?;
-            Ok(column.beneath(offsets.as_slice::<u64>()))
-        }
-        _ => Ok(HeaviestColumn::new(exact_size(elements, ctx)?, rows)),
-    }
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
