@@ -1382,7 +1382,7 @@ mod tests {
             all_null,
             null_variant,
         ] {
-            let batch = array.execute::<Columnar>(&mut ctx)?;
+            let batch = array.clone().execute::<Columnar>(&mut ctx)?;
 
             assert!(min_max(&array, &mut ctx, options).is_err());
             assert!(columnar_min_max(&batch, options, &mut ctx).is_err());
