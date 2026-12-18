@@ -20,6 +20,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -30,7 +31,6 @@ use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareOptions;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -132,7 +132,7 @@ impl ScalarFnVTable for DynamicComparison {
         &self,
         dynamic: &Self::Options,
         args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let lhs = args.get(0)?;
         let dtype = self.return_dtype(dynamic, slice::from_ref(lhs.dtype()))?;
@@ -141,11 +141,11 @@ impl ScalarFnVTable for DynamicComparison {
             return Ok(ConstantArray::new(default, args.row_count()).into_array());
         };
 
+        // Return the strict comparison unexecuted rather than executing a step of it here. Its
+        // validity then follows from `lhs`'s validity alone, so a caller that needs only the
+        // validity does not evaluate `lhs`'s values.
         let rhs = ConstantArray::new(scalar, args.row_count()).into_array();
-        let operands = VecExecutionArgs::new(vec![lhs, rhs], args.row_count());
-        Compare
-            .bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode))
-            .execute(&operands, ctx)
+        lhs.compare(rhs, dynamic.operator, dynamic.compare_mode)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -389,9 +389,16 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar::NumericOperator;
+    use vortex_array::scalar_fn::VecExecutionArgs;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::eq;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::numeric;
+    use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
@@ -554,6 +561,30 @@ mod tests {
         let result = input.apply(&expr)?;
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
 
+        Ok(())
+    }
+
+    /// With a known value, the result is null exactly where the strict comparison's input is, so
+    /// its validity does not depend on the input's values. Here they overflow, but every packed
+    /// row is valid.
+    #[test]
+    fn validity_with_value_skips_input_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = buffer![38036u16, 64764].into_array();
+        let packed = pack(
+            [("a", numeric(NumericOperator::Mul, root(), lit(64513u16)))],
+            Nullability::Nullable,
+        );
+        let expr = is_not_null(dynamic(
+            CompareOperator::NotEq,
+            || Some(false.into()),
+            DType::Bool(Nullability::NonNullable),
+            false,
+            eq(packed.clone(), packed),
+        ));
+
+        let result = input.apply(&expr)?;
+        assert_arrays_eq!(result, BoolArray::from_iter([true, true]), &mut ctx);
         Ok(())
     }
 }
