@@ -35,7 +35,6 @@ use crate::Config;
 use crate::Mode;
 use crate::network::Lease;
 use crate::network::Router;
-use crate::pacing::FRAME_BYTES;
 use crate::pacing::Pacing;
 use crate::pacing::wait_until;
 
@@ -52,6 +51,10 @@ pub struct Metrics {
     pub bytes: u64,
     /// Active requests excluding queued work.
     pub active: u64,
+    /// GETs whose response is still being served. Used for empirical load bands.
+    pub active_gets: u64,
+    /// Empirical draws by load band (1, 4, 16, 64, above 64, size-only fallback).
+    pub get_bands: [u64; 6],
     /// Maximum simultaneous admitted requests.
     pub peak_inflight: u64,
     /// Total time queued for logical connections and shards.
@@ -74,12 +77,16 @@ struct Request {
     state: Arc<State>,
     lease: Lease,
     start: Instant,
+    load: u64,
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
         let mut metrics = self.state.metrics.lock();
         metrics.active -= 1;
+        if self.load > 0 {
+            metrics.active_gets -= 1;
+        }
     }
 }
 
@@ -104,16 +111,24 @@ impl State {
         match op {
             Operation::Get => {
                 m.get += 1;
+                m.active_gets += 1;
             }
             Operation::Head => m.head += 1,
             Operation::List => {}
         }
+        // Admission count includes this GET. Steady-state profiles take
+        // a second reading inside the header wait. Both exclude metadata.
         m.active += 1;
         m.peak_inflight = m.peak_inflight.max(m.active);
         Request {
             state: Arc::clone(self),
             start: Instant::now() + lease.delay,
             lease,
+            load: if matches!(op, Operation::Get) {
+                m.active_gets
+            } else {
+                0
+            },
         }
     }
 
@@ -215,14 +230,27 @@ impl<T: ObjectStore> ObjectStore for SimulatedStore<T> {
             return result;
         }
         let range = result.as_ref().map_or(0..0, |r| r.range.clone());
+        // New steady-state profiles exclude the ramp-up wave. Let a burst
+        // enter during the first millisecond of the sampled header delay.
+        // Legacy profiles retain their original admission-time semantics.
+        let window = self.state.pacing.load_window();
+        let load = if window.is_zero() {
+            request.load
+        } else {
+            wait_until(request.start + window).await;
+            request.load.max(self.state.metrics.lock().active_gets)
+        };
         let mut schedule = self
             .state
             .pacing
-            .get(request.start, key, &range)
+            .get(request.start, key, &range, load)
             .map_err(|err| object_store::Error::Generic {
                 store: "s3-sim",
                 source: err.into(),
             })?;
+        if let Some(band) = schedule.load_band {
+            self.state.metrics.lock().get_bands[band] += 1;
+        }
         wait_until(schedule.header).await;
         let result = result?;
         let length = range.end - range.start;
@@ -239,7 +267,7 @@ impl<T: ObjectStore> ObjectStore for SimulatedStore<T> {
             let mut pending = BytesMut::new();
             while let Some(mut chunk) = stream.try_next().await? {
                 while !chunk.is_empty() {
-                    let needed = usize::try_from(length - offset).unwrap_or(usize::MAX).min(FRAME_BYTES);
+                    let needed = schedule.frame_size(offset, length);
                     if needed == 0 {
                         Err(object_store::Error::Generic {
                             store: "s3-sim", source: "Backing returned excess data".into()

@@ -36,7 +36,8 @@ use rand::seq::SliceRandom;
 use serde::Serialize;
 use serde_json::json;
 use url::Url;
-use vortex_bench::utils::s3::open_s3;
+use vortex_bench::utils::s3::StoreFactory;
+use vortex_bench::utils::s3::s3_clients;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -65,6 +66,12 @@ struct Args {
     warmup_seconds: f64,
     #[arg(long)]
     timeout_seconds: f64,
+    /// Timed HEAD and LIST calls, each against a single page of fixtures.
+    #[arg(long, default_value_t = 0)]
+    metadata_requests: usize,
+    /// Paired client, paused body and listing trials on two or more flat keys.
+    #[arg(long, default_value_t = 0)]
+    behavior_samples: usize,
     /// Exercise the collector using files; these traces are ineligible for S3 model training.
     #[arg(long)]
     allow_local: bool,
@@ -88,6 +95,7 @@ struct Request {
     started_unix_ms: u64,
     response_ms: Option<f64>,
     first_byte_ms: Option<f64>,
+    first_chunk_bytes: Option<u64>,
     duration_ms: f64,
     bytes: u64,
     status: &'static str,
@@ -117,6 +125,7 @@ impl Request {
                 + u64::from(elapsed.subsec_millis()),
             response_ms: None,
             first_byte_ms: None,
+            first_chunk_bytes: None,
             duration_ms: 0.0,
             bytes: 0,
             status: "complete",
@@ -203,6 +212,7 @@ async fn measure_get(
                 record
                     .first_byte_ms
                     .get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
+                record.first_chunk_bytes.get_or_insert(chunk.len() as u64);
                 record.bytes += chunk.len() as u64;
             }
         }
@@ -260,7 +270,115 @@ fn emit(output: &mut impl Write, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyhow::Result<()> {
+// Preserve failure timings even when there is no catalog to put in an
+// environment record. An incomplete trace can never be used for training.
+async fn metadata<T>(
+    output: &mut impl Write,
+    request: &mut Request,
+    timeout: Duration,
+    operation: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let start = Instant::now();
+    let result = tokio::time::timeout(timeout, operation).await;
+    request.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let error = match result {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => {
+            request.status = "error";
+            error
+        }
+        Err(error) => {
+            request.status = "timeout";
+            error.into()
+        }
+    };
+    request.error = Some(error.to_string());
+    emit(output, request)?;
+    output.flush()?;
+    Err(error)
+}
+
+async fn timed_read(store: &dyn ObjectStore, key: &Path, offset: u64) -> anyhow::Result<f64> {
+    let start = Instant::now();
+    let bytes = store.get_range(key, offset..offset + 4096).await?;
+    anyhow::ensure!(bytes.len() == 4096, "Short GET");
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+// Measure the SDK-visible effects on a fresh client. No socket identity or
+// server-side queueing can be inferred from these end-to-end durations.
+async fn behavior(
+    trial: usize,
+    warm: &dyn ObjectStore,
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    objects: &[ObjectMeta],
+) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        (2..=1000).contains(&objects.len()),
+        "Expected one page of at least two keys"
+    );
+    let first = &objects[0].location;
+    let second = &objects[1].location;
+    // Vary the range across new clients so seeded replay draws independent samples.
+    let size = objects[0].size.min(objects[1].size);
+    anyhow::ensure!(
+        size >= 1048576,
+        "Client trials need two objects of at least 1 MiB"
+    );
+    let offset = (trial as u64).wrapping_mul(4096) % (size - 1048576 + 1);
+    let fresh = timed_read(store, first, offset).await?;
+    let reused = timed_read(store, first, offset).await?;
+
+    let mut body = store
+        .get_opts(
+            first,
+            GetOptions {
+                range: Some((offset..offset + 1048576).into()),
+                ..Default::default()
+            },
+        )
+        .await?
+        .into_stream();
+    let timed_out = match tokio::time::timeout(Duration::from_millis(1), body.try_next()).await {
+        Ok(chunk) => {
+            anyhow::ensure!(chunk?.is_some(), "Empty body");
+            false
+        }
+        Err(_) => true,
+    };
+    let paused = timed_read(store, second, offset).await?;
+    drop(body);
+
+    let mut listing = warm.list(Some(prefix));
+    let start = Instant::now();
+    let (item, concurrent) = tokio::join!(biased; async {
+        anyhow::ensure!(listing.try_next().await?.is_some(), "Missing first LIST item");
+        anyhow::Ok(start.elapsed().as_secs_f64() * 1000.0)
+    }, timed_read(warm, second, offset));
+    let between = timed_read(warm, second, offset).await?;
+    let start = Instant::now();
+    anyhow::ensure!(
+        listing.try_next().await?.is_some(),
+        "Missing second LIST item"
+    );
+    let next = start.elapsed().as_secs_f64() * 1000.0;
+    let start = Instant::now();
+    let page = warm.list_with_delimiter(Some(prefix)).await?;
+    let delimiter = start.elapsed().as_secs_f64() * 1000.0;
+    anyhow::ensure!(
+        page.objects.len() == objects.len(),
+        "Expected flat LIST fixtures"
+    );
+    Ok(
+        json!({"kind":"behavior", "trial":trial, "fresh_ms":fresh, "reused_ms":reused, "timed_out":timed_out,
+        "paused_get_ms":paused, "list_first_ms":item?, "concurrent_get_ms":concurrent?,
+        "between_get_ms":between, "list_next_ms":next, "delimiter_ms":delimiter}),
+    )
+}
+
+async fn collect(args: Args, clients: StoreFactory, prefix: Path) -> anyhow::Result<()> {
+    let store = clients()?;
     anyhow::ensure!(
         !args.sizes.is_empty() && args.sizes.iter().all(|n| *n > 0),
         "Sizes must be positive"
@@ -288,10 +406,23 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
         start: Instant::now(),
         unix_ms: u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?,
     };
-    let catalog_start = Instant::now();
-    let mut objects =
-        tokio::time::timeout(timeout, store.list(Some(&prefix)).try_collect::<Vec<_>>()).await??;
-    let catalog_duration_ms = catalog_start.elapsed().as_secs_f64() * 1000.0;
+    let mut output = BufWriter::new(
+        File::options()
+            .create_new(true)
+            .write(true)
+            .open(&args.output)
+            .with_context(|| {
+                format!(
+                    "Create {} without overwriting earlier evidence",
+                    args.output.display()
+                )
+            })?,
+    );
+    let mut catalog = Request::new("LIST", &prefix, &epoch);
+    let mut objects: Vec<ObjectMeta> = metadata(&mut output, &mut catalog, timeout, async {
+        Ok(store.list(Some(&prefix)).try_collect().await?)
+    })
+    .await?;
     objects.sort_by(|a, b| a.location.cmp(&b.location));
     anyhow::ensure!(!objects.is_empty(), "No objects below {}", args.source);
     for size in &args.sizes {
@@ -306,22 +437,10 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some());
-    let mut output = BufWriter::new(
-        File::options()
-            .create_new(true)
-            .write(true)
-            .open(&args.output)
-            .with_context(|| {
-                format!(
-                    "Create {} without overwriting earlier evidence",
-                    args.output.display()
-                )
-            })?,
-    );
     emit(
         &mut output,
         &json!({
-            "kind": "environment", "schema_version": 1, "measurement_id": args.measurement_id,
+            "kind": "environment", "schema_version": 2, "range_seed": "seed XOR size XOR round.rotate_left(32)", "measurement_id": args.measurement_id,
             "ci_run_id": std::env::var("GITHUB_RUN_ID").ok(), "ci_run_attempt": std::env::var("GITHUB_RUN_ATTEMPT").ok(),
             "sha": std::env::var("GITHUB_SHA").ok(), "source": args.source.as_str(), "local_smoke": args.allow_local || args.source.scheme() != "s3",
             "endpoint_override": endpoint_override,
@@ -329,6 +448,7 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
             "instance_type": std::env::var("RUNS_ON_INSTANCE_TYPE").ok(), "availability_zone": std::env::var("RUNS_ON_AWS_AZ").ok(),
             "cpus": system.cpus().len(), "total_memory": system.total_memory(), "started_unix_ms": epoch.unix_ms,
             "sizes": args.sizes, "concurrency": args.concurrency, "requests_per_cell": args.requests, "rounds": args.rounds,
+            "metadata_requests": args.metadata_requests, "behavior_samples": args.behavior_samples,
             "seed": args.seed, "warmup_seconds": args.warmup_seconds, "timeout_seconds": args.timeout_seconds,
             "client": "object_store; dependency version pinned in Cargo.lock", "allocator": "mimalloc; purging disabled",
             "scope": "SDK operations; GET body fully consumed; internal HTTP retries are included in duration but not separately counted",
@@ -336,24 +456,22 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
                                                    "version": o.version, "last_modified": o.last_modified.to_rfc3339()})).collect::<Vec<_>>()
         }),
     )?;
-    let mut catalog = Request::new("LIST", &prefix, &epoch);
-    catalog.start_ms = 0.0;
-    catalog.started_unix_ms = epoch.unix_ms;
-    catalog.duration_ms = catalog_duration_ms;
     emit(&mut output, &catalog)?;
     for object in &objects {
         let mut request = Request::new("HEAD", &object.location, &epoch);
-        let start = Instant::now();
-        let meta = tokio::time::timeout(timeout, store.head(&object.location)).await??;
-        request.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let meta = metadata(&mut output, &mut request, timeout, async {
+            let meta = store.head(&object.location).await?;
+            anyhow::ensure!(
+                meta.size == object.size && meta.e_tag == object.e_tag,
+                "Object changed during catalog setup"
+            );
+            Ok(meta)
+        })
+        .await?;
         request.response_ms = Some(request.duration_ms);
         request.object_size = Some(meta.size);
-        request.e_tag = meta.e_tag.clone();
-        request.version = meta.version.clone();
-        anyhow::ensure!(
-            meta.size == object.size && meta.e_tag == object.e_tag,
-            "Object changed during catalog setup"
-        );
+        request.e_tag = meta.e_tag;
+        request.version = meta.version;
         emit(&mut output, &request)?;
         output.flush()?;
     }
@@ -399,6 +517,38 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
         );
         warmup_batch += 1;
     }
+    let mut order: Vec<_> = objects.iter().collect();
+    order.shuffle(&mut StdRng::seed_from_u64(args.seed));
+    if args.metadata_requests > 0 {
+        anyhow::ensure!(objects.len() <= 1000, "Metadata probes need a single page");
+        for ordinal in 0..args.metadata_requests {
+            let object = order[ordinal % order.len()];
+            let mut request = Request::new("HEAD", &object.location, &epoch);
+            request.phase = "metadata";
+            request.ordinal = ordinal;
+            metadata(&mut output, &mut request, timeout, async {
+                let meta = store.head(&object.location).await?;
+                anyhow::ensure!(
+                    meta.size == object.size && meta.e_tag == object.e_tag,
+                    "HEAD changed"
+                );
+                Ok(())
+            })
+            .await?;
+            emit(&mut output, &request)?;
+            let mut request = Request::new("LIST", &prefix, &epoch);
+            request.phase = "metadata";
+            request.ordinal = ordinal;
+            metadata(&mut output, &mut request, timeout, async {
+                let mut page = store.list(Some(&prefix)).try_collect::<Vec<_>>().await?;
+                page.sort_by(|a, b| a.location.cmp(&b.location));
+                anyhow::ensure!(page == objects, "LIST changed");
+                Ok(())
+            })
+            .await?;
+            emit(&mut output, &request)?;
+        }
+    }
     let mut errors = 0;
     for round in 0..args.rounds {
         let mut cells = args
@@ -415,7 +565,9 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
                 &objects,
                 size,
                 args.requests,
-                args.seed ^ size ^ round as u64,
+                // Mix rounds separately. XORing adjacent seeds with 0..4
+                // would reuse training ranges in evaluation rounds 2 and 3.
+                args.seed ^ size ^ (round as u64).rotate_left(32),
             )?;
             let inflight = Inflight::default();
             let start = Instant::now();
@@ -461,6 +613,15 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
             );
         }
     }
+    for trial in 0..args.behavior_samples {
+        let client = clients()?;
+        let row = tokio::time::timeout(
+            timeout,
+            behavior(trial, store.as_ref(), client.as_ref(), &prefix, &objects),
+        )
+        .await??;
+        emit(&mut output, &row)?;
+    }
     emit(&mut output, &json!({"kind": "complete", "errors": errors}))?;
     output.flush()?;
     anyhow::ensure!(
@@ -485,15 +646,15 @@ async fn main() -> anyhow::Result<()> {
             && args.source.fragment().is_none(),
         "Source must be a plain object prefix"
     );
-    let store: Arc<dyn ObjectStore> = match args.source.scheme() {
-        "s3" | "sim-s3" => open_s3(&args.source).await?,
-        "file" if args.allow_local => Arc::new(LocalFileSystem::new()),
+    let clients: StoreFactory = match args.source.scheme() {
+        "s3" | "sim-s3" => s3_clients(&args.source).await?,
+        "file" if args.allow_local => Box::new(|| Ok(Arc::new(LocalFileSystem::new()))),
         _ => anyhow::bail!(
             "Use an s3:// or sim-s3:// prefix; filesystem smoke runs need --allow-local"
         ),
     };
     let prefix = Path::from_url_path(args.source.path())?;
-    collect(args, store, prefix).await
+    collect(args, clients, prefix).await
 }
 
 #[cfg(test)]
