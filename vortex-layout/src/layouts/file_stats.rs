@@ -474,11 +474,13 @@ fn supports_file_stats(dtype: &DType) -> bool {
 
 /// A shorter prefix would have a different list type. Keep bounds only when a whole
 /// value has a known size within the byte limit.
+pub(super) fn exceeds_bound_limit(dtype: &DType) -> bool {
+    let limit = default_bounded_stat_max_bytes().get();
+    dtype.element_size().is_none_or(|size| size > limit)
+}
+
 pub(super) fn omit_list_bounds(dtype: &DType) -> bool {
-    dtype.is_fixed_size_list()
-        && dtype
-            .element_size()
-            .is_none_or(|size| size > default_bounded_stat_max_bytes().get())
+    dtype.is_fixed_size_list() && exceeds_bound_limit(dtype)
 }
 
 /// The default maximum and minimum for file statistics and zone maps.
@@ -491,7 +493,7 @@ pub(super) fn default_bounds(dtype: &DType) -> Option<[AggregateFnRef; 2]> {
                 BoundedMin.bind(BoundedMinOptions { max_bytes }),
             ])
         }
-        _ if omit_list_bounds(dtype) => None,
+        DType::FixedSizeList(..) if exceeds_bound_limit(dtype) => None,
         _ => Some([
             Max.bind(NumericalAggregateOpts::skip_nans()),
             Min.bind(NumericalAggregateOpts::skip_nans()),

@@ -26,7 +26,7 @@ use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
-use crate::layouts::file_stats::omit_list_bounds;
+use crate::layouts::file_stats::exceeds_bound_limit;
 use crate::layouts::flat::FlatLayout;
 use crate::layouts::flat::flat_layout_inline_array_node;
 use crate::segments::SegmentSinkRef;
@@ -104,7 +104,8 @@ impl LayoutStrategy for FlatLayoutStrategy {
 
         let row_count = chunk.len() as u64;
 
-        match chunk.dtype() {
+        let dtype = chunk.dtype();
+        match dtype {
             DType::Utf8(n) => {
                 truncate_scalar_stat(chunk.statistics(), Stat::Min, |v| {
                     lower_bound(
@@ -141,7 +142,7 @@ impl LayoutStrategy for FlatLayoutStrategy {
                     )
                 });
             }
-            dtype if omit_list_bounds(dtype) => {
+            DType::FixedSizeList(..) if exceeds_bound_limit(dtype) => {
                 chunk.statistics().clear(Stat::Min);
                 chunk.statistics().clear(Stat::Max);
             }
