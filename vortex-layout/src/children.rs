@@ -13,7 +13,7 @@ use vortex_array::flatbuffers::FlatBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_session::VortexSession;
+use vortex_session::WeakVortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::LayoutBuildContext;
@@ -158,7 +158,7 @@ pub(crate) struct ViewedLayoutChildren {
     layout_read_ctx: ReadContext,
     layouts: LayoutRegistry,
     allow_unknown: bool,
-    session: VortexSession,
+    session: WeakVortexSession,
     cache: Arc<[OnceCell<LayoutRef>]>,
     /// Per-child answers to [`LayoutChildren::child_is_indivisible`], precomputed at
     /// construction from the flatbuffer encoding tags alone.
@@ -178,7 +178,7 @@ impl ViewedLayoutChildren {
         layout_read_ctx: ReadContext,
         layouts: LayoutRegistry,
         allow_unknown: bool,
-        session: VortexSession,
+        session: WeakVortexSession,
     ) -> Self {
         // SAFETY: guaranteed by caller
         let fb_children = unsafe { fbl::Layout::follow(flatbuffer.as_ref(), flatbuffer_loc) }
@@ -248,8 +248,12 @@ impl ViewedLayoutChildren {
             vortex_bail!("Unknown layout encoding: {encoding_id}");
         };
 
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| vortex_err!("Session dropped"))?;
         let build_ctx = LayoutBuildContext {
-            session: &self.session,
+            session: &session,
             array_read_ctx: &self.array_read_ctx,
         };
         encoding.deserialize(

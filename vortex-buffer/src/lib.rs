@@ -51,6 +51,7 @@ pub use bit::*;
 pub use buffer::*;
 pub use buffer_mut::*;
 pub use byte_table::take_bytes;
+pub use byte_table::try_take_bytes;
 pub use bytes::*;
 pub use const_::*;
 pub use dispatch::*;

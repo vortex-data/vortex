@@ -131,6 +131,7 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
     ) -> VortexResult<Option<ArrayReduceNode<'a>>>;
     fn arity(&self) -> Arity;
     fn child_name(&self, child_idx: usize) -> ChildName;
+    fn literal_indices(&self) -> &'static [usize];
     fn is_strict(&self) -> bool;
     fn is_infallible(&self) -> bool;
     fn forwarded_field(&self, field: &FieldName) -> Option<usize>;
@@ -252,6 +253,10 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
 
     fn child_name(&self, child_idx: usize) -> ChildName {
         V::child_name(&self.vtable, &self.options, child_idx)
+    }
+
+    fn literal_indices(&self) -> &'static [usize] {
+        V::literal_indices(&self.vtable, &self.options)
     }
 
     fn is_strict(&self) -> bool {
