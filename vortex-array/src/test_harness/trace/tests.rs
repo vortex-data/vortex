@@ -554,13 +554,13 @@ fn trace_execution_chunked_append_child_flow() -> VortexResult<()> {
     execute_until target=AnyCanonical root=vortex.chunked(i32, len=5)
       iter 0 current=vortex.chunked(i32, len=5) builder_active=false
         builder start array=vortex.chunked(i32, len=5)
-        AppendChild slot=1 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=2)
+        AppendChild slot=0 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=2)
         builder append child=vortex.primitive(i32, len=2)
       iter 1 current=vortex.chunked(i32, len=5) builder_active=true
-        AppendChild slot=2 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=1)
+        AppendChild slot=1 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=1)
         builder append child=vortex.primitive(i32, len=1)
       iter 2 current=vortex.chunked(i32, len=5) builder_active=true
-        AppendChild slot=3 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=2)
+        AppendChild slot=2 parent=vortex.chunked(i32, len=5) child=vortex.primitive(i32, len=2)
         builder append child=vortex.primitive(i32, len=2)
       iter 3 current=vortex.chunked(i32, len=5) builder_active=true
         Done array=vortex.chunked(i32, len=5)

@@ -441,6 +441,19 @@ fn gen_counts(
         Some(tail) => {
             let offset_const = &tail.const_ident;
             let tail_name = &tail.slot_name;
+            let slot_name_body = if fixed_count == 0 {
+                quote! {
+                    format!(concat!(#tail_name, "[{}]"), idx)
+                }
+            } else {
+                quote! {
+                    if idx < Self::FIXED_COUNT {
+                        Self::FIXED_NAMES[idx].to_string()
+                    } else {
+                        format!(concat!(#tail_name, "[{}]"), idx - Self::#offset_const)
+                    }
+                }
+            };
             quote! {
                 #[doc = concat!("Offset at which the `", #tail_name, "` slots begin.")]
                 pub const #offset_const: usize = #fixed_count;
@@ -453,11 +466,7 @@ fn gen_counts(
 
                 #[doc = "Name of the slot at the given index."]
                 pub fn slot_name(idx: usize) -> String {
-                    if idx < Self::FIXED_COUNT {
-                        Self::FIXED_NAMES[idx].to_string()
-                    } else {
-                        format!(concat!(#tail_name, "[{}]"), idx - Self::#offset_const)
-                    }
+                    #slot_name_body
                 }
             }
         }
@@ -515,12 +524,23 @@ fn gen_into_slots(
         },
         Some(tail) => {
             let tail_ident = &tail.field_ident;
-            quote! {
-                pub fn into_slots(self) -> ::vortex_array::ArraySlots {
-                    let mut slots: ::vortex_array::ArraySlots =
-                        ::vortex_array::smallvec::smallvec![#(#fixed_into_slots),*];
-                    slots.extend(self.#tail_ident.into_iter().map(Some));
-                    slots
+            if fixed_specs.is_empty() {
+                quote! {
+                    pub fn into_slots(self) -> ::vortex_array::ArraySlots {
+                        let mut slots =
+                            ::vortex_array::ArraySlots::with_capacity(self.#tail_ident.len());
+                        slots.extend(self.#tail_ident.into_iter().map(Some));
+                        slots
+                    }
+                }
+            } else {
+                quote! {
+                    pub fn into_slots(self) -> ::vortex_array::ArraySlots {
+                        let mut slots: ::vortex_array::ArraySlots =
+                            ::vortex_array::smallvec::smallvec![#(#fixed_into_slots),*];
+                        slots.extend(self.#tail_ident.into_iter().map(Some));
+                        slots
+                    }
                 }
             }
         }
@@ -966,7 +986,7 @@ mod tests {
                     "pub const FIXED_NAMES : [& 'static str ; 0usize] = [] ;",
                     "SlotSlice",
                 ],
-                &["# [slot"],
+                &["# [slot", "idx < Self :: FIXED_COUNT"],
             ),
             (
                 "Null",

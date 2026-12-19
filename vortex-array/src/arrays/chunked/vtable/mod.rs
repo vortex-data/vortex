@@ -4,11 +4,11 @@
 use std::hash::Hasher;
 
 use itertools::Itertools;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
 
@@ -42,12 +42,13 @@ use crate::arrays::chunked::vtable::canonical::swizzle_variant;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
-use crate::dtype::Nullability;
-use crate::dtype::PType;
 mod canonical;
 mod operations;
 mod plugin;
 mod validity;
+
+#[cfg(test)]
+pub(super) use plugin::WIRE_CHUNK_OFFSETS_CHILD;
 
 /// A [`Chunked`]-encoded Vortex array.
 pub type ChunkedArray = Array<Chunked>;
@@ -88,14 +89,14 @@ fn validate_chunk_offsets(
 
 impl ArrayHash for ChunkedData {
     fn array_hash<H: Hasher>(&self, _state: &mut H, _accuracy: EqMode) {
-        // Chunk offsets are cached derived data. Slot 0 already stores the logical offsets array,
+        // Chunk offsets are cached derived data. The chunk slots are authoritative,
         // and ArrayData hashing includes every slot before TypedArrayData.
     }
 }
 
 impl ArrayEq for ChunkedData {
     fn array_eq(&self, _other: &Self, _accuracy: EqMode) -> bool {
-        // Chunk offsets are cached derived data. Slot 0 already stores the logical offsets array,
+        // Chunk offsets are cached derived data. The chunk slots are authoritative,
         // and ArrayData equality compares every slot before TypedArrayData.
         true
     }
@@ -118,46 +119,38 @@ impl VTable for Chunked {
         len: usize,
         slots: &[Option<ArrayRef>],
     ) -> VortexResult<()> {
-        vortex_ensure!(
-            !slots.is_empty(),
-            "ChunkedArray must have at least a chunk offsets slot"
-        );
-        let chunk_offsets = slots[ChunkedSlots::CHUNK_OFFSETS]
-            .as_ref()
-            .vortex_expect("validated chunk offsets slot");
-        vortex_ensure_eq!(
-            chunk_offsets.dtype(),
-            &DType::Primitive(PType::U64, Nullability::NonNullable),
-            "ChunkedArray chunk offsets must be non-nullable u64",
-        );
-        vortex_ensure_eq!(
-            chunk_offsets.len(),
-            data.chunk_offsets.len(),
-            "ChunkedArray chunk offsets slot length does not match cached offsets length",
-        );
-        validate_chunk_offsets(&data.chunk_offsets, slots.len(), len)?;
+        let cached_offsets = data.chunk_offsets.get();
+        if let Some(offsets) = cached_offsets {
+            validate_chunk_offsets(offsets, slots.len() + 1, len)?;
+        }
 
-        for (idx, (start, end)) in data
-            .chunk_offsets
-            .iter()
-            .copied()
-            .tuple_windows()
-            .enumerate()
-        {
-            let chunk = slots[ChunkedSlots::CHUNKS_OFFSET + idx]
-                .as_ref()
-                .vortex_expect("validated chunk slot");
+        let mut total_len = 0usize;
+        for (idx, slot) in slots.iter().enumerate() {
+            let Some(chunk) = slot else {
+                vortex_bail!("ChunkedArray chunk slot {idx} is missing");
+            };
             vortex_ensure_eq!(
                 chunk.dtype(),
                 dtype,
                 "ChunkedArray chunk dtype does not match outer dtype",
             );
-            vortex_ensure_eq!(
-                chunk.len(),
-                end - start,
-                "ChunkedArray chunk {idx} len does not match offsets span",
-            );
+            total_len = total_len
+                .checked_add(chunk.len())
+                .ok_or_else(|| vortex_err!("ChunkedArray total length overflow"))?;
+            if let Some(offsets) = cached_offsets {
+                vortex_ensure_eq!(
+                    offsets[idx + 1],
+                    total_len,
+                    "ChunkedArray chunk {idx} len does not match cached offsets",
+                );
+            }
         }
+
+        vortex_ensure_eq!(
+            total_len,
+            len,
+            "ChunkedArray length {len} does not match sum of chunk lengths {total_len}",
+        );
 
         Ok(())
     }
@@ -197,10 +190,7 @@ impl VTable for Chunked {
     }
 
     fn slot_name(_array: ArrayView<'_, Self>, idx: usize) -> String {
-        match idx {
-            ChunkedSlots::CHUNK_OFFSETS => "chunk_offsets".to_string(),
-            n => format!("chunks[{}]", n - ChunkedSlots::CHUNKS_OFFSET),
-        }
+        ChunkedSlots::slot_name(idx)
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
@@ -217,7 +207,7 @@ impl VTable for Chunked {
             DType::Variant(..) => swizzle::<Variant>(array, |array| swizzle_variant(array, ctx)),
             // For all other types, use the builder path via AppendChild.
             _ => {
-                let slot_idx = array.next_child_slot.max(ChunkedSlots::CHUNKS_OFFSET);
+                let slot_idx = array.next_child_slot;
                 if slot_idx < array.slots().len() {
                     Ok(ExecutionResult::append_child(
                         array.with_next_child_slot(slot_idx + 1),
