@@ -375,13 +375,10 @@ impl Binned {
                 Alignment::of::<u32>(),
             ))
         };
-        let bits = if parts.raw_bits.is_empty() {
-            empty_aligned_u32()
-        } else {
-            BufferHandle::new_host(ByteBuffer::from(parts.raw_bits))
-        };
+        let bits =
+            PrimitiveArray::new(Buffer::from(parts.raw_bits), Validity::NonNullable).into_array();
         let data = if parts.pow2_table {
-            BinnedData::try_new_pow2(0, block_size, parts.max_ebits, offsets, bits)?
+            BinnedData::try_new_pow2(0, block_size, parts.max_ebits, offsets)?
         } else {
             BinnedData::try_new(
                 0,
@@ -390,10 +387,16 @@ impl Binned {
                 parts.lowers.into(),
                 parts.ebits.into(),
                 offsets,
-                bits,
             )?
         };
-        let out = Self::try_new(array.dtype().clone(), array.len(), data, child, validity)?;
+        let out = Self::try_new(
+            array.dtype().clone(),
+            array.len(),
+            data,
+            child,
+            bits,
+            validity,
+        )?;
         out.statistics().inherit_from(array.statistics());
         Ok(out)
     }

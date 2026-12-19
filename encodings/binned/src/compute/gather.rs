@@ -33,7 +33,7 @@ pub(super) fn gather(
         return Ok(None);
     };
     let data = array.data();
-    let decoder = Decoder::new(data)?;
+    let decoder = Decoder::new(array, ctx)?;
     let mut out = vec![0; len];
     let mut scratch = Vec::new();
     let mut rows = rows.peekable();
