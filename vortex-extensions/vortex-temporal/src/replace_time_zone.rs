@@ -113,17 +113,17 @@ impl ScalarFnVTable for ReplaceTimeZone {
         }
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let (value, policy) = (node.child(0), node.child(1));
         let (Some(value), Some(policy)) = (value.as_constant(), policy.as_constant()) else {
             return Ok(None);
         };
-        // Fold to a constant so stats pruning sees a bare literal operand. A failing replacement
-        // (e.g. a raised ambiguity) is left in place so the error surfaces at execution time.
+        // Fold to a constant so stats pruning sees a bare literal operand. This is a reduction
+        // rather than a simplification so that array execution folds the same constants as
+        // expression optimization: a parent that short-circuits on a constant, such as a
+        // comparison against null, must see it before it executes a sibling that can fail. A
+        // failing replacement (e.g. a raised ambiguity) is left in place so the error surfaces at
+        // execution time.
         Ok(replace_scalar(options, value, policy)
             .ok()
             .map(|scalar| node.new_constant(scalar)))
@@ -340,6 +340,7 @@ mod tests {
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
@@ -676,6 +677,44 @@ mod tests {
         );
         let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    /// Array execution folds a literal replacement like the expression optimizer does, so a
+    /// comparison against the resulting null skips its fallible operand on both paths.
+    #[test]
+    fn array_execution_folds_literal_input_before_null_comparison() -> VortexResult<()> {
+        let naive = Timestamp::new(TimeUnit::Microseconds, Nullability::Nullable).erased();
+        let options = ReplaceTimeZoneOptions {
+            time_zone: Some("America/New_York".into()),
+            null_on_non_existent: false,
+        };
+        // 2024-03-10 02:30 does not exist in New York, so replacing its timezone raises.
+        let input = ExtensionArray::new(
+            naive.clone(),
+            PrimitiveArray::from_option_iter([Some(1_710_037_800_000_000i64)]).into_array(),
+        )
+        .into_array();
+        let fallible = replace_time_zone(root(), lit("raise"), options.clone());
+        let mut ctx = SESSION.create_execution_ctx();
+        assert!(
+            input
+                .clone()
+                .apply(&fallible)?
+                .execute::<Canonical>(&mut ctx)
+                .is_err()
+        );
+
+        let null = replace_time_zone(
+            lit(Scalar::null(DType::Extension(naive))),
+            lit("raise"),
+            options,
+        );
+        let expr = vortex_expr::gt(fallible, null);
+        let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+        let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+        assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+        assert_arrays_eq!(input.apply(&expr)?, expected, &mut ctx);
         Ok(())
     }
 
