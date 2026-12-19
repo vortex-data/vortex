@@ -210,6 +210,8 @@ mod tests {
     #[case::decimal_to_f32(decimal(), int(PType::F32), false)]
     #[case::int_to_utf8(int(PType::I32), DType::Utf8(NonNullable), false)]
     #[case::utf8_to_binary(DType::Utf8(NonNullable), DType::Binary(NonNullable), false)]
+    #[case::variant_widen(DType::Variant(NonNullable), DType::Variant(Nullable), true)]
+    #[case::variant_narrow(DType::Variant(Nullable), DType::Variant(NonNullable), true)]
     #[case::utf8_nullability(DType::Utf8(NonNullable), DType::Utf8(Nullable), true)]
     #[case::fixed_size_binary_nullability(
         DType::FixedSizeBinary(16, NonNullable),
