@@ -174,7 +174,7 @@
     "zip_dtypes": 9
   },
   "vortex-layout": {
-    "aggregate_partial_merge": 3,
+    "aggregate_partial_merge": 4,
     "bloom_filter": 8,
     "flat_filter": 1,
     "layout_serde": 4,
