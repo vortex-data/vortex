@@ -124,11 +124,14 @@ impl LayoutStrategy for CompressingStrategy {
                 let session = compute_session.clone();
                 let backpressure = backpressure.clone();
 
-                // Count the input as uncompressed until its compressed output is counted.
-                let input_reservation = chunk
-                    .as_ref()
-                    .ok()
-                    .map(|chunk| backpressure.reserve_pending(chunk.array().nbytes()));
+                // Count the input as uncompressed until its compressed output is counted. Only
+                // the compression is work in progress: the child can take the output late, when
+                // it waits for the order of the segments.
+                let input_reservation = chunk.as_ref().ok().map(|chunk| {
+                    backpressure
+                        .reserve_pending(chunk.array().nbytes())
+                        .in_progress()
+                });
 
                 handle.spawn_cpu(move || {
                     let (sequence_id, chunk, defined) = chunk?.into_parts();
@@ -241,6 +244,7 @@ mod tests {
         assert!(backpressure.compression_ratio() < 64.0 / input_bytes);
         assert_eq!(backpressure.pending_bytes(), 0);
         assert_eq!(backpressure.buffered_bytes(), 0);
+        assert_eq!(backpressure.in_progress_bytes(), 0);
         Ok(())
     }
 
