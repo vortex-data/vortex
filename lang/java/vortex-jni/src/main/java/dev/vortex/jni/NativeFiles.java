@@ -83,7 +83,8 @@ public final class NativeFiles {
 
     /**
      * Read the per-column statistics stored in the footer of the Vortex file at {@code uri}, in Arrow schema order.
-     * Statistics the file does not store are empty in the returned values.
+     * Missing statistics are returned as empty optionals. For files with no rows, every column has a null count
+     * of zero and floating-point columns also have a NaN count of zero, even if the footer omits these counts.
      *
      * <p>This opens the file on its own, but reads only the footer and no column data.
      */
@@ -117,6 +118,65 @@ public final class NativeFiles {
         }
         try {
             return List.of(readStatisticsFromReadable(session.nativePointer(), readable, name, length));
+        } finally {
+            Reference.reachabilityFence(session);
+        }
+    }
+
+    /**
+     * Read footer statistics as if the files' rows were concatenated. Each URI identifies one file, without glob
+     * expansion. All files must have the same schema, including field order and nullability. Each occurrence of a
+     * URI contributes its rows. An empty list returns an empty result.
+     *
+     * <p>The result has one entry per top-level column in Arrow schema order. Value counts and compressed sizes
+     * are summed. Null and NaN counts require exact counts from every non-empty file. Columns known to contain
+     * only nulls or NaNs contribute no bounds. Otherwise a missing bound leaves that bound unknown.
+     * No column data is scanned.
+     *
+     * <p>For columns stored separately over the same rows, read each set of files separately and combine the
+     * selected columns with {@link VortexColumnStatistics#forFileGroup(List)}.
+     */
+    public static List<VortexColumnStatistics> readStatistics(
+            Session session, List<String> uris, Map<String, String> options) {
+        Objects.requireNonNull(session, "session");
+        if (uris.isEmpty()) {
+            return List.of();
+        }
+        String[] files = List.copyOf(uris).toArray(String[]::new);
+        try {
+            return List.of(readStatisticsFromUris(session.nativePointer(), files, options));
+        } finally {
+            Reference.reachabilityFence(session);
+        }
+    }
+
+    /**
+     * Read and merge column statistics through caller-provided byte sources. The schema and merge rules are the same
+     * as {@link #readStatistics(Session, List, Map)}. Readable names must identify files uniquely, as for single-file
+     * statistics reads. The readables must remain open for the call; native code never closes them.
+     */
+    public static List<VortexColumnStatistics> readStatistics(
+            Session session, List<? extends NativeReadable> readables) {
+        Objects.requireNonNull(session, "session");
+        if (readables.isEmpty()) {
+            return List.of();
+        }
+        NativeReadable[] files = readables.toArray(NativeReadable[]::new);
+        String[] names = new String[files.length];
+        long[] lengths = new long[files.length];
+        for (int i = 0; i < files.length; i++) {
+            NativeReadable readable = Objects.requireNonNull(files[i], "readable");
+            names[i] = readable.name();
+            if (names[i] == null || names[i].isEmpty()) {
+                throw new IllegalArgumentException("readable reported an empty name");
+            }
+            lengths[i] = readable.length();
+            if (lengths[i] < 0) {
+                throw new IllegalArgumentException(String.format("readable for %s reported negative length", names[i]));
+            }
+        }
+        try {
+            return List.of(readStatisticsFromReadables(session.nativePointer(), files, names, lengths));
         } finally {
             Reference.reachabilityFence(session);
         }
@@ -180,6 +240,12 @@ public final class NativeFiles {
 
     private static native VortexColumnStatistics[] readStatisticsFromReadable(
             long sessionPointer, Object readable, String name, long length);
+
+    private static native VortexColumnStatistics[] readStatisticsFromUris(
+            long sessionPointer, String[] uris, Map<String, String> options);
+
+    private static native VortexColumnStatistics[] readStatisticsFromReadables(
+            long sessionPointer, Object[] readables, String[] names, long[] lengths);
 
     private static native long[] splitsFromReadable(
             long sessionPointer, Object readable, String name, long length, String[] columns);

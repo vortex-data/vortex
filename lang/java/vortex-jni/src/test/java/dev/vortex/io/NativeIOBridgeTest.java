@@ -33,6 +33,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
@@ -74,6 +75,7 @@ public final class NativeIOBridgeTest {
         private final long length;
         private final int coalesceDistance;
         private final int coalesceMaxSize;
+        private final AtomicInteger readCalls = new AtomicInteger();
         private int distanceCalls;
         private int maxSizeCalls;
 
@@ -117,6 +119,7 @@ public final class NativeIOBridgeTest {
 
         @Override
         public void readFully(long position, ByteBuffer buffer) throws IOException {
+            readCalls.incrementAndGet();
             int len = buffer.remaining();
             long pos = position;
             while (buffer.hasRemaining()) {
@@ -160,6 +163,11 @@ public final class NativeIOBridgeTest {
     }
 
     private void writePeopleFile(Session session, BufferAllocator allocator, Path path) throws IOException {
+        writePeopleFile(session, allocator, path, 40);
+    }
+
+    private void writePeopleFile(Session session, BufferAllocator allocator, Path path, int carolAge)
+            throws IOException {
         Schema schema = personSchema();
         VortexWriteSummary summary;
         try (StreamWritable writable = new StreamWritable(path)) {
@@ -175,7 +183,7 @@ public final class NativeIOBridgeTest {
                 nameVec.setSafe(2, "Carol".getBytes(UTF_8));
                 ageVec.setSafe(0, 30);
                 ageVec.setSafe(1, 25);
-                ageVec.setSafe(2, 40);
+                ageVec.setSafe(2, carolAge);
                 root.setRowCount(3);
 
                 try (ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
@@ -291,6 +299,42 @@ public final class NativeIOBridgeTest {
             assertEquals("Carol", statistics.get(0).upperBound().orElseThrow());
             assertEquals(25, statistics.get(1).lowerBound().orElseThrow());
             assertEquals(40, statistics.get(1).upperBound().orElseThrow());
+        }
+    }
+
+    @Test
+    public void testMergedStatisticsThroughBridge() throws IOException {
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+        Path firstPath = tempDir.resolve("statistics_a.vortex");
+        Path secondPath = tempDir.resolve("statistics_b.vortex");
+        writePeopleFile(session, allocator, firstPath);
+        writePeopleFile(session, allocator, secondPath, 15);
+
+        try (FileChannelReadable first = new FileChannelReadable("/people.vortex", firstPath);
+                FileChannelReadable second = new FileChannelReadable("people.vortex", secondPath)) {
+            List<VortexColumnStatistics> merged = NativeFiles.readStatistics(session, List.of(first, second, first));
+            List<VortexColumnStatistics> left = NativeFiles.readStatistics(session, first);
+            List<VortexColumnStatistics> right = NativeFiles.readStatistics(session, second);
+            assertEquals(1, first.readCalls.get());
+            assertEquals(1, second.readCalls.get());
+            assertEquals(2, merged.size());
+            for (int i = 0; i < merged.size(); i++) {
+                VortexColumnStatistics column = merged.get(i);
+                assertEquals(i, column.columnIndex());
+                assertEquals(9L, column.valueCount());
+                assertEquals(2 * left.get(i).compressedSize() + right.get(i).compressedSize(), column.compressedSize());
+                assertEquals(0L, column.nullValueCount().orElseThrow());
+                assertTrue(column.nanValueCount().isEmpty());
+            }
+            assertEquals("Alice", merged.get(0).lowerBound().orElseThrow());
+            assertEquals("Carol", merged.get(0).upperBound().orElseThrow());
+            assertEquals(15, merged.get(1).lowerBound().orElseThrow());
+            assertEquals(40, merged.get(1).upperBound().orElseThrow());
+            assertEquals(25, left.get(1).lowerBound().orElseThrow());
+            assertEquals(15, right.get(1).lowerBound().orElseThrow());
+            assertTrue(first.channel.isOpen());
+            assertTrue(second.channel.isOpen());
         }
     }
 

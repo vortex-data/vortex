@@ -29,6 +29,7 @@ use vortex_layout::scan::multi::MultiLayoutDataSource;
 use vortex_scan::DataSource;
 use vortex_session::VortexSession;
 
+use crate::Footer;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
@@ -239,6 +240,40 @@ async fn open_file(
     open_cached(session, key, source, file.size, open_options_fn).await
 }
 
+/// Read just the footer, sharing the session cache with [`open_cached`].
+/// The key defaults to [`VortexReadAt::uri`]. Pass a store-qualified key if URIs can collide.
+pub async fn read_cached_footer(
+    session: &VortexSession,
+    key: Option<&str>,
+    source: Arc<dyn VortexReadAt>,
+    file_size: Option<u64>,
+) -> VortexResult<Footer> {
+    let Some(key) = key.or_else(|| source.uri().map(Arc::as_ref)) else {
+        vortex_bail!("Missing cache key");
+    };
+    if let Some(footer) = session.multi_file().get_footer(key) {
+        if let Some(size) = file_size {
+            footer.validate_file_size(size)?;
+        }
+        return Ok(footer);
+    }
+
+    let footer = session
+        .open_options()
+        .with_some_file_size(file_size)
+        .read_footer(source.as_ref())
+        .await?
+        .footer;
+    session.multi_file().put_file(
+        key,
+        CachedFile {
+            footer: footer.clone(),
+            metadata: None,
+        },
+    );
+    Ok(footer)
+}
+
 /// Open a Vortex file and cache its footer on the session.
 /// Subsequent calls to this function will reuse the footer from cache. When the options include
 /// user-defined metadata, the metadata is cached too, and later opens that include it do not
@@ -329,6 +364,10 @@ mod tests {
     use std::fmt;
     use std::ops::Range;
 
+    #[cfg(feature = "object_store")]
+    use object_store::ObjectStoreExt;
+    #[cfg(feature = "object_store")]
+    use object_store::memory::InMemory;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::dtype::Nullability;
@@ -340,7 +379,11 @@ mod tests {
     use vortex_expr::pack;
     use vortex_io::VortexReadAt;
     use vortex_io::filesystem::FileSystem;
+    #[cfg(feature = "object_store")]
+    use vortex_io::object_store::ObjectStoreReadAt;
     use vortex_io::session::RuntimeSession;
+    #[cfg(feature = "object_store")]
+    use vortex_io::session::RuntimeSessionExt;
     use vortex_layout::session::LayoutSession;
     use vortex_scan::ScanRequest;
     use vortex_session::VortexSession;
@@ -380,6 +423,31 @@ mod tests {
             opts.with_include_metadata(include_metadata)
         })
         .await
+    }
+
+    #[cfg(feature = "object_store")]
+    #[tokio::test]
+    async fn explicit_footer_keys_isolate_same_path_across_stores() -> VortexResult<()> {
+        let session = metadata_session();
+        for (key, rows) in [("a/file", buffer![1u32]), ("b/file", buffer![1u32, 2])] {
+            let expected = rows.len() as u64;
+            let mut bytes = Vec::new();
+            session
+                .write_options()
+                .write(&mut bytes, rows.into_array().to_array_stream())
+                .await?;
+            let store = Arc::new(InMemory::new());
+            let path = "file".into();
+            store.put(&path, bytes.into()).await?;
+            let reader = Arc::new(ObjectStoreReadAt::new(store, path, session.handle()));
+            let footer = read_cached_footer(&session, Some(key), reader, None).await?;
+            assert_eq!(footer.row_count(), expected);
+
+            let empty = Arc::new(ByteBuffer::empty());
+            let cached = read_cached_footer(&session, Some(key), empty, None).await?;
+            assert_eq!(cached.row_count(), expected);
+        }
+        Ok(())
     }
 
     #[rstest]
