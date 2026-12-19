@@ -48,6 +48,8 @@ use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::mask;
 use vortex_expr::root;
+use vortex_functions::variant_shred::FixedShredding;
+use vortex_functions::variant_shred::Reshred;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::Backpressure;
@@ -440,8 +442,8 @@ async fn sample_releases_input_sequence_ids_before_polling_and_replay() -> Vorte
     );
     let mut replay = SamplingStream::new(input);
     let sample = extend_sample(
-        (chunk.clone(), first_defined),
-        chunk,
+        false,
+        (chunk.clone(), first_defined, chunk),
         10,
         &mut replay,
         eof,
@@ -697,6 +699,25 @@ fn alternating_completeness_writes_separate_runs() -> VortexResult<()> {
     Ok(())
 }
 
+#[test]
+fn requested_reshredding_fails_without_a_kernel() -> VortexResult<()> {
+    let core = ConstantArray::new(Scalar::variant(Scalar::from(7i32)), 2).into_array();
+    let typed = PrimitiveArray::from_option_iter([Some(7i32), Some(7)]).into_array();
+    let policy = Reshred(FixedShredding::new(typed.dtype().clone()));
+    let input = VariantArray::try_new(core, Some(typed))?.into_array();
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = VariantStrategy::new(Arc::clone(&flat), flat).with_shredding(policy);
+
+    let err = write_and_reload(input, &strategy)
+        .map(|_| ())
+        .expect_err("the writer must surface a missing reshredding kernel");
+    assert!(
+        err.to_string().contains("has no kernel to reshred it"),
+        "{err}"
+    );
+    Ok(())
+}
+
 #[derive(Debug)]
 struct ConstantVariantShredKernel;
 
@@ -771,7 +792,7 @@ fn shredding_policy_selects_schema_for_multi_chunk_column() -> VortexResult<()> 
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+    .with_variant_shredding(Arc::clone(&policy));
 
     let segments = Arc::new(TestSegments::default());
     let (ptr, eof) = SequenceId::root().split();
@@ -958,7 +979,7 @@ async fn schema_drift_triggers_resample_and_splits_runs() -> VortexResult<()> {
         Arc::clone(&flat),
         Arc::new(ChunkedLayoutStrategy::new(flat)),
     )
-    .with_variant_shredding(Arc::clone(&policy) as Arc<dyn VariantShreddingPolicy>);
+    .with_variant_shredding(Arc::clone(&policy));
 
     let segments = Arc::new(CollapsingSegments(TestSegments::default()));
     let (ptr, eof) = SequenceId::root().split();

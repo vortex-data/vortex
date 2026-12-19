@@ -29,8 +29,8 @@ use crate::dtype::DType;
 
 /// Slots for canonical variant storage.
 ///
-/// A canonical variant array keeps the full variant value for every row in `core_storage` and may
-/// carry a row-aligned, storage-agnostic `shredded` typed tree for selected paths.
+/// `core_storage` and the optional row-aligned `shredded` tree together preserve each logical row.
+/// A field lifted into the typed tree may be absent from the residual object in core storage.
 ///
 /// `core_storage` is a logical `DType::Variant` array, not a specific physical encoding: it may be
 /// chunked, constant, or otherwise encoded. Callers must use normal array operations instead of
@@ -38,7 +38,7 @@ use crate::dtype::DType;
 /// during serialization and validated by normal child deserialization.
 #[array_slots(Variant)]
 pub struct VariantSlots {
-    /// The logical variant storage that preserves the full value for every row.
+    /// Row validity and the Variant data remaining after shredding.
     #[slot(0)]
     pub core_storage: ArrayRef,
     /// The optional row-aligned typed shredded tree for selected variant paths.
