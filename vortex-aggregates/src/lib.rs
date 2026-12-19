@@ -34,6 +34,7 @@ pub mod all_nan;
 pub mod all_non_nan;
 pub mod all_non_null;
 pub mod all_null;
+pub mod approx_distinct;
 pub mod bounded_max;
 pub mod bounded_min;
 pub mod combined;
@@ -56,6 +57,7 @@ mod stats;
 pub mod sum;
 pub mod sum_v2;
 pub mod uncompressed_size_in_bytes;
+pub mod variant_keys;
 mod widen;
 
 #[cfg(test)]
@@ -74,6 +76,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(all_non_null::AllNonNull);
     aggregate_fns.register(all_nan::AllNan);
     aggregate_fns.register(all_null::AllNull);
+    aggregate_fns.register(approx_distinct::ApproxDistinct);
     aggregate_fns.register(bounded_max::BoundedMax);
     aggregate_fns.register(bounded_min::BoundedMin);
     aggregate_fns.register(count::Count);
@@ -91,6 +94,7 @@ pub fn initialize(session: &VortexSession) {
     aggregate_fns.register(sum::Sum);
     aggregate_fns.register(sum_v2::SumV2);
     aggregate_fns.register(uncompressed_size_in_bytes::UncompressedSizeInBytes);
+    aggregate_fns.register(variant_keys::VariantKeys);
 
     aggregate_fns.register_aggregate_kernel(
         Dict.id(),

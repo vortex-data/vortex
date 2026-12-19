@@ -86,6 +86,24 @@ unsafe extern "C-unwind" fn duckdb_table_function_pushdown_complex_filter(
     try_or(error, || pushdown_complex_filter(bind, expr))
 }
 
+/// Reports whether DuckDB can push a table filter on this column into the scan.
+///
+/// # Safety
+///
+/// `bind` must point to a live, aligned [`BindState`] shared for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C-unwind" fn duckdb_table_function_supports_pushdown_type(
+    bind: *const c_void,
+    column_id: usize,
+) -> bool {
+    // SAFETY: `get_ffi_bind` returns the boxed BindState owned by DuckDB's bind data. The caller
+    // keeps it alive and shared until the callback returns.
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }
+        .vortex_expect("get_ffi_bind returns a non-null BindState");
+
+    bind.supports_pushdown_type(column_id)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_expression(
     bind: *mut c_void,
