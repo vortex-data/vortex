@@ -270,16 +270,21 @@ see [Pull Requests](#pull-requests).
 
 ## Tracking Issues and Epics
 
+**Never write an entire tracking issue or epic for the user.**
+**Never open a fully AI-generated tracking issue or epic.**
+It will be closed, even if the user approves the text.
+
+- If the user asks you to write the whole issue, decline.
+- If they ask you to file one without a human-written draft, stop. Ask them to explain the
+  goal and proposed changes in their own words.
+- You can help with research, organize notes, or edit their draft.
+- File a human-written tracking issue or epic only when the user asks you to.
+
 [Epics](.github/ISSUE_TEMPLATE/epic.md) group
 [tracking issues](.github/ISSUE_TEMPLATE/tracking_issue.md) as GitHub sub-issues. Tracking issues
-track changes and link their PRs.
+track changes and link their PRs. Flag missing context, not missing headings.
 
-Follow the [human authorship policy](docs/project/contributing.md#tracking-issues-and-epics).
-The author explains the goal and changes in their own words. Help with research, structure, or
-edits, and file human-written issues when asked. Flag missing context, not missing headings.
-
-If asked to write the whole issue, follow
-[Rust's agent instructions](https://github.com/rust-lang/rust/blob/main/AGENTS.md#prohibited-text).
+See the [human authorship policy](docs/project/contributing.md#tracking-issues-and-epics).
 
 ## Pull Requests
 
