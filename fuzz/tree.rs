@@ -90,11 +90,12 @@ fn grow_step(
         };
         let indices = call.matching_arg_indices(current.dtype()).collect_vec();
         let current_index = indices.choose(rng).copied();
+        let literal_indices = call.function.signature().literal_indices();
         let children = call.args.iter().enumerate().map(|(index, arg)| {
             if Some(index) == current_index {
                 return Some(current.clone());
             }
-            if call.literal_indices.contains(&index) {
+            if literal_indices.contains(&index) {
                 return literal(leaves, data, rng, arg);
             }
 

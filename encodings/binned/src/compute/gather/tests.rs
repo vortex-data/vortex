@@ -10,8 +10,10 @@ use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::assert_arrays_eq;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_pivco::ByteOptions;
 
 use crate::Binned;
 use crate::test_session;
@@ -27,10 +29,12 @@ fn sparse_gather_on_sliced_blocks() -> VortexResult<()> {
     let range = 9_001..40_003;
     let expected = input.as_array().slice(range.clone())?;
     let last = expected.len() - 1;
-    let mask = Mask::from_indices(expected.len(), [0, 1, 2, last]);
+    // Isolated rows in interior blocks and the final partial quad exercise
+    // single-residual reads alongside a dense first block.
+    let mask = Mask::from_indices(expected.len(), [0, 1, 2, 9_004, 18_002, last]);
     let indices = PrimitiveArray::new(
-        Buffer::from(vec![last as i64, 1, -1, 0, 1, 2]),
-        Validity::from_iter([true, true, false, true, true, true]),
+        Buffer::from(vec![last as i64, 1, -1, 9_004, 0, 1, 18_002, 2]),
+        Validity::from_iter([true, true, false, true, true, true, true, true]),
     )
     .into_array();
     for encoded in [
@@ -45,6 +49,26 @@ fn sparse_gather_on_sliced_blocks() -> VortexResult<()> {
         assert_arrays_eq!(taken, expected.take(indices.clone())?, &mut ctx);
         let bad = PrimitiveArray::from_iter([-1i64]).into_array();
         assert!(Binned::take(view, &bad, &mut ctx).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_rows_on_both_sides_of_a_block_boundary() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let opts = ByteOptions::pha().with_block_size(64);
+    // Rows 63, 64, 128 and 194 each land in a different block after slicing.
+    let mask = Mask::from_indices(134, [2, 3, 67, 133]);
+    for binary in [true, false] {
+        // Exercise both zero-bit and 63-bit residuals, including a final partial quad.
+        let values = (0..195).map(|i| if binary { i % 2 } else { u64::MAX - i });
+        let input = PrimitiveArray::from_iter(values);
+        let encoded = Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?;
+        let sliced = Binned::slice(encoded.as_view(), 61..195)?.vortex_expect("Binned slice");
+        let filtered = Binned::filter(sliced.as_::<Binned>(), &mask, &mut ctx)?
+            .vortex_expect("sparse Binned filter");
+        let expected = input.as_array().slice(61..195)?.filter(mask.clone())?;
+        assert_arrays_eq!(filtered, expected, &mut ctx);
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
 use vortex_array::validity::Validity;
@@ -271,6 +272,28 @@ fn nonnegative(x: impl TryInto<u64> + Copy + Display) -> VortexResult<u64> {
     })
 }
 
+fn widen_pow2<T: IntegerPType + TryInto<u64> + Into<i128>>(
+    input: &[T],
+    mask: &Mask,
+) -> VortexResult<Vec<u64>> {
+    if mask.all_true() {
+        // Keep the fallible conversion out of the widening loop so it can vectorize.
+        if T::PTYPE.is_signed_int() {
+            nonnegative(input.iter().copied().min().unwrap_or_default())?;
+        }
+        // IntegerPType is at most 64 bits, and the minimum check ruled out negatives.
+        #[expect(clippy::cast_possible_truncation)]
+        let values = input.iter().copied().map(|x| x.into() as u64).collect();
+        return Ok(values);
+    }
+
+    let mut values = Vec::with_capacity(input.len());
+    for (&x, valid) in input.iter().zip(mask.iter()) {
+        values.push(if valid { nonnegative(x)? } else { 0 });
+    }
+    Ok(values)
+}
+
 impl Binned {
     /// Encodes a non-negative integer [`PrimitiveArray`] (`u8..u64` or non-negative `i8..i64`)
     /// using the implicit `Pow2` bin table (no table bytes in metadata) +
@@ -307,24 +330,20 @@ impl Binned {
         let mask = validity.execute_mask(array.len(), ctx)?;
         let all_valid = mask.all_true();
 
-        // The packer accepts u64 directly. Only widen narrower inputs or replace nulls.
+        // Signed nonnegative values already have the bit pattern the u64 packer needs.
+        // Check the entire input because the scheme selector only saw a sample.
+        let unsigned;
         let widened;
-        let values = if ptype == PType::U64 && all_valid {
+        let values = if all_valid && ptype == PType::U64 {
             array.as_slice::<u64>()
+        } else if all_valid && ptype == PType::I64 {
+            let signed = array.to_buffer::<i64>();
+            nonnegative(signed.iter().copied().min().unwrap_or_default())?;
+            unsigned = Buffer::<u64>::from_byte_buffer(signed.into_byte_buffer());
+            unsigned.as_slice()
         } else {
             widened = vortex_array::match_each_integer_ptype!(ptype, |I| {
-                array
-                    .as_slice::<I>()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &x)| {
-                        if all_valid || mask.value(i) {
-                            nonnegative(x)
-                        } else {
-                            Ok(0)
-                        }
-                    })
-                    .collect::<VortexResult<Vec<_>>>()?
+                widen_pow2(array.as_slice::<I>(), &mask)?
             });
             &widened
         };

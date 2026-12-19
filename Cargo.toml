@@ -200,6 +200,7 @@ itertools = "0.14.0"
 jiff = "1.0.0"
 jni = { version = "0.22.0" }
 lasso = { version = "0.7", features = ["multi-threaded", "inline-more"] }
+libc = "0.2"
 libfuzzer-sys = "0.4"
 libloading = "0.8"
 liblzma = "0.4"

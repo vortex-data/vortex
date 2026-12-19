@@ -40,6 +40,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::array(&"vortex.patched.bool"),
         EditionMember::array(&"vortex.patched.float"),
         EditionMember::array(&"vortex.patched.integer"),
+        EditionMember::array(&"vortex.piecewise-sequence"),
         EditionMember::array(&"vortex.pivco"),
         EditionMember::dtype(&"vortex.duration"),
         EditionMember::dtype(&"vortex.enum"),

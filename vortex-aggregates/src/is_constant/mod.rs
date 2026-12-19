@@ -13,8 +13,6 @@ mod struct_;
 mod supported;
 mod varbin;
 
-use std::mem;
-
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::Columnar;
@@ -26,7 +24,9 @@ use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
@@ -94,7 +94,7 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
 ///
 /// An array is constant IFF at least one of the following conditions apply:
 /// 1. It has at least one element (**Note** - an empty array isn't constant).
-/// 2. It's encoded as a [`ConstantArray`](vortex_array::arrays::ConstantArray) or [`NullArray`](vortex_array::arrays::NullArray)
+/// 2. It's encoded as a [`ConstantArray`] or [`NullArray`](vortex_array::arrays::NullArray)
 /// 3. Has an exact statistic attached to it, saying its constant.
 /// 4. Is all invalid.
 /// 5. Is all valid AND has minimum and maximum statistics that are equal.
@@ -178,47 +178,91 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
 pub struct IsConstant;
 
 impl IsConstant {
-    /// Build a partial scalar from a kernel's `is_constant` result.
-    ///
-    /// Kernels that compute `is_constant` by delegating to child arrays can call this
-    /// to package the boolean result into the partial struct format expected by the
-    /// accumulator, avoiding duplicated boilerplate.
+    /// Build a native partial from the batch and its `is_constant` result.
     pub fn make_partial(
         batch: &ArrayRef,
         is_constant: bool,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar> {
-        let partial_dtype = make_is_constant_partial_dtype(batch.dtype());
+    ) -> VortexResult<IsConstantPartial> {
         if batch.is_empty() {
-            return Ok(Scalar::null(partial_dtype));
+            return Ok(IsConstantPartial::empty());
         }
 
-        if is_constant {
-            let first_value = batch.execute_scalar(0, ctx)?.into_nullable();
-            Ok(Scalar::struct_(
-                partial_dtype,
-                vec![Scalar::bool(true, Nullability::NonNullable), first_value],
-            ))
-        } else {
-            Ok(Scalar::struct_(
-                partial_dtype,
-                vec![
-                    Scalar::bool(false, Nullability::NonNullable),
-                    Scalar::null(batch.dtype().as_nullable()),
-                ],
-            ))
+        if !is_constant {
+            return Ok(IsConstantPartial::non_constant());
         }
+        if let Some(value) = batch.as_constant() {
+            return Ok(IsConstantPartial::from_scalar(value.clone()));
+        }
+        if !batch.dtype().is_nested() {
+            return Ok(IsConstantPartial::from_scalar(
+                batch.execute_scalar(0, ctx)?,
+            ));
+        }
+
+        // A nested scalar would require reading every child just to retain the first row.
+        Ok(IsConstantPartial {
+            is_constant: true,
+            first_value: Some(Representative::Row {
+                array: batch.slice(0..1)?,
+                ctx: Box::new(ctx.clone()),
+            }),
+        })
     }
 }
 
 /// Partial accumulator state for is_constant.
 pub struct IsConstantPartial {
     is_constant: bool,
-    /// None = empty (no values seen), Some(null) = all nulls, Some(v) = first value seen.
-    first_value: Option<Scalar>,
+    /// While constant, `None` means empty and `Some(null)` means all nulls.
+    /// A non-constant batch need not retain a representative value.
+    first_value: Option<Representative>,
+}
+
+enum Representative {
+    Scalar(Scalar),
+    Row {
+        array: ArrayRef,
+        // Keep the kernel snapshot for merge_partials and to_scalar, which have no context.
+        ctx: Box<ExecutionCtx>,
+    },
+}
+
+impl Representative {
+    fn matches(&mut self, mut other: Self) -> VortexResult<bool> {
+        let (lhs, ctx, rhs) = match (self, &mut other) {
+            (Self::Scalar(a), Self::Scalar(b)) => return Ok(a == b),
+            (Self::Row { array, ctx }, rhs) | (rhs, Self::Row { array, ctx }) => (array, ctx, rhs),
+        };
+        let rhs = match rhs {
+            Self::Scalar(value) => ConstantArray::new(value.clone(), 1).into_array(),
+            Self::Row { array, .. } => array.clone(),
+        };
+        // A nullable accumulator also accepts non-nullable batches.
+        if lhs.dtype() != rhs.dtype() {
+            let dtype = lhs.dtype().as_nullable();
+            return all_non_distinct(&lhs.cast(dtype.clone())?, &rhs.cast(dtype)?, ctx);
+        }
+        all_non_distinct(lhs, &rhs, ctx)
+    }
+
+    fn to_scalar(&self) -> VortexResult<Scalar> {
+        match self {
+            Self::Scalar(value) => Ok(value.clone()),
+            Self::Row { array, ctx } => array.execute_scalar(0, &mut ctx.as_ref().clone()),
+        }
+    }
 }
 
 impl IsConstantPartial {
+    /// A constant batch whose value is already available as a scalar.
+    pub fn from_scalar(value: Scalar) -> Self {
+        Self {
+            is_constant: true,
+            first_value: Some(Representative::Scalar(value.into_nullable())),
+        }
+    }
+
     /// The state of a group with no accumulated values.
     fn empty() -> Self {
         Self {
@@ -227,20 +271,25 @@ impl IsConstantPartial {
         }
     }
 
-    fn check_value(&mut self, value: Scalar) {
+    pub(crate) fn non_constant() -> Self {
+        Self {
+            is_constant: false,
+            first_value: None,
+        }
+    }
+
+    fn merge(&mut self, other: Self) -> VortexResult<()> {
         if !self.is_constant {
-            return;
+            return Ok(());
         }
-        match &self.first_value {
-            None => {
-                self.first_value = Some(value);
-            }
-            Some(first) => {
-                if *first != value {
-                    self.is_constant = false;
-                }
-            }
+        if !other.is_constant || self.first_value.is_none() {
+            *self = other;
+        } else if let (Some(first), Some(value)) = (&mut self.first_value, other.first_value)
+            && !first.matches(value)?
+        {
+            *self = Self::non_constant();
         }
+        Ok(())
     }
 }
 
@@ -318,10 +367,13 @@ impl AggregateFnVTable for IsConstant {
             .map(|s| s.as_bool().value().unwrap_or(false))
             .unwrap_or(false);
 
-        Ok(IsConstantPartial {
-            is_constant,
-            first_value: scalar.as_struct().field_by_idx(1),
-        })
+        if !is_constant {
+            return Ok(IsConstantPartial::non_constant());
+        }
+        let Some(value) = scalar.as_struct().field_by_idx(1) else {
+            vortex_bail!("Missing value in IsConstant partial")
+        };
+        Ok(IsConstantPartial::from_scalar(value))
     }
 
     fn merge_partials(
@@ -330,11 +382,7 @@ impl AggregateFnVTable for IsConstant {
         mut acc: Self::Partial,
         partial: Self::Partial,
     ) -> VortexResult<Self::Partial> {
-        if !partial.is_constant {
-            acc.is_constant = false;
-        } else if let Some(value) = partial.first_value {
-            acc.check_value(value);
-        }
+        acc.merge(partial)?;
         Ok(acc)
     }
 
@@ -348,7 +396,7 @@ impl AggregateFnVTable for IsConstant {
         // Only a constant partial that saw no values is the empty (null) state: a non-constant
         // verdict stands regardless of whether a value was observed.
         let first_value = match &partial.first_value {
-            Some(first_value) => first_value.clone().cast(&element_dtype)?,
+            Some(first_value) => first_value.to_scalar()?.cast(&element_dtype)?,
             None if partial.is_constant => return Ok(Scalar::null(dtype)),
             None => Scalar::null(element_dtype),
         };
@@ -372,7 +420,7 @@ impl AggregateFnVTable for IsConstant {
 
     fn try_accumulate(
         &self,
-        args: AggregateArgs<'_, Self::Options>,
+        _args: AggregateArgs<'_, Self::Options>,
         state: &mut Self::Partial,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
@@ -384,61 +432,33 @@ impl AggregateFnVTable for IsConstant {
         let Some(is_constant) = batch_is_constant(batch, ctx)? else {
             return Ok(false);
         };
-        let partial = IsConstant::make_partial(batch, is_constant, ctx)?;
-        let partial = self.partial_from_scalar(args, &partial)?;
-        *state = self.merge_partials(
-            args,
-            mem::replace(state, IsConstantPartial::empty()),
-            partial,
-        )?;
+        state.merge(IsConstant::make_partial(batch, is_constant, ctx)?)?;
         Ok(true)
     }
 
     fn accumulate(
         &self,
-        args: AggregateArgs<'_, Self::Options>,
+        _args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &Columnar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if !partial.is_constant {
+        if !partial.is_constant || batch.is_empty() {
             return Ok(());
         }
 
         match batch {
             Columnar::Constant(c) => {
-                if c.is_empty() {
-                    return Ok(());
-                }
-
-                partial.check_value(c.scalar().clone().into_nullable());
-                Ok(())
+                partial.merge(IsConstantPartial::from_scalar(c.scalar().clone()))
             }
             Columnar::Canonical(c) => {
-                if c.is_empty() {
-                    return Ok(());
-                }
-
-                // Convert to ArrayRef for DynArrayData methods.
                 let array_ref = c.clone().into_array();
 
-                let all_invalid = array_ref.all_invalid(ctx)?;
-                if all_invalid {
-                    partial.check_value(Scalar::null(args.dtype.as_nullable()));
-                    return Ok(());
+                if c.len() == 1 || array_ref.all_invalid(ctx)? {
+                    return partial.merge(IsConstant::make_partial(&array_ref, true, ctx)?);
                 }
-
-                let all_valid = array_ref.all_valid(ctx)?;
-                // Mixed nulls → not constant.
-                if !all_valid && !all_invalid {
-                    partial.is_constant = false;
-                    return Ok(());
-                }
-
-                // All valid from here. Check batch-level constancy.
-                if c.len() == 1 {
-                    partial.check_value(array_ref.execute_scalar(0, ctx)?.into_nullable());
-                    return Ok(());
+                if !array_ref.all_valid(ctx)? {
+                    return partial.merge(IsConstantPartial::non_constant());
                 }
 
                 let batch_is_constant = match c {
@@ -461,13 +481,11 @@ impl AggregateFnVTable for IsConstant {
                     }
                 };
 
-                if !batch_is_constant {
-                    partial.is_constant = false;
-                    return Ok(());
-                }
-
-                partial.check_value(array_ref.execute_scalar(0, ctx)?.into_nullable());
-                Ok(())
+                partial.merge(IsConstant::make_partial(
+                    &array_ref,
+                    batch_is_constant,
+                    ctx,
+                )?)
             }
         }
     }
@@ -516,8 +534,10 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::runend::RunEnd;
@@ -903,6 +923,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn nested_partial_round_trip_accepts_non_nullable_batches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let lists = FixedSizeListArray::try_new(
+            buffer![3u32, 4, 3, 4, 3, 5].into_array(),
+            2,
+            Validity::NonNullable,
+            3,
+        )?
+        .into_array();
+        let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, lists.dtype().as_nullable())?;
+        acc.accumulate(&lists.slice(0..2)?, &mut ctx)?;
+        let exported = acc.flush()?;
+        assert_eq!(
+            exported.as_struct().field_by_idx(1),
+            Some(lists.execute_scalar(0, &mut ctx)?.into_nullable())
+        );
+
+        acc.combine_partials(&exported)?;
+        acc.accumulate(&lists.slice(1..2)?, &mut ctx)?;
+        assert_eq!(acc.final_scalar()?, Scalar::from(true));
+        acc.accumulate(&lists.slice(2..3)?, &mut ctx)?;
+        assert_eq!(acc.finish()?, Scalar::from(false));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_null_lists_are_constant_across_chunks() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let lists = FixedSizeListArray::try_new(
+            NullArray::new(200_000).into_array(),
+            100_000,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let chunked =
+            ChunkedArray::try_new(vec![lists.clone(), lists.clone()], lists.dtype().clone())?;
+        assert!(is_constant(&chunked.into_array(), &mut ctx)?);
+        Ok(())
+    }
+
     /// Merging a non-constant partial into a materialized empty one must keep the false verdict
     /// in the partial scalar rather than collapsing it to the empty state.
     #[test]
@@ -934,10 +996,7 @@ mod tests {
         let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         let owned = AggregateDTypes::try_new(&IsConstant, &EmptyOptions, dtype)?;
         let args = owned.args(&EmptyOptions);
-        let partial = IsConstantPartial {
-            is_constant: false,
-            first_value: None,
-        };
+        let partial = IsConstantPartial::non_constant();
 
         let scalar = IsConstant.to_scalar(args, &partial)?;
         assert!(!scalar.is_null());

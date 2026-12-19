@@ -1284,6 +1284,19 @@ vx_expression *vx_expression_is_null(const vx_expression *child);
 vx_expression *vx_expression_get_item(vx_view item, const vx_expression *child);
 
 /**
+ * Create a "child" LIKE "pattern" expression akin to SQL LIKE.
+ * "negated" gives NOT LIKE.
+ * "case_insensitive" gives ILIKE.
+ *
+ * Returns a boolean array indicating which child matches pattern.
+ * Returns NULL if "child" or "pattern" are NULL.
+ */
+vx_expression *vx_expression_like(const vx_expression *child,
+                                  const vx_expression *pattern,
+                                  bool negated,
+                                  bool case_insensitive);
+
+/**
  * Create an expression that checks if a value is contained in a list.
  *
  * Returns a boolean array indicating whether the value appears in each list.

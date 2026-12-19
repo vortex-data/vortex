@@ -108,13 +108,17 @@ pub(super) fn kernel_partial(
     array: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Scalar>> {
-    match SESSION
+    let Some(kernel) = SESSION
         .aggregate_fns()
         .find_aggregate_kernel(Widen.id(), aggregate.id())
-    {
-        Some(kernel) => kernel.aggregate(aggregate, array, ctx),
-        None => Ok(None),
+    else {
+        return Ok(None);
+    };
+    let mut acc = aggregate.accumulator(array.dtype())?;
+    if !kernel.try_accumulate(acc.as_mut(), array, ctx)? {
+        return Ok(None);
     }
+    Ok(Some(acc.partial_scalar()?))
 }
 
 /// Checks encoded aggregates against canonical inputs, including kernel selection and partials.
