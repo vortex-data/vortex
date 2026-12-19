@@ -490,31 +490,53 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     let original_dtype = original.return_dtype(input.dtype())?;
     let optimized = original.bind(input.dtype())?.optimize_recursive()?;
 
+    assert_coalesce_reduced_shape(&optimized, input.dtype(), &original_dtype, &fill_scalar)?;
+
+    let orig_result = input.clone().apply(&original)?;
+    let opt_result = input.apply_bound(&optimized)?;
+    assert_eq!(optimized.dtype(), &original_dtype, "{optimized}");
+    assert_eq!(opt_result.dtype(), &original_dtype, "{optimized}");
+    assert_arrays_eq!(opt_result, orig_result, &mut ctx);
+    Ok(())
+}
+
+fn assert_coalesce_reduced_shape(
+    optimized: &BoundExpression,
+    input_dtype: &DType,
+    original_dtype: &DType,
+    fill_scalar: &Scalar,
+) -> VortexResult<()> {
     // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
-    let bound_root = root().bind(input.dtype())?;
-    let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
-    if fill_scalar.is_null() {
+    let bound_root = root().bind(input_dtype)?;
+    let widened = cast(root(), original_dtype.clone()).bind(input_dtype)?;
+    if original_dtype == &DType::Null {
+        assert_eq!(
+            optimized,
+            &BoundExpression::literal(Scalar::null(DType::Null)),
+            "Null-dtype CASE must fold to a null literal, got {optimized}"
+        );
+    } else if fill_scalar.is_null() {
         assert!(
-            optimized == bound_root || optimized == widened,
+            optimized == &bound_root || optimized == &widened,
             "null fill must collapse to input, got {optimized}"
         );
-    } else if FillNull::supports_dtype(input.dtype())
-        && input.dtype().as_nullable() == original_dtype.as_nullable()
+    } else if FillNull::supports_dtype(input_dtype)
+        && input_dtype.as_nullable() == original_dtype.as_nullable()
     {
-        if input.dtype().is_nullable() {
+        if input_dtype.is_nullable() {
             assert!(
-                is_fill_null(&optimized),
+                is_fill_null(optimized),
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
             assert!(
-                is_fill_null(&optimized) || optimized == bound_root || optimized == widened,
+                is_fill_null(optimized) || optimized == &bound_root || optimized == &widened,
                 "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
-    } else if !input.dtype().is_nullable() {
+    } else if !input_dtype.is_nullable() {
         assert!(
-            optimized == bound_root || optimized == widened,
+            optimized == &bound_root || optimized == &widened,
             "non-nullable COALESCE with constant condition must collapse to root or a cast of root, got {optimized}"
         );
     } else {
@@ -523,12 +545,6 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
             "unsupported or nested-nullability-widening nullable COALESCE must stay CaseWhen, got {optimized}"
         );
     }
-
-    let orig_result = input.clone().apply(&original)?;
-    let opt_result = input.apply_bound(&optimized)?;
-    assert_eq!(optimized.dtype(), &original_dtype, "{optimized}");
-    assert_eq!(opt_result.dtype(), &original_dtype, "{optimized}");
-    assert_arrays_eq!(opt_result, orig_result, &mut ctx);
     Ok(())
 }
 
@@ -581,7 +597,7 @@ fn test_simplify_coalesce_nullable_foreign_extension() -> VortexResult<()> {
     Ok(())
 }
 
-/// Regression tests for nested nullability handling in `CaseWhen::simplify`:
+/// Regression tests for nested nullability handling in `CaseWhen::reduce`:
 /// - `list(i32?)?` + `list(i32)` fill widens the fill scalar and rewrites to `FillNull`.
 /// - `struct{a: i32?, b: i32}?` + `struct{a: i32, b: i32}` fill widens field `a` and rewrites.
 /// - Asymmetric `struct{a: i32?, b: i32}?` + `struct{a: i32, b: i32?}` fill stays `CaseWhen`.
@@ -1169,5 +1185,63 @@ fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
         "cast(CASE WHEN $.p THEN $.x ELSE \"\" END as utf8?)"
     );
 
+    Ok(())
+}
+
+/// Executing an array folds a constant-false branch like the expression optimizer does, so a
+/// comparison against the resulting null skips its fallible operand on both paths.
+#[test]
+fn array_execution_folds_constant_when_before_null_comparison() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_option_iter([Some(1i64), None]).into_array();
+    // 1 is not a multiple of 10^11, so casting it to scale -11 fails.
+    let fallible = || {
+        cast(
+            root(),
+            DType::Decimal(DecimalDType::new(9, -11), Nullability::Nullable),
+        )
+    };
+    assert!(
+        input
+            .clone()
+            .apply(&fallible())?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    let expr = gt(fallible(), case_when_no_else(lit(false), fallible()));
+    let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2);
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+    assert_arrays_eq!(input.apply(&expr)?, expected, &mut ctx);
+    Ok(())
+}
+
+fn null_dict(len: usize) -> VortexResult<ArrayRef> {
+    let codes = ConstantArray::new(0u64, len).into_array();
+    Ok(DictArray::try_new(codes, NullArray::new(1).into_array())?.into_array())
+}
+
+/// A CASE whose result dtype is `DType::Null` is unconditionally null, so a failing WHEN condition
+/// is never executed, whichever encoding the branches use.
+#[rstest]
+#[case::null(NullArray::new(2).into_array())]
+#[case::dict(null_dict(2)?)]
+fn null_dtype_branches_skip_failing_when(#[case] branch: ArrayRef) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let failing_when = BoolArray::from_iter([Some(true), None])
+        .into_array()
+        .cast(DType::Bool(Nullability::NonNullable))?;
+    let cased = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        [failing_when, branch.clone(), branch],
+    )?
+    .into_array();
+
+    assert!(cased.execute_scalar(1, &mut ctx)?.is_null());
+    assert_arrays_eq!(cased, NullArray::new(2), &mut ctx);
     Ok(())
 }

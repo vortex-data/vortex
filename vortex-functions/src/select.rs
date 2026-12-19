@@ -205,31 +205,6 @@ impl ScalarFnVTable for Select {
         selection: &FieldSelection,
         node: &T,
     ) -> VortexResult<Option<T>> {
-        let child = node.child(0);
-        let dtype = child.node_dtype()?;
-        let names = dtype.as_struct_fields().names();
-        if !selection.normalize_to_included_fields(names)?.is_empty() {
-            return Ok(None);
-        }
-
-        let nullability = dtype.nullability();
-        let names = FieldNames::empty();
-        let options = PackOptions { names, nullability };
-        let empty = node.new_node(Pack.bind(options), &[])?;
-        if !nullability.is_nullable() {
-            return Ok(Some(empty));
-        }
-
-        let validity = is_not_null_node(&child)?;
-        let mask = Mask.bind(EmptyOptions);
-        Ok(Some(node.new_node(mask, &[empty, validity])?))
-    }
-
-    fn simplify<T: ReduceNode>(
-        &self,
-        selection: &FieldSelection,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
         let child_struct = node.child(0);
         let struct_dtype = child_struct.node_dtype()?;
         let struct_nullability = struct_dtype.nullability();
@@ -243,8 +218,19 @@ impl ScalarFnVTable for Select {
 
         let included_fields = selection.normalize_to_included_fields(struct_fields.names())?;
         if included_fields.is_empty() {
-            // reduce handles this case
-            return Ok(None);
+            let names = FieldNames::empty();
+            let options = PackOptions {
+                names,
+                nullability: struct_nullability,
+            };
+            let empty = node.new_node(Pack.bind(options), &[])?;
+            if !struct_nullability.is_nullable() {
+                return Ok(Some(empty));
+            }
+
+            let validity = is_not_null_node(&child_struct)?;
+            let mask = Mask.bind(EmptyOptions);
+            return Ok(Some(node.new_node(mask, &[empty, validity])?));
         }
 
         // Selecting below the mask keeps the same fields and row validity. The reader can then

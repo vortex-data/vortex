@@ -45,6 +45,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
+use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -420,6 +421,22 @@ impl ScalarFnVTable for Between {
         args.execute_inputs(vec![value, lower, upper])
     }
 
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        let is_null = |child: &T| -> VortexResult<bool> {
+            Ok(child.node_dtype()? == DType::Null
+                || child.as_constant().is_some_and(Scalar::is_null))
+        };
+        // A null input yields null regardless of bounds, and two null bounds yield null
+        // regardless of input under Kleene AND.
+        let array = node.child(0);
+        let lower = node.child(1);
+        let upper = node.child(2);
+        if is_null(&array)? || (is_null(&lower)? && is_null(&upper)?) {
+            return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
+        }
+        Ok(None)
+    }
+
     fn execute_step(
         &self,
         options: &Self::Options,
@@ -479,6 +496,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::DecimalValue;
+    use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::VecExecutionArgs;
     use vortex_array::test_harness::to_int_indices;
@@ -491,6 +509,7 @@ mod tests {
     use vortex_expr::col;
     use vortex_expr::get_item;
     use vortex_expr::lit;
+    use vortex_expr::numeric;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
     use vortex_temporal::arrays::TemporalArray;
@@ -1055,6 +1074,35 @@ mod tests {
         );
         let proto = expr.serialize_proto()?;
         assert_eq!(Expression::from_proto(&proto, &SESSION)?, expr);
+        Ok(())
+    }
+
+    /// A constant-null input or two constant-null bounds fold `between` to null without evaluating
+    /// fallible sibling operands on either expression optimization or array execution.
+    #[test]
+    fn null_input_and_null_bounds_skip_fallible_operands() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let fallible = || numeric(NumericOperator::Div, root(), lit(0i32));
+        assert!(
+            input
+                .clone()
+                .apply(&fallible())?
+                .execute::<Canonical>(&mut ctx)
+                .is_err()
+        );
+
+        let null_i32 = || lit(Scalar::null_native::<i32>());
+        let expected = ConstantArray::new(Scalar::null(Bool(Nullability::Nullable)), 3);
+
+        for expr in [
+            between(null_i32(), fallible(), fallible(), NON_STRICT),
+            between(fallible(), null_i32(), null_i32(), NON_STRICT),
+        ] {
+            let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+            assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+            assert_arrays_eq!(input.clone().apply(&expr)?, expected, &mut ctx);
+        }
         Ok(())
     }
 }

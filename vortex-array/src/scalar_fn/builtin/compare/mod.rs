@@ -57,7 +57,6 @@ use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
-use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
@@ -242,25 +241,6 @@ impl ScalarFnVTable for Compare {
         let rhs = args.get(1)?;
 
         execute_compare(&lhs, &rhs, options.operator, options.compare_mode, ctx)
-    }
-
-    fn reduce<T: ReduceNode>(
-        &self,
-        _options: &CompareOptions,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
-        let is_constant_null = |node: &T| node.as_constant().is_some_and(|s| s.is_null());
-
-        // Binding already rejected ill-typed comparisons such as `int_col = null_utf8`, so a
-        // comparison against a null constant always evaluates to null. The null operand is
-        // nullable, so the comparison's dtype is already the nullable bool of the result.
-        if is_constant_null(&node.child(0)) || is_constant_null(&node.child(1)) {
-            return Ok(Some(
-                node.new_constant(Scalar::null(DType::Bool(Nullability::Nullable))),
-            ));
-        }
-
-        Ok(None)
     }
 
     fn execute_step(

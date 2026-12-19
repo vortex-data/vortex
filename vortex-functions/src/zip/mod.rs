@@ -239,6 +239,13 @@ impl ScalarFnVTable for Zip {
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
+        // Both branches have the null dtype, so every row is null whatever the mask selects, and
+        // neither the mask nor a branch needs to be evaluated.
+        let dtype = node.node_dtype()?;
+        if dtype == DType::Null {
+            return Ok(Some(node.new_constant(Scalar::null(dtype))));
+        }
+
         let mask = node.child(2);
         let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
@@ -252,7 +259,6 @@ impl ScalarFnVTable for Zip {
             };
             // The selected branch can be less nullable than the zip result, which unions
             // both branches' nullability, so keep the dtype that binding inferred.
-            let dtype = node.node_dtype()?;
             return Ok(Some(if selected.node_dtype()? == dtype {
                 selected
             } else {
@@ -457,7 +463,9 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::RunEnd;
     use vortex_array::arrays::Struct;
@@ -622,6 +630,28 @@ mod tests {
                 .execute::<Canonical>(&mut SESSION.create_execution_ctx())
                 .is_err()
         );
+        Ok(())
+    }
+
+    fn null_dict(len: usize) -> VortexResult<ArrayRef> {
+        let codes = ConstantArray::new(0u64, len).into_array();
+        Ok(DictArray::try_new(codes, NullArray::new(1).into_array())?.into_array())
+    }
+
+    /// Zipping null branches gives nulls whatever the mask selects, so a failing mask is never
+    /// executed, whichever encoding the branches use.
+    #[rstest]
+    #[case::null(NullArray::new(2).into_array())]
+    #[case::dict(null_dict(2)?)]
+    fn test_zip_null_branches_skip_mask(#[case] branch: ArrayRef) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let failing_mask = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let zipped = failing_mask.zip(branch.clone(), branch)?;
+
+        assert!(zipped.execute_scalar(1, &mut ctx)?.is_null());
+        assert_arrays_eq!(zipped, NullArray::new(2), &mut ctx);
         Ok(())
     }
 

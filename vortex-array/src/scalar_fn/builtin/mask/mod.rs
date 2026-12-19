@@ -229,14 +229,18 @@ fn execute_canonical(
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
     use crate::arrays::ConstantArray;
+    use crate::arrays::DictArray;
+    use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
@@ -251,6 +255,30 @@ mod tests {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    fn null_dict(len: usize) -> VortexResult<ArrayRef> {
+        let codes = ConstantArray::new(0u64, len).into_array();
+        Ok(DictArray::try_new(codes, NullArray::new(1).into_array())?.into_array())
+    }
+
+    /// An input of the null dtype is null whatever the mask selects, so a failing mask is never
+    /// executed, whichever encoding the input uses.
+    #[rstest]
+    #[case::null(NullArray::new(2).into_array())]
+    #[case::dict(null_dict(2)?)]
+    fn null_dtype_input_skips_failing_mask(#[case] input: ArrayRef) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let failing_mask = BoolArray::from_iter([Some(true), None])
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let masked = input.mask(failing_mask)?;
+
+        assert!(masked.execute_scalar(1, &mut ctx)?.is_null());
+        assert_arrays_eq!(masked, NullArray::new(2), &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn null_input_skips_fallible_mask() -> VortexResult<()> {

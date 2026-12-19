@@ -9,24 +9,11 @@ use crate::scalar_fn::ExpressionReduceNode;
 impl BoundExpression {
     /// Optimize the root expression node only, iterating to convergence.
     ///
-    /// This applies optimization rules repeatedly until no more changes occur:
-    /// 1. `simplify` - scalar-function simplifications over the node
-    /// 2. `reduce` - abstract reduction rules via `ReduceNode`
+    /// Applies abstract reduction rules via [`ReduceNode`] repeatedly until no more changes occur.
+    ///
+    /// [`ReduceNode`]: crate::scalar_fn::ReduceNode
     pub fn optimize(&self) -> VortexResult<BoundExpression> {
         Ok(self.try_optimize()?.unwrap_or_else(|| self.clone()))
-    }
-
-    /// Apply this node's own simplification rule, if it has one.
-    ///
-    /// Non-scalar nodes carry no rules, so they never simplify.
-    fn simplify_node(&self) -> VortexResult<Option<BoundExpression>> {
-        let Some(scalar_fn) = self.as_scalar() else {
-            return Ok(None);
-        };
-
-        Ok(scalar_fn
-            .simplify_expression(&ExpressionReduceNode::new(self))?
-            .map(ExpressionReduceNode::into_expression))
     }
 
     /// Apply this node's own abstract reduction rule, if it has one.
@@ -56,22 +43,10 @@ impl BoundExpression {
             loop_counter += 1;
 
             let expr = current.as_ref().unwrap_or(self);
-            let mut changed = false;
-
-            if let Some(simplified) = expr.simplify_node()? {
-                current = Some(simplified);
-                changed = true;
-            }
-
-            let expr = current.as_ref().unwrap_or(self);
-            if let Some(reduced) = expr.reduce_node()? {
-                current = Some(reduced);
-                changed = true;
-            }
-
-            if !changed {
+            let Some(reduced) = expr.reduce_node()? else {
                 break;
-            }
+            };
+            current = Some(reduced);
         }
 
         Ok(current)

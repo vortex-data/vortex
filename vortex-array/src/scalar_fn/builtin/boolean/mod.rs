@@ -70,13 +70,6 @@ impl Boolean {
     }
 }
 
-/// Kleene and/or lookup table where both arguments are constant and non-NULL.
-/// is_and, left, right
-const KLEENE_LUT: [[[bool; 2]; 2]; 2] = [
-    [[false, true], [true, true]],   // or
-    [[false, false], [false, true]], // and
-];
-
 impl ScalarFnVTable for Boolean {
     type Options = BooleanOperator;
 
@@ -175,7 +168,7 @@ impl ScalarFnVTable for Boolean {
         kernel::execute_boolean(lhs, rhs, *operator, ctx)
     }
 
-    fn simplify<T: ReduceNode>(
+    fn reduce<T: ReduceNode>(
         &self,
         operator: &BooleanOperator,
         node: &T,
@@ -208,6 +201,8 @@ impl ScalarFnVTable for Boolean {
         let widen = |child: T| -> VortexResult<T> {
             if child.node_dtype()?.is_nullable() == result_nullable {
                 Ok(child)
+            } else if let Some(value) = bool_constant(&child).flatten() {
+                Ok(bool_constant_node(value))
             } else {
                 child.new_node(
                     Cast.bind(DType::Bool(nullability)),
@@ -232,52 +227,6 @@ impl ScalarFnVTable for Boolean {
                 _ => None,
             },
         })
-    }
-
-    fn reduce<T: ReduceNode>(
-        &self,
-        operator: &BooleanOperator,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
-        let left = node.child(0);
-        let right = node.child(1);
-
-        let left_const = left.as_constant();
-        let right_const = right.as_constant();
-
-        // We don't handle Kleene NULL reduction here (.value() returns None
-        // for NULL). This will be reduced in the boolean kernel during
-        // execution. Not handling the case keeps the code much simpler.
-        let left_const = left_const
-            .and_then(|s| s.value().cloned())
-            .map(|v| v.as_bool());
-        let right_const = right_const
-            .and_then(|s| s.value().cloned())
-            .map(|v| v.as_bool());
-        let is_and = *operator == BooleanOperator::And;
-        let nullability = node.node_dtype()?.nullability();
-
-        let (constant, other) = match (left_const, right_const) {
-            (None, None) => return Ok(None),
-            (Some(left_const), Some(right_const)) => {
-                return Ok(Some(left.new_constant(Scalar::bool(
-                    KLEENE_LUT[is_and as usize][left_const as usize][right_const as usize],
-                    nullability,
-                ))));
-            }
-            (Some(constant), None) => (constant, right),
-            (None, Some(constant)) => (constant, left),
-        };
-
-        // `x AND true` and `x OR false` are `x`, but only when `x` already has the result's
-        // nullability: otherwise leave the cast to the boolean kernel.
-        if constant == is_and {
-            return Ok((other.node_dtype()?.nullability() == nullability).then_some(other));
-        }
-        // `x AND false` and `x OR true` are the constant itself.
-        Ok(Some(
-            other.new_constant(Scalar::bool(constant, nullability)),
-        ))
     }
 
     fn execute_step(
