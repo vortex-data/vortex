@@ -42,6 +42,13 @@ fn mask_dict(
     mask: &ArrayRef,
     ctx: Option<&mut ExecutionCtx>,
 ) -> VortexResult<Option<ArrayRef>> {
+    // Masking an all-null input has no effect and leaves the mask unevaluated. Moving the mask
+    // onto the codes would evaluate it, because the codes can be valid where the values are not.
+    if array.codes().validity()?.definitely_all_null()
+        || array.values().validity()?.definitely_all_null()
+    {
+        return Ok(Some(array.array().clone()));
+    }
     let masked_codes = MaskExpr::try_new(array.codes().clone(), mask.clone())?.into_array();
     let masked_codes = if has_fallible_scalar_fn(array.codes()) {
         let Some(ctx) = ctx else {
@@ -56,4 +63,72 @@ fn mask_dict(
     Ok(Some(unsafe {
         DictArray::new_unchecked(masked_codes, array.values().clone()).into_array()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use rstest::rstest;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::ArrayRef;
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::Dict;
+    use crate::arrays::NullArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
+    use crate::scalar::NumericOperator;
+    use crate::scalar::Scalar;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// Returns a mask of two rows whose evaluation fails with a division by zero.
+    fn failing_mask() -> VortexResult<ArrayRef> {
+        let zero = buffer![0u32, 0].into_array();
+        zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
+            zero,
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )
+    }
+
+    /// Taking rows of a masked null array keeps a fallible mask unevaluated, as masking the
+    /// null array itself does.
+    #[test]
+    fn take_of_masked_null_skips_fallible_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let masked = NullArray::new(2).into_array().mask(failing_mask()?)?;
+        let taken = masked.take(buffer![1u64, 0, 1].into_array())?;
+        assert_arrays_eq!(taken, NullArray::new(3), &mut ctx);
+        Ok(())
+    }
+
+    /// Masking a dictionary of null values keeps a fallible mask unevaluated, in batch and
+    /// single-row execution.
+    #[rstest]
+    #[case::null(NullArray::new(2).into_array())]
+    #[case::all_invalid(PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array())]
+    fn mask_of_null_dict_skips_fallible_mask(#[case] values: ArrayRef) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = values.take(buffer![1u64, 0].into_array())?;
+        assert!(input.is::<Dict>());
+        let masked = input.mask(failing_mask()?)?;
+        let expected = ConstantArray::new(Scalar::null(masked.dtype().clone()), 2);
+        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
+        let mut probe = masked.repeated_probe();
+        for row in 0..masked.len() {
+            assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+        }
+        assert_arrays_eq!(masked, expected, &mut ctx);
+        Ok(())
+    }
 }
