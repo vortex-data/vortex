@@ -3,16 +3,19 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::dict::DictArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
 use crate::is_constant::IsConstant;
+use crate::is_constant::IsConstantPartial;
 use crate::is_constant::is_constant;
 
 /// Dict-specific is_constant kernel.
@@ -24,57 +27,67 @@ use crate::is_constant::is_constant;
 pub(crate) struct DictIsConstantKernel;
 
 impl DynAggregateKernel for DictIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
 
         let Some(dict) = batch.as_opt::<Dict>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         if batch.is_empty() {
-            return Ok(Some(IsConstant::make_partial(batch, false, ctx)?));
+            return Ok(true);
         }
 
-        // If codes are constant, only one dictionary value is referenced (or all codes are null) -> constant.
+        // A constant code selects one physical row, even when the logical batch is very large.
         if is_constant(dict.codes(), ctx)? {
-            return Ok(Some(IsConstant::make_partial(batch, true, ctx)?));
-        }
-
-        // Codes are non-constant and non-empty. If any code is null, there is at least one null
-        // code and at least one valid code, so the dict is constant only if every referenced
-        // dictionary value is also null.
-        if !dict.codes().all_valid(ctx)? {
-            let result = if !dict.values().dtype().is_nullable() {
-                false
-            } else if dict.has_all_values_referenced() {
-                dict.values().all_invalid(ctx)?
+            let code = dict.codes().execute_scalar(0, ctx)?;
+            let index = code
+                .as_primitive()
+                .as_opt::<usize>()
+                .ok_or_else(|| vortex_err!("Dictionary code {code} does not fit in usize"))?;
+            if let Some(index) = index {
+                vortex_ensure!(
+                    index < dict.values().len(),
+                    "Dictionary code {index} out of bounds"
+                );
+                acc.accumulate(&dict.values().slice(index..index + 1)?, ctx)?;
             } else {
-                let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
-                let mask = Mask::from(referenced_mask);
-                let filtered_values = dict.values().filter(mask)?;
-                filtered_values.all_invalid(ctx)?
-            };
-            return Ok(Some(IsConstant::make_partial(batch, result, ctx)?));
+                let null = Scalar::null(batch.dtype().clone());
+                acc.fold_partial(IsConstantPartial::from_scalar(null))?;
+            }
+            return Ok(true);
         }
 
-        // All codes are valid; check the values array, filtering to only referenced values if needed.
-        let result = if dict.has_all_values_referenced() {
-            is_constant(dict.values(), ctx)?
+        let has_null_codes = !dict.codes().all_valid(ctx)?;
+        if has_null_codes && !dict.values().dtype().is_nullable() {
+            acc.fold_partial(IsConstantPartial::non_constant())?;
+            return Ok(true);
+        }
+
+        let values = if dict.has_all_values_referenced() {
+            dict.values().clone()
         } else {
             let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
-            let mask = Mask::from(referenced_mask);
-            let filtered_values = dict.values().filter(mask)?;
-            is_constant(&filtered_values, ctx)?
+            dict.values().filter(Mask::from(referenced_mask))?
         };
 
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        // A null code can only match other nulls, so the validity alone decides the result.
+        if !has_null_codes {
+            acc.accumulate(&values, ctx)?;
+        } else if values.all_invalid(ctx)? {
+            let null = Scalar::null(batch.dtype().clone());
+            acc.fold_partial(IsConstantPartial::from_scalar(null))?;
+        } else {
+            acc.fold_partial(IsConstantPartial::non_constant())?;
+        }
+        Ok(true)
     }
 }
 
@@ -88,6 +101,7 @@ mod tests {
     use vortex_array::aggregate_fn::Accumulator;
     use vortex_array::aggregate_fn::DynAccumulator;
     use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DictArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::Nullability;
@@ -103,6 +117,16 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    #[test]
+    fn invalid_constant_code_returns_an_error_before_slicing() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let codes = ConstantArray::new(Scalar::from(u64::MAX), 2).into_array();
+        let dict = DictArray::try_new(codes, buffer![1i32].into_array())?.into_array();
+        let mut acc = Accumulator::try_new(IsConstant, EmptyOptions, dict.dtype().clone())?;
+        assert!(acc.accumulate(&dict, &mut ctx).is_err());
+        Ok(())
+    }
 
     #[rstest]
     #[case::non_null_value_and_null_code(vec![Some(0u32), None], vec![Some(42i32)], false, false)]

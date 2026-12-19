@@ -6,6 +6,7 @@ use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::dtype::Claim;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
@@ -19,39 +20,31 @@ impl BetweenReduce for Constant {
         upper: &ArrayRef,
         options: &BetweenOptions,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Can reduce if everything is constant
-        if let Some(((constant, lower), upper)) = Some(array.scalar())
-            .zip(lower.as_constant())
-            .zip(upper.as_constant())
-        {
-            let BetweenOptions {
-                lower_strict,
-                upper_strict,
-            } = options;
-
-            let lower_result = if lower_strict.is_strict() {
-                lower < constant
-            } else {
-                lower <= constant
-            };
-
-            let upper_result = if upper_strict.is_strict() {
-                constant < upper
-            } else {
-                constant <= upper
-            };
-
-            let result = lower_result && upper_result;
-
-            let scalar = Scalar::bool(
-                result,
-                array.dtype().nullability()
-                    | lower.dtype().nullability()
-                    | upper.dtype().nullability(),
-            );
-            return Ok(Some(ConstantArray::new(scalar, array.len()).into_array()));
+        if !array.dtype().holds(Claim::Ord) {
+            return Ok(None);
         }
 
-        Ok(None)
+        let (Some(lower), Some(upper)) = (lower.as_constant(), upper.as_constant()) else {
+            return Ok(None);
+        };
+
+        // The reduce adaptor handles nulls before scalar ordering can place them below a bound.
+        let value = array.scalar();
+        let above_lower = if options.lower_strict.is_strict() {
+            lower < value
+        } else {
+            lower <= value
+        };
+        let below_upper = if options.upper_strict.is_strict() {
+            value < upper
+        } else {
+            value <= upper
+        };
+
+        let nullability =
+            array.dtype().nullability() | lower.dtype().nullability() | upper.dtype().nullability();
+        let result = Scalar::bool(above_lower && below_upper, nullability);
+
+        Ok(Some(ConstantArray::new(result, array.len()).into_array()))
     }
 }

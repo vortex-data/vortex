@@ -46,17 +46,10 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 type Rule = fn(&[DType]) -> Vec<Call>;
 
 /// A candidate call specifies a scalar function and the target dtype of each argument.
-///
-/// A column and a literal can have the same dtype. In `fill_null(x, fill)`, both arguments have
-/// the same base dtype, but `fill` must be a scalar. Setting [`Self::literal_indices`] to `&[1]`
-/// leaves only `x` available for the current expression.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
-    /// The tree builder **must** generate literals at these zero-based indices into [`Self::args`].
-    /// At other positions, it can reuse an expression or generate a literal.
-    pub(crate) literal_indices: &'static [usize],
 }
 
 impl Call {
@@ -65,10 +58,11 @@ impl Call {
     /// Each step grows the tree by wrapping the current expression. If every matching position
     /// requires a literal, the tree builder must skip this call.
     pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
+        let literal_indices = self.function.signature().literal_indices();
         self.args
             .iter()
             .positions(move |arg| dtype.eq_ignore_nullability(arg))
-            .filter(|index| !self.literal_indices.contains(index))
+            .filter(move |index| !literal_indices.contains(index))
     }
 }
 
@@ -192,7 +186,6 @@ fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
-        literal_indices: &[],
     });
     calls.collect()
 }
@@ -201,7 +194,6 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
-        literal_indices: &[],
     }
 }
 
@@ -392,11 +384,7 @@ mod builtin {
     }
 
     fn fill_null(pool: &[DType]) -> Vec<Call> {
-        let mut calls = over(pool, |_| true, vx::fill_null(hole(), hole()));
-        for call in &mut calls {
-            call.literal_indices = &[1];
-        }
-        calls
+        over(pool, |_| true, vx::fill_null(hole(), hole()))
     }
 
     fn mask(pool: &[DType]) -> Vec<Call> {

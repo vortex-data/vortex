@@ -15,6 +15,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.piecewise-sequence",
     "vortex.pivco",
 ]
 layouts = [
@@ -37,6 +38,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.piecewise-sequence",
     "vortex.pivco",
 ]
 layouts = [

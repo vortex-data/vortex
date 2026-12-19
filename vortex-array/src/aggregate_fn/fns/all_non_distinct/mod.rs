@@ -130,6 +130,12 @@ pub struct AllNonDistinctPartial {
     all_non_distinct: bool,
 }
 
+impl From<bool> for AllNonDistinctPartial {
+    fn from(all_non_distinct: bool) -> Self {
+        Self { all_non_distinct }
+    }
+}
+
 impl AggregateFnVTable for AllNonDistinct {
     type Options = EmptyOptions;
     type Partial = AllNonDistinctPartial;

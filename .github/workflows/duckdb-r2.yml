@@ -41,7 +41,7 @@ jobs:
         id: resolve
         env:
           SANITIZERS: ${{ inputs.sanitizers }}
-        run: sh scripts/duckdb-r2-resolve.sh
+        run: sh .github/scripts/duckdb-r2-resolve.sh
 
   mirror:
     name: "Mirror DuckDB ${{ matrix.archive }} to R2"
@@ -78,7 +78,7 @@ jobs:
           RELEASE: ${{ needs.check.outputs.release }}
           PLATFORM_OS: ${{ matrix.os }}
           SANITIZER: ${{ matrix.sanitizer }}
-        run: sh scripts/duckdb-r2-prepare.sh
+        run: sh .github/scripts/duckdb-r2-prepare.sh
 
       - name: Upload to R2
         env:

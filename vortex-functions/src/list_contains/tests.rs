@@ -20,10 +20,12 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
@@ -40,10 +42,15 @@ use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ArrayReduceNode;
+use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
+use vortex_array::test_harness::ExpectedOutcome;
+use vortex_array::test_harness::assert_execution_paths;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
@@ -56,11 +63,14 @@ use vortex_expr::Expression;
 use vortex_expr::bound;
 use vortex_expr::checked_add;
 use vortex_expr::col;
+use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 use super::InList;
 use super::ListContains;
@@ -74,6 +84,7 @@ use crate::expr::list_contains;
 use crate::expr::list_contains_with_mode;
 use crate::tests::draw_len;
 use crate::tests::draw_nullability;
+use crate::tests::opaque_scalar;
 use crate::tests::slice_with_padding;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -85,6 +96,124 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 const DEFAULT: MembershipOptions = MembershipOptions::list_contains(CompareMode::TOTAL_ORDER);
 const SQL: MembershipOptions = MembershipOptions::in_list(CompareMode::TOTAL_ORDER);
+
+fn singleton_list(element: Scalar) -> Scalar {
+    Scalar::list(
+        element.dtype().clone(),
+        vec![element],
+        Nullability::NonNullable,
+    )
+}
+
+#[rstest]
+#[case::list_contains(DEFAULT, "list_contains")]
+#[case::in_list(SQL, "in_list")]
+fn test_membership_requires_equality_at_binding(
+    #[case] options: MembershipOptions,
+    #[case] function: &str,
+) -> VortexResult<()> {
+    let needle = opaque_scalar(1000i64)?;
+    let expected = format!(
+        "{function} requires the Eq claim, but {} does not hold it",
+        needle.dtype()
+    );
+    let list = ConstantArray::new(singleton_list(needle.clone()), 1).into_array();
+    let needle = ConstantArray::new(needle, 1).into_array();
+
+    let error = options
+        .try_new_array(list, needle)
+        .expect_err("membership requires Eq at binding");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn test_constant_needle_mismatch_precedes_missing_claim() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needle = Scalar::from(1i64);
+    let element = opaque_scalar(1i64)?;
+    let expected = format!(
+        "Element type {} of list does not match search value {}",
+        element.dtype(),
+        needle.dtype()
+    );
+    let list = ConstantArray::new(singleton_list(element), 1).into_array();
+    let needle = ConstantArray::new(needle, 1).into_array();
+    let args = VecExecutionArgs::new(vec![list, needle], 1);
+
+    let error = ListContains
+        .execute(&CompareMode::TOTAL_ORDER, &args, &mut ctx)
+        .expect_err("the needle must match the list element dtype");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn test_list_contains_checks_equality_without_binding() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needle = opaque_scalar(1i64)?;
+    let dtype = needle.dtype();
+    let expected = format!("list_contains requires the Eq claim, but {dtype} does not hold it");
+    let list = singleton_list(needle.clone());
+    let options = CompareMode::TOTAL_ORDER;
+    let constant_list = ConstantArray::new(list.clone(), 1).into_array();
+    let needle_array = ConstantArray::new(needle.clone(), 1).into_array();
+
+    let list_view = constant_list.clone().execute::<ListViewArray>(&mut ctx)?;
+    for input in [constant_list.clone(), list_view.into_array()] {
+        let args = VecExecutionArgs::new(vec![input, needle_array.clone()], 1);
+        let error = ListContains
+            .execute(&options, &args, &mut ctx)
+            .expect_err("list_contains requires Eq at execution");
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+    }
+
+    let operands = StructArray::from_fields(&[("list", constant_list), ("needle", needle_array)])?
+        .into_array();
+    let node = ArrayReduceNode::new(&operands);
+    assert!(ListContains.reduce(&options, &node)?.is_none());
+
+    let prepared = PreparedSetData::try_new(list)?;
+    let error = prepared
+        .elements(&mut ctx)
+        .expect_err("accessing the elements builds the same haystack as a lookup");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    let error = prepared
+        .contains_scalar(&needle, &DEFAULT, &mut ctx)
+        .expect_err("a prepared set requires Eq before materializing its haystack");
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn test_list_contains_accepts_timestamps() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased();
+    let elements = ExtensionArray::new(dtype.clone(), buffer![1000i64, 2000, 3000].into_array());
+    let list = ListArray::try_new(
+        elements.into_array(),
+        buffer![0u32, 2, 3].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let needle = ExtensionArray::new(dtype, buffer![2000i64, 1000].into_array()).into_array();
+
+    assert_execution_paths(
+        &[list, needle],
+        |inputs| {
+            ListContains::try_new(inputs[0].clone(), inputs[1].clone()).map(IntoArray::into_array)
+        },
+        ExpectedOutcome::Array(BoolArray::from_iter([true, false]).into_array()),
+        &mut ctx,
+    );
+
+    Ok(())
+}
 
 fn membership_expr(list: Expression, needle: Expression, options: MembershipOptions) -> Expression {
     if options.sql_null_semantics {
@@ -1324,6 +1453,33 @@ fn test_constant_empty_list_does_not_evaluate_needle() -> VortexResult<()> {
         BoolArray::from_iter([false, false]),
         &mut ctx
     );
+    Ok(())
+}
+
+/// A list of only null elements matches no needle, but still evaluates the needle, as a list of
+/// any element type does.
+#[test]
+fn test_constant_null_element_list_evaluates_needle() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let needles = buffer![i32::MAX, 1].into_array();
+    let overflowing = checked_add(root(), root());
+    let fallible_bool = eq(overflowing.clone(), lit(0i32));
+    let bool_element = DType::Bool(Nullability::Nullable);
+    let bool_set = Scalar::list(
+        Arc::new(bool_element.clone()),
+        vec![Scalar::null(bool_element)],
+        Nullability::NonNullable,
+    );
+
+    for expr in [
+        list_contains(lit(i32_set(vec![None])), overflowing),
+        list_contains(lit(bool_set.clone()), fallible_bool.clone()),
+        in_list(fallible_bool, lit(bool_set)),
+    ] {
+        let result = needles.clone().apply(&expr)?;
+        assert!(result.clone().execute::<Canonical>(&mut ctx).is_err());
+        assert!(result.execute_scalar(0, &mut ctx).is_err());
+    }
     Ok(())
 }
 

@@ -133,6 +133,14 @@ impl ZonedReader {
             .collect()
     }
 
+    fn projection_pruning(&self, expr: &BoundExpression) -> Vec<(u64, PruningFutures)> {
+        // The cached predicate must not keep its own weak key alive.
+        let predicate = self
+            .projection_predicates
+            .get_or_insert_with(expr, || is_not_null(expr.detach_identity()));
+        self.zone_pruning(&predicate)
+    }
+
     fn data_child(&self) -> VortexResult<&LayoutReaderRef> {
         self.lazy_children.get(0)
     }
@@ -288,11 +296,7 @@ impl LayoutReader for ZonedReader {
         {
             return data.projection_evaluation(row_range, expr, mask);
         }
-        // The cached predicate must not keep its own weak key alive.
-        let predicate = self
-            .projection_predicates
-            .get_or_insert_with(expr, || is_not_null(expr.detach_identity()));
-        let pruning = self.zone_pruning(&predicate);
+        let pruning = self.projection_pruning(expr);
         if pruning.is_empty() {
             return data.projection_evaluation(row_range, expr, mask);
         }
@@ -537,7 +541,7 @@ mod test {
     }
 
     #[test]
-    fn projection_evaluates_the_zone_predicate_once_across_splits() -> VortexResult<()> {
+    fn projection_reuses_completed_pruning_result_across_splits() -> VortexResult<()> {
         let (segments, layout) = nullable_layout();
         block_on(|handle| async {
             let session = session_with_handle(handle);
@@ -550,11 +554,16 @@ mod test {
                     .await?;
                 assert_eq!(result.len(), 3);
             }
+
+            // A cache miss would return an unpolled future even with the zone table loaded.
             let reader = reader
                 .as_any()
                 .downcast_ref::<ZonedReader>()
                 .vortex_expect("zoned reader");
-            assert_eq!(reader.pruning[0].evaluations.load(Ordering::Relaxed), 1);
+            let pruning = reader.projection_pruning(&expr);
+            assert_eq!(pruning.len(), 1);
+            let (_, futures) = &pruning[0];
+            assert!(matches!(futures.result.peek(), Some(Ok(_))));
             Ok(())
         })
     }

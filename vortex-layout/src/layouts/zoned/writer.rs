@@ -74,8 +74,8 @@ pub enum ZoneMapAggregates {
     Default,
     /// Exactly these aggregates.
     ///
-    /// They are not filtered by dtype: a write fails for a column whose dtype one of them has no
-    /// state for, rather than leaving it out. An empty list writes no zone map.
+    /// The write fails if the writer cannot compute or store an aggregate for the column's
+    /// dtype. An empty list writes no zone map.
     Explicit(Arc<[AggregateFnRef]>),
 }
 
@@ -958,6 +958,16 @@ mod tests {
     }
 
     #[test]
+    fn default_zone_maps_omit_list_bounds() {
+        let dtype = DType::list(PType::I32, Nullability::Nullable);
+        let ctx = LayoutWriterContext::new(ArrayContext::empty());
+        let defaults = default_aggregates_with_state(&dtype, &ctx);
+
+        assert!(!defaults.contains(&Min.bind(Default::default())));
+        assert!(!defaults.contains(&Max.bind(Default::default())));
+    }
+
+    #[test]
     fn default_aggregates_bound_variable_length_min_max() {
         let aggregate_fns = default_pruning_aggregate_fns(&DType::Utf8(Nullability::NonNullable));
 
@@ -1388,22 +1398,30 @@ mod tests {
         Ok(())
     }
 
-    /// The zone maps name exactly the aggregates to store, so one that the column's dtype has
-    /// no state for fails the write and is not left out.
-    #[test]
-    fn an_aggregate_without_state_for_the_dtype_fails_the_write() {
-        let sum = Sum.bind(NumericalAggregateOpts::default());
-        let with_sum = ZoneMapOptions::new(zone_len(3), [sum]);
+    #[rstest]
+    #[case::string_sum(
+        Sum.bind(NumericalAggregateOpts::default()),
+        VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array(),
+    )]
+    #[case::list_min(Min.bind(NumericalAggregateOpts::default()), {
+        let element = DType::from(PType::I32);
+        let list = Scalar::list(element, vec![1i32.into()], Nullability::Nullable);
+        ConstantArray::new(list, 3).into_array()
+    })]
+    fn unsupported_explicit_aggregate_fails_the_write(
+        #[case] aggregate: AggregateFnRef,
+        #[case] array: ArrayRef,
+    ) {
+        let zone_map = ZoneMapOptions::new(zone_len(3), [aggregate]);
         let strategy = ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            zoned(3).with_default_zone_maps([with_sum]),
+            zoned(3).with_default_zone_maps([zone_map]),
         );
-        let strings = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
 
-        let error = write(strategy, strings)
+        let error = write(strategy, array)
             .err()
-            .vortex_expect("a string column has no sum");
+            .vortex_expect("the requested aggregate has no zone map state for this dtype");
 
         assert!(
             error.to_string().contains("has no zone map state"),

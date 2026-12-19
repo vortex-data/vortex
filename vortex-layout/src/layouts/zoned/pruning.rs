@@ -6,10 +6,6 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use futures::TryFutureExt;
@@ -79,8 +75,6 @@ pub(super) struct PruningState {
     pruning_futures: LazyLock<WeakExprCache<Option<PruningFutures>>>,
     zone_map: SharedFutureSlot<ZoneMap>,
     pruning_predicates: LazyLock<WeakExprCache<PredicateCache>>,
-    #[cfg(test)]
-    pub(super) evaluations: Arc<AtomicUsize>,
 }
 
 impl PruningState {
@@ -121,8 +115,6 @@ impl PruningState {
             session,
             pruning_futures: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
             zone_map: Default::default(),
-            #[cfg(test)]
-            evaluations: Default::default(),
             pruning_predicates: LazyLock::new(|| WeakExprCache::with_shard_amount(8)),
         })
     }
@@ -156,16 +148,12 @@ impl PruningState {
                         let zone_map = self.zone_map();
                         let session = self.session.clone();
 
-                        #[cfg(test)]
-                        let evaluations = Arc::clone(&self.evaluations);
                         Some(PruningFutures {
                             zone_map: zone_map.clone(),
                             result: async move {
                                 let zone_map = zone_map.await?;
                                 let lowered = zone_map.lower_stats(predicate.clone()).and_then(
                                     |lowered_predicate| {
-                                        #[cfg(test)]
-                                        evaluations.fetch_add(1, Ordering::Relaxed);
                                         let mask =
                                             zone_map.prune_lowered(&lowered_predicate, &session)?;
                                         Ok((lowered_predicate, mask))

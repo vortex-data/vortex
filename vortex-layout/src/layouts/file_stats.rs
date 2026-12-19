@@ -45,6 +45,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
+use crate::layouts::zoned::lacks_min_max_kernel;
 use crate::layouts::zoned::writer::default_pruning_aggregate_fns;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
@@ -467,8 +468,9 @@ impl StatsAccumulator {
         for aggregate_fn in stats.iter().filter(|aggregate_fn| allowed(aggregate_fn)) {
             // Reserve the slot even if this field cannot produce a partial. Check support
             // before constructing the accumulator to avoid capturing a backtrace per field.
-            let accumulator = aggregate_fn
-                .return_dtype(&acc_dtype)
+            let accumulator = (!lacks_min_max_kernel(aggregate_fn, &acc_dtype))
+                .then(|| aggregate_fn.return_dtype(&acc_dtype))
+                .flatten()
                 .and_then(|_| aggregate_fn.state_dtype(&acc_dtype))
                 .and_then(|_| aggregate_fn.accumulator(&acc_dtype).ok());
             aggregates.push((aggregate_fn.clone(), accumulator));
@@ -1069,6 +1071,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -1176,6 +1179,22 @@ mod tests {
         assert!(fns.iter().any(|f| f.is::<Min>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMax>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMin>()));
+    }
+
+    #[rstest]
+    #[case::list(DType::list(i32_dtype(), Nullability::Nullable))]
+    #[case::extension({
+        let list = DType::list(i32_dtype(), Nullability::Nullable);
+        DType::Extension(ordered_extension_dtype(list))
+    })]
+    fn file_stats_omit_unsupported_list_bounds(#[case] dtype: DType) {
+        let bounds = [agg(Stat::Min), agg(Stat::Max)];
+        let defaults = StatsAccumulator::new(&dtype, None, &|_| true);
+        let explicit = StatsAccumulator::new(&dtype, Some(&bounds), &|_| true);
+
+        assert!(defaults.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+        assert!(!defaults.aggregates.iter().any(|(f, _)| bounds.contains(f)));
+        assert!(explicit.aggregates.is_empty());
     }
 
     #[test]
