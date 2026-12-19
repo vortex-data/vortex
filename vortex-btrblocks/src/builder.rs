@@ -75,6 +75,8 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                #[cfg(feature = "pco")]
+                excluded.extend([integer::BinnedIntScheme.id(), float::BinnedFloatScheme.id()]);
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -87,6 +89,7 @@ impl CompressionMode {
                     boolean::BoolSparseScheme.id(),
                     boolean::BoolPivcoScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::PiecewiseSequenceScheme.id(),
                     float::FloatRLEScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
@@ -94,6 +97,8 @@ impl CompressionMode {
                     binary::VarBinScheme.id(),
                     // No CUDA decoder for PIVCO wavelet trees yet.
                     integer::PivcoScheme.id(),
+                    integer::BinnedIntScheme.id(),
+                    float::BinnedFloatScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -379,6 +384,7 @@ mod tests {
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
     use vortex_array::arrays::Patched;
+    use vortex_array::arrays::PiecewiseSequence;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
@@ -662,6 +668,41 @@ mod tests {
     }
 
     #[rstest]
+    #[case::preview(false, true)]
+    #[case::unregistered(true, false)]
+    #[case::unstable(true, true)]
+    fn piecewise_sequence_requires_an_enabled_writer(
+        #[case] unstable: bool,
+        #[case] registered: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        if registered {
+            session.arrays().register(PiecewiseSequence);
+        }
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let id = integer::PiecewiseSequenceScheme.id();
+        let has = |preset: &BtrBlocksCompressorBuilder| {
+            preset.allowed_schemes().iter().any(|s| s.id() == id)
+        };
+        assert_eq!(has(&builder), unstable && registered);
+        assert_eq!(has(&builder.clone().with_compact()), unstable && registered);
+        assert!(!has(&builder.only_cuda_compatible()));
+        Ok(())
+    }
+
+    #[rstest]
     #[case::core(false)]
     #[case::preview(true)]
     fn delta_follows_editions_in_all_writer_presets(#[case] preview: bool) -> VortexResult<()> {
@@ -693,16 +734,25 @@ mod tests {
         Ok(())
     }
 
-    /// `vortex.pivco` is a member of the `unstable` edition only, so its scheme is used only
-    /// when that edition is enabled, and never by the CUDA preset,
-    /// which cannot decode them.
+    /// Binned writes a Pivco child, so both plugins must be registered and permitted.
     #[rstest]
-    #[case::stable(false)]
-    #[case::unstable(true)]
-    fn pivco_follows_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    #[case::stable(false, true, true)]
+    #[case::unstable(true, true, true)]
+    #[case::missing_pivco(true, false, true)]
+    #[case::missing_binned(true, true, false)]
+    fn pivco_and_binned_follow_the_unstable_edition(
+        #[case] unstable: bool,
+        #[case] register_pivco: bool,
+        #[case] register_binned: bool,
+    ) -> VortexResult<()> {
         let session = VortexSession::empty();
         vortex_fastlanes::initialize(&session);
-        vortex_pivco::initialize(&session);
+        if register_pivco {
+            vortex_pivco::initialize(&session);
+        }
+        if register_binned {
+            vortex_binned::initialize(&session);
+        }
         for family in EDITION_FAMILIES {
             session.editions().declare_family(family)?;
         }
@@ -716,13 +766,25 @@ mod tests {
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let compact = builder.clone().with_compact();
+        let cuda = builder.clone().only_cuda_compatible();
         let pivco = integer::PivcoScheme.id();
-        let has = |preset: &BtrBlocksCompressorBuilder| {
-            preset.allowed_schemes().iter().any(|s| s.id() == pivco)
-        };
-        assert_eq!(has(&builder), unstable);
-        assert_eq!(has(&builder.clone().with_compact()), unstable);
-        assert!(!has(&builder.only_cuda_compatible()));
+        for id in [
+            pivco,
+            integer::BinnedIntScheme.id(),
+            float::BinnedFloatScheme.id(),
+        ] {
+            let has = |preset: &BtrBlocksCompressorBuilder| {
+                preset.allowed_schemes().iter().any(|s| s.id() == id)
+            };
+            let enabled = unstable && register_pivco && (id == pivco || register_binned);
+            assert_eq!(has(&builder), enabled);
+            assert_eq!(
+                has(&compact),
+                enabled && (id == pivco || !cfg!(feature = "pco"))
+            );
+            assert!(!has(&cuda));
+        }
         Ok(())
     }
 

@@ -44,6 +44,7 @@ use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
 use crate::layouts::struct_::StructLayout;
 use crate::layouts::struct_::normalize::normalize_field;
+use crate::layouts::struct_::null_runs::coalesce_null_structs;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -139,6 +140,7 @@ impl LayoutStrategy for StructStrategy {
         }
 
         // stream<struct_chunk> -> stream<vec<column_chunk>>
+        let stream = coalesce_null_structs(stream, ctx.backpressure(), session);
         let columns_session = session.clone();
         let columns_vec_stream = stream.map(move |chunk| {
             let (sequence_id, chunk, defined) = chunk?.into_parts();

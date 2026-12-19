@@ -17,6 +17,7 @@ use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::builtins::ArrayBuiltins;
+use crate::dtype::Claim;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
@@ -31,6 +32,11 @@ impl FillNullKernel for Dict {
         fill_value: &Scalar,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        // Looking up an existing fill code requires equality. Let the fallback fill opaque values.
+        if !array.dtype().holds(Claim::Eq) {
+            return Ok(None);
+        }
+
         if !array.has_all_values_referenced() && has_fallible_scalar_fn(array.values()) {
             return Ok(None);
         }

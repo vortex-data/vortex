@@ -23,7 +23,7 @@ use crate::workspace::schema_owners;
 /// source-compatible across `flatc` releases, so regeneration insists on this exact version.
 ///
 /// Keep in sync with the default `flatc_version` of `.github/actions/setup-flatc`.
-pub const FLATC_VERSION: &str = "25.12.19";
+pub const FLATC_VERSION: &str = "26.12.11";
 
 /// Module path, relative to the crate root, where generated code looks for the schemas it
 /// includes from other crates. Crates with cross-crate includes define it by hand; see
