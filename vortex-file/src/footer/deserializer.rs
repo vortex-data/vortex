@@ -288,12 +288,18 @@ impl FooterDeserializer {
                     length: metadata.segment.length,
                     alignment: metadata.segment.alignment,
                 };
-                segment
+                let end = segment
                     .offset
                     .checked_add(u64::from(segment.length))
                     .ok_or_else(|| {
                         vortex_err!("Metadata segment {} range overflowed u64", metadata.key)
                     })?;
+                if end > file_size {
+                    vortex_bail!(
+                        "Metadata segment {} ends at {end}, beyond file size {file_size}",
+                        metadata.key
+                    );
+                }
                 let offset = usize::try_from(segment.offset)?;
                 if !segment.alignment.is_offset_aligned(offset) {
                     vortex_bail!(
