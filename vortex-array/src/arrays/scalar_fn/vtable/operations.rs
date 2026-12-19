@@ -91,9 +91,37 @@ pub enum ScalarFnProbeState {
     #[default]
     Unprepared,
     /// The function still uses its original child slots.
-    Direct,
+    Direct {
+        /// Whether a non-columnar operand of a strict function is null in every row.
+        all_null_operand: bool,
+    },
     /// A rewrite can change the slots, so retain the rewritten tree's own probe.
     Rewritten(RepeatedArrayProbe),
+}
+
+/// Whether a null operand can decide this function's result before a fallible sibling runs.
+fn null_operand_decides(array: ArrayView<'_, ScalarFn>) -> bool {
+    array.dtype().is_nullable()
+        && array.child_count() > 1
+        && array.scalar_fn().signature().is_strict()
+        && array.iter_children().any(|c| !AnyColumnar::matches(c))
+}
+
+/// Whether a non-columnar operand is statically null in every row, which decides a strict result
+/// for every row. Batch execution likewise leaves a `Mask` over an all-null input unevaluated.
+fn has_all_null_operand(array: ArrayView<'_, ScalarFn>) -> VortexResult<bool> {
+    if !null_operand_decides(array) {
+        return Ok(false);
+    }
+    for child in array.iter_children() {
+        if child.dtype().is_nullable()
+            && !AnyColumnar::matches(child)
+            && (matches!(child.dtype(), DType::Null) || child.validity()?.definitely_all_null())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
@@ -105,9 +133,9 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        match state.retained() {
+        let all_null_operand = match state.retained() {
             Some(ScalarFnProbeState::Rewritten(probe)) => return probe.execute_scalar(index, ctx),
-            Some(ScalarFnProbeState::Direct) => {}
+            Some(ScalarFnProbeState::Direct { all_null_operand }) => *all_null_operand,
             retained => {
                 let optimized = array.array().optimize_ctx(ctx)?;
                 if !ArrayRef::ptr_eq(&optimized, array.array()) {
@@ -119,18 +147,20 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
                     *retained = ScalarFnProbeState::Rewritten(probe);
                     return result;
                 }
+                let all_null_operand = has_all_null_operand(array)?;
                 if let Some(retained) = retained {
-                    *retained = ScalarFnProbeState::Direct;
+                    *retained = ScalarFnProbeState::Direct { all_null_operand };
                 }
+                all_null_operand
             }
+        };
+        if all_null_operand {
+            return Ok(Scalar::null(array.dtype().clone()));
         }
 
-        // A null columnar operand can decide a strict result before a fallible sibling runs.
-        if array.dtype().is_nullable()
-            && array.child_count() > 1
-            && array.scalar_fn().signature().is_strict()
-            && array.iter_children().any(|c| !AnyColumnar::matches(c))
-        {
+        // A null columnar operand, cheap to read at this row, can decide a strict result before
+        // a fallible sibling runs.
+        if null_operand_decides(array) {
             for (slot, child) in array.iter_children().enumerate() {
                 if child.dtype().is_nullable()
                     && AnyColumnar::matches(child)
