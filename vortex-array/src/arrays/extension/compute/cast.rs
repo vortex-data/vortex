@@ -19,13 +19,12 @@ use crate::scalar_fn::builtin::cast::cast_supported;
 
 impl CastReduce for Extension {
     fn cast(array: ArrayView<'_, Extension>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        if !array.dtype().eq_ignore_nullability(dtype) {
+        let DType::Extension(ext_dtype) = dtype else {
+            return Ok(None);
+        };
+        if !array.ext_dtype().same_ext_type(ext_dtype) {
             return Ok(None);
         }
-
-        let DType::Extension(ext_dtype) = dtype else {
-            unreachable!("Already verified we have an extension dtype");
-        };
 
         let new_storage = array
             .storage_array()
@@ -52,7 +51,7 @@ impl CastKernel for Extension {
         match (source, target) {
             // The same extension type, whose storage casts.
             (DType::Extension(source), DType::Extension(target)) => {
-                source.eq_ignore_nullability(target)
+                source.same_ext_type(target)
                     && cast_supported(supports, source.storage_dtype(), target.storage_dtype())
             }
             _ => false,

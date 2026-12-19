@@ -9,6 +9,7 @@ use std::sync::Arc;
 use vortex::array::ArrayId;
 use vortex::array::ArrayRef;
 use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::dtype::extension::ExtId;
 use vortex::file::WriteStrategyBuilder;
 use vortex::session::VortexSession;
 use vortex_array::ExecutionCtx;
@@ -51,6 +52,14 @@ pub trait Fixture {
     fn required_encodings(&self) -> Vec<ArrayId> {
         vec![]
     }
+
+    /// Extension dtype IDs required to serialize this fixture.
+    ///
+    /// When generating fixtures for a specific edition, fixtures requiring an extension dtype not
+    /// present in that edition are skipped rather than failing generation.
+    fn required_dtypes(&self) -> Vec<ExtId> {
+        vec![]
+    }
 }
 
 /// A deterministic fixture that produces a single array written via flat layout (no compression).
@@ -80,6 +89,11 @@ pub trait FlatLayoutFixture {
     ///
     /// An empty slice (the default) disables the check.
     fn expected_encodings(&self) -> Vec<ArrayId> {
+        vec![]
+    }
+
+    /// Extension dtype IDs required to serialize this fixture.
+    fn required_dtypes(&self) -> Vec<ExtId> {
         vec![]
     }
 }
@@ -157,6 +171,10 @@ impl Fixture for FlatLayoutAdapter {
 
     fn required_encodings(&self) -> Vec<ArrayId> {
         self.0.expected_encodings()
+    }
+
+    fn required_dtypes(&self) -> Vec<ExtId> {
+        self.0.required_dtypes()
     }
 }
 

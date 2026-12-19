@@ -431,7 +431,7 @@ def test_uuid_scalar() -> None:
     scalar = vx.scalar(value)
     assert isinstance(scalar, vx.ExtensionScalar)
     assert "vortex.uuid" in repr(scalar.dtype)
-    assert scalar.storage() == list(value.bytes)
+    assert scalar.storage() == value.bytes
     assert scalar.as_py() == value
 
 

@@ -18,6 +18,7 @@ mod map;
 mod null;
 mod primitive;
 mod struct_nested;
+mod uuid;
 mod varbin;
 mod varbinview;
 
@@ -40,6 +41,7 @@ pub fn fixtures() -> Vec<Box<dyn FlatLayoutFixture>> {
         Box::new(decimal_widths::DecimalCanonicalWidthsFixture),
         Box::new(listview::ListViewFixture),
         Box::new(map::MapFixture),
+        Box::new(uuid::UuidFixture),
     ];
     fixtures.extend(
         decimal_legacy::fixtures()

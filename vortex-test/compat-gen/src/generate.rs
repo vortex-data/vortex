@@ -272,6 +272,13 @@ pub fn write_fixtures(
             .map(|id| id.as_str().to_string())
             .collect()
     });
+    let allowed_dtypes: Option<BTreeSet<String>> = edition.map(|_| {
+        ctx.session()
+            .enabled_component_ids(ComponentKind::DType)
+            .into_iter()
+            .map(|id| id.as_str().to_string())
+            .collect()
+    });
 
     eprintln!("generating {} fixtures...", fixtures.len());
 
@@ -279,18 +286,36 @@ pub fn write_fixtures(
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
     for fixture in &fixtures {
-        if let (Some(edition_name), Some(allowed)) = (edition, &allowed_arrays) {
-            let missing: Vec<String> = fixture
+        if let (Some(edition_name), Some(allowed_arrays), Some(allowed_dtypes)) =
+            (edition, &allowed_arrays, &allowed_dtypes)
+        {
+            let missing_encodings: Vec<String> = fixture
                 .required_encodings()
                 .into_iter()
-                .filter(|id| !encoding_supported_in_edition(ctx.session(), allowed, id))
+                .filter(|id| !encoding_supported_in_edition(ctx.session(), allowed_arrays, id))
                 .map(|id| id.to_string())
                 .collect();
-            if !missing.is_empty() {
+            if !missing_encodings.is_empty() {
                 let name = fixture.name().to_string();
                 let reason = format!(
                     "required encoding(s) not in {edition_name}: {}",
-                    missing.join(", ")
+                    missing_encodings.join(", ")
+                );
+                eprintln!("  skip {name} ({reason})");
+                skipped.push(SkippedFixture { name, reason });
+                continue;
+            }
+            let missing_dtypes: Vec<String> = fixture
+                .required_dtypes()
+                .into_iter()
+                .filter(|id| !allowed_dtypes.contains(id.as_ref()))
+                .map(|id| id.to_string())
+                .collect();
+            if !missing_dtypes.is_empty() {
+                let name = fixture.name().to_string();
+                let reason = format!(
+                    "required dtype(s) not in {edition_name}: {}",
+                    missing_dtypes.join(", ")
                 );
                 eprintln!("  skip {name} ({reason})");
                 skipped.push(SkippedFixture { name, reason });

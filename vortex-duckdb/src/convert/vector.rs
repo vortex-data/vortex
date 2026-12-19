@@ -7,6 +7,7 @@ use vortex::array::IntoArray;
 use vortex::array::arrays::BoolArray;
 use vortex::array::arrays::DecimalArray;
 use vortex::array::arrays::ExtensionArray;
+use vortex::array::arrays::FixedSizeBinaryArray;
 use vortex::array::arrays::FixedSizeListArray;
 use vortex::array::arrays::ListViewArray;
 use vortex::array::arrays::PrimitiveArray;
@@ -376,14 +377,17 @@ pub fn flat_vector_to_vortex(vector: &VectorRef, len: usize) -> VortexResult<Arr
             Ok(array.into_array())
         }
         DUCKDB_TYPE::DUCKDB_TYPE_UUID => {
-            let mut bytes = BufferMut::<u8>::with_capacity(len * 16);
+            let mut bytes = BufferMut::<u8>::with_capacity_aligned(
+                len * 16,
+                FixedSizeBinaryArray::required_alignment(16),
+            );
             for v in vector_i128_values(vector, len) {
                 let be = (v as u128) ^ (1u128 << 127);
                 bytes.extend_from_slice(&be.to_be_bytes());
             }
 
-            let storage = FixedSizeListArray::try_new(
-                PrimitiveArray::new(bytes.freeze(), Validity::NonNullable).into_array(),
+            let storage = FixedSizeBinaryArray::try_new(
+                bytes.freeze(),
                 16,
                 vector.validity_ref(len).to_validity(),
                 len,

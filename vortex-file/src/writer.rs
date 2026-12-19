@@ -33,10 +33,14 @@ use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::Map;
 use vortex_array::arrays::Union;
 use vortex_array::arrays::Variant;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::StructFields;
+use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorExt;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -44,6 +48,7 @@ use vortex_array::stream::ArrayStreamExt;
 use vortex_array::stream::SendableArrayStream;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteBufferMut;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexError;
@@ -75,6 +80,7 @@ use vortex_session::registry::ReadContext;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::DeserializeStep;
 use crate::Footer;
 use crate::MAGIC_BYTES;
 use crate::WriteStrategyBuilder;
@@ -281,7 +287,14 @@ impl VortexWriteOptions {
         if self.disable_editions {
             return Ok(());
         }
-        validate_dtype_editions(&self.session, dtype)
+        let allowed_arrays = edition_filter(&self.session, ComponentKind::Array);
+        if let Some(wire_dtype) =
+            downgrade_dtype_for_editions(&self.session, dtype, &allowed_arrays)?
+        {
+            validate_dtype_editions(&self.session, &wire_dtype)
+        } else {
+            validate_dtype_editions(&self.session, dtype)
+        }
     }
 
     /// Returns a handle that adds metadata segments while the write runs.
@@ -386,10 +399,31 @@ impl VortexWriteOptions {
                     .build()
             }
         };
-        let dtype = stream.dtype().clone();
-        if enforce_editions {
-            validate_dtype_editions(&self.session, &dtype)?;
-        }
+        let original_dtype = stream.dtype().clone();
+        let (dtype, stream, downgraded) = if enforce_editions {
+            let allowed_arrays = edition_filter(&self.session, ComponentKind::Array);
+            if let Some(wire_dtype) =
+                downgrade_dtype_for_editions(&self.session, &original_dtype, &allowed_arrays)?
+            {
+                validate_dtype_editions(&self.session, &wire_dtype)?;
+                let downgrade_session = self.session.clone();
+                let downgrade_dtype = wire_dtype.clone();
+                let downgraded_stream = ArrayStreamAdapter::new(
+                    wire_dtype.clone(),
+                    stream.map(move |chunk| {
+                        chunk?
+                            .cast(downgrade_dtype.clone())?
+                            .optimize_ctx(&downgrade_session)
+                    }),
+                );
+                (wire_dtype, ArrayStreamExt::boxed(downgraded_stream), true)
+            } else {
+                validate_dtype_editions(&self.session, &original_dtype)?;
+                (original_dtype.clone(), stream, false)
+            }
+        } else {
+            (original_dtype.clone(), stream, false)
+        };
 
         let (mut ptr, eof) = SequenceId::root().split();
 
@@ -491,7 +525,7 @@ impl VortexWriteOptions {
                 &dtype,
             ))
         };
-        let mut footer = Footer::new(
+        let footer = Footer::new(
             Arc::clone(&layout),
             segment_specs,
             statistics,
@@ -499,17 +533,42 @@ impl VortexWriteOptions {
         );
 
         // Emit the footer buffers and EOF.
+        let footer_offset = write.position();
         let (footer_buffers, metadata, approx_byte_size) = footer
             .clone()
             .into_serializer(&self.session)
             .with_layout_context(new_layout_context(&self.session, enforce_editions))
             .with_metadata_segments(metadata)
-            .with_offset(write.position())
+            .with_offset(footer_offset)
             .with_exclude_dtype(self.exclude_dtype)
             .serialize_with_metadata()?;
-        footer = footer
-            .with_metadata_segments(metadata)
-            .with_approx_byte_size(approx_byte_size);
+
+        let footer = if downgraded {
+            // Re-parse the serialized footer through the session so `WriteSummary::footer()`
+            // reflects the canonical in-memory dtypes (upgraded via `ExtPlugin`) rather than the
+            // downgraded wire dtypes.
+            let footer_len: usize = footer_buffers.iter().map(ByteBuffer::len).sum();
+            let mut footer_bytes = ByteBufferMut::with_capacity(footer_len);
+            for buffer in &footer_buffers {
+                footer_bytes.extend_from_slice(buffer);
+            }
+            let mut deserializer =
+                Footer::deserializer(footer_bytes.freeze(), self.session.clone())
+                    .with_size(footer_offset + footer_len as u64);
+            if self.exclude_dtype {
+                deserializer = deserializer.with_dtype(original_dtype);
+            }
+            let DeserializeStep::Done(upgraded_footer) = deserializer.deserialize()? else {
+                vortex_bail!("Expected complete serialized footer buffer");
+            };
+            upgraded_footer
+                .with_metadata_segments(metadata)
+                .with_approx_byte_size(approx_byte_size)
+        } else {
+            footer
+                .with_metadata_segments(metadata)
+                .with_approx_byte_size(approx_byte_size)
+        };
 
         for buffer in footer_buffers {
             write.write_all(buffer).await?;
@@ -688,6 +747,84 @@ fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResu
     }
 
     validate(dtype, &allowed_dtypes, &allowed_arrays)
+}
+
+/// Recursively downgrades any extension dtypes in `dtype` whose registered [`ExtPlugin`] requests
+/// a legacy wire representation because `allowed_arrays` forbids their current storage encoding.
+fn downgrade_dtype_for_editions(
+    session: &VortexSession,
+    dtype: &DType,
+    allowed_arrays: &HashSet<ArrayId>,
+) -> VortexResult<Option<DType>> {
+    match dtype {
+        DType::Extension(ext) => {
+            if let Some(plugin) = session.dtypes().registry().get(&ext.id()) {
+                if let Some(downgraded) =
+                    plugin.downgrade_dtype(ext, &|id| allowed_arrays.contains(id))?
+                {
+                    return Ok(Some(DType::Extension(downgraded)));
+                }
+                if let Some(downgraded_storage) =
+                    downgrade_dtype_for_editions(session, ext.storage_dtype(), allowed_arrays)?
+                {
+                    let metadata = ext.serialize_metadata()?;
+                    let downgraded = plugin.deserialize(&metadata, downgraded_storage)?;
+                    return Ok(Some(DType::Extension(downgraded)));
+                }
+            }
+            Ok(None)
+        }
+        DType::List(elem, nullability) => {
+            Ok(downgrade_dtype_for_editions(session, elem, allowed_arrays)?
+                .map(|d| DType::List(Arc::new(d), *nullability)))
+        }
+        DType::FixedSizeList(elem, size, nullability) => {
+            Ok(downgrade_dtype_for_editions(session, elem, allowed_arrays)?
+                .map(|d| DType::FixedSizeList(Arc::new(d), *size, *nullability)))
+        }
+        DType::Map(map, nullability) => {
+            let key = downgrade_dtype_for_editions(session, &map.key_dtype(), allowed_arrays)?;
+            let value = downgrade_dtype_for_editions(session, &map.value_dtype(), allowed_arrays)?;
+            if key.is_none() && value.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(DType::map(
+                key.unwrap_or_else(|| map.key_dtype()),
+                value.unwrap_or_else(|| map.value_dtype()),
+                map.keys_sorted(),
+                *nullability,
+            )?))
+        }
+        DType::Struct(fields, nullability) => {
+            let mut changed = false;
+            let mut new_fields = Vec::with_capacity(fields.nfields());
+            for field in fields.fields() {
+                if let Some(downgraded) =
+                    downgrade_dtype_for_editions(session, &field, allowed_arrays)?
+                {
+                    changed = true;
+                    new_fields.push(downgraded);
+                } else {
+                    new_fields.push(field);
+                }
+            }
+            Ok(changed.then(|| {
+                DType::Struct(
+                    StructFields::new(fields.names().clone(), new_fields),
+                    *nullability,
+                )
+            }))
+        }
+        DType::Null
+        | DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..)
+        | DType::Union(..)
+        | DType::Variant(_) => Ok(None),
+    }
 }
 
 /// The context every layout in the file is interned through.
