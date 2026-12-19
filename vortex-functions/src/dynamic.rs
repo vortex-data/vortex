@@ -20,6 +20,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -146,6 +147,19 @@ impl ScalarFnVTable for DynamicComparison {
         Compare
             .bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode))
             .execute(&operands, ctx)
+    }
+
+    /// Until the dynamic value arrives the result is the default, so the input is not read.
+    fn probe_scalar(
+        &self,
+        dynamic: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if dynamic.rhs.scalar().is_none() {
+            return Ok(Scalar::bool(dynamic.default, args.dtype().nullability()));
+        }
+        let lhs = args.get(0)?;
+        args.execute_inputs(vec![lhs])
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -386,6 +400,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -530,6 +545,21 @@ mod tests {
             BoolArray::from_iter([false, false, false]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_without_value_skips_input() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let overflowing = buffer![i64::MAX, i64::MIN]
+            .into_array()
+            .cast(i32_dtype.clone())?;
+        let expr = dynamic(CompareOperator::Lt, || None, i32_dtype, true, root());
+        let result = overflowing.apply(&expr)?;
+
+        assert_arrays_eq!(result, BoolArray::from_iter([true, true]), &mut ctx);
+        assert_eq!(result.execute_scalar(1, &mut ctx)?, Scalar::from(true));
         Ok(())
     }
 
