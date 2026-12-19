@@ -38,15 +38,53 @@ pub(super) struct Decoder {
     tz: u8,
     offsets: ByteBuffer,
     bits: ByteBuffer,
+    /// Byte position of `bits[0]` within the `raw_bits` child.
+    base: usize,
 }
 
 impl Decoder {
-    /// Read the lane offsets and bring the `raw_bits` child to host bytes.
+    /// Read the lane offsets and bring the whole `raw_bits` child to host bytes.
     pub(super) fn new(array: ArrayView<'_, Binned>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        Self::with_bits(array, array.raw_bits().clone(), 0, ctx)
+    }
+
+    /// Bring only the bytes of block `index` (and their padding) to the host, so a single read
+    /// does not decode a compressed `raw_bits` child in full.
+    pub(super) fn for_block(
+        array: ArrayView<'_, Binned>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
         let data = array.data();
-        let bits = array
-            .raw_bits()
-            .clone()
+        if data.max_ebits() == 0 {
+            return Self::new(array, ctx);
+        }
+        let offsets = data.raw_lane_offsets().try_to_host_sync()?;
+        let entry = |i: usize| -> VortexResult<usize> {
+            let bytes = offsets
+                .get(i * 4..i * 4 + 4)
+                .ok_or_else(|| vortex_err!("Missing lane offset for block {index}"))?;
+            Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+        };
+        let (start, end) = (entry(index * 4)?, entry(index * 4 + 4)?);
+        let len = array.raw_bits().len();
+        vortex_ensure!(
+            start <= end && end <= len,
+            "Invalid Binned residual range {start}..{end} for {len} bytes"
+        );
+        // Keep the slack after the block. Block checks reject a window that lacks it.
+        let bits = array.raw_bits().slice(start..(end + 16).min(len))?;
+        Self::with_bits(array, bits, start, ctx)
+    }
+
+    fn with_bits(
+        array: ArrayView<'_, Binned>,
+        bits: ArrayRef,
+        base: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let data = array.data();
+        let bits = bits
             .execute::<PrimitiveArray>(ctx)?
             .buffer_handle()
             .try_to_host_sync()?;
@@ -58,6 +96,7 @@ impl Decoder {
             tz: data.tz(),
             offsets: data.raw_lane_offsets().try_to_host_sync()?,
             bits,
+            base,
         })
     }
 
@@ -69,13 +108,24 @@ impl Decoder {
         let offsets = if self.max_ebits == 0 {
             [0; 4]
         } else {
-            let offsets = read_lane_offsets(self.offsets.as_slice(), index);
+            let rebase = |offset: usize| {
+                offset
+                    .checked_sub(self.base)
+                    .ok_or_else(|| vortex_err!("Lane offset precedes the decoded residuals"))
+            };
+            let raw = read_lane_offsets(self.offsets.as_slice(), index);
+            let offsets = [
+                rebase(raw[0])?,
+                rebase(raw[1])?,
+                rebase(raw[2])?,
+                rebase(raw[3])?,
+            ];
             let end = (index + 1) * 16;
-            let last = u32::from_le_bytes(
+            let last = rebase(u32::from_le_bytes(
                 *self.offsets[end..]
                     .first_chunk()
                     .ok_or_else(|| vortex_err!("Missing lane end"))?,
-            ) as usize;
+            ) as usize)?;
             vortex_ensure!(
                 last <= self.bits.len().saturating_sub(16),
                 "Missing residual padding"

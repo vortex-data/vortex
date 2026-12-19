@@ -349,6 +349,14 @@ fn compressed_raw_bits_decode_and_round_trip() -> VortexResult<()> {
             input.clone().into_array(),
             &mut ctx
         );
+        // Single reads decode only their block of the compressed remainders.
+        let whole = array.clone().into_array();
+        for i in [0, 1, 2047, 2048, 6000, 12002] {
+            assert_eq!(
+                whole.execute_scalar(i, &mut ctx)?,
+                input.as_array().execute_scalar(i, &mut ctx)?
+            );
+        }
         assert_arrays_eq!(
             wire_round_trip(array.as_array(), &session)?,
             input.clone().into_array(),
@@ -359,6 +367,13 @@ fn compressed_raw_bits_decode_and_round_trip() -> VortexResult<()> {
             let slice = Binned::slice(array.as_view(), range.clone())?
                 .vortex_expect("Binned slices directly")
                 .optimize_ctx(&session)?;
+            let last = slice.len() - 1;
+            assert_eq!(
+                slice.execute_scalar(last, &mut ctx)?,
+                input
+                    .as_array()
+                    .execute_scalar(range.start + last, &mut ctx)?
+            );
             assert_arrays_eq!(
                 wire_round_trip(&slice, &session)?,
                 input.as_array().slice(range)?,
