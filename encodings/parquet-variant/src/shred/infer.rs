@@ -18,6 +18,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -38,8 +39,9 @@ const MAX_TRACKED_NODES: usize = 16_384;
 
 /// Shreds the object fields that a sample of the values has in common.
 ///
-/// A bounded sample across the input selects fields with string values among non-null observations.
-/// Explicit overrides take priority over inference, including on later samples.
+/// A bounded sample across the input selects fields with a consistent scalar type among non-null values.
+/// Signed integers and floats retain their exact widths. Explicit overrides take priority
+/// over inference, including on later samples.
 ///
 /// Every [`with_resample_interval`](Self::with_resample_interval) eligible rows, the writer
 /// re-samples to adapt to schema drift. Small batches share the same decision.
@@ -78,14 +80,14 @@ impl InferredShredding {
     /// absent from the sample or excluded from inference.
     ///
     /// Pass the same [`DType`] as for [`vortex_functions::variant_shred::FixedShredding`].
-    /// For example, pin the event kind and leave the record payload in residual storage.
+    /// For example, pin the timestamp and leave the record payload in residual storage.
     ///
     /// ```
-    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_array::dtype::{DType, Nullability::Nullable, PType};
     /// use vortex_functions::variant_get::VariantPath;
     /// use vortex_parquet_variant::InferredShredding;
     ///
-    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let schema = DType::struct_([("time_us", DType::Primitive(PType::I64, Nullable))], Nullable);
     /// let policy = InferredShredding::default()
     ///     .with_overrides(schema)
     ///     .with_excluded_paths([VariantPath::new(["commit".into(), "record".into()])]);
@@ -439,6 +441,17 @@ impl Sample<'_> {
                     .sum();
                 node.observe_scalar(typed.dtype().as_nullable(), rows, bytes);
             }
+            // Fixed-width columns only need their validity and physical width.
+            DType::Bool(_) => node.observe_scalar(typed.dtype().as_nullable(), rows, rows),
+            DType::Primitive(ptype, _)
+                if ptype.is_signed_int() || matches!(ptype, PType::F32 | PType::F64) =>
+            {
+                node.observe_scalar(
+                    typed.dtype().as_nullable(),
+                    rows,
+                    rows.saturating_mul(ptype.byte_width()),
+                );
+            }
             _ => node.others += rows,
         }
         Ok(())
@@ -497,6 +510,13 @@ impl Node {
                 let (dtype, bytes) = match other {
                     PqVariant::String(s) => (DType::Utf8(nullable), s.len()),
                     PqVariant::ShortString(s) => (DType::Utf8(nullable), s.as_str().len()),
+                    PqVariant::BooleanTrue | PqVariant::BooleanFalse => (DType::Bool(nullable), 1),
+                    PqVariant::Int8(_) => (DType::Primitive(PType::I8, nullable), 1),
+                    PqVariant::Int16(_) => (DType::Primitive(PType::I16, nullable), 2),
+                    PqVariant::Int32(_) => (DType::Primitive(PType::I32, nullable), 4),
+                    PqVariant::Int64(_) => (DType::Primitive(PType::I64, nullable), 8),
+                    PqVariant::Float(_) => (DType::Primitive(PType::F32, nullable), 4),
+                    PqVariant::Double(_) => (DType::Primitive(PType::F64, nullable), 8),
                     _ => {
                         self.others += 1;
                         return Ok(());
