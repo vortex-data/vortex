@@ -91,6 +91,14 @@ pub unsafe fn memcpy_dtoh_sync<T>(
         .result()
 }
 
+fn assert_same_context(stream: &CudaStream, owner: &CudaStream) {
+    assert_eq!(
+        stream.context().cu_ctx(),
+        owner.context().cu_ctx(),
+        "CUDA memory accessed from a stream of another context"
+    );
+}
+
 /// An event recorded on a stream after an access, owned by the access state.
 #[derive(Clone, Copy)]
 struct Recorded {
@@ -147,11 +155,7 @@ impl Access {
         let context = stream.context();
         // Access events come from the accessing stream's context and return to the pool of
         // whichever context later releases them, and events record only on their own context.
-        assert_eq!(
-            context.cu_ctx(),
-            owner.context().cu_ctx(),
-            "CUDA memory accessed from a stream of another context"
-        );
+        assert_same_context(stream, owner);
         stream.bind()?;
         let mut state = self.state.lock();
         let id = stream.id();
@@ -1024,8 +1028,23 @@ impl<'a, T> CudaViewMut<'a, T> {
     }
 }
 
-/// Host memory that copies can read from or write into.
-pub trait HostSlice<T> {
+/// Host memory that CUDA can copy to or from.
+///
+/// CUDA can keep accessing host memory after the driver call enqueues an asynchronous copy.
+/// Safe copy methods finish the guard before they return, so callers can reuse or free the buffer.
+/// See the [CUDA copy synchronization rules] for when the driver can return before a copy finishes.
+///
+/// # Safety
+///
+/// By the time the guard finishes or is dropped, copies enqueued on the supplied stream must
+/// have stopped reading or writing the returned slice. Otherwise, CUDA can access memory that
+/// the caller has already reused or freed.
+///
+/// Return [`SyncOnDrop::wait_for`] with the supplied stream if CUDA can access the slice after
+/// enqueueing. Finishing or dropping that guard synchronizes the stream.
+///
+/// [CUDA copy synchronization rules]: https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html
+pub unsafe trait HostSlice<T> {
     /// The number of elements.
     fn len(&self) -> usize;
 
@@ -1034,63 +1053,32 @@ pub trait HostSlice<T> {
         self.len() == 0
     }
 
-    /// The elements for a copy on `stream`, with a guard to finish after the copy is enqueued.
-    ///
-    /// Binding or memory-probe failures return before providing a slice.
+    /// Borrows the host source and returns a guard for copies on `stream`.
     ///
     /// # Safety
     ///
-    /// The slice may be used only by work enqueued on `stream` before the guard drops.
+    /// Enqueue every copy on `stream` before finishing or dropping the guard. Keep the host
+    /// source alive and unchanged until then.
     unsafe fn stream_synced_slice<'a>(
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(&'a [T], SyncOnDrop<'a>), DriverError>;
 
-    /// The elements for a copy into them on `stream`, with a guard as above.
+    /// Mutably borrows the host destination and returns a guard for copies on `stream`.
     ///
     /// # Safety
     ///
-    /// As for [`stream_synced_slice`](Self::stream_synced_slice).
+    /// Enqueue every copy on `stream` before finishing or dropping the guard. Keep the host
+    /// destination alive and give CUDA exclusive access until then.
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
         stream: &'a CudaStream,
     ) -> Result<(&'a mut [T], SyncOnDrop<'a>), DriverError>;
 }
 
-/// The guard of a copy of a borrowed host slice on `stream`, which must not outlive the borrow.
-///
-/// Copies read and write page-locked memory asynchronously, so the guard waits for them. The
-/// driver stages copies of pageable memory, which no longer read the slice once enqueued.
-fn borrowed<'a, T>(slice: &[T], stream: &'a CudaStream) -> Result<SyncOnDrop<'a>, DriverError> {
-    let mut memory_type: c_uint = 0;
-    let mut attribute = sys::CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMORY_TYPE;
-    let mut data = (&raw mut memory_type).cast();
-
-    stream.bind()?;
-    // The plural API succeeds with a zero memory type for unregistered pageable pointers.
-    // The singular API returns INVALID_VALUE, which Compute Sanitizer reports even if handled.
-    // SAFETY: The context is current; attribute and data each hold one entry,
-    // and data points to writable memory_type storage.
-    unsafe {
-        sys::cuPointerGetAttributes(
-            1,
-            &raw mut attribute,
-            &raw mut data,
-            slice.as_ptr() as sys::CUdeviceptr,
-        )
-    }
-    .result()?;
-
-    // CUDA accesses pinned host memory directly, without pageable-memory staging.
-    // Wait before ending the borrow so the caller cannot free or modify memory still in use.
-    Ok(if memory_type == sys::CU_MEMORYTYPE_HOST {
-        SyncOnDrop::wait_for(stream)
-    } else {
-        SyncOnDrop::none()
-    })
-}
-
-impl<T> HostSlice<T> for [T] {
+// SAFETY: Both guards synchronize the copy stream before the caller can reuse or free the slice.
+// CUDA allows asynchronous copies from pageable memory too, so both memory types need the wait.
+unsafe impl<T> HostSlice<T> for [T] {
     fn len(&self) -> usize {
         <[T]>::len(self)
     }
@@ -1099,19 +1087,19 @@ impl<T> HostSlice<T> for [T] {
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(&'a [T], SyncOnDrop<'a>), DriverError> {
-        Ok((self, borrowed(self, stream)?))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
         stream: &'a CudaStream,
     ) -> Result<(&'a mut [T], SyncOnDrop<'a>), DriverError> {
-        let guard = borrowed(self, stream)?;
-        Ok((self, guard))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 }
 
-impl<T, const N: usize> HostSlice<T> for [T; N] {
+// SAFETY: Both guards synchronize the copy stream before the caller can reuse or free the array.
+unsafe impl<T, const N: usize> HostSlice<T> for [T; N] {
     fn len(&self) -> usize {
         N
     }
@@ -1120,19 +1108,19 @@ impl<T, const N: usize> HostSlice<T> for [T; N] {
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(&'a [T], SyncOnDrop<'a>), DriverError> {
-        Ok((self, borrowed(self, stream)?))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
         stream: &'a CudaStream,
     ) -> Result<(&'a mut [T], SyncOnDrop<'a>), DriverError> {
-        let guard = borrowed(self, stream)?;
-        Ok((self, guard))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 }
 
-impl<T> HostSlice<T> for Vec<T> {
+// SAFETY: Both guards synchronize the copy stream before the caller can reuse or free the vector.
+unsafe impl<T> HostSlice<T> for Vec<T> {
     fn len(&self) -> usize {
         Vec::len(self)
     }
@@ -1141,15 +1129,14 @@ impl<T> HostSlice<T> for Vec<T> {
         &'a self,
         stream: &'a CudaStream,
     ) -> Result<(&'a [T], SyncOnDrop<'a>), DriverError> {
-        Ok((self, borrowed(self, stream)?))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
         stream: &'a CudaStream,
     ) -> Result<(&'a mut [T], SyncOnDrop<'a>), DriverError> {
-        let guard = borrowed(self, stream)?;
-        Ok((self, guard))
+        Ok((self, SyncOnDrop::wait_for(stream)))
     }
 }
 
@@ -1199,7 +1186,10 @@ impl CudaStream {
         finished
     }
 
-    /// Copies `source` into a new allocation on this stream.
+    /// Copies `source` into a new allocation on this stream, returning once CUDA is done reading
+    /// `source`.
+    ///
+    /// For slices, arrays, and vectors, this waits for the copy on the stream.
     pub fn clone_htod<T: DeviceRepr, Source: HostSlice<T> + ?Sized>(
         self: &Arc<Self>,
         source: &Source,
@@ -1214,11 +1204,9 @@ impl CudaStream {
         Ok(target)
     }
 
-    /// Copies `source` into `target` on this stream.
+    /// Copies `source` into `target` on this stream, returning once CUDA is done reading `source`.
     ///
-    /// Returns once the copy no longer reads `source`, as the guard of its [`HostSlice`]
-    /// implementation ensures: for slices, the driver stages pageable memory before this
-    /// returns, and the guard waits for copies of page-locked memory.
+    /// For slices, arrays, and vectors, this waits for the copy on the stream.
     ///
     /// # Panics
     ///
@@ -1228,9 +1216,10 @@ impl CudaStream {
         source: &Source,
         target: &mut Target,
     ) -> Result<(), DriverError> {
-        // SAFETY: The slice is used only by the copy below, enqueued on this stream.
+        // SAFETY: We enqueue the copy on this stream and finish the guard before returning.
         let (source, record_source) = unsafe { source.stream_synced_slice(self) }?;
-        // SAFETY: The guard keeps the source borrowed until the copy no longer reads it.
+        // SAFETY: We keep the source borrowed while finishing the guard, which ensures CUDA has
+        // stopped reading the source before the caller can reuse or free it.
         let result = unsafe { self.memcpy_htod_async(source, target) };
         Self::finish_host_upload(result, record_source)
     }
@@ -1249,8 +1238,28 @@ impl CudaStream {
         finished
     }
 
-    /// Copies `source` into `target` on this stream, without waiting for copies of page-locked
-    /// memory.
+    /// Copies a borrowed slice to the device. For nonzero transfers, waits for the copy and
+    /// earlier work on this stream so `source` can be reused or freed on return.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `target` is shorter than `source` or belongs to another CUDA context.
+    pub fn memcpy_htod_borrowed<T: DeviceRepr, Target: DevicePtrMut<T>>(
+        self: &Arc<Self>,
+        source: &[T],
+        target: &mut Target,
+    ) -> Result<(), DriverError> {
+        assert!(target.len() >= source.len());
+        if size_of_val(source) == 0 {
+            assert_same_context(self, target.stream());
+            return Ok(());
+        }
+        // On R580, cuMemcpyBatchAsync can still read a pageable source after returning even
+        // with DURING_API_CALL. Wait for the copy before the caller can end the borrow.
+        self.memcpy_htod(source, target)
+    }
+
+    /// Enqueues a copy from `source` into `target` on this stream.
     ///
     /// # Safety
     ///
@@ -1559,9 +1568,8 @@ mod tests {
         Ok(())
     }
 
-    // Run under Compute Sanitizer to also catch API errors from pageable-pointer probing.
     #[test]
-    fn borrowed_host_slices_wait_only_for_pinned_memory() -> Result<(), DriverError> {
+    fn host_slice_guards_wait_for_pageable_and_pinned_memory() -> Result<(), DriverError> {
         // SAFETY: Only probes for the driver library.
         if !unsafe { sys::is_culib_present() } {
             return Ok(());
@@ -1571,8 +1579,9 @@ mod tests {
         };
         let stream = context.new_stream()?;
         let pageable = [0u8; 16];
-        let guard = borrowed(&pageable, &stream)?;
-        assert!(matches!(guard.pending, Pending::None));
+        // SAFETY: The test finishes the guard without enqueueing a copy.
+        let (_, guard) = unsafe { pageable.stream_synced_slice(&stream) }?;
+        assert!(matches!(guard.pending, Pending::Wait(waiting) if waiting.id() == stream.id()));
         guard.finish()?;
 
         // SAFETY: The context is current, and the allocation is freed below.
@@ -1582,7 +1591,8 @@ mod tests {
             pointer.cast::<u8>().write_bytes(0, 16);
             std::slice::from_raw_parts(pointer.cast::<u8>(), 16)
         };
-        let guard = borrowed(pinned, &stream)?;
+        // SAFETY: The test finishes the guard before freeing the pinned allocation.
+        let (_, guard) = unsafe { pinned.stream_synced_slice(&stream) }?;
         let waits = matches!(guard.pending, Pending::Wait(waiting) if waiting.id() == stream.id());
         guard.finish()?;
         // SAFETY: No work or guard accesses the allocation anymore.

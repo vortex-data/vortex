@@ -151,8 +151,9 @@ defines the measurement jobs. Rust CPU benchmarks use two instruments:
 - [CPU simulation](https://codspeed.io/docs/instruments/cpu) runs benchmarks without
   `#[vortex_bench_support::cpu_features]`. It estimates cycles from one execution's instruction
   trace, including cache and memory access costs. Divan's sampling settings have no effect.
-- [Walltime](https://codspeed.io/docs/instruments/walltime) runs CPU feature variants on dedicated
-  AVX2, AVX-512, and NEON machines. It measures elapsed time, so sampling and machine state matter.
+- [Walltime](https://codspeed.io/docs/instruments/walltime) runs AVX2 and AVX-512 builds on the
+  same x86 CPU family and the NEON build on AArch64. Runtime dispatch can select AVX-512 in
+  both x86 builds. Walltime measures elapsed time, so sampling and machine state matter.
 
 ### Give short benchmarks enough measured work
 
@@ -260,8 +261,8 @@ factors are configurable per suite (e.g. `--opt scale-factor=10.0` for TPC-H SF=
 
 ### Unstable Encodings
 
-`vortex_bench::enable_unstable_encodings` enables the newest `preview` edition and the
-`unstable` edition on benchmark sessions. The compressor can then use preview formats such as
+`vortex_bench::enable_unstable_encodings` enables the rolling `preview` and `unstable`
+editions on benchmark sessions. The compressor can then use preview formats such as
 `fastlanes.delta` and `vortex.decimal_byte_parts.v2`.
 
 ### Running SQL Benchmarks

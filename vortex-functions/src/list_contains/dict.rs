@@ -14,9 +14,8 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
-use crate::list_contains::ListContains;
 use crate::list_contains::ListContainsElementReduce;
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::PreparedSet;
 
 /// Pushes `list_contains` of a prepared set into the values of a dictionary of needles.
@@ -24,7 +23,7 @@ impl ListContainsElementReduce for Dict {
     fn list_contains(
         list: &ArrayRef,
         needles: ArrayView<'_, Dict>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(set) = PreparedSet::set_of(list) else {
             return Ok(None);
@@ -50,9 +49,9 @@ impl ListContainsElementReduce for Dict {
 
         // A null code answers `null`, as a null needle does against a list with elements.
         // The optimizer reduces this lazy node when it visits the returned dictionary.
-        let values =
-            ListContains::try_new_opts(list.slice(0..values.len())?, values.clone(), *options)?
-                .into_array();
+        let values = options
+            .try_new_array(list.slice(0..values.len())?, values.clone())?
+            .into_array();
 
         // SAFETY: the codes are unchanged, and the values have one result for each value.
         let dict = unsafe {

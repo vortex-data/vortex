@@ -9,13 +9,13 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use rstest::rstest;
+use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Constant;
@@ -81,11 +81,13 @@ use super::structural;
 use crate::builtins::FloatDictScheme;
 use crate::builtins::IntDictScheme;
 use crate::builtins::StringDictScheme;
+use crate::scheme::AncestorExclusion;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
 use crate::scheme::ChildKind;
 use crate::scheme::ChildPolicy;
 use crate::scheme::ChildRequest;
+use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -108,6 +110,12 @@ fn compressor() -> CascadingCompressor {
 fn estimate_test_data() -> ArrayAndStats {
     let array = PrimitiveArray::new(buffer![1i32, 2, 3, 4], Validity::NonNullable).into_array();
     ArrayAndStats::new(array, GenerateStatsOptions::default())
+}
+
+/// A context for data that is a subsample, where a zero-byte output may only mean that the
+/// sample missed the array's values.
+fn subsample_ctx() -> CompressorContext {
+    CompressorContext::new().with_sampling()
 }
 
 fn matches_integer_primitive(canonical: &Canonical) -> bool {
@@ -548,6 +556,131 @@ fn test_no_exclusion_without_history() {
     assert!(!c.is_excluded(&IntDictScheme, &ctx));
 }
 
+#[derive(Debug)]
+struct PullExcludedScheme {
+    name: &'static str,
+    exclusion: AncestorExclusion,
+}
+
+impl Scheme for PullExcludedScheme {
+    fn scheme_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn matches(&self, _canonical: &Canonical) -> bool {
+        true
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        vec![self.exclusion]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        unreachable!("test helper should never be selected for compression")
+    }
+}
+
+#[test]
+fn test_ancestor_exclusion_any_ancestor_is_transitive() {
+    let c = compressor();
+    let scheme = PullExcludedScheme {
+        name: "test.pull.any_ancestor",
+        exclusion: AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(1)),
+    };
+
+    let empty = CompressorContext::new();
+    let direct_codes = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let direct_values = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let non_last_match = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 1);
+    let immediate_parent_match = CompressorContext::new()
+        .descend_with_scheme(FloatDictScheme.id(), 0)
+        .descend_with_scheme(IntDictScheme.id(), 1);
+
+    assert!(!c.is_excluded(&scheme, &empty));
+    assert!(c.is_excluded(&scheme, &direct_codes));
+    assert!(!c.is_excluded(&scheme, &direct_values));
+    assert!(c.is_excluded(&scheme, &non_last_match));
+    assert!(c.is_excluded(&scheme, &immediate_parent_match));
+}
+
+#[test]
+fn test_ancestor_exclusion_direct_parent_is_not_transitive() {
+    let c = compressor();
+    let scheme = PullExcludedScheme {
+        name: "test.pull.direct_parent",
+        exclusion: AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::One(1)),
+    };
+
+    let empty = CompressorContext::new();
+    let direct_codes = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let direct_values = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let non_last_match = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 1);
+    let immediate_parent_match = CompressorContext::new()
+        .descend_with_scheme(FloatDictScheme.id(), 0)
+        .descend_with_scheme(IntDictScheme.id(), 1);
+
+    assert!(!c.is_excluded(&scheme, &empty));
+    assert!(c.is_excluded(&scheme, &direct_codes));
+    assert!(!c.is_excluded(&scheme, &direct_values));
+    assert!(!c.is_excluded(&scheme, &non_last_match));
+    assert!(c.is_excluded(&scheme, &immediate_parent_match));
+}
+
+#[test]
+fn test_ancestor_exclusion_child_selections() {
+    let c = compressor();
+    let all_children = PullExcludedScheme {
+        name: "test.pull.direct_parent.all",
+        exclusion: AncestorExclusion::direct_parent(IntDictScheme.id(), ChildSelection::All),
+    };
+    let many_children = PullExcludedScheme {
+        name: "test.pull.direct_parent.many",
+        exclusion: AncestorExclusion::direct_parent(
+            IntDictScheme.id(),
+            ChildSelection::Many(&[1, 2]),
+        ),
+    };
+
+    let child0 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 0);
+    let child1 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 1);
+    let child2 = CompressorContext::new().descend_with_scheme(IntDictScheme.id(), 2);
+    let deeper = CompressorContext::new()
+        .descend_with_scheme(IntDictScheme.id(), 1)
+        .descend_with_scheme(FloatDictScheme.id(), 0);
+
+    assert!(c.is_excluded(&all_children, &child0));
+    assert!(c.is_excluded(&all_children, &child1));
+    assert!(!c.is_excluded(&all_children, &deeper));
+
+    assert!(!c.is_excluded(&many_children, &child0));
+    assert!(c.is_excluded(&many_children, &child1));
+    assert!(c.is_excluded(&many_children, &child2));
+    assert!(!c.is_excluded(&many_children, &deeper));
+}
+
 /// Without other candidates, the default wins without being sampled: its `compress` panics.
 #[test]
 fn always_use_wins_immediately_without_competitors() -> VortexResult<()> {
@@ -600,8 +733,7 @@ fn always_use_default_is_chosen_without_valid_estimates() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
@@ -654,14 +786,40 @@ fn zero_byte_sample_loses_to_finite_ratio() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
         Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0))))
             if scheme.id() == HugeRatioScheme.id()
     ));
+    Ok(())
+}
+
+/// A zero-byte output of the whole array is real, so nothing beats it: neither a one-byte output
+/// that was scored first nor a heuristic ratio larger than the array.
+#[test]
+fn exact_zero_bytes_beats_every_finite_ratio() -> VortexResult<()> {
+    let competitors: [&'static dyn Scheme; 2] = [&FiniteSamplingScheme, &HugeRatioScheme];
+    for competitor in competitors {
+        let schemes: [&'static dyn Scheme; 2] = [competitor, &ZeroBytesSamplingScheme];
+        let compressor = CascadingCompressor::new(schemes.to_vec());
+        let data = estimate_test_data();
+        let mut exec_ctx = SESSION.create_execution_ctx();
+
+        let winner = compressor.choose_best_scheme(
+            &schemes,
+            &data,
+            CompressorContext::new(),
+            &mut exec_ctx,
+        )?;
+
+        assert!(
+            matches!(winner, Some((scheme, _)) if scheme.id() == ZeroBytesSamplingScheme.id()),
+            "lost to {}",
+            competitor.id()
+        );
+    }
     Ok(())
 }
 
@@ -672,8 +830,7 @@ fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(matches!(
         winner,
@@ -690,8 +847,7 @@ fn zero_byte_sample_alone_selects_no_scheme() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let winner =
-        compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    let winner = compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     assert!(winner.is_none());
     Ok(())
@@ -814,7 +970,7 @@ fn threshold_is_none_when_only_prior_is_zero_bytes() -> VortexResult<()> {
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    compressor.choose_best_scheme(&schemes, &data, CompressorContext::new(), &mut exec_ctx)?;
+    compressor.choose_best_scheme(&schemes, &data, subsample_ctx(), &mut exec_ctx)?;
 
     // The observing callback was invoked (outer `Some`) and `best_so_far` was `None` (inner
     // `None`) because the zero-byte sample is never stored as the best.

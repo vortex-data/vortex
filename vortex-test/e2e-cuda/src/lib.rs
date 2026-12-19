@@ -42,7 +42,6 @@ use vortex::array::arrays::FixedSizeListArray;
 use vortex::array::arrays::ListArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::WidenArray;
 use vortex::array::arrays::varbinview::BinaryView;
@@ -61,6 +60,7 @@ use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSession;
 use vortex::layout::session::LayoutSession;
 use vortex::session::VortexSession;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_cuda::CudaSession;
 use vortex_cuda::arrow::ArrowDeviceArray;
 use vortex_cuda::arrow::ArrowDeviceArrayStream;
@@ -70,10 +70,12 @@ use vortex_cuda::arrow::DeviceArrayStreamExt;
 const PRIMITIVE_DTYPE_ENV: &str = "VORTEX_CUDF_PRIMITIVE_DTYPE";
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>()
-        .with::<CudaSession>()
+        .with::<CudaSession>();
+    vortex::temporal::initialize(&session);
+    session
 });
 
 fn primitive_dtype_case() -> String {

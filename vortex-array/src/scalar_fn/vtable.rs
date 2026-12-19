@@ -22,6 +22,7 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::executor::DonePredicate;
@@ -123,6 +124,12 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Returns the name of the nth child of the expr.
     fn child_name(&self, options: &Self::Options, child_idx: usize) -> ChildName;
 
+    /// Zero-based indices of arguments that must be literals when binding an expression.
+    /// Each index must be in bounds for every arity accepted with these options.
+    fn literal_indices(&self, _options: &Self::Options) -> &'static [usize] {
+        &[]
+    }
+
     /// Format an expression tree in a human-readable SQL-style format.
     ///
     /// The expression may be either an unbound or a bound expression.
@@ -149,31 +156,27 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// Compute the return [`DType`] of the expression if evaluated over the given input types.
     ///
+    /// See [`ScalarFnRef::return_dtype`] for how this differs from execution support.
+    ///
     /// # Preconditions
     ///
     /// The length of `args` must match the [`Arity`] of this function. Callers are responsible
     /// for validating this (e.g., `Expression::try_new` checks arity at construction time).
     /// Implementations may assume correct arity and will panic or return nonsensical results if
     /// violated.
+    ///
+    /// [`ScalarFnRef::return_dtype`]: crate::scalar_fn::ScalarFnRef::return_dtype
     fn return_dtype(&self, options: &Self::Options, args: &[DType]) -> VortexResult<DType>;
 
-    /// Returns whether this function's own [`execute`](Self::execute) handles arguments of these
-    /// dtypes, beside what its execute-parent kernels declare.
+    /// Returns whether this function's own [`execute`](Self::execute) handles these argument
+    /// dtypes, separate from its execute-parent kernels.
     ///
-    /// [`ArrayKernels::register_scalar_fn`](crate::optimizer::kernels::ArrayKernels::register_scalar_fn)
-    /// registers it together with the function's execution, in the session's one map of support
-    /// declarations.
+    /// [`ArrayKernels::register_scalar_fn`] registers this declaration together with the function's
+    /// execution. Use `supports` to query nested calls. Return `false` if execution is handled only
+    /// by kernels or substitution.
     ///
-    /// `supports` asks the same declarations about nested calls, such as a cast of each argument
-    /// or a function applied to the elements of a list.
-    fn supports(
-        &self,
-        _supports: SupportsFn<'_>,
-        _options: &Self::Options,
-        _args: &[DType],
-    ) -> bool {
-        false
-    }
+    /// [`ArrayKernels::register_scalar_fn`]: crate::optimizer::kernels::ArrayKernels::register_scalar_fn
+    fn supports(&self, supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool;
 
     /// Bind whatever in the options depends on the argument dtypes, such as the body of a
     /// `Lambda`, returning the bound options.
@@ -192,6 +195,16 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     ) -> VortexResult<Option<Self::Options>> {
         _ = (options, args);
         Ok(None)
+    }
+
+    /// Read one row through the input probes. The default evaluates all arguments as constants.
+    /// Functions with conditional inputs must read only the arguments needed for this row.
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        args.probe_all()
     }
 
     /// Execute the expression over the input arguments.
@@ -272,7 +285,7 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         let mut dtypes = Vec::with_capacity(node.child_count());
         for i in 0..node.child_count() {
             let dtype = node.child(i).node_dtype()?;
-            if matches!(dtype, DType::Null) {
+            if !dtype.has_non_nullable_form() {
                 return Ok(ReduceNodeValidity::Irreducible);
             }
             dtypes.push(dtype.as_nonnullable());

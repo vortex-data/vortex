@@ -52,13 +52,15 @@ impl Scheme for RunEndScheme {
         vec![RunEnd.id()]
     }
 
-    /// RunEnd ends (child 1) are monotonically increasing positions with all unique values.
-    /// Dict, RunEnd, RLE, and Sparse are all pointless on such data.
+    /// Dict is excluded on all children so dictionary encoding stays at the root for
+    /// filter/compute pushdown rather than getting inverted under RunEnd (values, child 0), and
+    /// because RunEnd ends (child 1) are monotonically increasing positions with all unique
+    /// values. RunEnd, RLE, and Sparse are also pointless on ends.
     fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
         vec![
             DescendantExclusion {
                 excluded: IntDictScheme.id(),
-                children: ChildSelection::One(1),
+                children: ChildSelection::All,
             },
             DescendantExclusion {
                 excluded: RunEndScheme.id(),
@@ -79,26 +81,11 @@ impl Scheme for RunEndScheme {
     /// pointless. Codes (child 1) can have runs and may benefit from RunEnd.
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         vec![
-            AncestorExclusion {
-                ancestor: IntDictScheme.id(),
-                children: ChildSelection::One(0),
-            },
-            AncestorExclusion {
-                ancestor: FloatDictScheme.id(),
-                children: ChildSelection::One(0),
-            },
-            AncestorExclusion {
-                ancestor: StringDictScheme.id(),
-                children: ChildSelection::One(0),
-            },
-            AncestorExclusion {
-                ancestor: BinaryDictScheme.id(),
-                children: ChildSelection::One(0),
-            },
-            AncestorExclusion {
-                ancestor: DecimalDictScheme.id(),
-                children: ChildSelection::One(0),
-            },
+            AncestorExclusion::any_ancestor(IntDictScheme.id(), ChildSelection::One(0)),
+            AncestorExclusion::any_ancestor(FloatDictScheme.id(), ChildSelection::One(0)),
+            AncestorExclusion::any_ancestor(StringDictScheme.id(), ChildSelection::One(0)),
+            AncestorExclusion::any_ancestor(BinaryDictScheme.id(), ChildSelection::One(0)),
+            AncestorExclusion::any_ancestor(DecimalDictScheme.id(), ChildSelection::One(0)),
         ]
     }
 

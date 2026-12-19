@@ -10,7 +10,6 @@
 
 use std::slice::from_raw_parts;
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::prelude::*;
 use fearless_simd::u8x16;
@@ -26,6 +25,7 @@ use crate::BitBufferView;
 use crate::byte_table::block_tables;
 use crate::byte_table::dispatch_byte_lookup;
 use crate::byte_table::lookup_32;
+use crate::simd_level;
 
 /// The byte `i` holds `1 << (i % 8)`, the mask of bit `i % 8` in a byte.
 const BIT_MASKS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -64,7 +64,7 @@ pub(super) fn take<I: AsPrimitive<usize>>(
 /// Runs the u16 kernel where a lookup of 128 bytes is fast: with AVX-512 VBMI, and with NEON
 /// except on Neoverse V1. Without VBMI, the AVX2 gather is faster.
 fn take_u16_dispatch(table: &[u8; 512], indices: &[u16]) -> Option<BitBuffer> {
-    let level = Level::new();
+    let level = simd_level();
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if let Some(simd) = level.as_avx512() {

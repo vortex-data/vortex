@@ -628,14 +628,7 @@ impl<'de> DeserializeSeed<'de> for DTypeSerde<'_, StructFields> {
             names: FieldNames,
             dtypes: Vec<DType>,
         ) -> Result<StructFields, E> {
-            if names.len() != dtypes.len() {
-                return Err(de::Error::custom(format!(
-                    "StructFields names length ({}) does not match dtypes length ({})",
-                    names.len(),
-                    dtypes.len()
-                )));
-            }
-            Ok(StructFields::new(names, dtypes))
+            StructFields::try_new(names, dtypes).map_err(|e| de::Error::custom(e.to_string()))
         }
 
         struct StructFieldsInnerVisitor<'a> {

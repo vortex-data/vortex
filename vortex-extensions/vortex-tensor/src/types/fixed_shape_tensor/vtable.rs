@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
@@ -73,6 +75,10 @@ impl ExtVTable for FixedShapeTensor {
         )
     }
 
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Eq)
+    }
+
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {
         vortex_ensure!(
             flat_list_size(metadata).is_some(),
@@ -123,7 +129,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
     use vortex_array::dtype::extension::ExtVTable;
     use vortex_error::VortexResult;
 

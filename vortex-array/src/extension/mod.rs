@@ -3,7 +3,5 @@
 
 //! Extension types.
 
-pub mod datetime;
-
 #[cfg(test)]
 pub(crate) mod tests;

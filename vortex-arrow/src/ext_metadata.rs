@@ -23,8 +23,8 @@ use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::extension::ExtDTypePlugin;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::dtype::extension::ExtPlugin;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -174,9 +174,9 @@ mod tests {
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use rstest::rstest;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::Date;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_error::VortexResult;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::*;
 

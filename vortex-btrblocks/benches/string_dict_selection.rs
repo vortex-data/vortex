@@ -23,12 +23,14 @@ mod benchmarks {
     use vortex_session::VortexSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        VortexSession::empty()
+        let session = VortexSession::empty()
             .with::<ArraySession>()
             .with::<KernelSession>()
             .with::<AggregateFnSession>()
             .with::<MemorySession>()
-            .with::<CompressionSession>()
+            .with::<CompressionSession>();
+        vortex_aggregates::initialize(&session);
+        session
     });
 
     #[derive(Clone, Copy)]

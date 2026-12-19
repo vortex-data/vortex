@@ -453,7 +453,7 @@ logical_opt [
                                                                 "children": [],
                                                                 "extra_info": {
                                                                     "Filters": [
-                                                                        "vortex.list.contains([\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"], $.note, opts=sql_null_semantics)",
+                                                                        "vortex.in_list($.note, [\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"])",
                                                                         "($.movie_id <= 118951i32)",
                                                                         "($.person_id <= 45126i32)"
                                                                     ],
@@ -602,7 +602,7 @@ physical_plan [
                                                         "extra_info": {
                                                             "Function": "Vortex Scan",
                                                             "Filters": [
-                                                                "vortex.list.contains([\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"], $.note, opts=sql_null_semantics)",
+                                                                "vortex.in_list($.note, [\"(head writer)\", \"(story editor)\", \"(story)\", \"(writer)\", \"(written by)\"])",
                                                                 "($.movie_id <= 118951i32)",
                                                                 "($.person_id <= 45126i32)"
                                                             ],

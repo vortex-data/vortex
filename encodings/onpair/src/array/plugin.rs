@@ -16,7 +16,7 @@ use vortex_array::VTable;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -86,6 +86,9 @@ impl ArrayPlugin for OnPair {
         if buffers.len() != 1 {
             vortex_bail!("Expected 1 buffer, got {}", buffers.len());
         }
+        // `ArrayChildren::get` requires an index below `children.len()`, so
+        // check the count and optional validity child before reading any other child.
+        let validity = deserialize_validity(children, 4, dtype.nullability(), len)?;
         let metadata = OnPairMetadata::decode(metadata)?;
         let uncompressed_ptype = metadata.get_uncompressed_lengths_ptype()?;
 
@@ -128,11 +131,6 @@ impl ArrayPlugin for OnPair {
             &DType::Primitive(uncompressed_ptype, Nullability::NonNullable),
             len,
         )?;
-        let validity = match children.len() {
-            4 => Validity::from(dtype.nullability()),
-            5 => Validity::Array(children.get(4, &Validity::DTYPE, len)?),
-            other => vortex_bail!("Expected 4 or 5 children, got {other}"),
-        };
 
         let data = OnPairData::new(buffers[0].clone());
         let slots = OnPairSlots {

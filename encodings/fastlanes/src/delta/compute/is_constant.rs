@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::is_constant::is_constant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::match_each_integer_ptype;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -32,17 +31,20 @@ use crate::delta::array::lane_count;
 pub(crate) struct DeltaIsConstantKernel;
 
 impl DynAggregateKernel for DeltaIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() || batch.is_empty() {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
+        if batch.is_empty() {
+            return Ok(false);
         }
         let Some(array) = batch.as_opt::<Delta>() else {
-            return Ok(None);
+            return Ok(false);
         };
         let result = if batch.all_invalid(ctx)? {
             true
@@ -51,7 +53,8 @@ impl DynAggregateKernel for DeltaIsConstantKernel {
         } else {
             all_valid_is_constant(array, ctx)?
         };
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 
@@ -125,13 +128,13 @@ fn deltas_are_zero(deltas: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bo
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use vortex_aggregates::is_constant::IsConstant;
+    use vortex_aggregates::is_constant::is_constant;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
-    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-    use vortex_array::aggregate_fn::fns::is_constant::is_constant;
     use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::optimizer::ArrayOptimizer;
@@ -147,11 +150,10 @@ mod tests {
     fn kernel(array: &ArrayRef) -> VortexResult<Option<bool>> {
         let mut ctx = SESSION.create_execution_ctx();
         let aggregate = IsConstant.bind(EmptyOptions);
-        let Some(partial) = DeltaIsConstantKernel.aggregate(&aggregate, array, &mut ctx)? else {
-            return Ok(None);
-        };
         let mut accumulator = aggregate.accumulator(array.dtype())?;
-        accumulator.combine_partials(&partial)?;
+        if !DeltaIsConstantKernel.try_accumulate(accumulator.as_mut(), array, &mut ctx)? {
+            return Ok(None);
+        }
         Ok(accumulator.finish()?.as_bool().value())
     }
 

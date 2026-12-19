@@ -6,7 +6,7 @@
 use crate::scheme::SchemeId;
 
 /// Selects which children of a cascading scheme a rule applies to.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildSelection {
     /// Rule applies to all children.
     All,
@@ -32,7 +32,7 @@ impl ChildSelection {
 ///
 /// Use this when the declaring scheme (the ancestor) knows about the excluded scheme. For example,
 /// `ZigZag` excludes `Dict` from all its children.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescendantExclusion {
     /// The scheme to exclude from descendants.
     pub excluded: SchemeId,
@@ -40,15 +40,61 @@ pub struct DescendantExclusion {
     pub children: ChildSelection,
 }
 
-/// Pull rule: declared by a scheme to exclude itself when the specified ancestor is in the
+/// How far down the cascade chain an [`AncestorExclusion`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AncestorScope {
+    /// Applies anywhere in the subtree under the matching ancestor child.
+    #[default]
+    AnyAncestor,
+    /// Applies only when the matching ancestor child is the immediate parent.
+    DirectParent,
+}
+
+/// Pull rule: declared by a scheme to exclude itself when a matching ancestor is in the
 /// cascade chain.
 ///
 /// Use this when the excluded scheme (the descendant) knows about the ancestor. For example,
-/// `Sequence` excludes itself when `IntDict` is an ancestor on its codes child.
-#[derive(Debug, Clone, Copy)]
+/// `Sequence` excludes itself anywhere under `IntDict`'s codes child, while `Delta` excludes
+/// itself only directly on `IntDict`'s codes child so deeper monotone descendants (such as
+/// `RunEnd` ends or `RLE` indices) remain eligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AncestorExclusion {
     /// The ancestor scheme that makes the declaring scheme ineligible.
     pub ancestor: SchemeId,
     /// Which children of the ancestor this rule applies to.
     pub children: ChildSelection,
+    /// Whether this rule applies to the entire subtree or only to the immediate parent.
+    pub scope: AncestorScope,
+}
+
+impl AncestorExclusion {
+    /// Excludes the declaring scheme anywhere in the subtree under `ancestor`'s selected children.
+    pub const fn any_ancestor(ancestor: SchemeId, children: ChildSelection) -> Self {
+        Self {
+            ancestor,
+            children,
+            scope: AncestorScope::AnyAncestor,
+        }
+    }
+
+    /// Excludes the declaring scheme only when `ancestor`'s selected child is its immediate parent.
+    pub const fn direct_parent(ancestor: SchemeId, children: ChildSelection) -> Self {
+        Self {
+            ancestor,
+            children,
+            scope: AncestorScope::DirectParent,
+        }
+    }
+
+    /// Returns `true` if this rule excludes a candidate at the end of `cascade_history`.
+    pub fn matches(&self, cascade_history: &[(SchemeId, usize)]) -> bool {
+        match self.scope {
+            AncestorScope::AnyAncestor => cascade_history
+                .iter()
+                .any(|&(sid, cidx)| sid == self.ancestor && self.children.contains(cidx)),
+            AncestorScope::DirectParent => cascade_history
+                .last()
+                .is_some_and(|&(sid, cidx)| sid == self.ancestor && self.children.contains(cidx)),
+        }
+    }
 }

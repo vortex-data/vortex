@@ -46,6 +46,7 @@ use selection::Selection;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Precision;
 use vortex_array::stats::StatsSet;
@@ -264,6 +265,14 @@ pub trait Partition: 'static + Send {
     /// operations should be spawned onto the runtime to enable parallel execution across
     /// threads.
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream>;
+}
+
+/// Register this crate's arrays and scalar functions with the session, so that they execute from
+/// its kernel registry.
+pub fn initialize(session: &VortexSession) {
+    let kernels = session.kernels();
+    kernels.register_execute(arrays::shared::Shared);
+    kernels.register_scalar_fn(row_idx::RowIdx);
 }
 
 /// Expressions referring to the global scan row index.

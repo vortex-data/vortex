@@ -49,8 +49,6 @@ use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::dtype::session::DTypeSessionExt;
-use vortex_array::extension::datetime::TimeUnit;
-use vortex_array::extension::datetime::Timestamp;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::validity::Validity;
@@ -64,10 +62,13 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
 
 /// A session that can look up [`Tagged`] by its Vortex ID and by [`TAGGED_ALIAS`].
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     session.dtypes().register(Tagged);
     session
         .dtypes()
@@ -415,6 +416,7 @@ fn export_compares_nested_extension_types_by_storage() -> VortexResult<()> {
         .arrow()
         .to_arrow_storage_field("t", array.dtype().as_extension())?;
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     let mut ctx = session.create_execution_ctx();
 
     let exported = array.clone().execute_arrow(Some(&field), &mut ctx)?;
@@ -432,6 +434,7 @@ fn unknown_vortex_id_imports_as_storage() -> VortexResult<()> {
         .to_arrow_field("t", tagged_i64s(0xff)?.dtype())?;
     let arrow: ArrowArrayRef = Arc::new(Int64Array::from(vec![Some(1), None, Some(3)]));
     let unaware_session = VortexSession::empty();
+    vortex_temporal::initialize(&unaware_session);
     let session = unaware_session.arrow();
 
     let storage = PrimitiveArray::from_option_iter([Some(1i64), None, Some(3)]);
@@ -451,6 +454,7 @@ fn unknown_vortex_id_imports_as_storage() -> VortexResult<()> {
 fn vortex_id_imports_types_registered_after_the_arrow_session() -> VortexResult<()> {
     let array = tagged_i64s(0xff)?;
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     let field = session.arrow().to_arrow_field("t", array.dtype())?;
 
     session.dtypes().register(Tagged);
@@ -480,6 +484,7 @@ fn stream_adapter_rejects_dtype_change_between_batches(
     )?;
 
     let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
     if register_before_open {
         session.dtypes().register(Tagged);
     }

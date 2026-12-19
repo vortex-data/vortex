@@ -20,7 +20,6 @@ use vortex_array::ExecutionResult;
 use vortex_array::IntoArray;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
@@ -37,6 +36,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
+use vortex_temporal::arrays::TemporalArray;
 
 use crate::TemporalParts;
 use crate::block::days_block_op;

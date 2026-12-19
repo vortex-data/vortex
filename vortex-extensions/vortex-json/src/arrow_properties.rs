@@ -152,13 +152,13 @@ mod tests {
         Ok(())
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn native_values(tc: TestCase) {
         check_native(&tc)
             .vortex_expect("JSON native decoding must preserve source text and values");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn arrow_transport(tc: TestCase) {
         check_json_round_trip(&tc)
             .vortex_expect("Arrow transport must preserve dtype and stored values");

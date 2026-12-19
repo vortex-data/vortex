@@ -310,7 +310,7 @@ logical_opt [
                                                 "name": "READ_VORTEX",
                                                 "children": [],
                                                 "extra_info": {
-                                                    "Filters": "vortex.list.contains([\"Books\", \"Home\", \"Sports\"], $.i_category, opts=sql_null_semantics)",
+                                                    "Filters": "vortex.in_list($.i_category, [\"Books\", \"Home\", \"Sports\"])",
                                                     "Function": "Vortex Scan",
                                                     "Estimated Cardinality": "400"
                                                 }
@@ -425,7 +425,7 @@ physical_plan [
                                                                 "children": [],
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
-                                                                    "Filters": "vortex.list.contains([\"Books\", \"Home\", \"Sports\"], $.i_category, opts=sql_null_semantics)",
+                                                                    "Filters": "vortex.in_list($.i_category, [\"Books\", \"Home\", \"Sports\"])",
                                                                     "Projections": [
                                                                         "i_item_sk",
                                                                         "i_item_id",

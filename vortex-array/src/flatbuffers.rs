@@ -5,8 +5,10 @@
 //! schemas, checked in under `generated/`. Schemas owned by other crates generate into those
 //! crates instead. Regenerate with `cargo run -p xtask -- generate-flatbuffers`.
 
+mod interner;
 mod traits;
 
+pub use interner::FlatBufferInterner;
 pub use traits::*;
 
 /// A serialized array without its buffer (i.e. data).

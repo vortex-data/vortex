@@ -27,6 +27,9 @@
 [data-theme="dark"] .only-light,
 [data-theme="light"] .only-dark { display: none !important; }
 
+/* Let prose fill the reading column alongside cards, tables, and code blocks. */
+.vx-docs-main { --measure: none; text-wrap: wrap; }
+
 /* The landing page: the wordmark in place of the title, then cards. */
 .page-index .vx-docs-main > section > h1 {
   position: absolute;

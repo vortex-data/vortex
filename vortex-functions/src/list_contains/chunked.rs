@@ -10,9 +10,8 @@ use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
-use crate::list_contains::ListContains;
 use crate::list_contains::ListContainsElementReduce;
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::PreparedSet;
 
 /// Pushes `list_contains` of a prepared set into each chunk of the needles.
@@ -23,7 +22,7 @@ impl ListContainsElementReduce for Chunked {
     fn list_contains(
         list: &ArrayRef,
         needles: ArrayView<'_, Chunked>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>> {
         if PreparedSet::set_of(list).is_none() {
             return Ok(None);
@@ -35,7 +34,7 @@ impl ListContainsElementReduce for Chunked {
             .map(|chunk| {
                 let set = list.slice(offset..offset + chunk.len())?;
                 offset += chunk.len();
-                Ok(ListContains::try_new_opts(set, chunk.clone(), *options)?.into_array())
+                Ok(options.try_new_array(set, chunk.clone())?.into_array())
             })
             .collect::<VortexResult<Vec<_>>>()?;
 

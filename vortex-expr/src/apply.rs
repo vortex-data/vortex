@@ -27,7 +27,7 @@ impl ArrayExprExt for ArrayRef {
     fn apply_bound(self, expr: &BoundExpression) -> VortexResult<ArrayRef> {
         let len = self.len();
         expr.fold_up(|node, children| {
-            let BoundExpression::Scalar { scalar_fn, .. } = node else {
+            let Some(scalar_fn) = node.as_scalar() else {
                 return Ok(self.clone());
             };
 
@@ -59,6 +59,9 @@ impl ArrayExprExt for ArrayRef {
             let scalar_fn = node
                 .as_scalar()
                 .vortex_expect("leaves and literals were handled above, so this is a scalar node");
+            scalar_fn
+                .signature()
+                .validate_literals(node.children(), Expression::is::<Literal>)?;
             Ok(ScalarFnArray::try_new_with_len(scalar_fn.clone(), children, len)?.into_array())
         })
     }

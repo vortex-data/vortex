@@ -136,7 +136,11 @@ fn is_immutable_node(expression: &PhysicalExprRef) -> bool {
 }
 
 impl FilePruningCache {
-    fn static_predicate(
+    pub(super) fn is_static(&self, predicate: &PhysicalExprRef) -> bool {
+        *self.kind.get_or_init(|| CacheKind::classify(predicate)) == CacheKind::Static
+    }
+
+    pub(super) fn static_predicate(
         &self,
         expression: PhysicalExprRef,
         schema: &SchemaRef,
@@ -366,6 +370,10 @@ fn prune_file(
         }
     }
 }
+
+mod statistics;
+
+pub(super) use statistics::FilePruningStatistics;
 
 #[cfg(test)]
 mod tests;

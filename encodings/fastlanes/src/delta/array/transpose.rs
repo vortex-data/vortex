@@ -116,6 +116,7 @@ mod tests {
     use rand::distr::StandardUniform;
     use rand::rngs::StdRng;
     use rstest::rstest;
+    use vortex_buffer::simd_level;
 
     use super::TransposeKernel;
     use crate::FL_CHUNK_SIZE;
@@ -139,7 +140,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::detected(Level::new())]
+    #[case::detected(simd_level())]
     #[case::baseline(Level::baseline())]
     fn kernels_match_scalar(#[case] level: Level) {
         check::<u8>(level);

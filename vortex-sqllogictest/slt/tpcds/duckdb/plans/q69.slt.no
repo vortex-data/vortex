@@ -978,7 +978,7 @@ logical_opt [
                                                                                         "name": "READ_VORTEX",
                                                                                         "children": [],
                                                                                         "extra_info": {
-                                                                                            "Filters": "vortex.list.contains([\"GA\", \"KY\", \"NM\"], $.ca_state, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.ca_state, [\"GA\", \"KY\", \"NM\"])",
                                                                                             "Function": "Vortex Scan",
                                                                                             "Estimated Cardinality": "1000"
                                                                                         }
@@ -1286,7 +1286,7 @@ physical_plan [
                                                                                                 "children": [],
                                                                                                 "extra_info": {
                                                                                                     "Function": "Vortex Scan",
-                                                                                                    "Filters": "vortex.list.contains([\"GA\", \"KY\", \"NM\"], $.ca_state, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.ca_state, [\"GA\", \"KY\", \"NM\"])",
                                                                                                     "Projections": "ca_address_sk",
                                                                                                     "Estimated Cardinality": "1000"
                                                                                                 }

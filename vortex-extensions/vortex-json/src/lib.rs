@@ -37,6 +37,7 @@ use std::sync::LazyLock;
 
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_arrow::ArrowSessionExt;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
@@ -47,11 +48,12 @@ use vortex_session::VortexSession;
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Json);
     session.arrow().register_extension(Json);
-    session.scalar_fns().register(JsonToVariant);
-    session.scalar_fns().register(JsonToUtf8);
-    session.scalar_fns().register(Utf8ToJson);
+    session.register_scalar_fn(JsonToVariant);
+    session.register_scalar_fn(JsonToUtf8);
+    session.register_scalar_fn(Utf8ToJson);
     // The round-trip rewrites of the UTF-8 conversions emit `ext_storage`, so decoding an
-    // optimized JSON expression needs it even without `vortex_functions::initialize`.
+    // optimized JSON expression needs it even without `vortex_functions::initialize`, which
+    // registers its execution.
     session.scalar_fns().register(ExtStorage);
 
     // JSON is an opt-in durable dtype, so it belongs to an independently enabled edition family.

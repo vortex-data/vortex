@@ -26,7 +26,7 @@ default = ["extension-module", "tui"]
 # Disable it when using vortex-python as a library dependency to avoid
 # duplicate PyInit__lib symbols.
 extension-module = []
-tui = ["dep:tokio", "dep:vortex-tui"]
+tui = ["dep:clap", "dep:tokio", "dep:vortex-tui"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -34,6 +34,7 @@ arrow-data = { workspace = true }
 arrow-schema = { workspace = true }
 async-lock = { workspace = true }
 bytes = { workspace = true }
+clap = { workspace = true, optional = true }
 futures = { workspace = true }
 glob = { workspace = true }
 itertools = { workspace = true }

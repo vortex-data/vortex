@@ -6,7 +6,6 @@ use std::mem::MaybeUninit;
 
 use fastlanes::Delta;
 use fastlanes::FastLanes;
-use fearless_simd::Level;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
@@ -15,6 +14,7 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 
 use crate::ChunkBoundary;
@@ -63,7 +63,7 @@ where
         deltas.spare_capacity_mut()[..padded_len].as_chunks_mut::<FL_CHUNK_SIZE>();
 
     // Loop over all full 1024-element chunks.
-    let transpose = TransposeKernel::transpose(Level::new());
+    let transpose = TransposeKernel::transpose(simd_level());
     let mut transposed: [T; FL_CHUNK_SIZE] = [T::default(); FL_CHUNK_SIZE];
     let mut process_chunk = |input: &[T; FL_CHUNK_SIZE], output: &mut [MaybeUninit<T>; 1024]| {
         transpose.apply(input, &mut transposed);

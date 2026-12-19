@@ -292,7 +292,7 @@ fn filter_slice<T: Copy>(
         },
     };
 
-    debug_assert_eq!(written, true_count);
+    assert_eq!(written, true_count);
     // SAFETY: the strategy above initialized the first `true_count` values.
     unsafe { out.set_len(true_count) };
     out.freeze()
