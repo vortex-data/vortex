@@ -13,11 +13,15 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
+use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
@@ -51,7 +55,7 @@ pub struct BinnedMetadata {
     /// Per-bin extra bit widths (`0..=64`, same length as `lowers`; empty when `pow2_table == true`).
     #[prost(bytes = "vec", tag = "5")]
     pub ebits: Vec<u8>,
-    /// Whether child 1 is a serialized validity bitmap array.
+    /// Whether child 2 is a serialized validity bitmap array.
     #[prost(bool, tag = "6")]
     pub has_validity: bool,
     /// Forward-compatibility feature bitmask (unknown bits are rejected on read).
@@ -64,6 +68,9 @@ pub struct BinnedMetadata {
     /// IDs retained after the logical end to complete the last residual block.
     #[prost(uint32, tag = "9")]
     pub trailing_ids: u32,
+    /// Length in bytes of the `raw_bits` child (child 1), including the 16 bytes of slack.
+    #[prost(uint64, tag = "10")]
+    pub raw_bits_len: u64,
 }
 
 // The ID child includes rows outside the logical slice to complete the edge blocks.
@@ -78,7 +85,12 @@ fn id_features(offset: u32, trailing_ids: u32) -> u64 {
 }
 
 impl BinnedData {
-    fn to_metadata(&self, has_validity: bool, trailing_ids: u32) -> BinnedMetadata {
+    fn to_metadata(
+        &self,
+        has_validity: bool,
+        trailing_ids: u32,
+        raw_bits_len: u64,
+    ) -> BinnedMetadata {
         let (lowers, ebits) = match &self.bin_table {
             BinTable::Pow2 { .. } => (Vec::new(), Vec::new()),
             BinTable::Explicit { lowers, ebits, .. } => (lowers.to_vec(), ebits.to_vec()),
@@ -93,6 +105,7 @@ impl BinnedData {
             features: id_features(self.offset as u32, trailing_ids),
             trailing_ids,
             pow2_table: self.is_pow2_table(),
+            raw_bits_len,
         }
     }
 }
@@ -105,19 +118,26 @@ impl ArrayPlugin for Binned {
     fn serialize(
         &self,
         array: &ArrayRef,
-        _session: &VortexSession,
+        session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
         let view = array
             .as_opt::<Binned>()
             .ok_or_else(|| vortex_err!("Binned plugin cannot serialize {}", array.encoding_id()))?;
         let data = view.data();
         let trailing = view.bin_ids().len() - data.offset() - view.len();
-        let meta = data.to_metadata(view.validity_child().is_some(), u32::try_from(trailing)?);
+        let (offsets, bits) = wire_parts(data, view.raw_bits(), session)?;
+        let meta = data.to_metadata(
+            view.validity_child().is_some(),
+            u32::try_from(trailing)?,
+            bits.len() as u64,
+        );
+        let mut children = vec![view.bin_ids().clone(), bits];
+        children.extend(view.validity_child().cloned());
         Ok(Some(ArraySerialization::new(
             binned_id(),
             meta.encode_to_vec(),
-            wire_buffers(data)?,
-            array.children(),
+            vec![offsets],
+            children,
         )))
     }
 
@@ -146,8 +166,8 @@ impl ArrayPlugin for Binned {
         );
         vortex_ensure_eq!(
             buffers.len(),
-            2,
-            "BinnedArray expects 2 buffers, got {}",
+            1,
+            "BinnedArray expects 1 buffer, got {}",
             buffers.len()
         );
 
@@ -162,7 +182,7 @@ impl ArrayPlugin for Binned {
             !meta.has_validity || dtype.is_nullable(),
             "Non-nullable BinnedArray cannot have a validity child"
         );
-        let required_children = 1 + usize::from(meta.has_validity);
+        let required_children = 2 + usize::from(meta.has_validity);
         vortex_ensure!(
             children.len() >= required_children,
             "BinnedArray expects at least {required_children} children, got {}",
@@ -181,7 +201,7 @@ impl ArrayPlugin for Binned {
                 "BinnedArray with pow2_table must not carry explicit lowers/ebits"
             );
             vortex_ensure_eq!(tz, 0, "BinnedArray with pow2_table must have tz == 0");
-            let max_ebits = if buffers[1].is_empty() {
+            let max_ebits = if meta.raw_bits_len == 0 {
                 0
             } else {
                 // The leading one is implicit and signed inputs are nonnegative.
@@ -192,7 +212,6 @@ impl ArrayPlugin for Binned {
                 meta.block_size as usize,
                 max_ebits,
                 buffers[0].clone(),
-                buffers[1].clone(),
             )?
         } else {
             BinnedData::try_new(
@@ -202,10 +221,12 @@ impl ArrayPlugin for Binned {
                 Arc::from(meta.lowers),
                 Arc::from(meta.ebits),
                 buffers[0].clone(),
-                buffers[1].clone(),
             )?
         };
-        data.validate_buffers(len)?;
+        let raw_bits_len = usize::try_from(meta.raw_bits_len).map_err(|_| {
+            vortex_err!("Binned raw_bits_len {} overflows usize", meta.raw_bits_len)
+        })?;
+        data.validate_buffers(len, raw_bits_len)?;
         let end = data
             .offset()
             .checked_add(len)
@@ -224,33 +245,41 @@ impl ArrayPlugin for Binned {
             &DType::Primitive(PType::U8, Nullability::NonNullable),
             ids_len,
         )?;
+        let raw_bits = children.get(
+            1,
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            raw_bits_len,
+        )?;
         let validity = if meta.has_validity {
-            Validity::Array(children.get(1, &Validity::DTYPE, len)?)
+            Validity::Array(children.get(2, &Validity::DTYPE, len)?)
         } else {
             Validity::from(dtype.nullability())
         };
-        Ok(Binned::try_new(dtype.clone(), len, data, bin_ids, validity)?.into_array())
+        Ok(Binned::try_new(dtype.clone(), len, data, bin_ids, raw_bits, validity)?.into_array())
     }
 }
 
 /// A sliced view retains the full residual payload. Only write the blocks between the
 /// first lane offset and the end sentinel, with offsets relative to the first byte.
-fn wire_buffers(data: &BinnedData) -> VortexResult<Vec<ByteBuffer>> {
+fn wire_parts(
+    data: &BinnedData,
+    raw_bits: &ArrayRef,
+    session: &VortexSession,
+) -> VortexResult<(ByteBuffer, ArrayRef)> {
     const PADDING: usize = 16;
     let offsets = data.raw_lane_offsets().try_to_host_sync()?;
-    let bits = data.raw_bits().try_to_host_sync()?;
+    let len = raw_bits.len();
     let (entries, _) = offsets.as_slice().as_chunks::<4>();
     let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
         // Empty arrays and tables without residuals have no offsets or payload.
-        return Ok(vec![offsets, bits]);
+        return Ok((offsets, raw_bits.clone()));
     };
     let first = u32::from_le_bytes(first);
     let start = first as usize;
     let end = u32::from_le_bytes(last) as usize;
     vortex_ensure!(
-        start <= end && end <= bits.len().saturating_sub(PADDING),
-        "Invalid Binned residual range {start}..{end} for {} bytes",
-        bits.len()
+        start <= end && end <= len.saturating_sub(PADDING),
+        "Invalid Binned residual range {start}..{end} for {len} bytes"
     );
     let offsets = if start == 0 {
         offsets
@@ -265,19 +294,22 @@ fn wire_buffers(data: &BinnedData) -> VortexResult<Vec<ByteBuffer>> {
         }
         rebased.freeze()
     };
-    let bits = if end + PADDING < bits.len() {
+    let bits = if end + PADDING < len {
         // Bytes from the next block must never become padding on the wire.
-        let mut trimmed = ByteBufferMut::with_capacity(end - start + PADDING);
-        trimmed.extend_from_slice(&bits[start..end]);
+        let mut ctx = session.create_execution_ctx();
+        let kept = raw_bits
+            .slice(start..end)?
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let mut trimmed = BufferMut::<u8>::with_capacity(end - start + PADDING);
+        trimmed.extend_from_slice(kept.as_slice::<u8>());
         trimmed.extend_from_slice(&[0; PADDING]);
-        trimmed.freeze()
+        PrimitiveArray::new(trimmed.freeze(), Validity::NonNullable).into_array()
     } else if start != 0 {
-        // Residual streams start at arbitrary byte offsets, even in an aligned buffer.
-        bits.slice_unaligned(start..)
+        raw_bits.slice(start..len)?.optimize_ctx(session)?
     } else {
-        bits
+        raw_bits.clone()
     };
-    Ok(vec![offsets, bits])
+    Ok((offsets, bits))
 }
 
 #[cfg(test)]

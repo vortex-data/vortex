@@ -163,7 +163,7 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
     let prim_bin = PrimitiveArray::new(Buffer::from(binary_u16), Validity::NonNullable);
     let enc_bin = Binned::encode_pow2(prim_bin.as_view(), &mut ctx)?;
     assert_eq!(enc_bin.data().max_ebits(), 0);
-    assert!(enc_bin.data().raw_bits().is_empty());
+    assert!(enc_bin.raw_bits().is_empty());
     assert_arrays_eq!(
         wire_round_trip(enc_bin.as_array(), &session)?,
         prim_bin.into_array(),
@@ -197,16 +197,23 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
         ByteOptions::pha().with_block_size(8),
         &mut ctx,
     )?;
-    let bits = encoded.data().raw_bits().as_host();
+    let bits = encoded
+        .raw_bits()
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?;
+    let bits = bits.as_slice::<u8>();
     // The middle block starts four bytes into an eight-byte-aligned allocation.
-    let aligned = ByteBuffer::copy_from_aligned(bits.as_slice(), Alignment::of::<u64>());
-    let mut data = encoded.data().clone();
-    data.raw_bits = BufferHandle::new_host(aligned);
+    let aligned = ByteBuffer::copy_from_aligned(bits, Alignment::of::<u64>());
+    let aligned = PrimitiveArray::new(
+        Buffer::<u8>::from_byte_buffer(aligned),
+        Validity::NonNullable,
+    );
     let array = Binned::try_new(
         input.dtype().clone(),
         input.len(),
-        data,
+        encoded.data().clone(),
         encoded.bin_ids().clone(),
+        aligned.into_array(),
         Validity::NonNullable,
     )?;
     for end in [15usize, 24] {
@@ -227,9 +234,12 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
             .flat_map(u32::to_le_bytes)
             .collect();
         assert_eq!(offsets, expected);
-        let payload = decoded.data().raw_bits().as_host().as_slice();
-        let (residuals, padding) = payload.split_at(blocks * 4);
-        assert_eq!(residuals, &bits.as_slice()[4..4 + blocks * 4]);
+        let payload = decoded
+            .raw_bits()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        let (residuals, padding) = payload.as_slice::<u8>().split_at(blocks * 4);
+        assert_eq!(residuals, &bits[4..4 + blocks * 4]);
         assert_eq!(padding, &[0; 16]);
         assert_arrays_eq!(restored, input.as_array().slice(9..end)?, &mut ctx);
     }
@@ -280,6 +290,7 @@ fn binned_metadata_golden() {
             features: 1,
             trailing_ids: 0,
             pow2_table: true,
+            raw_bits_len: 20,
         }
         .encode_to_vec(),
     );
@@ -301,7 +312,7 @@ fn sliced_wire_round_trip() -> VortexResult<()> {
                 .optimize_ctx(&session)?;
             let rebuilt = wire_round_trip(&slice, &session)?;
             let trimmed = rebuilt.as_::<Binned>();
-            assert!(trimmed.data().raw_bits().len() < array.data().raw_bits().len());
+            assert!(trimmed.raw_bits().len() < array.raw_bits().len());
             assert_arrays_eq!(rebuilt, input.as_array().slice(range)?, &mut ctx);
         }
     }
@@ -334,6 +345,7 @@ fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
                 input.len(),
                 encoded.data().clone(),
                 child,
+                encoded.raw_bits().clone(),
                 input.validity()?,
             )?;
             let outer = Binned::slice(array.as_view(), 100..8195)?.unwrap();
@@ -375,7 +387,7 @@ fn deserialize_validates_block_geometry_before_reading_children() {
     let session = test_session();
     let dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
     let empty = BufferHandle::new_host(ByteBuffer::empty());
-    let buffers = [empty.clone(), empty];
+    let buffers = [empty];
     let cases = [
         // Unknown features and unmarked extra IDs cannot be safely ignored.
         BinnedMetadata {
@@ -401,6 +413,7 @@ fn deserialize_validates_block_geometry_before_reading_children() {
             pow2_table: false,
             trailing_ids: 0,
             features: 0,
+            raw_bits_len: 0,
         },
         // trailing_ids spills past the logical block boundary.
         BinnedMetadata {
@@ -413,6 +426,7 @@ fn deserialize_validates_block_geometry_before_reading_children() {
             pow2_table: false,
             trailing_ids: 16,
             features: PHYSICAL_IDS,
+            raw_bits_len: 0,
         },
         // offset >= block_size.
         BinnedMetadata {
@@ -425,6 +439,7 @@ fn deserialize_validates_block_geometry_before_reading_children() {
             pow2_table: false,
             trailing_ids: 0,
             features: PHYSICAL_IDS,
+            raw_bits_len: 0,
         },
     ];
     for meta in cases {

@@ -7,12 +7,16 @@ use binned::DecodeLuts;
 use binned::read_lane_offsets;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
+use vortex_array::ExecutionCtx;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_pivco::Pivco;
 
+use crate::Binned;
+use crate::BinnedArraySlotsExt;
 use crate::BinnedData;
 
 impl BinnedData {
@@ -37,7 +41,15 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn new(data: &BinnedData) -> VortexResult<Self> {
+    /// Read the lane offsets and bring the `raw_bits` child to host bytes.
+    pub(super) fn new(array: ArrayView<'_, Binned>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let data = array.data();
+        let bits = array
+            .raw_bits()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?
+            .buffer_handle()
+            .try_to_host_sync()?;
         Ok(Self {
             luts: DecodeLuts::from_slices(data.lowers(), data.ebits()),
             bins: data.bin_count(),
@@ -45,7 +57,7 @@ impl Decoder {
             max_ebits: data.max_ebits(),
             tz: data.tz(),
             offsets: data.raw_lane_offsets().try_to_host_sync()?,
-            bits: data.raw_bits().try_to_host_sync()?,
+            bits,
         })
     }
 

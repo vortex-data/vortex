@@ -82,8 +82,12 @@ pub struct BinnedSlots {
     /// Non-nullable byte IDs for the complete blocks covering the logical rows.
     #[slot(0)]
     pub bin_ids: ArrayRef,
-    /// Optional validity bitmap child (`None` for `NonNullable` and `AllValid`).
+    /// Non-nullable `u8` bytes of the 4-way interleaved remainders, plus 16 bytes of zero
+    /// slack. Empty when no row has remainder bits. Kept as a child so it can be compressed.
     #[slot(1)]
+    pub raw_bits: ArrayRef,
+    /// Optional validity bitmap child (`None` for `NonNullable` and `AllValid`).
+    #[slot(2)]
     pub validity_child: Option<ArrayRef>,
 }
 
@@ -99,7 +103,6 @@ pub struct BinnedData {
     tz: u8,
     bin_table: BinTable,
     raw_lane_offsets: BufferHandle,
-    raw_bits: BufferHandle,
 }
 
 impl Display for BinnedData {
@@ -128,7 +131,6 @@ impl ArrayHash for BinnedData {
         self.tz.hash(state);
         self.bin_table.hash(state);
         self.raw_lane_offsets.array_hash(state, accuracy);
-        self.raw_bits.array_hash(state, accuracy);
     }
 }
 
@@ -141,7 +143,6 @@ impl ArrayEq for BinnedData {
             && self
                 .raw_lane_offsets
                 .array_eq(&other.raw_lane_offsets, accuracy)
-            && self.raw_bits.array_eq(&other.raw_bits, accuracy)
     }
 }
 
@@ -154,7 +155,6 @@ impl BinnedData {
         lowers: Arc<[u64]>,
         ebits: Arc<[u8]>,
         raw_lane_offsets: BufferHandle,
-        raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
             (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
@@ -194,7 +194,6 @@ impl BinnedData {
                 max_ebits,
             },
             raw_lane_offsets,
-            raw_bits,
         })
     }
 
@@ -204,7 +203,6 @@ impl BinnedData {
         block_size: usize,
         max_ebits: u8,
         raw_lane_offsets: BufferHandle,
-        raw_bits: BufferHandle,
     ) -> VortexResult<Self> {
         vortex_ensure!(
             (1..=vortex_pivco::MAX_BYTE_BLOCK_SIZE).contains(&block_size),
@@ -225,7 +223,6 @@ impl BinnedData {
             tz: 0,
             bin_table: BinTable::Pow2 { max_ebits },
             raw_lane_offsets,
-            raw_bits,
         })
     }
 
@@ -291,28 +288,22 @@ impl BinnedData {
         &self.raw_lane_offsets
     }
 
-    /// Concatenated 4-way interleaved packed extra bits.
-    #[inline]
-    pub fn raw_bits(&self) -> &BufferHandle {
-        &self.raw_bits
-    }
-
     pub(crate) fn is_on_host(&self) -> bool {
-        self.raw_lane_offsets.is_on_host() && self.raw_bits.is_on_host()
+        self.raw_lane_offsets.is_on_host()
     }
 
-    /// Checks that the offsets and residual bytes cover the blocks of a view.
+    /// Checks that the offsets and the `raw_bits` child length cover the blocks of a view.
     ///
-    /// Only the buffer lengths are checked here. The lane offsets are checked per block as each
+    /// Only the lengths are checked here. The lane offsets are checked per block as each
     /// one is decoded, against the residual bits its bin IDs need.
-    pub fn validate_buffers(&self, len: usize) -> VortexResult<()> {
+    pub fn validate_buffers(&self, len: usize, raw_bits_len: usize) -> VortexResult<()> {
         if len == 0 || self.max_ebits() == 0 {
             vortex_ensure!(
                 self.raw_lane_offsets.is_empty(),
                 "BinnedArray raw_lane_offsets must be empty when len == 0 or max_ebits == 0"
             );
             vortex_ensure!(
-                self.raw_bits.is_empty(),
+                raw_bits_len == 0,
                 "BinnedArray raw_bits must be empty when len == 0 or max_ebits == 0"
             );
         } else {
@@ -331,7 +322,7 @@ impl BinnedData {
                 "BinnedArray raw_lane_offsets byte len mismatch"
             );
             vortex_ensure!(
-                self.raw_bits.len() >= 16,
+                raw_bits_len >= 16,
                 "BinnedArray raw_bits must include 16B trailing slack"
             );
         }
@@ -403,6 +394,11 @@ impl VTable for Binned {
             &DType::Primitive(PType::U8, Nullability::NonNullable),
             "BinnedArray bin_ids must be non-nullable u8"
         );
+        vortex_ensure_eq!(
+            slots_view.raw_bits.dtype(),
+            &DType::Primitive(PType::U8, Nullability::NonNullable),
+            "BinnedArray raw_bits must be non-nullable u8"
+        );
         let ids_len = slots_view.bin_ids.len();
         let end = data
             .offset
@@ -421,17 +417,16 @@ impl VTable for Binned {
             );
             vortex_ensure_eq!(validity_child.len(), len);
         }
-        data.validate_buffers(len)
+        data.validate_buffers(len, slots_view.raw_bits.len())
     }
 
     fn nbuffers(_array: ArrayView<'_, Self>) -> usize {
-        2
+        1
     }
 
     fn buffer(array: ArrayView<'_, Self>, idx: usize) -> BufferHandle {
         match idx {
             0 => array.data().raw_lane_offsets.clone(),
-            1 => array.data().raw_bits.clone(),
             _ => vortex_panic!("BinnedArray buffer index {idx} out of bounds"),
         }
     }
@@ -439,7 +434,6 @@ impl VTable for Binned {
     fn buffer_name(_array: ArrayView<'_, Self>, idx: usize) -> Option<String> {
         match idx {
             0 => Some("raw_lane_offsets".to_string()),
-            1 => Some("raw_bits".to_string()),
             _ => None,
         }
     }
@@ -449,10 +443,9 @@ impl VTable for Binned {
         array: ArrayView<'_, Self>,
         buffers: &[BufferHandle],
     ) -> VortexResult<ArrayParts<Self>> {
-        vortex_ensure_eq!(buffers.len(), 2);
+        vortex_ensure_eq!(buffers.len(), 1);
         let mut data = array.data().clone();
         data.raw_lane_offsets = buffers[0].clone();
-        data.raw_bits = buffers[1].clone();
         Ok(ArrayParts::new(
             self.clone(),
             array.dtype().clone(),
@@ -460,6 +453,7 @@ impl VTable for Binned {
             data,
             smallvec![
                 Some(array.bin_ids().clone()),
+                Some(array.raw_bits().clone()),
                 array.validity_child().cloned(),
             ],
         ))
@@ -492,6 +486,7 @@ impl Binned {
         len: usize,
         data: BinnedData,
         bin_ids: ArrayRef,
+        raw_bits: ArrayRef,
         validity: Validity,
     ) -> VortexResult<BinnedArray> {
         Array::try_from_parts(ArrayParts::new(
@@ -499,20 +494,25 @@ impl Binned {
             dtype,
             len,
             data,
-            smallvec![Some(bin_ids), validity_to_child(&validity, len)],
+            smallvec![
+                Some(bin_ids),
+                Some(raw_bits),
+                validity_to_child(&validity, len)
+            ],
         ))
     }
 }
 
 impl BinnedData {
     /// Slice the lane offsets and return the matching range of physical IDs.
+    /// The `raw_bits` child is kept whole, since lane offsets index it absolutely,
+    /// except that an empty slice must drop it.
     /// The first and last blocks must keep every ID, including the final partial quad.
     pub(crate) fn sliced(&self, range: Range<usize>, ids_len: usize) -> (Self, Range<usize>) {
         let mut data = self.clone();
         if range.is_empty() {
             data.offset = 0;
             data.raw_lane_offsets = data.raw_lane_offsets.slice(0..0);
-            data.raw_bits = data.raw_bits.slice(0..0);
             return (data, 0..0);
         }
         let start = self.offset + range.start;

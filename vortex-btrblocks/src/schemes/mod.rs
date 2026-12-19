@@ -29,6 +29,10 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
+use vortex_array::vtable::ValidityVTable;
+use vortex_binned::Binned;
+use vortex_binned::BinnedArray;
+use vortex_binned::BinnedArraySlotsExt;
 use vortex_binned::IntBinnedEstimate;
 use vortex_binned::estimate_int_binned_bpv;
 use vortex_compressor::builtins::BinaryDictScheme;
@@ -74,6 +78,31 @@ fn int_binned_estimate(
 
 /// Account for the validity bitmap and leave room for estimation error before
 /// picking a more expensive codec. Skip learning during discarded parent trials.
+/// Hand a binned array to the compressor. The `raw_bits` child is kept as it is for now,
+/// registered so a [`ChildPolicy`](vortex_compressor::scheme::ChildPolicy) can compress it, and
+/// the validity bitmap is compressed like any other.
+fn binned_encoded(scheme: &(impl Scheme + ?Sized), encoded: BinnedArray) -> VortexResult<Encoded> {
+    let dtype = encoded.dtype().clone();
+    let len = encoded.len();
+    let data = encoded.data().clone();
+    let bin_ids = encoded.bin_ids().clone();
+    let raw_bits = encoded.raw_bits().clone();
+    let validity = Binned::validity(encoded.as_view())?;
+    Ok(Encoded::new(
+        Vec::new(),
+        vec![Child::new(scheme, BINNED_RAW_BITS, raw_bits)],
+        move |children, _| {
+            let [raw_bits] = children.kept()?;
+            let validity = children.validity()?;
+            Ok(Binned::try_new(dtype, len, data, bin_ids, raw_bits, validity)?.into_array())
+        },
+    )
+    .with_validity(validity))
+}
+
+/// The slot of the `raw_bits` child in a [`BinnedArray`].
+const BINNED_RAW_BITS: usize = 1;
+
 fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionEstimate {
     // Table learning is a per-array cost, independent of the decode block size.
     const MIN_ROWS: usize = 16_384;

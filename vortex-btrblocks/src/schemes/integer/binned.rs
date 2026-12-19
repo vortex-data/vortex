@@ -7,15 +7,12 @@
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::Primitive;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_binned::Binned;
 use vortex_binned::BinnedIntStrategy;
 use vortex_binned::binned_id;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::pivco_id;
 
@@ -70,16 +67,11 @@ impl Scheme for BinnedIntScheme {
         let pow2 = strategy == BinnedIntStrategy::Pow2
             && (!prim.ptype().is_signed_int()
                 || !data.integer_stats(exec_ctx).erased().min_is_negative());
-        Encoded::of_leaf(data.array().clone(), move |input, exec_ctx| {
-            let prim = input
-                .as_opt::<Primitive>()
-                .vortex_expect("compressing validity keeps a primitive leaf primitive");
-            let encoded = if pow2 {
-                Binned::encode_pow2(prim, exec_ctx)?
-            } else {
-                Binned::encode(prim, exec_ctx)?
-            };
-            Ok(encoded.into_array())
-        })
+        let encoded = if pow2 {
+            Binned::encode_pow2(prim, exec_ctx)?
+        } else {
+            Binned::encode(prim, exec_ctx)?
+        };
+        super::super::binned_encoded(self, encoded)
     }
 }
