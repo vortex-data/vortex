@@ -64,6 +64,7 @@ vortex-decimal-byte-parts = { workspace = true }
 vortex-fsst = { workspace = true }
 vortex-hegel = { workspace = true }
 vortex-onpair = { workspace = true }
+vortex-sparse = { workspace = true }
 vortex-zstd = { workspace = true }
 
 [[bench]]

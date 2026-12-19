@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Converts binary views into a contiguous Arrow values buffer on the GPU.
+//
+// The kernels validate view references and emit row lengths for the scan, then gather the
+// payload bytes using the resulting offsets.
+
 #include "config.cuh"
 
 #include <limits.h>
@@ -176,7 +181,7 @@ __device__ void gather_device(const BinaryView *const __restrict views,
 
 } // namespace
 
-// Fill the CUB scan input with per-row binary lengths plus a final zero sentinel. A null validity
+// Fill the scan input with per-row binary lengths plus a final zero sentinel. A null validity
 // pointer marks an all-valid array.
 extern "C" __global__ void arrow_binary_init_scan(const BinaryView *const views,
                                                   const uint8_t *const validity,

@@ -11,11 +11,15 @@ use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::ArrayContext;
+use crate::ArrayDeserialization;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::VarBinView;
@@ -23,6 +27,7 @@ use crate::arrays::VarBinViewArray;
 use crate::arrays::varbinview::BinaryView;
 use crate::arrays::varbinview::VarBinViewData;
 use crate::assert_arrays_eq;
+use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::scalar::Scalar;
@@ -153,6 +158,34 @@ pub fn deserialize_null_views() -> VortexResult<()> {
         decoded.array(),
         VarBinViewArray::from_iter_nullable_str([Some("hello world ol"), None]),
         &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+/// The views buffer alignment comes from untrusted wire metadata and must be checked before the
+/// buffer is reinterpreted as [`BinaryView`]s.
+#[test]
+pub fn deserialize_rejects_underaligned_views() -> VortexResult<()> {
+    let views = ByteBuffer::copy_from_aligned([0u8; 17], Alignment::of::<BinaryView>())
+        .slice_unaligned(1..17);
+    let buffers = [BufferHandle::new_host(views)];
+    let children: [ArrayRef; 0] = [];
+    let Err(error) = VarBinView.deserialize(
+        ArrayDeserialization::new(
+            ArrayPlugin::id(&VarBinView),
+            &DType::Utf8(Nullability::NonNullable),
+            1,
+            &[],
+            &buffers,
+            &children,
+        ),
+        &SESSION,
+    ) else {
+        vortex_bail!("expected VarBinView::deserialize to reject underaligned views buffer");
+    };
+    assert!(
+        error.to_string().contains("must be aligned to 16"),
+        "{error}"
     );
     Ok(())
 }

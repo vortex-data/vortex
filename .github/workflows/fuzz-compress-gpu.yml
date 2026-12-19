@@ -2,7 +2,7 @@ name: Fuzz compress_gpu
 
 on:
   schedule:
-    - cron: "0 */3 * * *"  # every 3 hours; keep in sync with cycle_hours below
+    - cron: "0 */3 * * *"  # keep in sync with CYCLE_HOURS in fuzz-run.yml
   workflow_dispatch: { }
 
 jobs:
@@ -19,16 +19,10 @@ jobs:
       fuzz_target: compress_gpu
       runner: gpu
       extra_features: "cuda"
-      # ASan mprotects the shadow gap PROT_NONE by default, which collides with the large
-      # virtual-address range the CUDA driver reserves and makes device init fail with an
-      # OOM-style error. protect_shadow_gap=0 frees that VA range for CUDA.
+      # Asan protects shadow gap with PROT_NONE which makes CUDA driver fail
+      # with an OOM-like error.
       extra_env: "ASAN_OPTIONS=protect_shadow_gap=0"
       jobs: 1
-      max_time: 9000
-      cycle_hours: 3
-      # CUDA driver/device mappings exceed a 2 GiB process RSS cap.
-      rss_limit_mb: 0
-      report: true
-      # fuzz-fix-issue runs on ubuntu-latest without a GPU and cannot reproduce CUDA crashes.
-      attempt_fix: false
+      rss_limit_mb: 0  # CUDA mappings exceed 2GB RSS
+      attempt_fix: false  # fuzz-fix-issue runs without a GPU
     secrets: inherit

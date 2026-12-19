@@ -127,6 +127,10 @@ impl ScalarFnVTable for FillNull {
         }
     }
 
+    fn literal_indices(&self, _options: &Self::Options) -> &'static [usize] {
+        &[1]
+    }
+
     fn return_dtype(&self, _options: &Self::Options, arg_dtypes: &[DType]) -> VortexResult<DType> {
         Self::output_dtype(&arg_dtypes[0], &arg_dtypes[1])
     }
