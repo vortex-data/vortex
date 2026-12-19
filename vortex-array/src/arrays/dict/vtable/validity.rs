@@ -30,8 +30,8 @@ impl ValidityVTable<Dict> for Dict {
                     Validity::Array(codes_validity)
                 }
                 (Validity::AllValid | Validity::NonNullable, Validity::Array(values_validity)) => {
-                    // We know codes are all valid, so the cast is free.
-                    let codes = array.codes().cast(array.codes().dtype().as_nonnullable())?;
+                    // Only the selected values contribute to validity when all codes are valid.
+                    let codes = array.codes().assert_not_null()?;
                     Validity::Array(
                         unsafe { DictArray::new_unchecked(codes, values_validity) }.into_array(),
                     )

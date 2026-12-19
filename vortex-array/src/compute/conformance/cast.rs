@@ -108,7 +108,7 @@ fn test_cast_from_null(array: &ArrayRef, ctx: &mut ExecutionCtx) {
     }
 }
 
-/// Build the expected result of casting `array` to `target_dtype` via `Scalar::cast`.
+/// Build the expected result of casting `array` to `target_dtype` via [`Scalar::cast`].
 fn expected_cast_array(array: &ArrayRef, target_dtype: &DType, ctx: &mut ExecutionCtx) -> ArrayRef {
     let canonical = array
         .clone()

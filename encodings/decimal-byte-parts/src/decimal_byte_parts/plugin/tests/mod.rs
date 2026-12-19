@@ -465,7 +465,7 @@ fn legacy_msp_widths(
 ) -> VortexResult<()> {
     let session = session();
     let mut ctx = session.create_execution_ctx();
-    let dtype = DType::Decimal(DecimalDType::new(precision, 0), nullability);
+    let decimal_dtype = DecimalDType::new(precision, 0);
     let msp = PrimitiveArray::new(
         buffer![-99i64, 0, 99],
         if nullability == Nullability::Nullable {
@@ -475,11 +475,11 @@ fn legacy_msp_widths(
         },
     );
     let msp = store_msp(msp, stored_ptype, &mut ctx)?;
-    let decoded = deserialize_stored_msp(msp, DecimalDType::new(precision, 0), &session)?;
+    let decoded = deserialize_stored_msp(msp, decimal_dtype, &session)?;
     let array = decoded
         .as_opt::<DecimalByteParts>()
         .vortex_expect("byte parts array");
-    let logical_ptype = crate::decimal_byte_parts::msp_ptype(DecimalDType::new(precision, 0));
+    let logical_ptype = crate::decimal_byte_parts::msp_ptype(decimal_dtype);
     assert_eq!(
         array.msp().dtype(),
         &DType::Primitive(logical_ptype, nullability)
@@ -497,16 +497,11 @@ fn legacy_msp_widths(
             logical_ptype
         }
     );
-    let expected = DecimalArray::from_option_iter(
-        if nullability == Nullability::Nullable {
-            vec![Some(-99i64), None, Some(99)]
-        } else {
-            vec![Some(-99i64), Some(0), Some(99)]
-        },
-        DecimalDType::new(precision, 0),
-    )
-    .into_array()
-    .cast(dtype)?;
+    let expected = if nullability.is_nullable() {
+        DecimalArray::from_option_iter([Some(-99i64), None, Some(99)], decimal_dtype)
+    } else {
+        DecimalArray::from_iter([-99i64, 0, 99], decimal_dtype)
+    };
     assert_arrays_eq!(decoded, expected, &mut ctx);
 
     Ok(())

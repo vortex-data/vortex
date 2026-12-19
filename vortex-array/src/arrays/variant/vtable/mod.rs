@@ -36,6 +36,7 @@ use crate::dtype::StructFields;
 use crate::proto::dtype as pb;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::scalar::StructCastMode;
 
 /// A [`Variant`]-encoded Vortex array.
 pub type VariantArray = Array<Variant>;
@@ -166,10 +167,22 @@ pub fn merge_typed_scalar_as_variant(
     };
 
     if scalar.dtype() == dtype {
-        Ok(scalar)
-    } else {
-        scalar.cast(dtype)
+        return Ok(scalar);
     }
+
+    scalar.cast_with_mode(dtype, StructCastMode::ByPosition)
+}
+
+/// A list element or object field holds a required Variant, even for a Variant null.
+fn required_variant(value: Scalar) -> VortexResult<Scalar> {
+    if !value.dtype().is_variant() {
+        return Ok(Scalar::variant(value));
+    }
+    if value.is_null() {
+        return Ok(Scalar::variant(Scalar::null(DType::Null)));
+    }
+
+    value.assert_not_null()
 }
 
 fn typed_list_as_variant_payload(typed_scalar: Scalar) -> VortexResult<Scalar> {
@@ -179,17 +192,7 @@ fn typed_list_as_variant_payload(typed_scalar: Scalar) -> VortexResult<Scalar> {
         .elements()
         .unwrap_or_default()
         .into_iter()
-        .map(|element| {
-            if element.dtype().is_variant() {
-                if element.is_null() {
-                    Ok(Scalar::variant(Scalar::null(DType::Null)))
-                } else {
-                    element.cast(&element_dtype)
-                }
-            } else {
-                Ok(Scalar::variant(element))
-            }
-        })
+        .map(required_variant)
         .collect::<VortexResult<Vec<_>>>()?;
     Ok(Scalar::list(
         element_dtype,
@@ -238,10 +241,8 @@ fn merge_struct_payload(typed: &Scalar, raw: Option<&Scalar>) -> VortexResult<Sc
         });
         let field = if typed_field.dtype().is_struct() {
             Scalar::variant(merge_struct_payload(&typed_field, raw_payload)?)
-        } else if typed_field.dtype().is_variant() {
-            typed_field.cast(&DType::Variant(Nullability::NonNullable))?
         } else {
-            Scalar::variant(typed_field)
+            required_variant(typed_field)?
         };
 
         present_typed_fields.insert(name.as_ref().to_string());
@@ -260,13 +261,8 @@ fn merge_struct_payload(typed: &Scalar, raw: Option<&Scalar>) -> VortexResult<Sc
             if raw_field.is_null() {
                 continue;
             }
-            let raw_field = if raw_field.dtype().is_variant() {
-                raw_field.cast(&DType::Variant(Nullability::NonNullable))?
-            } else {
-                Scalar::variant(raw_field)
-            };
             names.push(FieldName::from(name.as_ref()));
-            values.push(raw_field.into_value());
+            values.push(required_variant(raw_field)?.into_value());
         }
     }
 

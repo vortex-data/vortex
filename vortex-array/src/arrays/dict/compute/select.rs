@@ -62,7 +62,7 @@ pub(crate) fn select_codes(
             Ok(Some(ConstantArray::new(null, codes.len()).into_array()))
         }
         Mask::AllTrue(_) => {
-            let codes = codes.cast(codes.dtype().as_nonnullable())?;
+            let codes = codes.assert_not_null()?;
             let selected = take_through_scalar_fns(values, &codes)?;
             if selected.dtype().is_nullable() {
                 return Ok(Some(selected));
@@ -74,7 +74,7 @@ pub(crate) fn select_codes(
             // A null code selects no value. Evaluate only the valid rows, then restore the gaps.
             let compact_codes = codes
                 .filter(Mask::Values(MaskValuesRef::clone(&mask)))?
-                .cast(codes.dtype().as_nonnullable())?;
+                .assert_not_null()?;
             let selected = take_through_scalar_fns(values, &compact_codes)?;
             let mut positions = BufferMut::<u64>::zeroed_in(codes.len(), ctx.allocator().clone());
             for (rank, row) in mask.bit_buffer().set_indices().enumerate() {

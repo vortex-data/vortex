@@ -30,6 +30,7 @@ use vortex_array::proto::expr as pb;
 use vortex_array::proto::expr::variant_path_element;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::StructCastMode;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -359,7 +360,9 @@ fn cast_variant_scalar(value: Scalar, output_dtype: &DType) -> VortexResult<Opti
         } else {
             Scalar::variant(value)
         };
-        return variant.cast(output_dtype).map(Some);
+        return variant
+            .cast_with_mode(output_dtype, StructCastMode::ByPosition)
+            .map(Some);
     }
 
     let Some(value) = variant_payload(value) else {
@@ -443,7 +446,7 @@ fn cast_variant_scalar(value: Scalar, output_dtype: &DType) -> VortexResult<Opti
     }
 
     Ok(value
-        .cast(output_dtype)
+        .cast_with_mode(output_dtype, StructCastMode::ByPosition)
         .ok()
         .or_else(|| convert_to_bool(&value, output_dtype))
         .or_else(|| convert_to_decimal(&value, output_dtype)))

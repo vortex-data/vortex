@@ -180,10 +180,7 @@ impl FoR {
     /// Construct a FoR array with one global reference.
     pub fn try_new(encoded: ArrayRef, reference: Scalar) -> VortexResult<FoRArray> {
         vortex_ensure!(!reference.is_null(), "Reference value cannot be null");
-        let dtype = reference
-            .dtype()
-            .with_nullability(encoded.dtype().nullability());
-        let reference = reference.cast(&dtype.as_nonnullable())?;
+        let reference = reference.assert_not_null()?;
         Self::try_from_parts(encoded, Some(reference), None, 0)
     }
 

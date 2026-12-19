@@ -17,6 +17,7 @@ use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::runend::compress::bool_run_count_nullable;
 use vortex_array::arrays::runend::compress::runend_encode_bool;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
@@ -281,6 +282,7 @@ impl Scheme for BoolSparseScheme {
             move |children, exec_ctx| {
                 let [indices] = children.compressed()?;
                 let [values] = children.kept()?;
+                let values = values.cast(fill_scalar.dtype().clone())?;
                 Sparse::try_new(indices, values, len, fill_scalar, exec_ctx)
                     .map(IntoArray::into_array)
             },
