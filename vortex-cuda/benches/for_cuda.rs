@@ -58,17 +58,19 @@ where
     Scalar: From<T>,
 {
     let reference = <T as From<u8>>::from(REFERENCE_VALUE);
+    let bit_width = if bp && T::PTYPE == PType::U8 { 6 } else { 8 };
+    let residual_range = 1usize << bit_width;
     let data: Vec<T> = (0..len)
-        .map(|i| <T as From<u8>>::from((i % 256) as u8))
+        .map(|i| <T as From<u8>>::from((i % residual_range) as u8))
         .collect();
 
     let primitive_array =
         PrimitiveArray::new(Buffer::from(data), Validity::NonNullable).into_array();
 
-    if bp && T::PTYPE != PType::U8 {
+    if bp {
         let mut ctx = SESSION.create_execution_ctx();
-        let child =
-            BitPackedData::encode(&primitive_array, 8, &mut ctx).vortex_expect("failed to bitpack");
+        let child = BitPackedData::encode(&primitive_array, bit_width, &mut ctx)
+            .vortex_expect("failed to bitpack");
         FoR::try_new(child.into_array(), reference.into())
             .vortex_expect("failed to create FoR array")
     } else {

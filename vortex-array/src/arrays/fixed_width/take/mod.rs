@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Gathers fixed-width records by row index.
+//!
+//! The dense path in [`take`] checks bounds while copying records, before the same indices
+//! reach the validity bitmap. It substitutes zero for null indices and marks those rows null
+//! in the result.
+
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod avx2;
 mod block;
@@ -58,19 +64,19 @@ impl<V: FixedWidthArray> TakeExecute for V {
     }
 }
 
-/// A fixed-width value whose initialized bytes may be moved through integer SIMD lanes.
+/// A value that a gather can copy through an integer lane of the same width.
 ///
 /// # Safety
 ///
-/// Implementors must have no uninitialized bytes. The shared AVX2 gather reads the complete
-/// representation through a same-width integer lane before writing those bytes back unchanged.
-pub(crate) unsafe trait FixedWidthTakeValue: Copy {
-    /// Takes values using the kernel appropriate for this value type.
+/// Every byte **must** be initialized. Reading uninitialized padding as an integer is
+/// undefined behavior.
+unsafe trait FixedWidthTakeValue: Copy {
+    /// Gathers values in index order, returning `None` if any index is out of bounds.
     fn take<I: UnsignedPType>(
         values: &[Self],
         indices: &[I],
         allocator: &BufferAllocatorRef,
-    ) -> Buffer<Self> {
+    ) -> Option<Buffer<Self>> {
         take_values_fallback(values, indices, allocator)
     }
 }
@@ -86,11 +92,11 @@ macro_rules! impl_fixed_width_take_value {
 
 impl_fixed_width_take_value!(u16, u32, u64, i16, i32, i64, f16, f32, f64,);
 
-pub(crate) fn take_values<T: FixedWidthTakeValue, I: UnsignedPType>(
+fn take_values<T: FixedWidthTakeValue, I: UnsignedPType>(
     values: &[T],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<T> {
+) -> Option<Buffer<T>> {
     T::take(values, indices, allocator)
 }
 
@@ -98,18 +104,17 @@ fn take_values_fallback<T: FixedWidthTakeValue, I: UnsignedPType>(
     values: &[T],
     indices: &[I],
     allocator: &BufferAllocatorRef,
-) -> Buffer<T> {
+) -> Option<Buffer<T>> {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if *HAS_AVX2 {
-        // SAFETY: AVX2 was detected above and `FixedWidthTakeValue` guarantees an initialized byte
-        // representation. The AVX2 dispatcher retains Primitive's existing scalar fallbacks and
-        // out-of-bounds behavior for every value width.
+        // SAFETY: HAS_AVX2 checks the current CPU before entering the AVX2 kernel.
         return unsafe { avx2::take_avx2(values, indices, allocator) };
     }
 
     take_values_scalar(values, indices, allocator)
 }
 
+/// Returns null for a null index and an error for an out-of-bounds index.
 pub(crate) fn take<V: FixedWidthArray>(
     array: ArrayView<'_, V>,
     indices: &ArrayRef,
@@ -156,11 +161,6 @@ pub(crate) fn take<V: FixedWidthArray>(
             .cast(DType::Primitive(ptype.to_unsigned(), *nullability))?
             .execute::<PrimitiveArray>(ctx)?
     };
-    let validity = array
-        .validity()?
-        .take(&indices.clone().into_array())?
-        .and(indices_validity)?;
-
     let source = V::values(array);
     let values = match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
         take_byte_records(
@@ -171,6 +171,9 @@ pub(crate) fn take<V: FixedWidthArray>(
             ctx.allocator(),
         )
     })?;
+    let indices = indices.into_array();
+    let validity = array.validity()?.take(&indices)?.and(indices_validity)?;
+
     Ok(Some(
         with_values(array, values, indices.len(), validity)?.into_array(),
     ))

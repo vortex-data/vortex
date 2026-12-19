@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 
 use arrow_array::RecordBatchOptions;
@@ -82,6 +83,7 @@ use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex::scan::execution::driver::ChunkBudget;
 use vortex::scan::execution::driver::ScanDriver;
+use vortex::scan::prepare::ScanBuilder as EngineScanBuilder;
 use vortex::scan::prepare::ScanCache;
 use vortex::scan::prepare::WeakScanCache;
 use vortex::session::VortexSession;
@@ -92,6 +94,7 @@ use vortex_utils::aliases::dash_map::Entry;
 use crate::VortexAccessPlan;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
+use crate::convert::exprs::ReadColumns;
 use crate::convert::exprs::raw_projection;
 use crate::convert::schema::calculate_physical_schema;
 use crate::convert::stats::aggregate_stats_to_df;
@@ -156,8 +159,12 @@ pub(crate) struct VortexOpener {
     pub scan_caches: Arc<FileCache<WeakScanCache>>,
     /// Shared V1 full-file natural splits keyed by path with their object generation.
     pub natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
-    pub file_schemas: Arc<FileCache<SchemaRef>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation,
+    /// with the read columns they were computed for.
+    pub file_schemas: Arc<FileCache<(Option<Arc<ReadColumns>>, SchemaRef)>>,
+    /// The parts of the file schema that `projection` and `filter` read. See
+    /// [`VortexOpener::read_columns`].
+    pub read_columns: OnceLock<Option<Arc<ReadColumns>>>,
     /// The Vortex expression of each dynamic filter of `filter`, converted once for every file
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
@@ -181,6 +188,31 @@ pub(crate) struct VortexOpener {
 pub(crate) type DynamicFilterKey = usize;
 
 impl VortexOpener {
+    /// The parts of the file schema that `projection` and `filter` read, or `None` to reconcile
+    /// and adapt against the whole schema. A custom expression adapter can rewrite an expression
+    /// to read columns that it does not reference, so it keeps the whole schema.
+    fn read_columns(&self) -> DFResult<Option<Arc<ReadColumns>>> {
+        if let Some(read_columns) = self.read_columns.get() {
+            return Ok(read_columns.clone());
+        }
+        let read_columns = if self.expr_adapter_factory.is_equivalent_to_default() {
+            let exprs = self
+                .projection
+                .iter()
+                .map(|projection| &projection.expr)
+                .chain(self.filter.iter());
+            Some(Arc::new(ReadColumns::try_new(
+                exprs,
+                self.table_schema.table_schema(),
+                self.table_schema.file_schema(),
+            )?))
+        } else {
+            None
+        };
+
+        Ok(self.read_columns.get_or_init(|| read_columns).clone())
+    }
+
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
@@ -289,6 +321,7 @@ impl FileOpener for VortexOpener {
 
         let mut projection = self.projection.clone();
         let (mut filter, dynamic_filters) = self.split_dynamic_filters();
+        let read_columns = self.read_columns()?;
 
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
@@ -301,7 +334,10 @@ impl FileOpener for VortexOpener {
         let scan_concurrency = self.scan_concurrency;
         let chunk_budget = self.chunk_budget.clone();
         let scan_v2 = self.scan_v2;
-        let file_pruning_cache = self.table_schema.table_partition_cols().is_empty()
+        let file_pruning_cache = self
+            .table_schema
+            .table_partition_cols()
+            .is_empty()
             .then(|| Arc::clone(&self.file_pruning_cache));
 
         let expr_converter = Arc::clone(&self.expression_converter);
@@ -361,9 +397,13 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
+            let logical_file_schema = read_columns
+                .as_ref()
+                .map_or(&unified_file_schema, |read_columns| read_columns.schema());
             let this_file_schema = opener.file_physical_schema(&file, &vxf)?;
+
             let expr_adapter = expr_adapter_factory.create(
-                Arc::clone(&unified_file_schema),
+                Arc::clone(logical_file_schema),
                 Arc::clone(&this_file_schema),
             )?;
 
@@ -556,6 +596,12 @@ impl FileOpener for VortexOpener {
                 {
                     builder = builder.with_selection(selection.clone());
                 }
+                // A shredded Variant stores its schema in a segment. Resolve deferred metadata
+                // before the synchronous planner asks for the dtypes of the layout's children.
+                let mut builder = EngineScanBuilder::from(builder);
+                builder.resolve_io().await.map_err(|e| {
+                    exec_datafusion_err!("Failed to load Vortex scan metadata: {e}")
+                })?;
                 let handle = vxf.session().handle();
                 // Lowering and planning a wide file is real CPU: it runs where compute runs.
                 let scan = handle
@@ -769,27 +815,39 @@ impl VortexOpener {
         file: &PartitionedFile,
         vxf: &VortexFile,
     ) -> DFResult<SchemaRef> {
+        // Two reads can narrow the table to the same schema yet prune the file differently.
+        let read_columns = self.read_columns()?;
         if let Some(entry) = self.file_schemas.get(&file.object_meta.location)
             && entry.value().0.matches_meta(&file.object_meta)
+            && entry.value().1.0 == read_columns
         {
-            return Ok(Arc::clone(&entry.value().1));
+            return Ok(Arc::clone(&entry.value().1.1));
         }
 
-        let unified_file_schema = self.table_schema.file_schema();
+        let logical_file_schema = read_columns
+            .as_ref()
+            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let read_dtype = read_columns
+            .as_ref()
+            .map(|columns| columns.prune_dtype(vxf.dtype()));
         let schema = Arc::new(
-            calculate_physical_schema(vxf.dtype(), unified_file_schema, &self.session.arrow())
-                .map_err(|e| {
-                    exec_datafusion_err!(
-                        "Failed to compute the physical schema of {}: {e}",
-                        file.path()
-                    )
-                })?,
+            calculate_physical_schema(
+                read_dtype.as_ref().unwrap_or_else(|| vxf.dtype()),
+                logical_file_schema,
+                &self.session.arrow(),
+            )
+            .map_err(|e| {
+                exec_datafusion_err!(
+                    "Failed to compute the physical schema of {}: {e}",
+                    file.path()
+                )
+            })?,
         );
         self.file_schemas.insert(
             file.object_meta.location.clone(),
             (
                 ObjectGeneration::from_meta(&file.object_meta),
-                Arc::clone(&schema),
+                (read_columns, Arc::clone(&schema)),
             ),
         );
         Ok(schema)
@@ -866,12 +924,15 @@ impl VortexOpener {
         };
         let split_rows = row_range.end - row_range.start;
 
-        let unified_file_schema = Arc::clone(self.table_schema.file_schema());
+        let read_columns = self.read_columns()?;
+        let logical_file_schema = read_columns
+            .as_ref()
+            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
         let this_file_schema = self.file_physical_schema(file, vxf)?;
 
         let expr_adapter = self
             .expr_adapter_factory
-            .create(unified_file_schema, Arc::clone(&this_file_schema))?;
+            .create(Arc::clone(logical_file_schema), Arc::clone(&this_file_schema))?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
         let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
         let target_arrow_type = adapted.data_type(&this_file_schema)?;
@@ -919,10 +980,13 @@ impl VortexOpener {
             return Ok(Some(0));
         }
         let this_file_schema = self.file_physical_schema(file, vxf)?;
-        let expr_adapter = self.expr_adapter_factory.create(
-            Arc::clone(self.table_schema.file_schema()),
-            Arc::clone(&this_file_schema),
-        )?;
+        let read_columns = self.read_columns()?;
+        let logical_file_schema = read_columns
+            .as_ref()
+            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let expr_adapter = self
+            .expr_adapter_factory
+            .create(Arc::clone(logical_file_schema), Arc::clone(&this_file_schema))?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
         let (filter, dynamic_filters) = self.split_dynamic_filters();
         if !dynamic_filters.is_empty() {
@@ -1315,14 +1379,17 @@ mod tests {
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
     use vortex::array::arrays::PrimitiveArray;
-    use vortex::array::arrays::StructArray as VortexStructArray;
+    use vortex::array::arrays::StructArray as VxStruct;
+    use vortex::array::arrays::VarBinViewArray;
     use vortex::array::optimizer::kernels::ArrayKernelsExt;
+    use vortex::array::validity::Validity;
     use vortex::buffer::Buffer;
     use vortex::dtype::Nullability;
     use vortex::dtype::PType;
     use vortex::dtype::StructFields;
     use vortex::editions::EditionSessionExt;
     use vortex::editions::UNSTABLE;
+    use vortex::encodings::parquet_variant::ParquetVariant;
     use vortex::expr::and;
     use vortex::expr::byte_length;
     use vortex::expr::eq;
@@ -1629,6 +1696,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -1676,6 +1744,39 @@ mod tests {
                 _ => panic!("expected a scan counter"),
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_opens_shredded_variant_with_deferred_schema() -> anyhow::Result<()> {
+        let session = VortexSession::default();
+        session.enable_edition(UNSTABLE)?;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "shredded.vortex";
+        // An empty Variant dictionary still has a single zero offset.
+        let metadata = VarBinViewArray::from_iter_bin([b"\x01\x00\x00"; 3]).into_array();
+        let values = PrimitiveArray::from_iter([10i32, 20, 30]).into_array();
+        let variant = ParquetVariant::try_new(Validity::NonNullable, metadata, None, Some(values))?;
+        let table = VxStruct::from_fields(&[("data", variant.into_array())])?.into_array();
+        let schema = Arc::new(session.arrow().to_arrow_schema(table.dtype())?);
+        let mut write = ObjectStoreWrite::new(Arc::clone(&store), &Path::from(path)).await?;
+        let summary = session
+            .write_options()
+            .write(&mut write, table.to_array_stream())
+            .await?;
+        write.shutdown().await?;
+
+        // Reopen from the object store so the shredded dtype is only available in a segment.
+        let mut opener = make_opener(store, TableSchema::from(Arc::clone(&schema)), None);
+        opener.scan_v2 = true;
+        let batches = opener
+            .open(PartitionedFile::new(path, summary.size()))?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let batch = concat_batches(&schema, &batches)?;
+        let actual = session.arrow().from_arrow_record_batch(batch, &schema)?;
+        assert_arrays_eq!(actual, table, &mut session.create_execution_ctx());
         Ok(())
     }
 
@@ -2353,6 +2454,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2450,6 +2552,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2638,6 +2741,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2708,6 +2812,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2929,6 +3034,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -3519,6 +3625,7 @@ mod tests {
                 .get(&path)
                 .expect("file schema should be cached")
                 .value()
+                .1
                 .1,
         );
         let cached_splits = (!scan_v2).then(|| {
@@ -3541,7 +3648,7 @@ mod tests {
         assert_eq!(opener.file_schemas.len(), 1);
         assert!(Arc::ptr_eq(
             &cached_schema,
-            &opener.file_schemas.get(&path).unwrap().value().1,
+            &opener.file_schemas.get(&path).unwrap().value().1.1,
         ));
         if let Some(cached_splits) = cached_splits {
             assert_eq!(opener.natural_splits.len(), 1);
@@ -3944,7 +4051,12 @@ mod tests {
             end: i64::try_from(meta.size / 2)?,
         });
         if !scan_v2 {
-            assert!(opener.projected_column_stats(&empty_split, 1).await?.is_none());
+            assert!(
+                opener
+                    .projected_column_stats(&empty_split, 1)
+                    .await?
+                    .is_none()
+            );
         } else {
             let (empty_rows, empty_stats) = opener
                 .projected_column_stats(&empty_split, 1)
@@ -4046,7 +4158,7 @@ mod tests {
         let opt_val =
             PrimitiveArray::from_option_iter([Some(10i64), None, Some(20), Some(30)]).into_array();
         let array =
-            VortexStructArray::from_fields(&[("ts", ts), ("opt_val", opt_val)])?.into_array();
+            VxStruct::from_fields(&[("ts", ts), ("opt_val", opt_val)])?.into_array();
 
         let strategy = WriteStrategyBuilder::from_session(&session)
             .with_row_block_size(2)

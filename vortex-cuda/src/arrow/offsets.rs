@@ -22,8 +22,8 @@ use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
-use crate::cub::exclusive_sum_i32;
 use crate::executor::CudaExecutionCtx;
+use crate::prefix_scan::exclusive_sum_i32;
 
 pub(crate) struct I32Offsets {
     pub(crate) buffer: BufferHandle,
@@ -79,7 +79,7 @@ where
             .arg(&len_u64);
     })?;
 
-    let offsets = exclusive_sum_i32(&scan_input, scan_len, ctx)?;
+    let offsets = exclusive_sum_i32(&scan_input, ctx)?;
     let [status, total] = read_offset_summary(&offsets, offset_summary, ctx).await?;
     match status {
         0 => {}
@@ -112,4 +112,39 @@ pub(super) async fn read_offset_summary(
     let summary = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(summary)?));
     let summary = Buffer::<u32>::from_byte_buffer(summary.try_to_host()?.await?);
     Ok([summary[0], summary[1]])
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::error::VortexExpect;
+    use vortex::error::VortexResult;
+
+    use super::i32_offsets_from_lengths;
+    use crate::CudaSession;
+
+    /// Checks that negative lengths and overflowing intermediate offsets are rejected.
+    ///
+    /// Checking only the final offset would miss the overflow case: the last sum wraps back
+    /// to 7, even though an earlier offset wrapped to -2.
+    #[rstest]
+    #[case::negative_length([1, -1, 2], "cannot build Arrow offsets from a negative length")]
+    #[case::intermediate_overflow(
+        [i32::MAX, i32::MAX, 9],
+        "length sum exceeds Arrow i32 offset range"
+    )]
+    #[crate::test]
+    async fn test_i32_offsets_from_lengths_rejects_invalid_lengths(
+        #[case] lengths: [i32; 3],
+        #[case] expected_error: &str,
+    ) -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let err = i32_offsets_from_lengths(PrimitiveArray::from_iter(lengths), &mut ctx)
+            .await
+            .err()
+            .vortex_expect("invalid lengths must not produce an allocation size");
+        assert!(err.to_string().contains(expected_error), "{err}");
+        Ok(())
+    }
 }
