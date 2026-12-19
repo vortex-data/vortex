@@ -22,6 +22,7 @@ use vortex_session::VortexSession;
 
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UselessConjuncts;
 use crate::scan::metrics::ScanRecorder;
 
 /// This future returns the projected rows of one split or `None`.
@@ -132,6 +133,16 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
         let mut remaining = BitVec::from_elem(filter.conjuncts().len(), true);
         while let Some(idx) = filter.next_conjunct(&remaining) {
             remaining.set(idx, false);
+            // A unit with dynamic expressions is always evaluated.
+            let skippable = ctx
+                .useless_conjuncts
+                .as_deref()
+                .filter(|_| dynamic_versions[idx].is_none());
+            if skippable.is_some_and(|useless| useless.skips(idx)) {
+                // It has kept every row. `FilterExpr` reorders units only once each has a sample.
+                filter.report_selectivity(idx, 1.0);
+                continue;
+            }
             let conjunct = &filter.conjuncts()[idx];
 
             // If the dynamic expression has changed since pruning, re-run the pruning.
@@ -153,6 +164,9 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
             let conjunct_mask = reader
                 .filter_evaluation(&row_range, conjunct, MaskFuture::ready(mask))?
                 .await?;
+            if let Some(useless) = skippable {
+                useless.report(idx, conjunct_mask.true_count() < input_true_count);
+            }
             filter.report_selectivity(
                 idx,
                 conditional_selectivity(input_true_count, conjunct_mask.true_count()),
@@ -215,6 +229,8 @@ fn conditional_selectivity(input_true_count: usize, output_true_count: usize) ->
 pub(crate) struct TaskContext {
     /// The shared filter expression.
     pub filter: Option<Arc<FilterExpr>>,
+    /// Set when the scan may skip filter units that reject no rows.
+    pub(crate) useless_conjuncts: Option<Arc<UselessConjuncts>>,
     /// The layout reader.
     pub reader: LayoutReaderRef,
     /// The projection expression to apply to gather the scanned rows.

@@ -39,6 +39,7 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
+use crate::scan::filter::UselessConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -90,6 +91,8 @@ pub struct ScanBuilder<A> {
     /// The row-offset assigned to the first row of the file. Used by the `row_idx` expression,
     /// but not by the scan [`Selection`] which remains relative.
     row_offset: u64,
+    /// See [`Self::with_skip_useless_conjuncts`].
+    skip_useless_conjuncts: bool,
 }
 
 impl ScanBuilder<ArrayRef> {
@@ -117,6 +120,7 @@ impl ScanBuilder<ArrayRef> {
             metrics: None,
             limit: None,
             row_offset: 0,
+            skip_useless_conjuncts: false,
         }
     }
 
@@ -317,6 +321,19 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self.with_some_limit(Some(limit))
     }
 
+    /// Lets the scan stop evaluating a filter conjunct that rejected no rows on its first splits.
+    /// The scan still evaluates it now and then, and never skips it again once it rejects a row.
+    /// Conjuncts on the same field are judged together, and conjuncts with dynamic expressions are
+    /// always evaluated.
+    ///
+    /// The scan may then return rows the filter rejects, and the projection and [`map`](Self::map)
+    /// run on them. Enable it only if the caller applies the filter again and the projection
+    /// accepts such rows. Ignored with a row limit. Off by default.
+    pub fn with_skip_useless_conjuncts(mut self, skip: bool) -> Self {
+        self.skip_useless_conjuncts = skip;
+        self
+    }
+
     /// Draw rows from a budget shared with sibling partitions instead of a limit of its own.
     pub(crate) fn with_shared_limit(mut self, limit: RowLimit) -> Self {
         self.limit = Some(ScanLimit::Shared(limit));
@@ -354,6 +371,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             metrics: self.metrics,
             limit: self.limit,
             row_offset: self.row_offset,
+            skip_useless_conjuncts: self.skip_useless_conjuncts,
             map_fn: Arc::new(move |a| old_map_fn(a).and_then(&map_fn)),
         }
     }
@@ -413,6 +431,10 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
+        // Extra rows would count against the limit.
+        let skip = self.skip_useless_conjuncts && bound_filter.is_some() && self.limit.is_none();
+        let useless_conjuncts = skip.then(Arc::<UselessConjuncts>::default);
+
         Ok(RepeatedScan::new(
             self.session.clone(),
             layout_reader,
@@ -428,6 +450,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.metrics,
             self.limit,
             dtype,
+            useless_conjuncts,
         ))
     }
 
@@ -533,6 +556,7 @@ pub fn referenced_field_masks(
 
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -549,6 +573,7 @@ mod test {
     use futures::task::noop_waker_ref;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
@@ -559,12 +584,14 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
     use vortex_expr::BoundExpression;
     use vortex_expr::ExactBoundExpr;
+    use vortex_expr::Expression;
     use vortex_expr::and;
     use vortex_expr::col;
     use vortex_expr::eq;
@@ -577,6 +604,7 @@ mod test {
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::expr::dynamic;
     use vortex_io::runtime::BlockingRuntime;
     use vortex_io::runtime::single::SingleThreadRuntime;
     use vortex_io::runtime::tokio::TokioRuntime;
@@ -1441,6 +1469,123 @@ mod test {
             assert!(sparse_err.to_string().contains("must be greater than zero"));
         }
 
+        Ok(())
+    }
+
+    fn keep_start(row: u64) -> bool {
+        row < 48
+    }
+
+    fn kept(rows: u16, keep_row: fn(u64) -> bool) -> Vec<i32> {
+        (0..rows)
+            .filter(|&row| keep_row(row.into()))
+            .map(i32::from)
+            .collect()
+    }
+
+    /// Scans `rows` rows in splits of 8, one split at a time, where every filter unit keeps the
+    /// rows of `keep_row`. Returns the rows and the evaluated units.
+    fn scan(
+        rows: u16,
+        keep_row: fn(u64) -> bool,
+        filter: Expression,
+        configure: impl FnOnce(ScanBuilder<ArrayRef>) -> ScanBuilder<ArrayRef>,
+    ) -> VortexResult<(Vec<i32>, Vec<BoundExpression>)> {
+        let runtime = SingleThreadRuntime::default();
+        let evaluated = Arc::new(Mutex::new(Vec::new()));
+        let reader = Arc::new(
+            TestLayoutReader::new(rows.into())
+                .with_split_size(8)
+                .with_keep_row(keep_row)
+                .with_filter_exprs(Arc::clone(&evaluated)),
+        );
+        let filter = filter.bind(reader.dtype())?;
+        let builder = ScanBuilder::new(session_with_handle(runtime.handle()), reader)
+            .with_filter(filter)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(1));
+        let values = collect_scan_values(configure(builder).into_array_iter(&runtime)?)?;
+        drain_runtime(&runtime);
+        Ok((values, evaluated.lock().clone()))
+    }
+
+    fn skipping(builder: ScanBuilder<ArrayRef>) -> ScanBuilder<ArrayRef> {
+        builder.with_skip_useless_conjuncts(true)
+    }
+
+    #[test]
+    fn skips_a_useless_conjunct_until_a_probe() -> VortexResult<()> {
+        let (values, evaluated) = scan(512, keep_start, gt_eq(root(), lit(0)), skipping)?;
+
+        // Splits 1 to 4 reject nothing and switch the unit off, the probe on split 35 switches
+        // it on.
+        assert_eq!(values, (0..272).collect::<Vec<_>>());
+        assert_eq!(evaluated.len(), 4 + 1 + 29);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::off(keep_start, false, None)]
+    #[case::with_limit(keep_start, true, Some(200))]
+    #[case::rejects_a_row_per_split(|row| row % 8 != 7, true, None)]
+    fn applies_the_filter_exactly(
+        #[case] keep_row: fn(u64) -> bool,
+        #[case] skip: bool,
+        #[case] limit: Option<u64>,
+    ) -> VortexResult<()> {
+        let (values, _) = scan(512, keep_row, gt_eq(root(), lit(0)), |builder| {
+            builder
+                .with_skip_useless_conjuncts(skip)
+                .with_some_limit(limit)
+        })?;
+        assert_eq!(values, kept(512, keep_row));
+        Ok(())
+    }
+
+    #[test]
+    fn never_skips_a_dynamic_conjunct() -> VortexResult<()> {
+        let int = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let fixed = gt_eq(root(), lit(0));
+        let varying = dynamic(
+            CompareOperator::Lt,
+            || Some(1000.into()),
+            int.clone(),
+            true,
+            root(),
+        );
+        let (_, evaluated) = scan(512, keep_all, and(fixed.clone(), varying.clone()), skipping)?;
+
+        let evaluations = |unit: Expression| -> VortexResult<usize> {
+            let unit = unit.bind(&int)?;
+            Ok(evaluated.iter().filter(|expr| **expr == unit).count())
+        };
+        assert_eq!(evaluations(fixed)?, 4 + 1);
+        assert_eq!(evaluations(varying)?, 64);
+        Ok(())
+    }
+
+    #[test]
+    fn executions_share_skipped_conjuncts() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let evaluated = Arc::new(Mutex::new(Vec::new()));
+        let reader = Arc::new(
+            TestLayoutReader::new(64)
+                .with_split_size(8)
+                .with_filter_exprs(Arc::clone(&evaluated)),
+        );
+        let filter = gt_eq(root(), lit(0)).bind(reader.dtype())?;
+        let prepared = skipping(ScanBuilder::new(
+            session_with_handle(runtime.handle()),
+            reader,
+        ))
+        .with_filter(filter)
+        .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+        .prepare()?;
+
+        for _ in 0..2 {
+            collect_scan_values(prepared.execute_array_iter(None, &runtime)?)?;
+            drain_runtime(&runtime);
+        }
+        assert_eq!(evaluated.lock().len(), 4);
         Ok(())
     }
 }

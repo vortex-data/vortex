@@ -41,6 +41,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
+use crate::scan::filter::UselessConjuncts;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
@@ -79,6 +80,8 @@ pub struct RepeatedScan<A> {
     limit: Option<ScanLimit>,
     /// The dtype of the projected arrays.
     dtype: DType,
+    /// Set when the scan may skip filter units that reject no rows.
+    useless_conjuncts: Option<Arc<UselessConjuncts>>,
 }
 
 /// Split tasks for one scan execution.
@@ -167,6 +170,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         metrics: Option<ScanMetrics>,
         limit: Option<ScanLimit>,
         dtype: DType,
+        useless_conjuncts: Option<Arc<UselessConjuncts>>,
     ) -> Self {
         Self {
             session,
@@ -183,6 +187,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             metrics,
             limit,
             dtype,
+            useless_conjuncts,
         }
     }
 
@@ -193,6 +198,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 .filter
                 .clone()
                 .map(|filter| Arc::new(FilterExpr::new(filter))),
+            useless_conjuncts: self.useless_conjuncts.clone(),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
             session: self.session.clone(),

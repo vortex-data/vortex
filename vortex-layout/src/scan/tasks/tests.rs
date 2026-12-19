@@ -161,6 +161,7 @@ fn scan_counters_after_deferred_pruning(
     let usage = Arc::new(ScanUsage::default());
     let ctx = Arc::new(TaskContext {
         filter: Some(Arc::new(FilterExpr::new(predicate))),
+        useless_conjuncts: None,
         reader: Arc::<DeferredReader>::clone(&reader),
         projection: BoundExpression::new_root(reader.dtype.clone()),
         session: SCAN_SESSION.clone(),
