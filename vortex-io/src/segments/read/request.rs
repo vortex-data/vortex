@@ -14,7 +14,10 @@ use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 
+use crate::CoalescedReadAtRequest;
+use crate::ReadAtRequest;
 use crate::segments::slot::Completer;
 
 /// An I/O request, either a single read or a coalesced set of reads.
@@ -57,11 +60,43 @@ impl IoRequest {
         }
     }
 
+    pub fn to_coalesced_request(&self) -> CoalescedReadAtRequest {
+        let request = ReadAtRequest::new(self.offset(), self.len(), self.alignment());
+        match &self.0 {
+            IoRequestInner::Single(_) => CoalescedReadAtRequest::single(request),
+            IoRequestInner::Coalesced(coalesced) => {
+                let sub_ranges = coalesced
+                    .requests
+                    .iter()
+                    .map(|req| ReadAtRequest::new(req.offset, req.length, req.alignment))
+                    .collect();
+                CoalescedReadAtRequest::coalesced(request, sub_ranges)
+            }
+        }
+    }
+
     /// Resolves the request with the given result.
     pub fn resolve(self, result: VortexResult<BufferHandle>) {
         match self.0 {
             IoRequestInner::Single(req) => req.resolve(result),
             IoRequestInner::Coalesced(req) => req.resolve(result),
+        }
+    }
+
+    pub fn resolve_scattered(self, results: Vec<VortexResult<BufferHandle>>) {
+        match self.0 {
+            IoRequestInner::Single(req) => {
+                let count = results.len();
+                let mut iter = results.into_iter();
+                let result = match (iter.next(), iter.next()) {
+                    (Some(res), None) => validate_sub_result(&req, res),
+                    _ => Err(vortex_err!(
+                        "FileSegmentSource: expected 1 scattered buffer for single request, got {count}",
+                    )),
+                };
+                req.resolve(result);
+            }
+            IoRequestInner::Coalesced(req) => req.resolve_scattered(results),
         }
     }
 }
@@ -229,4 +264,41 @@ impl CoalescedRequest {
             }
         }
     }
+
+    pub fn resolve_scattered(self, results: Vec<VortexResult<BufferHandle>>) {
+        if results.len() != self.requests.len() {
+            let e = Arc::new(vortex_err!(
+                "FileSegmentSource: expected {} scattered buffers but received {}. {:?}",
+                self.requests.len(),
+                results.len(),
+                self
+            ));
+            for req in self.requests {
+                req.resolve(Err(VortexError::from(Arc::clone(&e))));
+            }
+            return;
+        }
+
+        for (req, result) in self.requests.into_iter().zip(results) {
+            let result = validate_sub_result(&req, result);
+            req.resolve(result);
+        }
+    }
+}
+
+fn validate_sub_result(
+    req: &ReadRequest,
+    result: VortexResult<BufferHandle>,
+) -> VortexResult<BufferHandle> {
+    result.and_then(|buffer| {
+        if req.length != buffer.len() {
+            return Err(vortex_err!(
+                "FileSegmentSource: expected buffer of length {} but received {}. {:?}",
+                req.length,
+                buffer.len(),
+                req
+            ));
+        }
+        buffer.ensure_aligned(req.alignment)
+    })
 }
