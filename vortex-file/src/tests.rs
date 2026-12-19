@@ -4828,6 +4828,32 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
+async fn content_defined_splits_survive_input_batch_boundaries() -> VortexResult<()> {
+    // With the default GEAR mask the first eligible cut in this sequence is after row 36,162.
+    let array = PrimitiveArray::from_iter(0..50_000i64).into_array();
+    for batch_size in [50_000, 4096] {
+        let batches = (0..array.len())
+            .step_by(batch_size)
+            .map(|start| array.slice(start..(start + batch_size).min(array.len())))
+            .collect::<Vec<_>>();
+        let input = ArrayStreamAdapter::new(array.dtype().clone(), futures::stream::iter(batches));
+        let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+            .with_content_defined_chunking(ContentDefinedChunkingOptions::default())
+            .build();
+        let mut buf = ByteBufferMut::empty();
+        SESSION
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut buf, input)
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        assert_eq!(file.splits()?, [0..36_162, 36_162..50_000]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
 async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
 

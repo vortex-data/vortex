@@ -98,6 +98,13 @@ fn cuts_for(rows: &[u64], options: &ContentDefinedChunkingOptions) -> VortexResu
 }
 
 #[test]
+fn sequential_values_have_stable_cut_positions() -> VortexResult<()> {
+    let rows = (0..1024u64).collect::<Vec<_>>();
+    assert_eq!(cuts_for(&rows, &test_options())?, [598, 905]);
+    Ok(())
+}
+
+#[test]
 fn cuts_respect_min_and_max_sizes() -> VortexResult<()> {
     let rows = random_rows(0, 100_000);
     let options = test_options();
@@ -220,19 +227,17 @@ fn assert_cuts_resynchronize(
     options: &ContentDefinedChunkingOptions,
 ) {
     let resync_rows = 3 * (options.max_chunk_bytes as usize / 8);
-    let tail1: Vec<_> = cuts1
-        .iter()
-        .filter(|&&cut| cut > edit_at + resync_rows)
-        .map(|cut| len1 - cut)
-        .collect();
-    let tail2: HashSet<_> = cuts2.iter().map(|cut| len2 - cut).collect();
-    assert!(!tail1.is_empty());
-    for end_distance in tail1 {
-        assert!(
-            tail2.contains(&end_distance),
-            "cut at end-distance {end_distance} did not re-synchronize"
-        );
-    }
+    // Compare the same suffix on both sides, including any extra cuts after the edit.
+    let suffix_len = len1 - edit_at - resync_rows;
+    let suffix = |cuts: &[usize], len: usize| {
+        cuts.iter()
+            .map(|cut| len - cut)
+            .filter(|&distance| distance < suffix_len)
+            .collect::<Vec<_>>()
+    };
+    let original = suffix(cuts1, len1);
+    assert!(!original.is_empty());
+    assert_eq!(suffix(cuts2, len2), original);
 }
 
 #[test]
