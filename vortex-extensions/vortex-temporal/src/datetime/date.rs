@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -112,6 +114,10 @@ impl ExtVTable for Date {
         let ptype = date_ptype(metadata)
             .vortex_expect("Date::validate_metadata accepts only days and milliseconds");
         DType::Primitive(ptype, Nullability::NonNullable)
+    }
+
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Ord)
     }
 
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {

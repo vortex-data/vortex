@@ -7,27 +7,25 @@ use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::dtype::NativePType;
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
-use vortex_cub::filter::CubFilterable;
-use vortex_cuda_driver::DeviceRepr;
 
 use crate::CudaExecutionCtx;
-use crate::kernel::filter::filter_sized;
+use crate::filter::FilterElement;
+use crate::kernel::filter::filter_fixed_width;
 
-/// Execute a filter operation over the primitive array on a GPU.
-pub(super) async fn filter_primitive<T>(
+/// Filters primitive values at their native width.
+///
+/// Applying the same mask to validity keeps nulls at their selected positions.
+pub(super) fn filter_primitive<T: NativePType + FilterElement>(
     array: PrimitiveArray,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
-) -> VortexResult<Canonical>
-where
-    T: NativePType + DeviceRepr + CubFilterable + Send + Sync + 'static,
-{
+) -> VortexResult<Canonical> {
     let PrimitiveDataParts {
         buffer, validity, ..
     } = array.into_data_parts();
 
     let filtered_validity = validity.filter(&mask)?;
-    let filtered_values = filter_sized::<T>(buffer, mask, ctx).await?;
+    let filtered_values = filter_fixed_width::<T>(buffer, mask, ctx)?;
 
     Ok(Canonical::Primitive(PrimitiveArray::from_buffer_handle(
         filtered_values,
@@ -45,6 +43,7 @@ mod tests {
     use vortex::array::arrays::FilterArray;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::assert_arrays_eq;
+    use vortex::dtype::half::f16;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::mask::Mask;
@@ -53,6 +52,7 @@ mod tests {
 
     use crate::CanonicalCudaExt;
     use crate::FilterExecutor;
+    use crate::executor::CudaArrayExt;
     use crate::executor::CudaExecute;
     use crate::session::CudaSession;
 
@@ -66,6 +66,11 @@ mod tests {
     #[case::i32_dense(
         PrimitiveArray::from_iter([10i32, 20, 30, 40, 50]),
         Mask::from_iter([true, true, true, false, true])
+    )]
+    // The five-bit shift selects row 8192, the only row in the final tile.
+    #[case::i32_shifted_multi_tile(
+        PrimitiveArray::from_iter(0..8193i32),
+        Mask::from_iter((0..16_384).map(|i| i % 7 == 0)).slice(5..5 + 8193)
     )]
     #[case::i64_large(
         PrimitiveArray::from_iter((0..1000i64).collect::<Vec<_>>()),
@@ -102,36 +107,35 @@ mod tests {
             .await?
             .into_array();
 
-        assert_arrays_eq!(filter_array, gpu_result, &mut ctx);
+        assert_arrays_eq!(gpu_result, filter_array, &mut ctx);
 
         Ok(())
     }
 
     #[crate::test]
-    async fn test_gpu_filter_large_array() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create CUDA execution context");
+    async fn test_gpu_filter_f16_preserves_bits() -> VortexResult<()> {
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let input = PrimitiveArray::from_iter(
+            [0x8000, 0x0000, 0x7d55, 0x0001, 0x3c00, 0xfc00, 0xc100].map(f16::from_bits),
+        );
+        let mask = Mask::from_iter([true, false, true, true, false, true, true]);
+        let filter_array = FilterArray::try_new(input.clone().into_array(), mask)?;
+        let gpu_result = filter_array
+            .into_array()
+            .execute_cuda(&mut cuda_ctx)
+            .await?;
+        assert!(gpu_result.as_primitive().buffer_handle().is_on_device());
+        assert_eq!(gpu_result.dtype(), input.dtype());
 
-        // Create a large array to test multi-block execution
-        let data: Vec<i32> = (0..2050).collect();
-        let input = PrimitiveArray::from_iter(data);
-
-        // Select every 7th element
-        let mask = Mask::from_iter((0..2050).map(|i| i % 7 == 0));
-
-        let filter_array = FilterArray::try_new(input.into_array(), mask)?;
-
-        let gpu_result = FilterExecutor
-            .execute(filter_array.clone().into_array(), &mut cuda_ctx)
-            .await
-            .vortex_expect("GPU filter failed")
-            .into_host(cuda_ctx.execution_ctx())
-            .await?
-            .into_array();
-
-        assert_eq!(filter_array.len(), gpu_result.len());
-        assert_arrays_eq!(filter_array, gpu_result, &mut ctx);
+        // Float equality cannot distinguish signed zeros or check a NaN payload.
+        let result = gpu_result.into_host(cuda_ctx.execution_ctx()).await?;
+        let bits = result
+            .as_primitive()
+            .as_slice::<f16>()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>();
+        assert_eq!(bits, [0x8000, 0x7d55, 0x0001, 0xfc00, 0xc100]);
 
         Ok(())
     }

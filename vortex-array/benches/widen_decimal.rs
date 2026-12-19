@@ -10,6 +10,8 @@
 //! [`WidenArray::encode_decimal`] selects the child buffers outside the timed region.
 //!
 //! Casts from precision 38 to 76 measure lazy construction for canonical and `Widen` inputs.
+//! Lazy construction uses batches of 64 fresh inputs to amortize allocator-state effects. Input
+//! setup and output destruction stay outside timing; cast allocations remain inside it.
 //! A canonical-input cast also measures execution through the copy into `i256` values.
 
 use std::fmt;
@@ -280,19 +282,29 @@ fn execute(bencher: Bencher, case: Case) {
 }
 
 #[divan::bench(args = cast_cases())]
-fn cast_lazy(bencher: Bencher, case: Case) {
+fn cast_lazy_batch64(bencher: Bencher, case: Case) {
+    const BATCH_SIZE: usize = 64;
     let values = case.values();
     let target = DType::Decimal(DecimalDType::new(76, SCALE), Nullability::NonNullable);
 
-    bench_case(
-        bencher,
-        || values.array(case),
-        |array, _ctx| {
-            array
-                .cast(target.clone())
-                .vortex_expect("a same-scale precision increase is valid")
-        },
-    );
+    bencher
+        .with_inputs(|| {
+            let inputs = (0..BATCH_SIZE)
+                .map(|_| Some((values.array(case), SESSION.create_execution_ctx())))
+                .collect::<Vec<_>>();
+            (inputs, vec![None; BATCH_SIZE])
+        })
+        .bench_refs(|(inputs, outputs)| {
+            for (input, output) in inputs.iter_mut().zip(outputs) {
+                let (array, ctx) = input.take().vortex_expect("each cast has a fresh input");
+                *output = Some(divan::black_box(
+                    array
+                        .cast(target.clone())
+                        .vortex_expect("a same-scale precision increase is valid"),
+                ));
+                drop(ctx);
+            }
+        });
 }
 
 #[divan::bench]

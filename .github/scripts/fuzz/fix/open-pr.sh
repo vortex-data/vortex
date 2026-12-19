@@ -17,7 +17,7 @@ fi
 # Don't use "Closes" because a nightly fuzzer run will close the issue
 # if it's not reproduced
 summary="$(jq -r '(.summary | strings // "") | gsub("^\\s+|\\s+$"; "")' \
-  "$REVIEW_FILE")"
+  "$WORK_DIR/review.json")"
 {
   echo "- Tracking Issue: #$ISSUE_NUMBER"
   if [[ -n "$summary" ]]; then
@@ -47,7 +47,7 @@ pr_url="$(
 echo "Created draft pull request: $pr_url"
 echo "url=$pr_url" >> "$GITHUB_OUTPUT"
 
-findings="$(jq -r "$FINDINGS_JQ" "$REVIEW_FILE")"
+findings="$(jq -r "$FINDINGS_JQ" "$WORK_DIR/review.json")"
 if [[ -n "$findings" ]]; then
   {
     echo "Review nits from \`fuzz-fix-review\`:"

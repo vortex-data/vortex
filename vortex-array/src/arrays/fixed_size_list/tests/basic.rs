@@ -221,7 +221,7 @@ fn test_deserialize_invalid_children_count() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("expected 1 or 2 children, got 0"),
+        err.to_string().contains("Expected 1 or 2 children, got 0"),
         "unexpected error: {err}"
     );
 
@@ -243,7 +243,7 @@ fn test_deserialize_invalid_children_count() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("expected 1 or 2 children, got 3"),
+        err.to_string().contains("Expected 1 or 2 children, got 3"),
         "unexpected error: {err}"
     );
 }

@@ -27,6 +27,7 @@ use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::VortexReadAt;
 use vortex::io::runtime::BlockingRuntime;
+use vortex::io::runtime::Handle;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
@@ -442,20 +443,93 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_delete(
             return Ok(());
         }
 
-        let store_url = parse_uri_or_path(&delete_uris[0])?;
-
         let properties = extract_properties(env, &options)?;
-
-        let (fs, _path) = object_store_fs(&store_url, &properties, session.handle())?;
-
-        RUNTIME.block_on(async {
-            for uri in delete_uris {
-                let url = parse_uri_or_path(&uri)?;
-                fs.delete(url.path()).await?;
-            }
-            VortexResult::Ok(())
-        })?;
-
+        delete_files(&delete_uris, &properties, session.handle())?;
         Ok(())
     });
+}
+
+fn delete_files(
+    uris: &[String],
+    properties: &HashMap<String, String>,
+    handle: Handle,
+) -> VortexResult<()> {
+    let mut targets = Vec::with_capacity(uris.len());
+    for uri in uris {
+        let url = parse_uri_or_path(uri)?;
+        targets.push(object_store_fs(&url, properties, handle.clone())?);
+    }
+
+    RUNTIME.block_on(async {
+        for (fs, path) in targets {
+            fs.delete(&path).await?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use object_store::ObjectStoreExt;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::object_store::make_object_store;
+
+    #[rstest]
+    #[case::space("a b.vortex", "a%20b.vortex")]
+    #[case::hash("a#b.vortex", "a%23b.vortex")]
+    #[case::percent("a%20b.vortex", "a%2520b.vortex")]
+    fn test_delete_keeps_encoded_sibling(
+        #[case] name: &str,
+        #[case] encoded: &str,
+    ) -> VortexResult<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join(name);
+        let sibling = dir.path().join(encoded);
+        fs::write(&target, [])?;
+        fs::write(&sibling, [])?;
+
+        let uris = [target.display().to_string()];
+        delete_files(&uris, &HashMap::new(), RUNTIME.handle())?;
+
+        assert!(!target.try_exists()?);
+        assert!(sibling.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_delete_across_stores() -> VortexResult<()> {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("local.vortex");
+        fs::write(&local, [])?;
+        let remote = "memory:///remote.vortex";
+        let properties = HashMap::new();
+        let (store, path) = make_object_store(&parse_uri_or_path(remote)?, &properties)?;
+        RUNTIME.block_on(store.put(&path, Default::default()))?;
+
+        let uris = [remote.into(), local.display().to_string()];
+        delete_files(&uris, &properties, RUNTIME.handle())?;
+
+        assert!(!local.try_exists()?);
+        assert!(matches!(
+            RUNTIME.block_on(store.head(&path)),
+            Err(object_store::Error::NotFound { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_delete_resolves_all_uris_before_deleting() -> VortexResult<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("valid.vortex");
+        fs::write(&target, [])?;
+        let uris = [target.display().to_string(), "unknown-scheme://bad".into()];
+
+        assert!(delete_files(&uris, &HashMap::new(), RUNTIME.handle()).is_err());
+        assert!(target.try_exists()?);
+        Ok(())
+    }
 }

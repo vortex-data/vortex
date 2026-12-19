@@ -3,7 +3,7 @@ description: "Install the pinned flatc, from the official release binary or from
 inputs:
   flatc_version:
     description: "Version of the flatc binary"
-    default: "25.12.19"
+    default: "26.12.11"
 runs:
   using: "composite"
   steps:

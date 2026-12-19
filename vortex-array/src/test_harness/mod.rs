@@ -10,18 +10,27 @@ use std::io::Write;
 use goldenfile::Mint;
 use goldenfile::differs::binary_diff;
 use itertools::Itertools;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 
+use crate::ArrayContext;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::arrays::BoolArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::optimizer::ArrayOptimizer;
 use crate::optimizer::mark_decoded_optimized;
+use crate::serde::SerializeOptions;
+use crate::serde::SerializedArray;
 
 mod device_bytes;
 pub use device_bytes::DeviceBytes;
+
+mod ordered_extension;
+pub use ordered_extension::ordered_extension_dtype;
 
 mod execution_paths;
 pub use execution_paths::ExpectedOutcome;
@@ -89,4 +98,39 @@ pub fn mark_decoded(array: &ArrayRef) {
     for node in array.depth_first_traversal() {
         mark_decoded_optimized(&node);
     }
+}
+
+/// Serializes a nullable `array` with a validity child and asserts that decoding it as its
+/// non-nullable dtype fails.
+pub fn assert_decode_rejects_non_nullable(
+    array: &ArrayRef,
+    session: &VortexSession,
+) -> VortexResult<()> {
+    let encoding = array.encoding_id();
+    let non_nullable_dtype = array.dtype().as_nonnullable();
+    let array_ctx = ArrayContext::empty();
+    let serialized = array.serialize(&array_ctx, session, &SerializeOptions::default())?;
+    let mut concat = ByteBufferMut::empty();
+    for buf in serialized {
+        concat.extend_from_slice(buf.as_ref());
+    }
+    let err = SerializedArray::try_from(concat.freeze())?
+        .decode(
+            &non_nullable_dtype,
+            array.len(),
+            &ReadContext::new(array_ctx.to_ids()),
+            session,
+        )
+        .err()
+        .ok_or_else(|| {
+            vortex_err!(
+                "{encoding} decoded a validity child with non-nullable dtype {non_nullable_dtype}"
+            )
+        })?;
+    assert!(
+        err.to_string()
+            .contains("A validity child requires a nullable dtype"),
+        "{encoding}: unexpected error: {err}"
+    );
+    Ok(())
 }

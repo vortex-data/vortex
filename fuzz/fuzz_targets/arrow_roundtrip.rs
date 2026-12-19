@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Fuzz Arrow field and array round trips for registered extension types.
+//! Fuzz Arrow round trips for flat dtypes, extensions, and Parquet Variant.
 //!
-//! Inputs select an extension family and generate storage with its declared dtype.
-//! Most storage uses [`ArbitraryArray`](vortex_array::arrays::arbitrary::ArbitraryArray). JSON and
-//! WKB use valid serialized payloads because arbitrary UTF-8 and binary bytes need not represent
-//! those logical values. The shared Arrow harness checks each
-//! [`ExtensionArray`](vortex_array::arrays::ExtensionArray) in every container. Variant inputs
-//! encode generated Parquet Variant values with rows of each value kind, null rows, and Variant
-//! nulls, and are checked the same way.
+//! Flat arrays and most extension storage use [`ArbitraryArray`]. Types that constrain their
+//! storage, such as JSON and WKB, need valid payloads. [`check_containers`] checks the same rows
+//! at the top level and inside Arrow containers.
 
 #![no_main]
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -78,6 +75,8 @@ use vortex_tensor::vector::VectorMetadata;
 use vortex_uuid::Uuid;
 use vortex_uuid::UuidMetadata;
 
+const MAX_LEN: usize = 32;
+
 static ARROW_ROUND_TRIP_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     enums::initialize(&session);
@@ -109,6 +108,7 @@ enum LogicalKind {
     WellKnownBinary,
     Variant,
     Enum,
+    Flat,
 }
 
 impl<'a> Arbitrary<'a> for LogicalKind {
@@ -131,6 +131,7 @@ impl<'a> Arbitrary<'a> for LogicalKind {
             Self::WellKnownBinary,
             Self::Variant,
             Self::Enum,
+            Self::Flat,
         ])
         .copied()
     }
@@ -190,7 +191,7 @@ impl EnumInput {
     }
 }
 
-/// An extension or Variant array with valid storage.
+/// An array with valid storage for its logical dtype.
 ///
 /// Input decoding errors are returned to the fuzz engine. Failures to construct the selected
 /// dtype or wrap its generated storage are generator defects and panic.
@@ -205,8 +206,15 @@ enum ArrowRoundTrip {
 impl<'a> Arbitrary<'a> for ArrowRoundTrip {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let kind = u.arbitrary::<LogicalKind>()?;
+
+        if matches!(kind, LogicalKind::Flat) {
+            let dtype = DType::arbitrary_flat(u)?;
+
+            return arbitrary_array(u, dtype, 0..=MAX_LEN).map(Self::Array);
+        }
+
         let nullability = Nullability::from(u.arbitrary::<bool>()?);
-        let len = u.int_in_range(0usize..=32)?;
+        let len = u.int_in_range(0..=MAX_LEN)?;
 
         if matches!(kind, LogicalKind::Variant) {
             let rows = VariantRow::arbitrary_rows(u, nullability, len)?;
@@ -426,7 +434,9 @@ impl LogicalKind {
                     .vortex_expect("WKB metadata has no coordinate dimension")
                     .erased()
             }
-            Self::Variant | Self::Enum => unreachable!("generated separately"),
+            Self::Flat | Self::Variant | Self::Enum => {
+                unreachable!("ArrowRoundTrip::arbitrary generates these arrays directly")
+            }
         };
 
         Ok(dtype)
@@ -465,20 +475,25 @@ impl LogicalKind {
                     .cast(dtype.clone())
                     .vortex_expect("WKB storage only changes the nullability of binary values")
             }
-            _ => {
-                ArbitraryArray::arbitrary_with_config(
-                    u,
-                    &ArbitraryArrayConfig {
-                        dtype: dtype.clone(),
-                        len: len..=len,
-                    },
-                )?
-                .0
-            }
+            _ => arbitrary_array(u, dtype.clone(), len..=len)?,
         };
 
         Ok(storage)
     }
+}
+
+fn arbitrary_array(
+    u: &mut Unstructured<'_>,
+    dtype: DType,
+    len: RangeInclusive<usize>,
+) -> arbitrary::Result<ArrayRef> {
+    let config = ArbitraryArrayConfig {
+        dtype,
+        len,
+        ext_generators: &[],
+    };
+
+    Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
 }
 
 fuzz_target!(|case: ArrowRoundTrip| case.check());

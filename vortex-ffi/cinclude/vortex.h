@@ -66,18 +66,17 @@ typedef struct ArrowArrayStream FFI_ArrowArrayStream;
 #define vx_bool_view_nth(X, I)                                                                               \
     ((((X).ptr[((I) + (X).bit_offset) / 8] & (1 << (((I) + (X).bit_offset) % 8))) != 0))
 
-// Core and preview edition names accepted by vx_session_enable_edition.
-#define VX_EDITION_CORE_2025_05_0    "core2025.05.0"
-#define VX_EDITION_CORE_2025_06_0    "core2025.06.0"
-#define VX_EDITION_CORE_2025_10_0    "core2025.10.0"
-#define VX_EDITION_CORE_2026_08_0    "core2026.08.0"
-#define VX_EDITION_CORE_2026_08_1    "core2026.08.1"
-#define VX_EDITION_CORE_2026_08_2    "core2026.08.2"
-#define VX_EDITION_CORE_2026_08_3    "core2026.08.3"
-#define VX_EDITION_DEFAULT_CORE      VX_EDITION_CORE_2026_08_3
-#define VX_EDITION_PREVIEW_2026_08_0 "preview2026.08.0"
-#define VX_EDITION_PREVIEW_2026_11_0 "preview2026.11.0"
-#define VX_EDITION_DEFAULT_PREVIEW   VX_EDITION_PREVIEW_2026_11_0
+// Edition names accepted by vx_session_enable_edition.
+#define VX_EDITION_CORE_2025_05_0 "core2025.05.0"
+#define VX_EDITION_CORE_2025_06_0 "core2025.06.0"
+#define VX_EDITION_CORE_2025_10_0 "core2025.10.0"
+#define VX_EDITION_CORE_2026_08_0 "core2026.08.0"
+#define VX_EDITION_CORE_2026_08_1 "core2026.08.1"
+#define VX_EDITION_CORE_2026_08_2 "core2026.08.2"
+#define VX_EDITION_CORE_2026_08_3 "core2026.08.3"
+#define VX_EDITION_DEFAULT_CORE   VX_EDITION_CORE_2026_08_3
+#define VX_EDITION_PREVIEW        "preview"
+#define VX_EDITION_UNSTABLE       "unstable"
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -129,6 +128,10 @@ typedef enum {
      * Nested fixed-size list type.
      */
     DTYPE_FIXED_SIZE_LIST = 9,
+    /**
+     * Binary values with a fixed byte width.
+     */
+    DTYPE_FIXED_SIZE_BINARY = 10,
 } vx_dtype_variant;
 
 /**
@@ -333,6 +336,14 @@ typedef enum {
      * Exclude rows at the indices in vx_scan_selection.idx.
      */
     VX_SELECTION_EXCLUDE_RANGE = 2,
+    /**
+     * Include rows in vx_scan_selection.roaring_bitmap.
+     */
+    VX_SELECTION_INCLUDE_ROARING = 3,
+    /**
+     * Exclude rows in vx_scan_selection.roaring_bitmap.
+     */
+    VX_SELECTION_EXCLUDE_ROARING = 4,
 } vx_scan_selection_include;
 
 /**
@@ -538,20 +549,26 @@ typedef struct {
 
 /**
  * Scan row selection.
- * "idx" is copied while calling vx_data_source_scan and can be freed after.
+ * The caller may free the selection data once vx_data_source_scan returns.
  */
 typedef struct {
     /**
-     * Used only when "include" is not VX_SELECTION_INCLUDE_ALL.
-     * If set, must point to an array of len "idx_len" row_indices.
+     * Selection mode. VX_SELECTION_INCLUDE_ALL ignores the remaining fields.
+     */
+    vx_scan_selection_include include;
+    /**
+     * Strictly increasing row indices for *_RANGE modes.
      * May be NULL when idx_len is 0.
      */
     const uint64_t *idx;
     /**
-     * Used only when "include" is not VX_SELECTION_INCLUDE_ALL
+     * Number of row indices in idx for *_RANGE modes.
      */
     size_t idx_len;
-    vx_scan_selection_include include;
+    /**
+     * Portable Roaring64 bytes for *_ROARING modes.
+     */
+    vx_view roaring_bitmap;
 } vx_scan_selection;
 
 /**
@@ -730,6 +747,26 @@ const vx_array *vx_array_new_primitive(vx_ptype ptype,
 const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *validity, vx_error **error);
 
 /**
+ * Copy packed bytes into a fixed-size binary array.
+ *
+ * Supply exactly `len * byte_width` bytes, including bytes for null rows. A zero-width array has
+ * `len` rows even though its byte buffer is empty.
+ *
+ * Returns NULL on error and writes the error to `error_out` if it is not NULL.
+ *
+ * # Safety
+ *
+ * A non-NULL `values.ptr` must point to `values.len` readable bytes. A non-NULL `validity`
+ * must point to a live validity descriptor, including its array handle if present. A non-NULL
+ * `error_out` must point to a writable error slot.
+ */
+const vx_array *vx_array_new_fixed_size_binary(vx_view values,
+                                               uint32_t byte_width,
+                                               size_t len,
+                                               const vx_validity *validity,
+                                               vx_error **error_out);
+
+/**
  * Create a Vortex array by importing an Arrow array via the Arrow C Data Interface.
  *
  * `array` and `schema` together describe a single Arrow array (the standard Arrow C Data
@@ -739,8 +776,6 @@ const vx_array *vx_array_new_bool(const vx_bool_view *view, const vx_validity *v
  *
  * `nullable` controls the top-level nullability of the resulting array's dtype. For an Arrow
  * record batch (which has no top-level validity) pass `false`.
- *
- * Plain FixedSizeBinary fields are not supported, including inside nested arrays.
  *
  * On error, returns NULL and sets `error_out`.
  *
@@ -759,22 +794,30 @@ const vx_array *vx_array_from_arrow(const vx_session *session,
                                     vx_error **error_out);
 
 /**
- * Return UTF-8 string at "index" in a canonical Utf8 array.
+ * Return the UTF-8 string at `index` in a canonical Utf8 array.
  *
- * For invalid elements the returned value is unspecified, check validity via
- * vx_array_get_validity.
- * Returned view is valid as long as "array" is valid.
- * Errors if index is out of bounds or array is not a canonical Utf8 array.
+ * Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
+ * Errors if the index is out of bounds or the array is not a canonical Utf8 array.
+ *
+ * # Safety
+ *
+ * The pointer and view lifetime requirements are the same as for `vx_array_binary_at`.
  */
 vx_view vx_array_utf8_at(const vx_array *array, size_t index, vx_error **error_out);
 
 /**
- * Return a binary string at "index" in a canonical Binary array.
+ * Return the bytes at `index` in a canonical Binary or FixedSizeBinary array.
  *
- * For invalid elements the returned value is unspecified, check validity via
- * vx_array_get_validity.
- * Returned view is valid as long as "array" is valid.
- * Errors if index is out of bounds or array is not a canonical Binary array.
+ * Check validity with `vx_array_get_validity`; the bytes of null rows are unspecified.
+ * The returned view borrows `array`.
+ *
+ * Errors if the index is out of bounds, the array is not canonical, the type does not match,
+ * or the fixed-size binary values are not on the host.
+ *
+ * # Safety
+ *
+ * A non-NULL `array` must be a live array handle. A non-NULL `error_out` must point to a
+ * writable error slot. Do not read from the returned view after freeing the array.
  */
 vx_view vx_array_binary_at(const vx_array *array, size_t index, vx_error **error_out);
 
@@ -924,6 +967,11 @@ const vx_dtype *vx_dtype_new_utf8(bool is_nullable);
 const vx_dtype *vx_dtype_new_binary(bool is_nullable);
 
 /**
+ * Create a fixed-size binary data type. The byte width may be zero.
+ */
+const vx_dtype *vx_dtype_new_fixed_size_binary(uint32_t byte_width, bool is_nullable);
+
+/**
  * Create a new list data type.
  *
  * Takes ownership of "element".
@@ -1000,6 +1048,17 @@ const vx_dtype *vx_dtype_fixed_size_list_element(const vx_dtype *dtype);
 uint32_t vx_dtype_fixed_size_list_size(const vx_dtype *dtype);
 
 /**
+ * Return the byte width of a fixed-size binary data type.
+ *
+ * Panics if `dtype` is not a fixed-size binary data type.
+ *
+ * # Safety
+ *
+ * `dtype` must be a live data type handle.
+ */
+uint32_t vx_dtype_fixed_size_binary_width(const vx_dtype *dtype);
+
+/**
  * Convert a dtype to ArrowSchema, resolving extension types through `session`'s Arrow
  * conversion registry.
  * You can use the dtype after conversion
@@ -1018,8 +1077,6 @@ int vx_dtype_to_arrow_schema(const vx_session *session,
  * *consumed*: its `release` callback is invoked by this function and the caller must not use or
  * release it afterwards. The returned dtype is a non-nullable struct, mirroring how Arrow record
  * batches map to Vortex arrays.
- *
- * Plain FixedSizeBinary fields are not supported, including inside nested fields.
  *
  * On error, returns NULL and sets `err`.
  */
@@ -1067,6 +1124,13 @@ void vx_expression_free(const vx_expression *ptr);
  * vx_array_free(array);
  */
 vx_expression *vx_expression_root(void);
+
+/**
+ * Return the original zero-based UInt64 row index within each partition, before row_range,
+ * selection, and filtering.
+ * This expression requires a scan and cannot be evaluated by vx_array_apply.
+ */
+vx_expression *vx_expression_row_idx(void);
 
 /**
  * Increase reference count on vx_expression
@@ -1124,6 +1188,36 @@ vx_expression *vx_expression_literal(const vx_scalar *scalar, vx_error **err);
  * vx_expression_free(root);
  */
 vx_expression *vx_expression_select(const vx_view *names, size_t len, const vx_expression *child);
+
+/**
+ * Pack len expressions into a struct with the corresponding UTF-8 field names.
+ * is_nullable applies to the struct itself. Field nullability comes from each expression.
+ * Both arrays may be NULL for len == 0. Returns NULL for invalid names or missing inputs.
+ */
+vx_expression *vx_expression_pack(const vx_view *names,
+                                  const vx_expression *const *expressions,
+                                  size_t len,
+                                  bool is_nullable);
+
+/**
+ * Merge the fields of len struct expressions in input order.
+ * Binding requires non-nullable structs with distinct field names across all inputs.
+ * expressions may be NULL for len == 0. Returns NULL for missing inputs.
+ *
+ * To append a named row index to a scan projection:
+ *
+ * const vx_expression* root = vx_expression_root();
+ * const vx_expression* row = vx_expression_row_idx();
+ * vx_view name = vx_view_from_cstr("position");
+ * const vx_expression* positions = vx_expression_pack(&name, &row, 1, false);
+ * const vx_expression* parts[] = {root, positions};
+ * vx_expression* projection = vx_expression_merge(parts, 2);
+ * vx_expression_free(positions);
+ * vx_expression_free(row);
+ * vx_expression_free(root);
+ * // Use projection in vx_scan_options, then call vx_expression_free(projection).
+ */
+vx_expression *vx_expression_merge(const vx_expression *const *expressions, size_t len);
 
 /**
  * Create an AND expression for multiple child expressions.
@@ -1188,6 +1282,19 @@ vx_expression *vx_expression_is_null(const vx_expression *child);
  * "item" is copied. Returns NULL if "item" is not valid UTF-8.
  */
 vx_expression *vx_expression_get_item(vx_view item, const vx_expression *child);
+
+/**
+ * Create a "child" LIKE "pattern" expression akin to SQL LIKE.
+ * "negated" gives NOT LIKE.
+ * "case_insensitive" gives ILIKE.
+ *
+ * Returns a boolean array indicating which child matches pattern.
+ * Returns NULL if "child" or "pattern" are NULL.
+ */
+vx_expression *vx_expression_like(const vx_expression *child,
+                                  const vx_expression *pattern,
+                                  bool negated,
+                                  bool case_insensitive);
 
 /**
  * Create an expression that checks if a value is contained in a list.
@@ -1378,15 +1485,30 @@ uint16_t vx_scalar_get_f16_bits(const vx_scalar *scalar);
 vx_scalar *vx_scalar_new_utf8(vx_view value, bool is_nullable, vx_error **err);
 
 /**
- * Create a binary scalar.
+ * Copy `len` bytes into a variable-length binary scalar.
  *
- * Byte range is copied into the scalar.
+ * Returns NULL on error and writes the error to `err` if it is not NULL.
  *
- * NULL "ptr" is allowed only when len == 0.
+ * # Safety
  *
- * Returns NULL and sets "err" on error.
+ * A non-NULL `ptr` must point to `len` readable bytes in a single allocation, and `len` must
+ * fit in `isize`. A non-NULL `err` must point to a writable error slot.
  */
 vx_scalar *vx_scalar_new_binary(const uint8_t *ptr, size_t len, bool is_nullable, vx_error **err);
+
+/**
+ * Copy `len` bytes into a fixed-size binary scalar whose byte width is `len`.
+ *
+ * Returns NULL if `ptr` is NULL with nonzero length or `len` is too large for either `u32` or
+ * `isize`.
+ * On error, writes the error to `err` if it is not NULL.
+ *
+ * # Safety
+ *
+ * A non-NULL `ptr` must point to `len` readable bytes in a single allocation. A non-NULL
+ * `err` must point to a writable error slot.
+ */
+vx_scalar *vx_scalar_new_fixed_size_binary(const uint8_t *ptr, size_t len, bool is_nullable, vx_error **err);
 
 /**
  * Return UTF-8 string stored in scalar.
@@ -1398,11 +1520,13 @@ vx_scalar *vx_scalar_new_binary(const uint8_t *ptr, size_t len, bool is_nullable
 vx_view vx_scalar_get_utf8(const vx_scalar *scalar);
 
 /**
- * Return binary bytes stored in the scalar.
+ * Return the bytes of a Binary or FixedSizeBinary scalar.
  *
- * Returned view borrows scalar and is valid as long as "scalar" is valid.
+ * Panics if the scalar value is null or its type is neither Binary nor FixedSizeBinary.
  *
- * Panics if scalar is not a Binary scalar, or is null.
+ * # Safety
+ *
+ * `scalar` must be a live scalar handle. Do not read from the returned view after freeing the scalar.
  */
 vx_view vx_scalar_get_binary(const vx_scalar *scalar);
 
@@ -1658,7 +1782,7 @@ vx_session *vx_session_clone(const vx_session *session);
 
 /**
  * Enable a registered edition by its UTF-8 name. Pass an edition macro with `vx_view_from_cstr`,
- * for example `VX_EDITION_DEFAULT_PREVIEW` to opt in to this header's preview edition.
+ * for example `VX_EDITION_PREVIEW` to opt in to the rolling preview edition.
  *
  * This replaces the enabled edition of the same family on the shared session. Call this
  * before opening a file sink. Use separate sessions for overlapping writes with different editions.

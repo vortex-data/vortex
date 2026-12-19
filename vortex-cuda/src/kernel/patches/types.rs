@@ -7,11 +7,15 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use num_traits::ToPrimitive;
+use vortex::array::IntoArray;
+use vortex::array::arrays::WidenArray;
 use vortex::array::buffer::BufferHandle;
 use vortex::buffer::Alignment;
 use vortex::buffer::Buffer;
 use vortex::buffer::BufferMut;
 use vortex::buffer::ByteBufferMut;
+use vortex::dtype::DType;
+use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::patches::PATCH_CHUNK_SIZE;
@@ -67,13 +71,20 @@ pub(crate) async fn load_device_patches(
         (co_canonical.buffer_handle().clone(), ptype, len)
     };
 
-    // Load indices - must be converted to u32 for GPU use
-    let indices = patches
-        .indices()
-        .clone()
-        .execute_cuda(ctx)
-        .await?
-        .into_primitive();
+    // The CUDA patch cursor uses u32 indices. Widen narrow device indices without a
+    // round trip through the host, fusing the widening with decoding where possible.
+    let indices = patches.indices();
+    let indices =
+        if !indices.is_host() && matches!(indices.dtype().as_ptype(), PType::U8 | PType::U16) {
+            WidenArray::try_new(
+                indices.clone(),
+                DType::Primitive(PType::U32, Nullability::NonNullable),
+            )?
+            .into_array()
+        } else {
+            indices.clone()
+        };
+    let indices = indices.execute_cuda(ctx).await?.into_primitive();
     let indices_ptype = indices.ptype();
     #[expect(clippy::expect_used)]
     let indices = if indices_ptype == PType::U32 {
@@ -220,6 +231,7 @@ mod tests {
     use vortex::array::buffer::BufferHandle;
     use vortex::array::validity::Validity::NonNullable;
     use vortex::buffer::Buffer;
+    use vortex::dtype::PType;
     use vortex::session::VortexSession;
     use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
@@ -255,27 +267,26 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_patches_with_chunk_offsets() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        // Test creating patches with pre-computed chunk_offsets
-        let indices = PrimitiveArray::from_iter([0u32, 500, 1024, 2000]);
-        let values = PrimitiveArray::from_iter([10u32, 20, 30, 40]);
-        let chunk_offsets = PrimitiveArray::from_iter([0u32, 2, 4]);
-
+    #[crate::test]
+    async fn test_widen_device_patch_indices() -> VortexResult<()> {
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let indices = PrimitiveArray::from_buffer_handle(
+            ctx.copy_to_device(&[1u16, 500, 1024, 2000])?,
+            PType::U16,
+            NonNullable,
+        );
         let patches = Patches::new(
-            3072,
+            2048,
             0,
             indices.into_array(),
-            values.into_array(),
-            Some(chunk_offsets.into_array()),
-            &mut ctx,
+            PrimitiveArray::from_iter([1u32, 2, 3, 4]).into_array(),
+            Some(PrimitiveArray::from_iter([0u32, 2]).into_array()),
+            ctx.execution_ctx(),
         )?;
-        assert!(patches.chunk_offsets().is_some());
-        assert_eq!(patches.chunk_offset_at(0, &mut ctx)?, 0);
-        assert_eq!(patches.chunk_offset_at(1, &mut ctx)?, 2);
-        assert_eq!(patches.chunk_offset_at(2, &mut ctx)?, 4);
-
+        let loaded = load_device_patches(&patches, &mut ctx).await?;
+        assert!(loaded.indices.is_on_device());
+        let indices = Buffer::<u32>::from_byte_buffer(loaded.indices.try_into_host()?.await?);
+        assert_eq!(indices.as_slice(), &[1, 500, 1024, 2000]);
         Ok(())
     }
 
