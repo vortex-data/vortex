@@ -76,8 +76,6 @@ fn int_binned_estimate(
     cached.0.clone()
 }
 
-/// Account for the validity bitmap and leave room for estimation error before
-/// picking a more expensive codec. Skip learning during discarded parent trials.
 /// Hand a binned array to the compressor. The `raw_bits` child is kept as it is for now,
 /// registered so a [`ChildPolicy`](vortex_compressor::scheme::ChildPolicy) can compress it, and
 /// the validity bitmap is compressed like any other.
@@ -103,6 +101,8 @@ fn binned_encoded(scheme: &(impl Scheme + ?Sized), encoded: BinnedArray) -> Vort
 /// The slot of the `raw_bits` child in a [`BinnedArray`].
 const BINNED_RAW_BITS: usize = 1;
 
+/// Account for the validity bitmap and leave room for estimation error before
+/// picking a more expensive codec. Skip learning during discarded parent trials.
 fn binned_estimate(data: &ArrayAndStats, ctx: CompressorContext) -> CompressionEstimate {
     // Table learning is a per-array cost, independent of the decode block size.
     const MIN_ROWS: usize = 16_384;

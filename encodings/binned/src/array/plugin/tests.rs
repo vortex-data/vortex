@@ -320,6 +320,56 @@ fn sliced_wire_round_trip() -> VortexResult<()> {
 }
 
 #[test]
+fn compressed_raw_bits_decode_and_round_trip() -> VortexResult<()> {
+    let session = test_session();
+    let mut ctx = session.create_execution_ctx();
+    let input = PrimitiveArray::from_iter((0..12003u64).map(|i| i * 197));
+    let opts = ByteOptions::pha().with_block_size(2048);
+    for array in [
+        Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?,
+        Binned::encode_with_options(input.as_view(), opts, &mut ctx)?,
+    ] {
+        let bits = array
+            .raw_bits()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?;
+        assert!(!bits.is_empty());
+        let packed = Pivco::encode_with_options(bits.as_view(), opts, &mut ctx)?.into_array();
+        assert!(packed.is::<Pivco>());
+        let array = Binned::try_new(
+            input.dtype().clone(),
+            input.len(),
+            array.data().clone(),
+            array.bin_ids().clone(),
+            packed,
+            Validity::NonNullable,
+        )?;
+        assert_arrays_eq!(
+            array.clone().into_array(),
+            input.clone().into_array(),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            wire_round_trip(array.as_array(), &session)?,
+            input.clone().into_array(),
+            &mut ctx
+        );
+        // The middle slice trims both ends and restores zero padding; the last keeps the tail.
+        for range in [13..7003, 2049..9000, 4111..input.len()] {
+            let slice = Binned::slice(array.as_view(), range.clone())?
+                .vortex_expect("Binned slices directly")
+                .optimize_ctx(&session)?;
+            assert_arrays_eq!(
+                wire_round_trip(&slice, &session)?,
+                input.as_array().slice(range)?,
+                &mut ctx
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
