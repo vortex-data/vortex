@@ -575,7 +575,7 @@ mod tests {
 
             let dtype = DType::Primitive(vortex::dtype::PType::I32, false.into());
             let vx_dtype_ptr = vx_dtype::new(dtype);
-            let expected = PrimitiveArray::from_iter(0..4096i32).into_array();
+            let expected = PrimitiveArray::from_iter(0..50_000i32).into_array();
             let vx_array_ptr = vx_array::new(expected.clone());
 
             let options = vx_write_options {
@@ -600,6 +600,12 @@ mod tests {
             assert!(error.is_null());
 
             assert_written(session, path, expected);
+            let bytes = ByteBuffer::from(std::fs::read(temp_file.path()).unwrap());
+            let file = vx_session::as_ref(session)
+                .open_options()
+                .open_buffer(bytes)
+                .unwrap();
+            assert_eq!(file.splits().unwrap(), [0..36_162, 36_162..50_000]);
 
             vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);

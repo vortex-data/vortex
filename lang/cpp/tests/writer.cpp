@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include <catch2/catch_test_macros.hpp>
+#include <numeric>
 
 #include "common.hpp"
 #include "vortex/dtype.hpp"
@@ -55,18 +56,23 @@ TEST_CASE("Writer push with invalid dtype", "[writer]") {
 TEST_CASE("Writer with content-defined chunking", "[writer]") {
     Session session;
     TempPath path = TempPath::unique();
-    Writer writer =
-        Writer::open(session, path.string(), vortex_test::sample_dtype(), {.content_defined_chunking = true});
-    writer.push(vortex_test::sample_array());
+    std::vector<int32_t> values(50'000);
+    std::iota(values.begin(), values.end(), 0);
+    auto input = Array::primitive<int32_t>(values);
+    Writer writer = Writer::open(session, path.string(), input.dtype(), {.content_defined_chunking = true});
+    writer.push(input);
     writer.finish();
 
     DataSource ds = DataSource::open(session, {path.string()});
-    Scan scan = ds.scan();
+    Scan scan = ds.scan({.ordered = true});
+    std::vector<size_t> ends;
     size_t rows = 0;
     for (Partition &part : scan.partitions()) {
         for (Array &arr : part.batches()) {
             rows += arr.size();
+            ends.push_back(rows);
         }
     }
-    REQUIRE(rows == vortex_test::sample_array().size());
+    const std::vector<size_t> expected = {36'162, 50'000};
+    REQUIRE(ends == expected);
 }

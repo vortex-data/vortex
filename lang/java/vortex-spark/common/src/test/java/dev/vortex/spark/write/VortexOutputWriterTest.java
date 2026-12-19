@@ -22,6 +22,7 @@ import dev.vortex.relocated.org.apache.arrow.vector.complex.StructVector;
 import dev.vortex.relocated.org.apache.arrow.vector.ipc.ArrowReader;
 import dev.vortex.spark.VortexOptions;
 import dev.vortex.spark.VortexSparkSession;
+import dev.vortex.spark.io.HadoopReadable;
 import dev.vortex.spark.io.HadoopWritable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -544,6 +545,23 @@ final class VortexOutputWriterTest {
 
         Map<String, byte[]> metadata = NativeFiles.readMetadata(VortexSparkSession.get(), path, Map.of());
         assertArrayEquals(value, metadata.get("app.version"));
+    }
+
+    @Test
+    void forwardsContentDefinedChunkingToTheStreamWriter() throws IOException {
+        StructType schema = new StructType().add("id", DataTypes.IntegerType, false);
+        VortexOutputWriter writer =
+                writer("cdc.vortex", schema, Map.of(VortexOutputWriter.CONTENT_DEFINED_CHUNKING_OPTION, "true"));
+        try {
+            for (int i = 0; i < 50_000; i++) {
+                writer.write(new GenericInternalRow(new Object[] {i}));
+            }
+        } finally {
+            writer.close();
+        }
+        try (HadoopReadable readable = HadoopReadable.open(new Configuration(), writer.path())) {
+            assertArrayEquals(new long[] {0, 36_162, 50_000}, NativeFiles.splits(VortexSparkSession.get(), readable));
+        }
     }
 
     private VortexOutputWriter writer(String name, StructType schema, Map<String, String> values) {
