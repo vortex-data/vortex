@@ -10,6 +10,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFn;
+use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
@@ -22,6 +23,7 @@ use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::validity::Validity;
@@ -41,6 +43,8 @@ use vortex_expr::test_harness;
 use vortex_session::VortexSession;
 
 use crate::builtins::ArrayFunctions;
+use crate::case_when::CaseWhen;
+use crate::case_when::CaseWhenOptions;
 use crate::expr::is_null;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -277,5 +281,37 @@ fn empty_constant_chunk_is_null() -> VortexResult<()> {
         BoolArray::from_iter([false]),
         &mut SESSION.create_execution_ctx()
     );
+    Ok(())
+}
+
+/// A null check reads its input's validity without evaluating the input's values, in both batch
+/// and scalar reads. The CASE below has a nullable dtype, but the branch it selects is
+/// non-nullable, so it is never null, even though evaluating that branch fails.
+#[test]
+fn null_checks_skip_values_their_input_validity_does_not_need() -> VortexResult<()> {
+    let ctx = &mut SESSION.create_execution_ctx();
+    let null_f32 = ConstantArray::new(
+        Scalar::null(DType::Primitive(PType::F32, Nullability::Nullable)),
+        1,
+    )
+    .into_array();
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        vec![
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1).into_array(),
+            null_f32.clone(),
+            null_f32.cast(DType::Primitive(PType::F32, Nullability::NonNullable))?,
+        ],
+    )?
+    .into_array();
+    assert!(case.execute_scalar(0, ctx).is_err());
+
+    for (check, expected) in [(case.is_null()?, false), (case.is_not_null()?, true)] {
+        assert_arrays_eq!(check, BoolArray::from_iter([expected]), ctx);
+        assert_eq!(check.execute_scalar(0, ctx)?, Scalar::from(expected));
+    }
     Ok(())
 }
