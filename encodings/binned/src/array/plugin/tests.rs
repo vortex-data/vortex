@@ -59,9 +59,10 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
         })
         .collect();
     let prim_u32 = PrimitiveArray::new(Buffer::from(u32_vals), Validity::NonNullable);
+    // Preserve coverage of the previous writer default across a block boundary.
     let enc_pow2 = Binned::encode_pow2_with_options(
         prim_u32.as_view(),
-        ByteOptions::op_pha().with_block_size(crate::DEFAULT_BINNED_BLOCK_SIZE),
+        ByteOptions::op_pha().with_block_size(8_192),
         &mut ctx,
     )?;
     assert!(enc_pow2.data().is_pow2_table());
@@ -77,6 +78,7 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
         .expect("Binned serializes pow2");
     let meta = BinnedMetadata::decode(ser.metadata.as_slice())?;
     assert!(meta.pow2_table);
+    assert_eq!(meta.block_size, 8_192);
     assert!(meta.lowers.is_empty() && meta.ebits.is_empty());
     let mut children = ser.children.to_vec();
     children.push(PrimitiveArray::from_iter([0u8; 4]).into_array());

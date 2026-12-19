@@ -32,8 +32,10 @@ use vortex_mask::Mask;
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
 use crate::ParquetVariantArraySlotsExt;
+use crate::array::element_metadata;
+use crate::array::mask_shredded_child;
 use crate::array::shredded_list;
-use crate::arrow::ParquetVariantExportable;
+use crate::arrow::execute_for_export;
 
 /// Arrow looks up each field name in a read-only dictionary and panics if a
 /// name is missing. Complete the dictionary before projecting the fields to
@@ -154,18 +156,32 @@ pub(crate) fn nested_metadata(
     shredded: &ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let valid = core.validity()?.execute_mask(core.len(), ctx)?;
-    let mut rows = vec![Vec::new(); core.len()];
-    collect_nested(shredded, &mut rows, false, ctx)?;
-    if rows.iter().all(Vec::is_empty) {
-        return Ok(core.metadata().clone());
+    let validity = core.validity()?;
+    let valid = validity.execute_mask(core.len(), ctx)?;
+    // A child can have bytes under a null parent. Carry parent validity
+    // through chunk slices and list takes so those bytes are never remapped.
+    let mask = |metadata: ArrayRef| {
+        if valid.all_true() {
+            Ok(metadata)
+        } else {
+            metadata.mask(validity.to_array(core.len()))
+        }
+    };
+    let owner = mask(core.metadata().clone())?;
+    if valid.all_false() {
+        return Ok(owner);
     }
-    extend_metadata(
+    let mut rows = vec![Vec::new(); core.len()];
+    collect_nested(shredded, &owner, &mut rows, false, ctx)?;
+    if rows.iter().all(Vec::is_empty) {
+        return Ok(owner);
+    }
+    mask(extend_metadata(
         core.metadata(),
         &valid,
         |row| rows[row].iter().map(FieldName::as_ref),
         ctx,
-    )
+    )?)
 }
 
 pub(crate) fn has_nested_variant(dtype: &DType) -> bool {
@@ -177,10 +193,52 @@ pub(crate) fn has_nested_variant(dtype: &DType) -> bool {
     }
 }
 
+/// A residual can keep its bytes when every old dictionary slot still has
+/// the same name. The owner may have appended names for other children.
+pub(crate) fn visit_different_dictionaries(
+    storage: ArrayView<'_, ParquetVariant>,
+    owner: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+    mut visit: impl FnMut(usize, &VariantMetadata<'_>, &VariantMetadata<'_>) -> VortexResult<()>,
+) -> VortexResult<()> {
+    if ArrayRef::ptr_eq(storage.metadata(), owner) {
+        return Ok(());
+    }
+    let mut valid = storage.validity()?.execute_mask(storage.len(), ctx)?
+        & &owner.validity()?.execute_mask(owner.len(), ctx)?;
+    if storage.typed_value().is_none()
+        && let Some(value) = storage.value()
+    {
+        valid = valid & &value.validity()?.execute_mask(storage.len(), ctx)?;
+    }
+    if valid.all_false() {
+        return Ok(());
+    }
+    let child = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+    let parent = owner.clone().execute::<VarBinViewArray>(ctx)?;
+    let child = child.resolved_views();
+    let parent = parent.resolved_views();
+    for (row, present) in valid.iter().enumerate() {
+        if !present || child.bytes(row) == parent.bytes(row) {
+            continue;
+        }
+        let source = VariantMetadata::try_new(child.bytes(row))?;
+        let target = VariantMetadata::try_new(parent.bytes(row))?;
+        for (id, name) in source.iter_try().enumerate() {
+            if id >= target.len() || target.get(id)? != name? {
+                visit(row, &source, &target)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Walk the logical tree until we reach physical storage. Keep each chunk's
 /// contributions in its own range and gather list elements into their parent.
 fn collect_nested(
     array: &ArrayRef,
+    owner: &ArrayRef,
     rows: &mut [Vec<FieldName>],
     may_fold: bool,
     ctx: &mut ExecutionCtx,
@@ -188,21 +246,30 @@ fn collect_nested(
     if array.is_empty() || (!may_fold && !has_nested_variant(array.dtype())) {
         return Ok(());
     }
+    // Carry each ancestor's validity through chunk slices and element gathers.
+    let owner = &mask_shredded_child(owner, &array.validity()?, ctx)?;
+    if owner.validity()?.definitely_all_null() {
+        return Ok(());
+    }
     match array.dtype() {
         DType::Variant(_) => {
-            let array = array
-                .clone()
-                .execute_until::<ParquetVariantExportable>(ctx)?;
+            let array = execute_for_export(array, ctx)?;
             if let Some(chunks) = array.as_opt::<Chunked>() {
                 let mut offset = 0;
                 for chunk in chunks.iter_chunks() {
                     let end = offset + chunk.len();
-                    collect_nested(chunk, &mut rows[offset..end], true, ctx)?;
+                    collect_nested(
+                        chunk,
+                        &owner.slice(offset..end)?,
+                        &mut rows[offset..end],
+                        true,
+                        ctx,
+                    )?;
                     offset = end;
                 }
             } else if let Some(variant) = array.as_opt::<Variant>() {
                 let core = variant.core_storage();
-                collect_nested(core, rows, true, ctx)?;
+                collect_nested(core, owner, rows, true, ctx)?;
                 if let Some(typed) = variant.shredded() {
                     // Fully typed fields need no IDs until they are actually folded.
                     // Outside mixed chunks, only a residual can force that merge.
@@ -213,36 +280,53 @@ fn collect_nested(
                         },
                         None => true,
                     };
-                    collect_nested(typed, rows, may_fold || may_shadow, ctx)?;
+                    collect_nested(typed, owner, rows, may_fold || may_shadow, ctx)?;
                 }
             } else if let Some(masked) = array.as_opt::<Masked>() {
-                collect_nested(masked.child(), rows, may_fold, ctx)?;
-            } else if may_fold
-                && let Some(storage) = array.as_opt::<ParquetVariant>()
-                && let Some(typed) = storage.typed_value()
-            {
-                let valid = storage.validity()?.execute_mask(storage.len(), ctx)?;
-                let mut fields = Vec::new();
-                collect_fields(typed, &valid, &mut fields, ctx)?;
-                for (name, present) in fields {
-                    record_present(rows, &name, &present);
+                collect_nested(masked.child(), owner, rows, may_fold, ctx)?;
+            } else if let Some(storage) = array.as_opt::<ParquetVariant>() {
+                // A packed child can come from a different Parquet file. Reserve
+                // its names before any sibling starts encoding against the owner.
+                let mut independent = false;
+                visit_different_dictionaries(storage, owner, ctx, |row, child, _| {
+                    independent = true;
+                    for name in child.iter_try() {
+                        rows[row].push(FieldName::from(name?));
+                    }
+                    Ok(())
+                })?;
+                if (may_fold || independent)
+                    && let Some(typed) = storage.typed_value()
+                {
+                    let valid = owner.validity()?.execute_mask(storage.len(), ctx)?;
+                    let mut fields = Vec::new();
+                    collect_fields(typed, &valid, &mut fields, ctx)?;
+                    for (name, present) in fields {
+                        record_present(rows, &name, &present);
+                    }
                 }
             }
         }
         DType::Struct(..) => {
             let object = array.clone().execute::<StructArray>(ctx)?;
+            let visible = may_fold
+                .then(|| owner.validity()?.execute_mask(object.len(), ctx))
+                .transpose()?;
             for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
-                if may_fold {
+                if let Some(parent) = &visible {
                     let valid = field.validity()?.execute_mask(field.len(), ctx)?;
-                    record_present(rows, name, &valid);
+                    record_present(rows, name, &(parent & &valid));
                 }
-                collect_nested(field, rows, may_fold, ctx)?;
+                if field.dtype().is_nested() {
+                    collect_nested(field, owner, rows, may_fold, ctx)?;
+                }
             }
         }
         DType::List(..) => {
             let list = shredded_list(array.clone(), ctx)?;
             let mut elements = vec![Vec::new(); list.elements().len()];
-            collect_nested(list.elements(), &mut elements, may_fold, ctx)?;
+            let owners = element_metadata(owner, list.offsets(), elements.len(), ctx)?;
+            collect_nested(list.elements(), &owners, &mut elements, may_fold, ctx)?;
             let offsets = list
                 .offsets()
                 .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?

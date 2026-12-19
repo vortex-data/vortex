@@ -8,14 +8,13 @@
 //! reader extracts without touching the rest.
 //!
 //! A schema can specify strings, booleans, signed integers and floats at the root or nested
-//! in structs and lists. Arrow's shredder keeps values that do not fit in the residual binary
-//! column. Fitting signed integers may change width on an untyped read. Decimals stay in
-//! the residual because converting them to integers can change typed reads as well.
+//! in structs and lists. Only matching types move into typed columns. Other values,
+//! including integers of a different width and scale-zero decimals, stay in the residual.
 //!
 //! [`InferredShredding`] chooses a schema from a sample.
 
-mod decimal;
 mod infer;
+mod integer;
 mod metadata;
 mod object;
 #[cfg(test)]
@@ -26,11 +25,13 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
-use decimal::preserve_decimals;
 pub use infer::InferredShredding;
+use integer::preserve_integer_types;
 pub(crate) use metadata::has_nested_variant;
 pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
+pub(crate) use metadata::visit_different_dictionaries;
+pub(crate) use object::try_promote_shadowed_fields;
 use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
@@ -66,7 +67,7 @@ pub(crate) fn shred(
     let storage = if input.is::<ParquetVariant>() {
         input
     } else {
-        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, ctx)?
+        prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, None, ctx)?
     };
     let array = storage.as_::<ParquetVariant>();
     if let Some(DataType::Struct(fields)) = &target
@@ -97,7 +98,7 @@ fn rewrite(
         rows = unshred_variant(&rows)?;
     }
     if let Some(target) = target {
-        rows = preserve_decimals(&rows, shred_variant(&rows, target)?)?;
+        rows = preserve_integer_types(&rows, shred_variant(&rows, target)?)?;
     }
     ParquetVariant::from_arrow_variant_with_nullability(
         &rows,

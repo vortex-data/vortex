@@ -4,7 +4,7 @@
 //! Hybrid dispatch: routes arrays to standalone kernels or fused dynamic-dispatch plans.
 //!
 //! When an array is executed on the GPU, we fuse as much of its encoding
-//! tree as possible into a single kernel launch via [`DispatchPlan`].
+//! tree as possible into a single decode kernel via [`DispatchPlan`].
 //! Unfusable subtrees are identified automatically by [`DispatchPlan::new`],
 //! executed by their own kernels, and their outputs fed back into the fused
 //! plan as `LOAD` sources via `FusedPlan::materialize_with_subtrees`.
@@ -40,24 +40,22 @@
 //!
 //! All four compose recursively.
 //!
-//! Zone-map pruning is handled by ZonedReader before chunks reach the plan
-//! builder. Filtering within a chunk is done after decompression, not as push-down.
-//!
-//! ```text
-//!   ZonedReader (zone-map pruning, skips whole chunks)
-//!     └── CudaFlatReader (per chunk)
-//!           └── try_gpu_dispatch
-//!                 └── FilterExecutor (packed-mask filter on full output)
-//! ```
+//! ZonedReader prunes whole chunks before planning. Within a chunk, a root filter can
+//! compact the final decode stores directly into the selected rows. The packed-mask
+//! count and scan passes read only the mask, not a full-sized decoded intermediate.
+//! Canonical inputs and unsupported plans retain the standalone filter in Auto mode.
 
 use tracing::trace;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 
 use crate::dynamic_dispatch::plan_builder::DispatchPlan;
+use crate::dynamic_dispatch::plan_builder::FusedPlan;
 use crate::executor::CudaArrayExt;
+use crate::executor::CudaDispatchMode;
 use crate::executor::CudaExecutionCtx;
 
 /// Try to execute `array` on the GPU, attempting four strategies in order:
@@ -72,37 +70,31 @@ use crate::executor::CudaExecutionCtx;
 ///
 /// Returns `Ok(Canonical)` on success. Returns `Err` when the array
 /// cannot be handled (non-primitive output dtype, no registered kernel).
-#[allow(clippy::cognitive_complexity)]
 pub async fn try_gpu_dispatch(
     array: &ArrayRef,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical> {
-    use crate::executor::CudaDispatchMode;
+    try_gpu_dispatch_optimized(array, array, ctx).await
+}
 
+/// Plan against both trees, but always use the optimized array for standalone execution.
+pub(crate) async fn try_gpu_dispatch_optimized(
+    original: &ArrayRef,
+    array: &ArrayRef,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
     trace!(encoding = %array.encoding_id(), dtype = ?array.dtype(), len = array.len(), "try GPU dispatch");
 
-    // Short-circuit: standalone-only skips the plan builder entirely.
-    if ctx.dispatch_mode() == CudaDispatchMode::StandaloneOnly {
-        trace!(encoding = %array.encoding_id(), "standalone-only dispatch");
-        return ctx
-            .cuda_session()
-            .kernel(&array.encoding_id())
-            .ok_or_else(|| vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id()))?
-            .execute(array.clone(), ctx)
-            .await;
-    }
-
-    match DispatchPlan::new(array, ctx.dispatch_mode())? {
-        DispatchPlan::Standalone => {
-            trace!(encoding = %array.encoding_id(), "standalone dispatch");
-            ctx.cuda_session()
-                .kernel(&array.encoding_id())
-                .ok_or_else(|| {
-                    vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id())
-                })?
-                .execute(array.clone(), ctx)
-                .await
+    let mode = ctx.dispatch_mode();
+    let plan = DispatchPlan::new(array, mode)?.prefer_fused_filter(original, mode)?;
+    match plan {
+        DispatchPlan::Unfused if mode == CudaDispatchMode::DynDispatchOnly => {
+            vortex_bail!(
+                "Array with encoding {:?} is not dyn-dispatch-compatible",
+                array.encoding_id()
+            );
         }
+        DispatchPlan::Standalone | DispatchPlan::Unfused => execute_standalone(array, ctx).await,
         DispatchPlan::Fused(plan) => {
             let materialized = plan.materialize(ctx).await?;
             let num_stages = materialized.dispatch_plan.num_stages();
@@ -112,41 +104,45 @@ pub async fn try_gpu_dispatch(
         DispatchPlan::PartiallyFused {
             plan,
             pending_subtrees,
-        } => {
-            let mut subtree_buffers = Vec::with_capacity(pending_subtrees.len());
-
-            // TODO(0ax1): execute subtrees concurrently using separate CUDA streams.
-            for subtree in &pending_subtrees {
-                let canonical = subtree.clone().execute_cuda(ctx).await?;
-                let buffer = canonical.into_primitive().into_data_parts().buffer;
-                subtree_buffers.push(buffer);
-            }
-
-            let num_subtrees = subtree_buffers.len();
-            let materialized = plan.materialize_with_subtrees(subtree_buffers, ctx).await?;
-            let num_stages = materialized.dispatch_plan.num_stages();
-            trace!(encoding = %array.encoding_id(), num_stages, num_subtrees, "partially-fused dispatch");
-            materialized.execute(array.len(), ctx)
-        }
-        DispatchPlan::Unfused => {
-            // In dyn-dispatch-only mode, don't fall back to standalone kernels.
-            if ctx.dispatch_mode() == CudaDispatchMode::DynDispatchOnly {
-                return Err(vortex_err!(
-                    "Array with encoding {:?} is not dyn-dispatch-compatible",
-                    array.encoding_id()
-                ));
-            }
-
-            // Unfused kernel dispatch fallback.
-            ctx.cuda_session()
-                .kernel(&array.encoding_id())
-                .ok_or_else(|| {
-                    vortex_err!("No CUDA kernel for encoding {:?}", array.encoding_id())
-                })?
-                .execute(array.clone(), ctx)
-                .await
-        }
+        } => execute_partially_fused(array, plan, pending_subtrees, ctx).await,
     }
+}
+
+/// Execute the optimized array with its registered CUDA kernel.
+async fn execute_standalone(
+    array: &ArrayRef,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
+    let encoding = array.encoding_id();
+    trace!(%encoding, "standalone dispatch");
+    ctx.cuda_session()
+        .kernel(&encoding)
+        .ok_or_else(|| vortex_err!("No CUDA kernel for encoding {encoding:?}"))?
+        .execute(array.clone(), ctx)
+        .await
+}
+
+/// Decode unfused subtrees into the input buffers for the remaining fused stages.
+async fn execute_partially_fused(
+    array: &ArrayRef,
+    plan: FusedPlan,
+    pending_subtrees: Vec<ArrayRef>,
+    ctx: &mut CudaExecutionCtx,
+) -> VortexResult<Canonical> {
+    let num_subtrees = pending_subtrees.len();
+    let mut subtree_buffers = Vec::with_capacity(num_subtrees);
+
+    // TODO(0ax1): execute subtrees concurrently using separate CUDA streams.
+    for subtree in pending_subtrees {
+        let canonical = subtree.execute_cuda(ctx).await?;
+        let buffer = canonical.into_primitive().into_data_parts().buffer;
+        subtree_buffers.push(buffer);
+    }
+
+    let materialized = plan.materialize_with_subtrees(subtree_buffers, ctx).await?;
+    let num_stages = materialized.dispatch_plan.num_stages();
+    trace!(encoding = %array.encoding_id(), num_stages, num_subtrees, "partially-fused dispatch");
+    materialized.execute(array.len(), ctx)
 }
 
 #[cfg(test)]
@@ -182,6 +178,7 @@ mod tests {
     use super::try_gpu_dispatch;
     use crate::CanonicalCudaExt;
     use crate::executor::CudaArrayExt;
+    use crate::executor::tests::counting_ctx;
     use crate::session::CudaSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -334,36 +331,21 @@ mod tests {
         Ok(())
     }
 
-    /// Filter(FoR(BP), mask) — FoR+BP fuses via dyn dispatch, then the mask filters the result.
+    /// Filter(FoR(BP), mask) — compact the selected rows as FoR+BP decodes.
     #[crate::test]
     async fn test_filter_fused_child() -> VortexResult<()> {
-        let mut cpu_ctx = SESSION.create_execution_ctx();
-        let mut ctx =
-            CudaSession::create_execution_ctx(&crate::cuda_session()).vortex_expect("ctx");
+        // A single tile needs no prefix kernel, so only the fused decode should launch.
+        let data: Vec<u32> = (0..1024).map(|i| i % 128).collect();
+        let expected = PrimitiveArray::from_iter(data.iter().step_by(2).map(|v| v + 100));
+        let mask = Mask::from_iter((0..data.len()).map(|i| i % 2 == 0));
+        let filtered = for_bp(data, 100).filter(mask)?;
+        let (mut ctx, launches) = counting_ctx(true, expected.len())?;
 
-        let len = 2048u32;
-        let data: Vec<u32> = (0..len).map(|i| i % 128).collect();
-        let bp = BitPacked::encode(
-            &PrimitiveArray::new(Buffer::from(data.clone()), NonNullable).into_array(),
-            7,
-            &mut cpu_ctx,
-        )
-        .vortex_expect("bp");
-        let for_arr = FoR::try_new(bp.into_array(), 100u32.into()).vortex_expect("for");
-
-        // Keep every other element.
-        let mask = Mask::from_iter((0..len as usize).map(|i| i % 2 == 0));
-        let filtered = for_arr.into_array().filter(mask)?;
-
-        let expected: Vec<u32> = data.iter().step_by(2).map(|v| v + 100).collect();
-        let cpu = PrimitiveArray::new(Buffer::from(expected), NonNullable).into_array();
-        let gpu = filtered
-            .execute_cuda(&mut ctx)
-            .await?
-            .into_host(ctx.execution_ctx())
-            .await?
-            .into_array();
-        assert_arrays_eq!(gpu, cpu, &mut cpu_ctx);
+        let gpu = filtered.execute_cuda(&mut ctx).await?;
+        assert_eq!(launches(), 1);
+        assert!(gpu.as_primitive().buffer_handle().is_on_device());
+        let gpu = gpu.into_host(ctx.execution_ctx()).await?.into_array();
+        assert_arrays_eq!(gpu, expected, ctx.execution_ctx());
         Ok(())
     }
 

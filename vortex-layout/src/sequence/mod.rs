@@ -2,20 +2,16 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 
 use futures::Stream;
 use futures::StreamExt;
-use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
 use vortex_array::aggregate_fn::definedness::Definedness;
@@ -24,7 +20,8 @@ use vortex_array::stream::ArrayStream;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
-use vortex_utils::aliases::hash_map::HashMap;
+
+mod linked_list;
 
 /// A hierarchical sequence identifier that exists within a shared universe.
 ///
@@ -46,7 +43,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 /// recursively created sequence IDs.
 pub struct SequenceId {
     id: Vec<usize>,
-    universe: Arc<Mutex<SequenceUniverse>>,
+    entry: linked_list::Entry,
 }
 
 impl PartialEq for SequenceId {
@@ -88,7 +85,10 @@ impl SequenceId {
     /// guarantees between separate root instances. Within a single universe,
     /// all IDs are strictly ordered.
     pub fn root() -> SequencePointer {
-        SequencePointer(SequenceId::new(vec![0], Default::default()))
+        SequencePointer(SequenceId {
+            id: vec![0],
+            entry: linked_list::Entry::new(),
+        })
     }
 
     /// Creates a child sequence by descending one level in the hierarchy.
@@ -102,28 +102,9 @@ impl SequenceId {
     /// This method consumes `self`, as the parent ID is no longer needed once
     /// we've descended to work with its children.
     pub fn descend(mut self) -> SequencePointer {
-        // Take the parent's id, so that dropping `self` does not touch the universe. The child
-        // replaces the parent under one lock acquisition, as every writer task contends on it.
-        let parent = mem::take(&mut self.id);
-        let mut id = parent.clone();
-        id.push(0);
-        let key = id.clone();
-
-        let (removed, waker) = {
-            let mut universe = self.universe.lock();
-            universe.active.insert(key);
-            universe.remove(&parent)
-        };
-
-        drop(removed);
-        if let Some(w) = waker {
-            w.wake();
-        }
-
-        SequencePointer(SequenceId {
-            id,
-            universe: Arc::clone(&self.universe),
-        })
+        // Replacing the parent with its first child cannot cross another live ID.
+        self.id.push(0);
+        SequencePointer(self)
     }
 
     /// Waits until all SequenceIds with IDs lexicographically smaller than this one are dropped.
@@ -146,41 +127,9 @@ impl SequenceId {
     /// - Ensuring deterministic processing order across concurrent operations  
     /// - Converting hierarchical sequence identifiers to linear segment identifiers
     ///
-    /// # Returns
-    ///
-    /// The [`SequenceId`] once all other segment IDs before it have been dropped. The caller can hold
-    /// onto the sequence ID essentially as a lock on future calls to [`SequenceId::collapse`]
-    /// in order to perform ordered operations.
+    /// Hold this ID until the ordered operation finishes to keep later callers waiting.
     pub async fn collapse(&mut self) {
-        WaitSequenceFuture(self).await;
-    }
-
-    /// This is intentionally not pub. [SequencePointer::advance] is the only allowed way to create
-    /// [SequenceId] instances
-    fn new(id: Vec<usize>, universe: Arc<Mutex<SequenceUniverse>>) -> Self {
-        // NOTE: Apart from `descend`, this is the only place we construct a SequenceId, and
-        // we immediately add it to the universe. Clone the key before taking the lock, as every
-        // writer task contends on it.
-        let key = id.clone();
-        universe.lock().active.insert(key);
-        Self { id, universe }
-    }
-}
-
-impl Drop for SequenceId {
-    fn drop(&mut self) {
-        // An empty id was taken by `descend`, which already removed it from the universe.
-        if self.id.is_empty() {
-            return;
-        }
-
-        let (removed, waker) = self.universe.lock().remove(&self.id);
-
-        // Free the removed key outside the lock.
-        drop(removed);
-        if let Some(w) = waker {
-            w.wake();
-        }
+        self.entry.wait_until_head().await;
     }
 }
 
@@ -215,10 +164,11 @@ impl SequencePointer {
         let mut next_id = self.0.id.clone();
 
         // increment x.y.z -> x.y.(z + 1)
-        let last = next_id.last_mut();
-        let last = last.vortex_expect("must have at least one element");
-        *last += 1;
-        let next_sibling = SequenceId::new(next_id, Arc::clone(&self.0.universe));
+        *next_id.last_mut().vortex_expect("non-empty sequence ID") += 1;
+        let next_sibling = SequenceId {
+            id: next_id,
+            entry: self.0.entry.insert_after(),
+        };
         mem::replace(&mut self.0, next_sibling)
     }
 
@@ -229,61 +179,6 @@ impl SequencePointer {
     /// create additional siblings from this pointer.
     pub fn downgrade(self) -> SequenceId {
         self.0
-    }
-}
-
-#[derive(Default)]
-struct SequenceUniverse {
-    active: BTreeSet<Vec<usize>>,
-    wakers: HashMap<Vec<usize>, Waker>,
-}
-
-impl SequenceUniverse {
-    /// Removes `id` from the active set, returning the removed key and the waker of the new first
-    /// active sequence, if one is waiting.
-    fn remove(&mut self, id: &[usize]) -> (Option<Vec<usize>>, Option<Waker>) {
-        let removed = self.active.take(id);
-
-        // Most sequences are never collapsed, so usually no waker is registered.
-        if self.wakers.is_empty() {
-            return (removed, None);
-        }
-
-        let Some(first) = self.active.first() else {
-            // last sequence finished, we must have no pending futures
-            unreachable!("all wakers must have been removed");
-        };
-        let waker = self.wakers.remove(first);
-        (removed, waker)
-    }
-}
-
-struct WaitSequenceFuture<'a>(&'a mut SequenceId);
-
-impl Future for WaitSequenceFuture<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut guard = self.0.universe.lock();
-        let current_first = guard
-            .active
-            .first()
-            .cloned()
-            .vortex_expect("if we have a future, we must have at least one active sequence");
-        if self.0.id == current_first {
-            guard.wakers.remove(&self.0.id);
-            return Poll::Ready(());
-        }
-
-        guard.wakers.insert(self.0.id.clone(), cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-/// If the future itself is dropped, we don't want to orphan the waker
-impl Drop for WaitSequenceFuture<'_> {
-    fn drop(&mut self) {
-        self.0.universe.lock().wakers.remove(&self.0.id);
     }
 }
 
@@ -451,11 +346,52 @@ impl<S: ArrayStream> SequentialArrayStreamExt for S {}
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use parking_lot::Mutex;
     use vortex_array::IntoArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_error::VortexResult;
 
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn collapse_orders_concurrent_descendants_after_cancelled_waits() {
+        let mut root = SequenceId::root();
+        let granted = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        // Keep the first position live until the branches have been assigned.
+        let first = root.advance();
+        for branch in 0..64 {
+            let mut pointer = root.advance().descend();
+            let granted = Arc::clone(&granted);
+            tasks.push(tokio::spawn(async move {
+                let mut left = pointer.advance();
+                let unused = pointer.advance();
+                let mut right = pointer.downgrade();
+                // A cancelled wait must leave the position usable.
+                assert!(right.collapse().now_or_never().is_none());
+                drop(unused);
+                left.collapse().await;
+                granted.lock().push((branch, 0));
+                drop(left);
+                right.collapse().await;
+                granted.lock().push((branch, 1));
+            }));
+        }
+        drop(first);
+        let mut end = root.downgrade();
+        tokio::time::timeout(Duration::from_secs(30), end.collapse())
+            .await
+            .expect("all descendants must release the final position");
+        for task in tasks {
+            task.await.expect("branch task must complete");
+        }
+        let expected: Vec<_> = (0..64).flat_map(|i| [(i, 0), (i, 1)]).collect();
+        assert_eq!(*granted.lock(), expected);
+    }
 
     #[test]
     fn chunk_rejects_definedness_of_another_length() -> VortexResult<()> {

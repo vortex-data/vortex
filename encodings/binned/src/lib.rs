@@ -22,7 +22,6 @@ pub use array::BinnedMetadata;
 pub use array::BinnedSlots;
 pub use array::binned_id;
 pub use binned::BinnedIntStrategy;
-pub use binned::DEFAULT_BLOCK_SIZE as DEFAULT_BINNED_BLOCK_SIZE;
 pub use estimate::IntBinnedEstimate;
 pub use estimate::estimate_int_binned_bpv;
 pub use estimate::estimate_learned_f32_bpv;
@@ -39,6 +38,10 @@ use vortex_array::scalar_fn::ScalarFnVTable as _;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 use vortex_array::session::SessionRegisterExt as _;
+
+/// Default rows per block for new Binned arrays. Readers use the stored size.
+/// Smaller blocks limit how many bin IDs a point read or sparse gather must decode.
+pub const DEFAULT_BINNED_BLOCK_SIZE: usize = 2_048;
 
 /// Registers the `vortex.binned` encoding plugin, slice rule, and filter/take/compare kernels.
 /// Register the Pivco child encoding separately with `vortex_pivco::initialize`.
