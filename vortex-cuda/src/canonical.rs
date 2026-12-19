@@ -53,7 +53,7 @@ async fn child_into_host(child: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
 /// A child that CUDA execution left encoded, such as a validity mask that is still a lazy `take`
 /// through device-resident dictionary codes or a run-end encoded mask, can only be executed on
 /// the host once all of its buffers are there.
-fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
+pub(crate) fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
     Box::pin(async move {
         if array.is_host() {
             return Ok(array);
@@ -106,7 +106,10 @@ pub trait CanonicalCudaExt {
 /// Migrating the values of a nullable array without its validity leaves the mask on the
 /// device, and the first host read of it — canonicalising to Arrow, say — panics in
 /// `BufferHandle::unwrap_host`.
-async fn validity_into_host(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+pub(crate) async fn validity_into_host(
+    validity: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Validity> {
     let Validity::Array(array) = validity else {
         return Ok(validity);
     };

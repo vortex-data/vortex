@@ -9,8 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-#[cfg(target_os = "linux")]
-use custom_labels::CURRENT_LABELSET;
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
@@ -24,6 +22,7 @@ use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::StructArray;
+use vortex::dtype::Claim;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -115,6 +114,15 @@ impl BindState {
             aggregates: vec![],
             no_footer_caches: true,
         }
+    }
+
+    /// DuckDB asks about a column before it specifies the comparison, so the column must support
+    /// ordering. Columns outside the file schema include virtual columns with dedicated filters.
+    pub(crate) fn supports_pushdown_type(&self, column_id: usize) -> bool {
+        self.dtype
+            .as_struct_fields()
+            .field_by_index(column_id)
+            .is_none_or(|dtype| dtype.holds(Claim::Ord))
     }
 }
 
@@ -236,6 +244,26 @@ pub struct LocalState {
     pub finished: bool,
 }
 
+// we need to call free() on the same thread that created labels
+#[cfg(target_os = "linux")]
+struct CustomLabelsDrop;
+#[cfg(target_os = "linux")]
+impl Drop for CustomLabelsDrop {
+    fn drop(&mut self) {
+        unsafe {
+            use custom_labels::sys;
+            let old = sys::replace(std::ptr::null_mut());
+            if !old.is_null() {
+                sys::free(old);
+            }
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+thread_local! {
+    static DROP: CustomLabelsDrop = const { CustomLabelsDrop };
+}
+
 #[derive(Clone)]
 pub(crate) enum ColumnAggregate {
     Real {
@@ -332,13 +360,7 @@ pub fn init_global(init_input: &TableInitInput) -> VortexResult<GlobalState> {
         Projection::new_aggregate(&bind_data.aggregates, &bind_data.columns)
     };
 
-    let filter = Filter::new(
-        init_input.filters(),
-        column_ids,
-        &bind_data.columns,
-        &bind_data.filters,
-        &bind_data.dtype,
-    )?;
+    let filter = Filter::new(init_input.filters(), column_ids, bind_data)?;
     if filter.has_non_optional_filter {
         bind_data
             .has_non_optional_filter
@@ -408,6 +430,7 @@ fn build_partials(
 pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
     #[cfg(target_os = "linux")]
     {
+        DROP.with(|_| {});
         unsafe {
             use custom_labels::sys;
             if sys::current().is_null() {
@@ -415,11 +438,8 @@ pub fn init_local(bind_data: &BindState, global: &GlobalState) -> LocalState {
                 sys::replace(ls);
             };
         }
-
-        let global_labels = get_global_labels();
-
-        for (key, value) in global_labels {
-            CURRENT_LABELSET.set(key, value);
+        for (key, value) in get_global_labels() {
+            custom_labels::CURRENT_LABELSET.set(key, value);
         }
     }
 
@@ -644,6 +664,13 @@ fn aggregate_table_filters(
     let mut has_non_optional_filter = false;
     for (scan_index, filter) in input.table_filters() {
         let column_id: usize = input.column_id(scan_index).as_();
+
+        // The aggregate rewrite takes ownership of the table filters before the physical scan
+        // can decline them.
+        if !bind_data.supports_pushdown_type(column_id) {
+            return None;
+        }
+
         let field = bind_data.columns.get(column_id)?;
         let column = col(field.name.as_str());
         let expr = try_from_table_filter(filter, &column, &bind_data.dtype)
@@ -839,11 +866,18 @@ pub fn deserialize(
 
 #[cfg(test)]
 mod tests {
+    use vortex::dtype::extension::ExtDType;
     use vortex::expr::col;
     use vortex::expr::gt;
     use vortex::expr::lit;
+    use vortex::temporal::datetime::TimeUnit;
+    use vortex::temporal::datetime::Timestamp;
+    use vortex_array::EmptyMetadata;
+    use vortex_json::Json;
+    use vortex_spatial::extension::SpatialMetadata;
+    use vortex_spatial::extension::WellKnownBinary;
 
-    use super::BindState;
+    use super::*;
 
     #[test]
     fn test_bind_state_clone_preserves_filters_and_cache_flag() {
@@ -854,5 +888,39 @@ mod tests {
         let cloned = state.clone();
         assert_eq!(cloned.filters, state.filters);
         assert!(cloned.no_footer_caches);
+    }
+
+    #[test]
+    fn test_table_filter_pushdown_requires_ord() -> VortexResult<()> {
+        let nullability = Nullability::NonNullable;
+        let json =
+            DType::Extension(ExtDType::<Json>::try_new(EmptyMetadata, nullability)?.erased());
+        let geometry = DType::Extension(
+            ExtDType::<WellKnownBinary>::try_new(SpatialMetadata::default(), nullability)?.erased(),
+        );
+        let timestamp =
+            DType::Extension(Timestamp::new(TimeUnit::Milliseconds, nullability).erased());
+        let nested_json = DType::struct_(
+            [("timestamp", timestamp.clone()), ("json", json)],
+            nullability,
+        );
+        let bind = BindState {
+            dtype: DType::struct_(
+                [
+                    ("geometry", geometry),
+                    ("timestamp", timestamp),
+                    ("nested_json", nested_json),
+                ],
+                nullability,
+            ),
+            ..BindState::empty()
+        };
+
+        assert_eq!(
+            [0, 1, 2].map(|column_id| bind.supports_pushdown_type(column_id)),
+            [false, true, false],
+        );
+
+        Ok(())
     }
 }

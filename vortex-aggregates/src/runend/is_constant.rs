@@ -3,16 +3,14 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::runend::RunEnd;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::active_physical_range;
 use crate::is_constant::IsConstant;
-use crate::is_constant::is_constant;
 
 /// RunEnd-specific is_constant kernel.
 ///
@@ -22,38 +20,27 @@ use crate::is_constant::is_constant;
 pub(crate) struct RunEndIsConstantKernel;
 
 impl DynAggregateKernel for RunEndIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
 
         let Some(run_end) = batch.as_opt::<RunEnd>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         if run_end.is_empty() {
-            return Ok(Some(IsConstant::make_partial(batch, false, ctx)?));
+            return Ok(true);
         }
 
         let active_range = active_physical_range(run_end, ctx)?;
-        let result = if active_range.len() == 1 {
-            true
-        } else {
-            let values = run_end.values();
-            if active_range == (0..values.len()) {
-                is_constant(values, ctx)?
-            } else {
-                let sliced_values = values.slice(active_range)?;
-                is_constant(&sliced_values, ctx)?
-            }
-        };
-
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.accumulate(&run_end.values().slice(active_range)?, ctx)?;
+        Ok(true)
     }
 }
 

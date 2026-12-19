@@ -14,10 +14,10 @@ use vortex_error::VortexResult;
 /// The writer calls [`sample_rows`](Self::sample_rows) with `last_chunk = None` (`run_rows == 0`)
 /// to schedule the initial decision, and with `last_chunk = Some(&variant)` after processing each
 /// unshredded chunk under the active schema. Whenever [`sample_rows`](Self::sample_rows) returns
-/// `Some(n)`, the writer buffers up to `n` unshredded rows on the next unshredded chunk and calls
-/// [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None` to leave
-/// values unshredded. Pre-shredded batches keep their own schemas. Columns may be written
-/// concurrently.
+/// `Some(n)`, the writer samples up to `n` visible rows, evenly spaced within each chunk,
+/// and calls [`schema`](Self::schema). Return `Some(dtype)` to shred matching values, or `None`
+/// to leave values unshredded. Pre-shredded batches keep their own schemas. Columns may be
+/// written concurrently.
 pub trait VariantShreddingPolicy: Send + Sync + 'static {
     /// Returns how many unshredded rows to sample for the next [`schema`](Self::schema) call,
     /// or `None` to keep the active schema.

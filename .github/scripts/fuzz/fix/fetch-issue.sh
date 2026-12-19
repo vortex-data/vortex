@@ -9,7 +9,6 @@ if [[ ! "$ISSUE_NUMBER" =~ ^[0-9]+$ ]]; then
 fi
 
 mkdir -p "$WORK_DIR"
-echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
 gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json title,body,labels \
   > "$WORK_DIR/issue.json"

@@ -46,8 +46,6 @@ impl Expression {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar_fn::builtin::literal::Literal;
@@ -60,6 +58,7 @@ mod tests {
     use crate::col;
     use crate::eq;
     use crate::lit;
+    use crate::pack;
     use crate::root;
     use crate::test_harness::struct_dtype;
 
@@ -149,18 +148,12 @@ mod tests {
         let dtype = struct_dtype();
         let other = DType::Bool(Nullability::NonNullable);
         let node = |lhs: &DType, rhs: &DType| -> VortexResult<BoundExpression> {
-            let bound = eq(col("a"), col("a")).bind(&dtype)?;
-            let BoundExpression::Scalar { scalar_fn, .. } = &bound else {
-                unreachable!("eq is a scalar node")
-            };
-            Ok(BoundExpression::Scalar {
-                dtype: bound.dtype().clone(),
-                scalar_fn: scalar_fn.clone(),
-                children: Arc::new(vec![
+            pack([("lhs", root()), ("rhs", root())], Nullability::NonNullable)
+                .bind(&dtype)?
+                .with_children([
                     BoundExpression::new_root(lhs.clone()),
                     BoundExpression::new_root(rhs.clone()),
-                ]),
-            })
+                ])
         };
 
         let shared = node(&dtype, &dtype)?;
@@ -198,14 +191,7 @@ mod tests {
         let bound = eq(col("a"), lit(1_i32)).bind_scope(&scope())?;
         let cloned = bound.clone();
 
-        let (
-            BoundExpression::Scalar { children: a, .. },
-            BoundExpression::Scalar { children: b, .. },
-        ) = (&bound, &cloned)
-        else {
-            unreachable!("eq is a scalar node")
-        };
-        assert!(Arc::ptr_eq(a, b));
+        assert!(std::ptr::eq(bound.children(), cloned.children()));
         Ok(())
     }
 

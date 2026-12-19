@@ -1,5 +1,4 @@
 #!/bin/sh
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 #
@@ -8,7 +7,6 @@
 # "any_missing".
 #
 # Required env vars: PUBLIC_BASE_URL, GITHUB_OUTPUT
-
 set -eu
 
 version=$(grep -oP 'DEFAULT_DUCKDB_VERSION:\s*&str\s*=\s*"\K[^"]+' \
@@ -41,7 +39,13 @@ libduckdb-windows-amd64-static.zip
 libduckdb-windows-arm64-static.zip"
 fi
 
-for archive in $archives; do
+if [ -n "${SANITIZERS:-}" ]; then
+    archives=$(for sanitizer in $SANITIZERS; do
+        echo "libduckdb-linux-amd64-${sanitizer}.zip ${sanitizer}"
+    done)
+fi
+
+while read -r archive sanitizer; do
     url="${PUBLIC_BASE_URL}/${ref_dir}/${archive}"
     code=$(curl -o /dev/null -s -w '%{http_code}' --head "$url" || echo 000)
     if [ "$code" = "200" ]; then
@@ -62,8 +66,12 @@ for archive in $archives; do
         --arg runner "$runner" \
         --arg os "$os" \
         --arg arch "$arch" \
-        '{archive: $archive, runner: $runner, os: $os, arch: $arch}' >> "$entries"
-done
+        --arg sanitizer "$sanitizer" \
+        '{archive: $archive, runner: $runner, os: $os, arch: $arch, sanitizer: $sanitizer}' \
+        >> "$entries"
+done <<EOF
+$archives
+EOF
 
 if [ -s "$entries" ]; then
     include=$(jq -sc '.' < "$entries")

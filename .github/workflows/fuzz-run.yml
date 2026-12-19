@@ -87,9 +87,12 @@ jobs:
     timeout-minutes: 180
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex' && format(
-            'runs-on={0}/region={1}/runner={2}/tag={3}-fuzz',
+            'runs-on={0}/region={1}/runner={2}{4}/tag={3}-fuzz',
             github.run_id, vars.CI_REGION || 'us-east-1',
-            inputs.runner, inputs.fuzz_target
+            inputs.runner, inputs.fuzz_target,
+            inputs.runner == 'arm64-fuzz'
+              && !startsWith(inputs.fuzz_target, 'file_')
+              && '/ram=8' || ''
           ) || 'ubuntu-latest' }}
     outputs:
       crashes_found: ${{ steps.check.outputs.crashes_found }}
@@ -167,19 +170,20 @@ jobs:
           retention-days: 180
 
       - name: Minimize corpus
+        if: steps.fuzz.outputs.skipped != 'true'
         env:
-          MAX_CORPUS_FILES: >-
-            ${{ inputs.fuzz_target == 'file_session' && 30
-                || inputs.fuzz_target == 'file_corruption' && 30 || 2000 }}
+          MAX_CORPUS_FILES: ${{ inputs.fuzz_target == 'file_corruption' && 30 || 2000 }}
           MAX_FAILED_FRACTION: >-
             ${{ inputs.runner == 'gpu' && '0.1'
                 || inputs.fuzz_target == 'file_corruption' && '0.5' || '0.01' }}
           MINIMIZE_SHARDS: ${{ inputs.runner == 'gpu' && 1 || 4 }}
           MINIMIZE_DEADLINE: 600
-        run: .github/scripts/fuzz/minimize-corpus.sh
+        shell: bash
+        run: python3 -u .github/scripts/fuzz/minimize-corpus.py 2>&1 | tee fuzz-minimize.log
         continue-on-error: true
 
       - name: Persist corpus
+        if: steps.fuzz.outputs.skipped != 'true'
         env: *r2-env
         run: .github/scripts/fuzz/checkpoint-corpus.sh
 
