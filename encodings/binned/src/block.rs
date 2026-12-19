@@ -69,11 +69,15 @@ impl Decoder {
         let (start, end) = (entry(index * 4)?, entry(index * 4 + 4)?);
         let len = array.raw_bits().len();
         vortex_ensure!(
-            start <= end && end <= len,
+            start <= end,
             "Invalid Binned residual range {start}..{end} for {len} bytes"
         );
-        // Keep the slack after the block. Block checks reject a window that lacks it.
-        let bits = array.raw_bits().slice(start..(end + 16).min(len))?;
+        // Every block needs 16 bytes of slack after it, as in a full decode.
+        let stop = end
+            .checked_add(16)
+            .filter(|&stop| stop <= len)
+            .ok_or_else(|| vortex_err!("Missing residual padding"))?;
+        let bits = array.raw_bits().slice(start..stop)?;
         Self::with_bits(array, bits, start, ctx)
     }
 

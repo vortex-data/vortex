@@ -245,3 +245,34 @@ fn signed_bins_cross_zero_with_nulls() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn scalar_and_batch_reads_reject_missing_padding() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    // Every row has width 0, but the table allows 4 bits, so the residual streams are present.
+    // All lane offsets sit at the end of 16 bytes, leaving no slack after the block.
+    let offsets: Vec<_> = [16u32; 5].into_iter().flat_map(u32::to_le_bytes).collect();
+    let data = BinnedData::try_new(
+        0,
+        8,
+        0,
+        vec![0, 100].into(),
+        vec![0, 4].into(),
+        BufferHandle::new_host(ByteBuffer::from(offsets)),
+    )?;
+    let ids = PrimitiveArray::from_iter([0u8; 4]);
+    let array = Binned::try_new(
+        ids.dtype().clone(),
+        4,
+        data,
+        ids.into_array(),
+        PrimitiveArray::from_iter([0u8; 16]).into_array(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let scalar = array.execute_scalar(0, &mut ctx).unwrap_err();
+    assert!(scalar.to_string().contains("Missing residual padding"));
+    let batch = array.execute::<PrimitiveArray>(&mut ctx).unwrap_err();
+    assert!(batch.to_string().contains("Missing residual padding"));
+    Ok(())
+}
