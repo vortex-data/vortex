@@ -155,8 +155,10 @@ public final class DataSource implements AutoCloseable {
     }
 
     /**
-     * Returns the Arrow schema with any available field IDs. Set {@code strictFieldIds} to reject
-     * unreadable field ID metadata. Files without field IDs are valid in either mode.
+     * Returns the Arrow schema inferred from the first discovered file. Set {@code strictFieldIds}
+     * to reject unreadable field ID metadata in that file. Missing IDs are valid in either mode.
+     * For a glob or list, later files open lazily. This method does not validate their mappings.
+     * To check every file, open each path separately and compare the returned schemas.
      */
     public synchronized Schema arrowSchema(BufferAllocator allocator, boolean strictFieldIds) {
         if (closed) {

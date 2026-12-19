@@ -199,6 +199,10 @@ impl VortexOpenOptions {
         self
     }
 
+    pub(crate) fn has_supplied_field_ids(&self) -> bool {
+        self.field_ids.is_some()
+    }
+
     pub(crate) fn with_cached_field_ids(mut self, field_ids: FileFieldIds) -> Self {
         self.field_ids = Some(field_ids);
         self

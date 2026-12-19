@@ -275,6 +275,19 @@ pub async fn open_cached(
 
     let wants_metadata = options.includes_metadata();
     let cached = session.multi_file().get_file(key);
+    // A caller's mapping is local to this open. Reuse file-derived footer and user metadata
+    // when available, but never publish the override or replace it with cached field IDs.
+    if options.has_supplied_field_ids() {
+        if let Some(cached) = cached {
+            options = options.with_footer(cached.footer);
+            if wants_metadata && let Some(metadata) = cached.metadata {
+                let file = options.with_include_metadata(false).open(source).await?;
+                return Ok(file.with_metadata(metadata));
+            }
+        }
+        return options.open(source).await;
+    }
+
     let Some(cached) = cached else {
         let file = options.open(source).await?;
         session.multi_file().put_file(
@@ -342,6 +355,7 @@ mod tests {
 
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
     use vortex_buffer::ByteBuffer;
@@ -357,6 +371,8 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::FieldId;
+    use crate::FieldIds;
     use crate::WriteOptionsSessionExt;
 
     fn metadata_session() -> VortexSession {
@@ -391,6 +407,37 @@ mod tests {
             opts.with_include_metadata(include_metadata)
         })
         .await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn supplied_field_ids_are_local_to_one_open(
+        #[values(false, true)] override_first: bool,
+    ) -> VortexResult<()> {
+        let session = metadata_session();
+        let array = StructArray::from_fields(&[("x", buffer![1u32].into_array())])?.into_array();
+        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(42))])?;
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_metadata_segment("key", ByteBuffer::copy_from(b"value"))
+            .write(&mut output, array.to_array_stream())
+            .await?;
+        let bytes = output.freeze();
+        for supplied in [override_first, !override_first, false] {
+            let file = open_cached(&session, Some("file"), Arc::new(bytes.clone()), None, &|opts| {
+                let opts = opts.include_metadata();
+                if supplied {
+                    opts.with_field_ids(ids.clone())
+                } else {
+                    opts
+                }
+            })
+            .await?;
+            assert_eq!(file.field_ids()?, supplied.then_some(&ids));
+            assert_eq!(file.metadata_segment("key"), Some(&ByteBuffer::copy_from(b"value")));
+        }
+        Ok(())
     }
 
     #[rstest]
