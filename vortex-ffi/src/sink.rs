@@ -226,6 +226,7 @@ pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::MaybeUninit;
 
     use tempfile::NamedTempFile;
     use vortex::array::ArrayRef;
@@ -630,18 +631,19 @@ mod tests {
             assert_eq!(vx_data_source_field_ids_len(ds, &raw mut error), 3);
             assert!(error.is_null());
 
-            let mut out_ids = [0i32; 3];
-            let mut out_validity = [0u8; 1];
+            let mut out_ids = MaybeUninit::<[i32; 3]>::uninit();
+            let mut out_validity = MaybeUninit::<[u8; 1]>::uninit();
             assert!(vx_data_source_get_field_ids(
                 ds,
-                out_ids.as_mut_ptr(),
-                out_validity.as_mut_ptr(),
+                out_ids.as_mut_ptr().cast(),
+                out_validity.as_mut_ptr().cast(),
                 3,
                 &raw mut error,
             ));
             assert!(error.is_null());
-            assert_eq!(out_ids, [10, 0, 30]);
-            assert_eq!(out_validity, [0b0000_0101]);
+            // SAFETY: A successful call initialized all three slots and the bitmap byte.
+            assert_eq!(out_ids.assume_init(), [10, 0, 30]);
+            assert_eq!(out_validity.assume_init(), [0b0000_0101]);
 
             vx_data_source_free(ds);
             vx_array_free(vx_array_ptr);

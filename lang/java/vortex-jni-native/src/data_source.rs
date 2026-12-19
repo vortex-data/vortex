@@ -194,7 +194,20 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_free(
     drop(unsafe { Box::from_raw(pointer as *mut NativeDataSource) });
 }
 
-/// Export the data source's schema into the Arrow C Data Interface schema struct at
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_validateFieldIds(
+    mut env: EnvUnowned,
+    _class: JClass,
+    pointer: jlong,
+) {
+    try_or_throw(&mut env, |_| {
+        let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
+        ds.field_ids.as_result()?;
+        Ok(())
+    });
+}
+
+/// Export the Arrow schema with any successfully decoded field IDs.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
     mut env: EnvUnowned,
@@ -210,7 +223,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
         let session = unsafe { session_ref(session_ptr) }?;
         let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
         let mut arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
-        if let Some(field_ids) = ds.field_ids.as_result()? {
+        if let FileFieldIds::Present(field_ids) = &ds.field_ids {
             arrow_schema = field_ids.apply_to_arrow_schema(&arrow_schema)?;
         }
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;

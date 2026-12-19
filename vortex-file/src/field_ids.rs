@@ -712,7 +712,7 @@ fn collect_arrow_data_type(
             Ok(())
         }
         DataType::Dictionary(_, value_type) => collect_arrow_data_type(value_type, key, out),
-        DataType::RunEndEncoded(_, value_field) => {
+        DataType::RunEndEncoded(_, value_field) if !is_arrow_variant_field(value_field) => {
             collect_arrow_data_type(value_field.data_type(), key, out)
         }
         _ => Ok(()),
@@ -831,7 +831,7 @@ fn apply_arrow_data_type(
             key_type.clone(),
             Box::new(apply_arrow_data_type(value_type, slots, cursor, key)?),
         )),
-        DataType::RunEndEncoded(run_ends, value_field) => {
+        DataType::RunEndEncoded(run_ends, value_field) if !is_arrow_variant_field(value_field) => {
             let new_dt = apply_arrow_data_type(value_field.data_type(), slots, cursor, key)?;
             Ok(DataType::RunEndEncoded(
                 Arc::clone(run_ends),
@@ -875,6 +875,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
 
     use super::*;
@@ -1088,6 +1089,32 @@ mod tests {
         fbb.finish_minimal(table);
         assert!(FieldIds::from_bytes(fbb.finished_data(), &small).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn run_end_encoded_variant_has_no_internal_slots() -> VortexResult<()> {
+        let storage = Fields::from(vec![
+            Field::new("metadata", DataType::Binary, false),
+            Field::new("value", DataType::Binary, true),
+        ]);
+        let mut values = Field::new("values", DataType::Struct(storage), true);
+        values.metadata_mut().insert(
+            "ARROW:extension:name".into(),
+            "arrow.parquet.variant".into(),
+        );
+        let encoded = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(values),
+        );
+        let mut field = Field::new("events", encoded, true);
+        field
+            .metadata_mut()
+            .insert(VORTEX_FIELD_ID_ARROW_META_KEY.into(), "7".into());
+        let schema = Schema::new(vec![field]);
+        let ids = FieldIds::from_arrow_schema(&schema)?.vortex_expect("field ID");
+        assert_eq!(ids.slots(), &[Some(FieldId::new(7))]);
+        assert_eq!(ids.apply_to_arrow_schema(&schema)?, schema);
         Ok(())
     }
 
