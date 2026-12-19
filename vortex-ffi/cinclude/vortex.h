@@ -369,14 +369,8 @@ typedef struct vx_array vx_array;
  *
  * ## Thread Safety
  *
- * This struct is **not** thread-safe for concurrent operations. While the underlying
- * `Sender` is thread-safe, the FFI wrapper should only be accessed from a single thread
- * to avoid race conditions between `push` and `close` operations. The `close` operation
- * consumes the sink, making any subsequent operations undefined behavior.
- *
- * Multiple threads may safely hold pointers to the same sink, but only one thread should
- * perform operations on it at a time, and coordination is required to ensure `close` is
- * called exactly once after all `push` operations are complete.
+ * Serialize access to the sink. After the final push, close or abort it exactly once.
+ * Either operation consumes the sink and invalidates all pointers to it.
  */
 typedef struct vx_array_sink vx_array_sink;
 
