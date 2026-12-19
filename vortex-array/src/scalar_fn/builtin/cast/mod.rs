@@ -274,14 +274,10 @@ impl ScalarFnVTable for Cast {
 
     fn reduce<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {
         let child = node.child(0);
+        // Collapse node if child is already the target type.
         if &child.node_dtype()? == target_dtype {
             return Ok(Some(child));
         }
-        Ok(None)
-    }
-
-    fn simplify<T: ReduceNode>(&self, target_dtype: &DType, node: &T) -> VortexResult<Option<T>> {
-        let child = node.child(0);
         if let Some(scalar) = child.as_constant() {
             // A failing cast (e.g. null to a non-nullable dtype) is left in place so the error
             // surfaces at execution time rather than during optimization.
@@ -289,10 +285,6 @@ impl ScalarFnVTable for Cast {
                 .cast_with_mode(target_dtype, StructCastMode::ByName)
                 .ok()
                 .map(|scalar| node.new_constant(scalar)));
-        }
-        // Collapse node if child is already the target type
-        if &child.node_dtype()? == target_dtype {
-            return Ok(Some(child));
         }
         Ok(None)
     }

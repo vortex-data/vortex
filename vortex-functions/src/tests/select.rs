@@ -11,6 +11,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFnArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
@@ -25,6 +26,8 @@ use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
+use vortex_array::scalar_fn::builtin::pack::Pack;
+use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -367,4 +370,40 @@ fn get_item_select_rejects_removed_field(#[case] selected: Expression) {
             .apply(&get_item("a", selected))
             .is_err()
     );
+}
+
+#[test]
+fn select_reduces_pack_and_constant_null_in_array_execution() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let a = buffer![1i32, 2, 3].into_array();
+    let b = buffer![4i32, 5, 6].into_array();
+    let packed = ScalarFnArray::try_new(
+        Pack.bind(PackOptions {
+            names: FieldNames::from(["a", "b"]),
+            nullability: Nullability::NonNullable,
+        }),
+        [a.clone(), b],
+    )?
+    .into_array();
+    let selected = ScalarFnArray::try_new(
+        Select.bind(FieldSelection::Include(FieldNames::from(["a"]))),
+        [packed],
+    )?
+    .into_array()
+    .optimize_ctx(&SESSION)?;
+    assert!(selected.is::<Struct>());
+    assert_arrays_eq!(selected, StructArray::from_fields(&[("a", a)])?, &mut ctx);
+
+    let struct_dtype = DType::struct_([("a", I32), ("b", I32)], Nullable);
+    let null_struct = ConstantArray::new(Scalar::null(struct_dtype), 3).into_array();
+    let reduced_null = ScalarFnArray::try_new(
+        Select.bind(FieldSelection::Include(FieldNames::from(["a"]))),
+        [null_struct],
+    )?
+    .into_array()
+    .optimize_ctx(&SESSION)?;
+    assert!(reduced_null.is::<Constant>());
+    let expected_null = ConstantArray::new(Scalar::null(DType::struct_([("a", I32)], Nullable)), 3);
+    assert_arrays_eq!(reduced_null, expected_null, &mut ctx);
+    Ok(())
 }

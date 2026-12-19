@@ -26,7 +26,7 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::arrays::Null;
+    use vortex_array::arrays::Constant;
     use vortex_array::arrays::NullArray;
     use vortex_array::assert_arrays_eq;
     use vortex_error::VortexResult;
@@ -53,7 +53,7 @@ mod tests {
             )?
             .execute::<ArrayRef>(&mut ctx)?;
 
-        assert!(result.is::<Null>());
+        assert!(result.is::<Constant>());
         assert_arrays_eq!(result, NullArray::new(5), &mut ctx);
         Ok(())
     }

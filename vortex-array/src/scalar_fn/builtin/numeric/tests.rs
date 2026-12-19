@@ -11,10 +11,12 @@ use vortex_session::VortexSession;
 
 use super::numeric_op_result_decimal_dtype as result_decimal_dtype;
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::Columnar;
 use crate::IntoArray;
 use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::PrimitiveArray;
@@ -31,6 +33,7 @@ use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::i256;
+use crate::optimizer::ArrayOptimizer;
 use crate::scalar::DecimalValue;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
@@ -964,4 +967,31 @@ fn test_decimal_result_dtype(
 #[test]
 fn test_decimal_mul_result_scale_overflow_errors() {
     assert!(result_decimal_dtype(DecimalDType::new(40, 40), NumericOperator::Mul).is_err());
+}
+
+/// Strict null reduction folds arithmetic with a constant null operand without evaluating a
+/// fallible sibling.
+#[test]
+fn strict_null_operand_skips_fallible_sibling() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let ones = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    let zeros = ConstantArray::new(0i32, 3).into_array();
+    let fallible = ones.numeric(zeros, NumericOperator::Div)?;
+    assert!(fallible.clone().execute::<Canonical>(&mut ctx).is_err());
+
+    let null_i32 = ConstantArray::new(Scalar::null_native::<i32>(), 3).into_array();
+    let expected = ConstantArray::new(Scalar::null_native::<i32>(), 3);
+
+    for result in [
+        fallible
+            .clone()
+            .numeric(null_i32.clone(), NumericOperator::Add)?,
+        null_i32.numeric(fallible, NumericOperator::Div)?,
+    ] {
+        let reduced = result.optimize_ctx(&SESSION)?;
+        assert!(reduced.is::<Constant>());
+        assert_arrays_eq!(reduced, expected, &mut ctx);
+        assert_arrays_eq!(result, expected, &mut ctx);
+    }
+    Ok(())
 }

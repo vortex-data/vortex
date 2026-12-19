@@ -199,15 +199,6 @@ impl ScalarFnRef {
     pub fn fmt_sql(&self, expr: &dyn ExprDisplay, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.0.fmt_sql(expr, f)
     }
-
-    /// Simplify this scalar function node in an expression tree. See
-    /// [`ScalarFnVTable::simplify`].
-    pub fn simplify_expression<'a>(
-        &self,
-        node: &ExpressionReduceNode<'a>,
-    ) -> VortexResult<Option<ExpressionReduceNode<'a>>> {
-        self.0.simplify_expression(node)
-    }
 }
 
 impl Debug for ScalarFnRef {
