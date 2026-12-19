@@ -46,6 +46,7 @@ use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
@@ -362,7 +363,8 @@ impl VortexWriteOptions {
     ///
     /// When `initial_array_ctx` is provided, its encoding IDs are placed first in exact index
     /// order before appending any remaining eligible session encodings, so raw flat segments
-    /// encoded against `initial_array_ctx` remain valid without re-indexing.
+    /// encoded against `initial_array_ctx` remain valid without re-indexing. Newly serialized
+    /// arrays still have to satisfy the destination's edition restrictions.
     pub async fn write_custom<W, F, Fut>(
         self,
         write: W,
@@ -376,6 +378,13 @@ impl VortexWriteOptions {
     {
         validate_metadata_segments(&self.metadata)?;
 
+        if let Some(prefix) = &initial_array_ctx {
+            let ids = prefix.ids();
+            vortex_ensure!(
+                ids.iter().unique().count() == ids.len(),
+                "duplicate encoding IDs would change passthrough segment indices"
+            );
+        }
         let enforce_editions = !self.disable_editions;
         let array_ctx = new_array_context_with_prefix(
             &self.session,
@@ -727,12 +736,9 @@ fn new_array_context_with_prefix(
 
     let array_ctx = ArrayContext::new(ordered_ids);
     if enforce_editions {
-        // Only permit serialized IDs in the enabled editions.
-        let mut allowed: HashSet<ArrayId> = serialized_ids.into_iter().collect();
-        if let Some(prefix) = prefix {
-            allowed.extend(prefix.ids().iter().copied());
-        }
-        array_ctx.with_allowed_ids(allowed)
+        // The prefix preserves indices for copied bytes. It grants no permissions for
+        // serializing new arrays, even when an excluded ID already has an index.
+        array_ctx.with_allowed_ids(serialized_ids.into_iter().collect())
     } else {
         array_ctx
     }
@@ -1206,6 +1212,12 @@ mod tests {
         let ctx = new_array_context(&session, true);
         assert_eq!(ctx.to_ids(), [Primitive.id()]);
         assert!(ctx.intern(&Bool.id()).is_none());
+
+        let prefix = ReadContext::new(vec![Bool.id()]);
+        let ctx = new_array_context_with_prefix(&session, true, Some(&prefix));
+        assert_eq!(ctx.to_ids(), [Bool.id(), Primitive.id()]);
+        assert_eq!(ctx.intern(&Bool.id()), None);
+        assert_eq!(ctx.intern(&Primitive.id()), Some(1));
         Ok(())
     }
 
