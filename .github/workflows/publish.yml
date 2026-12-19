@@ -10,9 +10,26 @@ env:
 on:
   release:
     types: [published]
+  workflow_dispatch: { }
 
 jobs:
+  oidc-dry-run:
+    name: OIDC dry-run
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Authenticate with crates.io (OIDC dry-run)
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9  # v1.0.6
+        id: auth
+      - name: Verify token issued
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+        run: test -n "$TOKEN"
+
   package:
+    if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/package.yml
     with:
       version: ${{ github.event.release.tag_name }}
@@ -22,6 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [package]
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -38,12 +58,16 @@ jobs:
         run: |
           cargo set-version --workspace ${{ github.event.release.tag_name }}
 
+      - name: Authenticate with crates.io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9  # v1.0.6
+        id: auth
+
       - name: Release
         run: |
           cargo +$NIGHTLY_TOOLCHAIN publish -Zpublish-timeout --no-verify --allow-dirty --workspace
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   publish-python:
     needs: [package]
@@ -118,6 +142,7 @@ jobs:
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_MAVENCENTRALPASSWORD }}
 
   compat-upload:
+    if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/compat-gen-upload.yml
     with:
       git_ref: ${{ github.event.release.tag_name }}
