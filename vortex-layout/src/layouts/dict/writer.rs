@@ -1336,11 +1336,12 @@ mod tests {
             },
         );
 
-        let values = VarBinArray::from(
-            (0..nchunks * chunk_len)
-                .map(|i| ["books", "toys", "garden"][i % 3])
-                .collect::<Vec<_>>(),
-        )
+        // The first ten rows alone are all distinct. The full prefix repeats
+        // those ten strings, while including the unique tail would reject it.
+        let values = VarBinViewArray::from_iter_str((0..nchunks * chunk_len).map(|i| {
+            let key = if i < PROBE_LEN { i % 10 } else { i };
+            format!("category-{key:08}")
+        }))
         .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();

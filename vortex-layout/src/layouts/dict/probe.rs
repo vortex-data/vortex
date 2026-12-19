@@ -129,13 +129,9 @@ pub(super) fn probe_dictionary(
     let has_nulls = valid_count < canonical_array.len();
     let max_non_null_distinct = valid_count / 2;
     if max_non_null_distinct < 2 {
-        // Constant or single-value nullable array: constant/masked encoding wins over dict.
-        let est = if valid_count == 1 {
-            uncompressed_bytes
-        } else {
-            uncompressed_bytes / valid_count as u64
-        };
-        return Ok(DictProbe::reject(uncompressed_bytes, est));
+        // Too few rows to justify a dictionary. They may all be distinct, so
+        // keep the full payload charged until we know constancy.
+        return Ok(DictProbe::reject(uncompressed_bytes, uncompressed_bytes));
     }
 
     let probe_constraints = DictConstraints {
@@ -790,6 +786,40 @@ mod tests {
         let result = probe(PrimitiveArray::from_iter(0i64..4096).into_array())?;
         assert!(result.accepted.is_none());
         assert_eq!(result.estimated_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn small_distinct_binary_samples_keep_the_full_charge() -> VortexResult<()> {
+        for count in [2, 3] {
+            let payloads = [[1u8; 4096], [2; 4096], [3; 4096]];
+            let sample = VarBinViewArray::from_iter_bin(payloads[..count].iter()).into_array();
+            let result = probe(sample)?;
+            assert!(result.accepted.is_none());
+            assert!(result.uncompressed_bytes >= count as u64 * 4096);
+            assert_eq!(result.estimated_bytes, result.uncompressed_bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn positive_dictionary_limits_are_enforced_independently() -> VortexResult<()> {
+        let sample = VarBinViewArray::from_iter_bin(
+            (0..4096).map(|i| [b"alpha", b"bravo", b"charl"][i % 3]),
+        )
+        .into_array();
+        let accepted = probe(sample.clone())?;
+        assert!(accepted.accepted.is_some());
+        let mut ctx = SESSION.create_execution_ctx();
+        for constraints in [
+            DictConstraints { max_len: 2, ..CONSTRAINTS },
+            DictConstraints { max_bytes: 1, ..CONSTRAINTS },
+        ] {
+            let result = probe_dictionary(&sample, &constraints, &mut ctx)?;
+            assert!(result.accepted.is_none());
+            assert_eq!(result.uncompressed_bytes, accepted.uncompressed_bytes);
+            assert_eq!(result.estimated_bytes, (5 + super::BYTES_OFFSET_OVERHEAD) * 4096);
+        }
         Ok(())
     }
 
