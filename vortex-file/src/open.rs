@@ -502,7 +502,8 @@ async fn resolve_metadata_and_field_ids(
     };
 
     if include_metadata {
-        let mut metadata = resolve_metadata(footer, segment_source).await?;
+        let mut metadata =
+            resolve_metadata(footer, segment_source, provided_field_ids.is_some()).await?;
         let field_ids = match (provided_field_ids, metadata.remove(FIELD_IDS_METADATA_KEY)) {
             (Some(ids), _) => ids,
             (None, Some(bytes)) => decode_field_ids(bytes.as_slice()),
@@ -536,11 +537,14 @@ async fn resolve_metadata_and_field_ids(
 async fn resolve_metadata(
     footer: &Footer,
     segment_source: Arc<dyn SegmentSource>,
+    skip_field_ids: bool,
 ) -> VortexResult<HashMap<String, ByteBuffer>> {
     let first_metadata_id = footer.segment_map().len();
     let requests = footer
         .metadata_segments()
         .enumerate()
+        // Enumerate first so skipping the cached segment never shifts the remaining IDs.
+        .filter(|(_, (key, _))| !skip_field_ids || *key != FIELD_IDS_METADATA_KEY)
         .map(|(index, (key, locator))| {
             let id = u32::try_from(first_metadata_id + index).map(SegmentId::from);
             let key = key.to_string();
@@ -610,6 +614,7 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::memory::BufferAllocatorRef;
     use vortex_array::memory::MemorySessionExt;
@@ -625,6 +630,7 @@ mod tests {
     #[cfg(feature = "object_store")]
     use vortex_io::segments::SegmentLocation;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::segments::CountingSegmentSource;
     #[cfg(feature = "object_store")]
     use vortex_layout::segments::MokaSegmentCache;
     #[cfg(feature = "object_store")]
@@ -634,6 +640,7 @@ mod tests {
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::FieldId;
     use crate::WriteOptionsSessionExt;
     use crate::footer::SegmentSpec;
 
@@ -833,6 +840,34 @@ mod tests {
                 .contains(&(locator.offset, locator.length as usize))
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_field_ids_skip_only_the_reserved_segment() -> VortexResult<()> {
+        let session = test_session();
+        let array =
+            StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?.into_array();
+        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(7))])?;
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_field_ids(ids.clone())
+            .with_metadata_segment("key", ByteBuffer::copy_from(b"value"))
+            .write(&mut output, array.to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(output.freeze())?;
+        let source = CountingSegmentSource::new(file.segment_source());
+        let (metadata, cached) = resolve_metadata_and_field_ids(
+            file.footer(),
+            Arc::new(source.clone()),
+            true,
+            Some(FileFieldIds::Present(Arc::new(ids.clone()))),
+        )
+        .await?;
+        assert_eq!(source.requests(), 1);
+        assert_eq!(metadata["key"].as_slice(), b"value");
+        assert_eq!(cached.as_result()?, Some(&ids));
         Ok(())
     }
 

@@ -267,24 +267,23 @@ pub unsafe extern "C" fn vx_data_source_get_field_ids(
         }
         vortex_ensure!(!ids_out.is_null(), "null ids_out with non-zero length");
 
-        let ids_slice = unsafe { slice::from_raw_parts_mut(ids_out, len) };
-        let mut validity_slice = (!validity_out.is_null())
-            .then(|| unsafe { slice::from_raw_parts_mut(validity_out, len.div_ceil(8)) });
-        if let Some(bitmap) = &mut validity_slice {
-            bitmap.fill(0);
-        }
-
-        for (idx, slot) in field_ids.slots().iter().enumerate() {
-            match slot {
-                Some(id) => {
-                    ids_slice[idx] = id.as_i32();
-                    if let Some(bitmap) = &mut validity_slice {
-                        bitmap[idx / 8] |= 1u8 << (idx % 8);
+        // The caller supplies writable storage, which need not be initialized yet.
+        for (byte, slots) in field_ids.slots().chunks(8).enumerate() {
+            let mut bits = 0u8;
+            for (bit, slot) in slots.iter().enumerate() {
+                let value = match slot {
+                    Some(id) => {
+                        bits |= 1 << bit;
+                        id.as_i32()
                     }
-                }
-                None => {
-                    ids_slice[idx] = 0;
-                }
+                    None => 0,
+                };
+                // SAFETY: The slot index is below the checked output length.
+                unsafe { ids_out.add(byte * 8 + bit).write(value) };
+            }
+            if !validity_out.is_null() {
+                // SAFETY: The caller provides one byte for every group of up to eight slots.
+                unsafe { validity_out.add(byte).write(bits) };
             }
         }
         Ok(true)
