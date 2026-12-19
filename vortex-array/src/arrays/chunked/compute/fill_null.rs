@@ -13,6 +13,7 @@ use crate::arrays::chunked::ChunkedArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::fill_null::FillNullReduce;
+use crate::scalar_fn::builtin::fill_null::filled_dtype;
 
 impl FillNullReduce for Chunked {
     fn fill_null(
@@ -21,11 +22,11 @@ impl FillNullReduce for Chunked {
     ) -> VortexResult<Option<ArrayRef>> {
         let chunks = array.iter_chunks().map(|c| c.fill_null(fill_value.clone()));
         chunks.process_results(|chunks| {
-            // SAFETY: filling nulls gives every chunk the fill value's dtype.
+            // SAFETY: filling nulls gives every chunk the same filled dtype.
             Some(unsafe {
                 ChunkedArray::new_unchecked_sized(
                     chunks,
-                    fill_value.dtype().clone(),
+                    filled_dtype(array.dtype(), fill_value),
                     array.nchunks(),
                 )
                 .into_array()
