@@ -125,6 +125,7 @@ pub use forever_constant::*;
 pub use open::*;
 pub use strategy::*;
 use vortex_array::arrays::Patched;
+use vortex_array::arrays::PiecewiseSequence;
 use vortex_array::session::ArraySessionExt;
 pub use vortex_io::CountingVortexWrite;
 use vortex_session::VortexSession;
@@ -197,7 +198,9 @@ pub fn register_default_encodings(session: &VortexSession) {
 
     vortex_pco::initialize(session);
     vortex_pivco::initialize(session);
+    vortex_binned::initialize(session);
     session.arrays().register(Patched);
+    session.arrays().register(PiecewiseSequence);
 
     vortex_alp::initialize(session);
     vortex_datetime_parts::initialize(session);

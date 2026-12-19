@@ -107,15 +107,41 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 
 #[test]
 fn infers_from_a_bounded_sample() -> VortexResult<()> {
-    // Sampling only row 0 sees `commit.rev` as a string before row 1 introduces an integer.
-    let policy = InferredShredding::default().with_max_sampled_rows(1);
+    // Rows 0 and 2 see both `commit.rev` and `mixed` as strings. A prefix misses both.
+    let policy = InferredShredding::default().with_max_sampled_rows(2);
     let mut ctx = SESSION.create_execution_ctx();
-    let canonical = variants()?.execute::<VariantArray>(&mut ctx)?.into_array();
+    let raw = variants()?;
+    let canonical = raw.clone().execute::<VariantArray>(&mut ctx)?.into_array();
+    for input in [raw, canonical] {
+        assert_eq!(
+            policy.infer_schema(&input, &mut ctx)?,
+            Some(object(&[
+                ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
+                ("kind", utf8()),
+                ("mixed", utf8()),
+            ]))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn presence_threshold_is_inclusive() -> VortexResult<()> {
+    let mut rows = vec![r#"{"job":"x"}"#; 40];
+    rows[0] = r#"{"job":"x","edge":"a","rare":"r"}"#;
+    rows[1] = r#"{"job":"x","edge":"b"}"#;
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let policy = InferredShredding::default();
+    let actual = policy.infer_schema(&raw, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(actual, Some(object(&[("edge", utf8()), ("job", utf8())])));
+    let sparse = policy.with_min_presence_percent(1);
     assert_eq!(
-        policy.infer_schema(&canonical, &mut ctx)?,
+        sparse.infer_schema(&raw, &mut SESSION.create_execution_ctx())?,
         Some(object(&[
-            ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
-            ("kind", utf8()),
+            ("edge", utf8()),
+            ("job", utf8()),
+            ("rare", utf8())
         ]))
     );
     Ok(())
@@ -217,8 +243,8 @@ fn resample_interval_configuration() -> VortexResult<()> {
     let chunk = variants()?.execute::<VariantArray>(&mut SESSION.create_execution_ctx())?;
     let default = InferredShredding::default();
     assert_eq!(default.sample_rows(0, None), Some(1024));
-    assert_eq!(default.sample_rows(999_999, Some(&chunk)), None);
-    assert_eq!(default.sample_rows(1_000_000, Some(&chunk)), Some(1024));
+    assert_eq!(default.sample_rows(65_535, Some(&chunk)), None);
+    assert_eq!(default.sample_rows(65_536, Some(&chunk)), Some(1024));
 
     let clamped = InferredShredding::default().with_resample_interval(0);
     assert_eq!(clamped.sample_rows(0, Some(&chunk)), None);

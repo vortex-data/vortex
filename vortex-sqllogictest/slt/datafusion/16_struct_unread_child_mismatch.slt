@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# A file can store a struct child whose type the table rejects. A query that reads other children
+# scans the file. A query that reads that child, or the whole struct, fails.
+
+query I
+COPY (
+    SELECT named_struct('a', id, 'b', id * 10) AS s
+    FROM (VALUES (1), (2), (3)) AS v(id)
+) TO '${WORK_DIR}/unread_child_mismatch.vortex';
+----
+3
+
+# Vortex reads a BIGINT child as a `Utf8View` child but rejects it as a `Utf8` child.
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = false;
+
+statement ok
+CREATE EXTERNAL TABLE unread_child_mismatch (
+    s STRUCT<a BIGINT, b VARCHAR>
+)
+STORED AS vortex
+LOCATION '${WORK_DIR}/unread_child_mismatch.vortex';
+
+statement ok
+SET datafusion.sql_parser.map_string_types_to_utf8view = true;
+
+query I rowsort
+SELECT s['a'] FROM unread_child_mismatch WHERE s['a'] > 1;
+----
+2
+3
+
+query error Failed to convert dtype to arrow
+SELECT s['b'] FROM unread_child_mismatch;
+
+query error Failed to convert dtype to arrow
+SELECT s['a'] FROM unread_child_mismatch WHERE s['b'] = '10';
+
+query error Failed to convert dtype to arrow
+SELECT s FROM unread_child_mismatch;
+
+statement ok
+SET vortex.projection_pushdown = false;
+
+query I rowsort
+SELECT s['a'] FROM unread_child_mismatch;
+----
+1
+2
+3
+
+statement ok
+SET vortex.projection_pushdown = true;
