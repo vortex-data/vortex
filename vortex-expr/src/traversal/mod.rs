@@ -158,37 +158,33 @@ type Children<T> = SmallVec<[T; 4]>;
 struct RewriteFrame<T> {
     /// The node after `visit_down`.
     down: Transformed<T>,
-    children: Children<T>,
-    next_child: usize,
+    children: smallvec::IntoIter<[T; 4]>,
     /// The rewritten children so far, in order. Stops at the child that returned `Stop`.
     rewritten: Children<Transformed<T>>,
 }
 
 impl<T: Node> RewriteFrame<T> {
     fn new(down: Transformed<T>) -> Self {
-        let children = down
+        let children: Children<T> = down
             .value
             .iter_children(|children| children.cloned().collect());
         Self {
             down,
-            children,
-            next_child: 0,
+            children: children.into_iter(),
             rewritten: Children::new(),
         }
     }
 
     /// The next child to rewrite, if any remain.
     fn next_child(&mut self) -> Option<T> {
-        let child = self.children.get(self.next_child)?.clone();
-        self.next_child += 1;
-        Some(child)
+        self.children.next()
     }
 
     /// Take the result of the child that `next_child` handed out last.
     fn absorb(&mut self, child: Transformed<T>) {
         if child.order == TraversalOrder::Stop {
             // The remaining siblings are left as they are.
-            self.next_child = self.children.len();
+            self.children = Children::new().into_iter();
         }
         self.rewritten.push(child);
     }
@@ -214,8 +210,7 @@ impl<T: Node> RewriteFrame<T> {
 struct FoldFrame<T, C, R> {
     node: T,
     ctx: C,
-    children: Children<T>,
-    next_child: usize,
+    children: smallvec::IntoIter<[T; 4]>,
     results: Vec<R>,
 }
 
@@ -427,8 +422,7 @@ pub trait NodeExt: Node {
                         stack.push(FoldFrame {
                             node,
                             ctx: child_ctx,
-                            children,
-                            next_child: 0,
+                            children: children.into_iter(),
                             results,
                         });
                     }
@@ -450,9 +444,8 @@ pub trait NodeExt: Node {
             let frame = stack
                 .last_mut()
                 .vortex_expect("a frame is on the stack until its subtree is finished");
-            if let Some(child) = frame.children.get(frame.next_child) {
-                frame.next_child += 1;
-                pending = Some(child.clone());
+            if let Some(child) = frame.children.next() {
+                pending = Some(child);
                 continue;
             }
 
@@ -859,6 +852,43 @@ mod tests {
         fn visit_up(&mut self, _node: Self::NodeTy) -> VortexResult<Transformed<Self::NodeTy>> {
             Ok(Transformed::yes(root()))
         }
+    }
+
+    #[test]
+    fn deep_fold_on_worker_stack() -> VortexResult<()> {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(|| -> VortexResult<()> {
+                let mut expr = lit(true);
+                for _ in 0..100_000 {
+                    expr = crate::not(expr);
+                }
+                let depth = expr.fold_up(|_, children| {
+                    Ok(1usize + children.first().copied().unwrap_or(0))
+                })?;
+                assert_eq!(depth, 100_001);
+                Ok(())
+            })?
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    #[test]
+    fn fold_preserves_child_slot_order() -> VortexResult<()> {
+        let expr = and(eq(lit(1), lit(2)), eq(lit(3), lit(4)));
+        let mut visited = Vec::new();
+        let leaves = expr.fold_up(|node, children| {
+            visited.push(node.clone());
+            if node.is::<Literal>() {
+                return Ok(vec![node.clone()]);
+            }
+            Ok(children.into_iter().flatten().collect::<Vec<_>>())
+        })?;
+        assert_eq!(leaves, [lit(1), lit(2), lit(3), lit(4)]);
+        assert_eq!(visited[2], eq(lit(1), lit(2)));
+        assert_eq!(visited[5], eq(lit(3), lit(4)));
+        assert_eq!(visited[6], expr);
+        Ok(())
     }
 
     #[test]

@@ -5,12 +5,15 @@
 
 use std::thread;
 
+use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::gt;
 use vortex_expr::lit;
@@ -45,9 +48,9 @@ fn run_on_small_stack(name: &'static str, f: impl FnOnce() -> VortexResult<()> +
         .stack_size(STACK_SIZE)
         .spawn(f)
         .vortex_expect("spawn");
-    let Ok(result) = worker.join() else {
-        panic!("{name}: a tree of depth {DEEP} exhausted a {STACK_SIZE} byte stack");
-    };
+    let result = worker
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     result.vortex_expect("the walk over a deep tree failed");
 }
 
@@ -83,6 +86,25 @@ fn deep_expression_walks_within_a_small_stack() {
         })?;
         assert!(rewritten.changed);
         assert!(rewritten.value.contains::<CaseWhen>()?);
+        Ok(())
+    });
+}
+
+#[test]
+fn deep_expression_applies_within_a_small_stack() {
+    run_on_small_stack("apply", || {
+        let input = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let expr = deep_case_when_chain(DEEP);
+        let result = input.clone().apply(&expr)?;
+        assert_eq!(result.len(), input.len());
+        assert_eq!(result.dtype(), input.dtype());
+        drop(result);
+
+        let bound = expr.bind(input.dtype())?;
+        let result = input.clone().apply_bound(&bound)?;
+        assert_eq!(result.len(), input.len());
+        assert_eq!(result.dtype(), input.dtype());
+        drop(result);
         Ok(())
     });
 }
