@@ -15,12 +15,15 @@ use crate::array::OperationsVTable;
 use crate::arrays::ConstantArray;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::arrays::scalar_fn::vtable::ScalarFn;
+use crate::arrays::scalar_fn::vtable::validity::ScalarFnValidity;
 use crate::columnar::Columnar;
 use crate::dtype::DType;
 use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
+use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::VecExecutionArgs;
+use crate::validity::Validity;
 
 /// Access to one row of a scalar function. Each input is read through its own child probe.
 pub struct ScalarFnProbe<'p, 'a> {
@@ -41,6 +44,14 @@ impl ScalarFnProbe<'_, '_> {
             .slot(slot)?
             .vortex_expect("ScalarFnArray child slot is present")
             .execute_scalar(self.index, self.ctx)
+    }
+
+    /// Whether the input at `slot` is valid for this row, without reading its value.
+    pub fn is_valid(&mut self, slot: usize) -> VortexResult<bool> {
+        self.state
+            .slot(slot)?
+            .vortex_expect("ScalarFnArray child slot is present")
+            .execute_is_valid(self.index, self.ctx)
     }
 
     /// Read a selected branch, widening its nullability to the result dtype if needed.
@@ -68,19 +79,45 @@ impl ScalarFnProbe<'_, '_> {
         self.execute_inputs(inputs)
     }
 
-    /// Execute function over inputs already read for this row, one per child slot.
-    pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
-        let array = self.state.array();
+    /// Execute `scalar_fn` over scalar inputs already read for this row.
+    pub fn execute_fn(
+        &mut self,
+        scalar_fn: &ScalarFnRef,
+        inputs: Vec<Scalar>,
+    ) -> VortexResult<Scalar> {
         let inputs = inputs
             .into_iter()
             .map(|value| ConstantArray::new(value, 1).into_array())
             .collect();
         let args = VecExecutionArgs::new(inputs, 1);
-        let result = array.scalar_fn().execute(&args, self.ctx)?;
+        let result = scalar_fn.execute(&args, self.ctx)?;
         match result.execute::<Columnar>(self.ctx)? {
             Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, self.ctx),
             Columnar::Constant(constant) => Ok(constant.scalar().clone()),
         }
+    }
+
+    /// Execute function over inputs already read for this row, one per child slot.
+    pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        self.execute_fn(array.scalar_fn(), inputs)
+    }
+
+    /// Expand one step of this function over its unexecuted children and probe this row.
+    pub fn probe_expanded(&mut self) -> VortexResult<Scalar> {
+        let array = self.state.array();
+        let args = VecExecutionArgs::new(array.children(), array.len());
+        let expanded = array.scalar_fn().execute(&args, self.ctx)?;
+        expanded.execute_scalar(self.index, self.ctx)
+    }
+
+    /// Expand one step of this function over its unexecuted children and probe whether this row is
+    /// valid.
+    pub fn probe_expanded_is_valid(&mut self) -> VortexResult<bool> {
+        let array = self.state.array();
+        let args = VecExecutionArgs::new(array.children(), array.len());
+        let expanded = array.scalar_fn().execute(&args, self.ctx)?;
+        expanded.probe().execute_is_valid(self.index, self.ctx)
     }
 }
 
@@ -91,13 +128,100 @@ pub enum ScalarFnProbeState {
     #[default]
     Unprepared,
     /// The function still uses its original child slots.
-    Direct,
+    Direct {
+        /// Cached result of whether `validity()` returned an irreducible [`ScalarFnValidity`].
+        validity_irreducible: Option<bool>,
+    },
     /// A rewrite can change the slots, so retain the rewritten tree's own probe.
     Rewritten(RepeatedArrayProbe),
 }
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
     type ProbeState = ScalarFnProbeState;
+
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, ScalarFn>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let array = state.array();
+        if !array.dtype().is_nullable() {
+            return Ok(true);
+        }
+        if *array.dtype() == DType::Null {
+            return Ok(false);
+        }
+        let irreducible = match state.retained() {
+            Some(ScalarFnProbeState::Rewritten(probe)) => {
+                return probe.execute_is_valid(index, ctx);
+            }
+            Some(ScalarFnProbeState::Direct {
+                validity_irreducible,
+            }) => {
+                if let Some(irreducible) = *validity_irreducible {
+                    irreducible
+                } else {
+                    let is_irreducible = matches!(
+                        array.array().validity()?,
+                        Validity::Array(v) if v.is::<ScalarFnValidity>()
+                    );
+                    *validity_irreducible = Some(is_irreducible);
+                    is_irreducible
+                }
+            }
+            retained => {
+                let optimized = array.array().optimize_ctx(ctx)?;
+                if !ArrayRef::ptr_eq(&optimized, array.array()) {
+                    let Some(retained) = retained else {
+                        return optimized.probe().execute_is_valid(index, ctx);
+                    };
+                    let mut probe = optimized.repeated_probe();
+                    let result = probe.execute_is_valid(index, ctx);
+                    *retained = ScalarFnProbeState::Rewritten(probe);
+                    return result;
+                }
+                let validity = array.array().validity()?;
+                let is_irreducible =
+                    matches!(&validity, Validity::Array(v) if v.is::<ScalarFnValidity>());
+                if let Some(retained) = retained {
+                    *retained = ScalarFnProbeState::Direct {
+                        validity_irreducible: Some(is_irreducible),
+                    };
+                    is_irreducible
+                } else if !is_irreducible {
+                    return validity.execute_is_valid(index, ctx);
+                } else {
+                    true
+                }
+            }
+        };
+
+        if !irreducible {
+            return state.naive_is_valid(index, ctx);
+        }
+
+        // A null columnar operand can decide a strict result before a fallible sibling runs.
+        if array.child_count() > 1
+            && array.scalar_fn().signature().is_strict()
+            && array.iter_children().any(|c| !AnyColumnar::matches(c))
+        {
+            for (slot, child) in array.iter_children().enumerate() {
+                if child.dtype().is_nullable()
+                    && AnyColumnar::matches(child)
+                    && state
+                        .slot(slot)?
+                        .vortex_expect("ScalarFnArray child slot is present")
+                        .execute_is_invalid(index, ctx)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        array
+            .scalar_fn()
+            .probe_is_valid(&mut ScalarFnProbe { state, index, ctx })
+    }
 
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFn>,
@@ -107,7 +231,7 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
         let array = state.array();
         match state.retained() {
             Some(ScalarFnProbeState::Rewritten(probe)) => return probe.execute_scalar(index, ctx),
-            Some(ScalarFnProbeState::Direct) => {}
+            Some(ScalarFnProbeState::Direct { .. }) => {}
             retained => {
                 let optimized = array.array().optimize_ctx(ctx)?;
                 if !ArrayRef::ptr_eq(&optimized, array.array()) {
@@ -120,7 +244,9 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
                     return result;
                 }
                 if let Some(retained) = retained {
-                    *retained = ScalarFnProbeState::Direct;
+                    *retained = ScalarFnProbeState::Direct {
+                        validity_irreducible: None,
+                    };
                 }
             }
         }

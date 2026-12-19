@@ -233,6 +233,10 @@ impl ScalarFnVTable for BloomContains {
 
         Ok(BoolArray::new(possibles.freeze(), validity).into_array())
     }
+
+    fn is_strict(&self, _options: &Self::Options) -> bool {
+        true
+    }
 }
 
 /// Equality rewrite that turns a Bloom miss into a zone falsifier.

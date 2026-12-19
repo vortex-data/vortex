@@ -40,6 +40,7 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -59,6 +60,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::is_null::IsNull;
+use crate::zip::branch_validity;
 use crate::zip::has_builder;
 use crate::zip::zip_nullability_union;
 
@@ -313,6 +315,41 @@ impl ScalarFnVTable for CaseWhen {
         } else {
             Ok(Scalar::null(args.dtype().clone()))
         }
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        let dtype = node.node_dtype()?;
+        if !dtype.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())));
+        }
+        if dtype == DType::Null {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(false.into())));
+        }
+
+        // A row is valid when the branch it selects is valid. Without ELSE, unmatched rows are
+        // null. Reading the branches' validity leaves their values unevaluated.
+        let num_pairs = options.num_when_then_pairs as usize;
+        let mut children = Vec::with_capacity(num_pairs * 2 + 1);
+        for i in 0..num_pairs {
+            children.push(node.child(i * 2));
+            children.push(branch_validity(&node.child(i * 2 + 1))?);
+        }
+        children.push(if options.has_else {
+            branch_validity(&node.child(num_pairs * 2))?
+        } else {
+            node.new_constant(false.into())
+        });
+        let options = CaseWhenOptions {
+            num_when_then_pairs: options.num_when_then_pairs,
+            has_else: true,
+        };
+        Ok(ReduceNodeValidity::Reduced(
+            node.new_node(CaseWhen.bind(options), &children)?,
+        ))
     }
 
     fn simplify<T: ReduceNode>(
