@@ -502,13 +502,13 @@ pub trait VarBinArrayExt: TypedArrayRef<VarBin> {
     fn bytes_at(&self, index: usize, ctx: &mut ExecutionCtx) -> ByteBuffer {
         let start = self.offset_at(index, ctx);
         let end = self.offset_at(index + 1, ctx);
-        self.bytes().slice(start..end)
+        self.bytes().slice_unaligned(start..end)
     }
 
     fn sliced_bytes(&self, ctx: &mut ExecutionCtx) -> ByteBuffer {
         let first_offset: usize = self.offset_at(0, ctx);
         let last_offset = self.offset_at(self.len(), ctx);
-        self.bytes().slice(first_offset..last_offset)
+        self.bytes().slice_unaligned(first_offset..last_offset)
     }
 }
 impl<T: TypedArrayRef<VarBin>> VarBinArrayExt for T {}
