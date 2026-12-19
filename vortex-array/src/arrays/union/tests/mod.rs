@@ -87,6 +87,28 @@ fn nullable_union_array() -> VortexResult<UnionArray> {
 }
 
 #[test]
+fn cast_widens_only_type_id_nullability() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = union_array()?;
+    let target = input.dtype().as_nullable();
+
+    let widened = input
+        .clone()
+        .into_array()
+        .cast(target.clone())?
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+    assert_eq!(widened.dtype(), &target);
+
+    let restored = widened
+        .assert_not_null()?
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+
+    assert_same_rows(&restored, &input)
+}
+
+#[test]
 fn assert_not_null_checks_only_type_ids() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let input = nullable_union_array()?.into_array();

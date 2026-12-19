@@ -108,7 +108,13 @@ fn test_precision_growth_sets_child_nullability(
     let target_decimal = DecimalDType::new(4, 0);
     let target = DType::Decimal(target_decimal, nullability);
 
-    let casted = array.into_array().cast(target)?.optimize_ctx(&*SESSION)?;
+    let casted = array.into_array().cast(target)?;
+    let casted = if nullability.is_nullable() {
+        casted
+    } else {
+        casted.assert_not_null()?
+    };
+    let casted = casted.optimize_ctx(&*SESSION)?;
 
     assert!(casted.is::<Widen>());
     assert_eq!(

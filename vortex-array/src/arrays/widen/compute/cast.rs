@@ -43,7 +43,13 @@ fn cast_decimal(
     {
         // The child's declared precision proves that every value fits the target. Only nullability
         // may still need a check, so leave the width conversion to Widen execution.
-        let values = values.cast(values.dtype().with_nullability(dtype.nullability()))?;
+        let target_values_dtype = values.dtype().with_nullability(dtype.nullability());
+        let casted = values.cast(target_values_dtype.clone())?;
+        let values = if target_values_dtype.is_nullable() {
+            casted
+        } else {
+            casted.assert_not_null()?
+        };
 
         return wrap_values(values, dtype.clone()).map(Some);
     }
@@ -51,7 +57,14 @@ fn cast_decimal(
     // Rescaling, narrower targets, and primitive conversions still need the child's cast. The child
     // has the parent's values, scale, and nulls, so these conversions preserve the logical result.
     match dtype {
-        DType::Decimal(..) | DType::Primitive(..) => values.cast(dtype.clone()).map(Some),
+        DType::Decimal(..) | DType::Primitive(..) => {
+            let casted = values.cast(dtype.clone())?;
+            if dtype.is_nullable() {
+                Ok(Some(casted))
+            } else {
+                casted.assert_not_null().map(Some)
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -69,13 +82,26 @@ fn cast_primitive(
         Some(cast_ptype) if target_ptype.byte_width() > cast_ptype.byte_width() => cast_ptype,
         // A float needs value conversion, and an integer target no wider than the converted child
         // cannot retain a Widen. Casting directly also checks overflow and nullability.
-        _ => return values.cast(dtype.clone()).map(Some),
+        _ => {
+            let casted = values.cast(dtype.clone())?;
+            return if dtype.is_nullable() {
+                Ok(Some(casted))
+            } else {
+                casted.assert_not_null().map(Some)
+            };
+        }
     };
 
     // Match the child's signedness and nullability to the target. If both already match, the cast
     // returns the original child. Otherwise, it converts the child and checks negative values and
     // nulls as needed. Widen handles the remaining width increase because every child value fits.
-    let values = values.cast(DType::Primitive(cast_ptype, *nullability))?;
+    let target_values_dtype = DType::Primitive(cast_ptype, *nullability);
+    let casted = values.cast(target_values_dtype.clone())?;
+    let values = if target_values_dtype.is_nullable() {
+        casted
+    } else {
+        casted.assert_not_null()?
+    };
 
     wrap_values(values, dtype.clone()).map(Some)
 }

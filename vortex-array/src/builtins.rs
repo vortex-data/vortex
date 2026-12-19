@@ -35,7 +35,7 @@ use crate::scalar_fn::builtin::operators::CompareOperator;
 
 /// A collection of built-in scalar functions that can be applied to expressions or arrays.
 pub trait ArrayBuiltins: Sized {
-    /// Cast to the given data type.
+    /// Convert values, preserving outer nullability and enforcing the requested child dtypes.
     fn cast(&self, dtype: DType) -> VortexResult<ArrayRef>;
 
     /// Removes outer nullability and preserves the dtype of each child.

@@ -84,6 +84,7 @@ mod tests {
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
     use crate::arrays::ListArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinArray;
@@ -93,6 +94,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::scalar::Scalar;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -115,6 +117,29 @@ mod tests {
         )?;
         let cast = list.into_array().cast(expected.dtype().clone())?;
         assert_arrays_eq!(cast, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn cast_preserves_null_lists_but_requires_valid_elements() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let target = DType::list(DType::from(PType::I64), Nullability::NonNullable);
+        let elements = PrimitiveArray::from_option_iter([Some(1i32), None]).into_array();
+        let offsets = buffer![0u32, 2].into_array();
+        let list = ListArray::try_new(
+            elements.clone(),
+            offsets.clone(),
+            Validity::AllInvalid,
+            &mut ctx,
+        )?;
+        let cast = list.into_array().cast(target.clone())?;
+        assert_eq!(cast.dtype(), &target.as_nullable());
+        let expected = ConstantArray::new(Scalar::null(target.as_nullable()), 1);
+        assert_arrays_eq!(cast, expected, &mut ctx);
+
+        let list = ListArray::try_new(elements, offsets, Validity::AllValid, &mut ctx)?;
+        let cast = list.into_array().cast(target)?;
+        assert!(cast.execute::<Canonical>(&mut ctx).is_err());
         Ok(())
     }
 
@@ -175,7 +200,7 @@ mod tests {
     fn test_cant_cast_nulls_to_non_null() {
         let mut ctx = SESSION.create_execution_ctx();
 
-        // Nulls in the list itself fail the cast while cast still checks outer nullability.
+        // Nulls in the list itself survive the cast, which keeps the input's outer nullability.
         let list = ListArray::try_new(
             buffer![0i32, 2, 3, 4].into_array(),
             buffer![0, 2, 3].into_array(),
@@ -191,7 +216,24 @@ mod tests {
 
         let result = list
             .into_array()
+            .cast(target_dtype.clone())
+            .and_then(|a| a.execute::<Canonical>(&mut SESSION.create_execution_ctx()))
+            .map(|c| c.into_array())
+            .unwrap();
+        assert_eq!(result.dtype(), &target_dtype.as_nullable());
+
+        // Removing that outer nullability rejects the null row.
+        let list = ListArray::try_new(
+            buffer![0i32, 2, 3, 4].into_array(),
+            buffer![0, 2, 3].into_array(),
+            Validity::Array(BoolArray::from_iter(vec![false, true]).into_array()),
+            &mut ctx,
+        )
+        .unwrap();
+        let result = list
+            .into_array()
             .cast(target_dtype)
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut SESSION.create_execution_ctx()))
             .map(|c| c.into_array());
         assert!(result.is_err());

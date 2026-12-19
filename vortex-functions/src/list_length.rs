@@ -216,6 +216,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::assert_not_null;
     use vortex_expr::cast;
     use vortex_expr::root;
     use vortex_session::VortexSession;
@@ -402,10 +403,13 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let lengths = fsl.apply(&list_length(cast(root(), failing_cast_dtype)))?;
+        let lengths = fsl.apply(&list_length(assert_not_null(cast(
+            root(),
+            failing_cast_dtype,
+        ))))?;
 
         let mut ctx = SESSION.create_execution_ctx();
-        let result = lengths.execute::<ArrayRef>(&mut ctx);
+        let result = lengths.execute::<PrimitiveArray>(&mut ctx);
 
         assert!(result.is_err());
 

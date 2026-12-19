@@ -167,13 +167,15 @@ mod test {
 
         let nullable = Scalar::bool(true, Nullable);
         let result = nullable.cast(&DType::Bool(NonNullable)).unwrap();
+        assert_eq!(result.dtype(), &DType::Bool(Nullable));
+        let result = result.assert_not_null().unwrap();
         assert_eq!(result.dtype(), &DType::Bool(NonNullable));
         assert!(bool::try_from(&result).unwrap());
-        assert!(
-            Scalar::null(DType::Bool(Nullable))
-                .cast(&DType::Bool(NonNullable))
-                .is_err()
-        );
+        let null = Scalar::null(DType::Bool(Nullable))
+            .cast(&DType::Bool(NonNullable))
+            .unwrap();
+        assert_eq!(null.dtype(), &DType::Bool(Nullable));
+        assert!(null.assert_not_null().is_err());
         assert_eq!(
             scalar
                 .cast(&DType::Primitive(PType::I32, NonNullable))
