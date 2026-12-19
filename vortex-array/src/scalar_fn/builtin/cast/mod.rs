@@ -324,7 +324,7 @@ impl ScalarFnVTable for Cast {
 /// statistics (e.g. min of the validity array) when the reduce rule had to give up.
 /// Encodings that delegate to scalars or storage (e.g. [`Null`], [`Constant`], [`Extension`])
 /// only implement [`CastReduce`] because they never need execution-level information.
-fn cast_canonical(
+pub(super) fn cast_canonical(
     canonical: CanonicalView<'_>,
     dtype: &DType,
     ctx: &mut ExecutionCtx,

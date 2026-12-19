@@ -19,6 +19,7 @@ use crate::dtype::DType;
 use crate::dtype::FieldName;
 use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
@@ -36,6 +37,14 @@ use crate::scalar_fn::builtin::operators::CompareOperator;
 pub trait ArrayBuiltins: Sized {
     /// Cast to the given data type.
     fn cast(&self, dtype: DType) -> VortexResult<ArrayRef>;
+
+    /// Removes outer nullability and preserves the dtype of each child.
+    ///
+    /// # Errors
+    ///
+    /// Construction fails if the dtype has no known non-nullable form. Execution fails if
+    /// any row is null.
+    fn assert_not_null(&self) -> VortexResult<ArrayRef>;
 
     /// Replace null values with the given fill value.
     fn fill_null(&self, fill_value: impl Into<Scalar>) -> VortexResult<ArrayRef>;
@@ -85,6 +94,14 @@ impl ArrayBuiltins for ArrayRef {
             return Ok(self.clone());
         }
         Ok(Cast::try_new(self.clone(), dtype)?.into_array())
+    }
+
+    fn assert_not_null(&self) -> VortexResult<ArrayRef> {
+        if !self.dtype().is_nullable() {
+            return Ok(self.clone());
+        }
+
+        Ok(AssertNotNull::try_new(self.clone())?.into_array())
     }
 
     fn fill_null(&self, fill_value: impl Into<Scalar>) -> VortexResult<ArrayRef> {

@@ -60,6 +60,7 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
 use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 use vortex_array::scalar_fn::builtin::mask::MaskKernel;
@@ -168,6 +169,7 @@ pub(crate) fn initialize(session: &VortexSession) {
         ParquetVariant,
         const { &MaskReduceAdaptor(ParquetVariant) },
     );
+    kernels.register_execute_parent_kernel(AssertNotNull.id(), ParquetVariant, AssertNotNullKernel);
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
     kernels.register_execute_parent_kernel(
@@ -560,6 +562,37 @@ impl TakeReduce for ParquetVariant {
         Ok(Some(
             ParquetVariant::try_new(validity, metadata, value, typed_value)?.into_array(),
         ))
+    }
+}
+
+/// Canonicalizing this storage wraps it in a Variant whose core is the same storage.
+/// Check validity here so the assertion on the core terminates.
+#[derive(Debug)]
+struct AssertNotNullKernel;
+
+impl ExecuteParentKernel<ParquetVariant> for AssertNotNullKernel {
+    type Parent = ExactScalarFn<AssertNotNull>;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, ParquetVariant>,
+        _: ScalarFnArrayView<'_, AssertNotNull>,
+        _: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let validity = array.parquet_variant_validity().cast_nullability(
+            Nullability::NonNullable,
+            array.len(),
+            ctx,
+        )?;
+        let storage = ParquetVariant::try_new(
+            validity,
+            array.metadata().clone(),
+            array.value().cloned(),
+            array.typed_value().cloned(),
+        )?;
+
+        Ok(Some(storage.into_array()))
     }
 }
 
@@ -2479,6 +2512,37 @@ mod tests {
                 Some(expected)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assert_not_null_preserves_arrow_export() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let storage = make_nullable_array()?;
+        assert!(
+            storage
+                .assert_not_null()?
+                .execute_arrow(None, &mut ctx)
+                .is_err()
+        );
+
+        let present = storage
+            .slice(0..1)?
+            .execute::<VariantArray>(&mut ctx)?
+            .into_array();
+        assert!(present.dtype().is_nullable());
+        let required = present.assert_not_null()?;
+        assert_eq!(
+            required.dtype(),
+            &VortexDType::Variant(Nullability::NonNullable)
+        );
+
+        let exported = required.execute_arrow(None, &mut ctx)?;
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported.null_count(), 0);
+        let variant = ArrowVariantArray::try_new(exported.as_ref())?;
+        assert_eq!(variant.try_value(0)?, PqVariant::Int32(42));
+
         Ok(())
     }
 

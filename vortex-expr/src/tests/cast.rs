@@ -22,6 +22,8 @@ use vortex_session::VortexSession;
 
 use crate::ArrayExprExt;
 use crate::Expression;
+use crate::assert_not_null;
+use crate::bound;
 use crate::cast;
 use crate::get_item;
 use crate::lit;
@@ -39,6 +41,25 @@ fn dtype() {
             .unwrap(),
         DType::Bool(Nullability::NonNullable)
     );
+}
+
+#[test]
+fn assert_not_null_infers_the_result_from_each_binding() -> VortexResult<()> {
+    let expr = assert_not_null(root());
+
+    for dtype in [
+        DType::Bool(Nullability::Nullable),
+        DType::Utf8(Nullability::Nullable),
+    ] {
+        let bound = bound::assert_not_null(bound::root(dtype.clone()))?;
+
+        assert_eq!(bound.dtype(), &dtype.as_nonnullable());
+        assert_eq!(expr.bind(&dtype)?, bound);
+    }
+
+    assert!(expr.bind(&DType::Null).is_err());
+
+    Ok(())
 }
 
 #[test]

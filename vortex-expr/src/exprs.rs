@@ -9,6 +9,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
+use vortex_array::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -27,6 +28,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
 use vortex_utils::iter::ReduceBalancedIterExt;
 
 use crate::BoundExpression;
@@ -677,6 +679,24 @@ pub fn bound_cast(child: BoundExpression, target: DType) -> BoundExpression {
         .vortex_expect("cast expressions require a supported source and target dtype")
 }
 
+// ---- AssertNotNull ----
+
+/// Removes outer nullability and fails on a null row. A present list can contain null elements.
+pub fn assert_not_null(child: Expression) -> Expression {
+    AssertNotNull
+        .try_new_expr(EmptyOptions, [child])
+        .vortex_expect("assert_not_null takes one child")
+}
+
+/// Binds [`assert_not_null`] to the dtype of `child`.
+///
+/// # Errors
+///
+/// Returns an error if the child dtype has no known non-nullable form.
+pub fn bound_assert_not_null(child: BoundExpression) -> VortexResult<BoundExpression> {
+    AssertNotNull.try_new_bound_expr(EmptyOptions, [child])
+}
+
 // ---- FillNull ----
 
 /// Replaces null values in `child` with a literal.
@@ -745,6 +765,7 @@ pub fn bound_mask(array: BoundExpression, mask: BoundExpression) -> BoundExpress
 pub mod bound {
     pub use super::bound_and as and;
     pub use super::bound_and_collect as and_collect;
+    pub use super::bound_assert_not_null as assert_not_null;
     pub use super::bound_boolean as boolean;
     pub use super::bound_cast as cast;
     pub use super::bound_checked_add as checked_add;
