@@ -144,6 +144,7 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;
     use vortex_error::VortexResult;
+    use vortex_expr::assert_not_null;
     use vortex_expr::cast;
     use vortex_expr::get_item;
     use vortex_expr::lit;
@@ -206,10 +207,7 @@ mod tests {
         // get_item can fail on a null parent row and must not be stripped.
         let nullable_scope = scope.as_nullable();
         let null_assert_struct = lt(
-            get_item(
-                "a",
-                vortex_expr::assert_not_null(cast(root(), scope.clone())),
-            ),
+            get_item("a", assert_not_null(cast(root(), scope.clone()))),
             lit(0i64),
         )
         .bind(&nullable_scope)?;

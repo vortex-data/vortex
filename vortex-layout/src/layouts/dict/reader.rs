@@ -487,6 +487,7 @@ mod tests {
     use vortex_expr::ArrayExprExt;
     use vortex_expr::BoundExpression;
     use vortex_expr::Expression;
+    use vortex_expr::assert_not_null;
     use vortex_expr::bound::pack as bound_pack;
     use vortex_expr::cast;
     use vortex_expr::eq;
@@ -1360,7 +1361,7 @@ mod tests {
 
         // Nullable-to-non-nullable cast is fallible.
         let drop_nulls = gt(
-            vortex_expr::assert_not_null(cast(
+            assert_not_null(cast(
                 root(),
                 DType::Primitive(PType::I64, Nullability::NonNullable),
             )),

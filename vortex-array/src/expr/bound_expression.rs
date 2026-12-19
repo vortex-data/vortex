@@ -26,6 +26,8 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::scalar_fn::builtin::is_not_null::IsNotNull;
 use crate::scalar_fn::builtin::literal::Literal;
 use crate::scalar_fn::display::ExprDisplay;
@@ -393,6 +395,25 @@ impl BoundExpression {
     /// Return whether this expression tree contains a node using the given scalar-function vtable.
     pub fn contains<V: ScalarFnVTable>(&self) -> VortexResult<bool> {
         Ok(self.any_node(|node| node.is::<V>()))
+    }
+
+    /// Whether evaluating this expression can never fail on the values of a well-typed input.
+    ///
+    /// Unlike the function signature, this includes child expressions and uses the bound dtypes
+    /// to recognize safe casts.
+    pub fn is_infallible(&self) -> bool {
+        !self.any_node(|node| {
+            let Some(function) = node.as_scalar() else {
+                return false;
+            };
+            if function.is::<Cast>() {
+                let from = node.child(0).dtype();
+                let to = node.dtype();
+                return (from.is_nullable() && !to.is_nullable())
+                    || !cast_is_infallible_for_values(from, to);
+            }
+            !function.signature().is_infallible()
+        })
     }
 
     /// Whether any node of this tree, visited depth-first, satisfies `predicate`.

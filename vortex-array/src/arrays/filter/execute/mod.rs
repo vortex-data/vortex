@@ -49,7 +49,7 @@ use crate::validity::Validity;
 mod bitbuffer;
 mod bool;
 pub(crate) mod buffer;
-mod fixed_size_list;
+pub(super) mod fixed_size_list;
 mod listview;
 mod struct_;
 mod take;

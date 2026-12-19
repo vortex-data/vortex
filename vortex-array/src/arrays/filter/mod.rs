@@ -15,6 +15,7 @@ mod execute;
 pub(crate) use execute::buffer::append_filtered_slice;
 pub(crate) use execute::buffer::prepare_mask_for_reuse;
 pub(crate) use execute::filter_validity;
+pub(crate) use execute::fixed_size_list::compute_mask_for_fsl_elements;
 
 mod kernel;
 pub use kernel::FilterExecuteAdaptor;

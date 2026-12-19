@@ -72,6 +72,12 @@ pub fn stat_expr(
         return derivation.derive_stat(expr, aggregate_fn, session);
     }
 
+    // Reading a stored statistic skips evaluation, including any errors under an otherwise
+    // infallible function. Registered derivations above can supply their own safety proofs.
+    if !expr.is_infallible() {
+        return None;
+    }
+
     // The aggregate may not support the expression's dtype, e.g. min/max over structs,
     // even when the predicate itself is well-typed. Such stats cannot be lowered later,
     // so do not reference them in the rewrite.

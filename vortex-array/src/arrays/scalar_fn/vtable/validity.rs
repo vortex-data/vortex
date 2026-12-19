@@ -35,7 +35,7 @@ struct ValiditySlots {
 pub(crate) type ValidityArray = Array<ScalarFnValidity>;
 
 /// Special case for scalar functions whose validity is Irreducible.
-/// Does a single execute step of a child.
+/// An intermediate encoding can still contain a fallible expression.
 #[derive(Clone, Debug)]
 pub(crate) struct ScalarFnValidity;
 
@@ -101,7 +101,11 @@ impl VTable for ScalarFnValidity {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let len = array.len();
-        let child = array.child().clone().execute::<ArrayRef>(ctx)?;
+        let child = array
+            .child()
+            .clone()
+            .execute::<ArrayRef>(ctx)?
+            .execute_for_validity(ctx)?;
         Ok(ExecutionResult::done(child.validity()?.to_array(len)))
     }
 }

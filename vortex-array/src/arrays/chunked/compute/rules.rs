@@ -20,6 +20,7 @@ use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
+use crate::arrays::scalar_fn::scalar_fn_is_infallible;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
@@ -99,7 +100,7 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     );
 }
 
-/// Push down any unary scalar function through chunked arrays.
+/// Push down infallible unary scalar functions through chunked arrays.
 #[derive(Debug)]
 struct ChunkedUnaryScalarFnPushDownRule;
 impl ArrayParentReduceRule<Chunked> for ChunkedUnaryScalarFnPushDownRule {
@@ -111,7 +112,8 @@ impl ArrayParentReduceRule<Chunked> for ChunkedUnaryScalarFnPushDownRule {
         parent: ArrayView<'_, ScalarFn>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        if parent.nchildren() != 1 {
+        // A later selection can discard whole chunks before the scalar function runs.
+        if parent.nchildren() != 1 || !scalar_fn_is_infallible(&parent) {
             return Ok(None);
         }
 
@@ -143,6 +145,10 @@ impl ArrayParentReduceRule<Chunked> for ChunkedConstantScalarFnPushDownRule {
         parent: ArrayView<'_, ScalarFn>,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if parent.nchildren() < 2 || !scalar_fn_is_infallible(&parent) {
+            return Ok(None);
+        }
+
         for (idx, child) in parent.iter_children().enumerate() {
             if idx == child_idx {
                 continue;
