@@ -714,6 +714,59 @@ public final class JNIWriterTest {
     }
 
     @Test
+    public void nestedFieldIdsRoundTrip() throws IOException {
+        String path = tempDir.resolve("field-ids.vortex").toUri().toString();
+        String key = "vortex:field_id";
+        Field child = new Field("x", new FieldType(true, new ArrowType.Int(32, true), null, Map.of(key, "2")), null);
+        Field parent = new Field(
+                "point", new FieldType(true, ArrowType.Struct.INSTANCE, null, Map.of(key, "1")), List.of(child));
+        Schema schema = new Schema(List.of(parent));
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+        try (VortexWriter writer = VortexWriter.builder(session, path, schema, allocator).build();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            root.allocateNew();
+            StructVector point = (StructVector) root.getVector("point");
+            point.setIndexDefined(0);
+            point.getChild("x", IntVector.class).setSafe(0, 7);
+            root.setRowCount(1);
+            writer.writeBatch(root, allocator);
+        }
+        try (DataSource source = DataSource.open(session, path)) {
+            Field loaded = source.arrowSchema(allocator, true).findField("point");
+            assertEquals("1", loaded.getMetadata().get(key));
+            assertEquals("2", loaded.getChildren().get(0).getMetadata().get(key));
+            assertEquals(loaded, source.arrowSchema(allocator).findField("point"));
+        }
+    }
+
+    @Test
+    public void unreadableFieldIdsAreOptionalForSchemaReads() throws IOException {
+        Path file = tempDir.resolve("unknown-ids.vortex");
+        String path = file.toUri().toString();
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+        // Substitute an equal-length metadata name after writing to simulate an unreadable
+        // field ID segment without exposing reserved metadata keys through the writer API.
+        String alias = "custom:field_ids";
+        try (VortexWriter writer = VortexWriter.builder(session, path, personSchema(), allocator)
+                .metadata(Map.of(alias, new byte[] {1, 2, 3}))
+                .build()) {
+            writePeopleBatch(writer, allocator);
+        }
+        byte[] bytes = Files.readAllBytes(file);
+        int offset = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1).lastIndexOf(alias);
+        assertTrue(offset >= 0);
+        byte[] reserved = "vortex:field_ids".getBytes(UTF_8);
+        System.arraycopy(reserved, 0, bytes, offset, reserved.length);
+        Files.write(file, bytes);
+        try (DataSource source = DataSource.open(session, path)) {
+            assertEquals(personSchema().getFields().size(), source.arrowSchema(allocator).getFields().size());
+            assertThrows(RuntimeException.class, () -> source.arrowSchema(allocator, true));
+        }
+    }
+
+    @Test
     public void testFileMetadataRoundTrip() throws IOException {
         Path outputPath = tempDir.resolve("test_metadata.vortex");
         String writePath = outputPath.toAbsolutePath().toUri().toString();
