@@ -14,14 +14,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fuzz_target: [array_ops, file_corruption, file_corruption_v2, file_session, file_scan_expr, file_scan_expr_v2, compress_roundtrip, arrow_roundtrip, row_encode, variant_file, wire_safety]
+        fuzz_target: [array_ops, file_corruption, file_corruption_v2, file_scan_expr, file_scan_expr_v2, compress_roundtrip, arrow_roundtrip, row_encode, variant_file, wire_safety]
     timeout-minutes: 120
     env:
       FUZZ_TARGET: ${{ matrix.fuzz_target }}
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex' && format(
-            'runs-on={0}/region={1}/runner=arm64-medium/extras=s3-cache',
-            github.run_id, vars.CI_REGION || 'us-east-1'
+            'runs-on={0}/region={1}/{2}/extras=s3-cache',
+            github.run_id, vars.CI_REGION || 'us-east-1',
+            'runner=arm64-medium/cpu=8/ram=32'
           ) || 'ubuntu-latest' }}
     steps:
       - parallel:

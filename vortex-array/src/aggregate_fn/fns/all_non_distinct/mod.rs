@@ -95,7 +95,7 @@ pub fn all_non_distinct(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> V
     let Some(shared_validity) = shared_validity_mask(a, b, ctx)? else {
         return Ok(false);
     };
-    if shared_validity.true_count() == 0 {
+    if shared_validity.true_count() == 0 || a.dtype().has_one_or_fewer_non_null_values() {
         return Ok(true);
     }
 
@@ -128,6 +128,12 @@ pub struct AllNonDistinct;
 /// Partial accumulator state: just a bool tracking "all non-distinct so far".
 pub struct AllNonDistinctPartial {
     all_non_distinct: bool,
+}
+
+impl From<bool> for AllNonDistinctPartial {
+    fn from(all_non_distinct: bool) -> Self {
+        Self { all_non_distinct }
+    }
 }
 
 impl AggregateFnVTable for AllNonDistinct {

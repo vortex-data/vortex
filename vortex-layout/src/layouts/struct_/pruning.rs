@@ -13,6 +13,7 @@
 
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::mask::Mask;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_error::VortexResult;
@@ -35,7 +36,11 @@ fn unmask(
     parent_validity: &BoundExpression,
     in_filter_connectives: bool,
 ) -> VortexResult<Transformed<BoundExpression>> {
-    if expr.is::<Mask>() && expr.child(1) == parent_validity {
+    // IS NOT NULL(mask(x, valid)) optimizes to IS NOT NULL(x) AND valid.
+    // Dropping the parent guard can only add candidates in a positive filter.
+    let guarded =
+        in_filter_connectives && matches!(expr.as_opt::<Boolean>(), Some(BooleanOperator::And));
+    if (expr.is::<Mask>() || guarded) && expr.child(1) == parent_validity {
         let inner = unmask(
             expr.child(0).clone(),
             parent_validity,
@@ -56,12 +61,19 @@ fn unmask(
         return Ok(Transformed::no(expr));
     }
 
+    // At the filter root or below AND/OR, exposing a hidden value under IS NOT NULL
+    // can only add matches. Under NOT the same rewrite could lose a match.
+    let positive_not_null = in_filter_connectives && expr.is::<IsNotNull>();
     let in_filter_connectives = in_filter_connectives
         && matches!(
             expr.as_opt::<Boolean>(),
             Some(BooleanOperator::And | BooleanOperator::Or)
         );
-    let unmaskable = unmaskable_children(&expr, signature.is_strict(), in_filter_connectives);
+    let unmaskable = unmaskable_children(
+        &expr,
+        signature.is_strict(),
+        in_filter_connectives || positive_not_null,
+    );
 
     let mut changed = false;
     let children = expr
@@ -240,6 +252,19 @@ mod tests {
     #[case::between_unmasks_compared_input_only(
         inclusive_between(parent_masked_x(), lit(0i64), parent_masked_x()),
         inclusive_between(get_item("x", root()), lit(0i64), parent_masked_x())
+    )]
+    #[case::optimized_not_null(
+        and(is_not_null(get_item("x", root())), is_not_null(root())),
+        is_not_null(get_item("x", root()))
+    )]
+    #[case::negated_guard(
+        not(and(is_not_null(get_item("x", root())), is_not_null(root()))),
+        not(and(is_not_null(get_item("x", root())), is_not_null(root())))
+    )]
+    #[case::positive_not_null(is_not_null(parent_masked_x()), is_not_null(get_item("x", root())))]
+    #[case::negated_not_null(
+        not(is_not_null(parent_masked_x())),
+        not(is_not_null(parent_masked_x()))
     )]
     #[case::non_strict_keeps_mask(is_null(parent_masked_x()), is_null(parent_masked_x()))]
     #[case::fallible_keeps_mask(
