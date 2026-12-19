@@ -44,6 +44,9 @@ pub(super) fn check_listview_constant(
     if !all_non_distinct(&first_elements, &l.list_elements_at(1, ctx)?, ctx)? {
         return Ok(false);
     }
+    if l.len() == 2 {
+        return Ok(true);
+    }
 
     if l.is_zero_copy_to_list() {
         // Packed lists of equal size are equal iff the elements repeat every `first_size` values.

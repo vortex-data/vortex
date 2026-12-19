@@ -27,6 +27,9 @@ pub(super) fn check_fixed_size_list_constant(
     if !all_non_distinct(&first_elements, &f.fixed_size_list_elements_at(1)?, ctx)? {
         return Ok(false);
     }
+    if f.len() == 2 {
+        return Ok(true);
+    }
 
     // The lists are packed, so they are equal iff the elements repeat every `list_size` values.
     // Canonicalize once so the two overlapping slices do not decode the same elements twice.
