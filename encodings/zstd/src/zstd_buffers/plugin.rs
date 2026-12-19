@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::session::ArraySessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
@@ -112,6 +113,7 @@ impl ArrayPlugin for ZstdBuffers {
         };
         data.validate()?;
 
+        let mut inner_validated = false;
         match metadata.inner_child_count {
             Some(inner_child_count) => {
                 data.inner_child_count = usize::try_from(inner_child_count)?;
@@ -130,17 +132,30 @@ impl ArrayPlugin for ZstdBuffers {
                 let validity =
                     ZstdBuffers::decompress_and_build_inner(&legacy, session)?.validity()?;
                 data.validity_child = lift_validity(&validity, len, &mut slots);
+                inner_validated = true;
             }
             None => {}
         }
 
-        Ok(Array::try_from_parts(ArrayParts::new(
+        let array = Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),
             len,
             data,
             slots.into(),
-        ))?
-        .into_array())
+        ))?;
+
+        // Bufferless encodings can validate the supplied dtype without decompressing anything.
+        if !inner_validated
+            && array.data().compressed_buffers.is_empty()
+            && session
+                .arrays()
+                .registry()
+                .contains_key(&array.data().inner_encoding_id)
+        {
+            ZstdBuffers::build_inner(&array, &[], session)?;
+        }
+
+        Ok(array.into_array())
     }
 }

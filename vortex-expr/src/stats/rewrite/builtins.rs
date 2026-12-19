@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::all_nan::AllNan;
+use vortex_aggregates::all_non_nan::AllNonNan;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::all_nan::AllNan;
-use vortex_array::aggregate_fn::fns::all_non_nan::AllNonNan;
-use vortex_array::aggregate_fn::fns::all_non_null::AllNonNull;
-use vortex_array::aggregate_fn::fns::all_null::AllNull;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
@@ -412,7 +412,24 @@ fn compare_satisfy(
         CompareOperator::Lte => max(lhs, session)
             .zip(min(rhs, session))
             .map(|(a, b)| cmp(CompareOperator::Lte, a, b)),
-        CompareOperator::Eq | CompareOperator::NotEq => None,
+        CompareOperator::Eq => min(lhs, session)
+            .zip(max(rhs, session))
+            .zip(max(lhs, session).zip(min(rhs, session)))
+            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| {
+                and(
+                    cmp(CompareOperator::Eq, min_lhs, max_rhs),
+                    cmp(CompareOperator::Eq, max_lhs, min_rhs),
+                )
+            }),
+        CompareOperator::NotEq => {
+            let left = min(lhs, session)
+                .zip(max(rhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            let right = min(rhs, session)
+                .zip(max(lhs, session))
+                .map(|(a, b)| cmp(CompareOperator::Gt, a, b));
+            or_collect(left.into_iter().chain(right))
+        }
     };
     let Some(value_predicate) = value_predicate else {
         return Ok(None);
@@ -517,10 +534,11 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use rstest::rstest;
+    use vortex_aggregates as fns;
+    use vortex_aggregates::stat_aggregate_fn;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions as AggEmpty;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
@@ -540,11 +558,14 @@ mod tests {
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::stats::Stat;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
+    use super::Max;
+    use super::Min;
     use crate::BoundExpression;
     use crate::Expression;
     use crate::ScalarFnExprExt;
@@ -572,23 +593,17 @@ mod tests {
     use crate::stats::session::StatsSessionExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-    static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
-    static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
-    static I32_EXT_ID: CachedId = CachedId::new("test.i32_ext");
 
     fn f64_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*F64_EXT_ID, vec![], DType::Primitive(PType::F64, n))
-            .vortex_expect("valid f64 ext dtype")
+        ordered_extension_dtype(DType::Primitive(PType::F64, n))
     }
 
     fn nested_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
-            .vortex_expect("valid nested f64 ext dtype")
+        ordered_extension_dtype(DType::Extension(f64_ext(n)))
     }
 
     fn i32_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*I32_EXT_ID, vec![], DType::Primitive(PType::I32, n))
-            .vortex_expect("valid i32 ext dtype")
+        ordered_extension_dtype(DType::Primitive(PType::I32, n))
     }
 
     fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -610,7 +625,7 @@ mod tests {
 
     fn stat(expr: Expression, s: Stat) -> Expression {
         StatFn.new_expr(
-            StatOptions::new(s.aggregate_fn().expect("stat agg")),
+            StatOptions::new(stat_aggregate_fn(s).expect("stat agg")),
             [expr],
         )
     }
@@ -737,7 +752,10 @@ mod tests {
             gt(stat(col("a"), Stat::Min), lit(10)),
             gt(lit(10), stat(col("a"), Stat::Max)),
         ),
-        None
+        Some(and(
+            eq(stat(col("a"), Stat::Min), lit(10)),
+            eq(stat(col("a"), Stat::Max), lit(10)),
+        ))
     )]
     #[case::not_eq(
         CompareOperator::NotEq,
@@ -745,7 +763,10 @@ mod tests {
             eq(stat(col("a"), Stat::Min), lit(10)),
             eq(stat(col("a"), Stat::Max), lit(10)),
         ),
-        None
+        Some(or(
+            gt(stat(col("a"), Stat::Min), lit(10)),
+            gt(lit(10), stat(col("a"), Stat::Max)),
+        ))
     )]
     fn test_rewrites_comparison_falsifier_and_satisfier(
         #[case] op: CompareOperator,
@@ -805,6 +826,65 @@ mod tests {
                 ),
             )))?
         );
+        // `Eq` and `NotEq` satisfiers preserve the predicate's CompareMode and require NaN guards.
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::Eq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    and(
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Eq,
+                            mode,
+                            stat(col("f"), Stat::Max),
+                            lit(-0.0f32),
+                        ),
+                    ),
+                ),
+            )))?
+        );
+        assert_eq!(
+            satisfy(&compare_with_mode(
+                CompareOperator::NotEq,
+                mode,
+                col("f"),
+                lit(-0.0f32),
+            ))?,
+            bind_opt(Some(and(
+                eq(stat(col("f"), Stat::NaNCount), lit(0u64)),
+                cmp_satisfier(
+                    stat(col("f"), Stat::NullCount),
+                    lit(0u64),
+                    or(
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            stat(col("f"), Stat::Min),
+                            lit(-0.0f32),
+                        ),
+                        compare_with_mode(
+                            CompareOperator::Gt,
+                            mode,
+                            lit(-0.0f32),
+                            stat(col("f"), Stat::Max),
+                        ),
+                    ),
+                ),
+            )))?
+        );
         Ok(())
     }
 
@@ -849,6 +929,14 @@ mod tests {
             lit(0u64),
             lt(stat(col("a"), Stat::Max), lit(50)),
         );
+        let sat_eq20 = cmp_satisfier(
+            stat(col("a"), Stat::NullCount),
+            lit(0u64),
+            and(
+                eq(stat(col("a"), Stat::Min), lit(20)),
+                eq(stat(col("a"), Stat::Max), lit(20)),
+            ),
+        );
 
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
@@ -856,10 +944,19 @@ mod tests {
         );
         assert_eq!(
             satisfy(&and(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(and(sat_gt10.clone(), sat_eq20.clone())))?
+        );
+        // A conjunction is proven only when both sides are; a disjunction keeps the provable side.
+        assert_eq!(
+            satisfy(&and(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             None
         );
         assert_eq!(
             satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
+            bind_opt(Some(or(sat_gt10.clone(), sat_eq20)))?
+        );
+        assert_eq!(
+            satisfy(&or(gt(col("a"), lit(10)), eq(col("n"), col("n"))))?,
             bind_opt(Some(sat_gt10))?
         );
 
@@ -927,6 +1024,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn pruning_skips_bounds_for_unordered_extension_columns() -> VortexResult<()> {
+        static ID: CachedId = CachedId::new("test.opaque");
+        let storage = DType::Utf8(NonNullable);
+        let ext = ForeignExtDType::from_parts(*ID, vec![], storage)?;
+        let column = BoundExpression::new_root(DType::Extension(ext));
+
+        assert!(super::min(&column, &SESSION).is_none());
+        assert!(super::max(&column, &SESSION).is_none());
+        assert!(super::null_count(&column, &SESSION).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_skips_unclaimed_literal_bounds() {
+        let literal = crate::bound::lit(Scalar::null(DType::Variant(Nullability::Nullable)));
+
+        assert!(super::min(&literal, &SESSION).is_none());
+        assert!(super::max(&literal, &SESSION).is_none());
+        assert!(super::null_count(&literal, &SESSION).is_some());
+    }
+
     #[rstest]
     #[case::f32_finite(Scalar::from(1.0f32), true, Some(0), Some(false))]
     #[case::f32_nan(Scalar::from(f32::NAN), false, Some(1), Some(true))]
@@ -955,7 +1074,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::min::Min.bind(NumericalAggregateOpts::skip_nans()),
+                &Min.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm
@@ -963,7 +1082,7 @@ mod tests {
         assert_eq!(
             stat_expr(
                 &bound,
-                &fns::max::Max.bind(NumericalAggregateOpts::skip_nans()),
+                &Max.bind(NumericalAggregateOpts::skip_nans()),
                 &SESSION
             ),
             expected_mm

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::max::Max;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::gt;
 use vortex_expr::lit;
+use vortex_expr::lt;
 use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_mask::Mask;
@@ -68,10 +69,7 @@ fn zoned_pruning_plan_with_new_zones_proves_them_again() -> VortexResult<()> {
         .bind(&dtype)?
         .falsify(&SESSION)?
         .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
-    let pruning = optimize(
-        EvalPlan::try_new(falsifier.clone(), source)?.into_plan(),
-        &SESSION,
-    )?;
+    let pruning = optimize(EvalPlan::try_new(falsifier, source)?.into_plan(), &SESSION)?;
     let pruning = pruning
         .as_opt::<Zoned>()
         .ok_or_else(|| vortex_err!("predicate did not become a pruning plan"))?;
@@ -87,10 +85,7 @@ fn zoned_pruning_plan_with_new_zones_proves_them_again() -> VortexResult<()> {
         ZoneMap::try_new(dtype.clone(), table, vec![max.clone()].into(), 3, 5)
     };
     let original = Mask::from_iter([true, false]);
-    assert_eq!(
-        proof.init(zone_map([3, 9])?, &falsifier, &SESSION)?,
-        original
-    );
+    assert_eq!(proof.init(zone_map([3, 9])?, &SESSION)?, original);
 
     let new_zones = placeholder(zones_dtype, 2);
     let rebuilt = pruning
@@ -101,14 +96,38 @@ fn zoned_pruning_plan_with_new_zones_proves_them_again() -> VortexResult<()> {
         .as_opt::<Zoned>()
         .and_then(|zoned| zoned.pruned_zones())
         .ok_or_else(|| vortex_err!("rebuilt plan has no proof"))?;
-    assert!(rebuilt_proof.get(&falsifier, &SESSION)?.is_none());
+    assert!(rebuilt_proof.get(&SESSION)?.is_none());
     let updated = Mask::from_iter([false, true]);
-    assert_eq!(
-        rebuilt_proof.init(zone_map([9, 3])?, &falsifier, &SESSION)?,
-        updated
-    );
-    assert_eq!(rebuilt_proof.get(&falsifier, &SESSION)?, Some(updated));
-    assert_eq!(proof.get(&falsifier, &SESSION)?, Some(original));
+    assert_eq!(rebuilt_proof.init(zone_map([9, 3])?, &SESSION)?, updated);
+    assert_eq!(rebuilt_proof.get(&SESSION)?, Some(updated));
+    assert_eq!(proof.get(&SESSION)?, Some(original));
+    Ok(())
+}
+
+/// A predicate that reads only a statistic the zone table does not store becomes a constant
+/// unknown that reads nothing: neither the table nor the data.
+#[test]
+fn zoned_predicate_skips_a_zone_table_without_its_statistic() -> VortexResult<()> {
+    let dtype = primitive(PType::I32, Nullability::NonNullable);
+    let (max, zones_dtype) = max_zones_dtype(&dtype)?;
+    let source = ZonedPlan::new(
+        placeholder(dtype.clone(), 5),
+        placeholder(zones_dtype, 2),
+        3,
+        vec![max].into(),
+    )
+    .into_plan();
+    let falsifier = lt(root(), lit(5_i32))
+        .bind(&dtype)?
+        .falsify(&SESSION)?
+        .ok_or_else(|| vortex_err!("filter has no falsifier"))?;
+
+    let optimized = optimize(EvalPlan::try_new(falsifier, source)?.into_plan(), &SESSION)?;
+
+    insta::assert_snapshot!(optimized.display_tree(), @"
+    root: vortex.plan.eval(bool?, rows=5) expr=null
+      child: vortex.plan.pack({}, rows=5)
+    ");
     Ok(())
 }
 
@@ -147,7 +166,7 @@ fn zoned_pruning_handles_final_short_zone_and_truncated_zones() -> VortexResult<
         zoned
             .pruned_zones()
             .ok_or_else(|| vortex_err!("missing proof"))?
-            .init(zone_map, &falsifier, &SESSION)?;
+            .init(zone_map, &SESSION)?;
         Ok(pruning)
     };
 

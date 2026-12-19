@@ -217,6 +217,23 @@ fn registered_and_enabled_editions_are_separate() -> VortexResult<()> {
 }
 
 #[test]
+fn enabling_by_name_validates_before_replacing_families() -> VortexResult<()> {
+    let session = VortexSession::empty().with_some(session());
+    session.register_edition(&unstable::DECLARATION)?;
+    session.enable_edition(SECOND)?;
+
+    let result = session.enable_editions_by_name(&["test2026.01.0", "unknown"]);
+    assert!(result.is_err());
+    assert_eq!(session.enabled_editions().editions(), [SECOND]);
+
+    session.enable_editions_by_name(&["test2026.07.0", "unstable", "test2026.01.0"])?;
+    let mut enabled = session.enabled_editions().editions();
+    enabled.sort_unstable();
+    assert_eq!(enabled, [FIRST, UNSTABLE]);
+    Ok(())
+}
+
+#[test]
 fn enabling_requires_registration() {
     let session = VortexSession::empty().with::<EnabledEditions>();
     assert!(session.enable_edition(FIRST).is_err());
@@ -399,10 +416,17 @@ fn edition_ids_order_within_family_only() {
     let other = EditionId::new("other", 2026, 3, 0);
     assert!(!FIRST.is_at_or_before(&other));
     assert!(!other.is_at_or_before(&FIRST));
+
+    let rolling = EditionId::undated("test");
+    assert!(rolling.is_at_or_before(&rolling));
+    assert!(!rolling.is_at_or_before(&FIRST));
+    assert!(!FIRST.is_at_or_before(&rolling));
+    assert!(!rolling.is_at_or_before(&UNSTABLE));
 }
 
 #[test]
 fn edition_id_display() {
+    assert_eq!(UNSTABLE.to_string(), "unstable");
     assert_eq!(FIRST.to_string(), "test2026.01.0");
 }
 
@@ -493,19 +517,70 @@ fn kinds_are_resolved_independently() -> VortexResult<()> {
     Ok(())
 }
 
-/// An edition that never freezes, such as `UNSTABLE`, can never record a minimum version.
 #[test]
-fn edition_that_never_freezes_must_remain_a_draft() -> VortexResult<()> {
+fn undated_id_cannot_alias_a_dated_edition() -> VortexResult<()> {
+    let editions = session();
+    let invalid = EditionId::undated("test2026.01.0");
+    assert!(editions.find(&invalid).is_none());
+
+    editions.declare_inclusion(EditionInclusion::array("test.extra", invalid))?;
+    let error = editions.validate().unwrap_err().to_string();
+    assert!(error.contains("included in undeclared edition"), "{error}");
+
+    Ok(())
+}
+
+#[test]
+fn undated_edition_must_be_alone_in_its_family() -> VortexResult<()> {
+    static ROLLING: EditionDeclaration = EditionDeclaration {
+        edition: Edition {
+            id: EditionId::undated("test"),
+            immutable: false,
+            min_library_version: None,
+        },
+        added: &[EditionMember::array(&"test.rolling")],
+    };
+
+    let dated = &DECLARATIONS[0];
+    for (first, conflicting) in [(&ROLLING, dated), (dated, &ROLLING)] {
+        let session = VortexSession::empty();
+        session.editions().declare_family(&TEST_FAMILY)?;
+        session.register_edition(first)?;
+        session.enable_edition(first.edition.id)?;
+        let members = session.enabled_component_ids(ComponentKind::Array);
+
+        let error = session
+            .register_edition(conflicting)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("only edition in its family"), "{error}");
+        assert!(session.enable_edition(conflicting.edition.id).is_err());
+        assert_eq!(session.enabled_component_ids(ComponentKind::Array), members);
+        session.editions().validate()?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn undated_edition_must_be_a_mutable_draft() -> VortexResult<()> {
     let editions = EditionSession::empty();
     editions.declare_family(&unstable::FAMILY)?;
-    editions.declare_edition(Edition {
-        id: UNSTABLE,
-        immutable: false,
+    let rolling = unstable::DECLARATION.edition;
+    let immutable = Edition {
+        immutable: true,
+        ..rolling
+    };
+    let frozen = Edition {
         min_library_version: Some("1.0.0"),
-    })?;
+        ..rolling
+    };
 
-    let error = editions.validate().unwrap_err().to_string();
-    assert!(error.contains("never freezes"), "{error}");
+    for (edition, expected) in [(immutable, "must be mutable"), (frozen, "never freezes")] {
+        let error = editions.declare_edition(edition).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(editions.find(&UNSTABLE).is_none());
+    }
     Ok(())
 }
 

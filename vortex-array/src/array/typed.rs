@@ -628,7 +628,9 @@ impl<V: VTable> Array<V> {
         self.inner.all_invalid(ctx)
     }
 
-    /// Returns the estimated physical bytes owned or referenced by this array tree.
+    /// Returns the total buffer payload length in this array tree, including all children.
+    ///
+    /// Metadata, type information and in-memory struct sizes are not included.
     pub fn nbytes(&self) -> u64 {
         self.inner.nbytes()
     }
@@ -733,7 +735,11 @@ mod tests {
     use crate::arrays::Primitive;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::primitive::PrimitiveArrayExt;
+    use crate::arrays::primitive::integer_bounds;
     use crate::assert_arrays_eq;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProvider;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -761,15 +767,18 @@ mod tests {
         let mut array = PrimitiveArray::from_option_iter(model.iter().copied());
         let array_addr = array.as_array().addr();
         let buffer_addr = array.buffer_handle().as_host().as_ptr();
-        array.statistics().compute_min::<i32>(&mut ctx);
+        let _ = integer_bounds(array.as_array(), &mut ctx).unwrap();
 
         array.try_buffer_mut::<i32>().unwrap()[index] = value;
         model[index] = model[index].map(|_| value);
 
         assert_eq!(array.as_array().addr(), array_addr);
         assert_eq!(array.buffer_handle().as_host().as_ptr(), buffer_addr);
+        assert_eq!(array.statistics().get(Stat::Min), Precision::Absent);
         assert_eq!(
-            array.statistics().compute_min::<i32>(&mut ctx),
+            integer_bounds(array.as_array(), &mut ctx)
+                .unwrap()
+                .map(|bounds| i32::try_from(bounds.min).unwrap()),
             model.iter().flatten().copied().min()
         );
         assert_arrays_eq!(array, PrimitiveArray::from_option_iter(model), &mut ctx);

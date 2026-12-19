@@ -469,6 +469,7 @@ mod tests {
     fn test_fsst_consistency(#[case] build: FsstBuilder) {
         let session = VortexSession::empty();
         crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
         let mut ctx = session.create_execution_ctx();
         let array = build(&mut ctx);
         test_array_consistency(&array.into_array(), &mut ctx);

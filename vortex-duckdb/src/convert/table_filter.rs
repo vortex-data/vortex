@@ -27,6 +27,7 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use super::compare::compare;
 use super::compare::compare_mode;
+use super::expr::normalize_time_zone;
 use super::expr::try_from_bound_expression_with_col_sub;
 use crate::cpp::DUCKDB_VX_EXPR_TYPE;
 use crate::duckdb::DynamicFilter;
@@ -46,13 +47,9 @@ pub fn try_from_table_filter(
         TableFilterClass::ConstantComparison(const_) => {
             let scalar: Scalar = const_.value.try_into()?;
             let dtype = scalar.dtype().clone();
+            let col = normalize_time_zone(col.clone(), scope_dtype);
 
-            compare(
-                const_.operator.try_into()?,
-                &dtype,
-                col.clone(),
-                lit(scalar),
-            )
+            compare(const_.operator.try_into()?, &dtype, col, lit(scalar))
         }
         TableFilterClass::ConjunctionAnd(conj_and) => {
             let Some(children) = conj_and
@@ -97,13 +94,16 @@ pub fn try_from_table_filter(
             );
             let dtype = scalars[0].dtype().clone();
             let mode = compare_mode(&dtype);
-            in_list_of_with_mode(col.clone(), dtype, scalars, mode)?
+            let col = normalize_time_zone(col.clone(), scope_dtype);
+            in_list_of_with_mode(col, dtype, scalars, mode)?
         }
         TableFilterClass::Dynamic(dynamic) => {
-            dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col.clone())?
+            let col = normalize_time_zone(col.clone(), scope_dtype);
+            dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col)?
         }
         TableFilterClass::ExpressionRef(expr) => {
-            match try_from_bound_expression_with_col_sub(expr, col)? {
+            let col = normalize_time_zone(col.clone(), scope_dtype);
+            match try_from_bound_expression_with_col_sub(expr, &col, scope_dtype)? {
                 Some(expression) => expression,
                 None => return Ok(None),
             }

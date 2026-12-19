@@ -17,6 +17,7 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFnArray;
@@ -30,12 +31,15 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::expr::BoundExpression;
+use vortex_array::proto::dtype as pb_dtype;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::VecExecutionArgs;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
@@ -46,6 +50,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::cast;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
@@ -364,6 +369,11 @@ fn hegel_case_when_differential_oracle(tc: TestCase) {
     check_case_when_differential(&tc).vortex_expect("case_when differential oracle failed");
 }
 
+/// Returns whether `expr` is a `fill_null`, alone or under the cast that keeps the CASE's dtype.
+fn is_fill_null(expr: &BoundExpression) -> bool {
+    expr.is::<FillNull>() || (expr.is::<Cast>() && expr.child(0).is::<FillNull>())
+}
+
 fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let len = draw_len(tc, 24);
@@ -480,10 +490,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     let original_dtype = original.return_dtype(input.dtype())?;
     let optimized = original.bind(input.dtype())?.optimize_recursive()?;
 
+    // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
     let bound_root = root().bind(input.dtype())?;
+    let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
     if fill_scalar.is_null() {
-        assert_eq!(
-            optimized, bound_root,
+        assert!(
+            optimized == bound_root || optimized == widened,
             "null fill must collapse to input, got {optimized}"
         );
     } else if FillNull::supports_dtype(input.dtype())
@@ -491,34 +503,82 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
     {
         if input.dtype().is_nullable() {
             assert!(
-                optimized.is::<FillNull>(),
+                is_fill_null(&optimized),
                 "nullable COALESCE must rewrite to fill_null, got {optimized}"
             );
         } else {
             assert!(
-                optimized.is::<FillNull>() || optimized == bound_root,
-                "non-nullable COALESCE must rewrite to fill_null or root, got {optimized}"
+                is_fill_null(&optimized) || optimized == bound_root || optimized == widened,
+                "non-nullable COALESCE must rewrite to fill_null, root or a cast of root, got {optimized}"
             );
         }
+    } else if !input.dtype().is_nullable() {
+        assert!(
+            optimized == bound_root || optimized == widened,
+            "non-nullable COALESCE with constant condition must collapse to root or a cast of root, got {optimized}"
+        );
     } else {
         assert!(
             optimized.is::<CaseWhen>(),
-            "unsupported or nested-nullability-widening COALESCE must stay CaseWhen, got {optimized}"
+            "unsupported or nested-nullability-widening nullable COALESCE must stay CaseWhen, got {optimized}"
         );
     }
 
     let orig_result = input.clone().apply(&original)?;
     let opt_result = input.apply_bound(&optimized)?;
-    if optimized.is::<FillNull>() && !fill_scalar.dtype().is_nullable() {
-        assert!(!opt_result.dtype().is_nullable());
-    }
-    assert_arrays_eq!(opt_result.cast(original_dtype)?, orig_result, &mut ctx);
+    assert_eq!(optimized.dtype(), &original_dtype, "{optimized}");
+    assert_eq!(opt_result.dtype(), &original_dtype, "{optimized}");
+    assert_arrays_eq!(opt_result, orig_result, &mut ctx);
     Ok(())
 }
 
 #[vortex_hegel::test(test_cases = 100, print_blob = true)]
 fn hegel_case_when_coalesce_simplify_oracle(tc: TestCase) {
     check_coalesce_simplify_equivalence(&tc).vortex_expect("COALESCE simplify oracle failed");
+}
+
+/// A foreign extension dtype with nullable storage has no non-nullable form, so the COALESCE
+/// rewrite must widen a non-nullable fill instead of narrowing the dtype of `x`.
+#[test]
+fn test_simplify_coalesce_nullable_foreign_extension() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let session = VortexSession::empty();
+    session.allow_unknown();
+    let foreign = |nullable: bool| -> VortexResult<DType> {
+        let storage = DType::Primitive(PType::I32, nullable.into());
+        let proto = pb_dtype::DType {
+            dtype_type: Some(pb_dtype::d_type::DtypeType::Extension(Box::new(
+                pb_dtype::Extension {
+                    id: "test.foreign".to_string(),
+                    storage_dtype: Some(Box::new((&storage).try_into()?)),
+                    metadata: None,
+                },
+            ))),
+        };
+        DType::from_proto(&proto, &session)
+    };
+    let x_dtype = foreign(true)?;
+    let DType::Extension(fill_ext) = foreign(false)? else {
+        unreachable!("an extension proto decodes to an extension dtype");
+    };
+    let DType::Extension(x_ext) = x_dtype.clone() else {
+        unreachable!("an extension proto decodes to an extension dtype");
+    };
+    let fill = Scalar::extension_ref(fill_ext, Scalar::from(7i32));
+
+    let expr = case_when(is_not_null(root()), root(), lit(fill));
+    let optimized = expr.bind(&x_dtype)?.optimize_recursive()?;
+    assert!(optimized.is::<FillNull>(), "{optimized}");
+    assert_eq!(optimized.dtype(), &x_dtype);
+
+    let storage = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array();
+    let input = ExtensionArray::new(x_ext, storage).into_array();
+    assert_arrays_eq!(
+        input.clone().apply_bound(&optimized)?,
+        input.apply(&expr)?,
+        &mut ctx
+    );
+    Ok(())
 }
 
 /// Regression tests for nested nullability handling in `CaseWhen::simplify`:
@@ -541,6 +601,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     let list_expr = case_when(is_not_null(root()), root(), lit(list_fill));
     let list_opt = list_expr.bind(&list_dtype)?.optimize_recursive()?;
     assert!(list_opt.is::<FillNull>(), "{list_opt}");
+    assert_eq!(list_opt.dtype(), &list_dtype);
 
     let list_with_null_elem = Scalar::list(
         Arc::new(i32_null.clone()),
@@ -560,10 +621,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
         ConstantArray::new(list_with_null_elem, 3).into_array(),
     ] {
         assert_arrays_eq!(
-            input
-                .clone()
-                .apply_bound(&list_opt)?
-                .cast(list_dtype.clone())?,
+            input.clone().apply_bound(&list_opt)?,
             input.apply(&list_expr)?,
             &mut ctx
         );
@@ -585,6 +643,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
     let struct_expr = case_when(is_null(root()), lit(struct_fill), root());
     let struct_opt = struct_expr.bind(&x_struct_dtype)?.optimize_recursive()?;
     assert!(struct_opt.is::<FillNull>(), "{struct_opt}");
+    assert_eq!(struct_opt.dtype(), &x_struct_dtype);
 
     let struct_with_null_field = Scalar::struct_(
         x_struct_dtype.clone(),
@@ -601,10 +660,7 @@ fn test_simplify_coalesce_nested_nullability_cases() -> VortexResult<()> {
         ConstantArray::new(struct_with_null_field, 3).into_array(),
     ] {
         assert_arrays_eq!(
-            input
-                .clone()
-                .apply_bound(&struct_opt)?
-                .cast(x_struct_dtype.clone())?,
+            input.clone().apply_bound(&struct_opt)?,
             input.apply(&struct_expr)?,
             &mut ctx
         );
@@ -718,6 +774,68 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     )?
     .into_array();
     assert!(selected_error.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+    let division = buffer![20i32, 30, 40]
+        .into_array()
+        .numeric(buffer![2i32, 0, 0].into_array(), NumericOperator::Div)?;
+    let later_condition = buffer![10i32, 20, 0]
+        .into_array()
+        .numeric(buffer![0i32, 2, 1].into_array(), NumericOperator::Div)?
+        .compare(
+            ConstantArray::new(0i32, 3).into_array(),
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+        )?;
+    let else_branch = buffer![1i32, 2, 3]
+        .into_array()
+        .numeric(buffer![0i32, 0, 1].into_array(), NumericOperator::Div)?;
+
+    let case_with_else = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 2,
+            has_else: true,
+        }),
+        vec![
+            condition.clone(),
+            division.clone(),
+            later_condition,
+            ConstantArray::new(9i32, 3).into_array(),
+            else_branch,
+        ],
+    )?
+    .into_array();
+    // Row 0 hits THEN 0 without running later_condition or ELSE; row 1 hits WHEN 1 without
+    // running THEN 0 or ELSE; row 2 falls through to ELSE without running THEN 0.
+    let expected = buffer![10i32, 9, 3].into_array();
+    assert_arrays_eq!(case_with_else, expected, &mut ctx);
+    let mut probe = case_with_else.repeated_probe();
+    assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(10i32));
+    assert_eq!(probe.execute_scalar(1, &mut ctx)?, Scalar::from(9i32));
+    assert_eq!(probe.execute_scalar(2, &mut ctx)?, Scalar::from(3i32));
+
+    let case_no_else = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![condition, division],
+    )?
+    .into_array();
+    let expected = PrimitiveArray::from_option_iter([Some(10i32), None, None]).into_array();
+    assert_arrays_eq!(case_no_else, expected, &mut ctx);
+    let mut probe = case_no_else.repeated_probe();
+    assert_eq!(
+        probe.execute_scalar(0, &mut ctx)?,
+        Scalar::from(Some(10i32))
+    );
+    assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
+    assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
     Ok(())
 }
 
@@ -990,4 +1108,66 @@ fn test_child_names_and_arity(
         .map(|i| CaseWhen.child_name(&options, i).to_string())
         .collect();
     assert_eq!(names, expected_names);
+}
+
+#[test]
+fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
+    let scope = DType::Struct(
+        StructFields::new(
+            ["p", "x", "y"].into(),
+            vec![
+                DType::Bool(Nullability::Nullable),
+                DType::Utf8(Nullability::NonNullable),
+                DType::Utf8(Nullability::Nullable),
+            ],
+        ),
+        Nullability::NonNullable,
+    );
+    let null_bool = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+
+    // `CASE WHEN null THEN "" END` folds to nullable null.
+    let folded_null = case_when_no_else(null_bool.clone(), lit(""))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(
+        folded_null,
+        lit(Scalar::null(DType::Utf8(Nullability::Nullable))).bind(&scope)?
+    );
+
+    // `CASE WHEN true THEN "" END` folds to nullable `""` (preserving missing-ELSE nullability).
+    let folded_true = case_when_no_else(lit(true), lit(""))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(
+        folded_true,
+        lit(Scalar::utf8("", Nullability::Nullable)).bind(&scope)?
+    );
+
+    // `CASE WHEN false THEN x ELSE y END` folds to `y`.
+    let folded_false = case_when(lit(false), col("x"), col("y"))
+        .bind(&scope)?
+        .optimize_recursive()?;
+    assert_eq!(folded_false, col("y").bind(&scope)?);
+
+    // `CASE WHEN p THEN x WHEN null THEN y WHEN true THEN "" WHEN p THEN y END`
+    // drops the null branch and truncates after the true branch (turning it into ELSE),
+    // preserving the original nullable dtype.
+    let truncated = nested_case_when(
+        vec![
+            (col("p"), col("x")),
+            (null_bool, col("y")),
+            (lit(true), lit("")),
+            (col("p"), col("y")),
+        ],
+        None,
+    )
+    .bind(&scope)?
+    .optimize_recursive()?;
+    assert_eq!(truncated.dtype(), &DType::Utf8(Nullability::Nullable));
+    assert_eq!(
+        truncated.to_string(),
+        "cast(CASE WHEN $.p THEN $.x ELSE \"\" END as utf8?)"
+    );
+
+    Ok(())
 }

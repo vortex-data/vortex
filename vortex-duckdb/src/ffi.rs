@@ -86,6 +86,24 @@ unsafe extern "C-unwind" fn duckdb_table_function_pushdown_complex_filter(
     try_or(error, || pushdown_complex_filter(bind, expr))
 }
 
+/// Reports whether DuckDB can push a table filter on this column into the scan.
+///
+/// # Safety
+///
+/// `bind` must point to a live, aligned [`BindState`] shared for the duration of the call.
+#[unsafe(no_mangle)]
+unsafe extern "C-unwind" fn duckdb_table_function_supports_pushdown_type(
+    bind: *const c_void,
+    column_id: usize,
+) -> bool {
+    // SAFETY: `get_ffi_bind` returns the boxed BindState owned by DuckDB's bind data. The caller
+    // keeps it alive and shared until the callback returns.
+    let bind = unsafe { bind.cast::<BindState>().as_ref() }
+        .vortex_expect("get_ffi_bind returns a non-null BindState");
+
+    bind.supports_pushdown_type(column_id)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C-unwind" fn duckdb_table_function_pushdown_projection_expression(
     bind: *mut c_void,
@@ -429,6 +447,7 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_copy_to_bind(
     column_name_count: usize,
     column_types: *const cpp::duckdb_logical_type,
     column_type_count: usize,
+    edition: *const c_char,
     error_out: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
     let column_names: Vec<String> =
@@ -448,7 +467,19 @@ pub unsafe extern "C-unwind" fn duckdb_copy_function_copy_to_bind(
             .collect();
 
     try_or_null(error_out, || {
-        let bind_data = copy_to_bind(&column_names, &column_types)?;
+        let edition = if edition.is_null() {
+            None
+        } else {
+            // SAFETY: `edition` was checked non-null above, and the C++ `copy_to_bind` caller
+            // passes a valid NUL-terminated string that outlives this call.
+            let edition = unsafe { CStr::from_ptr(edition) };
+            Some(
+                edition
+                    .to_str()
+                    .map_err(|error| vortex_err!("Expected a UTF-8 edition name, got {error}"))?,
+            )
+        };
+        let bind_data = copy_to_bind(&column_names, &column_types, edition)?;
         Ok(Data::from(Box::new(bind_data)).as_ptr())
     })
 }

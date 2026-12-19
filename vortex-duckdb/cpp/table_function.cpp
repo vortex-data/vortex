@@ -50,9 +50,12 @@ static void *get_ffi_bind(const FunctionData *bind_data) {
 }
 
 extern "C" constinit const idx_t DUCKDB_VX_FILE_ROW_NUMBER_COLUMN_ID = COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
-extern "C" constinit const idx_t *const DUCKDB_VX_VIRTUAL_COLUMN_START_REF = &duckdb::VIRTUAL_COLUMN_START;
 
 extern "C" {
+bool duckdb_vx_is_virtual_column(idx_t column_id) {
+    return duckdb::IsVirtualColumn(column_id);
+}
+
 idx_t duckdb_vx_aggregate_len(duckdb_vx_agg_input ffi_input) {
     return reinterpret_cast<const TableFunctionUngroupedAggregateInput *>(ffi_input)->projections.size();
 }
@@ -350,6 +353,16 @@ duckdb_state register_table_function(DatabaseInstance &db, LogicalType parameter
     fn.filter_pushdown = true;
     fn.filter_prune = true;
 
+    // DuckDB asks about the whole column without naming an operator, so require ordering.
+    fn.supports_pushdown_type = [](const FunctionData &bind_data, idx_t column_id) {
+        const auto &reader_bind = bind_data.Cast<MultiFileBindData>().reader_bind;
+        if (SkipMultiFileReaderColumn(column_id,
+                                      reader_bind.filename_idx,
+                                      reader_bind.hive_partitioning_indexes)) {
+            return true;
+        }
+        return duckdb_table_function_supports_pushdown_type(get_ffi_bind(&bind_data), column_id);
+    };
     fn.pushdown_expression = [](auto &, const auto &, Expression &expression) {
         return duckdb_table_function_pushdown_expression(reinterpret_cast<duckdb_vx_expr>(&expression));
     };

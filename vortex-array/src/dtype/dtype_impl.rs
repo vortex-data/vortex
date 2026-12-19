@@ -74,7 +74,28 @@ impl DType {
         }
     }
 
-    /// Get a new `DType` with [`Nullability::NonNullable`] (but otherwise the same as `self`)
+    /// Whether the dtype is already non-nullable or can be narrowed at the top level.
+    pub(crate) fn has_non_nullable_form(&self) -> bool {
+        match self {
+            Null => false,
+            Extension(ext) => ext.has_non_nullable_form(),
+            _ => true,
+        }
+    }
+
+    /// Returns the non-nullable form of this dtype, or `None` if it cannot become non-nullable.
+    ///
+    /// An already non-nullable dtype is returned unchanged. An opaque extension read without
+    /// its owning plugin cannot be narrowed.
+    pub fn try_as_nonnullable(&self) -> Option<Self> {
+        self.has_non_nullable_form().then(|| self.as_nonnullable())
+    }
+
+    /// Returns this dtype with non-nullable outer nullability.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dtype cannot be narrowed. Use [`Self::try_as_nonnullable`] to check.
     pub fn as_nonnullable(&self) -> Self {
         self.with_nullability(Nullability::NonNullable)
     }
@@ -86,7 +107,9 @@ impl DType {
 
     /// Get a new DType with the given nullability (but otherwise the same as `self`).
     ///
-    /// Invoking .with_nullability(NonNullable) on DType::Null panics.
+    /// # Panics
+    ///
+    /// Panics if the dtype has no non-nullable form and `NonNullable` is requested.
     pub fn with_nullability(&self, nullability: Nullability) -> Self {
         match self {
             Null if nullability == Nullability::NonNullable => {
@@ -318,6 +341,33 @@ impl DType {
             List(..) | FixedSizeList(..) | Map(..) | Struct(..) | Union(..) | Variant(..) => true,
             Extension(ext) => ext.storage_dtype().is_nested(),
             _ => false,
+        }
+    }
+
+    /// Returns whether the type guarantees at most one distinct non-null value.
+    ///
+    /// Callers comparing arrays must first establish that their top-level validity masks match.
+    /// A null list differs from a valid list of nulls. Within a valid row, child nulls count
+    /// as values, so a nullable child can distinguish two otherwise identical rows.
+    pub(crate) fn has_one_or_fewer_non_null_values(&self) -> bool {
+        match self {
+            Null | FixedSizeBinary(0, _) | FixedSizeList(_, 0, _) => true,
+            FixedSizeList(element, ..) => element.has_one_or_fewer_values(),
+            Struct(fields, _) => fields.field_dtypes().all(Self::has_one_or_fewer_values),
+            Union(variants, _) if variants.len() == 1 => {
+                variants.variants().all(|arm| arm.has_one_or_fewer_values())
+            }
+            Extension(ext) => ext.storage_dtype().has_one_or_fewer_non_null_values(),
+            _ => false,
+        }
+    }
+
+    /// Counts null as a possible value when this type occurs inside a container.
+    fn has_one_or_fewer_values(&self) -> bool {
+        match self {
+            Null => true,
+            Extension(ext) => ext.storage_dtype().has_one_or_fewer_values(),
+            _ => !self.is_nullable() && self.has_one_or_fewer_non_null_values(),
         }
     }
 
@@ -734,6 +784,16 @@ mod tests {
         );
         assert_eq!(a.to_string(), "fixed_size_binary[4]");
         assert_eq!(a.as_nullable().to_string(), "fixed_size_binary[4]?");
+    }
+
+    #[test]
+    fn singleton_list_counts_child_nulls() {
+        let empty = DType::FixedSizeBinary(0, NonNullable);
+        let nullable = DType::FixedSizeList(Arc::new(empty.clone()), 2, Nullable);
+        assert!(nullable.has_one_or_fewer_non_null_values());
+
+        let nullable_child = DType::FixedSizeList(Arc::new(empty.as_nullable()), 2, NonNullable);
+        assert!(!nullable_child.has_one_or_fewer_non_null_values());
     }
 
     #[test]

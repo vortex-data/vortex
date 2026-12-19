@@ -22,7 +22,7 @@ use crate::VTable;
 use crate::arrays::FixedSizeList;
 use crate::arrays::fixed_size_list::FixedSizeListData;
 use crate::dtype::DType;
-use crate::validity::Validity;
+use crate::vtable::deserialize_validity;
 
 impl ArrayPlugin for FixedSizeList {
     fn id(&self) -> ArrayId {
@@ -79,19 +79,7 @@ impl ArrayPlugin for FixedSizeList {
             vortex_bail!("Expected `DType::FixedSizeList`, got {:?}", dtype);
         };
 
-        let validity = {
-            if children.len() > 2 {
-                vortex_bail!("`FixedSizeList::build` method expected 1 or 2 children")
-            }
-
-            if children.len() == 2 {
-                let validity = children.get(1, &Validity::DTYPE, len)?;
-                Validity::Array(validity)
-            } else {
-                debug_assert_eq!(children.len(), 1);
-                Validity::from(dtype.nullability())
-            }
-        };
+        let validity = deserialize_validity(children, 1, dtype.nullability(), len)?;
 
         let num_elements = len.checked_mul(*list_size as usize).ok_or_else(|| {
             vortex_err!(

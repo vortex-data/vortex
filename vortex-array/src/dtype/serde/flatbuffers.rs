@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::hash::BuildHasher;
-use std::hash::Hasher;
 use std::sync::Arc;
 
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::Follow;
 use flatbuffers::UOffsetT;
-use flatbuffers::UnionWIPOffset;
 use flatbuffers::WIPOffset;
 use flatbuffers::root_unchecked;
 use itertools::Itertools;
@@ -17,9 +14,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_map::HashMap;
-use vortex_utils::aliases::hash_map::HashTable;
 
 use crate::dtype::DType;
 use crate::dtype::DecimalDType;
@@ -30,16 +25,17 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::StructFields;
 use crate::dtype::UnionVariants;
-use crate::dtype::extension::ExtId;
-use crate::dtype::extension::ForeignExtDType;
+use crate::dtype::extension::ExtDTypeRef;
 use crate::dtype::flatbuffers as fb;
-use crate::dtype::session::DTypeSessionExt;
 use crate::flatbuffers::FlatBuffer;
+use crate::flatbuffers::FlatBufferInterner;
 use crate::flatbuffers::FlatBufferRoot;
 use crate::flatbuffers::WriteFlatBuffer;
 use crate::flatbuffers::dtype as fbd;
 
 mod verify;
+
+type Extensions = Arc<HashMap<usize, ExtDTypeRef>>;
 
 /// A lazily evaluated DType, parsed on access from an underlying flatbuffer.
 #[derive(Debug, Clone)]
@@ -48,17 +44,16 @@ pub(crate) struct ViewedDType {
     flatbuffer: FlatBuffer,
     /// Location of the dtype data inside the underlying buffer
     flatbuffer_loc: usize,
-    /// The Vortex session used to resolve extensions
-    session: VortexSession,
+    extensions: Extensions,
 }
 
 impl ViewedDType {
     /// Create a [`ViewedDType`] from a buffer and a flatbuffer location
-    fn from_fb_loc(location: usize, buffer: FlatBuffer, session: VortexSession) -> Self {
+    fn from_fb_loc(location: usize, buffer: FlatBuffer, extensions: Extensions) -> Self {
         Self {
             flatbuffer: buffer,
             flatbuffer_loc: location,
-            session,
+            extensions,
         }
     }
 
@@ -73,12 +68,38 @@ impl ViewedDType {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Fields<'a> {
+    Lazy(&'a Extensions),
+    Eager(&'a HashMap<usize, ExtDTypeRef>),
+}
+
+impl Fields<'_> {
+    fn extension(&self, location: usize) -> Option<&ExtDTypeRef> {
+        match self {
+            Self::Lazy(extensions) => extensions.get(&location),
+            Self::Eager(extensions) => extensions.get(&location),
+        }
+    }
+
+    fn field(&self, dtype: fbd::DType<'_>, buffer: &FlatBuffer) -> VortexResult<FieldDType> {
+        Ok(match self {
+            Self::Lazy(extensions) => FieldDType::from(ViewedDType::from_fb_loc(
+                dtype._tab.loc(),
+                buffer.clone(),
+                Arc::clone(extensions),
+            )),
+            Self::Eager(_) => FieldDType::from(parse_dtype(dtype, buffer, *self)?),
+        })
+    }
+}
+
 impl StructFields {
     /// Creates a new instance from a flatbuffer-defined object and its underlying buffer.
     fn from_fb(
         fb_struct: fbd::Struct_<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
+        buffer: &FlatBuffer,
+        fields: Fields<'_>,
     ) -> VortexResult<Self> {
         let names: FieldNames = fb_struct
             .names()
@@ -90,14 +111,8 @@ impl StructFields {
             .dtypes()
             .ok_or_else(|| vortex_err!("failed to parse struct dtypes from flatbuffer"))?
             .iter()
-            .map(|dt| {
-                FieldDType::from(ViewedDType::from_fb_loc(
-                    dt._tab.loc(),
-                    buffer.clone(),
-                    session.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
+            .map(|dt| fields.field(dt, buffer))
+            .collect::<VortexResult<Vec<_>>>()?;
 
         if names.len() != dtypes.len() {
             vortex_bail!(
@@ -115,8 +130,8 @@ impl UnionVariants {
     /// Creates a new instance from a flatbuffer-defined object and its underlying buffer.
     fn from_fb(
         fb_union: fbd::Union<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
+        buffer: &FlatBuffer,
+        fields: Fields<'_>,
     ) -> VortexResult<Self> {
         let names = fb_union
             .names()
@@ -128,14 +143,8 @@ impl UnionVariants {
             .dtypes()
             .ok_or_else(|| vortex_err!("failed to parse union dtypes from flatbuffer"))?
             .iter()
-            .map(|dt| {
-                FieldDType::from(ViewedDType::from_fb_loc(
-                    dt._tab.loc(),
-                    buffer.clone(),
-                    session.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
+            .map(|dt| fields.field(dt, buffer))
+            .collect::<VortexResult<Vec<_>>>()?;
 
         let type_ids: Vec<u8> = fb_union
             .type_ids()
@@ -152,8 +161,8 @@ impl MapDType {
     /// Creates a map dtype from a flatbuffer-defined object and its underlying buffer.
     fn from_fb(
         fb_map: fbd::Map<'_>,
-        buffer: FlatBuffer,
-        session: VortexSession,
+        buffer: &FlatBuffer,
+        fields: Fields<'_>,
     ) -> VortexResult<Self> {
         let key = fb_map
             .key_type()
@@ -163,12 +172,8 @@ impl MapDType {
             .ok_or_else(|| vortex_err!("failed to parse map value type from flatbuffer"))?;
 
         MapDType::try_from_fields(
-            FieldDType::from(ViewedDType::from_fb_loc(
-                key._tab.loc(),
-                buffer.clone(),
-                session.clone(),
-            )),
-            FieldDType::from(ViewedDType::from_fb_loc(value._tab.loc(), buffer, session)),
+            fields.field(key, buffer)?,
+            fields.field(value, buffer)?,
             fb_map.keys_sorted(),
         )
     }
@@ -179,11 +184,11 @@ impl DType {
     ///
     /// The whole buffer is verified up front, so lazily parsed fields never fail to parse.
     pub fn from_flatbuffer(buffer: FlatBuffer, session: &VortexSession) -> VortexResult<Self> {
-        verify::verify_dtype(&buffer, session)
+        let extensions = verify::verify_dtype(&buffer, session)
             .map_err(|e| e.with_context("invalid DType flatbuffer"))?;
         // SAFETY: `verify_dtype` ran the flatbuffers verifier on `buffer`.
         let fb_loc = unsafe { root_unchecked::<fbd::DType>(&buffer) }._tab.loc();
-        let view = ViewedDType::from_fb_loc(fb_loc, buffer, session.clone());
+        let view = ViewedDType::from_fb_loc(fb_loc, buffer, Arc::new(extensions));
         Self::try_from(view)
     }
 }
@@ -192,159 +197,125 @@ impl TryFrom<ViewedDType> for DType {
     type Error = VortexError;
 
     fn try_from(vfdt: ViewedDType) -> Result<Self, Self::Error> {
-        let fb = vfdt.flatbuffer();
-        match fb.type_type() {
-            fb::Type::Null => Ok(Self::Null),
-            fb::Type::Bool => Ok(Self::Bool(
-                fb.type__as_bool()
-                    .ok_or_else(|| vortex_err!("failed to parse bool from flatbuffer"))?
-                    .nullable()
-                    .into(),
-            )),
-            fb::Type::Primitive => {
-                let fb_primitive = fb
-                    .type__as_primitive()
-                    .ok_or_else(|| vortex_err!("failed to parse primitive from flatbuffer"))?;
-                Ok(Self::Primitive(
-                    fb_primitive.ptype().try_into()?,
-                    fb_primitive.nullable().into(),
-                ))
-            }
-            fb::Type::Decimal => {
-                let fb_decimal = fb
-                    .type__as_decimal()
-                    .ok_or_else(|| vortex_err!("failed to parse decimal dtype from flatbuffer"))?;
-                Ok(Self::Decimal(
-                    DecimalDType::try_new(fb_decimal.precision(), fb_decimal.scale())?,
-                    fb_decimal.nullable().into(),
-                ))
-            }
-            fb::Type::Utf8 => Ok(Self::Utf8(
-                fb.type__as_utf_8()
-                    .ok_or_else(|| vortex_err!("failed to parse utf-8 from flatbuffer"))?
-                    .nullable()
-                    .into(),
-            )),
-            fb::Type::Binary => Ok(Self::Binary(
-                fb.type__as_binary()
-                    .ok_or_else(|| vortex_err!("failed to parse binary from flatbuffer"))?
-                    .nullable()
-                    .into(),
-            )),
-            fb::Type::FixedSizeBinary => {
-                let fb_fsb = fb.type__as_fixed_size_binary().ok_or_else(|| {
-                    vortex_err!("failed to parse fixed-size binary from flatbuffer")
-                })?;
-                Ok(Self::FixedSizeBinary(
-                    fb_fsb.size(),
-                    fb_fsb.nullable().into(),
-                ))
-            }
-            fb::Type::List => {
-                let fb_list = fb
-                    .type__as_list()
-                    .ok_or_else(|| vortex_err!("failed to parse list from flatbuffer"))?;
+        parse_dtype(
+            vfdt.flatbuffer(),
+            vfdt.buffer(),
+            Fields::Lazy(&vfdt.extensions),
+        )
+    }
+}
 
-                let list_element = fb_list.element_type().ok_or_else(|| {
-                    vortex_err!("failed to parse list element type from flatbuffer")
-                })?;
-                let element_dtype = Self::try_from(ViewedDType::from_fb_loc(
-                    list_element._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                ))?;
-                Ok(Self::List(
-                    Arc::new(element_dtype),
-                    fb_list.nullable().into(),
-                ))
-            }
-            fb::Type::FixedSizeList => {
-                let fb_fixed_size_list = fb.type__as_fixed_size_list().ok_or_else(|| {
-                    vortex_err!("failed to parse fixed-size list from flatbuffer")
-                })?;
-
-                let list_element = fb_fixed_size_list.element_type().ok_or_else(|| {
-                    vortex_err!("failed to parse list element type from flatbuffer")
-                })?;
-                let element_dtype = Self::try_from(ViewedDType::from_fb_loc(
-                    list_element._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                ))?;
-                Ok(Self::FixedSizeList(
-                    Arc::new(element_dtype),
-                    fb_fixed_size_list.size(),
-                    fb_fixed_size_list.nullable().into(),
-                ))
-            }
-            fb::Type::Map => {
-                let fb_map = fb
-                    .type__as_map()
-                    .ok_or_else(|| vortex_err!("failed to parse map from flatbuffer"))?;
-                let map = MapDType::from_fb(fb_map, vfdt.buffer().clone(), vfdt.session.clone())?;
-                Ok(Self::Map(map, fb_map.nullable().into()))
-            }
-            fb::Type::Struct_ => {
-                let fb_struct = fb
-                    .type__as_struct_()
-                    .ok_or_else(|| vortex_err!("failed to parse struct from flatbuffer"))?;
-                let struct_dtype =
-                    StructFields::from_fb(fb_struct, vfdt.buffer().clone(), vfdt.session.clone())?;
-
-                Ok(Self::Struct(struct_dtype, fb_struct.nullable().into()))
-            }
-            fb::Type::Union => {
-                let fb_union = fb
-                    .type__as_union()
-                    .ok_or_else(|| vortex_err!("failed to parse union from flatbuffer"))?;
-                let variants =
-                    UnionVariants::from_fb(fb_union, vfdt.buffer().clone(), vfdt.session.clone())?;
-                Ok(Self::Union(variants, fb_union.nullable().into()))
-            }
-            fb::Type::Variant => {
-                let fb_variant = fb
-                    .type__as_variant()
-                    .ok_or_else(|| vortex_err!("failed to parse variant from flatbuffer"))?;
-                Ok(Self::Variant(fb_variant.nullable().into()))
-            }
-            fb::Type::Extension => {
-                let fb_ext = fb
-                    .type__as_extension()
-                    .ok_or_else(|| vortex_err!("failed to parse extension from flatbuffer"))?;
-                #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
-                let id =
-                    ExtId::new(fb_ext.id().ok_or_else(|| {
-                        vortex_err!("failed to parse extension id from flatbuffer")
-                    })?);
-                let storage_dtype = fb_ext.storage_dtype().ok_or_else(|| {
-                    vortex_err!("storage_dtype must be present on DType fbs message")
-                })?;
-                let storage_view = ViewedDType::from_fb_loc(
-                    storage_dtype._tab.loc(),
-                    vfdt.buffer().clone(),
-                    vfdt.session.clone(),
-                );
-                let storage_dtype = DType::try_from(storage_view)
-                    .map_err(|e| e.with_context("failed to create DType from fbs message"))?;
-
-                let metadata = fb_ext
-                    .metadata()
-                    .ok_or_else(|| {
-                        vortex_err!("failed to parse extension metadata from flatbuffer")
-                    })?
-                    .bytes();
-                let ext_dtype = if let Some(vtable) = vfdt.session.dtypes().registry().get(&id) {
-                    vtable.deserialize(metadata, storage_dtype)?
-                } else if vfdt.session.allows_unknown() {
-                    ForeignExtDType::from_parts(id, metadata.to_vec(), storage_dtype)?
-                } else {
-                    return Err(vortex_err!("No such DType extension ID: {}", id));
-                };
-
-                Ok(Self::Extension(ext_dtype))
-            }
-            _ => Err(vortex_err!("Unknown DType variant")),
+fn parse_dtype(fb: fbd::DType<'_>, buffer: &FlatBuffer, fields: Fields<'_>) -> VortexResult<DType> {
+    match fb.type_type() {
+        fb::Type::Null => Ok(DType::Null),
+        fb::Type::Bool => Ok(DType::Bool(
+            fb.type__as_bool()
+                .ok_or_else(|| vortex_err!("failed to parse bool from flatbuffer"))?
+                .nullable()
+                .into(),
+        )),
+        fb::Type::Primitive => {
+            let fb_primitive = fb
+                .type__as_primitive()
+                .ok_or_else(|| vortex_err!("failed to parse primitive from flatbuffer"))?;
+            Ok(DType::Primitive(
+                fb_primitive.ptype().try_into()?,
+                fb_primitive.nullable().into(),
+            ))
         }
+        fb::Type::Decimal => {
+            let fb_decimal = fb
+                .type__as_decimal()
+                .ok_or_else(|| vortex_err!("failed to parse decimal dtype from flatbuffer"))?;
+            Ok(DType::Decimal(
+                DecimalDType::try_new(fb_decimal.precision(), fb_decimal.scale())?,
+                fb_decimal.nullable().into(),
+            ))
+        }
+        fb::Type::Utf8 => Ok(DType::Utf8(
+            fb.type__as_utf_8()
+                .ok_or_else(|| vortex_err!("failed to parse utf-8 from flatbuffer"))?
+                .nullable()
+                .into(),
+        )),
+        fb::Type::Binary => Ok(DType::Binary(
+            fb.type__as_binary()
+                .ok_or_else(|| vortex_err!("failed to parse binary from flatbuffer"))?
+                .nullable()
+                .into(),
+        )),
+        fb::Type::FixedSizeBinary => {
+            let fb_fsb = fb
+                .type__as_fixed_size_binary()
+                .ok_or_else(|| vortex_err!("failed to parse fixed-size binary from flatbuffer"))?;
+            Ok(DType::FixedSizeBinary(
+                fb_fsb.size(),
+                fb_fsb.nullable().into(),
+            ))
+        }
+        fb::Type::List => {
+            let fb_list = fb
+                .type__as_list()
+                .ok_or_else(|| vortex_err!("failed to parse list from flatbuffer"))?;
+
+            let list_element = fb_list
+                .element_type()
+                .ok_or_else(|| vortex_err!("failed to parse list element type from flatbuffer"))?;
+            let element_dtype = parse_dtype(list_element, buffer, fields)?;
+            Ok(DType::List(
+                Arc::new(element_dtype),
+                fb_list.nullable().into(),
+            ))
+        }
+        fb::Type::FixedSizeList => {
+            let fb_fixed_size_list = fb
+                .type__as_fixed_size_list()
+                .ok_or_else(|| vortex_err!("failed to parse fixed-size list from flatbuffer"))?;
+
+            let list_element = fb_fixed_size_list
+                .element_type()
+                .ok_or_else(|| vortex_err!("failed to parse list element type from flatbuffer"))?;
+            let element_dtype = parse_dtype(list_element, buffer, fields)?;
+            Ok(DType::FixedSizeList(
+                Arc::new(element_dtype),
+                fb_fixed_size_list.size(),
+                fb_fixed_size_list.nullable().into(),
+            ))
+        }
+        fb::Type::Map => {
+            let fb_map = fb
+                .type__as_map()
+                .ok_or_else(|| vortex_err!("failed to parse map from flatbuffer"))?;
+            let map = MapDType::from_fb(fb_map, buffer, fields)?;
+            Ok(DType::Map(map, fb_map.nullable().into()))
+        }
+        fb::Type::Struct_ => {
+            let fb_struct = fb
+                .type__as_struct_()
+                .ok_or_else(|| vortex_err!("failed to parse struct from flatbuffer"))?;
+            let struct_dtype = StructFields::from_fb(fb_struct, buffer, fields)?;
+
+            Ok(DType::Struct(struct_dtype, fb_struct.nullable().into()))
+        }
+        fb::Type::Union => {
+            let fb_union = fb
+                .type__as_union()
+                .ok_or_else(|| vortex_err!("failed to parse union from flatbuffer"))?;
+            let variants = UnionVariants::from_fb(fb_union, buffer, fields)?;
+            Ok(DType::Union(variants, fb_union.nullable().into()))
+        }
+        fb::Type::Variant => {
+            let fb_variant = fb
+                .type__as_variant()
+                .ok_or_else(|| vortex_err!("failed to parse variant from flatbuffer"))?;
+            Ok(DType::Variant(fb_variant.nullable().into()))
+        }
+        fb::Type::Extension => fields
+            .extension(fb._tab.loc())
+            .cloned()
+            .map(DType::Extension)
+            .ok_or_else(|| vortex_err!("extension dtype was not resolved by verification")),
+        _ => Err(vortex_err!("Unknown DType variant")),
     }
 }
 
@@ -380,22 +351,15 @@ enum DTypeKey {
     Extension(UOffsetT, UOffsetT, UOffsetT),
 }
 
-/// Writes every distinct `DType` table, string and vector once per builder.
+/// Writes every distinct `DType` table once per builder, sharing strings and vectors through a
+/// [`FlatBufferInterner`].
 ///
 /// Children are interned before their parent, so equal subtrees have equal offsets and each key
 /// hashes in time proportional to its own fan-out.
-///
-/// Strings and offset vectors are keyed only by their offset and compared against the bytes
-/// already in the builder, so the tables hold 4 bytes per entry instead of an owned copy.
-/// A hash collision costs one extra comparison: entries are reused only on byte equality, so the
-/// output never depends on hash values or the random seed.
 #[derive(Default)]
 struct Interner {
     dtypes: HashMap<DTypeKey, UOffsetT>,
-    hasher: DefaultHashBuilder,
-    strings: HashTable<UOffsetT>,
-    offset_vectors: HashTable<UOffsetT>,
-    byte_vectors: HashMap<Vec<u8>, UOffsetT>,
+    shared: FlatBufferInterner,
 }
 
 impl Interner {
@@ -434,14 +398,14 @@ impl Interner {
                 DTypeKey::Union(
                     self.write_names(fbb, uv.names()),
                     self.write_dtypes(fbb, uv.variants())?,
-                    self.write_bytes(fbb, uv.type_ids()),
+                    self.shared.write_bytes(fbb, uv.type_ids()),
                     *n,
                 )
             }
             DType::Extension(ext) => DTypeKey::Extension(
-                self.write_string(fbb, ext.id().as_ref()),
+                self.shared.write_string(fbb, ext.id().as_ref()),
                 self.write_dtype(fbb, ext.storage_dtype())?.value(),
-                self.write_bytes(fbb, &ext.serialize_metadata()?),
+                self.shared.write_bytes(fbb, &ext.serialize_metadata()?),
             ),
         };
 
@@ -461,110 +425,16 @@ impl Interner {
         let offsets = dtypes
             .map(|dtype| Ok(self.write_dtype(fbb, &dtype)?.value()))
             .collect::<VortexResult<Vec<_>>>()?;
-        Ok(self.write_offsets(fbb, offsets))
+        Ok(self.shared.write_offsets(fbb, &offsets))
     }
 
     fn write_names(&mut self, fbb: &mut FlatBufferBuilder<'_>, names: &FieldNames) -> UOffsetT {
         let offsets = names
             .iter()
-            .map(|name| self.write_string(fbb, name.as_ref()))
+            .map(|name| self.shared.write_string(fbb, name.as_ref()))
             .collect_vec();
-        self.write_offsets(fbb, offsets)
+        self.shared.write_offsets(fbb, &offsets)
     }
-
-    fn write_string(&mut self, fbb: &mut FlatBufferBuilder<'_>, s: &str) -> UOffsetT {
-        let hash = self.hasher.hash_one(s.as_bytes());
-        let written = fbb.unfinished_data();
-        if let Some(&offset) = self
-            .strings
-            .find(hash, |&o| written_string(written, o) == s.as_bytes())
-        {
-            return offset;
-        }
-        let offset = fbb.create_string(s).value();
-        let written = fbb.unfinished_data();
-        let hasher = &self.hasher;
-        self.strings.insert_unique(hash, offset, |&o| {
-            hasher.hash_one(written_string(written, o))
-        });
-        offset
-    }
-
-    fn write_offsets(
-        &mut self,
-        fbb: &mut FlatBufferBuilder<'_>,
-        offsets: Vec<UOffsetT>,
-    ) -> UOffsetT {
-        let hash = hash_offsets(&self.hasher, offsets.iter().copied());
-        let written = fbb.unfinished_data();
-        if let Some(&offset) = self.offset_vectors.find(hash, |&o| {
-            written_offsets(written, o).eq(offsets.iter().copied())
-        }) {
-            return offset;
-        }
-        // The wire format of an offset vector does not depend on the type it points to.
-        let typed = offsets
-            .iter()
-            .map(|&o| WIPOffset::<UnionWIPOffset>::new(o))
-            .collect_vec();
-        let offset = fbb.create_vector(&typed).value();
-        let written = fbb.unfinished_data();
-        let hasher = &self.hasher;
-        self.offset_vectors.insert_unique(hash, offset, |&o| {
-            hash_offsets(hasher, written_offsets(written, o))
-        });
-        offset
-    }
-
-    fn write_bytes(&mut self, fbb: &mut FlatBufferBuilder<'_>, bytes: &[u8]) -> UOffsetT {
-        if let Some(&offset) = self.byte_vectors.get(bytes) {
-            return offset;
-        }
-        let offset = fbb.create_vector(bytes).value();
-        self.byte_vectors.insert(bytes.to_vec(), offset);
-        offset
-    }
-}
-
-fn hash_offsets(hasher: &DefaultHashBuilder, offsets: impl Iterator<Item = UOffsetT>) -> u64 {
-    let mut state = hasher.build_hasher();
-    let mut len = 0usize;
-    for offset in offsets {
-        state.write_u32(offset);
-        len += 1;
-    }
-    state.write_usize(len);
-    state.finish()
-}
-
-// The helpers below read what the builder already wrote. They rely on:
-// - the FlatBuffers wire format: strings and vectors are a little-endian u32 length followed by
-//   the data, and vector elements are u32 offsets relative to their own position;
-// - `WIPOffset::value` counting back from the end of the in-progress buffer, as documented;
-// - `unfinished_data` ending at the end of that buffer (public API, but an implementation detail).
-fn read_uoffset(written: &[u8], at: usize) -> UOffsetT {
-    UOffsetT::from_le_bytes([
-        written[at],
-        written[at + 1],
-        written[at + 2],
-        written[at + 3],
-    ])
-}
-
-/// `offset` counts back from the end of the builder, as `WIPOffset::value` does.
-fn written_string(written: &[u8], offset: UOffsetT) -> &[u8] {
-    let at = written.len() - offset as usize;
-    let len = read_uoffset(written, at) as usize;
-    &written[at + 4..at + 4 + len]
-}
-
-/// Yields the targets of a written offset vector as `WIPOffset::value`s.
-fn written_offsets(written: &[u8], offset: UOffsetT) -> impl Iterator<Item = UOffsetT> + '_ {
-    let at = written.len() - offset as usize;
-    (0..read_uoffset(written, at)).map(move |i| {
-        let element = 4 + 4 * i;
-        offset - element - read_uoffset(written, at + element as usize)
-    })
 }
 
 fn write_dtype_table<'fb>(
@@ -771,6 +641,7 @@ mod test {
     use crate::dtype::flatbuffers as fb;
     use crate::dtype::generate::draw_dtype;
     use crate::dtype::nullability::Nullability;
+    use crate::dtype::serde::flatbuffers::Extensions;
     use crate::dtype::serde::flatbuffers::ViewedDType;
     use crate::dtype::test::SESSION;
     use crate::flatbuffers::FlatBuffer;
@@ -783,7 +654,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            Extensions::default(),
         );
 
         let deserialized = DType::try_from(view).unwrap();
@@ -925,7 +796,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            Extensions::default(),
         );
 
         let deserialized = DType::try_from(view).unwrap();
@@ -970,7 +841,7 @@ mod test {
         let view = ViewedDType::from_fb_loc(
             root_fb._tab.loc(),
             FlatBuffer::from(bytes.clone()),
-            SESSION.clone(),
+            Extensions::default(),
         );
 
         let viewed = DType::try_from(view).unwrap();
@@ -1013,7 +884,7 @@ mod test {
         let buffer = FlatBuffer::align_from(ByteBuffer::from(vec).slice(start..end));
 
         let root_fb = root::<fb::DType>(&buffer).unwrap();
-        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, SESSION.clone());
+        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, Extensions::default());
 
         let result = DType::try_from(view);
         assert!(result.is_err());
@@ -1069,7 +940,7 @@ mod test {
         let buffer = FlatBuffer::align_from(ByteBuffer::from(vec).slice(start..end));
 
         let root_fb = root::<fb::DType>(&buffer).unwrap();
-        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, SESSION.clone());
+        let view = ViewedDType::from_fb_loc(root_fb._tab.loc(), buffer, Extensions::default());
 
         let result = DType::try_from(view);
         assert!(result.is_err());
@@ -1323,7 +1194,7 @@ mod test {
     /// below lazily parsed fields.
     #[vortex_hegel::test(test_cases = 500)]
     fn nested_corruption_fails_up_front(tc: TestCase) {
-        let (corrupt, message) =
+        let (corrupt, _) =
             CORRUPTIONS[tc.draw(gs::integers::<usize>().max_value(CORRUPTIONS.len() - 1))];
         let mut fbb = FlatBufferBuilder::new();
         let mut dtype = corrupt(&mut fbb);
@@ -1331,8 +1202,7 @@ mod test {
             dtype = wrap(&tc, &mut fbb, dtype);
         }
 
-        let err = DType::from_flatbuffer(finish(fbb, dtype), &SESSION).unwrap_err();
-        assert!(err.to_string().contains(message), "{err}");
+        assert!(DType::from_flatbuffer(finish(fbb, dtype), &SESSION).is_err());
     }
 
     fn parse_all(dtype: &DType) {

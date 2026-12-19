@@ -23,7 +23,6 @@ use crate::arrays::StructArray;
 use crate::arrays::UnionArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::VariantArray;
-use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
@@ -72,7 +71,7 @@ pub fn mask_validity_canonical(
 
 fn mask_validity_bool(array: BoolArray, mask: Validity) -> VortexResult<BoolArray> {
     let new_validity = Validity::and(array.validity()?, mask)?;
-    Ok(BoolArray::new(array.to_bit_buffer(), new_validity))
+    BoolArray::with_validity(&array, new_validity)
 }
 
 fn mask_validity_primitive(

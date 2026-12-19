@@ -11,6 +11,7 @@ use jiff::tz::AmbiguousOffset;
 use jiff::tz::TimeZone;
 use prost::Message;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
@@ -178,6 +179,10 @@ impl ScalarFnVTable for ReplaceTimeZone {
             )
         };
 
+        // Policies are validated per row, so the constant path must not raise without rows.
+        if args.row_count() == 0 {
+            return Ok(Canonical::empty(&dtype).into_array());
+        }
         if let (Some(value), Some(policy)) = (input.as_constant(), ambiguous.as_constant()) {
             let scalar = replace_scalar(options, value, policy)?;
             return Ok(ConstantArray::new(scalar, args.row_count()).into_array());
@@ -331,6 +336,7 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
     use rstest::rstest;
+    use vortex_aggregates::null_count::null_count;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -669,6 +675,40 @@ mod tests {
             .into_array(),
         );
         let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_arguments_over_no_rows_do_not_evaluate_policy() -> VortexResult<()> {
+        let value = Scalar::extension_ref(
+            Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased(),
+            Scalar::primitive(0i64, Nullability::NonNullable),
+        );
+        let expr = replace_time_zone(
+            lit(value),
+            lit("invalid"),
+            ReplaceTimeZoneOptions {
+                time_zone: Some("America/New_York".into()),
+                null_on_non_existent: false,
+            },
+        );
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = PrimitiveArray::from_iter(Vec::<i64>::new())
+            .into_array()
+            .apply(&expr)?;
+
+        // With no rows, no row can carry the invalid policy, matching the per-row path.
+        assert_eq!(null_count(&result, &mut ctx)?, 0);
+        let expected = ExtensionArray::new(
+            Timestamp::new_with_tz(
+                TimeUnit::Milliseconds,
+                Some("America/New_York".into()),
+                Nullability::Nullable,
+            )
+            .erased(),
+            PrimitiveArray::from_option_iter(Vec::<Option<i64>>::new()).into_array(),
+        );
         assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }

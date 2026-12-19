@@ -578,6 +578,7 @@ impl VarBinViewData {
         // Expect this to be the common case: strings > 12 bytes.
         if !view.is_inlined() {
             let view_ref = view.as_view();
+            // Values can start at any byte offset, regardless of the backing buffer's alignment.
             self.buffer(view_ref.buffer_index as usize)
                 .slice(view_ref.as_range())
         } else {

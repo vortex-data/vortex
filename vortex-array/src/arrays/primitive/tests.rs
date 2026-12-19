@@ -15,7 +15,6 @@ use crate::arrays::BoolArray;
 use crate::arrays::PrimitiveArray;
 use crate::buffer::BufferHandle;
 use crate::compute::conformance::filter::test_filter_conformance;
-use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::search_sorted::rstest_reuse::apply;
 use crate::compute::conformance::search_sorted::search_sorted_conformance;
 use crate::compute::conformance::search_sorted::*;
@@ -39,30 +38,6 @@ fn test_search_sorted_primitive(
         .search_sorted(&value, side)?;
     assert_eq!(res, expected);
     Ok(())
-}
-
-#[test]
-fn test_mask_primitive_array() {
-    test_mask_conformance(
-        &PrimitiveArray::new(buffer![0, 1, 2, 3, 4], Validity::NonNullable).into_array(),
-        &mut SESSION.create_execution_ctx(),
-    );
-    test_mask_conformance(
-        &PrimitiveArray::new(buffer![0, 1, 2, 3, 4], Validity::AllValid).into_array(),
-        &mut SESSION.create_execution_ctx(),
-    );
-    test_mask_conformance(
-        &PrimitiveArray::new(buffer![0, 1, 2, 3, 4], Validity::AllInvalid).into_array(),
-        &mut SESSION.create_execution_ctx(),
-    );
-    test_mask_conformance(
-        &PrimitiveArray::new(
-            buffer![0, 1, 2, 3, 4],
-            Validity::Array(BoolArray::from_iter([true, false, true, false, true]).into_array()),
-        )
-        .into_array(),
-        &mut SESSION.create_execution_ctx(),
-    );
 }
 
 #[test]

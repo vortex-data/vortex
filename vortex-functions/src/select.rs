@@ -200,6 +200,31 @@ impl ScalarFnVTable for Select {
         result.into_array().execute(ctx)
     }
 
+    fn reduce<T: ReduceNode>(
+        &self,
+        selection: &FieldSelection,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let child = node.child(0);
+        let dtype = child.node_dtype()?;
+        let names = dtype.as_struct_fields().names();
+        if !selection.normalize_to_included_fields(names)?.is_empty() {
+            return Ok(None);
+        }
+
+        let nullability = dtype.nullability();
+        let names = FieldNames::empty();
+        let options = PackOptions { names, nullability };
+        let empty = node.new_node(Pack.bind(options), &[])?;
+        if !nullability.is_nullable() {
+            return Ok(Some(empty));
+        }
+
+        let validity = is_not_null_node(&child)?;
+        let mask = Mask.bind(EmptyOptions);
+        Ok(Some(node.new_node(mask, &[empty, validity])?))
+    }
+
     fn simplify<T: ReduceNode>(
         &self,
         selection: &FieldSelection,
@@ -217,25 +242,9 @@ impl ScalarFnVTable for Select {
         })?;
 
         let included_fields = selection.normalize_to_included_fields(struct_fields.names())?;
-
-        // An empty selection still needs the input's row validity. Express it separately from the
-        // empty pack so a layout reader can read just the validity.
         if included_fields.is_empty() {
-            let empty_struct = node.new_node(
-                Pack.bind(PackOptions {
-                    names: FieldNames::empty(),
-                    nullability: struct_nullability,
-                }),
-                &[],
-            )?;
-            if !struct_nullability.is_nullable() {
-                return Ok(Some(empty_struct));
-            }
-
-            let validity = is_not_null_node(&child_struct)?;
-            return Ok(Some(
-                node.new_node(Mask.bind(EmptyOptions), &[empty_struct, validity])?,
-            ));
+            // reduce handles this case
+            return Ok(None);
         }
 
         // Selecting below the mask keeps the same fields and row validity. The reader can then
