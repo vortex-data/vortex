@@ -73,7 +73,6 @@ jobs:
           message: |
             Fuzzer fix started. This comment will update when it finishes.
             [Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-            Started ${{ steps.fetch_issue.outputs.started_at }}
             <!-- fuzzer-fix-state: started -->
 
       - name: Extract crash details
@@ -150,7 +149,7 @@ jobs:
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-issues: write
+          permission-issues: read
 
       - name: Render the prompt
         id: prompt
@@ -186,7 +185,7 @@ jobs:
             --effort high
             --max-turns 150
             --add-dir ${{ runner.temp }}/fuzz-fix
-            --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(gh issue comment:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
+            --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
 
       - name: Record the Claude session
         id: session
@@ -203,16 +202,6 @@ jobs:
           path: ${{ steps.session.outputs.execution_file }}
           retention-days: 90
           overwrite: true
-
-      - name: Check that Claude commented on the issue
-        if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-          BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
-          SINCE: ${{ steps.fetch_issue.outputs.started_at }}
-        run: "$RUNNER_TEMP/fuzz-fix-ci/check-comment.sh"
 
       - name: Stage fix
         id: stage
@@ -282,6 +271,7 @@ jobs:
         if: ${{ always() && steps.status_started.outcome == 'success' }}
         env:
           JOB_STATUS: ${{ job.status }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
           OPEN_PR_URL: ${{ steps.open_pr.outputs.url }}
           EXTRACT_OUTCOME: ${{ steps.extract.outcome }}
           MISSING_IN_ARTIFACT: ${{ steps.download.outputs.missing_in_artifact }}
@@ -295,7 +285,6 @@ jobs:
           VERDICT: ${{ steps.review.outputs.verdict }}
           UNAPPROVED_URL: ${{ steps.upload_unapproved.outputs.artifact-url }}
           PR_URL: ${{ steps.pr.outputs.url }}
-          STARTED_AT: ${{ steps.fetch_issue.outputs.started_at }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/final-status.sh"
 

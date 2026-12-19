@@ -474,6 +474,9 @@ mod tests {
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::validity::Validity;
     use vortex::error::VortexResult;
+    use vortex::expr::col;
+    use vortex::expr::gt_eq;
+    use vortex::expr::lit;
     use vortex::scan::selection::Selection;
     use vortex::session::SessionExt;
     use vortex::session::SessionVar;
@@ -491,11 +494,16 @@ mod tests {
     use crate::dtype::vx_dtype;
     use crate::dtype::vx_dtype_free;
     use crate::expression::vx_binary_operator;
+    use crate::expression::vx_expression;
     use crate::expression::vx_expression_binary;
     use crate::expression::vx_expression_free;
     use crate::expression::vx_expression_get_item;
     use crate::expression::vx_expression_literal;
+    use crate::expression::vx_expression_merge;
+    use crate::expression::vx_expression_pack;
     use crate::expression::vx_expression_root;
+    use crate::expression::vx_expression_row_idx;
+    use crate::expression::vx_expression_select;
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_u64;
     use crate::scan::vx_data_source_scan;
@@ -791,6 +799,61 @@ mod tests {
             vx_expression_free(projection);
             vx_expression_free(root);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_row_indices_with_selection_and_filter() -> VortexResult<()> {
+        let heights = PrimitiveArray::from_option_iter([Some(20_000u64), Some(30_000)]);
+        let positions = PrimitiveArray::from_iter([100u64, 150]);
+        let expected = StructArray::from_fields(&[
+            ("height", heights.into_array()),
+            ("position", positions.into_array()),
+        ])?;
+
+        // SAFETY: The names and child handles live through each constructor call.
+        let projection = unsafe {
+            let root = vx_expression_root();
+            let height = vx_view::from_str("height");
+            let selected = vx_expression_select(&raw const height, 1, root);
+            vx_expression_free(root);
+
+            let name = vx_view::from_str("position");
+            let row = vx_expression_row_idx().cast_const();
+            let packed = vx_expression_pack(&raw const name, &raw const row, 1, false);
+            vx_expression_free(row);
+
+            let children = [selected.cast_const(), packed.cast_const()];
+            let projection = vx_expression_merge(children.as_ptr(), children.len());
+            vx_expression_free(selected);
+            vx_expression_free(packed);
+            assert!(!projection.is_null());
+            projection
+        };
+        let filter = vx_expression::new(gt_eq(col("age"), lit(100u64)));
+        let indices = [5u64, 100, 150];
+        let opts = vx_scan_options {
+            projection,
+            filter,
+            selection: vx_scan_selection {
+                include: vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE,
+                idx: indices.as_ptr(),
+                idx_len: indices.len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (array, _) = scan(&raw const opts);
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(vx_array::as_ref(array), expected, &mut ctx);
+        // SAFETY: We own the returned array and both expressions, and the scan has finished.
+        unsafe {
+            vx_array_free(array);
+            vx_expression_free(filter);
+            vx_expression_free(projection);
+        }
+        Ok(())
     }
 
     #[test]

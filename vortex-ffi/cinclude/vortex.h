@@ -1126,6 +1126,13 @@ void vx_expression_free(const vx_expression *ptr);
 vx_expression *vx_expression_root(void);
 
 /**
+ * Return the original zero-based UInt64 row index within each partition, before row_range,
+ * selection, and filtering.
+ * This expression requires a scan and cannot be evaluated by vx_array_apply.
+ */
+vx_expression *vx_expression_row_idx(void);
+
+/**
  * Increase reference count on vx_expression
  */
 vx_expression *vx_expression_clone(const vx_expression *ptr);
@@ -1181,6 +1188,36 @@ vx_expression *vx_expression_literal(const vx_scalar *scalar, vx_error **err);
  * vx_expression_free(root);
  */
 vx_expression *vx_expression_select(const vx_view *names, size_t len, const vx_expression *child);
+
+/**
+ * Pack len expressions into a struct with the corresponding UTF-8 field names.
+ * is_nullable applies to the struct itself. Field nullability comes from each expression.
+ * Both arrays may be NULL for len == 0. Returns NULL for invalid names or missing inputs.
+ */
+vx_expression *vx_expression_pack(const vx_view *names,
+                                  const vx_expression *const *expressions,
+                                  size_t len,
+                                  bool is_nullable);
+
+/**
+ * Merge the fields of len struct expressions in input order.
+ * Binding requires non-nullable structs with distinct field names across all inputs.
+ * expressions may be NULL for len == 0. Returns NULL for missing inputs.
+ *
+ * To append a named row index to a scan projection:
+ *
+ * const vx_expression* root = vx_expression_root();
+ * const vx_expression* row = vx_expression_row_idx();
+ * vx_view name = vx_view_from_cstr("position");
+ * const vx_expression* positions = vx_expression_pack(&name, &row, 1, false);
+ * const vx_expression* parts[] = {root, positions};
+ * vx_expression* projection = vx_expression_merge(parts, 2);
+ * vx_expression_free(positions);
+ * vx_expression_free(row);
+ * vx_expression_free(root);
+ * // Use projection in vx_scan_options, then call vx_expression_free(projection).
+ */
+vx_expression *vx_expression_merge(const vx_expression *const *expressions, size_t len);
 
 /**
  * Create an AND expression for multiple child expressions.
@@ -1245,6 +1282,19 @@ vx_expression *vx_expression_is_null(const vx_expression *child);
  * "item" is copied. Returns NULL if "item" is not valid UTF-8.
  */
 vx_expression *vx_expression_get_item(vx_view item, const vx_expression *child);
+
+/**
+ * Create a "child" LIKE "pattern" expression akin to SQL LIKE.
+ * "negated" gives NOT LIKE.
+ * "case_insensitive" gives ILIKE.
+ *
+ * Returns a boolean array indicating which child matches pattern.
+ * Returns NULL if "child" or "pattern" are NULL.
+ */
+vx_expression *vx_expression_like(const vx_expression *child,
+                                  const vx_expression *pattern,
+                                  bool negated,
+                                  bool case_insensitive);
 
 /**
  * Create an expression that checks if a value is contained in a list.

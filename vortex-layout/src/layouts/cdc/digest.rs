@@ -387,3 +387,43 @@ impl Hasher for DigestHasher {
         self.digest
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_buffer::buffer;
+
+    use super::*;
+    use crate::test::SESSION;
+
+    #[test]
+    fn digest_depends_on_logical_values_across_encodings_and_batches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let constant = ConstantArray::new(42i64, 5).into_array();
+        let plain = PrimitiveArray::from_iter([0i64, 42, 42, 42, 42, 42, 0]).into_array();
+        let expected = row_digests(&constant.execute::<Canonical>(&mut ctx)?, &mut ctx)?;
+        let mut actual = Vec::new();
+        for range in [1..3, 3..6] {
+            let part = plain.slice(range)?.execute::<Canonical>(&mut ctx)?;
+            actual.extend(row_digests(&part, &mut ctx)?);
+        }
+        assert_eq!(actual, expected);
+        assert!(actual.iter().all(|row| row.width == 8));
+        Ok(())
+    }
+
+    #[test]
+    fn null_padding_does_not_affect_digest_or_width() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut digest = |padding: i64| {
+            let array =
+                PrimitiveArray::new(buffer![42i64, padding], Validity::from_iter([true, false]));
+            row_digests(&Canonical::Primitive(array), &mut ctx)
+        };
+        let rows = digest(0)?;
+        assert_eq!(rows, digest(i64::MAX)?);
+        assert_eq!([rows[0].width, rows[1].width], [9, 1]);
+        Ok(())
+    }
+}
