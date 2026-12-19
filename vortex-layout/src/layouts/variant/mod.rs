@@ -14,6 +14,7 @@
 //! lead to unreadable files in the future.
 
 mod reader;
+mod sample;
 #[cfg(test)]
 mod tests;
 pub mod writer;
@@ -62,6 +63,8 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::VTable;
+use crate::layout_children;
+use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::columnar::ColumnarReader;
 use crate::layouts::columnar::Columns;
 use crate::layouts::columnar::validate_child_rows;
@@ -262,33 +265,56 @@ impl VTable for Variant {
 }
 
 impl VariantLayout {
-    /// Reuse the two child layouts produced by the ordinary struct writer.
-    fn from_storage(
+    /// Combine the core and shredded columns of consecutive storage writers in row order.
+    fn from_storage<'a>(
         dtype: DType,
         shredded: DType,
         shredded_dtype_segment: SegmentId,
-        storage: &LayoutRef,
+        storage: impl ExactSizeIterator<Item = &'a LayoutRef>,
         complete: bool,
     ) -> VortexResult<Self> {
-        let data = VariantData::try_new(&dtype, shredded, complete)?;
-        let storage = storage
-            .as_opt::<Struct>()
-            .ok_or_else(|| vortex_err!("Variant storage writer must produce a struct layout"))?;
+        let data = VariantData::try_new(&dtype, shredded.clone(), complete)?;
         let expected_storage = data
             .storage_dtype
             .get()
             .vortex_expect("VariantData::try_new initializes storage_dtype");
-        vortex_ensure_eq!(
-            storage.dtype(),
-            expected_storage,
-            "Variant storage columns have unexpected names or dtypes"
-        );
+        let mut parts = storage.map(|layout| {
+            let part = layout.as_opt::<Struct>().ok_or_else(|| {
+                vortex_err!("Variant storage writer must produce a struct layout")
+            })?;
+            vortex_ensure_eq!(
+                part.dtype(),
+                expected_storage,
+                "Variant storage columns have unexpected names or dtypes"
+            );
+            Ok(part)
+        });
+        let first = parts
+            .next()
+            .ok_or_else(|| vortex_err!("Variant layout needs at least one storage layout"))??;
+        let mut rows = first.row_count();
+        let children = if parts.len() == 0 {
+            Arc::clone(first.children())
+        } else {
+            let mut cores = vec![first.children().child(0, &dtype)?];
+            let mut typed = vec![first.children().child(1, &shredded)?];
+            for part in parts {
+                let part = part?;
+                rows += part.row_count();
+                cores.push(part.children().child(0, &dtype)?);
+                typed.push(part.children().child(1, &shredded)?);
+            }
+            layout_children(vec![
+                ChunkedLayout::from_chunks(dtype.clone(), cores),
+                ChunkedLayout::from_chunks(shredded, typed),
+            ])
+        };
         Ok(LayoutParts::new(
             Variant,
             dtype,
-            storage.row_count(),
+            rows,
             vec![shredded_dtype_segment],
-            Arc::clone(storage.children()),
+            children,
             data,
         )
         .into_typed())
@@ -410,6 +436,7 @@ pub(crate) fn contains_variant(dtype: &DType) -> bool {
         DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
         DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_variant(element),
         DType::Map(map, _) => contains_variant(&map.entries_dtype()),
+        DType::Union(variants, _) => variants.variants().any(|child| contains_variant(&child)),
         DType::Extension(ext) => contains_variant(ext.storage_dtype()),
         _ => false,
     }

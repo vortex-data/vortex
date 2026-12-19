@@ -14,10 +14,9 @@ use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::dtype::PType;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
@@ -74,14 +73,7 @@ impl ArrayPlugin for Pco {
             ..
         } = parts;
         let metadata = PcoMetadata::decode(metadata)?;
-        let validity = if children.is_empty() {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 1 {
-            let validity = children.get(0, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("PcoArray expected 0 or 1 child, got {}", children.len());
-        };
+        let validity = deserialize_validity(children, 0, dtype.nullability(), len)?;
 
         vortex_ensure!(buffers.len() >= metadata.chunks.len());
         let chunk_metas = buffers[..metadata.chunks.len()]

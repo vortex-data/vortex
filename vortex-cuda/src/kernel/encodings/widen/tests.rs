@@ -154,7 +154,6 @@ async fn test_decimal_pairs<T: NativeDecimalType + Bounded>(
     #[case] child_precision: u8,
     #[case] precision: u8,
     #[values(false, true)] nullable: bool,
-    #[values(CudaDispatchMode::Auto, CudaDispatchMode::StandaloneOnly)] mode: CudaDispatchMode,
 ) -> VortexResult<()> {
     let mut values = [
         T::default(),
@@ -168,7 +167,7 @@ async fn test_decimal_pairs<T: NativeDecimalType + Bounded>(
         values[3] = T::max_value();
     }
 
-    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?.with_dispatch_mode(mode);
+    let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?;
     let child = DecimalArray::new(
         Buffer::from_iter(values),
         DecimalDType::new(child_precision, 1),

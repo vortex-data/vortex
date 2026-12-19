@@ -51,6 +51,7 @@ use vortex_expr::BoundExpression;
 use vortex_expr::lambda::row_count::contains_row_count;
 use vortex_expr::lambda::row_count::substitute_row_count;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_scan::plan::Concat;
 use vortex_scan::plan::Eval;
 use vortex_scan::plan::EvalPlan;
@@ -69,7 +70,6 @@ use crate::layouts::file_stats::AggregateStat;
 use crate::layouts::file_stats::AggregateStats;
 use crate::layouts::variant::contains_variant;
 use crate::layouts::variant::load_variant_dtypes;
-use crate::layouts::zoned::zone_map_state_dtype;
 use crate::lowering::SegmentScan;
 use crate::lowering::segment_scan::decode_segment;
 use crate::scan::scan_builder::referenced_field_masks;
@@ -100,7 +100,7 @@ pub async fn eval_plan_expression_stats(
     Ok(if full {
         stats
     } else {
-        stats.and_then(inexact_bounds)
+        stats.map(inexact_bounds)
     })
 }
 
@@ -133,16 +133,18 @@ fn eval_expression_stats_plan<'a>(
             // A whole-file probe needs the coarsest map. A split benefits from
             // the narrowest covering zones, even when the file also has a 1-row map.
             let full = rows == (0..row_count);
-            let target = if full {
-                zone_maps.iter().map(|z| z.zone_len()).max()
-            } else {
-                zone_maps.iter().map(|z| z.zone_len()).min()
-            };
+            // Some legacy v1 files contain zero-width maps. They cover no rows.
+            let readable = zone_maps
+                .iter()
+                .enumerate()
+                .filter(|(_, z)| z.is_readable());
+            let widths = readable.clone().map(|(_, z)| z.zone_len());
+            let target = if full { widths.max() } else { widths.min() };
             let Some(target) = target else {
                 return Ok(None);
             };
-            let mut combined = Vec::new();
-            for (index, spec) in zone_maps.iter().enumerate() {
+            let mut combined = AggregateStats::default();
+            for (index, spec) in readable {
                 let width = spec.zone_len() as u64;
                 if spec.zone_len() != target && !(full && width >= row_count) {
                     continue;
@@ -160,15 +162,9 @@ fn eval_expression_stats_plan<'a>(
                     session,
                 )
                 .await?;
-                for stat in stats.iter() {
-                    if !combined.iter().any(|prev: &AggregateStat| {
-                        prev.aggregate_fn() == stat.aggregate_fn()
-                    }) {
-                        combined.push(stat.clone());
-                    }
-                }
+                combined.extend_missing(&stats);
             }
-            return Ok((!combined.is_empty()).then(|| AggregateStats::new(combined)));
+            return Ok((!combined.is_empty()).then_some(combined));
         }
 
         if let Some(concat) = plan.as_opt::<Concat>() {
@@ -183,7 +179,8 @@ fn eval_expression_stats_plan<'a>(
                     continue;
                 }
                 let Some(child_stats) =
-                    eval_expression_stats_plan(child, start..end, cache, segment_source, session).await?
+                    eval_expression_stats_plan(child, start..end, cache, segment_source, session)
+                        .await?
                 else {
                     return Ok(None);
                 };
@@ -216,11 +213,12 @@ fn eval_expression_stats_plan<'a>(
             {
                 let values = pack.field(index)?;
                 let Some(stats) =
-                    eval_expression_stats_plan(&values, rows, cache, segment_source, session).await?
+                    eval_expression_stats_plan(&values, rows, cache, segment_source, session)
+                        .await?
                 else {
                     return Ok(None);
                 };
-                return Ok(inexact_bounds(stats));
+                return Ok(Some(inexact_bounds(stats)));
             }
             // Statistics-preserving `Cast` chain directly over a leaf column.
             if is_stats_preserving_cast_chain(&expr) {
@@ -280,7 +278,9 @@ pub async fn eval_plan_file_pruning(
 
 fn is_whole_column_pruning_only(plan: &PlanRef) -> VortexResult<bool> {
     if let Some(zoned) = plan.as_opt::<Zoned>() {
-        return Ok(zoned.is_pruning() && zoned.zone_maps()[0].zone_len() as u64 >= zoned.row_count());
+        return Ok(
+            zoned.is_pruning() && zoned.zone_maps()[0].zone_len() as u64 >= zoned.row_count()
+        );
     }
     if let Some(eval) = plan.as_opt::<Eval>() {
         if contains_stat_fn(eval.expression())? {
@@ -482,7 +482,7 @@ fn read_plan_array<'a>(
                 chunks.push(read_plan_array(child, cache, segment_source, session).await?);
             }
             if chunks.len() == 1 {
-                return Ok(chunks.pop().ok_or_else(|| vortex_err!("empty chunks"))?);
+                return chunks.pop().ok_or_else(|| vortex_err!("empty chunks"));
             }
             return Ok(ChunkedArray::try_new(chunks, plan.dtype().clone())?.into_array());
         }
@@ -494,8 +494,7 @@ fn read_plan_array<'a>(
 
 /// Reads a zone-table plan and converts its stored partials into file-level [`AggregateStats`].
 ///
-/// For a 1-row whole-column zone table this reads row 0 directly; for a multi-row zone table it
-/// merges partials across all zone rows in order.
+/// Fold in zone order and keep a slot even when every partial in a column is null.
 async fn read_zone_table_stats(
     table_plan: &PlanRef,
     aggregate_fns: &[AggregateFnRef],
@@ -515,36 +514,19 @@ async fn read_zone_table_stats(
 
     let mut stats = Vec::with_capacity(aggregate_fns.len());
     for (idx, aggregate_fn) in aggregate_fns.iter().enumerate() {
-        let Some(state_dtype) = zone_map_state_dtype(column_dtype, aggregate_fn) else {
+        let Some(state_dtype) = aggregate_state_dtype(column_dtype, aggregate_fn) else {
+            stats.push(AggregateStat::absent(aggregate_fn.clone()));
             continue;
         };
         let field = table.unmasked_field(idx);
-        if num_zones == 1 {
-            let partial = field.execute_scalar(0, &mut ctx)?;
-            if !partial.is_null() {
-                stats.push(AggregateStat::try_from_partial(
-                    aggregate_fn.clone(),
-                    partial.cast(&state_dtype)?,
-                    column_dtype,
-                )?);
-            }
-        } else {
-            let mut acc = aggregate_fn.accumulator(column_dtype)?;
-            for row in 0..num_zones {
-                let partial = field.execute_scalar(row, &mut ctx)?;
-                if !partial.is_null() {
-                    acc.combine_partials(&partial.cast(&state_dtype)?)?;
-                }
-            }
-            let partial = acc.partial_scalar()?;
-            if !partial.is_null() {
-                stats.push(AggregateStat::try_from_partial(
-                    aggregate_fn.clone(),
-                    partial,
-                    column_dtype,
-                )?);
-            }
+        let mut acc = aggregate_fn.accumulator(column_dtype)?;
+        for row in 0..num_zones {
+            let partial = field.execute_scalar(row, &mut ctx)?;
+            // Null is an aggregate-specific state. For Sum it records overflow,
+            // so skipping it would return a sum over just the remaining zones.
+            acc.combine_partials(&partial.cast(&state_dtype)?)?;
         }
+        stats.push(AggregateStat::from_accumulator(aggregate_fn.clone(), &acc)?);
     }
 
     Ok(AggregateStats::new(stats))
@@ -614,15 +596,20 @@ fn is_stats_preserving_cast(from: &DType, to: &DType) -> bool {
 }
 
 // A mask or a partial zone can hide any value. Neither counts nor exact extrema survive.
-fn inexact_bounds(stats: AggregateStats) -> Option<AggregateStats> {
-    let bounds: Vec<_> = stats
-        .iter()
-        .filter(|stat| is_bound(stat.aggregate_fn()))
-        .map(|stat| {
-            AggregateStat::from_value(stat.aggregate_fn().clone(), stat.value().clone().into_inexact())
-        })
-        .collect();
-    (!bounds.is_empty()).then(|| AggregateStats::new(bounds))
+fn inexact_bounds(stats: AggregateStats) -> AggregateStats {
+    AggregateStats::new(
+        stats
+            .iter()
+            .map(|stat| {
+                let agg = stat.aggregate_fn().clone();
+                if is_bound(&agg) {
+                    AggregateStat::from_value(agg, stat.value().clone().into_inexact())
+                } else {
+                    AggregateStat::absent(agg)
+                }
+            })
+            .collect(),
+    )
 }
 
 fn is_bound(agg: &AggregateFnRef) -> bool {
@@ -639,7 +626,14 @@ fn cast_aggregate_stats(aggs: &AggregateStats, from: &DType, to: &DType) -> Opti
     let mut out = Vec::new();
     for stat in aggs.iter() {
         let agg = stat.aggregate_fn();
-        if agg.is::<NullCount>()
+        if agg.is::<IsConstant>()
+            && let Some(partial) = stat.partial()
+        {
+            // The result is a boolean, but the partial also stores the first
+            // value. Widen that value before combining it with another partition.
+            let partial = partial.cast(&agg.state_dtype(to)?).ok()?;
+            out.push(AggregateStat::try_from_partial(agg.clone(), partial, to).ok()?);
+        } else if agg.is::<NullCount>()
             || agg.is::<IsConstant>()
             || agg.is::<NanCount>()
             || agg.is::<AllNull>()
@@ -654,9 +648,9 @@ fn cast_aggregate_stats(aggs: &AggregateStats, from: &DType, to: &DType) -> Opti
                 .value()
                 .clone()
                 .and_then(|scalar| scalar.cast(&target).ok());
-            if !casted.is_absent() {
-                out.push(AggregateStat::from_value(agg.clone(), casted));
-            }
+            out.push(AggregateStat::from_value(agg.clone(), casted));
+        } else {
+            out.push(AggregateStat::absent(agg.clone()));
         }
     }
     Some(AggregateStats::new(out))
@@ -673,43 +667,85 @@ fn constant_aggregate_stats(scalar: &Scalar, row_count: u64) -> AggregateStats {
         IsConstant.bind(EmptyOptions),
         Precision::exact(Scalar::from(true)),
     ));
+    let is_nan = scalar
+        .as_primitive_opt()
+        .is_some_and(|value| value.is_nan());
     if scalar.dtype().is_float() {
-        let is_nan = !scalar.is_null()
-            && scalar
-                .as_primitive_opt()
-                .and_then(|p| p.as_::<f64>())
-                .is_some_and(f64::is_nan);
         let nan_count = if is_nan { row_count } else { 0 };
         stats.push(AggregateStat::from_value(
             NanCount.bind(EmptyOptions),
             Precision::exact(Scalar::from(nan_count)),
         ));
-        if !scalar.is_null()
-            && !is_nan
-            && row_count > 0
-            && let Ok(val) = scalar.cast(&scalar.dtype().as_nullable())
-        {
-            stats.push(AggregateStat::from_value(
-                Min.bind(NumericalAggregateOpts::skip_nans()),
-                Precision::exact(val.clone()),
-            ));
-            stats.push(AggregateStat::from_value(
-                Max.bind(NumericalAggregateOpts::skip_nans()),
-                Precision::exact(val),
-            ));
-        }
-    } else if !scalar.is_null()
-        && row_count > 0
-        && let Ok(val) = scalar.cast(&scalar.dtype().as_nullable())
-    {
+    }
+    // A missing column is a typed null literal. Keep its empty extrema so
+    // concatenating it with a projected column can retain the latter's bounds.
+    let min = Min.bind(NumericalAggregateOpts::skip_nans());
+    if min.state_dtype(scalar.dtype()).is_some() {
+        let value = if is_nan || row_count == 0 {
+            Scalar::null(scalar.dtype().as_nullable())
+        } else {
+            scalar.clone().into_nullable()
+        };
         stats.push(AggregateStat::from_value(
-            Min.bind(NumericalAggregateOpts::skip_nans()),
-            Precision::exact(val.clone()),
+            min,
+            Precision::exact(value.clone()),
         ));
         stats.push(AggregateStat::from_value(
             Max.bind(NumericalAggregateOpts::skip_nans()),
-            Precision::exact(val),
+            Precision::exact(value),
         ));
     }
     AggregateStats::new(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widening_preserves_mergeable_is_constant_state() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let agg = IsConstant.bind(EmptyOptions);
+        let from = Scalar::from(7i32);
+        let to = Scalar::from(7i64);
+        let summarize =
+            |scalar: &Scalar, ctx: &mut vortex_array::ExecutionCtx| -> VortexResult<_> {
+                let mut acc = agg.accumulator(scalar.dtype())?;
+                acc.accumulate(&ConstantArray::new(scalar.clone(), 2).into_array(), ctx)?;
+                Ok(AggregateStats::new(vec![AggregateStat::from_accumulator(
+                    agg.clone(),
+                    &acc,
+                )?]))
+            };
+        let input = summarize(&from, &mut ctx)?;
+        let widened = cast_aggregate_stats(&input, from.dtype(), to.dtype()).unwrap();
+        for other in [7i64, 9] {
+            let right = summarize(&Scalar::from(other), &mut ctx)?;
+            let merged = widened.merge_partials(&right, to.dtype())?;
+            assert_eq!(merged.get(&agg), Precision::exact(Scalar::from(other == 7)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_column_keeps_the_other_partitions_projected_bounds() -> VortexResult<()> {
+        let scalar = Scalar::from(7i32).into_nullable();
+        let dtype = scalar.dtype();
+        let projected = inexact_bounds(constant_aggregate_stats(&scalar, 3));
+        let missing = constant_aggregate_stats(&Scalar::null(dtype.clone()), 2);
+        for merged in [
+            projected.merge_partials(&missing, dtype)?,
+            missing.merge_partials(&projected, dtype)?,
+        ] {
+            for bound in [
+                Min.bind(NumericalAggregateOpts::skip_nans()),
+                Max.bind(NumericalAggregateOpts::skip_nans()),
+            ] {
+                assert_eq!(merged.get(&bound), Precision::inexact(scalar.clone()));
+            }
+            assert!(merged.get(&NullCount.bind(EmptyOptions)).is_absent());
+        }
+        Ok(())
+    }
 }

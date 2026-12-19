@@ -53,7 +53,7 @@ async fn child_into_host(child: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResul
 /// A child that CUDA execution left encoded, such as a validity mask that is still a lazy `take`
 /// through device-resident dictionary codes or a run-end encoded mask, can only be executed on
 /// the host once all of its buffers are there.
-fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
+pub(crate) fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRef>> {
     Box::pin(async move {
         if array.is_host() {
             return Ok(array);
@@ -77,10 +77,13 @@ fn buffers_into_host(array: ArrayRef) -> BoxFuture<'static, VortexResult<ArrayRe
             return Ok(array);
         }
         let buffers = try_join_all(buffers.into_iter().map(|buffer| async move {
-            if buffer.is_on_host() {
+            let Some(device) = buffer.as_device_opt() else {
                 return Ok::<_, VortexError>(buffer);
-            }
-            Ok(BufferHandle::new_host(buffer.try_into_host()?.await?))
+            };
+            // Encoded children may be sliced on the host. The default 256-byte copy
+            // alignment would reject valid slice offsets in e.g. bitpacked indices.
+            let host = device.copy_to_host(device.alignment())?.await?;
+            Ok(BufferHandle::new_host(host))
         }))
         .await?;
         // SAFETY: the buffers are byte-for-byte copies; only their placement changes.
@@ -103,7 +106,10 @@ pub trait CanonicalCudaExt {
 /// Migrating the values of a nullable array without its validity leaves the mask on the
 /// device, and the first host read of it — canonicalising to Arrow, say — panics in
 /// `BufferHandle::unwrap_host`.
-async fn validity_into_host(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+pub(crate) async fn validity_into_host(
+    validity: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Validity> {
     let Validity::Array(array) = validity else {
         return Ok(validity);
     };
@@ -248,6 +254,7 @@ mod tests {
     use vortex::array::stats::Precision;
     use vortex::array::stats::Stat;
     use vortex::dtype::PType;
+    use vortex::encodings::fastlanes::BitPacked;
     use vortex::encodings::runend::RunEnd;
     use vortex::encodings::sparse::Sparse;
     use vortex::scalar::Scalar;
@@ -373,6 +380,35 @@ mod tests {
             .into_array();
         let expected =
             PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), Some(4), None, Some(6)]);
+        assert_arrays_eq!(host, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_into_host_sliced_sparse_validity_with_bitpacked_indices() -> VortexResult<()> {
+        let session = crate::cuda_session();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&session)?;
+        let mut ctx = session.create_execution_ctx();
+        let positions = PrimitiveArray::from_iter((0..2048u32).map(|i| 3 * i));
+        let indices = BitPacked::encode(&positions.into_array(), 13, &mut ctx)?;
+        let mask = Sparse::try_new(
+            indices.into_array(),
+            BoolArray::from_iter([true; 2048]).into_array(),
+            6144,
+            Scalar::from(false),
+            &mut ctx,
+        )?;
+        // The second 1024-index block starts at byte 1664 (13 bits per index),
+        // which is aligned for u32 but not for a 256-byte host copy.
+        let mask = encoded_on_device(mask.into_array(), &cuda_ctx)?.slice(3072..3081)?;
+        let values = cuda_ctx.copy_to_device(&[1i32; 9])?;
+        let array = PrimitiveArray::from_buffer_handle(values, PType::I32, Validity::Array(mask));
+
+        let host = Canonical::Primitive(array)
+            .into_host(cuda_ctx.execution_ctx())
+            .await?
+            .into_array();
+        let expected = PrimitiveArray::from_option_iter([Some(1i32), None, None].repeat(3));
         assert_arrays_eq!(host, expected, &mut ctx);
         Ok(())
     }

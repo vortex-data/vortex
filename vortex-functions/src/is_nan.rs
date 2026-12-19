@@ -63,11 +63,11 @@ mod tests {
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::EmptyOptions;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
+    use vortex_array::scalar_fn::builtin::fill_null::FillNull;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
-    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
@@ -226,9 +226,9 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let fill = is_nan(zip_expr(lit(true), lit(1.0f64), lit(2.0f64)));
 
-        let result = BoolArray::from_iter([None::<bool>])
-            .into_array()
-            .apply(&fill_null(root(), fill))?;
+        let input = BoolArray::from_iter([None::<bool>]).into_array();
+        let lazy_fill = input.clone().apply(&fill)?;
+        let result = FillNull::try_new(input, lazy_fill)?.into_array();
 
         assert_arrays_eq!(result, BoolArray::from_iter([false]), &mut ctx);
         Ok(())

@@ -396,6 +396,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_createStream(
             session_write_options(session, compact).with_metadata_segments(metadata);
         // See the note in `create`: validate before the write task can start.
         write_options.validate_metadata()?;
+        write_options.validate_dtype(&write_schema)?;
 
         let writer = NativeWriter::start(
             session,
