@@ -112,7 +112,7 @@ impl ScalarFnVTable for DynamicExpression {
         &self,
         options: &Self::Options,
         args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let inputs = (0..args.num_inputs())
             .map(|idx| args.get(idx))
@@ -123,11 +123,12 @@ impl ScalarFnVTable for DynamicExpression {
         let scope = StructArray::try_new(names, inputs, args.row_count(), Validity::NonNullable)?
             .into_array();
 
+        // Return the predicate unexecuted, so that a caller that needs only its validity can
+        // derive it from the predicate's own functions without evaluating values.
         let predicate = options.current(scope.dtype())?;
         scope
             .apply_bound(&predicate)?
-            .cast(DType::Bool(Nullability::Nullable))?
-            .execute(ctx)
+            .cast(DType::Bool(Nullability::Nullable))
     }
 }
 
@@ -241,10 +242,14 @@ mod tests {
 
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::scalar::NumericOperator;
     use vortex_buffer::buffer;
     use vortex_expr::col;
+    use vortex_expr::eq;
     use vortex_expr::get_item;
+    use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::lt;
     use vortex_expr::root;
@@ -302,6 +307,51 @@ mod tests {
                 &mut ctx
             );
         }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct SelfEquality;
+
+    impl Display for SelfEquality {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "self_equality")
+        }
+    }
+
+    impl DynamicExpressionSource for SelfEquality {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            eq(root(), root()).bind(scope)
+        }
+    }
+
+    /// The predicate compares the non-nullable scope of inputs, so its validity does not depend on
+    /// the values of the input's field, which overflow here.
+    #[test]
+    fn validity_skips_predicate_input_values() -> VortexResult<()> {
+        let overflowing = buffer![38036u16, 64764].into_array().numeric(
+            ConstantArray::new(64513u16, 2).into_array(),
+            NumericOperator::Mul,
+        )?;
+        let input = StructArray::try_new(
+            FieldNames::from(["a"]),
+            [overflowing],
+            2,
+            Validity::AllValid,
+        )?
+        .into_array();
+        let expression = is_not_null(dynamic_expression(Arc::new(SelfEquality), [root()]));
+
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        assert_arrays_eq!(
+            input.apply(&expression)?,
+            BoolArray::from_iter([true, true]),
+            &mut ctx
+        );
         Ok(())
     }
 }
