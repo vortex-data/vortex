@@ -9,6 +9,7 @@
   },
   "vortex-aggregates": {
     "accumulator_construction": 2,
+    "aggregate_approx_distinct": 9,
     "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
@@ -193,7 +194,8 @@
   },
   "vortex-parquet-variant": {
     "parquet_variant_extract": 6,
-    "parquet_variant_probe": 12
+    "parquet_variant_probe": 12,
+    "parquet_variant_shredding": 3
   },
   "vortex-pco": {
     "pco_decode": 1,

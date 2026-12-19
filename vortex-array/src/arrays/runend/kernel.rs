@@ -72,20 +72,23 @@ pub(super) fn slice(
         end: slice_end,
     } = array.find_physical_range(range.clone(), ctx)?;
 
-    // If the sliced range contains only a single run, opt to return a ConstantArray.
-    if slice_begin + 1 == slice_end {
+    let is_single_run = slice_begin + 1 == slice_end;
+    if is_single_run && !array.dtype().is_nested() {
         let value = array.values().execute_scalar(slice_begin, ctx)?;
-        return Ok(ConstantArray::new(value, new_length).into_array());
+        Ok(ConstantArray::new(value, new_length).into_array())
+    } else if is_single_run && new_length == 1 {
+        // Return the nested row directly to avoid materializing its elements as scalars.
+        array.values().slice(slice_begin..slice_end)
+    } else {
+        // SAFETY: Both children retain exactly the runs covering the requested logical range.
+        Ok(unsafe {
+            RunEnd::new_unchecked(
+                array.ends().slice(slice_begin..slice_end)?,
+                array.values().slice(slice_begin..slice_end)?,
+                range.start + array.offset(),
+                new_length,
+            )
+            .into_array()
+        })
     }
-
-    // SAFETY: we maintain the ends invariant in our slice implementation
-    Ok(unsafe {
-        RunEnd::new_unchecked(
-            array.ends().slice(slice_begin..slice_end)?,
-            array.values().slice(slice_begin..slice_end)?,
-            range.start + array.offset(),
-            new_length,
-        )
-        .into_array()
-    })
 }
