@@ -61,6 +61,8 @@ impl CudaExecute for MaskedExecutor {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex::array::ArrayEq;
+    use vortex::array::EqMode;
     use vortex::array::IntoArray;
     use vortex::array::arrays::BoolArray;
     use vortex::array::arrays::MaskedArray;
@@ -76,6 +78,37 @@ mod tests {
     use crate::session::CudaSession;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[crate::test]
+    async fn test_cuda_masked_preserves_device_bool_slice() -> VortexResult<()> {
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let bits = cuda_ctx.stream().copy_to_device(&[0b1011_0000u8])?;
+        let child = BoolArray::try_new_from_handle(bits.clone(), 3, 5, Validity::NonNullable)?;
+        let validity = Validity::from_iter([true, false, true, true, true]);
+        let masked = MaskedArray::try_new(child.into_array(), validity, cuda_ctx.execution_ctx())?;
+
+        let result = MaskedExecutor
+            .execute(masked.into_array(), &mut cuda_ctx)
+            .await?;
+        let parts = result
+            .clone()
+            .into_bool()
+            .into_data()
+            .into_parts(result.len());
+        assert!(parts.bits.array_eq(&bits, EqMode::Ptr));
+        assert_eq!(parts.meta.offset(), 3);
+
+        let host = result
+            .into_host(cuda_ctx.execution_ctx())
+            .await?
+            .into_array();
+        assert_arrays_eq!(
+            host,
+            BoolArray::from_iter([Some(false), None, Some(true), Some(false), Some(true)]),
+            cuda_ctx.execution_ctx()
+        );
+        Ok(())
+    }
 
     #[crate::test]
     async fn test_cuda_masked_applies_validity() -> VortexResult<()> {

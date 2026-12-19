@@ -15,31 +15,18 @@ use itertools::iproduct;
 use vortex::dtype::extension::ExtDTypeRef;
 use vortex::expr as vx;
 use vortex::expr::Expression;
-use vortex::functions::between::BetweenOptions;
-use vortex::functions::between::StrictComparison;
-use vortex::functions::variant_get::VariantPath;
 use vortex::scalar::arbitrary::ExtScalarGen;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
-use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtVTable;
-use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::scalar_fn::ScalarFnRef;
-use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
-use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
-use vortex_temporal::datetime::TimeUnit;
-use vortex_temporal::datetime::Timestamp;
-use vortex_temporal::expr::convert_time_zone;
-use vortex_temporal::expr::timestamp_to_date;
-use vortex_temporal::expr::timestamp_to_time;
+use vortex_expr::ScalarFnExprExt;
 
 /// Frequency of a rule/dtype from 1 to 100
 pub(crate) type Weight = usize;
@@ -59,17 +46,10 @@ type NewDType = fn(&mut Unstructured<'_>, usize) -> AResult<DType>;
 type Rule = fn(&[DType]) -> Vec<Call>;
 
 /// A candidate call specifies a scalar function and the target dtype of each argument.
-///
-/// A column and a literal can have the same dtype. In `fill_null(x, fill)`, both arguments have
-/// the same base dtype, but `fill` must be a scalar. Setting [`Self::literal_indices`] to `&[1]`
-/// leaves only `x` available for the current expression.
 #[derive(Clone)]
 pub(crate) struct Call {
     pub(crate) function: ScalarFnRef,
     pub(crate) args: Vec<DType>,
-    /// The tree builder **must** generate literals at these zero-based indices into [`Self::args`].
-    /// At other positions, it can reuse an expression or generate a literal.
-    pub(crate) literal_indices: &'static [usize],
 }
 
 impl Call {
@@ -78,10 +58,11 @@ impl Call {
     /// Each step grows the tree by wrapping the current expression. If every matching position
     /// requires a literal, the tree builder must skip this call.
     pub(crate) fn matching_arg_indices(&self, dtype: &DType) -> impl Iterator<Item = usize> {
+        let literal_indices = self.function.signature().literal_indices();
         self.args
             .iter()
             .positions(move |arg| dtype.eq_ignore_nullability(arg))
-            .filter(|index| !self.literal_indices.contains(index))
+            .filter(move |index| !literal_indices.contains(index))
     }
 }
 
@@ -205,7 +186,6 @@ fn over(pool: &[DType], keep: fn(&DType) -> bool, shape: Expression) -> Vec<Call
     let calls = pool.iter().filter(|dtype| keep(dtype)).map(|dtype| Call {
         function: function.clone(),
         args: vec![dtype.clone(); arity],
-        literal_indices: &[],
     });
     calls.collect()
 }
@@ -214,11 +194,23 @@ fn call(shape: Expression, args: Vec<DType>) -> Call {
     Call {
         function: function(shape),
         args,
-        literal_indices: &[],
     }
 }
 
 mod builtin {
+    use vortex::functions::between::BetweenOptions;
+    use vortex::functions::between::StrictComparison;
+    use vortex::functions::lower_bound::LowerBound;
+    use vortex::functions::lower_bound::LowerBoundKind;
+    use vortex::functions::merge::DuplicateHandling;
+    use vortex::functions::variant_get::VariantPath;
+    use vortex_array::dtype::FieldName;
+    use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
+    use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::NumericOperator;
+    use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+
     use super::*;
 
     const BOOL: DType = DType::Bool(Nullability::Nullable);
@@ -268,6 +260,10 @@ mod builtin {
         r.add_rule(20, like);
         r.add_rule(5, is_nan);
         r.add_rule(10, list_contains);
+        r.add_rule(10, in_list);
+        r.add_rule(10, merge);
+        r.add_rule(10, lower_bound);
+        r.add_rule(5, dynamic);
         r.add_rule(30, list_sum);
         r.add_rule(20, list_length);
         r.add_rule(20, byte_length);
@@ -388,11 +384,7 @@ mod builtin {
     }
 
     fn fill_null(pool: &[DType]) -> Vec<Call> {
-        let mut calls = over(pool, |_| true, vx::fill_null(hole(), hole()));
-        for call in &mut calls {
-            call.literal_indices = &[1];
-        }
-        calls
+        over(pool, |_| true, vx::fill_null(hole(), hole()))
     }
 
     fn mask(pool: &[DType]) -> Vec<Call> {
@@ -498,6 +490,50 @@ mod builtin {
         calls.collect()
     }
 
+    fn in_list(pool: &[DType]) -> Vec<Call> {
+        let calls = pool.iter().map(|any| {
+            let list = DType::List(Arc::new(any.clone()), Nullability::Nullable);
+            call(vx::in_list(hole(), hole()), vec![any.clone(), list])
+        });
+        calls.collect()
+    }
+
+    fn merge(pool: &[DType]) -> Vec<Call> {
+        let structs = pool.iter().filter(|dtype| dtype.is_struct());
+        let structs = structs.map(DType::as_nonnullable).collect_vec();
+        let handling = [DuplicateHandling::RightMost, DuplicateHandling::Error];
+        let calls = iproduct!(&structs, &structs, handling).map(|(left, right, handling)| {
+            let shape = vx::merge_opts([hole(), hole()], handling);
+            call(shape, vec![left.clone(), right.clone()])
+        });
+        calls.collect()
+    }
+
+    fn lower_bound(_: &[DType]) -> Vec<Call> {
+        let kinds = [LowerBoundKind::Min, LowerBoundKind::Max];
+        let calls = kinds.map(|kind| {
+            let shape = LowerBound.new_expr(kind, [hole(), hole()]);
+            call(shape, vec![UTF8, UTF8])
+        });
+        calls.to_vec()
+    }
+
+    // TODO(myrrc): this doesn't check dynamic value update
+    fn dynamic(pool: &[DType]) -> Vec<Call> {
+        let flat = |dtype: &&DType| dtype.is_primitive() || dtype.is_utf8() || dtype.is_boolean();
+        let flat = pool.iter().filter(flat);
+        let calls = iproduct!(flat, COMPARISONS, [false, true], [false, true]);
+        let calls = calls.map(|(any, operator, default, known)| {
+            let value = known
+                .then(|| Scalar::zero_value(any).into_value())
+                .flatten();
+            let value = move || value.clone();
+            let shape = vx::dynamic(operator, value, any.clone(), default, hole());
+            call(shape, vec![any.clone()])
+        });
+        calls.collect()
+    }
+
     fn list_sum(pool: &[DType]) -> Vec<Call> {
         let list = |dtype: &DType| match dtype {
             DType::List(element, _) | DType::FixedSizeList(element, ..) => element.is_primitive(),
@@ -525,27 +561,75 @@ mod builtin {
 }
 
 mod temporal {
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::TemporalRounding;
+    use vortex_temporal::datetime::Time;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
+    use vortex_temporal::expr::change_time_unit;
+    use vortex_temporal::expr::convert_time_zone;
+    use vortex_temporal::expr::date_at_time;
+    use vortex_temporal::expr::replace_time_zone;
+    use vortex_temporal::expr::timestamp_to_date;
+    use vortex_temporal::expr::timestamp_to_time;
+    use vortex_temporal::replace_time_zone::ReplaceTimeZoneOptions;
+
     use super::*;
 
-    const ZONES: [&str; 3] = ["UTC", "America/New_York", "Asia/Tokyo"];
+    static ZONES: LazyLock<[Arc<str>; 3]> =
+        LazyLock::new(|| ["UTC", "America/New_York", "Asia/Tokyo"].map(Arc::from));
+    const UNITS: [TimeUnit; 4] = [
+        TimeUnit::Seconds,
+        TimeUnit::Milliseconds,
+        TimeUnit::Microseconds,
+        TimeUnit::Nanoseconds,
+    ];
+    static TARGETS: LazyLock<Vec<Option<Arc<str>>>> = LazyLock::new(|| {
+        let zones = ZONES.iter().cloned().map(Some);
+        zones.chain([None]).collect()
+    });
+    const ROUNDINGS: [TemporalRounding; 4] = [
+        TemporalRounding::Exact,
+        TemporalRounding::TowardZero,
+        TemporalRounding::Floor,
+        TemporalRounding::NearestTiesAwayFromZero,
+    ];
 
     pub(super) fn register(r: &mut Registry) {
         r.add_type(10, timestamp);
+        r.add_type(10, time);
+        r.add_ext_scalar_generator((Time.id(), time_value));
         r.add_rule(20, to_date);
         r.add_rule(20, to_time);
         r.add_rule(20, convert);
+        r.add_rule(20, change_unit);
+        r.add_rule(20, at_time);
+        r.add_rule(10, replace);
+    }
+
+    fn time(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
+        let time = Time::new(*u.choose(&UNITS)?, u.arbitrary()?);
+        Ok(DType::Extension(time.erased()))
+    }
+
+    fn time_value(u: &mut Unstructured<'_>, ext_dtype: &ExtDTypeRef) -> AResult<Scalar> {
+        let unit = *ext_dtype.metadata::<Time>();
+        let count = u.int_in_range(0..=unit.units_per_day() - 1)?;
+        let storage_dtype = ext_dtype.storage_dtype().clone();
+        let value = if storage_dtype.as_ptype() == PType::I32 {
+            i32::try_from(count).vortex_expect("time of day").into()
+        } else {
+            count.into()
+        };
+        let storage = Scalar::try_new(storage_dtype, Some(value)).vortex_expect("storage scalar");
+        Ok(Scalar::extension_ref(ext_dtype.clone(), storage))
     }
 
     fn timestamp(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
-        let unit = *u.choose(&[
-            TimeUnit::Seconds,
-            TimeUnit::Milliseconds,
-            TimeUnit::Microseconds,
-            TimeUnit::Nanoseconds,
-        ])?;
+        let unit = *u.choose(&UNITS)?;
         let has_time_zone: bool = u.arbitrary()?;
         let time_zone = has_time_zone
-            .then(|| u.choose(&ZONES).map(|zone| Arc::from(*zone)))
+            .then(|| u.choose(&*ZONES).cloned())
             .transpose()?;
         let timestamp = Timestamp::new_with_tz(unit, time_zone, u.arbitrary()?);
         Ok(DType::Extension(timestamp.erased()))
@@ -560,9 +644,47 @@ mod temporal {
     }
 
     fn convert(pool: &[DType]) -> Vec<Call> {
-        let calls = ZONES
-            .into_iter()
-            .flat_map(|zone| over(pool, DType::is_extension, convert_time_zone(hole(), zone)));
+        let calls = ZONES.iter().flat_map(|zone| {
+            let shape = convert_time_zone(hole(), Arc::clone(zone));
+            over(pool, DType::is_extension, shape)
+        });
+        calls.collect()
+    }
+
+    fn is<V: ExtVTable>(dtype: &&DType) -> bool {
+        dtype.as_extension_opt().is_some_and(|e| e.is::<V>())
+    }
+
+    fn change_unit(pool: &[DType]) -> Vec<Call> {
+        let calls = iproduct!(UNITS, ROUNDINGS).flat_map(|(unit, rounding)| {
+            let shape = change_time_unit(hole(), unit, rounding);
+            over(pool, DType::is_extension, shape)
+        });
+        calls.collect()
+    }
+
+    fn at_time(pool: &[DType]) -> Vec<Call> {
+        let dates = pool.iter().filter(is::<Date>);
+        let times = pool.iter().filter(is::<Time>);
+        let calls = iproduct!(dates, times, UNITS).map(|(date, time, unit)| {
+            let shape = date_at_time(hole(), hole(), unit);
+            call(shape, vec![date.clone(), time.clone()])
+        });
+        calls.collect()
+    }
+
+    fn replace(pool: &[DType]) -> Vec<Call> {
+        let timestamps = pool.iter().filter(is::<Timestamp>);
+        let calls = iproduct!(timestamps, TARGETS.iter().cloned(), [false, true]);
+        let calls = calls.map(|(timestamp, time_zone, null_on_non_existent)| {
+            let options = ReplaceTimeZoneOptions {
+                time_zone,
+                null_on_non_existent,
+            };
+            let shape = replace_time_zone(hole(), hole(), options);
+            let policy = DType::Utf8(Nullability::Nullable);
+            call(shape, vec![timestamp.clone(), policy])
+        });
         calls.collect()
     }
 }

@@ -12,7 +12,6 @@ use std::fmt::Formatter;
 pub use policy::FixedShredding;
 pub use policy::VariantShreddingPolicy;
 use prost::Message;
-use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -25,15 +24,15 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
-use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::arrays::filter::FilterArraySlotsExt;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
-use vortex_array::arrays::slice::SliceArraySlotsExt;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::optimizer::rules::ArrayParentReduceRule;
 use vortex_array::proto::dtype as pb;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -42,11 +41,21 @@ use vortex_array::scalar_fn::ScalarFnExecutionResult;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
+
+/// Registers [`VariantShred`] and its parent-reduce rules.
+pub(crate) fn initialize(session: &VortexSession) {
+    session.register_scalar_fn(VariantShred);
+    let kernels = session.kernels();
+    kernels.register_reduce_parent_rule(VariantShred, Variant, const { &VariantShredVariantRule });
+    kernels.register_reduce_parent_rule(VariantShred, Masked, const { &VariantShredMaskedRule });
+}
 
 /// Shreds an unshredded Variant by a schema.
 ///
@@ -73,25 +82,29 @@ impl VariantShred {
         ScalarFnArray::try_new(VariantShred.bind(VariantShredOptions::new(schema)), [input])
     }
 
-    /// Resolves row selections pushed into canonical Variant storage before kernel dispatch.
-    pub fn resolve_storage(
-        mut variant: VariantArray,
+    /// Returns the unshredded input a policy can sample and shred, resolving deferred selections.
+    pub fn shreddable_input(
+        variant: &VariantArray,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<VariantArray> {
-        while variant.shredded().is_none() {
-            let core = variant.core_storage();
-            let inner = unwrap_masked(core);
-            if !is_selection(inner) || Self::can_shred(inner, ctx.session()) {
-                break;
-            }
-            let before = storage_encoding_chain(core);
-            let next = core.clone().execute::<VariantArray>(ctx)?;
-            if storage_encoding_chain(next.core_storage()) == before {
-                break;
-            }
-            variant = next;
+    ) -> VortexResult<Option<VariantArray>> {
+        if variant.shredded().is_some() {
+            return Ok(None);
         }
-        Ok(variant)
+        let core = variant.core_storage();
+        if Self::can_shred(core, ctx.session()) {
+            return Ok(Some(variant.clone()));
+        }
+        // A take with fallible indices cannot reduce until its codes have executed.
+        // Only execute selections: an unsupported storage encoding may canonicalize
+        // to a Variant over itself.
+        let selection = unwrap_masked(core);
+        if !selection.is::<Dict>() && !selection.is::<Filter>() && !selection.is::<Slice>() {
+            return Ok(None);
+        }
+        let resolved = core.clone().execute::<VariantArray>(ctx)?;
+        Ok((resolved.shredded().is_none()
+            && Self::can_shred(resolved.core_storage(), ctx.session()))
+        .then_some(resolved))
     }
 
     /// Returns whether `core` can be shredded by a kernel registered in `session`.
@@ -110,37 +123,56 @@ fn unwrap_masked(mut array: &ArrayRef) -> &ArrayRef {
     array
 }
 
-fn storage_encoding_chain(mut array: &ArrayRef) -> Vec<ArrayId> {
-    let mut chain = Vec::new();
-    loop {
-        chain.push(array.encoding_id());
-        if let Some(masked) = array.as_opt::<Masked>() {
-            array = masked.child();
-        } else if let Some(variant) = array.as_opt::<Variant>() {
-            array = variant.core_storage();
-        } else if let Some(slice) = array.as_opt::<Slice>() {
-            array = slice.child();
-        } else if let Some(filter) = array.as_opt::<Filter>() {
-            array = filter.child();
-        } else if let Some(dict) = array.as_opt::<Dict>() {
-            array = dict.values();
-        } else {
-            break;
+#[derive(Debug)]
+struct VariantShredVariantRule;
+
+impl ArrayParentReduceRule<Variant> for VariantShredVariantRule {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn reduce_parent(
+        &self,
+        array: ArrayView<'_, Variant>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 || array.shredded().is_some() {
+            return Ok(None);
         }
+        Ok(Some(
+            VariantShred::try_new(
+                array.core_storage().clone(),
+                parent.options.schema().clone(),
+            )?
+            .into_array(),
+        ))
     }
-    chain
 }
 
-fn is_selection(core: &ArrayRef) -> bool {
-    core.is::<Slice>() || core.is::<Filter>() || core.is::<Dict>()
-}
+#[derive(Debug)]
+struct VariantShredMaskedRule;
 
-fn shred_masked(masked: ArrayView<'_, Masked>, schema: DType) -> VortexResult<ArrayRef> {
-    let shredded = VariantShred::try_new(masked.child().clone(), schema)?.into_array();
-    // SAFETY: `masked` is a valid `MaskedArray`, so its child has no nulls, its validity is
-    // nullable, and any array-backed validity matches `masked.len()`. `VariantShred` preserves
-    // logical values and length, so `shredded` also has no nulls and the same length.
-    Ok(unsafe { MaskedArray::new_unchecked(shredded, masked.masked_validity()) }.into_array())
+impl ArrayParentReduceRule<Masked> for VariantShredMaskedRule {
+    type Parent = ExactScalarFn<VariantShred>;
+
+    fn reduce_parent(
+        &self,
+        array: ArrayView<'_, Masked>,
+        parent: ScalarFnArrayView<'_, VariantShred>,
+        child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != 0 {
+            return Ok(None);
+        }
+        let shredded =
+            VariantShred::try_new(array.child().clone(), parent.options.schema().clone())?
+                .into_array();
+        // SAFETY: `array` is a valid `MaskedArray`, so its child has no nulls, its validity is
+        // nullable, and any array-backed validity matches `array.len()`. `VariantShred` preserves
+        // logical values and length, so `shredded` also has no nulls and the same length.
+        Ok(Some(
+            unsafe { MaskedArray::new_unchecked(shredded, array.masked_validity()) }.into_array(),
+        ))
+    }
 }
 
 /// Options for [`VariantShred`].
@@ -227,9 +259,10 @@ impl ScalarFnVTable for VariantShred {
 
     /// Hands the core storage of the input to the kernel of its encoding without nested execution.
     ///
-    /// Kernels are keyed on the storage encodings and run via `execute_parent` before this step.
-    /// This step peels `Masked` wrappers, asks the scheduler to canonicalize other lazy inputs to
-    /// [`Variant`], and unwraps an unshredded [`Variant`] onto its core storage.
+    /// Parent-reduce rules unwrap unshredded [`Variant`] and [`Masked`] inputs before execution,
+    /// and kernels keyed on the storage encodings run via `execute_parent` before this step. This
+    /// step asks the scheduler to canonicalize remaining lazy inputs to [`Variant`], and either
+    /// dispatches into a shreddable core storage produced by execution or fails.
     fn execute_step(
         &self,
         options: &Self::Options,
@@ -237,12 +270,6 @@ impl ScalarFnVTable for VariantShred {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
         let input = args.get(0)?;
-        if let Some(masked) = input.as_opt::<Masked>() {
-            return Ok(ScalarFnExecutionResult::done(shred_masked(
-                masked,
-                options.schema.clone(),
-            )?));
-        }
         let Some(variant) = input.as_opt::<Variant>() else {
             return Ok(ScalarFnExecutionResult::execute_input::<Variant>(0));
         };
@@ -251,20 +278,15 @@ impl ScalarFnVTable for VariantShred {
             "VariantShred takes a Variant that is not shredded"
         );
         let core = variant.core_storage();
-        if let Some(masked) = core.as_opt::<Masked>() {
-            return Ok(ScalarFnExecutionResult::done(shred_masked(
-                masked,
-                options.schema.clone(),
-            )?));
+        if Self::can_shred(core, ctx.session()) {
+            return Ok(ScalarFnExecutionResult::done(
+                VariantShred::try_new(core.clone(), options.schema.clone())?.into_array(),
+            ));
         }
-        vortex_ensure!(
-            Self::can_shred(core, ctx.session()) || is_selection(core),
+        vortex_bail!(
             "Variant storage {} has no kernel to shred it",
             core.encoding_id()
-        );
-        Ok(ScalarFnExecutionResult::done(
-            VariantShred::try_new(core.clone(), options.schema.clone())?.into_array(),
-        ))
+        )
     }
 }
 
@@ -300,6 +322,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::kernel::ExecuteParentKernel;
+    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::ScalarFnVTable;
@@ -554,17 +577,20 @@ mod tests {
                 &mut ctx
             );
 
-            // resolve_storage resolves the selection beneath Masked while preserving its mask.
-            let resolved = VariantShred::resolve_storage(variant.clone(), &mut ctx)?;
+            // Optimizing reduces the selection beneath Masked while preserving its mask.
+            let resolved = variant
+                .as_ref()
+                .optimize_ctx(&ctx)?
+                .execute::<VariantArray>(&mut ctx)?;
             assert!(
                 VariantShred::can_shred(resolved.core_storage(), &session),
-                "{label}: resolved storage {} should be shreddable",
+                "{label}: optimized storage {} should be shreddable",
                 resolved.core_storage().encoding_id()
             );
             assert_arrays_eq!(resolved.into_array(), variant.into_array(), &mut ctx);
         }
 
-        // Nested Masked wrappers around a selection also resolve and shred cleanly.
+        // Nested Masked wrappers around a selection also optimize and shred cleanly.
         let nested_masked = MaskedArray::try_new(
             MaskedArray::try_new(
                 SliceArray::new(core, 0..3).into_array(),
@@ -577,7 +603,10 @@ mod tests {
         )?
         .into_array();
         let nested_variant = VariantArray::try_new(nested_masked, None)?;
-        let nested_resolved = VariantShred::resolve_storage(nested_variant.clone(), &mut ctx)?;
+        let nested_resolved = nested_variant
+            .as_ref()
+            .optimize_ctx(&ctx)?
+            .execute::<VariantArray>(&mut ctx)?;
         assert!(VariantShred::can_shred(
             nested_resolved.core_storage(),
             &session
@@ -634,7 +663,10 @@ mod tests {
         )?
         .into_array();
         let masked_variant = VariantArray::try_new(masked_slice, None)?;
-        let resolved = VariantShred::resolve_storage(masked_variant.clone(), &mut ctx)?;
+        let resolved = masked_variant
+            .as_ref()
+            .optimize_ctx(&ctx)?
+            .execute::<VariantArray>(&mut ctx)?;
         assert!(!VariantShred::can_shred(
             resolved.core_storage(),
             &unshredded_session
