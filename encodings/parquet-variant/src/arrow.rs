@@ -188,11 +188,7 @@ fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let pruned = prune_all_null_shredded_storage(parquet_array, ctx)?;
-    let arrow_variant = match &pruned {
-        Some(pruned) => pruned.as_::<ParquetVariant>().to_arrow(options, ctx)?,
-        None => parquet_array.to_arrow(options, ctx)?,
-    };
+    let arrow_variant = to_arrow_for_unshredding(parquet_array, options, ctx)?;
     let unshredded = unshred_variant(&arrow_variant).map_err(|err| {
         let shadowed = is_shadowed_residual_error(&err);
         let err = VortexError::from(err);
@@ -207,6 +203,17 @@ fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
     export_arrow_variant_to_target(&unshredded, target_fields)
 }
 
+fn to_arrow_for_unshredding<T: ParquetVariantArrayExt>(
+    storage: &T,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowVariantArray> {
+    match prune_all_null_shredded_storage(storage, ctx)? {
+        Some(pruned) => pruned.as_::<ParquetVariant>().to_arrow(options, ctx),
+        None => storage.to_arrow(options, ctx),
+    }
+}
+
 /// Small-batch threshold for checking full validity masks when pruning all-null shredded fields
 /// before Arrow export + unshredding (e.g., Top-K late-materialization point-takes).
 const PRUNE_CHECK_VALIDITY_MAX_LEN: usize = 64;
@@ -216,10 +223,13 @@ fn is_all_null_cheap(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<b
     if array.as_constant().is_some_and(|s| s.is_null()) {
         return Ok(true);
     }
+    if !array.dtype().is_nullable() {
+        return Ok(false);
+    }
     if matches!(array.validity()?, Validity::AllInvalid) {
         return Ok(true);
     }
-    if array.len() <= PRUNE_CHECK_VALIDITY_MAX_LEN && array.dtype().is_nullable() {
+    if array.len() <= PRUNE_CHECK_VALIDITY_MAX_LEN {
         return array.all_invalid(ctx);
     }
     Ok(false)
@@ -284,9 +294,9 @@ fn prune_shredded_object_struct(
         return Ok(None);
     };
     let nfields = st.names().len();
-    // Vortex structs allow duplicate names and look up the first match.
-    // Arrow's unshredder keeps the last wrapper instead. Only prune strictly
-    // ordered names so we never change which value Arrow sees.
+    // Parquet shredded object names must be unique and sorted. Vortex structs
+    // can still contain duplicates (first match wins), and Arrow unshreds the
+    // last match. Leave such inputs untouched so pruning cannot change the winner.
     if nfields == 0 || !st.names().iter().is_sorted_by(|a, b| a < b) {
         return Ok(None);
     }
@@ -360,7 +370,7 @@ fn prune_shredded_object_struct(
                 field_st.names().clone(),
                 inner_fields,
                 field_st.len(),
-                field_st.validity()?.clone(),
+                field_st.validity()?,
             )?
             .into_array();
             kept_names.push(name);
@@ -382,19 +392,11 @@ fn prune_shredded_object_struct(
     if kept_fields.is_empty() {
         kept_names.push(st.names()[0].clone());
         kept_fields.push(st.unmasked_field(0).clone());
-        if kept_fields.len() == nfields {
-            return Ok(None);
-        }
     }
 
     Ok(Some(
-        VortexStructArray::try_new(
-            kept_names.into(),
-            kept_fields,
-            st.len(),
-            st.validity()?.clone(),
-        )?
-        .into_array(),
+        VortexStructArray::try_new(kept_names.into(), kept_fields, st.len(), st.validity()?)?
+            .into_array(),
     ))
 }
 
@@ -405,6 +407,9 @@ fn prune_all_null_shredded_storage<T: ParquetVariantArrayExt>(
     let Some(typed_value) = parquet_array.typed_value() else {
         return Ok(None);
     };
+    if !typed_value.dtype().is_struct() {
+        return Ok(None);
+    }
     let parent_has_residual = match parquet_array.value() {
         Some(v) => !is_all_null_cheap(v, ctx)?,
         None => false,
@@ -464,11 +469,7 @@ fn unshred_storage<T: ParquetVariantArrayExt>(
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let pruned = prune_all_null_shredded_storage(parquet_array, ctx)?;
-    let arrow_variant = match &pruned {
-        Some(pruned) => pruned.as_::<ParquetVariant>().to_arrow(options, ctx)?,
-        None => parquet_array.to_arrow(options, ctx)?,
-    };
+    let arrow_variant = to_arrow_for_unshredding(parquet_array, options, ctx)?;
     let unshredded = unshred_variant(&arrow_variant)?;
     if parquet_array.as_ref().dtype().is_nullable() {
         ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())
@@ -1154,8 +1155,6 @@ impl ArrowImportVTable for ParquetVariant {
 mod tests {
     use std::sync::Arc;
 
-    use super::prune_all_null_shredded_storage;
-    use crate::ParquetVariantArraySlotsExt;
     use arrow_array::Array as _;
     use arrow_array::ArrayRef as ArrowArrayRef;
     use arrow_array::StringArray;
@@ -1186,7 +1185,6 @@ mod tests {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray as VortexStructArray;
-    use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::Variant;
     use vortex_array::arrays::VariantArray;
@@ -1208,8 +1206,10 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::PARQUET_VARIANT_ARROW_EXTENSION_NAME;
+    use super::prune_all_null_shredded_storage;
     use super::unify_variant_shredding;
     use crate::ParquetVariant;
+    use crate::ParquetVariantArraySlotsExt;
 
     #[fixture]
     fn session() -> VortexSession {
