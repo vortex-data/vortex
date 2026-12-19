@@ -11875,6 +11875,7 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-channel",
+ "async-lock",
  "async-trait",
  "bytes",
  "codspeed-divan-compat",
