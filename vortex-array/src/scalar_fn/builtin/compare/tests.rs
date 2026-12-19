@@ -1975,3 +1975,23 @@ fn unspecified_order_rejects_empty_and_null_float_arrays() {
         );
     }
 }
+
+#[test]
+fn float_order_is_required_inside_nested_types() -> VortexResult<()> {
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let integer = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let compare = |dtype: DType, mode| {
+        let array = ConstantArray::new(Scalar::null(dtype), 1).into_array();
+        Compare::try_new(array.clone(), array, CompareOperator::Eq, mode)
+    };
+    for dtype in [
+        DType::List(Arc::new(float.clone()), Nullability::Nullable),
+        DType::struct_([("value", float)], Nullability::Nullable),
+    ] {
+        assert!(compare(dtype.clone(), CompareMode::default()).is_err());
+        compare(dtype, CompareMode::TOTAL_ORDER)?;
+    }
+    let ints = DType::List(Arc::new(integer), Nullability::Nullable);
+    compare(ints, CompareMode::default())?;
+    Ok(())
+}
