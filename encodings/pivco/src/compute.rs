@@ -98,12 +98,12 @@ impl<'a> BlockGather<'a> {
         };
         let block = first / block_size;
         let block_bytes = if self.view.block_is_raw(block) {
-            self.view.block_payload(block)
+            self.view.block(block).body
         } else {
             self.decoder
                 .decode_block_slice(
                     self.view.block_tree(block),
-                    self.view.block_payload(block),
+                    self.view.block(block),
                     self.view.block_len(block),
                 )
                 .map_err(map_pivco_err)?

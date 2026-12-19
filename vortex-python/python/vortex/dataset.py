@@ -705,10 +705,8 @@ class VortexDataset(pyarrow.dataset.Dataset):
         from vortex.polars_ import lazy_frame
 
         def read(columns: list[str] | None, predicate: Expr | None, limit: int | None) -> pyarrow.RecordBatchReader:
-            # The dataset reads every file without a row limit; the frame trims the batches instead.
-            del limit
             return self._dataset.to_record_batch_reader(
-                columns=columns, row_filter=self._filter_expression(predicate), concurrency=concurrency
+                columns=columns, row_filter=self._filter_expression(predicate), limit=limit, concurrency=concurrency
             )
 
         return lazy_frame(self._dataset.dtype, read)

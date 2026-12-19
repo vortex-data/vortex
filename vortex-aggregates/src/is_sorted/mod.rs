@@ -181,34 +181,20 @@ fn cache_is_sorted(array: &ArrayRef, strict: bool, result: bool) {
 pub struct IsSorted;
 
 impl IsSorted {
-    /// Build a partial scalar from a kernel's `is_sorted` result.
-    ///
-    /// Kernels that compute `is_sorted` by delegating to child arrays can call this
-    /// to package the boolean result into the partial struct format expected by the
-    /// accumulator, avoiding duplicated boilerplate.
+    /// Build a native partial from the batch and its `is_sorted` result.
     pub fn make_partial(
         batch: &ArrayRef,
         is_sorted: bool,
-        strict: bool,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Scalar> {
-        let partial_dtype = make_is_sorted_partial_dtype(batch.dtype());
+    ) -> VortexResult<IsSortedPartial> {
         if batch.is_empty() {
-            return Ok(Scalar::null(partial_dtype));
+            return Ok(IsSortedPartial::empty());
         }
-        let first_value = batch.execute_scalar(0, ctx)?.into_nullable();
-        let last_value = batch.execute_scalar(batch.len() - 1, ctx)?.into_nullable();
-        // SAFETY: We constructed partial_dtype and the children match its field dtypes exactly.
-        Ok(unsafe {
-            Scalar::struct_unchecked(
-                partial_dtype,
-                [
-                    Scalar::bool(is_sorted, Nullability::NonNullable),
-                    Scalar::bool(strict, Nullability::NonNullable),
-                    first_value,
-                    last_value,
-                ],
-            )
+
+        Ok(IsSortedPartial {
+            is_sorted,
+            first_value: Some(batch.execute_scalar(0, ctx)?.into_nullable()),
+            last_value: Some(batch.execute_scalar(batch.len() - 1, ctx)?.into_nullable()),
         })
     }
 }
@@ -475,8 +461,7 @@ impl AggregateFnVTable for IsSorted {
         let Some(is_sorted) = batch_is_sorted(batch, strict, ctx)? else {
             return Ok(false);
         };
-        let partial = IsSorted::make_partial(batch, is_sorted, strict, ctx)?;
-        let partial = self.partial_from_scalar(args, &partial)?;
+        let partial = IsSorted::make_partial(batch, is_sorted, ctx)?;
         *state =
             self.merge_partials(args, mem::replace(state, IsSortedPartial::empty()), partial)?;
         Ok(true)

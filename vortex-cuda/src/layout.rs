@@ -24,6 +24,7 @@ use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
 use vortex::array::builtins::ArrayBuiltins;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::serde::SerializeOptions;
 use vortex::array::serde::SerializedArray;
 use vortex::array::stats::Precision;
@@ -84,6 +85,8 @@ use vortex::session::VortexSession;
 use vortex::session::registry::CachedId;
 use vortex::session::registry::ReadContext;
 use vortex::utils::aliases::hash_map::HashMap;
+
+use crate::canonical::buffers_into_host;
 
 /// CUDA flat layout vtable.
 #[derive(Clone, Debug)]
@@ -169,12 +172,14 @@ impl VTable for CudaFlat {
 // Threshold to order filter and apply expression, copied from FlatLayout.
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
+/// A CUDA flat reader whose clones share one segment request and decoded array.
+#[derive(Clone)]
 pub struct CudaFlatReader {
     layout: CudaFlatLayout,
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
     session: VortexSession,
-    array: OnceLock<SharedArrayFuture>,
+    array: Arc<OnceLock<SharedArrayFuture>>,
 }
 
 impl CudaFlatReader {
@@ -253,31 +258,43 @@ impl LayoutReader for CudaFlatReader {
             .vortex_expect("Row range begin must fit within CudaFlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within CudaFlatLayout size");
+        // Register known reads early for coalescing. Even an unpolled request can be
+        // coalesced, so leave the shared cache untouched while the mask is pending.
+        let array = match mask.peek() {
+            Some(ready) if ready.all_false() => return Ok(mask),
+            Some(_) => self.array_future().left_future(),
+            None => {
+                let reader = self.clone();
+                async move { reader.array_future().await }.right_future()
+            }
+        };
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
         let expr = expr.clone();
         let session = self.session.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
-            let mut array = array.clone().await?;
             let mask = mask.await?;
-
-            if row_range.start > 0 || row_range.end < array.len() {
-                array = array.slice(row_range.clone())?;
+            if mask.all_false() {
+                return Ok(mask);
             }
+            let array = array.await?.slice(row_range)?;
+            let expr = expr.optimize_recursive()?;
+            let predicate = array.apply_bound(&expr)?.optimize_ctx(&session)?;
 
             let mask_density = mask.density();
-            let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
-                let array = array.apply_bound(&expr)?;
-                let array = array.filter(mask.clone())?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-                mask.intersect_by_rank(&array_mask)
+            let sparse = mask_density < EXPR_EVAL_THRESHOLD;
+            // Push down slices and field selection before copying, but keep the sparse filter
+            // on the host: its Boolean reduction reads the packed bits.
+            let mut predicate = buffers_into_host(predicate).await?;
+            if sparse {
+                predicate = predicate.filter(mask.clone())?;
+            }
+            let mut ctx = session.create_execution_ctx();
+            let result = predicate.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+            let array_mask = if sparse {
+                mask.intersect_by_rank(&result)
             } else {
-                let array = array.apply_bound(&expr)?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-                mask.bitand(&array_mask)
+                mask.bitand(&result)
             };
 
             tracing::debug!(
@@ -637,12 +654,17 @@ pub fn register_cuda_layout(session: &VortexSession) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use futures::TryStreamExt;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayContext;
     use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::Bool;
+    use vortex::array::arrays::BoolArray;
     use vortex::array::arrays::ConstantArray;
     use vortex::array::arrays::Dict;
     use vortex::array::arrays::PrimitiveArray;
@@ -650,10 +672,16 @@ mod tests {
     use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::struct_::StructArrayExt;
     use vortex::array::assert_arrays_eq;
+    use vortex::array::buffer::BufferHandle;
+    use vortex::array::test_harness::DeviceBytes;
+    use vortex::buffer::BitBuffer;
     use vortex::buffer::Buffer;
     use vortex::buffer::ByteBufferMut;
     use vortex::editions::CORE_2025_05_0;
     use vortex::editions::ComponentKind;
+    use vortex::expr::cast;
+    use vortex::expr::is_not_null;
+    use vortex::expr::root;
     use vortex::file::OpenOptionsSessionExt;
     use vortex::file::VortexFile;
     use vortex::file::WriteOptionsSessionExt;
@@ -661,8 +689,127 @@ mod tests {
     use vortex::io::runtime::current::CurrentThreadRuntime;
     use vortex::io::session::RuntimeSessionExt;
     use vortex::layout::scan::split_by::SplitBy;
+    use vortex::layout::segments::SegmentFuture;
 
     use super::*;
+
+    struct DeviceSegment {
+        buffer: BufferHandle,
+        requests: AtomicUsize,
+    }
+
+    impl SegmentSource for DeviceSegment {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            futures::future::ready(Ok(self.buffer.clone())).boxed()
+        }
+    }
+
+    fn device_bool_reader(fail_copy: bool) -> VortexResult<(LayoutReaderRef, Arc<DeviceSegment>)> {
+        let session = VortexSession::default();
+        let ctx = ArrayContext::empty();
+        // Logical rows 2, 6 and 12 are true, with a five-bit offset in the segment.
+        let bits = BitBuffer::from_indices(24, [7, 11, 17]).slice(5..21);
+        let array = BoolArray::from(bits).into_array();
+        let buffers = array.serialize(&ctx, &session, &SerializeOptions::default())?;
+        let segment_id = SegmentId::from(0);
+        let layout = LayoutParts::new(
+            CudaFlat,
+            array.dtype().clone(),
+            16,
+            vec![segment_id],
+            layout_children(Vec::new()),
+            CudaFlatData {
+                segment_id,
+                ctx: ReadContext::new(ctx.to_ids()),
+                array_tree: buffers[buffers.len() - 2].clone(),
+                host_buffers: Default::default(),
+            },
+        )
+        .into_typed();
+        let segment = Arc::new(DeviceSegment {
+            buffer: BufferHandle::new_device(Arc::new(DeviceBytes {
+                bytes: buffers.into_iter().flatten().collect(),
+                fail_copy,
+            })),
+            requests: AtomicUsize::new(0),
+        });
+        let reader = layout.new_reader(
+            "bool".into(),
+            Arc::<DeviceSegment>::clone(&segment),
+            &session,
+            &Default::default(),
+        )?;
+        Ok((reader, segment))
+    }
+
+    #[tokio::test]
+    async fn test_filter_all_false_skips_segment_read() -> VortexResult<()> {
+        let (reader, segment) = device_bool_reader(true)?;
+        let expr = root().bind(reader.dtype())?;
+        let ready = MaskFuture::ready(Mask::new_false(16));
+        let result = reader.filter_evaluation(&(0..16), &expr, ready)?;
+        assert!(result.await?.all_false());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+
+        let pending = MaskFuture::new(16, async {
+            tokio::task::yield_now().await;
+            Ok(Mask::new_false(16))
+        });
+        let mut result = reader.filter_evaluation(&(0..16), &expr, pending)?;
+        assert!(futures::poll!(&mut result).is_pending());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        assert!(result.await?.all_false());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filter_skips_unused_device_bits() -> VortexResult<()> {
+        // A non-nullable column's validity is known even if copying its values would fail.
+        let (reader, _) = device_bool_reader(true)?;
+        let expr = is_not_null(root()).bind(reader.dtype())?;
+        let pending = MaskFuture::new(16, async { Ok(Mask::new_true(16)) });
+        let result = reader.filter_evaluation(&(0..16), &expr, pending)?.await?;
+        assert!(result.all_true());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filter_device_bool_predicate() -> VortexResult<()> {
+        let (reader, segment) = device_bool_reader(false)?;
+        let expr = root().bind(reader.dtype())?;
+
+        // A pending filter must not prevent a ready one from registering the shared read.
+        let pending = MaskFuture::new(16, async { Ok(Mask::new_true(16)) });
+        let pending = reader.filter_evaluation(&(0..16), &expr, pending)?;
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        let dense = MaskFuture::ready(Mask::from_indices(16, [1, 2, 4, 8, 12]));
+        let result = reader.filter_evaluation(&(0..16), &expr, dense)?;
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(result.await?, Mask::from_indices(16, [2, 12]));
+        assert_eq!(pending.await?, Mask::from_indices(16, [2, 6, 12]));
+
+        // The slice starts one bit into the second byte. Widening nullability must not
+        // access the device bits while optimizing the predicate.
+        let nullable = cast(root(), reader.dtype().as_nullable()).bind(reader.dtype())?;
+        for predicate in [&expr, &nullable] {
+            let sparse = MaskFuture::ready(Mask::from_indices(12, [1, 8]));
+            let result = reader
+                .filter_evaluation(&(4..16), predicate, sparse)?
+                .await?;
+            assert_eq!(result, Mask::from_indices(12, [8]));
+        }
+
+        let all = MaskFuture::ready(Mask::new_true(16));
+        let projected = reader.projection_evaluation(&(0..16), &expr, all)?.await?;
+        let len = projected.len();
+        let parts = projected.downcast::<Bool>().into_data().into_parts(len);
+        assert!(parts.bits.is_on_device());
+        assert_eq!(parts.meta.offset(), 5);
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 
     fn fsst_node(
         symbols: Range<u64>,

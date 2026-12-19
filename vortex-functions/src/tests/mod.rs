@@ -17,6 +17,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
@@ -36,6 +37,7 @@ use vortex_expr::not_eq;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
+use vortex_session::registry::CachedId;
 
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
@@ -45,6 +47,15 @@ use crate::expr::case_when;
 use crate::expr::merge;
 use crate::expr::select;
 use crate::expr::select_exclude;
+
+/// Wraps a storage value in a foreign extension that declares no comparison claims.
+pub(crate) fn opaque_scalar(storage: impl Into<Scalar>) -> VortexResult<Scalar> {
+    static EXT_ID: CachedId = CachedId::new("test.opaque");
+    let storage = storage.into();
+    let dtype = ForeignExtDType::from_parts(*EXT_ID, vec![], storage.dtype().clone())?;
+
+    Scalar::try_extension_ref(dtype, storage)
+}
 
 #[test]
 fn test_display_tree_select() {
