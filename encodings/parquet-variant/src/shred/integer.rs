@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Arrow accepts scale-zero decimals in integer columns. Restore just those leaves to the
-//! residual, since a typed Boolean read distinguishes a decimal from an integer.
+//! Arrow can fit other integer widths and scale-zero decimals into integer columns.
+//! Keep these values in the residual so untyped reads preserve their original type.
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use parquet_variant_compute::VariantArray;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
-pub(super) fn preserve_decimals(
+pub(super) fn preserve_integer_types(
     input: &VariantArray,
     shredded: VariantArray,
 ) -> VortexResult<VariantArray> {
@@ -40,7 +40,7 @@ pub(super) fn preserve_decimals(
     Ok(VariantArray::try_new(&columns.restore(shredded.inner())?)?)
 }
 
-/// Visit only paths to integer columns and record decimal conversions in column order.
+/// Visit only paths to integer columns and record implicit casts in column order.
 enum IntegerColumns<'a> {
     Leaf(&'a ArrayRef, Vec<(usize, Vec<u8>)>),
     Object(Vec<(usize, &'a str, Self)>),
@@ -74,12 +74,18 @@ impl<'a> IntegerColumns<'a> {
     fn observe(&mut self, row: usize, value: Variant<'_, '_>) -> VortexResult<bool> {
         let mut changed = false;
         match (self, value) {
-            (
-                Self::Leaf(typed, updates),
-                decimal @ (Variant::Decimal4(_) | Variant::Decimal8(_) | Variant::Decimal16(_)),
-            ) if typed.is_valid(row) => {
+            (Self::Leaf(typed, updates), value) if typed.is_valid(row) => {
+                if matches!(
+                    (typed.data_type(), &value),
+                    (DataType::Int8, Variant::Int8(_))
+                        | (DataType::Int16, Variant::Int16(_))
+                        | (DataType::Int32, Variant::Int32(_))
+                        | (DataType::Int64, Variant::Int64(_))
+                ) {
+                    return Ok(false);
+                }
                 let mut builder = VariantBuilder::new();
-                builder.try_append_value(decimal)?;
+                builder.try_append_value(value)?;
                 updates.push((row, builder.try_finish()?.1));
                 changed = true;
             }

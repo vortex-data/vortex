@@ -38,6 +38,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -390,12 +391,16 @@ fn scalar_shredding_matches_arrow(
     #[case] dtype: DType,
     #[case] arrow_type: DataType,
 ) -> VortexResult<()> {
-    let mut builder = VariantArrayBuilder::new(11);
+    // Compare physical output where Arrow does not coerce integer widths.
+    let integer = match arrow_type {
+        DataType::Int8 => PqVariant::Int8(-2),
+        DataType::Int16 => PqVariant::Int16(128),
+        DataType::Int32 => PqVariant::Int32(70000),
+        _ => PqVariant::Int64(1_i64 << 40),
+    };
+    let mut builder = VariantArrayBuilder::new(8);
     for value in [
-        PqVariant::Int8(-2),
-        PqVariant::Int64(3),
-        PqVariant::Int16(128),
-        PqVariant::Int64(1_i64 << 40),
+        integer,
         PqVariant::Decimal4(VariantDecimal4::try_new(45, 1)?),
         PqVariant::Float(1.5),
         PqVariant::Double(2.5),
@@ -470,19 +475,56 @@ fn decimal_fallback_keeps_integer_siblings_and_existing_residuals() -> VortexRes
 }
 
 #[test]
-fn nested_integer_conversions_match_arrow() -> VortexResult<()> {
-    // Arrow can widen the first count and leave the second in residual storage
-    // without dropping the typed label on either row.
-    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
-        r#"{"count":1,"label":"small","extra":true}"#,
-        r#"{"count":70000,"label":"large"}"#,
-    ]));
-    let dtype = object(&[
-        ("count", DType::Primitive(PType::I16, Nullability::Nullable)),
-        ("label", utf8()),
-    ]);
-    let arrow_type = super::shredding_type(&dtype)?;
-    assert_shredding_matches_arrow(&json_to_variant(&json)?, dtype, &arrow_type)
+fn inferred_integer_preserves_unsampled_widths() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    rows.new_object()
+        .with_field("count", 1000_i16)
+        .with_field("label", "first")
+        .finish();
+    rows.new_object()
+        .with_field("count", 1_i8)
+        .with_field("label", "small")
+        .finish();
+    rows.new_object()
+        .with_field("count", 2_i64)
+        .with_field("label", "wide")
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let schema = InferredShredding::default()
+        .with_max_sampled_rows(1)
+        .infer_schema(&raw, &mut ctx)?
+        .unwrap();
+    let shredded = shred_into(raw.clone(), schema)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "count")?,
+        PrimitiveArray::from_option_iter([Some(1000_i16), None, None]),
+        &mut ctx
+    );
+    assert!(typed_field(&shredded, "label")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn shredded_doubles_read_as_wide_decimals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    for value in [2.0_f64.powi(128), -2.0_f64.powi(128), 1e40] {
+        rows.new_object().with_field("n", value).finish();
+    }
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let schema = object(&[("n", DType::Primitive(PType::F64, Nullability::Nullable))]);
+    let shredded = shred_into(raw.clone(), schema)?;
+    assert!(typed_field(&shredded, "n")?.all_valid(&mut ctx)?);
+    let target = DType::Decimal(DecimalDType::new(39, 0), Nullability::Nullable);
+    let expected = get(raw, &["n"], target.clone())?;
+    assert_eq!(
+        expected.validity()?.execute_mask(3, &mut ctx)?.true_count(),
+        2
+    );
+    assert_arrays_eq!(get(shredded, &["n"], target)?, expected, &mut ctx);
+    Ok(())
 }
 
 fn assert_shredding_matches_arrow(
