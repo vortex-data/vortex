@@ -536,6 +536,14 @@ def test_write_with_content_defined_chunking(tmp_path, compact: bool) -> None:
     options.write(source, dest)
     assert vx.open(dest).to_arrow(schema=source.schema).read_all().equals(source)
 
+    # A single non-nullable column exposes the exact physical cuts without combining
+    # boundaries from other columns. The default writer coalesces this into one block.
+    schema = pa.schema([pa.field("id", pa.int32(), nullable=False)])
+    ids = pa.table([pa.array(range(50_000), type=pa.int32())], schema=schema)
+    path = str(tmp_path / "cdc-splits.vortex")
+    base.with_content_defined_chunking().write(ids, path)
+    assert vx.open(path).splits() == [(0, 36_162), (36_162, 50_000)]
+
 
 def test_content_defined_chunking_rejects_invalid_options() -> None:
     with pytest.raises(ValueError, match="min_chunk_bytes"):
