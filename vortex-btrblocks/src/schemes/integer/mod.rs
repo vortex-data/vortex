@@ -6,8 +6,10 @@
 mod binned;
 mod bitpacking;
 mod delta;
+mod delta_stats;
 mod elias_fano;
 mod for_;
+mod piecewise_sequence;
 mod pivco;
 mod rle;
 mod runend;
@@ -27,6 +29,7 @@ pub(crate) use for_::FOR_V1;
 pub use for_::FoRScheme;
 #[cfg(feature = "pco")]
 pub use pco::PcoScheme;
+pub use piecewise_sequence::PiecewiseSequenceScheme;
 pub use pivco::PivcoScheme;
 pub use rle::IntRLEScheme;
 pub(crate) use rle::rle_encode;

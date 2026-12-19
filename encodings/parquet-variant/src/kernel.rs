@@ -22,6 +22,8 @@ use parquet_variant_compute::ShreddedSchemaBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get as arrow_variant_get;
+use vortex_aggregates::variant_keys::KeyFilter;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
@@ -29,7 +31,9 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
+use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
@@ -84,7 +88,53 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
+use crate::extract::visit_object_keys;
 use crate::shred::shred;
+
+/// A missing or incomplete key filter cannot rule out any lookups.
+#[derive(Debug)]
+struct ParquetVariantKeys;
+
+impl DynAggregateKernel for ParquetVariantKeys {
+    fn try_accumulate(
+        &self,
+        accumulator: &mut dyn DynAccumulator,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<VariantKeys>() else {
+            return Ok(false);
+        };
+        let storage = batch.as_::<ParquetVariant>();
+        let Some(value) = storage.value().filter(|_| storage.typed_value().is_none()) else {
+            acc.fold_partial(None)?;
+            return Ok(true);
+        };
+        let valid = storage
+            .parquet_variant_validity()
+            .execute_mask(batch.len(), ctx)?;
+        let present = value.validity()?.execute_mask(batch.len(), ctx)?;
+        let metadata = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+        let values = value.clone().execute::<VarBinViewArray>(ctx)?;
+        let metadata = metadata.resolved_views();
+        let values = values.resolved_views();
+        let mut keys = KeyFilter::default();
+        for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
+            if valid
+                && present
+                && visit_object_keys(metadata.bytes(row), values.bytes(row), |name| {
+                    keys.insert(name)
+                })
+                .is_none()
+            {
+                acc.fold_partial(None)?;
+                return Ok(true);
+            }
+        }
+        acc.fold_partial(Some(keys))?;
+        Ok(true)
+    }
+}
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
@@ -126,6 +176,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         JsonExtensionToVariantKernel,
     );
     let aggregates = session.aggregate_fns();
+    aggregates.register_aggregate_kernel(
+        ParquetVariant.id(),
+        Some(VariantKeys.id()),
+        &ParquetVariantKeys,
+    );
     aggregates.register_aggregate_kernel(
         Struct.id(),
         Some(AllNonDistinct.id()),

@@ -15,6 +15,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.piecewise-sequence",
     "vortex.pivco",
 ]
 layouts = [
@@ -25,7 +26,9 @@ dtypes = [
     "vortex.duration",
     "vortex.enum",
 ]
-aggregates = []
+aggregates = [
+    "vortex.variant_keys",
+]
 
 # The edition's full membership: the members above, plus every member of earlier
 # editions of the family.
@@ -35,6 +38,7 @@ arrays = [
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
+    "vortex.piecewise-sequence",
     "vortex.pivco",
 ]
 layouts = [
@@ -45,4 +49,6 @@ dtypes = [
     "vortex.duration",
     "vortex.enum",
 ]
-aggregates = []
+aggregates = [
+    "vortex.variant_keys",
+]

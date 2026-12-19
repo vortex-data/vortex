@@ -179,14 +179,11 @@ fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
 }
 
 fn is_infallible(expr: &BoundExpression) -> bool {
-    match expr {
-        BoundExpression::Root { .. } => true,
-        BoundExpression::Scalar {
-            scalar_fn,
-            children,
-            ..
-        } => scalar_fn.signature().is_infallible() && children.iter().all(is_infallible),
-    }
+    let Some(scalar_fn) = expr.as_scalar() else {
+        return true;
+    };
+
+    scalar_fn.signature().is_infallible() && expr.children().iter().all(is_infallible)
 }
 
 const SCANS: usize = 16;

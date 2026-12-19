@@ -98,6 +98,15 @@ pub(super) fn scalar_at(
         .slot(PiecewiseSequenceSlots::MULTIPLIERS)?
         .ok_or_else(|| vortex_err!("PiecewiseSequence multipliers slot is missing"))?
         .execute_scalar(located.piece, ctx)?;
+    if let (Some(PValue::I64(start)), Some(PValue::I64(step))) = (
+        start.as_primitive().pvalue(),
+        multiplier.as_primitive().pvalue(),
+    ) {
+        let offset = u64::try_from(index - located.start)?;
+        return Ok(Scalar::from(super::vtable::signed_value(
+            start, step, offset,
+        )));
+    }
     let start = unsigned_scalar_usize(&start)?;
     let multiplier = unsigned_scalar_usize(&multiplier)?;
     let offset = (index - located.start)

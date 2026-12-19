@@ -23,7 +23,7 @@ pub(super) const FULL_ARRAY_DECODE_RATIO: usize = 8;
 /// share a cursor so gaps cost no allocations and each touched block decodes once.
 pub(super) fn gather(
     array: ArrayView<'_, Binned>,
-    mut rows: impl Iterator<Item = (usize, usize)>,
+    rows: impl Iterator<Item = (usize, usize)>,
     len: usize,
     validity: Validity,
     ctx: &mut ExecutionCtx,
@@ -36,6 +36,7 @@ pub(super) fn gather(
     let decoder = Decoder::new(data)?;
     let mut out = vec![0; len];
     let mut scratch = Vec::new();
+    let mut rows = rows.peekable();
     let next = Cell::new(rows.next());
     ids.data().try_for_each_selected_block(
         ids.len(),
@@ -44,8 +45,21 @@ pub(super) fn gather(
                 .is_some_and(|(row, _)| row + data.offset() < start + n)
         },
         |b, start, syms| {
+            let block = decoder.block(b, syms)?;
+            // For one hit, walk only its residual lane. With multiple hits,
+            // amortize the four-lane unpack across all rows in the block.
+            if let Some((row, dst)) = next.get()
+                && rows
+                    .peek()
+                    .is_none_or(|&(r, _)| r + data.offset() >= start + syms.len())
+            {
+                out[dst] = block.value(row + data.offset() - start)?;
+                next.set(rows.next());
+                return Ok(());
+            }
+
             scratch.resize(syms.len(), 0);
-            decoder.block(b, syms)?.unpack(&mut scratch);
+            block.unpack(&mut scratch);
             while let Some((row, dst)) = next.get() {
                 let pos = row + data.offset() - start;
                 if pos >= syms.len() {

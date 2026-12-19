@@ -89,6 +89,7 @@ impl CompressionMode {
                     boolean::BoolSparseScheme.id(),
                     boolean::BoolPivcoScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::PiecewiseSequenceScheme.id(),
                     float::FloatRLEScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
@@ -383,6 +384,7 @@ mod tests {
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
     use vortex_array::arrays::Patched;
+    use vortex_array::arrays::PiecewiseSequence;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
@@ -663,6 +665,41 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[rstest]
+    #[case::preview(false, true)]
+    #[case::unregistered(true, false)]
+    #[case::unstable(true, true)]
+    fn piecewise_sequence_requires_an_enabled_writer(
+        #[case] unstable: bool,
+        #[case] registered: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        if registered {
+            session.arrays().register(PiecewiseSequence);
+        }
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let id = integer::PiecewiseSequenceScheme.id();
+        let has = |preset: &BtrBlocksCompressorBuilder| {
+            preset.allowed_schemes().iter().any(|s| s.id() == id)
+        };
+        assert_eq!(has(&builder), unstable && registered);
+        assert_eq!(has(&builder.clone().with_compact()), unstable && registered);
+        assert!(!has(&builder.only_cuda_compatible()));
+        Ok(())
     }
 
     #[rstest]

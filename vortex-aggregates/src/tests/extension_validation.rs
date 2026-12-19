@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Extrema over an extension type whose storage values can fail validation.
+//! Aggregates over an extension type whose storage values can fail validation.
 
 use std::fmt::Debug;
 use std::sync::LazyLock;
@@ -12,9 +12,14 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFn;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -24,6 +29,7 @@ use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -31,6 +37,7 @@ use vortex_error::vortex_ensure;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
+use crate::is_constant::IsConstant;
 use crate::max::Max;
 use crate::min::Min;
 use crate::min_max::MinMax;
@@ -118,6 +125,30 @@ impl ExtVTable for NonZero {
 
         Ok(storage_value)
     }
+}
+
+#[test]
+fn is_constant_only_reads_nested_scalars_for_partial_export() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Reading the second list as a scalar fails validation on the zero.
+    let elements = NonZero::array(buffer![1i64, 2, 0, 3].into_array())?;
+    let lists = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
+    let codes = ConstantArray::new(Scalar::from(1u64), 4096).into_array();
+    let dict = DictArray::try_new(codes, lists.clone())?.into_array();
+    let run = RunEnd::try_new(buffer![4u64].into_array(), lists.slice(1..2)?, &mut ctx)?;
+
+    let aggregate = AggregateFn::new(IsConstant, EmptyOptions).erased();
+    let mut lhs = aggregate.accumulator(lists.dtype())?;
+    let mut rhs = aggregate.accumulator(lists.dtype())?;
+    lhs.accumulate(&dict, &mut ctx)?;
+    rhs.accumulate(&run.into_array(), &mut ctx)?;
+    lhs.merge_from(rhs.as_mut())?;
+    assert_eq!(lhs.final_scalar()?, Scalar::from(true));
+    assert_non_zero_error(lhs.partial_scalar(), "0");
+
+    lhs.accumulate(&lists.slice(0..1)?, &mut ctx)?;
+    assert_eq!(lhs.finish()?, Scalar::from(false));
+    Ok(())
 }
 
 #[rstest]

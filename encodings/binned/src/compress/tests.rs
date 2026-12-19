@@ -73,13 +73,13 @@ fn test_binned_f64_roundtrip_specials_and_nulls() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Slice across block boundary (8192)
+    // Slice across several blocks.
     let sliced = encoded.as_array().slice(5000..12_000)?;
     let expected_slice = prim.as_array().slice(5000..12_000)?;
     assert_arrays_eq!(sliced, expected_slice, &mut ctx);
 
     // Scalar access across blocks
-    for idx in [0, 7, 100, 8191, 8192, 19_999] {
+    for idx in [0, 7, 100, 2047, 2048, 8191, 8192, 19_999] {
         let actual = encoded.as_array().execute_scalar(idx, &mut ctx)?;
         let expected = prim.as_array().execute_scalar(idx, &mut ctx)?;
         assert_eq!(actual, expected, "scalar_at mismatch at {idx}");
@@ -283,6 +283,48 @@ fn test_binned_i64_u64_compare_take_filter() -> VortexResult<()> {
             .as_array()
             .compare(rhs_u64, CompareOperator::Gt, CompareMode::TOTAL_ORDER)?;
     assert_arrays_eq!(actual_gt, expected_gt, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn pow2_checks_the_entire_signed_input_and_ignores_null_payloads() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let mut values = vec![1_i16; 16_385];
+    values[16_384] = i16::MAX;
+    let input = PrimitiveArray::from_iter(values.iter().copied());
+    let encoded = Binned::encode_pow2(input.as_view(), &mut ctx)?;
+    assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
+
+    values[16_383] = -1;
+    let negative = PrimitiveArray::from_iter(values.iter().copied());
+    let err = Binned::encode_pow2(negative.as_view(), &mut ctx).unwrap_err();
+    assert!(err.to_string().contains("non-negative signed integers"));
+    let validity = Validity::from_iter(values.iter().map(|&x| x >= 0));
+    let nullable = PrimitiveArray::new(Buffer::from(values), validity);
+    let encoded = Binned::encode_pow2(nullable.as_view(), &mut ctx)?;
+    assert_arrays_eq!(encoded.into_array(), nullable.into_array(), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn pow2_accepts_only_nonnegative_i64_values() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let input = PrimitiveArray::from_iter([0_i64, 1, i64::MAX]);
+    let encoded = Binned::encode_pow2(input.as_view(), &mut ctx)?;
+    assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
+
+    // The all-valid path borrows the i64 buffer. The nullable path must check
+    // valid lanes even when a more negative value is hidden behind a null.
+    let negative = PrimitiveArray::from_iter([0_i64, 1, i64::MIN]);
+    let mixed = PrimitiveArray::new(
+        Buffer::from(vec![i64::MIN, -1, i64::MAX]),
+        Validity::from_iter([false, true, true]),
+    );
+    for (array, expected) in [(negative, i64::MIN), (mixed, -1)] {
+        let err = Binned::encode_pow2(array.as_view(), &mut ctx).unwrap_err();
+        let message = format!("non-negative signed integers, got {expected}");
+        assert!(err.to_string().contains(&message));
+    }
     Ok(())
 }
 

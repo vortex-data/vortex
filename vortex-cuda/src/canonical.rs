@@ -106,7 +106,10 @@ pub trait CanonicalCudaExt {
 /// Migrating the values of a nullable array without its validity leaves the mask on the
 /// device, and the first host read of it — canonicalising to Arrow, say — panics in
 /// `BufferHandle::unwrap_host`.
-async fn validity_into_host(validity: Validity, ctx: &mut ExecutionCtx) -> VortexResult<Validity> {
+pub(crate) async fn validity_into_host(
+    validity: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Validity> {
     let Validity::Array(array) = validity else {
         return Ok(validity);
     };

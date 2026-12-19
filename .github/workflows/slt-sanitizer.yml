@@ -5,13 +5,16 @@ on:
     paths:
       - .github/workflows/slt-sanitizer.yml
       - .github/workflows/duckdb-r2.yml
-      - scripts/duckdb-r2-prepare.sh
-      - scripts/duckdb-r2-resolve.sh
+      - .github/scripts/duckdb-r2-prepare.sh
+      - .github/scripts/duckdb-r2-resolve.sh
       - vortex-duckdb/build.rs
       - .github/scripts/slt-sanitizer.sh
-  schedule:
-    - cron: "37 4 * * *"
-  workflow_dispatch: { }
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to check"
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -29,7 +32,7 @@ env:
 jobs:
   duckdb-mirror:
     name: "Mirror instrumented DuckDB to R2"
-    if: github.event.pull_request.draft != true && github.event_name == 'pull_request'
+    if: github.event.pull_request.draft != true && github.event_name == 'pull_request' && !inputs.ref
     uses: ./.github/workflows/duckdb-r2.yml
     with:
       sanitizers: "address thread"
@@ -43,10 +46,16 @@ jobs:
       fail-fast: false
       matrix:
         sanitizer: [address, thread]
+    # Asan has some initial leaks, keep this optional till we fix them.
+    # thread sanitizer found a data race in DuckDB, this shouldn't block
+    # releases. TODO(myrrc) remove this
+    continue-on-error: ${{ matrix.sanitizer != '' && inputs.ref != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ inputs.ref }}
       - uses: ./.github/actions/setup-prebuild
         with:
           extra-toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
@@ -76,19 +85,3 @@ jobs:
             run: ./vortex-sqllogictest/slt/clickbench/generate_data.sh
       - name: Run tests with ${{ matrix.sanitizer }}
         run: ./.github/scripts/slt-sanitizer.sh ${{ matrix.sanitizer }} --no-fail-fast
-
-  report:
-    name: "Report sanitizer failures"
-    needs: slt
-    if: ${{ github.event_name == 'schedule' && failure() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - name: Update sanitizer failure issue
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./.github/scripts/slt-sanitizer-report.sh
