@@ -186,14 +186,13 @@ pub fn unify_variant_shredding(array: ArrayRef, ctx: &mut ExecutionCtx) -> Vorte
     prepare_variant_for_export_with_mode(array, None, PrepareMode::Unify, None, ctx)
 }
 
-fn export_unshredded_storage_to_target(
-    parquet_array: ArrayView<'_, ParquetVariant>,
+fn export_unshredded_storage_to_target<T: ParquetVariantArrayExt>(
+    parquet_array: &T,
     target_fields: &Fields,
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let prepared = prepare_unshredding(parquet_array, None, ctx)?;
-    let arrow_variant = prepared.to_arrow(options, ctx)?;
+    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
     let unshredded = unshred_variant(&arrow_variant).map_err(|err| {
         let shadowed = is_shadowed_residual_error(&err);
         let err = VortexError::from(err);
@@ -248,7 +247,15 @@ fn unshred_storage(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let prepared = prepare_unshredding(parquet_array, None, ctx)?;
-    let arrow_variant = prepared.to_arrow(&ArrowExportOptions::default(), ctx)?;
+    unshred_prepared_storage(&prepared, &ArrowExportOptions::default(), ctx)
+}
+
+fn unshred_prepared_storage<T: ParquetVariantArrayExt>(
+    parquet_array: &T,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let arrow_variant = parquet_array.to_arrow(options, ctx)?;
     let unshredded = unshred_variant(&arrow_variant)?;
     if parquet_array.as_ref().dtype().is_nullable() {
         ParquetVariant::from_arrow_variant_nullable(&unshredded, &ctx.session().arrow())
@@ -998,8 +1005,9 @@ impl ArrowExportVTable for ParquetVariant {
             let has_typed_value = parquet_array.typed_value().is_some();
 
             if request_has_value && !request_has_typed_value && has_typed_value {
+                let prepared = prepare_unshredding(parquet_array, None, ctx)?;
                 return Ok(ArrowExport::Exported(export_unshredded_storage_to_target(
-                    parquet_array,
+                    &prepared,
                     fields,
                     options,
                     ctx,
