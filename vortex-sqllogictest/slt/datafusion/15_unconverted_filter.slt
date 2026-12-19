@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# A filter Vortex cannot convert is still applied by the scan, in DataFusion on
+# the rows it read, so no FilterExec remains and a limit pushed into the scan
+# counts matching rows only. Division is not converted.
+
+statement ok
+CREATE EXTERNAL TABLE unconverted_filter (
+    id INT NOT NULL,
+    b INT NOT NULL
+)
+STORED AS vortex
+LOCATION '${WORK_DIR}/unconverted_filter/';
+
+statement ok
+INSERT INTO unconverted_filter VALUES
+    (0, 0), (1, 3), (2, 0), (3, 2), (4, 0), (5, 2), (6, 1), (7, 2);
+
+query TT
+EXPLAIN SELECT id FROM unconverted_filter WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 LIMIT 2;
+----
+logical_plan
+01)Projection: unconverted_filter.id
+02)--Limit: skip=0, fetch=2
+03)----Filter: CASE WHEN unconverted_filter.b != Int32(0) THEN Int64(12) / CAST(unconverted_filter.b AS Int64) ELSE Int64(0) END = Int64(6)
+04)------TableScan: unconverted_filter projection=[id, b], partial_filters=[CASE WHEN unconverted_filter.b != Int32(0) THEN Int64(12) / CAST(unconverted_filter.b AS Int64) ELSE Int64(0) END = Int64(6)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/unconverted_filter/<slt:ignore>_0.vortex]]}, projection=[id], limit=2, file_type=vortex, predicate: CASE WHEN b@1 != 0 THEN 12 / CAST(b@1 AS Int64) ELSE 0 END = 6
+
+query I
+SELECT id FROM unconverted_filter WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 LIMIT 2;
+----
+3
+5
+
+statement ok
+CREATE EXTERNAL TABLE unconverted_filter_v2 (
+    id INT NOT NULL,
+    b INT NOT NULL
+)
+STORED AS vortex
+LOCATION '${WORK_DIR}/unconverted_filter_v2/'
+OPTIONS(scan_v2 'true');
+
+statement ok
+INSERT INTO unconverted_filter_v2 VALUES
+    (0, 0), (1, 3), (2, 0), (3, 2), (4, 0), (5, 2), (6, 1), (7, 2);
+
+query TT
+EXPLAIN SELECT id FROM unconverted_filter_v2 WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 LIMIT 2;
+----
+logical_plan
+01)Projection: unconverted_filter_v2.id
+02)--Limit: skip=0, fetch=2
+03)----Filter: CASE WHEN unconverted_filter_v2.b != Int32(0) THEN Int64(12) / CAST(unconverted_filter_v2.b AS Int64) ELSE Int64(0) END = Int64(6)
+04)------TableScan: unconverted_filter_v2 projection=[id, b], partial_filters=[CASE WHEN unconverted_filter_v2.b != Int32(0) THEN Int64(12) / CAST(unconverted_filter_v2.b AS Int64) ELSE Int64(0) END = Int64(6)]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/unconverted_filter_v2/<slt:ignore>_0.vortex]]}, projection=[id], limit=2, file_type=vortex, predicate: CASE WHEN b@1 != 0 THEN 12 / CAST(b@1 AS Int64) ELSE 0 END = 6
+
+query I
+SELECT id FROM unconverted_filter_v2 WHERE CASE WHEN b <> 0 THEN 12 / b ELSE 0 END = 6 LIMIT 2;
+----
+3
+5

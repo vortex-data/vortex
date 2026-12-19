@@ -6,11 +6,12 @@
 //! Byte-index lookup tables drive `tbl` shuffles for 1-, 2-, 4-, and 8-byte elements.
 
 use core::arch::aarch64::vld1_u8;
-use core::arch::aarch64::vld1q_u8;
-use core::arch::aarch64::vqtbl1q_u8;
 use core::arch::aarch64::vst1_u8;
-use core::arch::aarch64::vst1q_u8;
 use core::arch::aarch64::vtbl1_u8;
+
+use fearless_simd::Neon;
+use fearless_simd::prelude::*;
+use fearless_simd::u8x16;
 
 use super::super::bits::MaskBits;
 use super::super::bits::for_each_mask_word;
@@ -32,7 +33,8 @@ fn density_band<T>() -> Option<std::ops::Range<f64>> {
 
 /// Choose the kernel for this element width, if one applies to this mask.
 pub(super) fn select_kernel<T, const IN_PLACE: bool>(density: f64) -> Option<Kernel> {
-    if !density_band::<T>()?.contains(&density) {
+    if !std::arch::is_aarch64_feature_detected!("neon") || !density_band::<T>()?.contains(&density)
+    {
         return None;
     }
 
@@ -54,6 +56,21 @@ static IDX_LUT_16: ShuffleTable<256, 16> = ShuffleTable(compress_lut::<256, 16>(
 static IDX_LUT_32: ShuffleTable<16, 16> = ShuffleTable(compress_lut::<16, 16>(4, 4));
 static IDX_LUT_64: ShuffleTable<4, 16> = ShuffleTable(compress_lut::<4, 16>(2, 8));
 
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn load_16(src: *const u8) -> u8x16<Neon> {
+    // SAFETY: the caller provides 16 readable bytes.
+    let bytes = unsafe { src.cast::<[u8; 16]>().read_unaligned() };
+    u8x16::from_slice(Neon::assume_supported(), &bytes)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn store_16(dst: *mut u8, value: u8x16<Neon>) {
+    // SAFETY: the caller provides 16 writable bytes.
+    unsafe { dst.cast::<[u8; 16]>().write_unaligned(value.to_array()) };
+}
+
 /// Generate a NEON `tbl` kernel for one element width.
 macro_rules! neon_compress_kernel {
     (
@@ -63,18 +80,19 @@ macro_rules! neon_compress_kernel {
         $lanes:literal,idx_lut:
         $idx_lut:ident,load:
         $load:ident,tbl:
-        $tbl:ident,store:
+        $tbl:path,store:
         $store:ident
     ) => {
         /// # Safety
         ///
-        /// The pointer contract of [`compress`](super::compress) /
+        /// The CPU must support NEON and the pointer contract of [`compress`](super::compress) /
         /// [`compress_in_place`](super::compress_in_place) must hold.
         #[expect(
             clippy::cast_possible_truncation,
             reason = "deliberate submask narrowing"
         )]
         #[inline]
+        #[target_feature(enable = "neon")]
         unsafe fn $word_fn<const IN_PLACE: bool>(
             src: *const u8,
             dst: *mut u8,
@@ -131,8 +149,9 @@ macro_rules! neon_compress_kernel {
 
         /// # Safety
         ///
-        /// The pointer contract of [`compress`](super::compress) /
+        /// The CPU must support NEON and the pointer contract of [`compress`](super::compress) /
         /// [`compress_in_place`](super::compress_in_place) must hold.
+        #[target_feature(enable = "neon")]
         pub(super) unsafe fn $walk_fn<const IN_PLACE: bool>(
             src: *const u8,
             dst: *mut u8,
@@ -165,9 +184,9 @@ neon_compress_kernel!(
     elem_size: 2,
     lanes: 8,
     idx_lut: IDX_LUT_16,
-    load: vld1q_u8,
-    tbl: vqtbl1q_u8,
-    store: vst1q_u8
+    load: load_16,
+    tbl: u8x16::swizzle_dyn,
+    store: store_16
 );
 
 neon_compress_kernel!(
@@ -175,9 +194,9 @@ neon_compress_kernel!(
     elem_size: 4,
     lanes: 4,
     idx_lut: IDX_LUT_32,
-    load: vld1q_u8,
-    tbl: vqtbl1q_u8,
-    store: vst1q_u8
+    load: load_16,
+    tbl: u8x16::swizzle_dyn,
+    store: store_16
 );
 
 neon_compress_kernel!(
@@ -185,7 +204,7 @@ neon_compress_kernel!(
     elem_size: 8,
     lanes: 2,
     idx_lut: IDX_LUT_64,
-    load: vld1q_u8,
-    tbl: vqtbl1q_u8,
-    store: vst1q_u8
+    load: load_16,
+    tbl: u8x16::swizzle_dyn,
+    store: store_16
 );

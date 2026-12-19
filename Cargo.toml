@@ -2,6 +2,7 @@
 members = [
     # Core crates in dependency order
     "vortex-array-macros",
+    "vortex-hegel",
     "vortex-error",
     "vortex-buffer",
     "vortex-compute",
@@ -14,7 +15,9 @@ members = [
     "vortex-cloud",
     "vortex-array",
     "vortex-functions",
+    "vortex-aggregates",
     "vortex-expr",
+    "vortex-extensions/vortex-temporal",
     "vortex-arrow",
     "vortex-row",
     "vortex-compressor",
@@ -30,7 +33,6 @@ members = [
     "vortex-datafusion",
     "vortex-duckdb",
     "vortex-cuda",
-    "vortex-cuda/cub",
     "vortex-cuda/driver",
     "vortex-cuda/ffi",
     "vortex-cuda/gpu-scan-cli",
@@ -53,9 +55,11 @@ members = [
     "encodings/decimal-byte-parts",
     "encodings/sequence",
     "encodings/alp",
+    "encodings/binned",
     "encodings/datetime-parts",
     "encodings/fsst",
     "encodings/pco",
+    "encodings/pivco",
     "encodings/sparse",
     "encodings/zigzag",
     "encodings/zstd",
@@ -64,6 +68,7 @@ members = [
     "encodings/onpair",
     "encodings/elias-fano",
     # Extensions
+    "vortex-extensions/vortex-enum",
     "vortex-extensions/vortex-json",
     "vortex-extensions/vortex-spatial",
     "vortex-extensions/vortex-tensor",
@@ -126,6 +131,7 @@ base16ct = "1.0.0"
 base64 = "0.23.1"
 bigdecimal = "0.4.8"
 bindgen = "0.72.0"
+binned = { version = "=0.1.0-unstable.3", features = ["std"] }
 bit-vec = "0.10.1"
 bitvec = "1.0.1"
 bytes = "1.11.1"
@@ -135,7 +141,6 @@ cbindgen = "0.29.0"
 # `-Tp <file>` and puts `/WX-` before the file, so the Windows CI build of libmimalloc-sys fails.
 # Remove the pin when sccache supports `-Tp`.
 cc = "=1.8.0"
-cfg-if = "1.0.4"
 chrono = "0.4.45"
 clap = "4.5"
 criterion = { package = "codspeed-criterion-compat-walltime", version = "6.0.0" }
@@ -166,7 +171,7 @@ env_logger = "0.11"
 fastlanes = { version = "0.8.3", features = ["runtime"] }
 fearless_simd = "1.2.0"
 fearless_simd_macros = "0.1.0"
-flatbuffers = "25.2.10"
+flatbuffers = "26.12.11"
 fsst-rs = "0.7.0"
 futures = { version = "0.3.31", default-features = false }
 fuzzy-matcher = "0.3"
@@ -185,7 +190,7 @@ glob = "0.3.2"
 goldenfile = "1"
 half = { version = "2.7.1", features = ["std", "num-traits"] }
 hashbrown = "0.17.1"
-hegeltest = "0.28.7"
+hegeltest = "0.54.3"
 http = "1.5.0"
 humansize = "2.1.3"
 indicatif = "0.18.0"
@@ -195,6 +200,7 @@ itertools = "0.14.0"
 jiff = "1.0.0"
 jni = { version = "0.22.0" }
 lasso = { version = "0.7", features = ["multi-threaded", "inline-more"] }
+libc = "0.2"
 libfuzzer-sys = "0.4"
 libloading = "0.8"
 liblzma = "0.4"
@@ -224,6 +230,7 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
+pivco = { version = "=0.1.0-unstable.7", features = ["std"] }
 primitive-types = { version = "0.14.0" }
 proc-macro2 = "1.0.95"
 prost = "0.14"
@@ -252,7 +259,7 @@ rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 rustc-hash = "2.1.1"
 rustix = { version = "1.1", features = ["fs"] }
-serde = "1.0.221"
+serde = "1.0.228"
 serde_json = "1.0.138"
 serde_test = "1.0.176"
 sha2 = "0.11.0"
@@ -263,7 +270,6 @@ smallvec = "1.15.2"
 smol = "2.0.2"
 spatialbench = "0.2"
 static_assertions = "1.1"
-strum = "0.28"
 syn = { version = "3.0.4", features = ["full"] }
 sysinfo = "0.38.0"
 tabled = { version = "0.21.0", default-features = false }
@@ -303,10 +309,12 @@ zstd = { version = "0.14.3", default-features = false, features = [
 
 # BEGIN crates published by this project
 vortex = { version = "0.1.0", path = "./vortex" }
+vortex-aggregates = { version = "0.1.0", path = "./vortex-aggregates", default-features = false }
 vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
 vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
 vortex-arrow = { version = "0.1.0", path = "./vortex-arrow", default-features = false }
+vortex-binned = { version = "0.1.0", path = "./encodings/binned", default-features = false }
 vortex-btrblocks = { version = "0.1.0", path = "./vortex-btrblocks", default-features = false }
 vortex-buffer = { version = "0.1.0", path = "./vortex-buffer", default-features = false }
 vortex-bytebool = { version = "0.1.0", path = "./encodings/bytebool", default-features = false }
@@ -318,12 +326,15 @@ vortex-datetime-parts = { version = "0.1.0", path = "./encodings/datetime-parts"
 vortex-decimal-byte-parts = { version = "0.1.0", path = "encodings/decimal-byte-parts", default-features = false }
 vortex-edition = { version = "0.1.0", path = "./vortex-edition", default-features = false }
 vortex-elias-fano = { version = "0.1.0", path = "./encodings/elias-fano", default-features = false }
+vortex-enum = { version = "0.1.0", path = "./vortex-extensions/vortex-enum", default-features = false }
 vortex-error = { version = "0.1.0", path = "./vortex-error", default-features = false }
 vortex-expr = { version = "0.1.0", path = "./vortex-expr", default-features = false }
 vortex-fastlanes = { version = "0.1.0", path = "./encodings/fastlanes", default-features = false }
 vortex-file = { version = "0.1.0", path = "./vortex-file", default-features = false }
 vortex-fsst = { version = "0.1.0", path = "./encodings/fsst", default-features = false }
 vortex-functions = { version = "0.1.0", path = "./vortex-functions", default-features = false }
+# Path-only: a test-only, unpublished crate, stripped from published dev-dependencies.
+vortex-hegel = { path = "./vortex-hegel" }
 vortex-io = { version = "0.1.0", path = "./vortex-io", default-features = false }
 vortex-ipc = { version = "0.1.0", path = "./vortex-ipc", default-features = false }
 vortex-json = { version = "0.1.0", path = "./vortex-extensions/vortex-json", default-features = false }
@@ -333,12 +344,14 @@ vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-feature
 vortex-onpair = { version = "0.1.0", path = "./encodings/onpair", default-features = false }
 vortex-parquet-variant = { version = "0.1.0", path = "./encodings/parquet-variant" }
 vortex-pco = { version = "0.1.0", path = "./encodings/pco", default-features = false }
+vortex-pivco = { version = "0.1.0", path = "./encodings/pivco", default-features = false }
 vortex-row = { version = "0.1.0", path = "./vortex-row", default-features = false }
 vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = false }
 vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }
 vortex-session = { version = "0.1.0", path = "./vortex-session", default-features = false }
 vortex-sparse = { version = "0.1.0", path = "./encodings/sparse", default-features = false }
 vortex-spatial = { version = "0.1.0", path = "./vortex-extensions/vortex-spatial", default-features = false }
+vortex-temporal = { version = "0.1.0", path = "./vortex-extensions/vortex-temporal", default-features = false }
 vortex-tensor = { version = "0.1.0", path = "./vortex-extensions/vortex-tensor", default-features = false }
 vortex-utils = { version = "0.1.0", path = "./vortex-utils", default-features = false }
 vortex-uuid = { version = "0.1.0", path = "./vortex-extensions/vortex-uuid", default-features = false }

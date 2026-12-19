@@ -6,12 +6,10 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::RecursiveCanonical;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::MinMaxResult;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::arrays::ConstantArray;
 use crate::assert_arrays_eq;
 use crate::builders::builder_with_capacity_in;
@@ -134,17 +132,18 @@ fn expected_cast_array(array: &ArrayRef, target_dtype: &DType, ctx: &mut Executi
 }
 
 fn test_cast_to_non_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
-    // DType::Null has no non-nullable form
-    if &DType::Null == array.dtype() || !array.dtype().is_nullable() {
+    if !array.dtype().is_nullable() {
         return;
     }
+    let Some(target_dtype) = array.dtype().try_as_nonnullable() else {
+        return;
+    };
 
     if array
         .invalid_count(ctx)
         .vortex_expect("invalid_count should succeed in conformance test")
         == 0
     {
-        let target_dtype = array.dtype().as_nonnullable();
         let expected_non_nullable = expected_cast_array(array, &target_dtype, ctx);
 
         let non_nullable = cast_and_execute(array, target_dtype, ctx)
@@ -155,7 +154,7 @@ fn test_cast_to_non_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
             .vortex_expect("non-nullable arrays can cast to nullable");
         assert_arrays_eq!(back_to_nullable, array, ctx);
     } else {
-        cast_and_execute(array, array.dtype().as_nonnullable(), ctx)
+        cast_and_execute(array, target_dtype, ctx)
             .err()
             .unwrap_or_else(|| {
                 vortex_panic!(
@@ -226,12 +225,20 @@ fn test_cast_to_primitive(
     test_round_trip: bool,
     ctx: &mut ExecutionCtx,
 ) {
-    let maybe_min_max = min_max(array, ctx, NumericalAggregateOpts::default())
-        .vortex_expect("cast should succeed in conformance test");
+    let canonical = array
+        .clone()
+        .execute::<Canonical>(ctx)
+        .vortex_expect("canonical execution should succeed in conformance test")
+        .into_array();
+    let out_of_range = (0..canonical.len())
+        .map(|idx| {
+            canonical
+                .execute_scalar(idx, ctx)
+                .vortex_expect("scalar_at should succeed in conformance test")
+        })
+        .find(|value| !value.is_null() && !fits(value, target_ptype));
 
-    if let Some(MinMaxResult { min, max }) = maybe_min_max
-        && (!fits(&min, target_ptype) || !fits(&max, target_ptype))
-    {
+    if let Some(value) = out_of_range {
         cast_and_execute(
             &array.clone(),
             DType::Primitive(target_ptype, array.dtype().nullability()),
@@ -240,10 +247,9 @@ fn test_cast_to_primitive(
         .err()
         .unwrap_or_else(|| {
             vortex_panic!(
-                "Cast must fail because some values are out of bounds. {} {:?} {:?} {} {}",
+                "Cast must fail because value {:?} is out of bounds for {}. {} {}",
+                value,
                 target_ptype,
-                min,
-                max,
                 array,
                 array.display_values(ctx),
             )

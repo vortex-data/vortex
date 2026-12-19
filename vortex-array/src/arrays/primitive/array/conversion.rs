@@ -11,6 +11,7 @@ use vortex_error::vortex_panic;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::arrays::PrimitiveArray;
+use crate::buffer::BoundedBufferMut;
 use crate::dtype::NativePType;
 use crate::validity::Validity;
 
@@ -66,6 +67,10 @@ impl PrimitiveArray {
     /// Try to extract a mutable buffer from the PrimitiveArray with zero copy.
     pub fn try_into_buffer_mut<T: NativePType>(self) -> Result<BufferMut<T>, Buffer<T>> {
         self.into_data().try_into_buffer_mut()
+    }
+
+    pub fn try_buffer_mut<T: NativePType>(&mut self) -> Option<BoundedBufferMut<'_, T>> {
+        unsafe { self.try_data_mut() }?.try_buffer_mut()
     }
 }
 

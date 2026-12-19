@@ -18,6 +18,7 @@ use parquet_variant_compute::json_to_variant;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::unshred_variant;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
@@ -35,6 +36,7 @@ use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
 use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
+use vortex_parquet_variant::unify_variant_shredding;
 
 const ROWS: &[Option<&str>] = &[
     None,
@@ -161,10 +163,13 @@ fn roundtrip(case: Case) -> VortexResult<()> {
         .with_row_range(start as u64..end as u64)
         .into_array_iter(&*RUNTIME)?
         .read_all()?;
-    let mut check = |array: &ArrayRef, range: std::ops::Range<usize>| -> VortexResult<()> {
+    let check = |array: &ArrayRef,
+                 range: std::ops::Range<usize>,
+                 ctx: &mut ExecutionCtx|
+     -> VortexResult<()> {
         assert_eq!(array.len(), range.len());
         for (row, index) in range.enumerate() {
-            let got = array.execute_scalar(row, &mut ctx)?;
+            let got = array.execute_scalar(row, ctx)?;
             assert!(
                 variant_scalars_equal(&got, &expected[index]),
                 "row {index}: {got:?} vs {:?}",
@@ -173,11 +178,12 @@ fn roundtrip(case: Case) -> VortexResult<()> {
         }
         Ok(())
     };
-    check(&full, 0..expected.len())?;
-    check(&partial, start..end)?;
-    let exported = full.execute_arrow(Some(&field), &mut SESSION.create_execution_ctx())?;
+    check(&full, 0..expected.len(), &mut ctx)?;
+    check(&partial, start..end, &mut ctx)?;
+    let unified = unify_variant_shredding(full, &mut ctx)?;
+    let exported = unified.execute_arrow(Some(&field), &mut ctx)?;
     let restored = SESSION.arrow().from_arrow_array(exported, &field)?;
-    check(&restored, 0..expected.len())
+    check(&restored, 0..expected.len(), &mut ctx)
 }
 
 fuzz_target!(|case: Case| {

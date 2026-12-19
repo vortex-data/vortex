@@ -3,11 +3,23 @@
 
 //! Looking codes up in dictionary values.
 
+use std::collections::hash_map::Entry;
+
+use rustc_hash::FxHashMap;
+use vortex_array::AnyCanonical;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::IntegerPType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_mask::Mask;
 
 use crate::arrays::shared::Shared;
 use crate::arrays::shared::SharedArrayExt;
@@ -90,22 +102,115 @@ impl Operator for TakeSource {
         };
         Ok(match cx.inlet(CODES).take() {
             Some(codes) => {
-                // A sparse string projection can gather encoded values without decoding the
-                // whole dictionary. Keep sharing decoded values for small or dense takes.
-                let values = if (values.dtype().is_utf8() || values.dtype().is_binary())
+                // Decode each referenced entry once, keeping repeated row codes as a
+                // dictionary. Small, dense, or already-canonical takes still share the whole
+                // decoded dictionary.
+                if (values.dtype().is_utf8() || values.dtype().is_binary())
                     && values.len() >= 1024
-                    && codes.len().saturating_mul(16) < values.len()
+                    && codes.len().saturating_mul(4) < values.len()
                     && let Some(shared) = values.as_opt::<Shared>()
+                    && !shared.current_array_ref().is::<AnyCanonical>()
                 {
-                    shared.current_array_ref().clone()
+                    Step::Final(compact_take(codes, shared.current_array_ref(), cx.exec())?)
                 } else {
-                    values
-                };
-                Step::Final(DictArray::try_new(codes, values)?.into_array())
+                    Step::Final(DictArray::try_new(codes, values)?.into_array())
+                }
             }
             None => Step::End,
         })
     }
+}
+
+fn compact_take(
+    codes: ArrayRef,
+    values: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    vortex_ensure!(
+        codes.dtype().is_int(),
+        "expected type: int but instead got {}",
+        codes.dtype()
+    );
+    let codes = codes.execute::<PrimitiveArray>(ctx)?;
+    let validity = codes.validity()?;
+    let valid = validity.execute_mask(codes.len(), ctx)?;
+    let values_len = values.len();
+
+    let (selected, remapped) = if u32::try_from(values_len).is_ok() {
+        let (selected, remapped) = match_each_integer_ptype!(codes.ptype(), |P| {
+            compact_codes::<P, u32>(codes.as_slice::<P>(), &valid, values_len)?
+        });
+        (
+            Buffer::from(selected).into_array(),
+            PrimitiveArray::new(Buffer::from(remapped), validity).into_array(),
+        )
+    } else {
+        let (selected, remapped) = match_each_integer_ptype!(codes.ptype(), |P| {
+            compact_codes::<P, u64>(codes.as_slice::<P>(), &valid, values_len)?
+        });
+        (
+            Buffer::from(selected).into_array(),
+            PrimitiveArray::new(Buffer::from(remapped), validity).into_array(),
+        )
+    };
+
+    let values = values
+        .take(selected)?
+        .execute::<Canonical>(ctx)?
+        .into_array();
+    Ok(DictArray::try_new(remapped, values)?.into_array())
+}
+
+fn compact_codes<P, O>(
+    codes: &[P],
+    valid: &Mask,
+    values_len: usize,
+) -> VortexResult<(Vec<O>, Vec<O>)>
+where
+    P: IntegerPType,
+    usize: TryFrom<P>,
+    vortex_error::VortexError: From<<usize as TryFrom<P>>::Error>,
+    O: IntegerPType + TryFrom<usize>,
+    vortex_error::VortexError: From<<O as TryFrom<usize>>::Error>,
+{
+    if valid.all_false() {
+        return Ok((Vec::new(), vec![O::zero(); codes.len()]));
+    }
+
+    let initial_distinct = codes.len().min(256);
+    let mut mapping = FxHashMap::with_capacity_and_hasher(initial_distinct, Default::default());
+    let mut selected = Vec::with_capacity(initial_distinct);
+    let mut remapped = Vec::with_capacity(codes.len());
+
+    let mut push_code = |code: P| -> VortexResult<O> {
+        let index = usize::try_from(code)?;
+        vortex_ensure!(index < values_len, "Dictionary code out of bounds");
+        let remapped_code = match mapping.entry(index) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let next = O::try_from(selected.len())?;
+                selected.push(O::try_from(index)?);
+                *entry.insert(next)
+            }
+        };
+        Ok(remapped_code)
+    };
+
+    if valid.all_true() {
+        for &code in codes {
+            remapped.push(push_code(code)?);
+        }
+    } else {
+        for (&code, is_valid) in codes.iter().zip(valid.iter()) {
+            if !is_valid {
+                remapped.push(O::zero());
+                continue;
+            }
+            remapped.push(push_code(code)?);
+        }
+    }
+
+    Ok((selected, remapped))
 }
 
 /// `array` as a [`SharedArray`](crate::arrays::shared::SharedArray), so however many dictionaries use it, it is canonicalized once.

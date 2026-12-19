@@ -545,7 +545,7 @@ mod tests {
         check_arrow(array, &field, storage.arrow, &mut ctx)
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     #[hegel::explicit_test_case(base = 0i32)]
     fn filtered_polygons(tc: TestCase) {
         let base = tc.draw(gs::integers::<i32>());
@@ -553,18 +553,18 @@ mod tests {
             .vortex_expect("filtered polygons must export with unused coordinate children");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn native_points(tc: TestCase) {
         check_native_points(&tc)
             .vortex_expect("native point decoding must preserve source coordinates");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn native_wkb(tc: TestCase) {
         check_native_wkb(&tc).vortex_expect("native WKB decoding must preserve source geometries");
     }
 
-    #[hegel::test(test_cases = 25, print_blob = true)]
+    #[vortex_hegel::test(test_cases = 25, print_blob = true)]
     fn spatial_arrow_transport(tc: TestCase) {
         check_spatial_round_trip(&tc)
             .vortex_expect("spatial Arrow transport must preserve dtype and stored values");

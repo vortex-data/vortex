@@ -6,22 +6,18 @@
 mod is_null;
 mod select;
 
-use std::sync::LazyLock;
-
 use hegel::TestCase;
 use hegel::generators as gs;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
-use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
@@ -41,7 +37,7 @@ use vortex_expr::not_eq;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
-use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 
 use crate::between::BetweenOptions;
 use crate::between::StrictComparison;
@@ -51,6 +47,15 @@ use crate::expr::case_when;
 use crate::expr::merge;
 use crate::expr::select;
 use crate::expr::select_exclude;
+
+/// Wraps a storage value in a foreign extension that declares no comparison claims.
+pub(crate) fn opaque_scalar(storage: impl Into<Scalar>) -> VortexResult<Scalar> {
+    static EXT_ID: CachedId = CachedId::new("test.opaque");
+    let storage = storage.into();
+    let dtype = ForeignExtDType::from_parts(*EXT_ID, vec![], storage.dtype().clone())?;
+
+    Scalar::try_extension_ref(dtype, storage)
+}
 
 #[test]
 fn test_display_tree_select() {
@@ -394,28 +399,4 @@ pub(crate) fn slice_with_padding(
         builder.append_scalar(&fill)?;
     }
     builder.finish().slice(pad_before..pad_before + len)
-}
-
-pub(crate) static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::empty();
-    vortex_array::initialize(&session);
-    crate::initialize(&session);
-    session
-});
-
-pub(crate) fn primitive_array<T: NativePType + Copy>(
-    values: &[Option<T>],
-    nullability: Nullability,
-) -> ArrayRef {
-    match nullability {
-        Nullability::NonNullable => PrimitiveArray::from_iter(values.iter().map(|value| {
-            *value
-                .as_ref()
-                .expect("non-nullable fixture values must be present")
-        }))
-        .into_array(),
-        Nullability::Nullable => {
-            PrimitiveArray::from_option_iter(values.iter().copied()).into_array()
-        }
-    }
 }

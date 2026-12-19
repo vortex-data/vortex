@@ -5,19 +5,17 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use itertools::Itertools;
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::is_constant::primitive::is_constant_slice;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_constant::primitive::IS_CONST_LANE_WIDTH;
-use vortex_array::aggregate_fn::fns::is_constant::primitive::compute_is_constant;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::BitPacked;
@@ -29,21 +27,24 @@ use crate::unpack_iter::BitPacked as BitPackedUnpack;
 pub(crate) struct BitPackedIsConstantKernel;
 
 impl DynAggregateKernel for BitPackedIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() || batch.is_empty() {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
+        if batch.is_empty() {
+            return Ok(false);
         }
 
         let Some(array) = batch.as_opt::<BitPacked>() else {
-            return Ok(None);
+            return Ok(false);
         };
         if !array.bit_widths().is_global() {
-            return Ok(None);
+            return Ok(false);
         }
 
         let result = if batch.all_invalid(ctx)? {
@@ -52,15 +53,16 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
             false
         } else {
             match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
-                bitpacked_is_constant::<P, { IS_CONST_LANE_WIDTH / size_of::<P>() }>(array, ctx)?
+                bitpacked_is_constant::<P>(array, ctx)?
             })
         };
 
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 
-fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
+fn bitpacked_is_constant<T: BitPackedUnpack>(
     array: ArrayView<'_, BitPacked>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
@@ -89,7 +91,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
             )
         }
 
-        if !compute_is_constant::<_, WIDTH>(header) {
+        if !is_constant_slice(header) {
             return Ok(false);
         }
         header_constant_value = Some(header[0]);
@@ -111,7 +113,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
                 )
             }
 
-            if !compute_is_constant::<_, WIDTH>(chunk) {
+            if !is_constant_slice(chunk) {
                 return Ok(false);
             }
 
@@ -144,7 +146,7 @@ fn bitpacked_is_constant<T: BitPackedUnpack, const WIDTH: usize>(
             )
         }
 
-        if !compute_is_constant::<_, WIDTH>(trailer) {
+        if !is_constant_slice(trailer) {
             return Ok(false);
         }
 
@@ -199,13 +201,13 @@ mod tests {
     use std::ops::Range;
 
     use rstest::rstest;
+    use vortex_aggregates::is_constant::IsConstant;
+    use vortex_aggregates::is_constant::is_constant;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
-    use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-    use vortex_array::aggregate_fn::fns::is_constant::is_constant;
     use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -223,12 +225,10 @@ mod tests {
     fn kernel(array: &ArrayRef) -> VortexResult<Option<bool>> {
         let mut ctx = SESSION.create_execution_ctx();
         let aggregate = IsConstant.bind(EmptyOptions);
-        let Some(partial) = BitPackedIsConstantKernel.aggregate(&aggregate, array, &mut ctx)?
-        else {
-            return Ok(None);
-        };
         let mut accumulator = aggregate.accumulator(array.dtype())?;
-        accumulator.combine_partials(&partial)?;
+        if !BitPackedIsConstantKernel.try_accumulate(accumulator.as_mut(), array, &mut ctx)? {
+            return Ok(None);
+        }
         Ok(accumulator.finish()?.as_bool().value())
     }
 

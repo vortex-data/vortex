@@ -60,6 +60,7 @@ use vortex_bench::public_bi::PBIDataset::HashTags;
 use vortex_bench::setup_logging_and_tracing_with_format;
 use vortex_bench::statpopgen::StatPopGenBenchmark;
 use vortex_bench::v3;
+use vortex_bench::westermo::WestermoBenchmark;
 
 /// The size record name of Parquet with Snappy, beside `parquet`, which is zstd level 3. Every
 /// other writer setting is the same.
@@ -313,8 +314,10 @@ async fn run_compress(
     let sparse_wide = SparseWide::ALL;
     // Keep the full cohort and nested genotype fields, sampling only the variant rows.
     let statpopgen = StatPopGenBenchmark::new(10, None)?;
+    let westermo = WestermoBenchmark::new(None)?;
     let all_datasets: Vec<&dyn Dataset> = [
         &statpopgen as &dyn Dataset,
+        &westermo,
         &TaxiData as &dyn Dataset,
         PBI_DATASETS.get(Arade),
         PBI_DATASETS.get(Bimbo),

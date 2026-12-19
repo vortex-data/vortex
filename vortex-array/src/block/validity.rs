@@ -35,6 +35,12 @@ impl<'a> BlockValidity<'a> {
         }
     }
 
+    /// Whether all rows are known to be valid without inspecting the block's bits.
+    #[inline]
+    pub(crate) fn known_all_valid(&self) -> bool {
+        self.window.is_none() && self.source.all_true()
+    }
+
     /// Whether `row`, counted from the block's first row, is valid.
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
@@ -55,6 +61,10 @@ impl<'a> BlockValidity<'a> {
 
     /// The block's validity as words to edit, bit `i` of the result being row `i`. Bits past the
     /// block's rows are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a source tries to edit validity for more than one block at once.
     #[inline]
     pub fn words_mut(&mut self) -> &mut [u64] {
         let (source, start, len) = (self.source, self.start, self.len);
@@ -67,6 +77,7 @@ impl<'a> BlockValidity<'a> {
 
 /// The validity of rows `start..start + len` of `mask` as block words.
 fn source_words(mask: &Mask, start: usize, len: usize) -> [u64; WORDS] {
+    assert!(len <= BLOCK_LEN, "multi-block source validity is read-only");
     let mut words = [0; WORDS];
     match mask {
         Mask::AllTrue(_) => words.fill(u64::MAX),
@@ -163,7 +174,7 @@ mod tests {
 
     /// Writing a run of bits anywhere matches writing them one at a time, and leaves the other
     /// bits alone.
-    #[hegel::test]
+    #[vortex_hegel::test]
     fn write_bits_matches_bitwise(tc: TestCase) {
         let dst: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).min_size(1).max_size(20));
         let src: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).min_size(1).max_size(16));

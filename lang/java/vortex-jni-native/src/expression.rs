@@ -54,9 +54,10 @@ use vortex::expr::between;
 use vortex::expr::binary;
 use vortex::expr::compare_with_mode;
 use vortex::expr::get_item;
+use vortex::expr::in_list_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
-use vortex::expr::list_contains_opts;
+use vortex::expr::list_contains_with_mode;
 use vortex::expr::lit;
 use vortex::expr::mask;
 use vortex::expr::merge_opts;
@@ -73,7 +74,6 @@ use vortex::functions::between::BetweenOptions;
 use vortex::functions::between::StrictComparison;
 use vortex::functions::like::Like;
 use vortex::functions::like::LikeOptions;
-use vortex::functions::list_contains::ListContainsOptions;
 use vortex::functions::merge::DuplicateHandling;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::DecimalValue;
@@ -493,10 +493,6 @@ fn strict_from_bool(value: jboolean) -> StrictComparison {
 /// ignoring nullability. With a list literal on the left and a column on the right this is a
 /// set-membership (`IN`) test that a constant-set kernel answers in one pass over the column.
 ///
-/// `sql_null_semantics` selects how a null list element behaves: off, it never matches and a
-/// non-matching needle is `false`; on, it is SQL's unknown value and a non-matching needle is
-/// `null`, so `NOT IN` never admits it.
-///
 /// `float_order` selects how the needle and the elements compare floats, as for `compare`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
@@ -504,7 +500,6 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
     _class: JClass,
     list: jlong,
     needle: jlong,
-    sql_null_semantics: jboolean,
     float_order: jbyte,
 ) -> jlong {
     try_or_throw(&mut env, |_| {
@@ -512,14 +507,31 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_listContains(
         let list = unsafe { expr_ref(list) }?.clone();
         let needle = unsafe { expr_ref(needle) }?.clone();
 
-        Ok(into_raw(list_contains_opts(
+        Ok(into_raw(list_contains_with_mode(
             list,
             needle,
-            ListContainsOptions {
-                sql_null_semantics,
-                compare_mode,
-            },
+            compare_mode,
         )))
+    })
+}
+
+/// Builds a SQL `value IN (list)` expression with three-valued null semantics.
+///
+/// `float_order` selects how `value` and the elements compare floats, as for `compare`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeExpression_inList(
+    mut env: EnvUnowned,
+    _class: JClass,
+    value: jlong,
+    list: jlong,
+    float_order: jbyte,
+) -> jlong {
+    try_or_throw(&mut env, |_| {
+        let compare_mode = parse_compare_mode(float_order)?;
+        let value = unsafe { expr_ref(value) }?.clone();
+        let list = unsafe { expr_ref(list) }?.clone();
+
+        Ok(into_raw(in_list_with_mode(value, list, compare_mode)))
     })
 }
 
@@ -800,25 +812,44 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalTime(
     })
 }
 
-/// Build a geometry literal from its OGC Well-Known Binary (WKB) encoding.
+/// Build an unreferenced geometry literal from WKB.
 ///
-/// The value is decoded into the native geometry extension type matching its geometry kind
-/// (`Point`, `LineString`, `Polygon`, `MultiPoint`, `MultiLineString` or `MultiPolygon`, all XY
-/// with no CRS), which is the form the spatial scalar functions and pruning rules operate on.
-/// Geometry collections and malformed WKB are rejected.
+/// See [`Java_dev_vortex_jni_NativeExpression_literalGeometryWithCrs`].
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometry(
+    env: EnvUnowned,
+    class: JClass,
+    wkb: JByteArray,
+) -> jlong {
+    Java_dev_vortex_jni_NativeExpression_literalGeometryWithCrs(env, class, wkb, JString::null())
+}
+
+/// Build a geometry literal from WKB and an optional coordinate reference system.
+///
+/// A null `crs` means the geometry is unreferenced. This does not transform the coordinates.
+/// Null bytes, malformed WKB, and unsupported geometry types are reported as Java exceptions.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeExpression_literalGeometryWithCrs(
     mut env: EnvUnowned,
     _class: JClass,
     wkb: JByteArray,
+    crs: JString,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         if wkb.is_null() {
             throw_runtime!("geometry literal WKB bytes must not be null");
         }
+
         let bytes = env.convert_byte_array(&wkb)?;
-        let scalar = native_geometry_scalar_from_wkb(&bytes, &VortexSession::default())?
+        let crs = if crs.is_null() {
+            None
+        } else {
+            Some(crs.try_to_string(env)?)
+        };
+        let session = VortexSession::default();
+        let scalar = native_geometry_scalar_from_wkb(&bytes, crs.as_deref(), &session)?
             .ok_or_else(|| vortex_err!("unsupported WKB geometry type for a geometry literal"))?;
+
         Ok(into_raw(lit(scalar)))
     })
 }

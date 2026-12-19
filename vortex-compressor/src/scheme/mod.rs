@@ -30,6 +30,7 @@ pub use estimate::EstimateFn;
 pub use estimate::EstimateScore;
 pub use estimate::EstimateVerdict;
 pub use exclusion::AncestorExclusion;
+pub use exclusion::AncestorScope;
 pub use exclusion::ChildSelection;
 pub use exclusion::DescendantExclusion;
 use vortex_array::ArrayId;
@@ -180,8 +181,10 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
 
     /// Ancestors that make this scheme ineligible (pull direction).
     ///
-    /// Each rule says: "if ancestor X cascaded through child Y somewhere above me in the chain, do
-    /// not try me."
+    /// Depending on [`AncestorExclusion::scope`], each rule says either "if ancestor X cascaded
+    /// through child Y somewhere above me in the chain, do not try me"
+    /// ([`AncestorScope::AnyAncestor`]) or "if ancestor X's child Y is my immediate parent, do
+    /// not try me" ([`AncestorScope::DirectParent`]).
     fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
         Vec::new()
     }

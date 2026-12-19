@@ -15,10 +15,7 @@
 //! * **Runtime** (AVX-512 vs BMI2 vs ...): an if-chain of feature probes inside that
 //!   block.
 //! * The **portable default** is the plain tail expression. Because the architecture
-//!   arms return early, no `#[cfg(not(any(...)))]` negation is ever needed. An arm
-//!   that returns unconditionally (e.g. NEON, architecturally guaranteed on aarch64)
-//!   makes the tail unreachable on that architecture — wrap just the tail in an
-//!   `#[allow(unreachable_code)]` block.
+//!   arms return early, the same fallback handles every unsupported CPU.
 //!
 //! When kernels are `unsafe` `#[target_feature]` functions, make `F` an
 //! `unsafe fn(...)` pointer type: the bare kernel names then coerce directly (no
@@ -44,6 +41,22 @@ use core::mem::transmute_copy;
 use core::ptr;
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering;
+
+use fearless_simd::Level;
+#[cfg(target_arch = "aarch64")]
+use fearless_simd::Neon;
+
+/// Detects the SIMD level available to Vortex kernels on this CPU.
+#[inline]
+pub fn simd_level() -> Level {
+    // fearless_simd probes x86 at runtime, but its AArch64 detector returns the build baseline.
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: the runtime probe established NEON support.
+        return Level::Neon(unsafe { Neon::assume_supported() });
+    }
+    Level::new()
+}
 
 /// A function pointer selected by CPU-feature detection once, on first use.
 ///

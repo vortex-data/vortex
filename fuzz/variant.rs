@@ -6,11 +6,16 @@ use parquet_variant::Variant;
 use parquet_variant::VariantBuilder;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_parquet_variant::ParquetVariant;
+
+use crate::FUZZ_FILE_ARRAY_MAX_LEN;
+
+const ROW_BLOCK: usize = 8192;
 
 /// Encoded unshredded row. An absent row and a present Variant null have different validity.
 pub struct VariantRow {
@@ -75,5 +80,38 @@ impl VariantRow {
         )
         .vortex_expect("encoded Parquet Variant rows form valid unshredded storage")
         .into_array()
+    }
+
+    pub fn file_array(u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
+        let (len, split_at) = match u.int_in_range(0..=2)? {
+            0 => (ROW_BLOCK + 2, Some(ROW_BLOCK - 1)),
+            1 => {
+                let len = u.int_in_range(ROW_BLOCK + 1..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+                (len, Some(u.int_in_range(1..=len - 1)?))
+            }
+            _ => {
+                let len = u.int_in_range(ROW_BLOCK + 1..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+                (len, None)
+            }
+        };
+        let pool_len = u.int_in_range(1..=16)?;
+        let mut payload = Unstructured::new(u.bytes(u.len().min(256))?);
+        let pool = Self::arbitrary_rows(&mut payload, Nullability::Nullable, pool_len)?;
+        let absent = Self::new(None);
+        let present_null = Self::new(Some(Variant::Null));
+        let marker = Self::new(Some(Variant::from(true)));
+        let row_at = |i: usize| match i {
+            i if i == ROW_BLOCK - 2 => &marker,
+            i if i == ROW_BLOCK - 1 => &absent,
+            ROW_BLOCK => &present_null,
+            _ => &pool[i % pool.len()],
+        };
+        let array = Self::array((0..len).map(row_at), Nullability::Nullable);
+        let Some(split) = split_at else {
+            return Ok(array);
+        };
+        let first = array.slice(0..split).vortex_expect("valid split");
+        let second = array.slice(split..len).vortex_expect("valid split");
+        Ok(ChunkedArray::from_iter([first, second]).into_array())
     }
 }

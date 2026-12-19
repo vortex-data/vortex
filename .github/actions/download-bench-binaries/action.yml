@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+name: Download SQL benchmark binaries
+description: Fetch the build archive and share its first download within a RunsOn region
+inputs:
+  sha256:
+    description: SHA-256 of the compressed tarball from the build job
+    required: true
+  origin:
+    description: Temporary S3 copy written by the build in us-east-1
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Fetch the regional copy or claim its upload
+      id: cache
+      continue-on-error: true
+      shell: bash
+      env:
+        ARCHIVE_SHA256: ${{ inputs.sha256 }}
+      run: bash "$GITHUB_ACTION_PATH/cache.sh" restore
+
+    - name: Fetch the build archive from Virginia S3
+      id: origin
+      if: steps.cache.outputs.source != 's3' && inputs.origin != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        ARCHIVE_SHA256: ${{ inputs.sha256 }}
+        ORIGIN: ${{ inputs.origin }}
+      run: |
+        set -euo pipefail
+        partial=bench-binaries.tar.zst.partial
+        trap 'rm -f -- "$partial"' EXIT
+        aws s3 cp --region us-east-1 --only-show-errors "$ORIGIN" "$partial"
+        sha256sum --check --status <<< "$ARCHIVE_SHA256  $partial"
+        mv -- "$partial" bench-binaries.tar.zst
+        echo "Downloaded and verified the build archive from Virginia S3 in ${SECONDS}s."
+
+    - name: Download the GitHub artifact
+      if: steps.cache.outputs.source != 's3' && steps.origin.outcome != 'success'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+      with:
+        name: bench-binaries
+
+    - name: Verify the GitHub artifact
+      if: steps.cache.outputs.source != 's3' && steps.origin.outcome != 'success'
+      shell: bash
+      env:
+        ARCHIVE_SHA256: ${{ inputs.sha256 }}
+      run: sha256sum --check <<< "$ARCHIVE_SHA256  bench-binaries.tar.zst"
+
+    - name: Publish the regional copy
+      id: publish
+      if: steps.cache.outputs.source == 'seed' || steps.cache.outputs.source == 'refill'
+      continue-on-error: true
+      shell: bash
+      env:
+        ARCHIVE_SHA256: ${{ inputs.sha256 }}
+      run: bash "$GITHUB_ACTION_PATH/cache.sh" publish
+
+    - name: Release an unsuccessful upload claim
+      if: always() && steps.cache.outputs.source == 'seed' && steps.publish.outcome != 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        ARCHIVE_SHA256: ${{ inputs.sha256 }}
+      run: bash "$GITHUB_ACTION_PATH/cache.sh" release

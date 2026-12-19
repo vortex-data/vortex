@@ -638,7 +638,7 @@ logical_opt [
                                                                         "children": [],
                                                                         "extra_info": {
                                                                             "Filters": [
-                                                                                "vortex.list.contains([\"episode\", \"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                "vortex.in_list($.kind, [\"episode\", \"tv series\"])",
                                                                                 "($.id >= 2i32)"
                                                                             ],
                                                                             "Function": "Vortex Scan",
@@ -789,7 +789,7 @@ logical_opt [
                                                                                                                                 "children": [],
                                                                                                                                 "extra_info": {
                                                                                                                                     "Filters": [
-                                                                                                                                        "vortex.list.contains([\"followed by\", \"follows\", \"sequel\"], $.link, opts=sql_null_semantics)",
+                                                                                                                                        "vortex.in_list($.link, [\"followed by\", \"follows\", \"sequel\"])",
                                                                                                                                         "($.id <= 15i32)"
                                                                                                                                     ],
                                                                                                                                     "Function": "Vortex Scan",
@@ -824,7 +824,7 @@ logical_opt [
                                                                                                                 "children": [],
                                                                                                                 "extra_info": {
                                                                                                                     "Filters": [
-                                                                                                                        "vortex.list.contains([\"episode\", \"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                                                        "vortex.in_list($.kind, [\"episode\", \"tv series\"])",
                                                                                                                         "($.id >= 2i32)"
                                                                                                                     ],
                                                                                                                     "Function": "Vortex Scan",
@@ -1024,7 +1024,7 @@ physical_plan [
                                                                 "extra_info": {
                                                                     "Function": "Vortex Scan",
                                                                     "Filters": [
-                                                                        "vortex.list.contains([\"episode\", \"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                        "vortex.in_list($.kind, [\"episode\", \"tv series\"])",
                                                                         "($.id >= 2i32)"
                                                                     ],
                                                                     "Projections": "id",
@@ -1176,7 +1176,7 @@ physical_plan [
                                                                                                                         "extra_info": {
                                                                                                                             "Function": "Vortex Scan",
                                                                                                                             "Filters": [
-                                                                                                                                "vortex.list.contains([\"followed by\", \"follows\", \"sequel\"], $.link, opts=sql_null_semantics)",
+                                                                                                                                "vortex.in_list($.link, [\"followed by\", \"follows\", \"sequel\"])",
                                                                                                                                 "($.id <= 15i32)"
                                                                                                                             ],
                                                                                                                             "Projections": "id",
@@ -1203,7 +1203,7 @@ physical_plan [
                                                                                                         "extra_info": {
                                                                                                             "Function": "Vortex Scan",
                                                                                                             "Filters": [
-                                                                                                                "vortex.list.contains([\"episode\", \"tv series\"], $.kind, opts=sql_null_semantics)",
+                                                                                                                "vortex.in_list($.kind, [\"episode\", \"tv series\"])",
                                                                                                                 "($.id >= 2i32)"
                                                                                                             ],
                                                                                                             "Projections": "id",

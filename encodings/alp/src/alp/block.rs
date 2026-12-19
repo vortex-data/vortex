@@ -17,6 +17,7 @@ use vortex_array::block::Values;
 use vortex_array::block::Written;
 use vortex_array::dtype::NativePType;
 use vortex_array::patches::Patches;
+use vortex_buffer::simd_level;
 use vortex_error::VortexResult;
 
 use crate::ALP;
@@ -68,7 +69,7 @@ where
             mut validity,
             ..
         } = block;
-        let mut written = decode::<F>(Level::new(), values, self.exponents);
+        let mut written = decode::<F>(simd_level(), values, self.exponents);
         if let Some(patches) = &mut self.patches {
             patches.apply(start, written.as_mut_slice::<F>(), &mut validity);
         }

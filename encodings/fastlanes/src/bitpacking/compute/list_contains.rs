@@ -29,7 +29,7 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_functions::list_contains::ListContainsElementKernel;
-use vortex_functions::list_contains::ListContainsOptions;
+use vortex_functions::list_contains::MembershipOptions;
 use vortex_functions::list_contains::PreparedSet;
 use vortex_functions::list_contains::PreparedSetData;
 
@@ -51,7 +51,7 @@ impl ListContainsElementKernel for BitPacked {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let BitWidthsView::Global(bit_width) = element.bit_widths() else {
@@ -100,7 +100,7 @@ fn list_contains_typed<T>(
     list_elements: &[Scalar],
     element: ArrayView<'_, BitPacked>,
     bit_width: u8,
-    options: &ListContainsOptions,
+    options: &MembershipOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>>
 where
@@ -274,13 +274,16 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
     use vortex_expr::lit;
     use vortex_expr::root;
-    use vortex_functions::expr::list_contains_opts;
-    use vortex_functions::list_contains::ListContains;
-    use vortex_functions::list_contains::ListContainsOptions;
+    use vortex_functions::expr::in_list;
+    use vortex_functions::expr::in_list_with_mode;
+    use vortex_functions::expr::list_contains;
+    use vortex_functions::expr::list_contains_with_mode;
+    use vortex_functions::list_contains::MembershipOptions;
     use vortex_session::VortexSession;
 
     use crate::BitPackedData;
@@ -320,11 +323,35 @@ mod tests {
     fn eval_list_contains(
         array: &ArrayRef,
         list: Scalar,
-        options: ListContainsOptions,
+        options: MembershipOptions,
     ) -> VortexResult<ArrayRef> {
-        let expr = list_contains_opts(lit(list), root(), options)
-            .bind(array.dtype())?
-            .optimize_recursive()?;
+        let expr = if options.sql_null_semantics {
+            in_list_with_mode(root(), lit(list), options.compare_mode)
+        } else {
+            list_contains_with_mode(lit(list), root(), options.compare_mode)
+        }
+        .bind(array.dtype())?
+        .optimize_recursive()?;
+        array.clone().apply_bound(&expr)?.optimize_ctx(&SESSION)
+    }
+
+    #[derive(Clone, Copy)]
+    enum MembershipFunction {
+        ListContains,
+        InList,
+    }
+
+    fn eval_membership(
+        array: &ArrayRef,
+        list: Scalar,
+        function: MembershipFunction,
+    ) -> VortexResult<ArrayRef> {
+        let expr = match function {
+            MembershipFunction::ListContains => list_contains(lit(list), root()),
+            MembershipFunction::InList => in_list(root(), lit(list)),
+        }
+        .bind(array.dtype())?
+        .optimize_recursive()?;
         array.clone().apply_bound(&expr)?.optimize_ctx(&SESSION)
     }
 
@@ -344,9 +371,9 @@ mod tests {
         let expected_arr = prim.into_array();
 
         for sql_null_semantics in [false, true] {
-            let opts = ListContainsOptions {
+            let opts = MembershipOptions {
                 sql_null_semantics,
-                ..Default::default()
+                compare_mode: CompareMode::TOTAL_ORDER,
             };
             let list = make_list_scalar(PType::U32, members, Nullability::NonNullable);
             let actual = eval_list_contains(&packed, list.clone(), opts)?;
@@ -392,9 +419,9 @@ mod tests {
             vec![Some(0), Some(7), Some(19), Some(120)]
         };
         let list = make_list_scalar(ptype, &members, Nullability::NonNullable);
-        let opts = ListContainsOptions {
+        let opts = MembershipOptions {
             sql_null_semantics: true,
-            ..Default::default()
+            compare_mode: CompareMode::TOTAL_ORDER,
         };
         let actual = eval_list_contains(&packed, list.clone(), opts)?;
         let expected = eval_list_contains(&expected_arr, list, opts)?;
@@ -447,9 +474,9 @@ mod tests {
 
         for members in test_sets {
             let list = make_list_scalar(PType::I32, &members, Nullability::NonNullable);
-            let opts = ListContainsOptions {
+            let opts = MembershipOptions {
                 sql_null_semantics: true,
-                ..Default::default()
+                compare_mode: CompareMode::TOTAL_ORDER,
             };
             let actual = eval_list_contains(&sliced_packed, list.clone(), opts)?;
             let expected = eval_list_contains(&sliced_expected, list, opts)?;
@@ -476,9 +503,9 @@ mod tests {
             vec![Some(777)],
         ] {
             let list = make_list_scalar(PType::U32, &members, Nullability::NonNullable);
-            let opts = ListContainsOptions {
+            let opts = MembershipOptions {
                 sql_null_semantics: false,
-                ..Default::default()
+                compare_mode: CompareMode::TOTAL_ORDER,
             };
             let actual = eval_list_contains(&packed, list.clone(), opts)?;
             let expected = eval_list_contains(&expected_arr, list, opts)?;
@@ -490,9 +517,9 @@ mod tests {
         let empty_packed = packed.slice(0..0)?;
         let empty_expected = expected_arr.slice(0..0)?;
         let list = make_list_scalar(PType::U32, &[Some(0), Some(42)], Nullability::NonNullable);
-        let opts = ListContainsOptions {
+        let opts = MembershipOptions {
             sql_null_semantics: true,
-            ..Default::default()
+            compare_mode: CompareMode::TOTAL_ORDER,
         };
         let actual = eval_list_contains(&empty_packed, list.clone(), opts)?;
         let expected = eval_list_contains(&empty_expected, list, opts)?;
@@ -505,9 +532,9 @@ mod tests {
     #[case::sql_false(false)]
     #[case::sql_true(true)]
     fn test_bitpacked_null_semantics(#[case] sql_null_semantics: bool) -> VortexResult<()> {
-        let opts = ListContainsOptions {
+        let opts = MembershipOptions {
             sql_null_semantics,
-            ..Default::default()
+            compare_mode: CompareMode::TOTAL_ORDER,
         };
         let values: Vec<Option<u32>> = (0..1100u32)
             .map(|i| if i % 7 == 0 { None } else { Some(i % 16) })
@@ -551,32 +578,32 @@ mod tests {
             Nullability::Nullable,
         );
         let const_list = ConstantArray::new(raw_list, packed.len()).into_array();
-        let actual = ListContains::try_new_opts(const_list.clone(), packed, opts)?.into_array();
-        let expected = ListContains::try_new_opts(const_list, expected_arr, opts)?.into_array();
+        let actual = opts.try_new_array(const_list.clone(), packed)?.into_array();
+        let expected = opts.try_new_array(const_list, expected_arr)?.into_array();
         let mut ctx = SESSION.create_execution_ctx();
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
     }
 
-    #[test]
-    fn test_bitpacked_kernel_dispatch_trace() -> VortexResult<()> {
+    #[rstest]
+    #[case::list_contains(MembershipFunction::ListContains)]
+    #[case::in_list(MembershipFunction::InList)]
+    fn test_bitpacked_kernel_dispatch_trace(
+        #[case] function: MembershipFunction,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let prim = PrimitiveArray::from_iter((0..1024u32).map(|i| i % 32));
         let packed = bitpack_encode(&prim, 5, None, &mut ctx)?.into_array();
-        let opts = ListContainsOptions {
-            sql_null_semantics: false,
-            ..Default::default()
-        };
 
         // 0 in-domain (out-of-domain, no patches) -> kernel returns ConstantArray(false).
-        let ood = eval_list_contains(
+        let ood = eval_membership(
             &packed,
             make_list_scalar(
                 PType::U32,
                 &[Some(100), Some(200)],
                 Nullability::NonNullable,
             ),
-            opts,
+            function,
         )?;
         let executed = ctx
             .try_execute_parent(&ood)?
@@ -584,14 +611,14 @@ mod tests {
         assert!(executed.is::<vortex_array::arrays::Constant>());
 
         // 4 distinct in-domain (with duplicates) -> kernel handles it.
-        let m4 = eval_list_contains(
+        let m4 = eval_membership(
             &packed,
             make_list_scalar(
                 PType::U32,
                 &[Some(1), Some(5), Some(12), Some(20), Some(5)],
                 Nullability::NonNullable,
             ),
-            opts,
+            function,
         )?;
         assert!(
             ctx.try_execute_parent(&m4)?.is_some(),
@@ -599,14 +626,14 @@ mod tests {
         );
 
         // 5 distinct in-domain -> kernel declines (returns None) to fall back to PreparedSet.
-        let m5 = eval_list_contains(
+        let m5 = eval_membership(
             &packed,
             make_list_scalar(
                 PType::U32,
                 &[Some(1), Some(5), Some(12), Some(20), Some(25)],
                 Nullability::NonNullable,
             ),
-            opts,
+            function,
         )?;
         assert!(
             ctx.try_execute_parent(&m5)?.is_none(),
@@ -616,10 +643,10 @@ mod tests {
         // Blocked bit widths -> kernel declines.
         let prim_arr = prim.into_array();
         let blocked = BitPackedData::encode_blocked(&prim_arr, &[5u8], &mut ctx)?.into_array();
-        let blocked_expr = eval_list_contains(
+        let blocked_expr = eval_membership(
             &blocked,
             make_list_scalar(PType::U32, &[Some(1), Some(5)], Nullability::NonNullable),
-            opts,
+            function,
         )?;
         assert!(
             ctx.try_execute_parent(&blocked_expr)?.is_none(),
@@ -627,10 +654,10 @@ mod tests {
         );
 
         // Make sure blocked still executes correctly via fallback.
-        let expected = eval_list_contains(
+        let expected = eval_membership(
             &prim_arr,
             make_list_scalar(PType::U32, &[Some(1), Some(5)], Nullability::NonNullable),
-            opts,
+            function,
         )?;
         assert_arrays_eq!(blocked_expr, expected, &mut ctx);
         Ok(())
@@ -643,9 +670,9 @@ mod tests {
         #[case] sql_null_semantics: bool,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let opts = ListContainsOptions {
+        let opts = MembershipOptions {
             sql_null_semantics,
-            ..Default::default()
+            compare_mode: CompareMode::TOTAL_ORDER,
         };
 
         // Boundary members: 2^W - 1 (= 15) and 2^W (= 16), plus T::MIN / T::MAX.
@@ -887,9 +914,9 @@ mod tests {
                 );
 
                 for sql_null_semantics in [false, true] {
-                    let opts = ListContainsOptions {
+                    let opts = MembershipOptions {
                         sql_null_semantics,
-                        ..Default::default()
+                        compare_mode: CompareMode::TOTAL_ORDER,
                     };
                     let actual = eval_list_contains(&bp_sliced, list_scalar.clone(), opts)?;
                     let expected = eval_list_contains(&prim_sliced, list_scalar.clone(), opts)?;
@@ -918,7 +945,7 @@ mod tests {
         let res = <super::BitPacked as super::ListContainsElementKernel>::list_contains(
             &prepared,
             bp.as_view(),
-            &ListContainsOptions::default(),
+            &MembershipOptions::list_contains(CompareMode::TOTAL_ORDER),
             &mut ctx,
         )?;
         assert!(res.is_none());

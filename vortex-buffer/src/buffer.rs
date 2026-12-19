@@ -379,6 +379,38 @@ impl<T> Buffer<T> {
         self.alignment
     }
 
+    /// Returns the byte capacity of the underlying backing allocation retained by this buffer,
+    /// or `size_of_val(self.as_slice())` when unbacked or externally owned with unknown capacity.
+    ///
+    /// Useful for detecting when a small slice pins a much larger coalesced I/O buffer in RAM.
+    pub fn backing_capacity(&self) -> usize {
+        let slice_bytes = size_of_val(self.as_slice());
+        self.backing
+            .as_deref()
+            .and_then(BufferBacking::capacity_bytes)
+            .map_or(slice_bytes, |cap| cap.max(slice_bytes))
+    }
+
+    /// Copies the visible slice into a fresh tightly sized allocation with the same alignment,
+    /// releasing any oversized shared backing allocation (e.g. a coalesced S3 range read).
+    ///
+    /// Returns an empty unbacked buffer when `self.is_empty()`.
+    pub fn detach(&self) -> Self
+    where
+        T: Copy,
+    {
+        if self.is_empty() {
+            return Self::empty_aligned(self.alignment);
+        }
+        let mut out = BufferMut::<T>::with_capacity_aligned_in(
+            self.length,
+            self.alignment,
+            self.allocator().clone(),
+        );
+        out.extend_from_slice(self.as_slice());
+        out.freeze()
+    }
+
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
         match self.backing.as_deref() {
             Some(backing) => backing.allocator(),
@@ -399,6 +431,15 @@ impl<T> Buffer<T> {
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: ptr points into the live backing and construction checks its alignment.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.length) }
+    }
+
+    /// Return mutable slice if this buffer is unique owner of its allocation
+    pub fn try_as_mut_slice(&mut self) -> Option<&mut [T]> {
+        let Some(backing) = self.backing.as_mut() else {
+            return Some(&mut []);
+        };
+        let owned = matches!(Arc::get_mut(backing)?, BufferBacking::Owned(_));
+        owned.then(|| unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.length) })
     }
 
     /// Return a view over the buffer as an opaque byte slice.
@@ -479,17 +520,19 @@ impl<T> Buffer<T> {
             return Self::empty_aligned(alignment);
         }
 
-        let begin_byte = begin * size_of::<T>();
-        if !alignment.is_offset_aligned(begin_byte) {
-            slice_start_misaligned(alignment, begin_byte);
-        }
         if !alignment.is_aligned_to(Alignment::of::<T>()) {
             vortex_panic!("Slice alignment must at least align to type T")
         }
 
+        // SAFETY: `begin <= end <= self.len()`, so `self.ptr.add(begin)` stays within the
+        // allocation.
+        let ptr = unsafe { self.ptr.add(begin) };
+        if !alignment.is_ptr_aligned(ptr.as_ptr()) {
+            slice_start_misaligned(alignment, begin * size_of::<T>());
+        }
+
         Self {
-            // SAFETY: begin is in bounds and the alignment check applies to the new pointer.
-            ptr: unsafe { self.ptr.add(begin) },
+            ptr,
             length: end - begin,
             alignment,
             backing: self.backing.clone(),
@@ -549,8 +592,12 @@ impl<T> Buffer<T> {
             vortex_panic!("slice_ref subset must be aligned to {:?}", alignment);
         }
 
+        // SAFETY: `subset_start >= start` and `subset_end <= end`, so `subset_start - start` is
+        // within `self`'s allocation and preserves `self.ptr`'s provenance for later mutation.
+        let ptr = unsafe { self.ptr.byte_add(subset_start - start) };
+
         Self {
-            ptr: NonNull::new(subset.as_ptr().cast_mut()).vortex_expect("slice pointer is null"),
+            ptr,
             length: subset.len(),
             alignment,
             backing: self.backing.clone(),
@@ -1040,6 +1087,20 @@ mod test {
     use crate::buffer;
 
     #[test]
+    fn try_as_mut_slice() {
+        let mut unique = buffer![1i32, 2, 3];
+        unique.try_as_mut_slice().unwrap()[1] = 20;
+        assert_eq!(unique.as_slice(), &[1, 20, 3]);
+
+        let alias = unique.clone();
+        assert!(unique.try_as_mut_slice().is_none());
+        drop(alias);
+
+        let mut foreign = ByteBuffer::from(Bytes::from_static(b"abc"));
+        assert!(foreign.try_as_mut_slice().is_none());
+    }
+
+    #[test]
     fn align() {
         let buf = buffer![0u8, 1, 2];
         let aligned = buf.aligned(Alignment::new(32));
@@ -1365,6 +1426,10 @@ mod test {
         assert_eq!(sliced.as_slice(), &[20, 30, 40]);
         assert_eq!(sliced.alignment(), Alignment::of::<u32>());
 
+        let mut mutable = sliced.try_into_mut().unwrap();
+        mutable[0] = 99;
+        assert_eq!(mutable.as_slice(), &[99, 30, 40]);
+
         let buf = ByteBuffer::copy_from_aligned([0u8; 64], Alignment::new(64));
         let sub = &buf.as_slice()[16..48];
         let aligned = buf.slice_ref_with_alignment(sub, Alignment::new(16));
@@ -1441,6 +1506,14 @@ mod test {
                 drop(buf.slice_with_alignment(0..2, Alignment::new(2)));
             },
             "Slice alignment must at least align to type T",
+        );
+        assert_panics_with(
+            || {
+                let buf = ByteBuffer::copy_from_aligned([0u8; 16], Alignment::new(8))
+                    .slice_unaligned(1..9);
+                drop(buf.slice_with_alignment(0..8, Alignment::new(8)));
+            },
+            "must be aligned to",
         );
     }
 
@@ -1850,5 +1923,23 @@ mod test {
         let empty = Buffer::from(Vec::<String>::new());
         assert!(empty.is_empty());
         assert!(empty.backing.is_none());
+    }
+
+    #[test]
+    fn test_backing_capacity_and_detach() {
+        let big = ByteBuffer::copy_from(vec![42u8; 4096]);
+        let small = big.slice(16..48);
+        assert_eq!(small.len(), 32);
+        assert!(small.backing_capacity() >= 4096);
+
+        let detached = small.detach();
+        assert_eq!(detached.as_slice(), small.as_slice());
+        assert_eq!(detached.alignment(), small.alignment());
+        assert!(detached.backing_capacity() < 4096);
+        assert!(detached.backing_capacity() >= 32);
+
+        let empty_detached = big.slice(0..0).detach();
+        assert!(empty_detached.is_empty());
+        assert_eq!(empty_detached.backing_capacity(), 0);
     }
 }

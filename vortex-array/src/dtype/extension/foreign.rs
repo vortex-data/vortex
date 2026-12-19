@@ -38,7 +38,9 @@ impl Display for ForeignExtMetadata {
     }
 }
 
-/// Placeholder extension dtype used when deserializing an unknown extension ID.
+/// Placeholder for an extension whose owning plugin is unknown.
+///
+/// Preserves the stored dtype, but cannot make nullable storage non-nullable.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ForeignExtDType {
     id: ExtId,
@@ -54,10 +56,8 @@ impl ForeignExtDType {
         metadata: Vec<u8>,
         storage_dtype: DType,
     ) -> VortexResult<ExtDTypeRef> {
-        Ok(
-            ExtDType::try_from_storage_with_vtable(Self::new(id), metadata, storage_dtype)?
-                .erased(),
-        )
+        let metadata = ForeignExtMetadata::new(metadata, &storage_dtype);
+        Ok(ExtDType::from_foreign_storage(Self::new(id), metadata, storage_dtype).erased())
     }
 }
 
@@ -88,6 +88,10 @@ impl ExtVTable for ForeignExtDType {
 
     fn storage_dtype(metadata: &Self::Metadata) -> DType {
         metadata.storage_dtype.clone()
+    }
+
+    fn allows_non_nullable(_metadata: &Self::Metadata) -> bool {
+        false
     }
 
     fn unpack_native<'a>(

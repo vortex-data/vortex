@@ -21,9 +21,6 @@ use vortex_array::IntoArray;
 use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::arrays::constant::ArbitraryConstantArray;
 use vortex_array::arrays::dict::ArbitraryDictArray;
 use vortex_array::arrays::runend::ArbitraryRunEndArray;
@@ -34,6 +31,7 @@ use vortex_buffer::BitBuffer;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::array::FUZZ_ARRAY_MAX_LEN;
+use vortex_fuzz::array::arbitrary_array;
 use vortex_fuzz::array::assert_array_eq;
 use vortex_fuzz::error::Backtrace;
 use vortex_fuzz::error::VortexFuzzError;
@@ -153,14 +151,7 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
 }
 
 fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
-    Ok(ArbitraryArray::arbitrary_with_config(
-        u,
-        &ArbitraryArrayConfig {
-            dtype: None,
-            len: 0..=FUZZ_ARRAY_MAX_LEN,
-        },
-    )?
-    .0)
+    arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)
 }
 
 #[expect(clippy::result_large_err)]

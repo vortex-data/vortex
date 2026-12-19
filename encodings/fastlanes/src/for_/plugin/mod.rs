@@ -60,6 +60,26 @@ impl ArrayPlugin for FoRPlugin {
         vec![for_v1_id(), for_v2_id()]
     }
 
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array.as_opt::<FoR>().ok_or_else(|| {
+            vortex_err!(
+                "FoR plugin requires a FoR array, got {}",
+                array.encoding_id()
+            )
+        })?;
+
+        let id = match view.references() {
+            FoRReferences::Global(_) => for_v1_id(),
+            FoRReferences::Blocked(_) => for_v2_id(),
+        };
+
+        Ok(Some(id))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,

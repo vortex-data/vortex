@@ -827,7 +827,10 @@ impl BitBufferMut {
         self.buffer.as_slice()
     }
 
-    /// Get the underlying bytes as a mutable slice
+    /// Get the underlying bytes as a mutable slice.
+    ///
+    /// Callers mutating the slice must keep spare trailing bits beyond `offset + len` zeroed, as
+    /// `append_false` and `append_buffer` rely on that invariant.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.buffer.as_mut_slice()
@@ -1639,5 +1642,15 @@ mod tests {
             from_copy_from.freeze(),
             bitbuffer![true, true, true, true, true, false]
         );
+    }
+
+    #[test]
+    fn test_bitbuffer_mut_single_literal_macro() {
+        let mut zero: BitBufferMut = bitbuffer_mut![0];
+        let mut one: BitBufferMut = bitbuffer_mut![1];
+        zero.append_true();
+        one.append_false();
+        assert_eq!(zero.freeze(), bitbuffer![false, true]);
+        assert_eq!(one.freeze(), bitbuffer![true, false]);
     }
 }

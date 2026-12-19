@@ -18,7 +18,9 @@ use vortex_utils::debug_with::DebugWith;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
+use crate::scalar::Scalar;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ExpressionReduceNode;
@@ -117,7 +119,12 @@ impl ScalarFnRef {
         ScalarFnSignature { inner: &*self.0 }
     }
 
-    /// Compute the return [`DType`] of this expression given the input argument types.
+    /// Infers the return [`DType`] from the argument types and bound options.
+    ///
+    /// Does not check execution support; use [`ArrayKernels::supports`] during planning (for
+    /// example, casting `I32` to `Utf8` infers `Utf8` even without a registered kernel).
+    ///
+    /// [`ArrayKernels::supports`]: crate::optimizer::kernels::ArrayKernels::supports
     pub fn return_dtype(&self, arg_types: &[DType]) -> VortexResult<DType> {
         self.0.return_dtype(arg_types)
     }
@@ -142,6 +149,10 @@ impl ScalarFnRef {
         node: &ArrayReduceNode<'a>,
     ) -> VortexResult<ReduceNodeValidity<ArrayReduceNode<'a>>> {
         self.0.validity_array(node)
+    }
+
+    pub(crate) fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar> {
+        self.0.probe_scalar(args)
     }
 
     /// Execute the expression given the input arguments.

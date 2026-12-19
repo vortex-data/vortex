@@ -12,7 +12,6 @@ use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::integer_patches_id;
-use vortex_array::arrays::patched::use_experimental_patches;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_compressor::scheme::CompressionEstimate;
@@ -21,6 +20,7 @@ use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedArray;
+use vortex_fastlanes::BitPackedArrayExt;
 use vortex_fastlanes::BitPackedDataParts;
 use vortex_fastlanes::BitWidths;
 use vortex_fastlanes::bitpack_compress::bit_width_histogram;
@@ -48,6 +48,7 @@ enum BitPackingSchemeMode {
 pub(crate) static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 
 /// The BitPacking scheme that may give each 1024-element block its own bit width.
+#[cfg(test)]
 pub(crate) static BITPACKING_V2: BitPackingScheme = BitPackingScheme::v2();
 
 /// BitPacking encoding for non-negative integers.
@@ -56,11 +57,16 @@ pub(crate) static BITPACKING_V2: BitPackingScheme = BitPackingScheme::v2();
 /// mode chooses a width for each 1024-element block. Uniform widths use the v1 format; varying
 /// widths serialize as `fastlanes.bitpacked.v2`.
 ///
-/// The default uses v1. [`refine`](Scheme::refine) picks v2 when the v2 ID is allowed and v1
-/// otherwise.
+/// Values that do not fit the bit width become patches. They are stored inside the bit-packed
+/// array, or, with [`with_patched_array`](Self::with_patched_array), in a
+/// `vortex.patched.integer` array that wraps it.
+///
+/// The default uses v1 with interior patches. [`refine`](Scheme::refine) picks v2 when the v2 ID
+/// is allowed, and a `Patched` array when `vortex.patched.integer` is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct BitPackingScheme {
     mode: BitPackingSchemeMode,
+    patched: bool,
 }
 
 impl BitPackingScheme {
@@ -68,6 +74,7 @@ impl BitPackingScheme {
     pub const fn v1() -> Self {
         Self {
             mode: BitPackingSchemeMode::V1,
+            patched: false,
         }
     }
 
@@ -75,6 +82,15 @@ impl BitPackingScheme {
     pub const fn v2() -> Self {
         Self {
             mode: BitPackingSchemeMode::V2,
+            patched: false,
+        }
+    }
+
+    /// Stores patches in a `Patched` array around the bit-packed array instead of inside it.
+    pub const fn with_patched_array(self) -> Self {
+        Self {
+            patched: true,
+            ..self
         }
     }
 }
@@ -111,6 +127,16 @@ impl BitPackingScheme {
             return Ok(None);
         };
 
+        // A `Patched` array whose patches replace most rows only moves the values into its
+        // compressed patch children, where another scheme on the input does better.
+        if self.patched
+            && packed
+                .patches()
+                .is_some_and(|patches| patches.num_patches() * 2 > packed.len())
+        {
+            return Ok(None);
+        }
+
         let packed_stats = packed.statistics().to_owned();
         let ptype = packed.dtype().as_ptype();
         let BitPackedDataParts {
@@ -122,11 +148,14 @@ impl BitPackingScheme {
             validity,
         } = BitPacked::into_parts(packed);
 
-        let (compress, bit_width) = match bit_widths {
+        let (mut compress, bit_width) = match bit_widths {
             BitWidths::Global(bw) => (Vec::new(), Some(bw)),
             BitWidths::Blocked(block_offsets) => (vec![Child::new(self, 0, block_offsets)], None),
         };
-        let (patches, keep) = KeptPatches::new(self, 1, data.array(), patches, exec_ctx)?;
+        let (patches, children) =
+            KeptPatches::new(self, 1, data.array(), patches, self.patched, exec_ctx)?;
+        compress.extend(children.compress);
+        let keep = children.keep;
 
         Ok(Some(
             Encoded::new(compress, keep, move |children, _| {
@@ -173,28 +202,34 @@ impl Scheme for BitPackingScheme {
     }
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
-        // `compress_patches` stores constant patch values as a Constant array.
+        // Global-width arrays serialize under the frozen v1 ID.
         let mut encodings = match self.mode {
-            // Global-width arrays serialize under the frozen v1 ID.
-            BitPackingSchemeMode::V1 => vec![bitpacked_v1_id(), Constant.id()],
-            BitPackingSchemeMode::V2 => vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id()],
+            BitPackingSchemeMode::V1 => vec![bitpacked_v1_id()],
+            BitPackingSchemeMode::V2 => vec![bitpacked_v1_id(), bitpacked_v2_id()],
         };
-        if use_experimental_patches() {
+        if self.patched {
             encodings.push(integer_patches_id());
+        } else {
+            // `compress_patches` stores constant patch values as a Constant array.
+            encodings.push(Constant.id());
         }
         encodings
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&bitpacked_v2_id()) {
-            &BITPACKING_V2
-        } else {
-            &BITPACKING_V1
+        match (allowed(&bitpacked_v2_id()), allowed(&integer_patches_id())) {
+            (false, false) => &BITPACKING_V1,
+            (false, true) => &const { Self::v1().with_patched_array() },
+            (true, false) => &const { Self::v2() },
+            (true, true) => &const { Self::v2().with_patched_array() },
         }
     }
 
-    /// Children: block offsets=0 in v2 mode.
+    /// Children: block offsets=0 in v2 mode; patch values=1 with a `Patched` array.
     fn num_children(&self) -> usize {
+        if self.patched {
+            return 2;
+        }
         match self.mode {
             BitPackingSchemeMode::V1 => 0,
             BitPackingSchemeMode::V2 => 1,
@@ -217,7 +252,7 @@ impl Scheme for BitPackingScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: block offsets=0 in v2 mode; patches, kept, from 1 on.
+    /// Children: block offsets=0 in v2 mode; patches from 1 on.
     fn encode(
         &self,
         data: &ArrayAndStats,

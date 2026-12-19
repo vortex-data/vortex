@@ -45,6 +45,7 @@ num-traits = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-bench-support = { workspace = true }
+vortex-hegel = { workspace = true }
 
 [[bench]]
 name = "vortex_buffer"

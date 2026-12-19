@@ -8,6 +8,8 @@ use hegel::generators as gs;
 use num_traits::PrimInt;
 use num_traits::WrappingAdd;
 use rstest::rstest;
+use vortex_aggregates::is_constant::IsConstant;
+use vortex_aggregates::is_constant::is_constant;
 use vortex_array::Array;
 use vortex_array::ArrayParts;
 use vortex_array::ArrayRef;
@@ -16,8 +18,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
-use vortex_array::aggregate_fn::fns::is_constant::IsConstant;
-use vortex_array::aggregate_fn::fns::is_constant::is_constant;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -50,6 +50,7 @@ use crate::FoRReferences;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     session
 });
 
@@ -361,7 +362,7 @@ fn fused_decode_sliced(
 /// Fused decode over a BitPacked child equals `encoded.wrapping_add(reference)` per element, for
 /// every integer type, with references anywhere in the type's range, with or without patches,
 /// nulls, per-chunk references and per-block bit widths.
-#[hegel::test]
+#[vortex_hegel::test]
 fn fused_decode_is_wrapping_add(tc: TestCase) {
     match tc.draw(gs::integers::<u8>().max_value(7)) {
         0 => check_fused_decode::<u8>(&tc),

@@ -17,6 +17,10 @@ pub mod unstable;
 
 use crate::EditionDeclaration;
 use crate::EditionFamily;
+use crate::EditionId;
+
+/// The `core` edition enabled for writing by the default Vortex session.
+pub const DEFAULT_CORE_EDITION: EditionId = core::CORE_2026_08_3;
 
 /// The first-party edition families. Every family must be declared before its editions.
 pub static EDITION_FAMILIES: &[&EditionFamily] =
@@ -31,7 +35,6 @@ pub static EDITION_DECLARATIONS: &[&EditionDeclaration] = &[
     &core::v2026_08::DECLARATION_1,
     &core::v2026_08_2::DECLARATION,
     &core::v2026_08_3::DECLARATION,
-    &preview::v2026_08::DECLARATION,
-    &preview::v2026_11::DECLARATION,
+    &preview::DECLARATION,
     &unstable::DECLARATION,
 ];

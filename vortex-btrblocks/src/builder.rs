@@ -9,6 +9,9 @@ use vortex_array::ArrayId;
 use vortex_array::VTable;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
+use vortex_array::arrays::patched::bool_patches_id;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::arrays::patched::integer_patches_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
@@ -57,6 +60,9 @@ impl CompressionMode {
         match self {
             Self::All => {}
             Self::Default => {
+                // `BoolPivcoScheme` trades CPU decode time on validity bitmaps for space; keep it
+                // in `CompressionMode::Compact` alongside `Zstd` and `Pco`.
+                excluded.push(boolean::BoolPivcoScheme.id());
                 #[cfg(feature = "zstd")]
                 excluded.extend([
                     string::ZstdScheme.id(),
@@ -69,6 +75,8 @@ impl CompressionMode {
             Self::Compact => {
                 #[cfg(feature = "zstd")]
                 excluded.push(binary::ZstdBuffersScheme.id());
+                #[cfg(feature = "pco")]
+                excluded.extend([integer::BinnedIntScheme.id(), float::BinnedFloatScheme.id()]);
             }
             Self::Cuda => {
                 // Keep ALP-RD, which has a CUDA decoder; FSST, which has a CUDA decoder and direct
@@ -79,14 +87,18 @@ impl CompressionMode {
                 excluded.extend([
                     boolean::BoolRunEndScheme.id(),
                     boolean::BoolSparseScheme.id(),
-                    integer::SparseScheme.id(),
+                    boolean::BoolPivcoScheme.id(),
                     integer::IntRLEScheme.id(),
+                    integer::PiecewiseSequenceScheme.id(),
                     float::FloatRLEScheme.id(),
-                    float::NullDominatedSparseScheme.id(),
                     string::NullDominatedSparseScheme.id(),
                     fixed_size_list::FixedSizeListSparseScheme.id(),
                     binary::BinaryDictScheme.id(),
                     binary::VarBinScheme.id(),
+                    // No CUDA decoder for PIVCO wavelet trees yet.
+                    integer::PivcoScheme.id(),
+                    integer::BinnedIntScheme.id(),
+                    float::BinnedFloatScheme.id(),
                 ]);
                 // Both binary Zstd schemes are kept. Buffer-level compression preserves binary
                 // arrays' buffer layout for zero-conversion GPU decompression, but belongs to the
@@ -99,6 +111,19 @@ impl CompressionMode {
             }
         }
         excluded
+    }
+
+    /// Returns the mode-specific implementation of `scheme`, if any, or `scheme` itself.
+    fn scheme_for_mode(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
+        if self == Self::Cuda {
+            if scheme.id() == integer::SparseScheme.id() {
+                return &integer::CudaSparseScheme;
+            }
+            if scheme.id() == float::ALPRDScheme.id() {
+                return &float::CudaALPRDScheme;
+            }
+        }
+        scheme
     }
 
     /// Returns the schemes of [`excluded_schemes`](Self::excluded_schemes) that
@@ -120,9 +145,17 @@ impl CompressionMode {
     fn excluded_encodings(self) -> Vec<ArrayId> {
         match self {
             Self::All | Self::Default | Self::Compact => Vec::new(),
-            // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references and
-            // BitPacked arrays with per-block bit widths have no CUDA decode kernel.
-            Self::Cuda => vec![decimal_byte_parts_v2_id(), for_v2_id(), bitpacked_v2_id()],
+            // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references,
+            // BitPacked arrays with per-block bit widths and Patched arrays have no CUDA decode
+            // kernel. Without Patched, patches stay inside the encodings, which CUDA decodes.
+            Self::Cuda => vec![
+                decimal_byte_parts_v2_id(),
+                for_v2_id(),
+                bitpacked_v2_id(),
+                bool_patches_id(),
+                integer_patches_id(),
+                float_patches_id(),
+            ],
         }
     }
 }
@@ -160,7 +193,7 @@ impl CompressionMode {
 #[derive(Debug, Clone)]
 pub struct BtrBlocksCompressorBuilder {
     schemes: Vec<&'static dyn Scheme>,
-    allowed: AllowedIds,
+    pub(crate) allowed: AllowedIds,
     mode: CompressionMode,
     child_policy: Option<Arc<dyn ChildPolicy>>,
 }
@@ -326,6 +359,7 @@ impl BtrBlocksCompressorBuilder {
             .iter()
             .copied()
             .filter(|s| !excluded.contains(&s.id()))
+            .map(|s| self.mode.scheme_for_mode(s))
             .map(|s| s.refine(allowed))
             .filter(|s| s.produced_encodings().iter().all(allowed))
             .collect()
@@ -341,21 +375,25 @@ mod tests {
     use rand::rngs::StdRng;
     use rstest::rstest;
     use vortex_array::ArrayId;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VTable;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::Masked;
+    use vortex_array::arrays::Patched;
+    use vortex_array::arrays::PiecewiseSequence;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBin;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::patched::float_patches_id;
     use vortex_array::arrays::patched::integer_patches_id;
-    use vortex_array::arrays::patched::use_experimental_patches;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::FieldNames;
+    use vortex_array::session::ArraySessionExt;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
@@ -364,13 +402,17 @@ mod tests {
     use vortex_edition::EDITION_DECLARATIONS;
     use vortex_edition::EDITION_FAMILIES;
     use vortex_edition::EditionSessionExt;
+    use vortex_edition::PREVIEW;
+    use vortex_edition::UNSTABLE;
     use vortex_edition::declarations::core::CORE_2026_08_3;
-    use vortex_edition::declarations::preview::PREVIEW_2026_11_0;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_fastlanes::bitpacked_v1_id;
     use vortex_fastlanes::bitpacked_v2_id;
     use vortex_fastlanes::for_v1_id;
     use vortex_fsst::FSST;
+    use vortex_sparse::Sparse;
+    use vortex_sparse::SparseExt;
 
     use super::*;
     use crate::CompressionSession;
@@ -385,10 +427,11 @@ mod tests {
     #[case::fsst_with_codes(&string::FSSTScheme, vec![FSST.id(), VarBin.id()], true)]
     #[case::decimal_v1_id(&DECIMAL_V1, vec![decimal_byte_parts_v1_id()], true)]
     #[case::decimal_both_ids(&DECIMAL_V2, vec![decimal_byte_parts_v1_id(), DecimalByteParts.id()], true)]
-    #[case::bitpacking_without_constant(
+    #[case::bitpacking_without_patches(&integer::BITPACKING_V1, vec![bitpacked_v1_id()], false)]
+    #[case::bitpacking_patched_without_constant(
         &integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), integer_patches_id()],
-        false
+        true
     )]
     #[case::bitpacking_v1_id(
         &integer::BITPACKING_V1,
@@ -398,7 +441,7 @@ mod tests {
     #[case::bitpacking_with_only_float_patches(
         &integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), Constant.id(), float_patches_id()],
-        !use_experimental_patches()
+        true
     )]
     #[case::bitpacking_both_ids(
         &integer::BITPACKING_V1,
@@ -411,6 +454,11 @@ mod tests {
         false
     )]
     #[case::for_without_bitpacked(&integer::FOR_V1, vec![for_v1_id()], false)]
+    #[case::for_with_patched_bitpacked(
+        &integer::FOR_V1,
+        vec![for_v1_id(), bitpacked_v1_id(), integer_patches_id()],
+        true
+    )]
     #[case::for_with_bitpacked(
         &integer::FOR_V1,
         vec![for_v1_id(), bitpacked_v1_id(), Constant.id(), integer_patches_id()],
@@ -429,7 +477,12 @@ mod tests {
     #[case::alp_with_only_integer_patches(
         &float::ALPScheme,
         vec![vortex_alp::ALP.id(), Constant.id(), integer_patches_id()],
-        !use_experimental_patches()
+        true
+    )]
+    #[case::alp_patched_without_constant(
+        &float::ALPScheme,
+        vec![vortex_alp::ALP.id(), float_patches_id()],
+        true
     )]
     #[case::alprd_without_bitpacked(
         &float::ALPRDScheme,
@@ -615,6 +668,41 @@ mod tests {
     }
 
     #[rstest]
+    #[case::preview(false, true)]
+    #[case::unregistered(true, false)]
+    #[case::unstable(true, true)]
+    fn piecewise_sequence_requires_an_enabled_writer(
+        #[case] unstable: bool,
+        #[case] registered: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        if registered {
+            session.arrays().register(PiecewiseSequence);
+        }
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let id = integer::PiecewiseSequenceScheme.id();
+        let has = |preset: &BtrBlocksCompressorBuilder| {
+            preset.allowed_schemes().iter().any(|s| s.id() == id)
+        };
+        assert_eq!(has(&builder), unstable && registered);
+        assert_eq!(has(&builder.clone().with_compact()), unstable && registered);
+        assert!(!has(&builder.only_cuda_compatible()));
+        Ok(())
+    }
+
+    #[rstest]
     #[case::core(false)]
     #[case::preview(true)]
     fn delta_follows_editions_in_all_writer_presets(#[case] preview: bool) -> VortexResult<()> {
@@ -628,7 +716,7 @@ mod tests {
         }
         session.enable_edition(CORE_2026_08_3)?;
         if preview {
-            session.enable_edition(PREVIEW_2026_11_0)?;
+            session.enable_edition(PREVIEW)?;
         }
 
         let builder = BtrBlocksCompressorBuilder::from_session(&session);
@@ -646,6 +734,106 @@ mod tests {
         Ok(())
     }
 
+    /// Binned writes a Pivco child, so both plugins must be registered and permitted.
+    #[rstest]
+    #[case::stable(false, true, true)]
+    #[case::unstable(true, true, true)]
+    #[case::missing_pivco(true, false, true)]
+    #[case::missing_binned(true, true, false)]
+    fn pivco_and_binned_follow_the_unstable_edition(
+        #[case] unstable: bool,
+        #[case] register_pivco: bool,
+        #[case] register_binned: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_fastlanes::initialize(&session);
+        if register_pivco {
+            vortex_pivco::initialize(&session);
+        }
+        if register_binned {
+            vortex_binned::initialize(&session);
+        }
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let compact = builder.clone().with_compact();
+        let cuda = builder.clone().only_cuda_compatible();
+        let pivco = integer::PivcoScheme.id();
+        for id in [
+            pivco,
+            integer::BinnedIntScheme.id(),
+            float::BinnedFloatScheme.id(),
+        ] {
+            let has = |preset: &BtrBlocksCompressorBuilder| {
+                preset.allowed_schemes().iter().any(|s| s.id() == id)
+            };
+            let enabled = unstable && register_pivco && (id == pivco || register_binned);
+            assert_eq!(has(&builder), enabled);
+            assert_eq!(
+                has(&compact),
+                enabled && (id == pivco || !cfg!(feature = "pco"))
+            );
+            assert!(!has(&cuda));
+        }
+        Ok(())
+    }
+
+    /// BitPacking, FoR, ALP and Sparse store their patches in Patched arrays exactly when the
+    /// enabled editions allow the Patched IDs.
+    #[rstest]
+    #[case::core(false)]
+    #[case::unstable(true)]
+    fn patched_follows_editions(#[case] unstable: bool) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_fastlanes::initialize(&session);
+        vortex_alp::initialize(&session);
+        session.arrays().register(Sparse);
+        session.arrays().register(Patched);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let schemes = BtrBlocksCompressorBuilder::from_session(&session).allowed_schemes();
+        for (scheme, patches_id) in [
+            (
+                integer::BitPackingScheme::default().id(),
+                integer_patches_id(),
+            ),
+            (integer::FoRScheme::default().id(), integer_patches_id()),
+            (integer::SparseScheme.id(), integer_patches_id()),
+            (float::ALPScheme.id(), float_patches_id()),
+            (float::NullDominatedSparseScheme.id(), float_patches_id()),
+        ] {
+            let refined = schemes
+                .iter()
+                .find(|s| s.id() == scheme)
+                .ok_or_else(|| vortex_err!("{scheme:?} was dropped"))?;
+            assert_eq!(
+                refined.produced_encodings().contains(&patches_id),
+                unstable,
+                "{scheme:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn cuda_keeps_string_dictionaries_but_not_binary_ones() {
         let cuda = BtrBlocksCompressorBuilder::from_session(&SESSION)
@@ -654,6 +842,98 @@ mod tests {
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(has(string::StringDictScheme.id()));
         assert!(!has(binary::BinaryDictScheme.id()));
+    }
+
+    #[test]
+    fn test_only_cuda_skips_alprd_on_sparse_patches() -> VortexResult<()> {
+        let input = PrimitiveArray::from_option_iter(
+            (0..131_072u32).map(|row| (row % 20 == 0).then(|| f64::from(row).sqrt())),
+        )
+        .into_array();
+        let mut builder = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&float::ALPRDScheme)
+            .with_new_scheme(&float::NullDominatedSparseScheme);
+        // Compare interior Sparse patches: the CUDA preset never writes Patched arrays.
+        builder
+            .allowed
+            .excluded
+            .extend([float_patches_id(), integer_patches_id()]);
+        let mut ctx = SESSION.create_execution_ctx();
+        let control = builder.clone().build().compress(&input, &mut ctx)?;
+        let cuda = builder
+            .only_cuda_compatible()
+            .build()
+            .compress(&input, &mut ctx)?;
+        let patches = |a: &ArrayRef| {
+            a.as_opt::<Sparse>()
+                .expect("expected sparse floats")
+                .patches()
+        };
+        assert!(patches(&control).values().is::<vortex_alp::ALPRD>());
+        assert!(!patches(&cuda).values().is::<vortex_alp::ALPRD>());
+        assert_arrays_eq!(cuda, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cuda_applies_alp_to_sparse_patches() -> VortexResult<()> {
+        let input = PrimitiveArray::from_option_iter(
+            (0..16_384u32).map(|row| (row % 20 == 0).then(|| f64::from(row % 10_000) / 100.0)),
+        )
+        .into_array();
+        let compressor = BtrBlocksCompressorBuilder::empty()
+            .with_new_scheme(&float::ALPScheme)
+            .with_new_scheme(&integer::SparseScheme)
+            .with_new_scheme(&float::NullDominatedSparseScheme)
+            .with_new_scheme(&integer::BITPACKING_V1)
+            .only_cuda_compatible()
+            .build();
+        let mut ctx = SESSION.create_execution_ctx();
+        let compressed = compressor.compress(&input, &mut ctx)?;
+        let sparse = compressed
+            .as_opt::<Sparse>()
+            .expect("expected sparse prices");
+        assert!(sparse.patches().values().is::<vortex_alp::ALP>());
+        assert_arrays_eq!(compressed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cuda_keeps_sparse_off_string_dictionary_codes() -> VortexResult<()> {
+        let words: Vec<String> = (0..200).map(|word| format!("word-{word}")).collect();
+        let input = VarBinViewArray::from_iter_nullable_str(
+            (0..65_536usize).map(|row| (row % 20 == 0).then(|| words[row / 20 % 200].as_str())),
+        )
+        .into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let cuda = BtrBlocksCompressorBuilder::from_session(&SESSION)
+            .unrestricted()
+            .only_cuda_compatible();
+        let has_sparse = |compressed: &ArrayRef| {
+            compressed
+                .depth_first_traversal()
+                .any(|node| node.is::<Sparse>())
+        };
+
+        // Positive control: the plain sparse scheme does pick these codes.
+        let control_schemes = cuda
+            .allowed_schemes()
+            .into_iter()
+            .map(|scheme| {
+                if scheme.id() == integer::SparseScheme.id() {
+                    &integer::SparseScheme
+                } else {
+                    scheme
+                }
+            })
+            .collect();
+        let control = BtrBlocksCompressor(CascadingCompressor::new(control_schemes))
+            .compress(&input, &mut ctx)?;
+        assert!(control.is::<Dict>() && has_sparse(&control));
+
+        let compressed = cuda.build().compress(&input, &mut ctx)?;
+        assert!(compressed.is::<Dict>() && !has_sparse(&compressed));
+        Ok(())
     }
 
     #[test]
@@ -745,7 +1025,7 @@ mod tests {
         .into_array()
     )]
     fn test_empty_session_never_emits_constant_or_masked(
-        #[case] array: vortex_array::ArrayRef,
+        #[case] array: ArrayRef,
     ) -> VortexResult<()> {
         let session = VortexSession::empty();
         let compressor = BtrBlocksCompressor::from_session(&session);
