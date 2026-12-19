@@ -21,12 +21,18 @@ use futures::pin_mut;
 use futures::select;
 use itertools::Itertools;
 use parking_lot::Mutex;
+use vortex_aggregates::min::Min;
 use vortex_array::ArrayContext;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::FixedSizeBinary;
+use vortex_array::arrays::FixedSizeList;
+use vortex_array::arrays::Map;
+use vortex_array::arrays::Union;
+use vortex_array::arrays::Variant;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::iter::ArrayIterator;
@@ -44,6 +50,7 @@ use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
@@ -58,6 +65,7 @@ use vortex_layout::LayoutWriterContext;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
 use vortex_layout::sequence::SequenceId;
+use vortex_layout::sequence::SequentialChunk;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
 use vortex_session::SessionExt;
@@ -185,7 +193,9 @@ impl VortexWriteOptions {
     ///
     /// A deeper path takes precedence over a shallower one, and a repeated path replaces the
     /// previous statistics. Pass an empty vector to record nothing for the field. Fields nested
-    /// beneath a nullable struct record no statistics regardless.
+    /// beneath a nullable struct record their statistics over the logical column, which is null
+    /// wherever an ancestor struct is null (aggregates that measure physical storage, such as
+    /// `UncompressedSizeInBytes`, still cover the stored batch).
     ///
     /// The write fails if `path` does not name a field reachable through struct fields of the
     /// file dtype, or if it asks for an aggregate the enabled editions don't include.
@@ -260,6 +270,18 @@ impl VortexWriteOptions {
     /// reject an invalid set before any bytes are produced.
     pub fn validate_metadata(&self) -> VortexResult<()> {
         validate_metadata_segments(&self.metadata)
+    }
+
+    /// Check that the enabled editions permit every edition-gated dtype nested in `dtype`.
+    ///
+    /// [`Self::write`] performs the same check before it writes any bytes, but callers that open or
+    /// truncate the sink first can use this to reject the write before touching it. Does nothing
+    /// when edition enforcement is disabled.
+    pub fn validate_dtype(&self, dtype: &DType) -> VortexResult<()> {
+        if self.disable_editions {
+            return Ok(());
+        }
+        validate_dtype_editions(&self.session, dtype)
     }
 
     /// Returns a handle that adds metadata segments while the write runs.
@@ -375,7 +397,9 @@ impl VortexWriteOptions {
             dtype.clone(),
             stream
                 .try_filter(|chunk| ready(!chunk.is_empty()))
-                .map(move |result| result.map(|chunk| (ptr.advance(), chunk))),
+                .map(move |result| {
+                    result.map(|chunk| SequentialChunk::fully_defined(ptr.advance(), chunk))
+                }),
         )
         .sendable();
         let omit_statistics = self.file_statistics.is_empty()
@@ -592,52 +616,78 @@ fn edition_filter(session: &VortexSession, kind: ComponentKind) -> HashSet<Id> {
     session.enabled_component_ids(kind).into_iter().collect()
 }
 
-/// Validate every extension dtype nested in the file schema against the enabled editions.
+/// Validate edition-gated dtypes nested in the file schema.
+///
+/// Built-in dtypes are tracked in editions by their canonical array ID under
+/// [`ComponentKind::Array`], so checking them here prevents empty or constant files from writing a
+/// disallowed schema without ever serializing the corresponding array.
 fn validate_dtype_editions(session: &VortexSession, dtype: &DType) -> VortexResult<()> {
-    let allowed = edition_filter(session, ComponentKind::DType);
+    let allowed_dtypes = edition_filter(session, ComponentKind::DType);
+    let allowed_arrays = edition_filter(session, ComponentKind::Array);
 
-    fn validate(dtype: &DType, allowed: &HashSet<Id>) -> VortexResult<()> {
+    fn check_array_id(allowed_arrays: &HashSet<Id>, id: ArrayId, name: &str) -> VortexResult<()> {
+        vortex_ensure!(
+            allowed_arrays.contains(&id),
+            "{name} DType not permitted by enabled editions"
+        );
+
+        Ok(())
+    }
+
+    fn validate(
+        dtype: &DType,
+        allowed_dtypes: &HashSet<Id>,
+        allowed_arrays: &HashSet<Id>,
+    ) -> VortexResult<()> {
         match dtype {
-            DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-                validate(element, allowed)
+            DType::List(element, _) => validate(element, allowed_dtypes, allowed_arrays),
+            DType::FixedSizeList(element, ..) => {
+                check_array_id(allowed_arrays, FixedSizeList.id(), "FixedSizeList")?;
+                validate(element, allowed_dtypes, allowed_arrays)
+            }
+            DType::FixedSizeBinary(..) => {
+                check_array_id(allowed_arrays, FixedSizeBinary.id(), "FixedSizeBinary")
             }
             DType::Map(map, _) => {
-                validate(&map.key_dtype(), allowed)?;
-                validate(&map.value_dtype(), allowed)
+                check_array_id(allowed_arrays, Map.id(), "Map")?;
+                validate(&map.key_dtype(), allowed_dtypes, allowed_arrays)?;
+                validate(&map.value_dtype(), allowed_dtypes, allowed_arrays)
             }
+            DType::Variant(_) => check_array_id(allowed_arrays, Variant.id(), "Variant"),
             DType::Struct(fields, _) => {
                 for field in fields.fields() {
-                    validate(&field, allowed)?;
+                    validate(&field, allowed_dtypes, allowed_arrays)?;
                 }
+
                 Ok(())
             }
             DType::Union(variants, _) => {
+                check_array_id(allowed_arrays, Union.id(), "Union")?;
                 for variant in variants.variants() {
-                    validate(&variant, allowed)?;
+                    validate(&variant, allowed_dtypes, allowed_arrays)?;
                 }
+
                 Ok(())
             }
             DType::Extension(extension) => {
-                if !allowed.contains(&extension.id()) {
-                    vortex_bail!(
-                        "Extension DType {} not permitted by enabled editions",
-                        extension.id()
-                    );
-                }
-                validate(extension.storage_dtype(), allowed)
+                vortex_ensure!(
+                    allowed_dtypes.contains(&extension.id()),
+                    "Extension DType {} not permitted by enabled editions",
+                    extension.id()
+                );
+
+                validate(extension.storage_dtype(), allowed_dtypes, allowed_arrays)
             }
             DType::Null
             | DType::Bool(_)
             | DType::Primitive(..)
             | DType::Decimal(..)
             | DType::Utf8(_)
-            | DType::Binary(_)
-            | DType::FixedSizeBinary(..)
-            | DType::Variant(_) => Ok(()),
+            | DType::Binary(_) => Ok(()),
         }
     }
 
-    validate(dtype, &allowed)
+    validate(dtype, &allowed_dtypes, &allowed_arrays)
 }
 
 /// The context every layout in the file is interned through.
@@ -1010,6 +1060,10 @@ mod tests {
     use vortex_array::arrays::Bool;
     use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::dtype::MapDType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::dtype::UnionVariants;
     use vortex_buffer::ByteBuffer;
     use vortex_edition::ComponentKind;
     use vortex_edition::Edition;
@@ -1131,9 +1185,9 @@ mod tests {
     #[test]
     fn dtype_filter_checks_nested_extension_dtypes() -> VortexResult<()> {
         use vortex_array::dtype::Nullability;
-        use vortex_array::extension::datetime::Date;
-        use vortex_array::extension::datetime::Time;
-        use vortex_array::extension::datetime::TimeUnit;
+        use vortex_temporal::datetime::Date;
+        use vortex_temporal::datetime::Time;
+        use vortex_temporal::datetime::TimeUnit;
 
         const EDITION: EditionId = EditionId::new("test", 2026, 8, 0);
         static DECLARATION: EditionDeclaration = EditionDeclaration {
@@ -1146,6 +1200,7 @@ mod tests {
         };
 
         let session = VortexSession::empty().with::<EditionSession>();
+        vortex_temporal::initialize(&session);
         session.register_edition(&DECLARATION)?;
         session.enable_edition(EDITION)?;
 
@@ -1162,6 +1217,91 @@ mod tests {
         let error = validate_dtype_editions(&session, &nested_time)
             .expect_err("nested vortex.time is not in the enabled edition");
         assert!(error.to_string().contains("vortex.time"));
+        Ok(())
+    }
+
+    #[test]
+    fn dtype_filter_checks_edition_gated_builtin_dtypes() -> VortexResult<()> {
+        const BASE_EDITION: EditionId = EditionId::new("test", 2025, 5, 0);
+        const FULL_EDITION: EditionId = EditionId::new("test", 2026, 10, 0);
+        static BASE_DECLARATION: EditionDeclaration = EditionDeclaration {
+            edition: Edition {
+                id: BASE_EDITION,
+                immutable: true,
+                min_library_version: None,
+            },
+            added: &[],
+        };
+        static FULL_DECLARATION: EditionDeclaration = EditionDeclaration {
+            edition: Edition {
+                id: FULL_EDITION,
+                immutable: true,
+                min_library_version: None,
+            },
+            added: &[
+                EditionMember::array(&"vortex.fixed_size_list"),
+                EditionMember::array(&"vortex.fixed_size_binary"),
+                EditionMember::array(&"vortex.map"),
+                EditionMember::array(&"vortex.variant"),
+                EditionMember::array(&"vortex.union"),
+            ],
+        };
+
+        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let gated_dtypes = [
+            (
+                "FixedSizeList",
+                DType::FixedSizeList(Arc::new(i32_dtype.clone()), 3, Nullability::NonNullable),
+            ),
+            (
+                "FixedSizeBinary",
+                DType::FixedSizeBinary(16, Nullability::NonNullable),
+            ),
+            (
+                "Map",
+                DType::Map(
+                    MapDType::try_new(i32_dtype.clone(), i32_dtype.clone(), false)?,
+                    Nullability::NonNullable,
+                ),
+            ),
+            ("Variant", DType::Variant(Nullability::NonNullable)),
+            (
+                "Union",
+                DType::Union(
+                    UnionVariants::new(["a"].into(), vec![i32_dtype])?,
+                    Nullability::NonNullable,
+                ),
+            ),
+        ];
+
+        let base_session = VortexSession::empty().with::<EditionSession>();
+        base_session.register_edition(&BASE_DECLARATION)?;
+        base_session.enable_edition(BASE_EDITION)?;
+
+        let full_session = VortexSession::empty().with::<EditionSession>();
+        full_session.register_edition(&FULL_DECLARATION)?;
+        full_session.enable_edition(FULL_EDITION)?;
+
+        for (name, dtype) in gated_dtypes {
+            let err = validate_dtype_editions(&base_session, &dtype)
+                .expect_err("gated built-in dtype should be rejected when excluded");
+            assert!(
+                err.to_string().contains(name),
+                "expected {name} error, got {err}"
+            );
+
+            let nested = DType::struct_([("col", dtype.clone())], Nullability::NonNullable);
+            let err = validate_dtype_editions(&base_session, &nested)
+                .expect_err("nested gated built-in dtype should be rejected when excluded");
+            assert!(
+                err.to_string().contains(name),
+                "expected {name} error, got {err}"
+            );
+
+            validate_dtype_editions(&full_session, &dtype)?;
+            validate_dtype_editions(&full_session, &nested)?;
+        }
+
         Ok(())
     }
 

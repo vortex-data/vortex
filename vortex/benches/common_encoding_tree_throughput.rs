@@ -21,7 +21,6 @@ use vortex::array::VortexSessionExecute;
 use vortex::array::aggregate_fn::session::AggregateFnSession;
 use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
-use vortex::array::arrays::TemporalArray;
 use vortex::array::arrays::VarBinArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::arrays::WidenArray;
@@ -63,6 +62,7 @@ use vortex::encodings::runend::RunEndArraySlotsExt;
 use vortex::error::VortexExpect;
 use vortex::error::vortex_panic;
 use vortex::extension::datetime::TimeUnit;
+use vortex::temporal::arrays::TemporalArray;
 use vortex_array::test_harness::mark_optimized;
 use vortex_session::VortexSession;
 

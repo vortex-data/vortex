@@ -19,14 +19,15 @@ MAX_DAYS = 60
 USAGE = (
     f"`!snooze 5h` (working hours, at most {MAX_HOURS}), "
     f"`!snooze 2d` (working days, at most {MAX_DAYS}), `!snooze YYYY-MM-DD` (until that "
-    "morning), `!unsnooze`, "
-    "or `!priority high`, `normal`, `low`, or `auto`"
+    "morning), `!unsnooze`, `!priority high`, `normal`, `low`, or `auto`, "
+    "or `!reassign`, `!reassign @someone`, or `!reassign auto`"
 )
 # The word that hands the priority back to the bot.
 AUTO = "auto"
 _LEVELS = ", ".join(f"`{level}`" for level in (*(t.value for t in Tier), AUTO))
 
 _MENTIONS = re.compile(r"^(?:<@[A-Z0-9]+>\s*)+")
+_MENTION = re.compile(r"<@([A-Z0-9]+)>")
 _DURATION = re.compile(r"^(\d+)\s*([a-z]*)$")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _UNITS = {
@@ -67,13 +68,20 @@ class Priority:
 
 
 @dataclass(frozen=True)
+class Reassign:
+    # The Slack user IDs that own the item until someone changes them. Empty means the commenter
+    # takes the item, and None hands the choice back to the bot.
+    users: tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
 class Invalid:
     """A reply that starts with `!` but is not a valid command. `error` says what to fix."""
 
     error: str
 
 
-Command = Snooze | SnoozeUntil | Unsnooze | Priority | Invalid
+Command = Snooze | SnoozeUntil | Unsnooze | Priority | Reassign | Invalid
 
 
 def _echo(text: str) -> str:
@@ -101,6 +109,8 @@ def parse(text: str) -> Command | None:
         return Unsnooze()
     if name == "priority":
         return _priority(" ".join(args).lower())
+    if name == "reassign":
+        return _reassign(args)
     return Invalid(f"{_echo('!' + name)} is not a command. Use {USAGE}.")
 
 
@@ -112,6 +122,22 @@ def _priority(argument: str) -> Command:
     if argument not in {t.value for t in Tier}:
         return Invalid(f"{_echo(argument)} is not a priority. Use {_LEVELS}.")
     return Priority(Tier(argument))
+
+
+def _reassign(args: list[str]) -> Command:
+    if len(args) == 1 and args[0].lower() == AUTO:
+        return Reassign(None)
+    users = []
+    for word in args:
+        match = _MENTION.fullmatch(word)
+        if match is None:
+            return Invalid(
+                f"`!reassign` takes only Slack mentions or `{AUTO}`, but got {_echo(word)}. "
+                "Use `!reassign` to take the item yourself, `!reassign @someone` to give it "
+                "away, or `!reassign auto` to let the bot choose."
+            )
+        users.append(match.group(1))
+    return Reassign(tuple(users))
 
 
 def _snooze(argument: str) -> Command:

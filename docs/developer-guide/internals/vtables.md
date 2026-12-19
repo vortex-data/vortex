@@ -247,7 +247,7 @@ The file split matches the conventions: `vtable.rs`, `typed.rs`, `erased.rs`, `p
 
 - `ExtDType<V>` is the data struct. `ExtDTypeRef(Arc<dyn DynExtDType>)` owns the shared allocation.
 - `ExtVTable` is the public implementation trait, `DynExtDType` provides private erased dispatch,
-  and `ExtDTypePlugin` provides registry-based deserialization.
+  and `ExtPlugin` provides registry-based deserialization.
 - Metadata stays typed inside `ExtDType<V>`. `ExtDTypeRef` exposes serialization, `Display`,
   `Debug`, equality, and hashing through the private dispatch layer.
 

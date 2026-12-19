@@ -231,6 +231,41 @@ def test_priority_set_in_the_thread_holds_until_auto():
     assert len(item_reminders(fake, 1)) == 1
 
 
+def test_reassign_in_the_thread_holds_until_auto():
+    target = item(1, created=ago(days=1), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [target])
+    root = fake.root(1)["ts"]
+    fake.say(root, "!reassign <@UBOB>", NOW + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + HOUR, pings=True)
+    assert fake.bot_replies(root)[0] == (
+        "👥 Ownership of this item goes to <@UBOB>, set by <@UGATESN>. It stays until someone sends `!reassign auto`."
+    )
+    assert (payload(fake, 1)["owners"], payload(fake, 1)["owners_by"]) == ("UBOB", "UGATESN")
+    assert "owner <@UBOB>" in card_text(fake, 1)
+    # The reminder goes to the new owner, not to the assignee.
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UBOB>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UBOB> 1 item"]
+
+    # A bare `!reassign` gives the item to whoever sent it.
+    fake.say(root, "!reassign", NOW + HOUR + timedelta(minutes=1), user="UGATESN")
+    run(fake, [target], NOW + 2 * HOUR, pings=True)
+    assert "goes to <@UGATESN>" in fake.bot_replies(root)[-1]
+    assert payload(fake, 1)["owners"] == "UGATESN"
+    assert "owner <@UGATESN>" in card_text(fake, 1)
+
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=1), user="UGATESN")
+    fake.say(root, "!reassign auto", NOW + 2 * HOUR + timedelta(minutes=2), user="UGATESN")
+    run(fake, [target], NOW + 3 * HOUR, pings=True)
+    assert fake.bot_replies(root)[-2:] == [
+        "🔄 <@UGATESN> handed the ownership back to the bot.",
+        "🔄 <@UGATESN>, the bot already assigns this item's owners.",
+    ]
+    assert payload(fake, 1)["owners"] == ""
+    # The assignee owns the item again.
+    assert "owner <@UALICE>" in card_text(fake, 1)
+
+
 def test_end_of_a_snooze_reminds_the_owners_once_whoever_owes_the_next_move():
     # A ready PR stays High however old it gets, so it is due every working day.
     owed = item(1, kind="pr", created=ago(days=1), assignees=["alice"])
@@ -379,6 +414,34 @@ def test_item_whose_author_joins_the_team_is_no_longer_tracked():
     assert "No longer tracked" in card_text(fake, 6)
 
 
+def test_draft_pr_only_gets_slack_notifications_while_ready():
+    fake = FakeSlack()
+    comments = [event(ago(hours=2))]
+    draft = item(7, kind="pr", draft=True, events=comments)
+    assert run(fake, [draft], pings=True) == []
+    assert fake.top(state.ITEM_EVENT) == []
+    assert overview_replies(fake) == []
+
+    ready = item(7, kind="pr", events=[*comments, event(iso(NOW), kind="ready")])
+    assert run(fake, [ready], NOW + HOUR, pings=True) == []
+    thread = fake.root(7)["ts"]
+    assert len(item_reminders(fake, 7)) == 1
+
+    next_day = NOW + timedelta(days=1)
+    activity = [*ready.events[1:], event(iso(next_day))]
+    back_to_draft = item(7, kind="pr", draft=True, events=activity)
+    assert run(fake, [back_to_draft], next_day, pings=True) == []
+    assert payload(fake, 7)["status"] == "untracked"
+    assert len(fake.bot_replies(thread)) == 1
+    assert "issues/7|" not in json.dumps(fake.messages[overview_ts(fake)])
+
+    again = item(7, kind="pr", events=[*activity, event(iso(next_day + HOUR), kind="ready")])
+    assert run(fake, [again], next_day + HOUR, pings=True) == []
+    assert fake.root(7)["ts"] == thread
+    assert payload(fake, 7)["status"] == "open"
+    assert len(item_reminders(fake, 7)) == 2
+
+
 def test_fuzzer_issues_are_ignored_and_existing_roots_become_untracked():
     fake = FakeSlack()
     fuzzer_bot = item(7, author="fuzz-bot", author_bot=True, labels=["bug", "fuzzer"], created=ago(days=1))
@@ -454,6 +517,25 @@ def judged(fake, items, now, ask) -> Any:
 
 def overview_text(fake) -> str:
     return json.dumps(fake.messages[overview_ts(fake)]["blocks"], ensure_ascii=False)
+
+
+def test_team_pr_resumes_without_the_pre_draft_verdict():
+    fake = FakeSlack()
+    comments = [event(ago(hours=2))]
+    ready = item(1, kind="pr", author=TEAMMATE, events=comments)
+    judgment = judged(fake, [ready], NOW, claude_says("contributor"))
+    assert run(fake, [ready], NOW, claude=judgment) == []
+    assert payload(fake, 1)["verdict_owes"] == "contributor"
+
+    draft = item(1, kind="pr", author=TEAMMATE, draft=True, events=comments)
+    assert run(fake, [draft], NOW + timedelta(minutes=5)) == []
+    assert payload(fake, 1)["status"] == "untracked"
+
+    # The teammate's ready event is filtered out, so the external comment is still the last event.
+    resumed = NOW + timedelta(minutes=10)
+    assert judged(fake, [ready], resumed, claude_says("vortex")).asked == {1}
+    assert run(fake, [ready], resumed, pings=True) == []
+    assert len(item_reminders(fake, 1)) == 1
 
 
 def test_claude_priority_changes_get_one_note_each():
@@ -655,6 +737,18 @@ def test_reminders_go_to_each_item_thread_after_one_summary():
     run(fake, [*items, later], NOW + 2 * HOUR, pings=True)
     assert len(overview_replies(fake)) == 1
     assert item_reminders(fake, 4)[0].startswith("⏰ <@UALICE>, this item waits on you")
+
+
+def test_a_team_bug_reminds_its_filer_not_on_call():
+    bug = item(1, author=TEAMMATE, labels=["bug"], created=ago(days=6))
+    bot_bug = item(2, author="github-actions[bot]", author_bot=True, labels=["bug"], created=ago(days=6))
+    assigned = item(3, author=TEAMMATE, labels=["bug"], created=ago(days=6), assignees=["alice"])
+    fake = FakeSlack()
+    run(fake, [bug, bot_bug, assigned], pings=True, users={"alice": "UALICE", "gatesn": "UGATESN"})
+    assert item_reminders(fake, 1)[0].startswith("⏰ <@UGATESN>, this item waits on you")
+    assert item_reminders(fake, 2)[0].startswith("⏰ <@UONCALL> (on call), this item waits on you")
+    assert item_reminders(fake, 3)[0].startswith("⏰ <@UALICE>, this item waits on you")
+    assert overview_replies(fake) == ["Due today: <@UGATESN> 1 item, <@UONCALL> 1 item, <@UALICE> 1 item"]
 
 
 def reminder_link(fake, number) -> str:

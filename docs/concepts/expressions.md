@@ -14,7 +14,7 @@ The scalar function framework and the handful of functions the array crate itsel
 `vortex-expr` crate; `vortex-functions` holds the rest of the built-in scalar functions, with additional
 use-case specific functions provided by integration and plugin crates.
 
-In the future, we plan to add full support for spatial functions, date-time functions, and more.
+Domain-specific functions (such as temporal and spatial operations) are provided by extension and integration crates.
 
 ## Scalar Function Arrays
 

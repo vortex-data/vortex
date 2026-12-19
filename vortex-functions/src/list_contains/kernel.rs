@@ -6,37 +6,33 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
 use vortex_array::arrays::ScalarFn;
-use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::optimizer::rules::ArrayParentReduceRule;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
-use crate::list_contains::ListContains as ListContainsExpr;
-use crate::list_contains::ListContainsOptions;
+use super::InList;
+use super::ListContains;
+use super::MembershipOptions;
 
 /// Check list-contains without reading buffers (metadata-only).
 ///
-/// This trait dispatches on the **element** (needle) child at index 1 of the `ListContains`
-/// expression. `Self` is the concrete element encoding, while the list (haystack) is passed as an
-/// opaque `&ArrayRef`.
+/// This trait dispatches on the **needle** child of either membership function. `Self` is the
+/// concrete needle encoding, while the list is passed as an opaque `&ArrayRef`.
 ///
 /// Return `None` if the operation cannot be resolved from metadata alone.
 pub trait ListContainsElementReduce: VTable {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
     ) -> VortexResult<Option<ArrayRef>>;
 }
 
 /// Check list-contains, potentially reading buffers.
 ///
-/// Like [`ListContainsElementReduce`], this dispatches on the **element** (needle) child at
-/// index 1. Unlike the reduce variant, implementations may read and execute on buffers via
-/// the provided [`ExecutionCtx`].
+/// Like [`ListContainsElementReduce`], this dispatches on the needle child. Implementations may
+/// read and execute on buffers via the provided [`ExecutionCtx`].
 ///
 /// The list of an optimized node is a [`PreparedSet`], so a kernel can get the prepared set with
 /// [`PreparedSet::set_of`] and look up its own values with
@@ -52,7 +48,7 @@ pub trait ListContainsElementKernel: VTable {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>>;
 }
@@ -65,23 +61,23 @@ impl<V> ArrayParentReduceRule<V> for ListContainsElementReduceAdaptor<V>
 where
     V: ListContainsElementReduce,
 {
-    type Parent = ExactScalarFn<ListContainsExpr>;
+    type Parent = ScalarFn;
 
     fn reduce_parent(
         &self,
         array: ArrayView<'_, V>,
-        parent: ScalarFnArrayView<'_, ListContainsExpr>,
+        parent: ArrayView<'_, ScalarFn>,
         child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Only process the element/needle child (index 1), not the list child (index 0).
-        if child_idx != 1 {
+        let Some(membership) = membership_parent(parent, child_idx) else {
             return Ok(None);
-        }
-        let scalar_fn_array = parent
-            .as_opt::<ScalarFn>()
-            .vortex_expect("ExactScalarFn matcher confirmed ScalarFnArray");
-        let list = scalar_fn_array.get_child(0);
-        <V as ListContainsElementReduce>::list_contains(list, array, parent.options)
+        };
+
+        <V as ListContainsElementReduce>::list_contains(
+            parent.get_child(membership.list_idx),
+            array,
+            &membership.options,
+        )
     }
 }
 
@@ -93,23 +89,55 @@ impl<V> ExecuteParentKernel<V> for ListContainsElementExecuteAdaptor<V>
 where
     V: ListContainsElementKernel,
 {
-    type Parent = ExactScalarFn<ListContainsExpr>;
+    type Parent = ScalarFn;
 
     fn execute_parent(
         &self,
         array: ArrayView<'_, V>,
-        parent: ScalarFnArrayView<'_, ListContainsExpr>,
+        parent: ArrayView<'_, ScalarFn>,
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Only process the element/needle child (index 1), not the list child (index 0).
-        if child_idx != 1 {
+        let Some(membership) = membership_parent(parent, child_idx) else {
             return Ok(None);
-        }
-        let scalar_fn_array = parent
-            .as_opt::<ScalarFn>()
-            .vortex_expect("ExactScalarFn matcher confirmed ScalarFnArray");
-        let list = scalar_fn_array.get_child(0);
-        <V as ListContainsElementKernel>::list_contains(list, array, parent.options, ctx)
+        };
+
+        <V as ListContainsElementKernel>::list_contains(
+            parent.get_child(membership.list_idx),
+            array,
+            &membership.options,
+            ctx,
+        )
     }
+}
+
+/// List child index and membership policy resolved from a parent membership scalar function.
+struct MembershipParent {
+    list_idx: usize,
+    options: MembershipOptions,
+}
+
+/// Extracts the list child index and membership policy when `child_idx` is the needle of
+/// [`ListContains`] (`[list, needle]`) or [`InList`] (`[needle, list]`).
+fn membership_parent(
+    parent: ArrayView<'_, ScalarFn>,
+    child_idx: usize,
+) -> Option<MembershipParent> {
+    let function = parent.scalar_fn();
+
+    if let Some(&mode) = function.as_opt::<ListContains>() {
+        return (child_idx == 1).then_some(MembershipParent {
+            list_idx: 0,
+            options: MembershipOptions::list_contains(mode),
+        });
+    }
+
+    if let Some(&mode) = function.as_opt::<InList>() {
+        return (child_idx == 0).then_some(MembershipParent {
+            list_idx: 1,
+            options: MembershipOptions::in_list(mode),
+        });
+    }
+
+    None
 }

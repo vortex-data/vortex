@@ -12,6 +12,8 @@ use vortex_error::VortexResult;
 
 use crate::CacheScope;
 use crate::CoalesceConfig;
+use crate::CoalescedReadAtRequest;
+use crate::CoalescedReadAtStream;
 use crate::ReadAtRequest;
 use crate::ReadAtStream;
 use crate::VortexReadAt;
@@ -56,5 +58,9 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
 
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
         Compat::new(self.inner().read_ranges(requests)).boxed()
+    }
+
+    fn read_coalesced(&self, requests: Arc<[CoalescedReadAtRequest]>) -> CoalescedReadAtStream {
+        Compat::new(self.inner().read_coalesced(requests)).boxed()
     }
 }

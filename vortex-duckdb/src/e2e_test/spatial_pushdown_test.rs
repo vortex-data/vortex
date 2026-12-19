@@ -4,12 +4,15 @@
 //! Pushdown tests for the spatial scalar functions: every lowered filter must reach the Vortex
 //! scan on a direct file scan and through a view.
 
+use geo_types::Point as GeoPoint;
 use num_traits::AsPrimitive;
 use rstest::rstest;
 use tempfile::NamedTempFile;
+use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::StructArray;
+use vortex::array::arrays::VarBinViewArray;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex_array::arrays::ExtensionArray;
@@ -17,6 +20,9 @@ use vortex_array::dtype::extension::ExtDType;
 use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::Point;
 use vortex_spatial::extension::SpatialMetadata;
+use vortex_spatial::extension::WellKnownBinary;
+use wkb::writer::WriteOptions;
+use wkb::writer::write_point;
 
 use super::load_spatial;
 use crate::RUNTIME;
@@ -54,7 +60,7 @@ const ST_WITHIN_FILTER: &str =
     "ST_Within(geometry, ST_GeomFromText('POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))'))";
 
 /// A vortex file whose single column `geometry` holds [`POINTS`] as native `Point`s.
-fn native_point_file() -> NamedTempFile {
+fn native_point_file(crs: Option<&str>) -> NamedTempFile {
     RUNTIME.block_on(async {
         let xs = PrimitiveArray::from_iter(POINTS.map(|(x, _)| x)).into_array();
         let ys = PrimitiveArray::from_iter(POINTS.map(|(_, y)| y)).into_array();
@@ -62,7 +68,7 @@ fn native_point_file() -> NamedTempFile {
             .unwrap()
             .into_array();
         let dtype = ExtDType::<Point>::try_new(
-            SpatialMetadata::default().with_dimension(Dimension::Xy),
+            SpatialMetadata::new(crs.map(str::to_owned)).with_dimension(Dimension::Xy),
             storage.dtype().nullability(),
         )
         .unwrap();
@@ -122,13 +128,22 @@ fn explain_plan(conn: &Connection, query: &str) -> String {
     plan
 }
 
-/// Assert that filtering `table` with `filter` counts `expected` points and leaves no `FILTER`
+/// Check for a standalone filter operator in the DuckDB plan, not a filter inside the scan.
+fn has_residual_filter(plan: &str) -> bool {
+    plan.split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("filter"))
+}
+
+/// Assert that filtering `table` with `filter` counts `expected` points and leaves no filter
 /// operator in the plan, i.e. the predicate ran inside the scan.
 fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
     let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
     assert_eq!(query_i64(conn, &query), expected);
     let plan = explain_plan(conn, &query);
-    assert!(!plan.contains("FILTER"), "filter was not pushed:\n{plan}");
+    assert!(
+        !has_residual_filter(&plan),
+        "filter was not pushed:\n{plan}"
+    );
 }
 
 /// Every lowered spatial filter pushes on a direct file scan.
@@ -139,7 +154,7 @@ fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i64) {
-    let file = native_point_file();
+    let file = native_point_file(None);
     let (_db, conn) = spatial_database();
     let table = format!("'{}'", file.path().to_string_lossy());
     assert_pushed(&conn, &table, filter, expected);
@@ -154,7 +169,7 @@ fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i6
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i64) {
-    let file = native_point_file();
+    let file = native_point_file(None);
     let (_db, conn) = spatial_database();
     conn.query(&format!(
         "CREATE VIEW points_v AS SELECT * FROM read_vortex('{}')",
@@ -162,4 +177,104 @@ fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i6
     ))
     .unwrap();
     assert_pushed(&conn, "points_v", filter, expected);
+}
+
+#[rstest]
+#[case::matching(
+    "EPSG:4326",
+    "ST_SetCRS(ST_GeomFromText('POINT (1 1)'), 'EPSG:4326')",
+    false
+)]
+// DuckDB exposes the empty CRS as unreferenced; Vortex distinguishes it from no CRS.
+#[case::empty_crs("", "ST_GeomFromText('POINT (1 1)')", true)]
+fn test_spatial_filter_respects_crs(
+    #[case] column_crs: &str,
+    #[case] point: &str,
+    #[case] expects_residual_filter: bool,
+) {
+    let file = native_point_file(Some(column_crs));
+    let (_db, conn) = spatial_database();
+    let table = format!("'{}'", file.path().to_string_lossy());
+    let filter = format!("ST_Intersects(geometry, {point})");
+    let query = format!("SELECT count(*) FROM {table} WHERE {filter}");
+
+    assert_eq!(query_i64(&conn, &query), 1);
+    let plan = explain_plan(&conn, &query);
+    assert_eq!(
+        has_residual_filter(&plan),
+        expects_residual_filter,
+        "{plan}"
+    );
+}
+
+fn wkb_points(points: [(f64, f64); 3]) -> anyhow::Result<ArrayRef> {
+    let mut values = Vec::with_capacity(points.len());
+    let options = WriteOptions::default();
+    for (x, y) in points {
+        let mut bytes = Vec::new();
+        write_point(&mut bytes, &GeoPoint::new(x, y), &options)?;
+        values.push(bytes);
+    }
+
+    let storage = VarBinViewArray::from_iter_bin(values).into_array();
+    let dtype = ExtDType::<WellKnownBinary>::try_new(
+        SpatialMetadata::default(),
+        storage.dtype().nullability(),
+    )?;
+    Ok(ExtensionArray::new(dtype.erased(), storage).into_array())
+}
+
+#[test]
+fn test_geometry_comparisons_remain_in_duckdb() -> anyhow::Result<()> {
+    let file = RUNTIME.block_on(async {
+        let left = wkb_points([(1.0, 1.0), (4.0, 4.0), (1.0, 1.0)])?;
+        let right = wkb_points([(1.0, 1.0), (1.0, 1.0), (4.0, 4.0)])?;
+        let ids = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+        let table = StructArray::from_fields(&[("id", ids), ("a", left), ("b", right)])?;
+        let file = NamedTempFile::with_suffix(".vortex")?;
+        let mut writer = async_fs::File::create(&file).await?;
+        SESSION
+            .write_options()
+            .write(&mut writer, table.into_array().to_array_stream())
+            .await?;
+
+        Ok::<_, anyhow::Error>(file)
+    })?;
+
+    let (_db, conn) = spatial_database();
+    conn.query(
+        "CREATE TEMP TABLE duckdb_points AS
+         SELECT id, ST_GeomFromText(a) AS a, ST_GeomFromText(b) AS b
+         FROM (VALUES (1, 'POINT (1 1)', 'POINT (1 1)'),
+                      (2, 'POINT (4 4)', 'POINT (1 1)'),
+                      (3, 'POINT (1 1)', 'POINT (4 4)')) AS points(id, a, b)",
+    )?;
+
+    let path = file.path().to_string_lossy();
+    for (projection, predicate) in [
+        ("count(*)", "a = b"),
+        ("count(*)", "a = ST_GeomFromText('POINT (1 1)')"),
+        ("sum(id)::BIGINT", "a = ST_GeomFromText('POINT (1 1)')"),
+    ] {
+        let reference = format!("SELECT {projection} FROM duckdb_points WHERE {predicate}");
+        let scan = format!("SELECT {projection} FROM read_vortex('{path}') WHERE {predicate}");
+        assert_eq!(
+            query_i64(&conn, &scan),
+            query_i64(&conn, &reference),
+            "{scan}"
+        );
+        let plan = explain_plan(&conn, &scan);
+        assert!(
+            plan.split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("filter")),
+            "expected a DuckDB filter in {scan}:\n{plan}"
+        );
+    }
+
+    let join = "JOIN duckdb_points AS build ON probe.a = build.a WHERE build.id = 1";
+    let reference = format!("SELECT count(*) FROM duckdb_points AS probe {join}");
+    let scan = format!("SELECT count(*) FROM read_vortex('{path}') AS probe {join}");
+    assert_eq!(query_i64(&conn, &scan), query_i64(&conn, &reference));
+
+    Ok(())
 }

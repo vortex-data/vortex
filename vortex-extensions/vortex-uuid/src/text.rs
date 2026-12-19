@@ -273,8 +273,6 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::extension::datetime::TimeUnit;
-    use vortex_array::extension::datetime::Timestamp;
     use vortex_array::optimizer::kernels::ArrayKernelsExt;
     use vortex_array::scalar_fn::ScalarFnRef;
     use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -284,6 +282,8 @@ mod tests {
     use vortex_expr::ArrayExprExt;
     use vortex_expr::proto::ExprSerializeProtoExt;
     use vortex_expr::root;
+    use vortex_temporal::datetime::TimeUnit;
+    use vortex_temporal::datetime::Timestamp;
 
     use super::*;
 

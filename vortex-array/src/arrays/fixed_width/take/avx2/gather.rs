@@ -1,30 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::arch::x86_64::__m256i;
-use std::arch::x86_64::_mm_loadu_si128;
-use std::arch::x86_64::_mm_setzero_si128;
-use std::arch::x86_64::_mm_shuffle_epi32;
-use std::arch::x86_64::_mm_storeu_si128;
-use std::arch::x86_64::_mm_unpacklo_epi64;
-use std::arch::x86_64::_mm256_cmpgt_epi32;
-use std::arch::x86_64::_mm256_cmpgt_epi64;
-use std::arch::x86_64::_mm256_cvtepu8_epi32;
-use std::arch::x86_64::_mm256_cvtepu8_epi64;
-use std::arch::x86_64::_mm256_cvtepu16_epi32;
-use std::arch::x86_64::_mm256_cvtepu16_epi64;
-use std::arch::x86_64::_mm256_cvtepu32_epi64;
-use std::arch::x86_64::_mm256_extracti128_si256;
-use std::arch::x86_64::_mm256_loadu_si256;
-use std::arch::x86_64::_mm256_mask_i32gather_epi32;
-use std::arch::x86_64::_mm256_mask_i64gather_epi32;
-use std::arch::x86_64::_mm256_mask_i64gather_epi64;
-use std::arch::x86_64::_mm256_set1_epi32;
-use std::arch::x86_64::_mm256_set1_epi64x;
-use std::arch::x86_64::_mm256_setzero_si256;
-use std::arch::x86_64::_mm256_storeu_si256;
-use std::arch::x86_64::_mm256_xor_si256;
+//! AVX2 gathers specialized by index and value width.
+//!
+//! One load can read more indices than a gather uses. The loop needs [`GatherFn::STRIDE`]
+//! readable indices but advances by [`GatherFn::WIDTH`] rows.
+
 use std::convert::identity;
+
+use super::arch::__m256i;
+use super::arch::_mm_loadu_si128;
+use super::arch::_mm_setzero_si128;
+use super::arch::_mm_shuffle_epi32;
+use super::arch::_mm_storeu_si128;
+use super::arch::_mm_unpacklo_epi64;
+use super::arch::_mm256_cmpgt_epi32;
+use super::arch::_mm256_cmpgt_epi64;
+use super::arch::_mm256_cvtepu8_epi32;
+use super::arch::_mm256_cvtepu8_epi64;
+use super::arch::_mm256_cvtepu16_epi32;
+use super::arch::_mm256_cvtepu16_epi64;
+use super::arch::_mm256_cvtepu32_epi64;
+use super::arch::_mm256_extracti128_si256;
+use super::arch::_mm256_loadu_si256;
+use super::arch::_mm256_mask_i32gather_epi32;
+use super::arch::_mm256_mask_i64gather_epi32;
+use super::arch::_mm256_mask_i64gather_epi64;
+use super::arch::_mm256_set1_epi32;
+use super::arch::_mm256_set1_epi64x;
+use super::arch::_mm256_setzero_si256;
+use super::arch::_mm256_storeu_si256;
+use super::arch::_mm256_xor_si256;
 
 /// Moves one SIMD block of fixed-width values into an output buffer.
 pub(super) trait GatherFn<Index, Lane> {
@@ -33,18 +39,17 @@ pub(super) trait GatherFn<Index, Lane> {
     /// The number of indices read on each iteration.
     const STRIDE: usize = Self::WIDTH;
 
-    /// Gather values from `src` into `dst`.
+    /// Gathers one block and returns a mask with all bits set for each in-bounds index.
     ///
-    /// `max_idx` is the exclusive upper bound on valid indices. `None` means the bound does not
-    /// fit in the index type, so every representable index is in-bounds.
+    /// `max_idx` is exclusive. `None` means every representable index is valid.
+    /// Out-of-bounds lanes write zero without reading `src`.
     ///
     /// # Safety
     ///
-    /// `indices` must be readable for `STRIDE` elements. `src` must contain `max_idx` elements,
-    /// or more than `Index::MAX` elements when `max_idx` is `None`, and `dst` must be writable
-    /// for `WIDTH` elements.
-    ///
-    /// Returns a vector mask with all lanes set when every gathered index was in-bounds.
+    /// The CPU must support AVX2. `indices` must be readable for [`Self::STRIDE`] indices
+    /// and `dst` writable for [`Self::WIDTH`] lanes. The source must contain at least
+    /// `max_idx` lanes, or more than `Index::MAX` lanes for `None`. Every in-bounds index
+    /// must fit the signed offset used by the gather instruction.
     unsafe fn gather(
         indices: *const Index,
         max_idx: Option<Index>,
@@ -56,11 +61,9 @@ pub(super) trait GatherFn<Index, Lane> {
 /// AVX2 gather implementations for 32- and 64-bit value lanes.
 pub(super) enum Avx2Gather {}
 
+// Both comparisons flip the sign bit so AVX2's signed comparison preserves unsigned order.
 macro_rules! cmpgt_epu32 {
     ($lhs:expr, $rhs:expr) => {{
-        // AVX2 only supplies a signed integer comparison. XORing each lane with its sign bit
-        // maps the unsigned ordering into the signed ordering without changing the relative
-        // order.
         let sign_bit = _mm256_set1_epi32(i32::MIN);
         _mm256_cmpgt_epi32(
             _mm256_xor_si256($lhs, sign_bit),
@@ -71,9 +74,6 @@ macro_rules! cmpgt_epu32 {
 
 macro_rules! cmpgt_epu64 {
     ($lhs:expr, $rhs:expr) => {{
-        // AVX2 only supplies a signed integer comparison. XORing each lane with its sign bit
-        // maps the unsigned ordering into the signed ordering without changing the relative
-        // order.
         let sign_bit = _mm256_set1_epi64x(i64::MIN);
         _mm256_cmpgt_epi64(
             _mm256_xor_si256($lhs, sign_bit),
@@ -124,11 +124,9 @@ macro_rules! impl_gather {
 
                 const SCALE: i32 = std::mem::size_of::<$value>() as i32;
 
+                // SAFETY: The caller guarantees AVX2 and STRIDE readable indices for this load.
                 let indices_vec = unsafe { $load(indices.cast()) };
                 let indices_vec = unsafe { $extend(indices_vec) };
-                // An absent exclusive bound means it does not fit in the index type, so every
-                // representable index is in-bounds. Passing the valid mask to the gather masks
-                // every invalid lane before it can access `src`.
                 let valid_mask = if let Some(max_idx) = max_idx {
                     let max_idx_vec = unsafe { $splat(max_idx as _) };
                     unsafe { $mask_indices!(max_idx_vec, indices_vec) }
@@ -139,6 +137,8 @@ macro_rules! impl_gather {
                     let $mask_var = valid_mask;
                     $mask_cvt
                 };
+                // SAFETY: The mask enables only indices below the source bound. The caller
+                // guarantees that these fit the signed offsets, and SCALE is the lane size.
                 let values_vec = unsafe {
                     $masked_gather::<SCALE>(
                         $zero_vec(),
@@ -147,6 +147,7 @@ macro_rules! impl_gather {
                         gather_mask,
                     )
                 };
+                // SAFETY: The caller provides WIDTH writable lanes for this unaligned store.
                 unsafe { $store(dst.cast(), values_vec) };
                 valid_mask
             }
@@ -256,9 +257,8 @@ impl_gather!(u64,
 
 #[cfg(test)]
 mod tests {
-    use std::arch::x86_64::_mm_movemask_epi8;
-    use std::arch::x86_64::_mm_set_epi64x;
-
+    use super::super::arch::_mm_movemask_epi8;
+    use super::super::arch::_mm_set_epi64x;
     use super::*;
 
     #[test]

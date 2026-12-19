@@ -594,7 +594,7 @@ logical_opt [
                                                                         "children": [],
                                                                         "extra_info": {
                                                                             "Filters": [
-                                                                                "vortex.list.contains([\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"], $.note, opts=sql_null_semantics)",
+                                                                                "vortex.in_list($.note, [\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"])",
                                                                                 "($.movie_id <= 119157i32)",
                                                                                 "($.person_id <= 45126i32)",
                                                                                 "($.person_id >= 4i32)"
@@ -637,7 +637,7 @@ logical_opt [
                                                                                                 "name": "READ_VORTEX",
                                                                                                 "children": [],
                                                                                                 "extra_info": {
-                                                                                                    "Filters": "vortex.list.contains([\"hand-to-hand-combat\", \"hero\", \"martial-arts\"], $.keyword, opts=sql_null_semantics)",
+                                                                                                    "Filters": "vortex.in_list($.keyword, [\"hand-to-hand-combat\", \"hero\", \"martial-arts\"])",
                                                                                                     "Function": "Vortex Scan",
                                                                                                     "Estimated Cardinality": "268"
                                                                                                 }
@@ -842,7 +842,7 @@ physical_plan [
                                                                         "extra_info": {
                                                                             "Function": "Vortex Scan",
                                                                             "Filters": [
-                                                                                "vortex.list.contains([\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"], $.note, opts=sql_null_semantics)",
+                                                                                "vortex.in_list($.note, [\"(voice)\", \"(voice) (uncredited)\", \"(voice: English version)\", \"(voice: Japanese version)\"])",
                                                                                 "($.movie_id <= 119157i32)",
                                                                                 "($.person_id <= 45126i32)",
                                                                                 "($.person_id >= 4i32)"
@@ -880,7 +880,7 @@ physical_plan [
                                                                                         "children": [],
                                                                                         "extra_info": {
                                                                                             "Function": "Vortex Scan",
-                                                                                            "Filters": "vortex.list.contains([\"hand-to-hand-combat\", \"hero\", \"martial-arts\"], $.keyword, opts=sql_null_semantics)",
+                                                                                            "Filters": "vortex.in_list($.keyword, [\"hand-to-hand-combat\", \"hero\", \"martial-arts\"])",
                                                                                             "Projections": "id",
                                                                                             "Estimated Cardinality": "268"
                                                                                         }

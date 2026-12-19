@@ -563,6 +563,7 @@ mod tests {
             row_offset: 0,
             values,
             chunk_rows: 1,
+            skip_unselective_dynamic: false,
         });
 
         struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);

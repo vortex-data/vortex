@@ -16,7 +16,7 @@ from typing import Any
 
 from .commands import MAX_DAYS, MAX_HOURS
 from .github import COMMENT, OPENED, PUSH, READY, REVIEW, Event, Item
-from .rules import ALWAYS_VORTEX, BUG_LABEL, Assessment, Category, Owes, Tier, ago
+from .rules import ALWAYS_VORTEX, BUG_LABEL, Assessment, Category, Owes, Tier, ago, owner_logins
 from .slack import Message
 from .state import ItemState, Status
 
@@ -145,9 +145,19 @@ class People:
         # Without a login, the Slack ID still says who is on call.
         return logins[0] if logins else self.oncall
 
-    def owners(self, item: Item) -> str:
-        if item.assignees:
-            return ", ".join(self.name(login) for login in item.assignees)
+    def user_name(self, user: str) -> str:
+        """Name a Slack user ID, by mention or by the GitHub login it is mapped to."""
+        if self.mention:
+            return f"<@{user}>"
+        logins = [login for login, login_user in self.users.items() if login_user == user]
+        return logins[0] if logins else user
+
+    def owners(self, item: Item, category: Category, state: ItemState | None = None) -> str:
+        if state is not None and state.owners:
+            return ", ".join(self.user_name(owner) for owner in state.owners)
+        logins = owner_logins(item, category)
+        if logins:
+            return ", ".join(self.name(login) for login in logins)
         return f"{self.oncall_name()} (on call)" if self.oncall else "unassigned"
 
 
@@ -203,7 +213,7 @@ def _first_line(row: Row, people: People) -> str:
 def _entry(row: Row, now: datetime, people: People) -> str:
     """Show an item on two lines: the item and its contributor, then the team's side of it."""
     detail = escape(row.assessment.owes_reason) if row.section is WAITING else _wait(row, now)
-    second = _parts(people.owners(row.item), detail, _card(row))
+    second = _parts(people.owners(row.item, row.assessment.category, row.state), detail, _card(row))
     return f"{_first_line(row, people)}\n{_INDENT}{second}"
 
 
@@ -389,7 +399,7 @@ def card(row: Row, now: datetime, people: People) -> Message:
     item, assessment = row.item, row.assessment
     detail = _parts(
         f"by {people.name(item.author)}",
-        f"owner {people.owners(item)}",
+        f"owner {people.owners(item, assessment.category, row.state)}",
         _wait(row, now),
         # A reason can come from Claude, whose input contributors write, so it is escaped too.
         escape(assessment.owes_reason if row.section is WAITING else assessment.tier_reason),
@@ -469,6 +479,18 @@ def prioritized(tier: Tier | None, user: str, was_set: bool) -> Message:
     if was_set:
         return Message(text=f"🔄 <@{user}> handed the priority back to the bot.")
     return Message(text=f"🔄 <@{user}>, the bot already sets this item's priority.")
+
+
+def reassigned(users: tuple[str, ...] | None, user: str, was_set: bool) -> Message:
+    if users is not None:
+        names = ", ".join(f"<@{owner}>" for owner in users)
+        return Message(
+            text=f"👥 Ownership of this item goes to {names}, set by <@{user}>. "
+            "It stays until someone sends `!reassign auto`."
+        )
+    if was_set:
+        return Message(text=f"🔄 <@{user}> handed the ownership back to the bot.")
+    return Message(text=f"🔄 <@{user}>, the bot already assigns this item's owners.")
 
 
 def claude_moved(
@@ -604,10 +626,11 @@ def instructions() -> Message:
             "item's Slack card. Reply in its thread to use commands.",
             "",
             "*Owners*",
-            "To take an item, assign yourself on GitHub. "
+            "To take an item, assign yourself on GitHub, or send `!reassign` in its thread. "
             "Each working day, one reminder in the overview's thread mentions everyone with due "
             "items, and each due item gets a reminder in its own thread. Reminders go to the "
-            "assignees, or to on-call when nobody is assigned. Messages show "
+            "assignees, or to on-call when nobody is assigned. A bug that a teammate filed "
+            "belongs to its filer until someone is assigned. Messages show "
             "teammates as Slack mentions, except in the overview's waiting section, but only "
             "reminders and command replies notify anyone.",
             "",
@@ -621,6 +644,9 @@ def instructions() -> Message:
             "`!unsnooze` ends a snooze.",
             "`!priority high`, `!priority normal`, or `!priority low` sets the item's priority "
             "until `!priority auto` hands it back to the bot. It wins over Claude.",
+            "`!reassign` makes you the item's owner, `!reassign @someone` hands it to them, and "
+            "`!reassign auto` hands the choice back to the bot. A reassignment wins over the "
+            "assignees and the filer.",
             "New contributor activity ends a snooze early. The bot answers at its next run.",
             "",
             "*Claude* looks at an item when it is new, has new activity, or comes out of a "

@@ -40,17 +40,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::Time;
-    use crate::extension::datetime::TimeUnit;
-    use crate::extension::datetime::Timestamp;
-    use crate::scalar::PValue;
     use crate::scalar::Scalar;
-    use crate::scalar::ScalarValue;
-
-    const MINUTES: i32 = 60;
-    const HOURS: i32 = 60 * MINUTES;
-    const DAYS: i32 = 24 * HOURS;
 
     #[test]
     fn display_bool() {
@@ -238,59 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn display_time() {
-        fn dtype() -> DType {
-            DType::Extension(Time::new(TimeUnit::Seconds, Nullable).erased())
-        }
-
-        assert_eq!(format!("{}", Scalar::null(dtype())), "null");
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(
-                    dtype(),
-                    Some(ScalarValue::Primitive(PValue::I32(3 * MINUTES + 25)))
-                )
-            ),
-            "00:03:25"
-        );
-    }
-
-    #[test]
-    fn display_date() {
-        fn dtype() -> DType {
-            DType::Extension(Date::new(TimeUnit::Days, Nullable).erased())
-        }
-
-        assert_eq!(format!("{}", Scalar::null(dtype())), "null");
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(dtype(), Some(ScalarValue::Primitive(PValue::I32(25))))
-            ),
-            "1970-01-26"
-        );
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(dtype(), Some(ScalarValue::Primitive(PValue::I32(365))))
-            ),
-            "1971-01-01"
-        );
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(dtype(), Some(ScalarValue::Primitive(PValue::I32(365 * 4))))
-            ),
-            "1973-12-31"
-        );
-    }
-
-    #[test]
     fn display_variant_values() {
         assert_eq!(
             format!("{}", Scalar::null(DType::Variant(Nullable))),
@@ -303,62 +240,6 @@ mod tests {
         assert_eq!(
             format!("{}", Scalar::variant(Scalar::from(42_u32))),
             "variant(42u32)"
-        );
-    }
-
-    #[test]
-    fn display_local_timestamp() {
-        fn dtype() -> DType {
-            DType::Extension(Timestamp::new(TimeUnit::Seconds, Nullable).erased())
-        }
-
-        assert_eq!(format!("{}", Scalar::null(dtype())), "null");
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(
-                    dtype(),
-                    Some(ScalarValue::Primitive(PValue::I64(
-                        (3 * DAYS + 2 * HOURS + 5 * MINUTES + 10) as i64
-                    )))
-                )
-            ),
-            "1970-01-04T02:05:10Z"
-        );
-    }
-
-    #[cfg_attr(miri, ignore)]
-    #[test]
-    fn display_zoned_timestamp() {
-        fn dtype() -> DType {
-            DType::Extension(
-                Timestamp::new_with_tz(TimeUnit::Seconds, Some("Pacific/Guam".into()), Nullable)
-                    .erased(),
-            )
-        }
-
-        assert_eq!(format!("{}", Scalar::null(dtype())), "null");
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(dtype(), Some(ScalarValue::Primitive(PValue::I64(0i64))))
-            ),
-            "1970-01-01T10:00:00+10:00[Pacific/Guam]"
-        );
-
-        assert_eq!(
-            format!(
-                "{}",
-                Scalar::new(
-                    dtype(),
-                    Some(ScalarValue::Primitive(PValue::I64(
-                        (3 * DAYS + 2 * HOURS + 5 * MINUTES + 10) as i64
-                    )))
-                )
-            ),
-            "1970-01-04T12:05:10+10:00[Pacific/Guam]"
         );
     }
 }

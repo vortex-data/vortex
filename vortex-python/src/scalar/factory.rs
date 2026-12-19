@@ -24,6 +24,10 @@ use pyo3::types::PyTime;
 use pyo3::types::PyTimeAccess;
 use pyo3::types::PyTzInfo;
 use pyo3::types::PyTzInfoAccess;
+use vortex::array::IntoArray;
+use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::ConstantArray;
+use vortex::buffer::ByteBuffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
@@ -38,8 +42,14 @@ use vortex::dtype::extension::ExtDType;
 use vortex::dtype::i256;
 use vortex::encodings::uuid::Uuid;
 use vortex::encodings::uuid::UuidMetadata;
+use vortex::expr;
+use vortex::expr::ArrayExprExt;
+use vortex::expr::root;
+use vortex::extension::datetime::AnyTemporal;
 use vortex::extension::datetime::Date;
 use vortex::extension::datetime::Duration;
+use vortex::extension::datetime::TemporalMetadata;
+use vortex::extension::datetime::TemporalRounding;
 use vortex::extension::datetime::Time;
 use vortex::extension::datetime::TimeUnit;
 use vortex::extension::datetime::Timestamp;
@@ -54,6 +64,7 @@ use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::scalar::PyScalar;
 use crate::scalar::bool;
+use crate::session::session;
 
 /// Construct a Vortex scalar from a Python value.
 ///
@@ -119,10 +130,86 @@ pub fn scalar_helper(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyVorte
     // If a dtype was provided, attempt to  cast the scalar to that dtype.
     // This is a trivially cheap no-op if the scalar is already of the correct type.
     if let Some(dtype) = dtype {
+        let scalar = convert_temporal_scalar(&scalar, dtype)?.unwrap_or(scalar);
+
         Ok(scalar.cast(dtype)?)
     } else {
         Ok(scalar)
     }
+}
+
+fn convert_temporal_scalar(scalar: &Scalar, dtype: &DType) -> PyVortexResult<Option<Scalar>> {
+    let Some(source) = scalar
+        .dtype()
+        .as_extension_opt()
+        .and_then(|ext| ext.metadata_opt::<AnyTemporal>())
+    else {
+        return Ok(None);
+    };
+    let Some(target) = dtype
+        .as_extension_opt()
+        .and_then(|ext| ext.metadata_opt::<AnyTemporal>())
+    else {
+        return Ok(None);
+    };
+
+    if scalar.dtype().eq_ignore_nullability(dtype) {
+        return Ok(None);
+    }
+
+    let source_unit = source.time_unit();
+    let target_unit = target.time_unit();
+    let finer = target_unit.nanos_per_unit() < source_unit.nanos_per_unit();
+
+    let operation = match (&source, &target) {
+        (
+            TemporalMetadata::Timestamp(_, source_zone),
+            TemporalMetadata::Timestamp(_, target_zone),
+        ) if finer && source_zone == target_zone => Some(expr::change_time_unit(
+            root(),
+            target_unit,
+            TemporalRounding::Exact,
+        )),
+        (TemporalMetadata::Duration(_), TemporalMetadata::Duration(_)) if finer => Some(
+            expr::change_time_unit(root(), target_unit, TemporalRounding::Exact),
+        ),
+        (TemporalMetadata::Time(_), TemporalMetadata::Time(_)) if finer => Some(
+            expr::change_time_unit(root(), target_unit, TemporalRounding::Exact),
+        ),
+        (
+            TemporalMetadata::Date(TimeUnit::Days),
+            TemporalMetadata::Date(TimeUnit::Milliseconds),
+        ) => Some(expr::change_time_unit(
+            root(),
+            TimeUnit::Milliseconds,
+            TemporalRounding::Exact,
+        )),
+        (TemporalMetadata::Date(_), TemporalMetadata::Timestamp(_, None)) => {
+            let midnight = Scalar::extension::<Time>(
+                TimeUnit::Seconds,
+                Scalar::primitive(0i32, Nullability::NonNullable),
+            );
+            Some(expr::date_at_time(root(), expr::lit(midnight), target_unit))
+        }
+        _ => None,
+    };
+
+    let Some(operation) = operation else {
+        return Err(PyValueError::new_err(format!(
+            "Expected a supported temporal dtype hint conversion from {}, got {dtype}",
+            scalar.dtype(),
+        ))
+        .into());
+    };
+
+    let input = ConstantArray::new(scalar.clone(), 1).into_array();
+    let mut ctx = session().create_execution_ctx();
+    let scalar = input
+        .apply(&operation)
+        .and_then(|array| array.execute_scalar(0, &mut ctx))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+    Ok(Some(scalar))
 }
 
 /// Attempts to convert the python object to a scalar, with a hint of the expected
@@ -136,9 +223,10 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
 
     // Otherwise, we start checking the known Python types.
 
-    // None
     if value.is_none() {
-        return Ok(Scalar::null(dtype.cloned().unwrap_or(DType::Null)));
+        let dtype = dtype.cloned().unwrap_or(DType::Null);
+        return Scalar::try_new(dtype, None)
+            .map_err(|error| PyValueError::new_err(error.to_string()));
     }
 
     // bool
@@ -198,8 +286,13 @@ fn scalar_helper_inner(value: &Bound<'_, PyAny>, dtype: Option<&DType>) -> PyRes
         ));
     }
 
-    // bytes
     if let Ok(bytes) = value.cast::<PyBytes>() {
+        if let Some(dtype @ DType::FixedSizeBinary(..)) = dtype {
+            let value = ScalarValue::Binary(ByteBuffer::copy_from(bytes.as_bytes()));
+            return Scalar::try_new(dtype.clone(), Some(value))
+                .map_err(|error| PyValueError::new_err(error.to_string()));
+        }
+
         return Ok(Scalar::binary(
             bytes.extract::<Vec<u8>>()?,
             Nullability::NonNullable,

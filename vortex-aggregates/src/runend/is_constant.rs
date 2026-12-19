@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_array::aggregate_fn::DynAccumulator;
+use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
+use vortex_array::arrays::runend::RunEnd;
+use vortex_array::arrays::runend::RunEndArraySlotsExt;
+use vortex_error::VortexResult;
+
+use super::active_physical_range;
+use crate::is_constant::IsConstant;
+
+/// RunEnd-specific is_constant kernel.
+///
+/// If the active slice of the values array covering `[offset..offset + len)` is constant, the
+/// entire array is constant.
+#[derive(Debug)]
+pub(crate) struct RunEndIsConstantKernel;
+
+impl DynAggregateKernel for RunEndIsConstantKernel {
+    fn try_accumulate(
+        &self,
+        accumulator: &mut dyn DynAccumulator,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
+
+        let Some(run_end) = batch.as_opt::<RunEnd>() else {
+            return Ok(false);
+        };
+
+        if run_end.is_empty() {
+            return Ok(true);
+        }
+
+        let active_range = active_physical_range(run_end, ctx)?;
+        acc.accumulate(&run_end.values().slice(active_range)?, ctx)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::AggregateFnVTableExt;
+    use vortex_array::aggregate_fn::EmptyOptions;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::runend::RunEnd;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::scalar::Scalar;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+
+    use crate::is_constant::IsConstant;
+    use crate::runend::tests::SESSION;
+
+    fn run_is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        let mut acc = IsConstant.bind(EmptyOptions).accumulator(array.dtype())?;
+        acc.accumulate(array, ctx)?;
+        Ok(acc.finish()? == Scalar::bool(true, Nullability::NonNullable))
+    }
+
+    #[test]
+    fn test_runend_is_constant_sliced() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let cases = [
+            (&[0u32, 3, 6][..], &[1i32, 5, 5][..], 0, 6, true),
+            (&[3, 6, 10][..], &[1, 5, 5][..], 3, 7, true),
+            (&[3, 6, 10][..], &[1, 5, 5][..], 2, 8, false),
+            (&[3, 6, 10][..], &[5, 5, 9][..], 0, 5, true),
+            (&[3, 6, 9, 12][..], &[1, 5, 5, 9][..], 3, 6, true),
+            (&[3, 6, 9][..], &[1, 5, 9][..], 3, 3, true),
+            (&[3, 6, 10][..], &[5, 5, 5][..], 3, 0, false),
+        ];
+        for (ends, values, offset, len, expected) in cases {
+            let array = RunEnd::try_new_offset_length(
+                PrimitiveArray::from_iter(ends.iter().copied()).into_array(),
+                PrimitiveArray::from_iter(values.iter().copied()).into_array(),
+                offset,
+                len,
+                &mut ctx,
+            )?
+            .into_array();
+            assert_eq!(run_is_constant(&array, &mut ctx)?, expected);
+        }
+
+        for values in [
+            [Some(1i32), None, None, Some(2)],
+            [None, Some(7), Some(7), None],
+        ] {
+            let array = RunEnd::try_new_offset_length(
+                buffer![3u32, 6, 9, 12].into_array(),
+                PrimitiveArray::from_option_iter(values).into_array(),
+                3,
+                6,
+                &mut ctx,
+            )?
+            .into_array();
+            assert!(run_is_constant(&array, &mut ctx)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_runend_is_constant_empty_batch_preserves_accumulator() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let empty = RunEnd::try_new_offset_length(
+            buffer![3u32, 6].into_array(),
+            buffer![1i32, 2].into_array(),
+            3,
+            0,
+            &mut ctx,
+        )?
+        .into_array();
+        let constant = RunEnd::try_new(
+            buffer![4u32].into_array(),
+            buffer![42i32].into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+
+        let mut acc = IsConstant.bind(EmptyOptions).accumulator(empty.dtype())?;
+        acc.accumulate(&empty, &mut ctx)?;
+        acc.accumulate(&constant, &mut ctx)?;
+        assert_eq!(acc.finish()?, Scalar::bool(true, Nullability::NonNullable));
+        Ok(())
+    }
+}

@@ -11,6 +11,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::extension::Matcher;
 use vortex_array::memory::BufferAllocatorRef;
 use vortex_array::scalar_fn::unstable::row::InputElement;
 use vortex_array::scalar_fn::unstable::row::OutputSink;
@@ -21,11 +22,36 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
+use crate::extension::AnyNativeGeometry;
 use crate::extension::build_polygon_storage;
 use crate::extension::coordinate::Dimension;
 use crate::extension::geometries;
 use crate::extension::is_native_geometry;
 use crate::extension::polygon_storage_dtype;
+
+/// Require two native geometries to have the same coordinate reference system (CRS).
+///
+/// The geometry kinds can differ. A missing CRS matches only another missing CRS, not an empty
+/// string. The caller still validates arity and operand types.
+pub(crate) fn ensure_eq_crs(args: &[DType]) -> VortexResult<()> {
+    if let [left, right] = args
+        && let Some(left) = left
+            .as_extension_opt()
+            .and_then(AnyNativeGeometry::try_match)
+        && let Some(right) = right
+            .as_extension_opt()
+            .and_then(AnyNativeGeometry::try_match)
+    {
+        let left_crs = left.get_crs();
+        let right_crs = right.get_crs();
+        vortex_ensure!(
+            left_crs == right_crs,
+            "geometry operands must have the same coordinate reference system, got {left_crs:?} and {right_crs:?}"
+        );
+    }
+
+    Ok(())
+}
 
 type ConstBoundingRects = (Option<Option<Rect<f64>>>, Option<Option<Rect<f64>>>);
 
@@ -181,5 +207,69 @@ unsafe impl OutputSink for PolygonSink {
 
     unsafe fn finish(self) -> VortexResult<ArrayRef> {
         build_polygon_storage(&self.polygons, &self.allocator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use vortex_array::ArrayRef;
+    use vortex_array::arrays::ScalarFnArray;
+    use vortex_error::VortexResult;
+
+    use crate::scalar_fn::contains::SpatialContains;
+    use crate::scalar_fn::distance::SpatialDistance;
+    use crate::scalar_fn::intersects::SpatialIntersects;
+    use crate::test_harness::point_column_with_crs;
+
+    type BinaryGeometryFn = fn(ArrayRef, ArrayRef) -> VortexResult<ScalarFnArray>;
+
+    fn point(crs: Option<&str>) -> VortexResult<ArrayRef> {
+        point_column_with_crs(vec![0.0], vec![0.0], crs)
+    }
+
+    #[rstest]
+    #[case::different(Some("EPSG:4326"), Some("EPSG:32633"))]
+    #[case::left_only(Some("EPSG:4326"), None)]
+    #[case::right_only(None, Some("EPSG:32633"))]
+    #[case::empty_is_not_missing(Some(""), None)]
+    fn test_binary_geometry_rejects_different_crs(
+        #[case] left_crs: Option<&str>,
+        #[case] right_crs: Option<&str>,
+        #[values(
+            SpatialDistance::try_new,
+            SpatialIntersects::try_new,
+            SpatialContains::try_new
+        )]
+        binary_fn: BinaryGeometryFn,
+    ) -> VortexResult<()> {
+        let error = binary_fn(point(left_crs)?, point(right_crs)?)
+            .expect_err("the operands have different coordinate reference systems");
+
+        assert!(
+            error
+                .to_string()
+                .contains("must have the same coordinate reference system"),
+            "{error}"
+        );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::referenced(Some("EPSG:4326"))]
+    #[case::unreferenced(None)]
+    fn test_binary_geometry_accepts_common_crs(
+        #[case] crs: Option<&str>,
+        #[values(
+            SpatialDistance::try_new,
+            SpatialIntersects::try_new,
+            SpatialContains::try_new
+        )]
+        binary_fn: BinaryGeometryFn,
+    ) -> VortexResult<()> {
+        binary_fn(point(crs)?, point(crs)?)?;
+
+        Ok(())
     }
 }

@@ -180,7 +180,8 @@ fn events_are_pooled() -> Result<(), DriverError> {
 /// A host slice whose acquisition fails before a copy can be enqueued.
 struct FailedHostSlice(DriverError);
 
-impl HostSlice<u32> for FailedHostSlice {
+// SAFETY: Both methods return an error before the caller gets a slice to copy.
+unsafe impl HostSlice<u32> for FailedHostSlice {
     fn len(&self) -> usize {
         4
     }
@@ -224,9 +225,13 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
     };
     let other = CudaContext::new_non_primary(0, 0)?;
     let stream = other.new_stream()?;
-    let device = owner.clone_htod(&[1u32; 16])?;
+    let mut device = owner.clone_htod(&[1u32; 16])?;
     let access = std::panic::catch_unwind(AssertUnwindSafe(|| drop(device.device_ptr(&stream))));
     assert!(access.is_err());
+    let empty_upload = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        stream.memcpy_htod_borrowed(&[], &mut device)
+    }));
+    assert!(empty_upload.is_err());
     drop(device);
     Ok(())
 }
@@ -234,23 +239,28 @@ fn rejects_access_from_another_context() -> Result<(), DriverError> {
 /// A host slice and its independently reported length.
 struct ShortHostSlice([u32; 4], usize);
 
-impl HostSlice<u32> for ShortHostSlice {
+// SAFETY: Both methods return the array's slice and the guard that protects it on the same stream.
+unsafe impl HostSlice<u32> for ShortHostSlice {
     fn len(&self) -> usize {
         self.1
     }
 
     unsafe fn stream_synced_slice<'a>(
         &'a self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&self.0, SyncOnDrop::none()))
+        // SAFETY: The caller must enqueue copies on this stream and keep the host slice borrowed
+        // until finishing or dropping the guard. We pass that stream and guard through unchanged.
+        unsafe { self.0.stream_synced_slice(stream) }
     }
 
     unsafe fn stream_synced_mut_slice<'a>(
         &'a mut self,
-        _stream: &'a CudaStream,
+        stream: &'a CudaStream,
     ) -> Result<(&'a mut [u32], SyncOnDrop<'a>), DriverError> {
-        Ok((&mut self.0, SyncOnDrop::none()))
+        // SAFETY: The caller must enqueue copies on this stream and keep the host slice borrowed
+        // until finishing or dropping the guard. We pass that stream and guard through unchanged.
+        unsafe { self.0.stream_synced_mut_slice(stream) }
     }
 }
 
@@ -265,6 +275,10 @@ fn host_copies_check_copied_slices() -> Result<(), DriverError> {
     let upload =
         std::panic::catch_unwind(AssertUnwindSafe(|| stream.memcpy_htod(&host, &mut device)));
     assert!(upload.is_err());
+    let borrowed_upload = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        stream.memcpy_htod_borrowed(&[7u32; 4], &mut device)
+    }));
+    assert!(borrowed_upload.is_err());
     stream.memcpy_dtoh(&device, &mut host)?;
     assert_eq!(host.0, [0, 7, 7, 7]);
     Ok(())
@@ -306,6 +320,7 @@ fn empty_allocations() -> Result<(), DriverError> {
     };
     let device = owner.clone_htod(&Vec::<u32>::new())?;
     let mut copy = other.alloc_zeros::<u32>(0)?;
+    other.memcpy_htod_borrowed(&[], &mut copy)?;
     other.memcpy_dtod(&device, &mut copy)?;
     assert!(owner.clone_dtoh(&copy)?.is_empty());
     drop(device);
@@ -314,7 +329,7 @@ fn empty_allocations() -> Result<(), DriverError> {
 }
 
 #[test]
-fn borrowed_host_slice_binds_context() -> Result<(), DriverError> {
+fn finishing_host_slice_guard_binds_context() -> Result<(), DriverError> {
     let Some((context, stream, _)) = streams() else {
         return Ok(());
     };
@@ -322,34 +337,43 @@ fn borrowed_host_slice_binds_context() -> Result<(), DriverError> {
     unsafe { sys::cuCtxSetCurrent(std::ptr::null_mut()) }.result()?;
 
     let host = [1u8; 16];
-    // SAFETY: No work uses the slice; the guard is dropped below.
+    // SAFETY: The test finishes the guard without enqueueing a copy.
     let (_, guard) = unsafe { host.stream_synced_slice(&stream) }?;
+    guard.finish()?;
     let mut current = std::ptr::null_mut();
     // SAFETY: The driver writes the calling thread's current context.
     unsafe { sys::cuCtxGetCurrent(&raw mut current) }.result()?;
     assert_eq!(current, context.cu_ctx());
-    guard.finish()
+    Ok(())
 }
 
 /// A copy from a borrowed page-locked slice no longer reads it once the copy returns, so the
 /// slice can be reused right away.
 #[test]
 fn page_locked_slices_are_read_before_copies_return() -> Result<(), DriverError> {
-    let Some((_context, stream, _)) = streams() else {
+    let Some((_context, stream, writer)) = streams() else {
         return Ok(());
     };
     let len = 1 << 20;
     // SAFETY: The context is current after `streams`, and the memory is freed below.
     let pointer = unsafe { memory::malloc_host(len, 0) }?;
-    // SAFETY: The allocation holds `len` bytes, initialized below.
-    let host = unsafe { std::slice::from_raw_parts_mut(pointer.cast::<u8>(), len) };
-    host.fill(1);
+    // SAFETY: We exclusively own `len` bytes and initialize them before forming the slice.
+    let host = unsafe {
+        pointer.cast::<u8>().write_bytes(1, len);
+        std::slice::from_raw_parts_mut(pointer.cast::<u8>(), len)
+    };
     let mut device = stream.alloc_zeros::<u8>(len)?;
     stream.memcpy_htod(&*host, &mut device)?;
     host.fill(2);
     assert!(stream.clone_dtoh(&device)?.iter().all(|byte| *byte == 1));
+
+    // Reading on the allocation stream must also follow a borrowed upload on a different stream,
+    // even when prior work is queued ahead of the upload.
+    let _scratch = writer.alloc_zeros::<u8>(16 << 20)?;
+    writer.memcpy_htod_borrowed(host, &mut device)?;
+    host.fill(3);
     stream.memcpy_dtoh(&device, host)?;
-    assert!(host.iter().all(|byte| *byte == 1));
+    assert!(host.iter().all(|byte| *byte == 2));
     // SAFETY: The copies accessing the memory completed.
     unsafe { memory::free_host(pointer) }?;
     Ok(())

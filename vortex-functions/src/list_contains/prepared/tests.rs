@@ -51,8 +51,9 @@ use vortex_session::VortexSession;
 
 use super::PreparedSet;
 use crate::expr::list_contains;
+use crate::list_contains::InList;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
+use crate::list_contains::MembershipOptions;
 use crate::list_contains::PreparedSetData;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -62,7 +63,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     session
 });
 
-const SQL: ListContainsOptions = ListContainsOptions {
+const SQL: MembershipOptions = MembershipOptions {
     sql_null_semantics: true,
     compare_mode: CompareMode::new(FloatOrder::ZerosEqual),
 };
@@ -88,7 +89,9 @@ fn empty_i32_set() -> Scalar {
 }
 
 fn list_set(node: &ArrayRef) -> PreparedSetData {
-    PreparedSet::set_of(node.as_::<ScalarFn>().get_child(0))
+    let scalar_fn = node.as_::<ScalarFn>();
+    let list_idx = usize::from(scalar_fn.scalar_fn().is::<InList>());
+    PreparedSet::set_of(scalar_fn.get_child(list_idx))
         .vortex_expect("the list of the node is a prepared set")
         .clone()
 }
@@ -140,12 +143,12 @@ fn test_prepared_set_shares_haystack_across_slice_filter_and_zero_child_guard() 
 }
 
 #[rstest]
-#[case::array_default(false, ListContainsOptions::default(), [Some(false), Some(true), None, Some(false), Some(true)])]
-#[case::array_sql(false, ListContainsOptions { sql_null_semantics: true, ..Default::default() }, [None, Some(true), None, None, Some(true)])]
-#[case::expr_default(true, ListContainsOptions::default(), [Some(false), Some(true), None, Some(false), Some(true)])]
+#[case::array_default(false, MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), [Some(false), Some(true), None, Some(false), Some(true)])]
+#[case::array_sql(false, MembershipOptions::in_list(CompareMode::TOTAL_ORDER), [None, Some(true), None, None, Some(true)])]
+#[case::expr_default(true, MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), [Some(false), Some(true), None, Some(false), Some(true)])]
 fn test_chunked_pushdown_shares_one_prepared_set(
     #[case] via_expr: bool,
-    #[case] options: ListContainsOptions,
+    #[case] options: MembershipOptions,
     #[case] expected: [Option<bool>; 5],
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
@@ -157,7 +160,8 @@ fn test_chunked_pushdown_shares_one_prepared_set(
         needles.apply_bound(&expr)?.optimize_ctx(&SESSION)?
     } else {
         let list = ConstantArray::new(set_with_null(), needles.len()).into_array();
-        ListContains::try_new_opts(list, needles, options)?
+        options
+            .try_new_array(list, needles)?
             .into_array()
             .optimize_ctx(&SESSION)?
     };
@@ -175,14 +179,14 @@ fn test_chunked_pushdown_shares_one_prepared_set(
 }
 
 #[rstest]
-#[case::null_code_default(true, ListContainsOptions::default(), set_with_null(), vec![Some(true), Some(false), None, Some(true)])]
+#[case::null_code_default(true, MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), set_with_null(), vec![Some(true), Some(false), None, Some(true)])]
 #[case::null_code_sql(true, SQL, set_with_null(), vec![Some(true), None, None, Some(true)])]
-#[case::empty_default(true, ListContainsOptions::default(), empty_i32_set(), vec![Some(false); 4])]
+#[case::empty_default(true, MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), empty_i32_set(), vec![Some(false); 4])]
 #[case::empty_sql(true, SQL, empty_i32_set(), vec![Some(false), Some(false), None, Some(false)])]
-#[case::null_value_default(false, ListContainsOptions::default(), set_with_null(), vec![Some(true), Some(false), Some(true), None, Some(false)])]
+#[case::null_value_default(false, MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), set_with_null(), vec![Some(true), Some(false), Some(true), None, Some(false)])]
 fn test_dict_pushdown_structure(
     #[case] null_code: bool,
-    #[case] options: ListContainsOptions,
+    #[case] options: MembershipOptions,
     #[case] set: Scalar,
     #[case] expected: Vec<Option<bool>>,
 ) -> VortexResult<()> {
@@ -201,14 +205,16 @@ fn test_dict_pushdown_structure(
         .into_array()
     };
     let list = ConstantArray::new(set, needles.len()).into_array();
-    let array = ListContains::try_new_opts(list, needles, options)?
+    let array = options
+        .try_new_array(list, needles)?
         .into_array()
         .optimize_ctx(&SESSION)?;
 
     // Rewritten to Dict of answers or Constant for empty list off SQL null semantics.
     assert!(!array.is::<ScalarFn>());
     if let Some(dict) = array.as_opt::<Dict>() {
-        assert!(PreparedSet::set_of(dict.values().as_::<ScalarFn>().get_child(0)).is_some());
+        let list_idx = usize::from(options.sql_null_semantics);
+        assert!(PreparedSet::set_of(dict.values().as_::<ScalarFn>().get_child(list_idx)).is_some());
     }
     assert_arrays_eq!(array, BoolArray::from_iter(expected), &mut ctx);
     Ok(())
@@ -273,7 +279,11 @@ fn test_compressed_needles_in_batches() -> VortexResult<()> {
         (0..25_000i64).map(|v| (v % 7 != 0).then_some(matches!(v, 3 | 9000 | 20_001))),
     );
     assert_arrays_eq!(
-        set.contains(&needles, &ListContainsOptions::default(), &mut ctx)?,
+        set.contains(
+            &needles,
+            &MembershipOptions::list_contains(CompareMode::TOTAL_ORDER),
+            &mut ctx
+        )?,
         expected,
         &mut ctx
     );
@@ -288,18 +298,19 @@ fn test_constant_needle_executes_to_constant_for_primitive_and_row_haystacks() -
     let needle = ConstantArray::new(Scalar::primitive(3i32, Nullability::Nullable), 4).into_array();
     for (options, expected) in [
         (
-            ListContainsOptions::default(),
+            MembershipOptions::list_contains(CompareMode::TOTAL_ORDER),
             Scalar::bool(false, Nullability::Nullable),
         ),
         (
-            ListContainsOptions {
+            MembershipOptions {
                 sql_null_semantics: true,
-                ..Default::default()
+                compare_mode: CompareMode::TOTAL_ORDER,
             },
             Scalar::null(DType::Bool(Nullability::Nullable)),
         ),
     ] {
-        let res = ListContains::try_new_opts(set_arr.clone(), needle.clone(), options)?
+        let res = options
+            .try_new_array(set_arr.clone(), needle.clone())?
             .into_array()
             .execute::<ArrayRef>(&mut ctx)?;
         assert_eq!(res.as_constant(), Some(&expected));
@@ -319,10 +330,9 @@ fn test_constant_needle_executes_to_constant_for_primitive_and_row_haystacks() -
         vec![member.clone()],
         Nullability::NonNullable,
     );
-    let res = ListContains::try_new_opts(
+    let res = ListContains::try_new(
         PreparedSet::try_new_array(list, 4)?,
         ConstantArray::new(member, 4).into_array(),
-        ListContainsOptions::default(),
     )?
     .into_array()
     .execute::<ArrayRef>(&mut ctx)?;
@@ -334,13 +344,13 @@ fn test_constant_needle_executes_to_constant_for_primitive_and_row_haystacks() -
 }
 
 #[rstest]
-#[case::default(ListContainsOptions::default(), [Some(true), Some(false), None])]
+#[case::default(MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), [Some(true), Some(false), None])]
 #[case::sql(
-    ListContainsOptions { sql_null_semantics: true, ..Default::default() },
+    MembershipOptions::in_list(CompareMode::TOTAL_ORDER),
     [Some(true), None, None],
 )]
 fn test_result_from_bits_and_guards(
-    #[case] options: ListContainsOptions,
+    #[case] options: MembershipOptions,
     #[case] expected: [Option<bool>; 3],
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();

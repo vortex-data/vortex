@@ -137,9 +137,10 @@ particular, a custom edition that permits only the v2 decimal ID cannot write th
 through this serializer, which selects v1.
 
 This policy preserves compatibility with readers of the earlier wire format when the existing
-representation allows it. If compatibility requires a different encoding of the same values, the
-write path must arrange recompression before serialization or fail. Selecting an edition does not
-perform that conversion automatically.
+representation allows it. When a non-canonical encoding would emit a forbidden wire ID, flat layout
+serialization probes its wire ID first and falls back to write-time rewrites or single-step
+execution until a permitted representation is reached. If compatibility requires a different
+canonical encoding, layout, extension dtype, or aggregate function, the write fails.
 
 ## Write and read checks
 
@@ -194,8 +195,9 @@ component. A frozen edition gives that inventory a stable name and records a lib
 supports all its members. New formats require a later edition, leaving the earlier target available
 to writers targeting older versions.
 
-An _edition family_ groups editions for related components. Membership is cumulative within a
-family: each later edition includes all earlier members.
+An _edition family_ groups editions for related components. In a dated family, each later edition
+includes all earlier members. A rolling family such as `preview` or `unstable` has one undated
+edition whose membership can change between releases.
 
 The `core` family covers the default writer's formats, while optional features have independent
 families. A writer can select one `core` edition and one `tensor` edition, for example, and use the
@@ -292,5 +294,5 @@ writer that enforces editions writes multi-child decimal arrays only when a sele
 permits it.
 
 [^decimal-availability]:
-    Enable `preview2026.11.0` to write the multi-child format. See the
+    Enable `preview` to write the multi-child format. See the
     [compression section](#compression) for how the default compressor selects a format.

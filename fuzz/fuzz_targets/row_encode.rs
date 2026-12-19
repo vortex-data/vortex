@@ -2,25 +2,18 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! Fuzz harness for the vortex-row byte encoder.
-//!
 //! Property: comparing two encoded row keys as byte strings yields the same ordering as a
-//! logical tuple comparison of the row values under the configured [`RowSortField`]s. This
-//! must hold across keys produced by *separate* encode calls over different chunks of the
-//! same logical columns — chunks compress to different physical layouts (e.g. decimal value
-//! widths), and sort/top-k operators compare keys across chunks.
+//! logical tuple comparison of the row values under the configured [`RowSortField`]s.
 
 #![no_main]
-#![expect(clippy::unwrap_used)]
 #![allow(clippy::use_debug)]
 
 use std::cmp::Ordering;
-use std::str::FromStr;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
-use tracing::level_filters::LevelFilter;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -29,15 +22,14 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::arbitrary::ArbitraryArray;
-use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
-use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::extension::ExtensionArraySlotsExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::map::MapArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::ToI256;
@@ -50,7 +42,9 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::array::CompressorStrategy;
+use vortex_fuzz::array::arbitrary_array;
 use vortex_fuzz::array::compress_array;
+use vortex_fuzz::init_tracing;
 use vortex_row::RowSortField;
 use vortex_row::compute_row_sizes;
 use vortex_row::convert_columns;
@@ -77,14 +71,7 @@ impl<'a> Arbitrary<'a> for FuzzRowEncode {
         let mut columns = Vec::with_capacity(ncols);
         let mut fields = Vec::with_capacity(ncols);
         for _ in 0..ncols {
-            let array = ArbitraryArray::arbitrary_with_config(
-                u,
-                &ArbitraryArrayConfig {
-                    dtype: None,
-                    len: nrows..=nrows,
-                },
-            )?
-            .0;
+            let array = arbitrary_array(u, nrows..=nrows)?;
             columns.push(array);
             fields.push(RowSortField::new(u.arbitrary()?, u.arbitrary()?));
         }
@@ -214,6 +201,9 @@ fn dtype_row_encodable(dtype: &DType) -> bool {
         DType::Struct(fields, _) => fields.fields().all(|f| dtype_row_encodable(&f)),
         DType::List(elem, _) | DType::FixedSizeList(elem, ..) => dtype_row_encodable(elem),
         DType::Map(map_dtype, _) => dtype_row_encodable(&map_dtype.entries_dtype()),
+        DType::Extension(ext) => {
+            dtype.holds(Claim::Ord) && dtype_row_encodable(ext.storage_dtype())
+        }
         _ => false,
     }
 }
@@ -439,6 +429,7 @@ fn row_keys(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowKey
             Ok(keys)
         }
         Canonical::Map(a) => row_keys(a.entries(), ctx),
+        Canonical::Extension(a) => row_keys(a.storage(), ctx),
         c => unreachable!(
             "unsupported dtypes are rejected before oracle construction: {:?}",
             c.dtype()
@@ -447,18 +438,7 @@ fn row_keys(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowKey
 }
 
 fuzz_target!(
-    init: {
-        let fmt = tracing_subscriber::fmt::format()
-            .with_ansi(false) // Colour output is messed up in raw logs
-            .without_time() // We run fuzzer in CI which prepends timestamps
-            .compact();
-        let level = std::env::var("RUST_LOG").map(
-            |v| LevelFilter::from_str(v.as_str()).unwrap()).unwrap_or(LevelFilter::INFO);
-        tracing_subscriber::fmt()
-            .event_format(fmt)
-            .with_max_level(level)
-            .init();
-    },
+    init: init_tracing(),
     |input: FuzzRowEncode| -> Corpus {
     match run_row_encode(input) {
         Ok(true) => Corpus::Keep,

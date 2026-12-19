@@ -8,6 +8,7 @@
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::scalar_fn::EmptyOptions;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
@@ -16,7 +17,6 @@ use crate::between::Between;
 use crate::between::BetweenOptions;
 use crate::is_null::IsNull;
 use crate::list_contains::ListContains;
-use crate::list_contains::ListContainsOptions;
 use crate::zip::Zip;
 
 /// Builder methods on [`Expression`] for this crate's scalar functions.
@@ -37,7 +37,7 @@ impl ExprFunctions for Expression {
     }
 
     fn list_contains(&self, value: Expression) -> VortexResult<Expression> {
-        ListContains.try_new_expr(ListContainsOptions::default(), [self.clone(), value])
+        ListContains.try_new_expr(CompareMode::TOTAL_ORDER, [self.clone(), value])
     }
 
     fn is_null(&self) -> VortexResult<Expression> {

@@ -28,6 +28,12 @@ NOW = support.NOW
         ("!priority high", commands.Priority(support.rules.Tier.HIGH)),
         ("<@U123> !Priority LOW", commands.Priority(support.rules.Tier.LOW)),
         ("!priority auto", commands.Priority(None)),
+        ("!reassign", commands.Reassign(())),
+        ("!reassign <@U123>", commands.Reassign(("U123",))),
+        ("!reassign <@U123> <@U456>", commands.Reassign(("U123", "U456"))),
+        ("<@U999> !Reassign <@U123>", commands.Reassign(("U123",))),
+        ("!reassign auto", commands.Reassign(None)),
+        ("!reassign AUTO", commands.Reassign(None)),
         ("!snooze 2026-12-03", commands.SnoozeUntil(date(2026, 12, 3))),
     ],
 )
@@ -68,6 +74,8 @@ def test_conversation_is_not_a_command(text):
         ("!priority", "needs a level: `high`, `normal`, `low`, `auto`"),
         ("!priority urgent", "`urgent` is not a priority"),
         ("!priority high please", "`high please` is not a priority"),
+        ("!reassign bob", "takes only Slack mentions or `auto`, but got `bob`"),
+        ("!reassign auto please", "but got `auto`"),
     ],
 )
 def test_each_mistake_gets_a_specific_error(text, fragment):

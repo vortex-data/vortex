@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::null_count::null_count;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns::null_count::NullCount;
-use vortex_array::aggregate_fn::fns::null_count::null_count;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
-use vortex_array::dtype::Nullability::NonNullable;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -24,18 +22,18 @@ use crate::SparseExt as _;
 pub(crate) struct SparseNullCountKernel;
 
 impl DynAggregateKernel for SparseNullCountKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<NullCount>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<NullCount>() else {
+            return Ok(false);
+        };
 
         let Some(sparse) = batch.as_opt::<Sparse>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let patches = sparse.patches();
@@ -46,10 +44,8 @@ impl DynAggregateKernel for SparseNullCountKernel {
         };
         let patch_nulls = null_count(patches.values(), ctx)? as u64;
 
-        Ok(Some(Scalar::primitive(
-            fill_nulls + patch_nulls,
-            NonNullable,
-        )))
+        acc.fold_partial(fill_nulls + patch_nulls)?;
+        Ok(true)
     }
 }
 
@@ -58,9 +54,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::null_count::null_count;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::fns::null_count::null_count;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;

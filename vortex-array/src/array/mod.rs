@@ -260,8 +260,24 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
 /// An encoding's execute step: see [`DynArrayData::execute_fn`].
 pub(crate) type ExecuteFn = fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
 
+/// Run `V`'s execute step on `this`, failing if it is not an array of `V`.
+///
+/// This is the step the session registers for `V`. An array can carry `V`'s id without being an
+/// array of `V`, such as a foreign array read without `V`'s plugin, which cannot execute either way.
+pub(crate) fn execute_registered<V: VTable>(
+    this: ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ExecutionResult> {
+    vortex_ensure!(
+        this.is::<V>(),
+        "Cannot execute array with encoding '{}': it is not an array of the registered encoding",
+        this.encoding_id()
+    );
+    execute_encoding::<V>(this, ctx)
+}
+
 /// Run `V`'s execute step on `this`, which must be an array of `V`.
-fn execute_encoding<V: VTable>(
+pub(crate) fn execute_encoding<V: VTable>(
     this: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ExecutionResult> {

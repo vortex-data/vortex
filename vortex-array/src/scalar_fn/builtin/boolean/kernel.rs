@@ -203,7 +203,7 @@ fn constant_array_boolean(
     }
 }
 
-fn boolean_scalar_scalar(
+pub(super) fn boolean_scalar_scalar(
     lhs: Option<bool>,
     rhs: Option<bool>,
     op: BooleanOperator,

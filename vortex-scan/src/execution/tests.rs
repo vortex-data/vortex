@@ -8,13 +8,18 @@ use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 
 use rstest::rstest;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -26,23 +31,37 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_expr::Expression;
 use vortex_expr::and;
 use vortex_expr::eq;
+use vortex_expr::fill_null;
 use vortex_expr::get_item;
 use vortex_expr::gt;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
+use vortex_expr::lt_eq;
+use vortex_expr::not;
+use vortex_expr::not_eq;
+use vortex_expr::numeric;
 use vortex_expr::or;
 use vortex_expr::pack;
 use vortex_expr::root;
+use vortex_expr::stats;
 use vortex_functions::expr::dynamic;
+use vortex_functions::expr::is_nan;
+use vortex_functions::expr::is_null;
+use vortex_functions::expr::list_contains;
+use vortex_functions::expr::zip_expr;
 use vortex_io::request::IoIntent;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
@@ -55,6 +74,8 @@ use crate::execution::*;
 use crate::plan::ConcatPlan;
 use crate::plan::PlanRef;
 use crate::plan::ZonedPlan;
+use crate::plan::optimize::optimize_pruning;
+use crate::plan::plan_row_idx_expression;
 use crate::planning::driver::Batch;
 use crate::planning::driver::Progress;
 use crate::planning::driver::Run;
@@ -140,10 +161,7 @@ async fn source_chunks(
                             StructArray::from_fields(&[(max.to_string().as_str(), maxima)])?
                                 .into_array();
                         let zones = store.flat(&table)?;
-                        Ok(
-                            ZonedPlan::new(data, zones, CHUNK_ROWS as u64, vec![max].into())
-                                .into_plan(),
-                        )
+                        Ok(ZonedPlan::new(data, zones, CHUNK_ROWS, vec![max].into()).into_plan())
                     } else {
                         Ok(data)
                     }
@@ -217,10 +235,20 @@ fn compose(scan: &Arc<PreparedScan>, rows: Range<u64>) -> Box<dyn Planner> {
 /// Runs `rows` of a prepared scan on one planning run, every spawned chunk admitted to it, and
 /// returns its batches in row order, each with the rows it stands for.
 async fn run_batches(scan: &Arc<PreparedScan>, rows: Range<u64>) -> VortexResult<Vec<Batch>> {
+    run_planner(scan, compose(scan, rows.clone()), rows).await
+}
+
+/// Runs `planner` over `rows` of a prepared scan on one planning run, every spawned chunk
+/// admitted to it, and returns its batches in row order.
+async fn run_planner(
+    scan: &Arc<PreparedScan>,
+    planner: Box<dyn Planner>,
+    rows: Range<u64>,
+) -> VortexResult<Vec<Batch>> {
     let io = scan.io();
     let mut run = Run::new();
     run.admit(
-        compose(scan, rows.clone()),
+        planner,
         WorkScope {
             file_ordinal: 0,
             rows,
@@ -497,6 +525,31 @@ async fn chunks_sharing_a_segment_read_it_once(
     Ok(())
 }
 
+/// Retained segments belong to one scan: a second scan through the same cache reads every
+/// segment again.
+#[tokio::test]
+async fn scans_sharing_a_cache_do_not_share_segments() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Flat).await?;
+    let counted = Arc::clone(&segments);
+    let cache = ScanCache::default();
+    let projection = get_item("ints", root()).bind(layout.dtype())?;
+    for scans in 1..=2 {
+        let mut file = scan_input(&segments, &layout)?;
+        file.cache = Some(cache.clone());
+        let scan = Arc::new(
+            ScanBuilder::new(session.clone(), file)
+                .with_projection(projection.clone())
+                .prepare()?,
+        );
+        for rows in row_chunks(scan.rows().clone(), scan.chunk_rows) {
+            run_rows(&scan, rows).await?;
+        }
+        assert_eq!(counted.requests(), CHUNKS * scans);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn every_row_is_returned() -> VortexResult<()> {
     let session = new_session().with_tokio();
@@ -643,7 +696,7 @@ async fn repeated_projections_reuse_their_values() -> VortexResult<()> {
         let actual = collect_scan(projection.dtype().clone(), scan).await?;
         assert_arrays_eq!(
             actual,
-            vortex_array::arrays::BoolArray::from_iter([false, true]),
+            BoolArray::from_iter([false, true]),
             &mut session.create_execution_ctx()
         );
         reads.push(counted.requests() - before);
@@ -679,6 +732,48 @@ async fn pruned_rows_get_no_chunk(
             .collect::<Vec<_>>(),
         expected.into_iter().collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_prune_as_their_simplified_form() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let empty = Scalar::list(
+        Arc::new(DType::Primitive(PType::I32, false.into())),
+        vec![],
+        false.into(),
+    );
+    let needle = numeric(NumericOperator::Div, lit(1i32), get_item("ints", root()));
+    let filter = zip_expr(lit(false), lit(false), list_contains(lit(empty), needle));
+    let scan = Arc::new(
+        builder(&session, &segments, &layout)?
+            .with_some_filter(Some(filter.bind(layout.dtype())?))
+            .prepare()?,
+    );
+    assert!(run_batches(&scan, scan.rows().clone()).await?.is_empty());
+    Ok(())
+}
+
+/// The proof of `is_not_null` over a non-null literal compares the null count to the row count of
+/// a zone. Without a zone map to supply that row count, it cannot prune and keeps every row.
+#[tokio::test]
+async fn row_count_proofs_without_zones_keep_every_row() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let filter = is_not_null(zip_expr(
+        lit(Scalar::from(Some(false))),
+        lit(Scalar::from(Some(1u16))),
+        fill_null(lit(Scalar::from(Some(2u16))), lit(Scalar::from(Some(3u16)))),
+    ));
+    let scan =
+        builder(&session, &segments, &layout)?.with_some_filter(Some(filter.bind(layout.dtype())?));
+    let rows = run_scan(scan)
+        .await?
+        .iter()
+        .map(ArrayRef::len)
+        .sum::<usize>();
+    assert_eq!(rows, CHUNKS * CHUNK_ROWS);
     Ok(())
 }
 
@@ -863,8 +958,9 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
     .await?;
     assert_eq!(rows, all);
     assert!(first_reads > unfiltered_reads);
+    // Every scan records how selective the conjunct was; only an opted-in scan acts on it.
     let plans = scan.filter().expect("the scan has a filter");
-    assert_eq!(plans.is_switched_off(0), skip);
+    assert!(plans.is_unselective(0));
 
     let (_, rows, reads) = strings_scan(
         &session,
@@ -891,7 +987,53 @@ async fn unselective_dynamic_conjuncts_switch_off_until_their_value_changes(
         strings_scan(&session, &counted, &layout, shared, Some(&filter), skip).await?;
     assert_eq!(rows, all - 300_000);
     let plans = scan.filter().expect("the scan has a filter");
-    assert!(!plans.is_switched_off(0));
+    assert!(!plans.is_unselective(0));
+    Ok(())
+}
+
+/// A chunk prunes again with a dynamic conjunct whose value changed after its scan was pruned,
+/// so the chunks' rows the new value excludes are never read. Without a change, the chunks
+/// evaluate the conjunct over all their rows instead.
+#[tokio::test]
+async fn chunks_prune_again_when_a_dynamic_value_changes() -> VortexResult<()> {
+    const TABLE_CHUNKS: usize = 200;
+    const BOUND: i32 = 190_999;
+    let count = |batches: &[Batch]| batches.iter().map(|batch| batch.array.len()).sum::<usize>();
+
+    // The chunk planner is made before the bound tightens, as after a scan's pruning that kept
+    // every row.
+    let bound = Arc::new(AtomicI32::new(-1));
+    let (scan, changed) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
+    let rows = scan.rows().clone();
+    let chunks = ChunkPlanner::new(
+        Arc::clone(&scan),
+        rows.clone(),
+        scan.selection().clone(),
+        None,
+    );
+    bound.store(BOUND, Ordering::Relaxed);
+    let pruned_again = run_planner(&scan, Box::new(chunks), rows).await?;
+
+    // The chunk planner is made after the bound tightened.
+    let (scan, unchanged) = dynamic_scan(TABLE_CHUNKS, &bound).await?;
+    let rows = scan.rows().clone();
+    let chunks = ChunkPlanner::new(
+        Arc::clone(&scan),
+        rows.clone(),
+        scan.selection().clone(),
+        None,
+    );
+    let evaluated = run_planner(&scan, Box::new(chunks), rows).await?;
+
+    let kept = TABLE_CHUNKS * CHUNK_ROWS - (BOUND as usize + 1);
+    assert_eq!(count(&pruned_again), kept);
+    assert_eq!(count(&evaluated), kept);
+    assert!(
+        changed.requests() < unchanged.requests(),
+        "{} >= {}",
+        changed.requests(),
+        unchanged.requests()
+    );
     Ok(())
 }
 
@@ -922,7 +1064,7 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
         assert_eq!(actual.len(), 1_000);
         reads.push(counted.requests() - before);
     }
-    let plans = cache.filter_plans(&filter()?, false, || {
+    let plans = cache.filter_plans(&filter()?, || {
         vortex_bail!("the first scan should have kept its filter plans")
     })?;
     assert_eq!(plans.pruning().count(), 1);
@@ -932,9 +1074,10 @@ async fn shared_cache_prunes_zones_once() -> VortexResult<()> {
 }
 
 /// Strict (`skip_unselective_dynamic = false`) and permissive (`skip_unselective_dynamic = true`)
-/// scans sharing a `ScanCache` keep separate filter plans even under a cold-miss insertion race.
+/// scans sharing a `ScanCache` reuse one `FilterPlans`, while only the permissive scan acts on
+/// its learned unselective state.
 #[tokio::test]
-async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexResult<()> {
+async fn strict_and_permissive_scans_share_filter_plans() -> VortexResult<()> {
     let session = new_session().with_tokio();
     let (segments, layout) = source(&session, Strategy::ZonedTable).await?;
     let cache = ScanCache::default();
@@ -950,7 +1093,7 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
     )
     .bind(layout.dtype())?;
 
-    // A permissive scan populates the cache and learns to switch off the dynamic conjunct.
+    // A permissive scan populates the cache and learns that the dynamic conjunct is unselective.
     let hint = Arc::new(
         ScanBuilder::new(session.clone(), file.clone())
             .with_some_filter(Some(filter.clone()))
@@ -960,20 +1103,18 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
     for _ in 0..5 {
         drop(run_rows(&hint, hint.rows().clone()).await?);
     }
-    assert!(hint.filter().expect("hint filter").is_switched_off(0));
+    assert!(hint.filter().expect("hint filter").is_unselective(0));
 
-    // A cold strict lookup must initialize its own plan even when the permissive plan is warm.
-    let strict_plans = Arc::new(FilterPlans::new(filter.clone(), &layout, &session, false)?);
-    let inserted = cache.filter_plans(&filter, false, || Ok(Arc::clone(&strict_plans)))?;
-    assert!(Arc::ptr_eq(&inserted, &strict_plans));
-    assert!(!inserted.skips_unselective_dynamic());
-
+    // A strict scan shares the cached plans, yet still evaluates the dynamic conjunct.
     let strict = Arc::new(
         ScanBuilder::new(session.clone(), file.clone())
             .with_some_filter(Some(filter.clone()))
             .prepare()?,
     );
-    assert!(!strict.filter().expect("strict filter").is_switched_off(0));
+    assert!(std::ptr::eq(
+        hint.filter().expect("hint filter"),
+        strict.filter().expect("strict filter")
+    ));
     let rows: usize = run_rows(&strict, strict.rows().clone())
         .await?
         .iter()
@@ -981,13 +1122,12 @@ async fn strict_and_permissive_filter_plans_are_isolated_in_cache() -> VortexRes
         .sum();
     assert_eq!(rows, CHUNK_ROWS * CHUNKS - 1);
 
-    // Preparing another permissive scan after both entries exist still hits the warm permissive
-    // plan rather than the strict one.
+    // Another permissive scan hits the same warm plan and sees the unselective state.
     let hint_again = ScanBuilder::new(session, file)
         .with_some_filter(Some(filter))
         .with_skip_unselective_dynamic(true)
         .prepare()?;
-    assert!(hint_again.filter().expect("hint filter").is_switched_off(0));
+    assert!(hint_again.filter().expect("hint filter").is_unselective(0));
     Ok(())
 }
 
@@ -1066,7 +1206,7 @@ fn zoned_two_column_input(
         Ok(ZonedPlan::new(
             data,
             zones,
-            u64::try_from(ZONE_ROWS)?,
+            usize::try_from(ZONE_ROWS)?,
             vec![min_fn.clone(), max_fn.clone()].into(),
         )
         .into_plan())
@@ -1160,6 +1300,78 @@ async fn prune_masks_cover_conjunction_disjunction_unknown_stats_and_subranges()
         let (scan, _) = zoned_two_column_scan(Some(filter), true, a_null_zone)?;
         assert_eq!(prune(&scan, rows).await?, Some(expected));
     }
+    Ok(())
+}
+
+/// A proof that spans several columns still prunes with the columns whose zone maps store the
+/// statistic their part reads, when the zone map of another column does not.
+#[tokio::test]
+async fn proof_over_columns_prunes_when_one_zone_map_lacks_its_statistic() -> VortexResult<()> {
+    const ZONE_ROWS: i32 = 4;
+    let store = Arc::new(Store::default());
+    let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let min = Min.bind(NumericalAggregateOpts::skip_nans());
+    let max = Max.bind(NumericalAggregateOpts::skip_nans());
+    // A column holding `0..16` in zones of 4 rows, whose zone map stores `aggregate_fns`.
+    let column = |aggregate_fns: Vec<AggregateFnRef>| -> VortexResult<PlanRef> {
+        let data = store.flat(&PrimitiveArray::from_iter(0..4 * ZONE_ROWS).into_array())?;
+        let fields = aggregate_fns
+            .iter()
+            .map(|aggregate_fn| {
+                let first = if aggregate_fn == &min {
+                    0
+                } else {
+                    ZONE_ROWS - 1
+                };
+                let states = (0..4).map(|zone| Some(zone * ZONE_ROWS + first));
+                (
+                    aggregate_fn.to_string(),
+                    PrimitiveArray::from_option_iter(states).into_array(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let zones = store.flat(&StructArray::from_fields(&fields)?.into_array())?;
+        Ok(ZonedPlan::new(
+            data,
+            zones,
+            usize::try_from(ZONE_ROWS)?,
+            aggregate_fns.into(),
+        )
+        .into_plan())
+    };
+    let dtype = DType::Struct(
+        StructFields::from_iter(["a", "b", "c"].map(|name| (name, i32_dtype.clone()))),
+        Nullability::NonNullable,
+    );
+    // The zone map of `b` stores no max.
+    let plan = struct_plan(
+        16,
+        dtype.clone(),
+        vec![
+            column(vec![min.clone(), max.clone()])?,
+            column(vec![min.clone()])?,
+            column(vec![min.clone(), max.clone()])?,
+        ],
+    );
+    // The proof is `(max(a) <= 11 or max(b) <= -1) and (min(c) > 100 or max(c) < 100)`.
+    let filter = or(
+        and(
+            gt(get_item("a", root()), lit(11i32)),
+            gt(get_item("b", root()), lit(-1i32)),
+        ),
+        eq(get_item("c", root()), lit(100i32)),
+    );
+    let scan = Arc::new(
+        ScanBuilder::new(SESSION.clone(), store.input(plan))
+            .with_some_filter(Some(filter.bind(&dtype)?))
+            .prepare()?,
+    );
+
+    // The max of `a` prunes its first three zones.
+    assert_eq!(
+        prune(&scan, 0..16).await?,
+        Some(Mask::from_iter((0..16).map(|row| row >= 12)))
+    );
     Ok(())
 }
 
@@ -1283,5 +1495,258 @@ fn prune_planner_handles_unprunable_scans_and_prefetches_all_zone_maps() -> Vort
     assert!(batch.iter().all(|req| req.intent == IoIntent::Prefetch));
     assert_ne!(batch[0].request, batch[1].request);
     assert_ne!(batch[0].target, batch[1].target);
+    Ok(())
+}
+
+/// A table with a nullable struct `s` (containing `x: i64`, `f: f64`, and nested nullable struct
+/// `b: { x: i64 }?`) and a sibling column `y`, with stored-value zone maps on each leaf column.
+///
+/// In zone 0, `s.f` stores `NaN` in rows hidden by `s` (odd rows), so its stored `nan_count > 0`
+/// even though all visible values are finite; zone 1 has no `NaN`s.
+fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
+    let zones = 2;
+    let rows = (zones * CHUNK_ROWS) as u64;
+    let col_dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+
+    let make_validity = || -> VortexResult<PlanRef> {
+        let chunks = (0..zones)
+            .map(|_| {
+                store.flat(
+                    &BoolArray::from_iter((0..CHUNK_ROWS).map(|row| row % 2 == 0)).into_array(),
+                )
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(ConcatPlan::try_new(DType::Bool(Nullability::NonNullable), chunks)?.into_plan())
+    };
+
+    let zoned_col = || -> VortexResult<PlanRef> {
+        let data = (0..zones)
+            .map(|zone| {
+                let first_row = i64::try_from(zone * CHUNK_ROWS)?;
+                let values = Buffer::from_iter(first_row..first_row + i64::try_from(CHUNK_ROWS)?);
+                store.flat(&values.into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(col_dtype.clone(), data)?.into_plan();
+
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let null_count = NullCount.bind(EmptyOptions);
+        let table = StructArray::from_fields(&[
+            (
+                min.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0i64), Some(1000)]).into_array(),
+            ),
+            (
+                max.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(999i64), Some(1999)]).into_array(),
+            ),
+            (
+                null_count.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0u64), Some(0)]).into_array(),
+            ),
+        ])?
+        .into_array();
+
+        Ok(ZonedPlan::new(
+            data,
+            store.flat(&table)?,
+            CHUNK_ROWS,
+            vec![min, max, null_count].into(),
+        )
+        .into_plan())
+    };
+
+    let zoned_float = || -> VortexResult<PlanRef> {
+        let data = (0..zones)
+            .map(|zone| {
+                let first_row = zone * CHUNK_ROWS;
+                let values = Buffer::from_iter((0..CHUNK_ROWS).map(|row| {
+                    if zone == 0 && row % 2 != 0 {
+                        f64::NAN
+                    } else {
+                        (first_row + row) as f64
+                    }
+                }));
+                store.flat(&values.into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let data = ConcatPlan::try_new(float_dtype.clone(), data)?.into_plan();
+
+        let min = Min.bind(NumericalAggregateOpts::skip_nans());
+        let max = Max.bind(NumericalAggregateOpts::skip_nans());
+        let nan_count = NanCount.bind(EmptyOptions);
+        let table = StructArray::from_fields(&[
+            (
+                min.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(0.0f64), Some(1000.0)]).into_array(),
+            ),
+            (
+                max.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some(998.0f64), Some(1999.0)]).into_array(),
+            ),
+            (
+                nan_count.to_string().as_str(),
+                PrimitiveArray::from_option_iter([Some((CHUNK_ROWS / 2) as u64), Some(0)])
+                    .into_array(),
+            ),
+        ])?
+        .into_array();
+
+        Ok(ZonedPlan::new(
+            data,
+            store.flat(&table)?,
+            CHUNK_ROWS,
+            vec![min, max, nan_count].into(),
+        )
+        .into_plan())
+    };
+
+    let inner_dtype = DType::Struct(
+        StructFields::new(["x"].into(), vec![col_dtype.clone()]),
+        Nullability::Nullable,
+    );
+    let inner_struct = struct_plan(
+        rows,
+        inner_dtype.clone(),
+        vec![make_validity()?, zoned_col()?],
+    );
+    let float_col = zoned_float()?;
+    let outer_dtype = DType::Struct(
+        StructFields::new(
+            ["x", "f", "b"].into(),
+            vec![col_dtype.clone(), float_dtype, inner_dtype],
+        ),
+        Nullability::Nullable,
+    );
+    let outer_struct = struct_plan(
+        rows,
+        outer_dtype.clone(),
+        vec![make_validity()?, zoned_col()?, float_col, inner_struct],
+    );
+    let sibling = zoned_col()?;
+    let root_dtype = DType::Struct(
+        StructFields::new(["s", "y"].into(), vec![outer_dtype, col_dtype]),
+        Nullability::NonNullable,
+    );
+
+    Ok(struct_plan(rows, root_dtype, vec![outer_struct, sibling]))
+}
+
+#[rstest]
+#[case::null_check(is_null(get_item("x", get_item("s", root()))), 0)]
+#[case::multi_level_dropped(
+    or(
+        is_null(get_item("x", get_item("s", root()))),
+        not_eq(get_item("x", get_item("s", root())), lit(5i64)),
+    ),
+    0
+)]
+#[case::float_not_eq_dropped(not_eq(get_item("f", get_item("s", root())), lit(5.0f64)), 0)]
+#[case::bound(lt(get_item("x", get_item("s", root())), lit(10i64)), 1)]
+#[case::nested_bound(lt(get_item("x", get_item("b", get_item("s", root()))), lit(10i64)), 1)]
+#[case::float_is_nan(is_nan(get_item("f", get_item("s", root()))), 1)]
+#[case::always_false(lit(false), 1)]
+fn nullable_struct_pruning_plans(
+    #[case] filter: Expression,
+    #[case] pruning_plans: usize,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let root = nullable_struct_with_zones(&store)?;
+    let plans = FilterPlans::new(filter.bind(root.dtype())?, &root, &new_session())?;
+
+    assert_eq!(plans.pruning().count(), pruning_plans);
+    Ok(())
+}
+
+/// An outer `NOT` above a multi-column proof must keep the nullable struct's branch exact:
+/// weakening a sub-proof under `NOT` would make the outer proof more true and skip matching zones.
+#[rstest]
+#[case::monotone_and(false, true)]
+#[case::outer_not(true, false)]
+fn outer_not_prevents_weakening_nullable_struct_pruning_proof(
+    #[case] negated: bool,
+    #[case] expected_metadata_only: bool,
+) -> VortexResult<()> {
+    let store = Store::default();
+    let table = nullable_struct_with_zones(&store)?;
+    let session = new_session();
+    let max_agg = Max.bind(NumericalAggregateOpts::skip_nans());
+
+    let sx = get_item("x", get_item("s", root()));
+    let y = get_item("y", root());
+    let mut proof = and(
+        lt_eq(stats::stat(sx, max_agg.clone()), lit(5i64)),
+        lt_eq(stats::stat(y, max_agg), lit(5i64)),
+    );
+    if negated {
+        proof = not(proof);
+    }
+
+    let plan = optimize_pruning(
+        plan_row_idx_expression(proof.bind(table.dtype())?, table, &session)?,
+        &session,
+    )?;
+
+    assert_eq!(filter::metadata_only(&plan)?, expected_metadata_only);
+    Ok(())
+}
+
+/// End-to-end Scan V2 pruning beneath a nullable struct: a bound filter skips the unmatching zone
+/// and returns only visible matching rows, while `is_null` ignores the stored null count.
+#[tokio::test]
+async fn nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls() -> VortexResult<()> {
+    let store = Arc::new(Store::default());
+    let table = nullable_struct_with_zones(&store)?;
+    let session = new_session().with_tokio();
+    let projection = get_item("y", root()).bind(table.dtype())?;
+    let sx = get_item("x", get_item("s", root()));
+
+    // Bound filter prunes zone 1 (min = 1000 >= 10) and reads only zone 0 plus the zone map.
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(lt(sx.clone(), lit(10i64)).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        buffer![0i64, 2, 4, 6, 8].into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(store.requests() - before, 4);
+
+    // `is_null` must not trust stored `null_count = 0`; every odd row is null because `s` is null.
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(is_null(sx).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_eq!(actual.len(), CHUNK_ROWS);
+
+    // Nested nullable struct `s.b.x < 10` also prunes zone 1 and reads only zone 0.
+    let sbx = get_item("x", get_item("b", get_item("s", root())));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(lt(sbx, lit(10i64)).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_arrays_eq!(
+        actual,
+        buffer![0i64, 2, 4, 6, 8].into_array(),
+        &mut session.create_execution_ctx()
+    );
+    assert_eq!(store.requests() - before, 5);
+
+    // Hidden `NaN`s in zone 0 keep `AllNonNan` false (conservative), while zone 1 (`nan_count = 0`)
+    // is pruned by `is_nan(s.f)` and exact filtering returns no rows.
+    let sf = get_item("f", get_item("s", root()));
+    let before = store.requests();
+    let scan = builder(&session, &store, &table)?
+        .with_projection(projection.clone())
+        .with_some_filter(Some(is_nan(sf).bind(table.dtype())?));
+    let actual = collect_scan(projection.dtype().clone(), scan).await?;
+    assert_eq!(actual.len(), 0);
+    // Reads the zone map plus zone 0 (`s.validity`, `s.f`, `y`), skipping zone 1.
+    assert_eq!(store.requests() - before, 4);
     Ok(())
 }

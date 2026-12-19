@@ -330,8 +330,7 @@ mod tests {
     use crate::dtype::PType;
     use crate::dtype::StructFields;
     use crate::dtype::UnionVariants;
-    use crate::extension::datetime::Date;
-    use crate::extension::datetime::TimeUnit;
+    use crate::extension::tests::extension_dtype;
     use crate::scalar::DecimalValue;
     use crate::scalar::PValue;
     use crate::scalar::Scalar;
@@ -364,7 +363,10 @@ mod tests {
         let list_dtype = DType::List(Arc::new(i32_dtype.clone()), NonNullable);
         let fsl_dtype = DType::FixedSizeList(Arc::new(i32_dtype.clone()), 2, NonNullable);
         let decimal_dtype = DType::Decimal(DecimalDType::new(3, 0), NonNullable);
-        let extension_dtype = DType::Extension(Date::new(TimeUnit::Days, NonNullable).erased());
+        let extension_dtype = DType::Extension(extension_dtype(
+            vec![],
+            DType::Primitive(PType::I32, NonNullable),
+        )?);
         let tuple = |values: Vec<Option<ScalarValue>>| Some(ScalarValue::Tuple(values));
 
         let cases = [

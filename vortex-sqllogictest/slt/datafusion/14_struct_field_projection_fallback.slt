@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# A projection that Vortex cannot fully convert stays in DataFusion, and the scan reads its raw
+# inputs. A struct that the projection reads only through field access keeps only the children
+# that it reads. The scan for the CASE below reads `s.inner.label` without `s.inner.unused` or
+# `s.x`.
+#
+# The opener chooses the Vortex read for each file, so `EXPLAIN` shows only the projection that
+# DataFusion evaluates on the scan output.
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+query I
+COPY (
+    SELECT
+        id,
+        CASE WHEN id = 4 THEN NULL ELSE named_struct(
+            'inner', CASE WHEN id = 3 THEN NULL ELSE named_struct('label', label, 'unused', id) END,
+            'x', id * 100
+        ) END AS s
+    FROM (VALUES (1, 'a'), (2, '20'), (3, 'c'), (4, 'd')) AS t(id, label)
+) TO '${WORK_DIR}/struct_fallback.vortex';
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE struct_fallback
+STORED AS vortex
+LOCATION '${WORK_DIR}/struct_fallback.vortex';
+
+# The cast can fail, so the CASE stays in DataFusion. DataFusion flattens the nested field access
+# into one `get_field` call, so the scan can read only the leaf.
+query TT
+EXPLAIN SELECT
+    id,
+    CASE WHEN id = 2 THEN CAST(CAST(s['inner']['label'] AS INT) AS VARCHAR)
+    ELSE upper(s['inner']['label']) END AS formatted
+FROM struct_fallback;
+----
+logical_plan
+01)Projection: struct_fallback.id, CASE WHEN struct_fallback.id = Int64(2) THEN CAST(CAST(get_field(struct_fallback.s, Utf8("inner"), Utf8("label")) AS Int32) AS Utf8View) ELSE upper(get_field(struct_fallback.s, Utf8("inner"), Utf8("label"))) END AS formatted
+02)--TableScan: struct_fallback projection=[id, s]
+physical_plan DataSourceExec: file_groups={1 group: [[${WORK_DIR}/struct_fallback.vortex]]}, projection=[id, CASE WHEN id@0 = 2 THEN CAST(CAST(get_field(s@1, inner, label) AS Int32) AS Utf8View) ELSE upper(get_field(s@1, inner, label)) END as formatted], file_type=vortex
+
+# A null `s` or `s.inner` makes the label null, as it does when the scan reads the whole struct.
+query IT rowsort
+SELECT
+    id,
+    CASE WHEN id = 2 THEN CAST(CAST(s['inner']['label'] AS INT) AS VARCHAR)
+    ELSE upper(s['inner']['label']) END AS formatted
+FROM struct_fallback;
+----
+1 A
+2 20
+3 NULL
+4 NULL
+
+# Reading the whole struct next to one of its fields keeps every child.
+query ?T rowsort
+SELECT
+    s,
+    CASE WHEN id = 2 THEN CAST(CAST(s['inner']['label'] AS INT) AS VARCHAR)
+    ELSE upper(s['inner']['label']) END AS formatted
+FROM struct_fallback;
+----
+NULL NULL
+{inner: NULL, x: 300} NULL
+{inner: {label: 20, unused: 2}, x: 200} 20
+{inner: {label: a, unused: 1}, x: 100} A
+
+# Reading a nested leaf alongside a sibling child and a fallback expression.
+query ITI rowsort
+SELECT
+    id % 2 AS odd,
+    s['inner']['label'] AS label,
+    s['x'] AS x
+FROM struct_fallback;
+----
+0 20 200
+0 NULL NULL
+1 NULL 300
+1 a 100
+
+# A residual filter evaluates on the scan output, so the scan keeps the struct fields read by
+# both the filter and the projection.
+query IT rowsort
+SELECT id, s['inner']['label']
+FROM struct_fallback
+WHERE s['x'] % 200 = 0;
+----
+2 20
+
+# Any non-field use of the struct (such as IS NULL) reads the struct whole.
+query IBI rowsort
+SELECT id, s IS NULL, s['x']
+FROM struct_fallback
+WHERE id % 2 = 0;
+----
+2 false 200
+4 true NULL
+
+# With projection pushdown disabled, `no_pushdown_projection` still narrows struct reads.
+statement ok
+SET vortex.projection_pushdown = false;
+
+query ITI rowsort
+SELECT id, s['inner']['label'], s['x']
+FROM struct_fallback;
+----
+1 a 100
+2 20 200
+3 NULL 300
+4 NULL NULL
+
+statement ok
+SET vortex.projection_pushdown = true;
+
+# Kept leaves of other types (timestamps with time zones, decimals, lists) and same-named leaves
+# across different structs keep their types and values under fallback projection.
+query I
+COPY (
+    SELECT
+        id,
+        named_struct(
+            'a', label,
+            'ts', arrow_cast(to_timestamp_micros(id * 1000000), 'Timestamp(Microsecond, Some("UTC"))'),
+            'dec', CAST(id AS DECIMAL(10, 2)),
+            'list', make_array(id, id + 1),
+            'unused', id * 10
+        ) AS s,
+        named_struct(
+            'a', upper(label),
+            'unused', id * 20
+        ) AS t
+    FROM (VALUES (1, 'x'), (2, 'y')) AS v(id, label)
+) TO '${WORK_DIR}/typed_structs.vortex';
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE typed_structs
+STORED AS vortex
+LOCATION '${WORK_DIR}/typed_structs.vortex';
+
+query ITPTR? rowsort
+SELECT
+    id % 2 AS odd,
+    s['a'] AS s_a,
+    s['ts'] AS ts,
+    t['a'] AS t_a,
+    s['dec'] AS dec,
+    s['list'] AS list
+FROM typed_structs;
+----
+0 y 1970-01-01T00:00:02Z Y 2.00 [2, 3]
+1 x 1970-01-01T00:00:01Z X 1.00 [1, 2]
+
+# A struct child declared in the table schema but missing from an older file reads as NULL.
+query I
+COPY (
+    SELECT named_struct('a', id, 'unused', 0) AS s
+    FROM (VALUES (1), (2), (3)) AS v(id)
+) TO '${WORK_DIR}/evolved_struct.vortex';
+----
+3
+
+statement ok
+CREATE EXTERNAL TABLE evolved_struct (
+    s STRUCT<a INT, b VARCHAR, unused INT>
+)
+STORED AS vortex
+LOCATION '${WORK_DIR}/evolved_struct.vortex';
+
+query IT rowsort
+SELECT s['a'] % 2 AS odd, s['b'] AS b
+FROM evolved_struct;
+----
+0 NULL
+1 NULL
+1 NULL

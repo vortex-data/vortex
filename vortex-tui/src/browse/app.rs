@@ -154,11 +154,15 @@ impl LayoutCursor {
 
     /// Returns `true` if the cursor is currently pointing at a statistics table.
     ///
-    /// A statistics table is the second child of a zoned layout.
+    /// The statistics tables of a zoned layout are its children after the first, one for each
+    /// zone map.
     pub fn is_stats_table(&self) -> bool {
         let parent = self.parent();
-        (parent.layout().is::<Zoned>() || parent.layout().is::<LegacyStats>())
-            && self.path.last().copied().unwrap_or_default() == 1
+        let child = self.path.last().copied().unwrap_or_default();
+        match parent.layout().as_opt::<Zoned>() {
+            Some(zoned) => (1..=zoned.zone_maps().len()).contains(&child),
+            None => parent.layout().is::<LegacyStats>() && child == 1,
+        }
     }
 
     /// Get the data type of the current layout.

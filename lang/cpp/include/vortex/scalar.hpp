@@ -86,7 +86,7 @@ T Scalar::get() const {
         vx_view v = vx_scalar_get_utf8(h);
         return std::string_view(v.ptr, v.len);
     } else if constexpr (std::is_same_v<T, BinaryView>) {
-        if (variant != Binary) {
+        if (variant != Binary && variant != FixedSizeBinary) {
             throw VortexException("scalar get type doesn't match");
         }
         vx_view v = vx_scalar_get_binary(h);
@@ -224,6 +224,9 @@ Scalar decimal(T value, uint8_t precision, int8_t scale, bool nullable = false) 
     detail::throw_on_error(error);
     return detail::Access::adopt<Scalar>(out);
 }
+
+// Copy bytes into a fixed-size binary scalar. The byte width is the size of value.
+Scalar fixed_size_binary(BinaryView value, bool nullable = false);
 
 // A typed null of (a nullable copy of) a given DataType.
 Scalar null(const DataType &dtype);

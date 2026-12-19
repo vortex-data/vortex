@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use fearless_simd::Level;
 use fearless_simd::Simd;
 use fearless_simd::prelude::*;
 use fearless_simd::u8x64;
@@ -9,15 +8,10 @@ use fearless_simd::u64x8;
 use fearless_simd_macros::simd;
 use vortex_error::VortexExpect;
 
-/// Below this many bits, counting inline beats dispatching to a SIMD kernel, provided the
-/// build already has a hardware popcount.
-const SIMD_MIN_BITS: usize = 256;
+use crate::simd_level;
 
-/// Whether `count_ones` on primitive integers compiles to a hardware instruction without any
-/// runtime dispatch. x86 only gets `popcnt` with SSE4.2-era target features, which the default
-/// targets do not enable.
-const STATIC_HW_POPCNT: bool =
-    !cfg!(any(target_arch = "x86", target_arch = "x86_64")) || cfg!(target_feature = "popcnt");
+/// Short ranges fit in the scalar word loop.
+const SIMD_MIN_BITS: usize = 256;
 
 #[inline]
 pub fn count_ones(bytes: &[u8], offset: usize, len: usize) -> usize {
@@ -25,14 +19,16 @@ pub fn count_ones(bytes: &[u8], offset: usize, len: usize) -> usize {
         return 0;
     }
 
-    // Without static POPCNT, every range is counted inside a dispatched SIMD level, so even
-    // short ranges and the partial head and tail bytes use the `popcnt` (SSE4.2 and up) or
-    // vector popcount the level enables.
-    if STATIC_HW_POPCNT && len < SIMD_MIN_BITS {
+    if len < SIMD_MIN_BITS {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT was detected above.
+            return unsafe { count_ones_popcnt(bytes, offset, len) };
+        }
         return count_ones_scalar(bytes, offset, len);
     }
 
-    fearless_simd::dispatch!(Level::new(), simd => count_ones_simd(simd, bytes, offset, len))
+    fearless_simd::dispatch!(simd_level(), simd => count_ones_simd(simd, bytes, offset, len))
 }
 
 #[inline]
@@ -84,7 +80,14 @@ fn mask_byte(byte: u8, bit_offset: usize, bit_len: usize) -> u8 {
     shifted & mask
 }
 
-#[inline]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "popcnt")]
+unsafe fn count_ones_popcnt(bytes: &[u8], offset: usize, len: usize) -> usize {
+    count_ones_scalar(bytes, offset, len)
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn count_ones_scalar(bytes: &[u8], offset: usize, len: usize) -> usize {
     let (head, middle, tail) = align_offset_len(bytes, offset, len);
     count_byte(head) + count_ones_aligned_scalar(middle) + count_byte(tail)
@@ -133,8 +136,6 @@ fn count_ones_simd<S: Simd>(simd: S, bytes: &[u8], offset: usize, len: usize) ->
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_arch = "x86_64")]
-    use fearless_simd::Level;
     use hegel::TestCase;
     use hegel::generators as gs;
     #[cfg(target_arch = "x86_64")]
@@ -145,6 +146,8 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     use super::count_ones_simd;
     use crate::BitBuffer;
+    #[cfg(target_arch = "x86_64")]
+    use crate::simd_level;
 
     const MAX_LEN: usize = 4096;
 
@@ -156,7 +159,7 @@ mod tests {
         }
     }
 
-    #[hegel::test]
+    #[vortex_hegel::test]
     #[cfg_attr(miri, ignore)]
     fn true_count(tc: TestCase) {
         let len = tc.draw(gs::integers::<usize>().max_value(MAX_LEN));
@@ -172,7 +175,7 @@ mod tests {
     }
 
     /// Every SIMD level the host supports must match the scalar count, not only the one
-    /// `Level::new` selects.
+    /// `simd_level` selects.
     #[cfg(target_arch = "x86_64")]
     #[cfg_attr(miri, ignore)]
     #[rstest]
@@ -183,7 +186,7 @@ mod tests {
         let buf = BitBuffer::collect_bool(offset + len, |i| (i % 3 == 0) ^ (i % 7 == 0));
         let bytes = buf.inner().as_slice();
         let expected = count_ones_scalar(bytes, offset, len);
-        let level = Level::new();
+        let level = simd_level();
 
         if let Some(sse2) = level.as_sse2() {
             assert_eq!(count_ones_simd(sse2, bytes, offset, len), expected);

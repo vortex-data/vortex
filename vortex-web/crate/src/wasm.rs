@@ -31,6 +31,7 @@ use vortex::layout::LayoutChildType;
 use vortex::layout::LayoutRef;
 use vortex::layout::layouts::flat::Flat;
 use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::session::LayoutSessionExt;
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
 use wasm_bindgen::prelude::*;
@@ -623,7 +624,7 @@ fn build_layout_tree(
         dtype: layout.dtype().to_string(),
         row_count,
         row_offset: parent_row_offset,
-        metadata_bytes: layout.metadata().len(),
+        metadata_bytes: SESSION.layout_serialize(layout.as_ref())?.metadata.len(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         child_type: child_type.clone(),
         children: children_json,
@@ -635,7 +636,7 @@ fn build_layout_tree(
 fn sum_metadata_bytes(layout: &LayoutRef) -> VortexResult<u64> {
     let mut total = 0u64;
     for node in layout.depth_first_traversal() {
-        total += node?.metadata().len() as u64;
+        total += SESSION.layout_serialize(node?.as_ref())?.metadata.len() as u64;
     }
     Ok(total)
 }

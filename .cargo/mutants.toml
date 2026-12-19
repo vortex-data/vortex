@@ -1,0 +1,14 @@
+exclude_globs = [
+    "benchmarks/**",
+    "vortex-bench/**",
+    "vortex-cuda/ffi/**",
+    "vortex-duckdb/**",
+    "vortex-ffi/**",
+    "vortex-sqllogictest/**",
+    "vortex-tui/**",
+    "xtask/**",
+]
+additional_cargo_test_args = ["--no-tests=pass"]
+gitignore = true
+profile = "ci"
+test_tool = "nextest"

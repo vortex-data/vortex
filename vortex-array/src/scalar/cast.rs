@@ -17,7 +17,6 @@ use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::Scalar;
 use crate::scalar::check_struct_cast_dtypes;
-use crate::scalar_fn::builtin::cast::TemporalCast;
 use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
 
 /// How struct fields are matched when casting a [`Scalar`] between struct types.
@@ -42,9 +41,8 @@ impl Scalar {
     /// Struct fields are matched by position (see [`StructCastMode::ByPosition`]). Use
     /// [`Self::cast_with_mode`] with [`StructCastMode::ByName`] for name-based struct casting.
     ///
-    /// A cast can change the top-level nullability of an extension dtype, or perform an exact
-    /// conversion between two temporal dtypes. A scalar of dtype [`DType::Null`] can also become a
-    /// typed null of any nullable dtype.
+    /// A cast can change the top-level nullability of an extension dtype. A scalar of dtype
+    /// [`DType::Null`] can also become a typed null of any nullable dtype.
     ///
     /// # Errors
     ///
@@ -78,9 +76,6 @@ impl Scalar {
             return Scalar::try_new(target_dtype.clone(), self.value().cloned());
         }
 
-        if let Some(cast) = TemporalCast::classify(self.dtype(), target_dtype) {
-            return cast.cast_scalar(self, target_dtype);
-        }
         check_extension_cast_with_mode(self.dtype(), target_dtype, mode)?;
 
         if let (Some(source), Some(target)) = (self.dtype().as_map_opt(), target_dtype.as_map_opt())

@@ -36,7 +36,18 @@ jobs:
     name: "Python (wheel build)"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=python-wheel-build', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'python-wheel-build')
           || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -151,7 +162,7 @@ jobs:
         shell: bash
         run: |
           cargo nextest run --cargo-profile ci --locked --workspace --no-fail-fast \
-            --exclude vortex-cuda --exclude vortex-cub --exclude vortex-nvcomp \
+            --exclude vortex-cuda --exclude vortex-nvcomp \
             --exclude gpu-scan-cli --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda \
             --exclude vortex-duckdb --exclude duckdb-bench --exclude vortex-sqllogictest \
             --exclude vortex-bench --exclude lance-bench --exclude datafusion-bench --exclude vortex-datafusion \
@@ -162,7 +173,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-min-deps', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-min-deps')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -198,7 +220,7 @@ jobs:
         --exclude vortex-bench
         --exclude vortex-python
         --exclude vortex-fuzz --exclude vortex-cuda --exclude vortex-cuda-ffi
-        --exclude vortex-nvcomp --exclude vortex-cub --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda
+        --exclude vortex-nvcomp --exclude vortex-test-e2e-cuda --exclude vortex-python-cuda
         --exclude duckdb-bench
         --exclude lance-bench --exclude datafusion-bench --exclude random-access-bench
         --exclude compress-bench --exclude xtask --exclude vortex-datafusion
@@ -346,17 +368,17 @@ jobs:
         config:
           - name: avx2
             runner: amd64-ci-medium
-            family: c6a.2xlarge
+            family: c6a.xlarge
             image: ubuntu26-full-x64-pre-v2
             expect: "sse2,popcnt,bmi1,bmi2,avx,avx2"
           - name: avx512
             runner: amd64-ci-medium
-            family: c6i.2xlarge
+            family: c6i.xlarge
             image: ubuntu26-full-x64-pre-v2
             expect: "sse2,popcnt,bmi1,bmi2,avx,avx2,avx512f,avx512bw,avx512vbmi2,avx512vpopcntdq"
           - name: sve
             runner: arm64-medium
-            family: c8g.2xlarge
+            family: c8g.xlarge
             image: ubuntu26-full-arm64-pre-v2
             expect: "neon,sve,sve2,sve2-bitperm"
     runs-on: >-
@@ -479,7 +501,18 @@ jobs:
       RUST_LIB_BACKTRACE: 0
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/tag=rust-ffi-test-sanitizer', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-ffi-test-sanitizer')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -565,7 +598,7 @@ jobs:
       matrix:
         config:
           - name: "all-features"
-            runner: amd64-ci-large
+            runner: amd64-ci-small
             args: "--all-features --all-targets"
           - name: "with tokio dispatcher"
             runner: amd64-ci-small
@@ -601,7 +634,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-lint-no-default', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-lint-no-default')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -648,6 +692,16 @@ jobs:
             uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
             with:
               sync: false
+      # The release checkout can predate this workflow's CUDA environment script.
+      - &activate-cuda-pixi
+        name: Activate the CUDA Pixi environment
+        shell: bash
+        run: |
+          if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_WORKFLOW_SHA"
+          fi
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/cuda-pixi-env.sh" > "$RUNNER_TEMP/cuda-pixi-env.sh"
+          source "$RUNNER_TEMP/cuda-pixi-env.sh"
       - name: Install nextest
         uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91  # v2
         with:
@@ -663,7 +717,6 @@ jobs:
                 -p vortex-file \
                 -p vortex-cuda \
                 -p vortex-cuda-ffi \
-                -p vortex-cub \
                 -p vortex-nvcomp \
                 -p vortex-test-e2e-cuda \
                 -p vortex-python-cuda \
@@ -714,6 +767,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
+      - *activate-cuda-pixi
       - name: Build tests
         run: cargo test --profile ci --locked -p vortex-cuda --all-features --target x86_64-unknown-linux-gnu --no-run
       - name: "CUDA - ${{ matrix.sanitizer }}"
@@ -743,6 +797,7 @@ jobs:
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           enable-sccache: "true"
+      - *activate-cuda-pixi
       - name: Build cudf test library
         run: cargo build --profile ci --locked -p vortex-test-e2e-cuda --target x86_64-unknown-linux-gnu
       - name: Download and run cudf-test-harness
@@ -776,6 +831,12 @@ jobs:
             ctest --test-dir build/cudf-header --output-on-failure --no-tests=error --verbose
           '
 
+  slt-sanitizer:
+    name: "SLT with sanitized DuckDB"
+    uses: ./.github/workflows/slt-sanitizer.yml
+    with:
+      ref: ${{ inputs.ref }}
+
   # Keep `needs` in sync with every job above so any nightly failure opens or updates the issue.
   notify-nightly-failure:
     name: "Notify nightly failure"
@@ -795,6 +856,7 @@ jobs:
       - cuda-test-sanitizer
       - cuda-test-cudf
       - cuda-test-cudf-header
+      - slt-sanitizer
     if: ${{ github.event_name == 'schedule' && failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

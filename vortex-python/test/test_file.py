@@ -198,7 +198,7 @@ def test_stream_pyarrow(tmpdir_factory) -> None:
 
 @pytest.mark.parametrize("as_reader", [False, True])
 def test_write_reports_unsupported_arrow_type(tmp_path, as_reader: bool) -> None:
-    table = pa.table({"elapsed": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
+    table = pa.table({"unsupported": pa.array([(0, 0, 1)], pa.month_day_nano_interval())})
     source = pa.RecordBatchReader.from_batches(table.schema, table.to_batches()) if as_reader else table
     dest = tmp_path / "x.vortex"
 
@@ -436,7 +436,12 @@ def test_write_preserves_array_iterator_on_early_failure(tmp_path, writer_kind: 
 
 @pytest.mark.parametrize(
     ("edition", "exc_type"),
-    [("unknown", RuntimeError), (123, TypeError)],
+    [
+        ("unknown", RuntimeError),
+        (123, TypeError),
+        (["core2025.10.0", "unknown"], RuntimeError),
+        (["core2025.10.0", 123], TypeError),
+    ],
 )
 def test_write_preserves_array_iterator_on_invalid_edition(
     tmp_path, edition: object, exc_type: type[Exception]

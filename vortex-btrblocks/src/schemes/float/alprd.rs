@@ -6,8 +6,7 @@
 use vortex_alp::ALPRDArrayExt;
 use vortex_alp::ALPRDArrayOwnedExt;
 use vortex_alp::ALPRDDataParts;
-use vortex_alp::RDEncoder;
-use vortex_alp::RDEncoderExt;
+use vortex_alp::alp_rd_encode;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -18,12 +17,13 @@ use vortex_array::arrays::Constant;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_compressor::scheme::AncestorExclusion;
+use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::DeferredEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_panic;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedSlots;
 use vortex_fastlanes::bitpacked_v1_id;
@@ -32,6 +32,8 @@ use crate::ArrayAndStats;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeExt;
+use crate::schemes::float::NullDominatedSparseScheme;
 use crate::schemes::patches::KeptPatches;
 
 /// ALPRD (ALP with Real Double) encoding variant.
@@ -74,14 +76,7 @@ impl Scheme for ALPRDScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let primitive_array = data.array_as_primitive();
-        let encoder = match primitive_array.ptype() {
-            PType::F32 => RDEncoder::new(primitive_array.as_slice::<f32>()),
-            PType::F64 => RDEncoder::new(primitive_array.as_slice::<f64>()),
-            ptype => vortex_panic!("cannot ALPRD compress ptype {ptype}"),
-        };
-
-        let alp_rd = encoder.encode(primitive_array);
+        let alp_rd = alp_rd_encode(data.array_as_primitive(), exec_ctx)?;
         let dtype = alp_rd.dtype().clone();
         let right_bit_width = alp_rd.right_bit_width();
         let ALPRDDataParts {
@@ -117,6 +112,50 @@ impl Scheme for ALPRDScheme {
     }
 }
 
+/// CUDA can fuse dense ALP-RD, but decoding sparse patch values needs a separate
+/// pass over both bit-packed children and any ALP-RD exceptions before scatter.
+#[derive(Debug)]
+pub(crate) struct CudaALPRDScheme;
+
+impl Scheme for CudaALPRDScheme {
+    fn scheme_name(&self) -> &'static str {
+        ALPRDScheme.scheme_name()
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        ALPRDScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        ALPRDScheme.produced_encodings()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        vec![AncestorExclusion::direct_parent(
+            NullDominatedSparseScheme.id(),
+            ChildSelection::One(0),
+        )]
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        ALPRDScheme.expected_compression_ratio(data, ctx, exec_ctx)
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        ALPRDScheme.encode(data, ctx, exec_ctx)
+    }
+}
+
 /// Puts `validity`, the compressed form of the validity of the bit-packed `left_parts`, in place of
 /// their own.
 fn with_compressed_validity(left_parts: ArrayRef, validity: Validity) -> VortexResult<ArrayRef> {
@@ -127,4 +166,52 @@ fn with_compressed_validity(left_parts: ArrayRef, validity: Validity) -> VortexR
     let bitmap = validity.to_array(left_parts.len());
     // SAFETY: the bitmap is a compressed form of the one it replaces, which holds the same values.
     unsafe { left_parts.with_slot(BitPackedSlots::VALIDITY_CHILD, bitmap) }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex_alp::ALPRD;
+    use vortex_alp::ALPRDArrayExt;
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::schemes::float::ALPRDScheme;
+
+    #[test]
+    fn test_alprd_scheme_ignores_dirty_nulls() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_alp::initialize(&session);
+        vortex_fastlanes::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let (raw, is_valid): (Vec<f64>, Vec<bool>) = (0..4096)
+            .map(|row| {
+                if row % 10 == 0 {
+                    let prefix = (row % 16) as u64;
+                    (
+                        f64::from_bits((0x2000 + prefix * 0x0333) << 48 | 0x1234_5678_9abc),
+                        false,
+                    )
+                } else {
+                    (1.0 + (row % 64) as f64 * 1e-6, true)
+                }
+            })
+            .unzip();
+        let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
+
+        let compressed = CascadingCompressor::new(vec![&ALPRDScheme])
+            .compress(&array.clone().into_array(), &mut ctx)?;
+        let alprd = compressed.as_opt::<ALPRD>().expect("expected ALPRD");
+        assert!(alprd.left_parts_patches().is_none());
+        assert_arrays_eq!(compressed, array, &mut ctx);
+
+        Ok(())
+    }
 }

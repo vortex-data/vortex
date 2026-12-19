@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 
+use lasso::Key;
 use lasso::Spur;
 use lasso::ThreadedRodeo;
 use parking_lot::RwLock;
@@ -40,6 +41,16 @@ impl Id {
     /// Intern a string and return its `Id`.
     pub fn new_static(s: &'static str) -> Self {
         Self(INTERNER.get_or_intern_static(s))
+    }
+
+    /// Returns the id's index in the global interner.
+    ///
+    /// Ids are interned densely from zero, so the index can address a `Vec` with one slot per id.
+    /// An implementation detail of session registries, not part of the public API.
+    #[doc(hidden)]
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.0.into_usize()
     }
 
     /// Returns the interned string.
@@ -209,13 +220,16 @@ impl Interner {
         self
     }
 
+    /// Return whether the context permits this ID without interning it.
+    pub fn permits(&self, id: &Id) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(id))
+    }
+
     /// Intern an ID, returning its index.
     pub fn intern(&self, id: &Id) -> Option<u16> {
-        if self
-            .allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(id))
-        {
+        if !self.permits(id) {
             // ID not permitted, cannot intern.
             return None;
         }
@@ -255,6 +269,10 @@ mod tests {
         let valid = *VALID;
         let invalid = *INVALID;
         let context = Interner::empty().with_allowed_ids(HashSet::from([valid]));
+
+        assert!(context.permits(&valid));
+        assert!(!context.permits(&invalid));
+        assert!(context.to_ids().is_empty());
 
         assert_eq!(context.intern(&valid), Some(0));
         assert_eq!(context.intern(&valid), Some(0));

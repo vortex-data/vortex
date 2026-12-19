@@ -75,20 +75,12 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Allocates device memory, enqueues the H2D copy on the stream, and
-    /// returns immediately. Later work on this stream runs after the copy, and
-    /// so does work on other streams that accesses the buffer through views,
-    /// launch arguments, or [`CudaReadGuard`](crate::CudaReadGuard)s. Raw
-    /// addresses from `cuda_device_address` are not tracked, so other streams
-    /// must track reads around launch before dereferencing them.
-    ///
-    /// The copy no longer reads `data` once this returns: the driver stages
-    /// **pageable** host memory, and copies of **pinned** host memory are
-    /// waited for.
+    /// Waits for the upload so callers can reuse or free `data` on return.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF
     /// that read validity masks through padded extents.
+    /// Other streams must track reads of raw addresses from `cuda_device_address`.
     pub(crate) fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
@@ -98,7 +90,7 @@ impl VortexCudaStream {
         let mut cuda_slice: CudaSlice<T> = self.device_alloc(allocation_len)?;
 
         let mut values = cuda_slice.slice_mut(..data.len());
-        self.memcpy_htod(data, &mut values)
+        self.memcpy_htod_borrowed(data, &mut values)
             .map_err(|e| vortex_err!("Failed to schedule H2D copy: {}", e))?;
 
         zero_padding(self, &mut cuda_slice, data.len())?;
@@ -249,11 +241,13 @@ mod tests {
     use vortex::array::assert_arrays_eq;
     use vortex::array::optimizer::ArrayOptimizer;
     use vortex::array::validity::Validity;
+    use vortex::error::VortexError;
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
 
     use super::padded_device_allocation_len;
     use crate::CanonicalCudaExt;
+    use crate::CudaBufferExt;
     use crate::CudaSession;
     use crate::device_buffer::CUDF_VALIDITY_BUFFER_PADDING;
     use crate::device_buffer::test_support::cuda_backing_allocation;
@@ -283,6 +277,33 @@ mod tests {
             padded_device_allocation_len::<u32>(5)?,
             CUDF_VALIDITY_BUFFER_PADDING / size_of::<u32>()
         );
+        Ok(())
+    }
+
+    #[crate::test]
+    fn test_copy_to_device_reuses_source_and_reads_on_another_stream() -> VortexResult<()> {
+        let ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let reader = ctx
+            .stream()
+            .context()
+            .new_stream()
+            .map_err(VortexError::external)?;
+
+        // Exact padding multiples leave the upload as the last device write. Exercise both
+        // small uploads and pageable buffers that extend past the first 64 KiB.
+        let padding = CUDF_VALIDITY_BUFFER_PADDING;
+        for len in [padding, (64 << 10) + padding, 4 << 20] {
+            let mut source = vec![0x5a_u8; len];
+            let handle = ctx.copy_to_device(&source)?;
+            source.fill(0);
+
+            reader
+                .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
+                .map_err(VortexError::external)?;
+            for (i, byte) in source.into_iter().enumerate() {
+                assert_eq!(byte, 0x5a, "byte {i} of {len}");
+            }
+        }
         Ok(())
     }
 
