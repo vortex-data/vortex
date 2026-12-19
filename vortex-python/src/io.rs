@@ -447,9 +447,9 @@ impl PyVortexWriteOptions {
 
     /// Return a copy of these options with content-defined chunking enabled.
     ///
-    /// Uses a rolling hash over column values to pick chunk boundaries so edited dataset revisions
-    /// deduplicate well on content-addressed storage such as Hugging Face Xet. Experimental; trades
-    /// cross-chunk dictionary encoding and block coalescing for deduplication.
+    /// This experimental option splits columns by content so stores like Hugging Face Xet
+    /// can reuse unchanged chunks after edits. It disables cross-chunk dictionaries and
+    /// block coalescing.
     ///
     /// Parameters
     /// ----------
@@ -471,7 +471,8 @@ impl PyVortexWriteOptions {
     ///
     /// >>> import vortex as vx
     /// >>> a = vx.array([0, 1, 2, 3, None, 4])
-    /// >>> vx.io.VortexWriteOptions.default().with_content_defined_chunking().write(a, "a.vortex") # doctest: +SKIP
+    /// >>> options = vx.io.VortexWriteOptions.default().with_content_defined_chunking()
+    /// >>> options.write(a, "a.vortex") # doctest: +SKIP
     #[pyo3(signature = (*, min_chunk_bytes = None, max_chunk_bytes = None, boundary_mask_bits = None))]
     pub fn with_content_defined_chunking(
         &self,
