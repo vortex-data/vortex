@@ -9,6 +9,7 @@ mod reader_sync;
 mod writer_async;
 mod writer_sync;
 
+use bytes::Bytes;
 pub use decoder::*;
 pub use encoder::*;
 pub use reader_async::*;
@@ -16,6 +17,12 @@ pub use reader_buf::*;
 pub use reader_sync::*;
 pub use writer_async::*;
 pub use writer_sync::*;
+
+/// Ordered application key/value pairs. Both keys and values are arbitrary bytes.
+/// An empty list is distinct from omitted metadata.
+pub type CustomMetadata = Vec<(Bytes, Bytes)>;
+
+pub(crate) type ArrayMetadataFn = Box<dyn FnMut(&vortex_array::ArrayRef) -> Option<CustomMetadata>>;
 
 #[cfg(test)]
 mod tests {
