@@ -375,7 +375,7 @@ pub(crate) fn prepare_variant_for_export_with_mode(
         return prepare_chunked_variant_for_export(&array, typed_value, mode, owner, ctx);
     }
 
-    // `MaskedArray` children have no nulls, so the mask alone is the validity of the result.
+    // The nested child may also be hidden by an ancestor's validity.
     if let Some(masked) = array.as_opt::<Masked>() {
         let owner = owner
             .map(|metadata| mask_shredded_child(metadata, &masked.masked_validity(), ctx))
@@ -390,7 +390,7 @@ pub(crate) fn prepare_variant_for_export_with_mode(
         let storage = child.as_::<ParquetVariant>();
 
         return ParquetVariant::try_new(
-            masked.masked_validity(),
+            masked.masked_validity().and(storage.validity()?)?,
             storage.metadata().clone(),
             storage.value().cloned(),
             storage.typed_value().cloned(),
@@ -482,7 +482,7 @@ fn nested_storage(
         owner.clone()
     };
     ParquetVariant::try_new(
-        storage.validity()?,
+        storage.validity()?.and(owner.validity()?)?,
         metadata,
         value,
         storage.typed_value().cloned(),
@@ -543,7 +543,12 @@ fn prepare_chunked_variant_for_export(
         );
     }
 
-    let mut storage = StorageBuilder::new(array.dtype());
+    // An absent owner makes even a non-nullable physical child hidden.
+    let mut storage = if owner.is_some_and(|m| m.dtype().is_nullable()) {
+        StorageBuilder::new(&array.dtype().as_nullable())
+    } else {
+        StorageBuilder::new(array.dtype())
+    };
     for chunk in chunks {
         let chunk = if unshred && chunk.as_::<ParquetVariant>().typed_value().is_some() {
             unshred_storage(chunk.as_::<ParquetVariant>(), ctx)?
@@ -625,7 +630,7 @@ fn resolve_shadowed_residual_rows(
     let (Some(value), Some(typed_value)) = (storage.value(), storage.typed_value()) else {
         return Ok(storage);
     };
-    let Some((shredded_fields, residual_valid, residual, row_metadata, conflict_rows)) =
+    let Some((shredded_fields, mut residual_valid, mut residual, row_metadata, mut conflict_rows)) =
         shadowed_residual_conflicts(&storage.as_view(), typed_value, ctx)?
     else {
         return Ok(storage);
@@ -635,21 +640,29 @@ fn resolve_shadowed_residual_rows(
     }
 
     let len = value.len();
-    let conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
-    if let Some((value, typed)) = try_promote_shadowed_fields(
-        typed_value,
+    let mut conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
+    let mut typed_value = typed_value.clone();
+    if let Some((patched, typed, promoted)) = try_promote_shadowed_fields(
+        &typed_value,
         &row_metadata,
         &residual,
         &conflict_mask,
         &conflict_rows,
         ctx,
     )? {
-        return ParquetVariant::try_new(
-            storage.validity()?,
-            storage.metadata().clone(),
-            Some(value),
-            Some(typed),
-        );
+        if promoted.true_count() == conflict_rows.len() {
+            return ParquetVariant::try_new(
+                storage.validity()?,
+                storage.metadata().clone(),
+                Some(patched),
+                Some(typed),
+            );
+        }
+        conflict_rows.retain(|&row| !promoted.value(row));
+        conflict_mask = &conflict_mask & &!promoted;
+        typed_value = typed;
+        residual = patched.execute::<VarBinViewArray>(ctx)?;
+        residual_valid = residual.validity()?.execute_mask(len, ctx)?;
     }
 
     let residual_views = residual.resolved_views();

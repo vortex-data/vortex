@@ -31,8 +31,8 @@ use super::shredding_type;
 use crate::ParquetVariant;
 use crate::ParquetVariantArraySlotsExt;
 
-/// Shred only the residual fields that overlap the typed schema. If any of them
-/// cannot be stored in a complete leaf, leave the original rows for the general merge.
+/// Shred only overlapping residual fields. Return the updated residual and typed
+/// columns plus the mask of rows promoted without losing any field.
 pub(crate) fn try_promote_shadowed_fields(
     typed: &ArrayRef,
     metadata: &VarBinViewArray,
@@ -40,7 +40,7 @@ pub(crate) fn try_promote_shadowed_fields(
     conflicts: &Mask,
     rows: &[usize],
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<(ArrayRef, ArrayRef)>> {
+) -> VortexResult<Option<(ArrayRef, ArrayRef, Mask)>> {
     let object = typed.clone().execute::<StructArray>(ctx)?;
     let dictionaries = metadata.resolved_views();
     let values = residual.resolved_views();
@@ -90,20 +90,38 @@ pub(crate) fn try_promote_shadowed_fields(
     };
     let promoted = promoted.clone().execute::<StructArray>(ctx)?;
 
-    // Scatter the compact result back into the original rows. A populated typed
-    // field wins a collision, just as it does in the general object merge.
-    let mut positions = 0u64..;
+    // A row can stay typed only if all its overlapping values fit the target.
+    // Keep the original compact positions even when skipping a row in the middle.
+    let mut compatible = Mask::new_true(rows.len());
+    let mut patches = Vec::with_capacity(promoted.names().len());
+    for (name, field) in promoted.names().iter().zip(promoted.iter_unmasked_fields()) {
+        let Some(wrapper) = field.as_opt::<Struct>() else {
+            return Ok(None);
+        };
+        let Some(patch) = wrapper.unmasked_field_by_name_opt("typed_value") else {
+            return Ok(None);
+        };
+        if let Some(value) = wrapper.unmasked_field_by_name_opt("value") {
+            compatible = &compatible & &!value.validity()?.execute_mask(rows.len(), ctx)?;
+            if compatible.all_false() {
+                return Ok(None);
+            }
+        }
+        patches.push((name, patch.clone()));
+    }
+    let promoted_rows = conflicts.intersect_by_rank(&compatible);
+    let mut positions = compatible
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ok)| ok.then_some(i as u64));
     let indices = PrimitiveArray::from_option_iter(
-        conflicts
+        promoted_rows
             .iter()
             .map(|hit| if hit { positions.next() } else { None }),
     )
     .into_array();
     let mut columns = object.iter_unmasked_fields().cloned().collect::<Vec<_>>();
-    for (name, field) in promoted.names().iter().zip(promoted.iter_unmasked_fields()) {
-        let Some(patch) = complete_leaf(field, ctx)? else {
-            return Ok(None);
-        };
+    for (name, patch) in patches {
         let i = object
             .struct_fields()
             .find(name)
@@ -132,11 +150,11 @@ pub(crate) fn try_promote_shadowed_fields(
         object.len(),
         object.validity()?,
     )?;
-    let value = conflicts
+    let value = promoted_rows
         .clone()
         .into_array()
         .zip(rest.take(indices)?, residual.as_array().clone())?;
-    Ok(Some((value, object.into_array())))
+    Ok(Some((value, object.into_array(), promoted_rows)))
 }
 
 /// Unification can mask rows when it moves conflicts into the residual.
