@@ -78,6 +78,7 @@ use crate::ParquetVariant;
 use crate::ParquetVariantArray;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
+use crate::array::mask_shredded_child;
 use crate::array::parquet_typed_value_from_logical_shredded_with_mode;
 use crate::builder::StorageBuilder;
 use crate::extract::find_object_field_conflicts;
@@ -319,21 +320,32 @@ pub(crate) fn prepare_variant_for_export_with_mode(
 ) -> VortexResult<ArrayRef> {
     let array = execute_for_export(&input, ctx)?;
     if let Some(variant) = array.as_opt::<Variant>() {
-        let core = variant.core_storage().clone();
+        let mut core = variant.core_storage().clone();
         let Some(shredded) = variant.shredded() else {
             return prepare_variant_for_export_with_mode(core, typed_value, mode, owner, ctx);
         };
         // Nested residuals use the owning row's dictionary for both Arrow
         // export and unification. Reserve names before preparing any sibling.
-        let metadata;
-        let owner = if owner.is_none() && has_nested_variant(shredded.dtype()) {
+        let metadata = if let Some(owner) = owner {
+            Some(mask_shredded_child(owner, &core.validity()?, ctx)?)
+        } else if has_nested_variant(shredded.dtype()) {
             let storage =
                 prepare_variant_for_export_with_mode(core.clone(), None, mode, None, ctx)?;
-            metadata = nested_metadata(storage.as_::<ParquetVariant>(), shredded, ctx)?;
-            Some(&metadata)
+            let metadata = nested_metadata(storage.as_::<ParquetVariant>(), shredded, ctx)?;
+            // Reuse concatenated physical storage. A null constant needs its typed
+            // child to distinguish a fallback null from a residual value.
+            if let Some(chunks) = core.as_opt::<Chunked>()
+                && chunks
+                    .iter_chunks()
+                    .all(|chunk| chunk.is::<ParquetVariant>())
+            {
+                core = storage;
+            }
+            Some(metadata)
         } else {
-            owner
+            None
         };
+        let owner = metadata.as_ref();
         let inner = parquet_typed_value_from_logical_shredded_with_mode(
             shredded.clone(),
             mode,
@@ -365,11 +377,14 @@ pub(crate) fn prepare_variant_for_export_with_mode(
 
     // `MaskedArray` children have no nulls, so the mask alone is the validity of the result.
     if let Some(masked) = array.as_opt::<Masked>() {
+        let owner = owner
+            .map(|metadata| mask_shredded_child(metadata, &masked.masked_validity(), ctx))
+            .transpose()?;
         let child = prepare_variant_for_export_with_mode(
             masked.child().clone(),
             typed_value,
             mode,
-            owner,
+            owner.as_ref(),
             ctx,
         )?;
         let storage = child.as_::<ParquetVariant>();
@@ -1007,10 +1022,7 @@ impl ArrowExportVTable for ParquetVariant {
             if request_has_value && !request_has_typed_value && has_typed_value {
                 let prepared = prepare_unshredding(parquet_array, None, ctx)?;
                 return Ok(ArrowExport::Exported(export_unshredded_storage_to_target(
-                    &prepared,
-                    fields,
-                    options,
-                    ctx,
+                    &prepared, fields, options, ctx,
                 )?));
             }
             if has_value && !request_has_value {

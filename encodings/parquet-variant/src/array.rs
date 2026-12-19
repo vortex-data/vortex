@@ -424,7 +424,7 @@ pub(crate) fn element_metadata(
 }
 
 /// Applies wrapper validity to a child before the wrapper is removed.
-fn mask_shredded_child(
+pub(crate) fn mask_shredded_child(
     child: &ArrayRef,
     validity: &Validity,
     ctx: &mut ExecutionCtx,
@@ -469,6 +469,14 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    if !shredded.dtype().is_list() && !shredded.dtype().is_struct() {
+        return Ok(shredded);
+    }
+    // Nested residuals are visible only through present objects and lists.
+    let visible = owner
+        .map(|metadata| mask_shredded_child(metadata, &shredded.validity()?, ctx))
+        .transpose()?;
+    let owner = visible.as_ref();
     if shredded.dtype().is_list() {
         let list_array = shredded_list(shredded, ctx)?;
         let element_owner = owner
@@ -497,15 +505,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     }
 
     // A shredded object read from a file can be chunked, which hides its fields.
-    let shredded = if shredded.dtype().is_struct() && !shredded.is::<Struct>() {
-        shredded.execute::<StructArray>(ctx)?.into_array()
-    } else {
-        shredded
-    };
-    let Some(struct_array) = shredded.as_opt::<Struct>() else {
-        // A bare typed leaf (a fully shredded scalar) is already a valid Parquet `typed_value`.
-        return Ok(shredded);
-    };
+    let struct_array = shredded.execute::<StructArray>(ctx)?;
 
     // Parquet Variant shredded object fields must be sorted lexicographically by name, as required
     // by the Parquet Variant shredding spec (and checked by `unshred_variant`).

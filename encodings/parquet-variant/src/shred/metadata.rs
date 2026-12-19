@@ -33,6 +33,7 @@ use crate::ParquetVariant;
 use crate::ParquetVariantArray;
 use crate::ParquetVariantArraySlotsExt;
 use crate::array::element_metadata;
+use crate::array::mask_shredded_child;
 use crate::array::shredded_list;
 use crate::arrow::execute_for_export;
 
@@ -245,6 +246,11 @@ fn collect_nested(
     if array.is_empty() || (!may_fold && !has_nested_variant(array.dtype())) {
         return Ok(());
     }
+    // Carry each ancestor's validity through chunk slices and element gathers.
+    let owner = &mask_shredded_child(owner, &array.validity()?, ctx)?;
+    if owner.validity()?.definitely_all_null() {
+        return Ok(());
+    }
     match array.dtype() {
         DType::Variant(_) => {
             let array = execute_for_export(array, ctx)?;
@@ -292,7 +298,7 @@ fn collect_nested(
                 if (may_fold || independent)
                     && let Some(typed) = storage.typed_value()
                 {
-                    let valid = storage.validity()?.execute_mask(storage.len(), ctx)?;
+                    let valid = owner.validity()?.execute_mask(storage.len(), ctx)?;
                     let mut fields = Vec::new();
                     collect_fields(typed, &valid, &mut fields, ctx)?;
                     for (name, present) in fields {
@@ -303,12 +309,17 @@ fn collect_nested(
         }
         DType::Struct(..) => {
             let object = array.clone().execute::<StructArray>(ctx)?;
+            let visible = may_fold
+                .then(|| owner.validity()?.execute_mask(object.len(), ctx))
+                .transpose()?;
             for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
-                if may_fold {
+                if let Some(parent) = &visible {
                     let valid = field.validity()?.execute_mask(field.len(), ctx)?;
-                    record_present(rows, name, &valid);
+                    record_present(rows, name, &(parent & &valid));
                 }
-                collect_nested(field, owner, rows, may_fold, ctx)?;
+                if field.dtype().is_nested() {
+                    collect_nested(field, owner, rows, may_fold, ctx)?;
+                }
             }
         }
         DType::List(..) => {

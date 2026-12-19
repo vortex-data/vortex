@@ -18,6 +18,8 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::MaskedArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
@@ -432,6 +434,46 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
 }
 
 #[test]
+fn hidden_nested_variants_do_not_contribute_dictionary_entries() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parse = |row: &str| -> VortexResult<ArrayRef> {
+        let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([row]));
+        ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())
+    };
+    let core = parse(r#"{"id":1}"#)?;
+    let child = parse(r#"{"hidden":2}"#)?;
+    // The hidden dictionary is independent. Its payload must never be decoded.
+    let child = ParquetVariant::try_new(
+        Validity::NonNullable,
+        child.as_::<ParquetVariant>().metadata().clone(),
+        Some(VarBinViewArray::from_iter_bin([b"".as_slice()]).into_array()),
+        None,
+    )?
+    .into_array();
+    let object =
+        StructArray::try_from_iter_with_validity([("data", child.clone())], Validity::AllInvalid)?;
+    let list = ListArray::try_new(
+        child.clone(),
+        PrimitiveArray::from_iter([0u32, 1]).into_array(),
+        Validity::AllInvalid,
+        &mut ctx,
+    )?;
+    let masked = MaskedArray::try_new(child, Validity::AllInvalid, &mut ctx)?;
+    for field in [object.into_array(), list.into_array(), masked.into_array()] {
+        let fields = StructArray::try_from_iter([("event", field)])?;
+        let input = VariantArray::try_new(core.clone(), Some(fields.into_array()))?.into_array();
+        let plain = shred(input, core.dtype(), &mut ctx)?;
+        assert_arrays_eq!(
+            plain.as_::<ParquetVariant>().metadata().clone(),
+            core.as_::<ParquetVariant>().metadata().clone(),
+            &mut ctx
+        );
+        assert_arrays_eq!(plain, core, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
 fn unshreds_fully_typed_nested_storage_without_a_value_column() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let parse = |rows: [&str; 2]| -> VortexResult<ArrayRef> {
@@ -690,6 +732,16 @@ fn unification_fills_missing_leaves_without_masking_siblings() -> VortexResult<(
     let unified = unify_variant_shredding(chunks, &mut ctx)?;
     let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
     assert!(typed.all_valid(&mut ctx)?);
+    // Use plain input as a reference for both direct inference and column reuse.
+    let policy = InferredShredding::default();
+    let schema = policy.infer_schema(&raw, &mut ctx)?.unwrap();
+    assert_eq!(
+        policy.infer_schema(&unified, &mut ctx)?,
+        Some(schema.clone())
+    );
+    let reference = shred(raw.clone(), &schema, &mut ctx)?;
+    let reshredded = shred(unified.clone(), &schema, &mut ctx)?;
+    assert_arrays_eq!(reshredded, reference, &mut ctx);
     let logical = unified.execute::<VariantArray>(&mut ctx)?.into_array();
     assert_arrays_eq!(
         typed_field(&logical, "a")?,
