@@ -247,7 +247,9 @@ fn take_chunked(
 
     let mut flattener =
         ChunkFlattener::new(array.dtype(), indices_mask.true_count(), ctx.allocator());
-    let mut final_take = BufferMut::<u64>::zeroed(n);
+    // Buckets already preserve request order within each chunk. Only a return to
+    // an earlier chunk or nullable indices require a second take.
+    let mut final_take = (!forward || indices.dtype().is_nullable()).then(|| BufferMut::zeroed(n));
     let mut grouped_position = 0u64;
 
     for (chunk_idx, bucket) in buckets.into_iter().enumerate() {
@@ -258,8 +260,10 @@ fn take_chunked(
         let mut local_indices = BufferMut::<u64>::with_capacity(bucket.len());
         for (local_index, original_position) in bucket {
             local_indices.push(local_index);
-            final_take[original_position] = grouped_position;
-            grouped_position += 1;
+            if let Some(reorder) = &mut final_take {
+                reorder[original_position] = grouped_position;
+                grouped_position += 1;
+            }
         }
 
         flattener.push(take_local(array.chunk(chunk_idx), local_indices)?, ctx)?;
@@ -267,6 +271,9 @@ fn take_chunked(
 
     // Flatten before applying the cross-chunk reorder or restoring null indices.
     let flat = flattener.finish(array.dtype(), ctx)?;
+    let Some(final_take) = final_take else {
+        return Ok(flat);
+    };
     if has_chunked_variant_core(&flat) {
         drop(flat);
         drop(final_take);
@@ -2270,6 +2277,17 @@ mod tests {
         let twenty = Scalar::variant(Scalar::from(20i32));
         let thirty = Scalar::variant(Scalar::from(30u64));
         let forty = Scalar::variant(Scalar::from(40u64));
+        // Reversed rows within each chunk still visit chunks in order.
+        assert_arrays_eq!(
+            chunked.take(buffer![1u64, 0, 3, 2].into_array())?,
+            expected(vec![
+                twenty.clone(),
+                ten.clone(),
+                forty.clone(),
+                thirty.clone()
+            ]),
+            &mut ctx
+        );
         let reordered = chunked
             .take(buffer![3u64, 0, 2, 1].into_array())?
             .execute::<VariantArray>(&mut ctx)?
