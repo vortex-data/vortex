@@ -56,6 +56,8 @@ use vortex_expr::eq;
 use vortex_expr::gt;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
+use vortex_expr::lt;
+use vortex_expr::pack;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_session::VortexSession;
@@ -65,6 +67,7 @@ use crate::expr::case_when;
 use crate::expr::case_when_no_else;
 use crate::expr::is_null;
 use crate::expr::nested_case_when;
+use crate::expr::select_exclude;
 use crate::tests::draw_len;
 use crate::tests::draw_nullability;
 use crate::tests::slice_with_padding;
@@ -1169,5 +1172,28 @@ fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
         "cast(CASE WHEN $.p THEN $.x ELSE \"\" END as utf8?)"
     );
 
+    Ok(())
+}
+
+/// A CASE whose WHEN is constant folds for arrays as it does for expressions. A comparison with
+/// the folded null constant then skips its other operand, here a cast that fails, in both paths.
+#[test]
+fn test_constant_when_folds_for_arrays() -> VortexResult<()> {
+    let input = BoolArray::from_iter([false, true]).into_array();
+    let empty = select_exclude(
+        ["a"],
+        case_when_no_else(lit(false), pack([("a", root())], Nullability::NonNullable)),
+    );
+    let non_nullable_empty = DType::Struct(StructFields::empty(), Nullability::NonNullable);
+    let expr = lt(empty.clone(), cast(empty, non_nullable_empty)).bind(input.dtype())?;
+    let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2);
+
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(input.clone().apply_bound(&expr)?, expected, &mut ctx);
+    assert_arrays_eq!(
+        input.apply_bound(&expr.optimize_recursive()?)?,
+        expected,
+        &mut ctx
+    );
     Ok(())
 }
