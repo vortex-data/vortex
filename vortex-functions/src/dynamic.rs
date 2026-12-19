@@ -20,6 +20,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -126,6 +127,20 @@ impl ScalarFnVTable for DynamicComparison {
         );
 
         supports(&compare, &[lhs.clone(), dynamic.rhs.dtype.clone()])
+    }
+
+    /// Like [`execute`](Self::execute), the default does not read `lhs`, so an input that would
+    /// fail cannot fail only when probed.
+    fn probe_scalar(
+        &self,
+        dynamic: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if dynamic.rhs.scalar().is_none() {
+            return Ok(Scalar::bool(dynamic.default, args.dtype().nullability()));
+        }
+        let lhs = args.get(0)?;
+        args.execute_inputs(vec![lhs])
     }
 
     fn execute(
@@ -392,6 +407,8 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::checked_add;
+    use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
@@ -530,6 +547,26 @@ mod tests {
             BoolArray::from_iter([false, false, false]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_without_value_does_not_read_lhs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let expr = dynamic(
+            CompareOperator::Lt,
+            || None,
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            true,
+            checked_add(root(), lit(1i32)),
+        );
+        let result = buffer![i32::MAX].into_array().apply(&expr)?;
+
+        assert_eq!(
+            result.execute_scalar(0, &mut ctx)?,
+            Scalar::bool(true, Nullability::NonNullable)
+        );
+        assert_arrays_eq!(result, BoolArray::from_iter([true]), &mut ctx);
         Ok(())
     }
 
