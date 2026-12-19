@@ -694,6 +694,22 @@ pub(crate) fn record_block_drive(ops: usize, len: usize) {
     record(TraceEvent::BlockDrive { ops, len });
 }
 
+/// Record that a block program ran with a filter as its last stage, keeping `selected` rows.
+/// `into` names where the kept rows go: a new `buffer`, or a `builder`'s own values.
+pub(crate) fn record_block_drive_filtered(
+    ops: usize,
+    len: usize,
+    selected: usize,
+    into: &'static str,
+) {
+    record(TraceEvent::BlockDriveFiltered {
+        ops,
+        len,
+        selected,
+        into,
+    });
+}
+
 /// Record how a block program ran one op, for its first block only: every later block runs the
 /// same way.
 pub(crate) fn record_block_op(
@@ -976,6 +992,12 @@ enum TraceEvent {
         ops: usize,
         len: usize,
     },
+    BlockDriveFiltered {
+        ops: usize,
+        len: usize,
+        selected: usize,
+        into: &'static str,
+    },
     BlockOp {
         op_idx: usize,
         shape: &'static str,
@@ -1066,6 +1088,7 @@ impl TraceEvent {
             | TraceEvent::FuseStart { .. }
             | TraceEvent::FuseExtend { .. }
             | TraceEvent::BlockDrive { .. }
+            | TraceEvent::BlockDriveFiltered { .. }
             | TraceEvent::ExecuteDone { .. } => 2,
             TraceEvent::BlockOp { .. } => 3,
             TraceEvent::ExecuteUntilIteration { .. }
@@ -1241,6 +1264,15 @@ impl TraceEvent {
                 write!(f, "builder {action} {subject}={array}")
             }
             TraceEvent::BlockDrive { ops, len } => write!(f, "drive ops={ops} len={len}"),
+            TraceEvent::BlockDriveFiltered {
+                ops,
+                len,
+                selected,
+                into,
+            } => write!(
+                f,
+                "drive filtered ops={ops} len={len} selected={selected} into={into}"
+            ),
             TraceEvent::BlockOp {
                 op_idx,
                 shape,

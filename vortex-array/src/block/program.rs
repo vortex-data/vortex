@@ -7,12 +7,15 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use vortex_buffer::BufferMut;
+use vortex_buffer::filter::Selection;
+use vortex_buffer::filter::append_filtered;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 
 use super::BLOCK_LEN;
 use super::Block;
@@ -31,6 +34,7 @@ use super::validity::OutputValidity;
 use super::validity::Window;
 use crate::ExecutionCtx;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::filter::filter_bit_buffer;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
 use crate::match_each_native_ptype;
@@ -149,6 +153,84 @@ impl BlockProgram {
         ))
     }
 
+    /// Run the program and keep only the rows `mask` selects, as a new array of
+    /// `mask.true_count()` rows.
+    ///
+    /// Each block is compacted as soon as its last op wrote it, while it is in scratch, so the
+    /// program never writes the rows the filter drops to memory outside its scratch.
+    pub(crate) fn run_filtered(
+        self,
+        mask: &MaskValues,
+        nullability: Nullability,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<PrimitiveArray> {
+        let BlockType::Primitive(ptype) = self.block_type();
+        match_each_native_ptype!(ptype, |T| {
+            let mut out =
+                BufferMut::<T>::with_capacity_in(mask.true_count(), ctx.allocator().clone());
+            trace_op!(record_block_drive_filtered(
+                self.ops.len(),
+                self.len,
+                mask.true_count(),
+                "buffer"
+            ));
+            let validity = self.run_filtered_into(mask, &mut out)?;
+            Ok(PrimitiveArray::new(
+                out.freeze(),
+                output_validity(validity, nullability)?,
+            ))
+        })
+    }
+
+    /// Run the program and append the values of the rows `mask` selects to `out`. Returns the
+    /// validity of those rows, which the caller appends wherever it keeps validity.
+    ///
+    /// The filter is the program's last stage: every op sees whole blocks at their own rows, so
+    /// ops that read [`Block::start`] or keep state from block to block run unchanged. Each
+    /// finished block is then compacted into `out` by its slice of `mask`.
+    pub(crate) fn run_filtered_into<T: NativePType>(
+        mut self,
+        mask: &MaskValues,
+        out: &mut BufferMut<T>,
+    ) -> VortexResult<Mask> {
+        let validity = self.source.validity().clone();
+        vortex_ensure_eq!(
+            validity.len(),
+            self.len,
+            "the source's validity covers the program's rows"
+        );
+        vortex_ensure_eq!(
+            mask.len(),
+            self.len,
+            "a filter mask covers the program's rows"
+        );
+        vortex_ensure_eq!(
+            self.block_type(),
+            BlockType::from(T::PTYPE),
+            "a filtered program appends values of its own type"
+        );
+        let bits = mask.bit_buffer();
+        // The SIMD kernels of `append_filtered` reserve their own slack on top of this.
+        out.reserve(mask.true_count());
+        let mut sink = |start: usize, bytes: &[u8]| -> VortexResult<()> {
+            let values = cast::values::<T>(bytes);
+            let end = start + values.len();
+            let selected = bits.count_range(start, end);
+            if selected == values.len() {
+                out.extend_from_slice(values);
+            } else if selected > 0 {
+                let block_bits = bits.slice(start..end);
+                // SAFETY: `selected` counts the set bits of exactly these rows.
+                let selection = unsafe { Selection::from_bitmap_unchecked(&block_bits, selected) };
+                append_filtered(values, selection, out);
+            }
+            Ok(())
+        };
+        let mut changed = OutputValidity::new();
+        self.run_blocks(Target::Sink(&mut sink), &validity, &mut changed)?;
+        Ok(filter_mask(changed.finish(&validity), mask))
+    }
+
     /// When every op preserves width, the source can decode into the final buffer.
     /// Return false before writing anything if the source needs scratch space.
     fn try_run_direct(
@@ -262,7 +344,7 @@ impl BlockProgram {
         let (len, last) = (*len, ops.len().checked_sub(1));
         let offset = match target {
             Target::Leaf(_) => 0,
-            Target::Output(_) => source.block_offset() % BLOCK_LEN,
+            Target::Output(_) | Target::Sink(_) => source.block_offset() % BLOCK_LEN,
         };
         // The source fills the first scratch block; the second is taken when an op copies between
         // them. Both go back to this thread's spares once every block is written.
@@ -274,7 +356,7 @@ impl BlockProgram {
             // Where the block's values are, and the index of its first value there.
             let (mut at, mut first, mut lent) = (At::Leaf, start, None);
             let mut window: Window = None;
-            if let Target::Output(_) = target {
+            if !matches!(target, Target::Leaf(_)) {
                 let buf = scratch[0].get_or_insert_with(BlockBuf::take);
                 let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
                 match source.fill(rows.clone(), buf, &mut block_validity)? {
@@ -396,6 +478,20 @@ impl BlockProgram {
                 };
                 dst[start * width..(start + n) * width].write_copy_of_slice(input);
             }
+            if let Target::Sink(sink) = &mut target {
+                // The last op left the block in scratch, or with no ops the source lent it.
+                let width = types.last().vortex_expect("the source's type").byte_width();
+                let bytes = match at {
+                    At::Lent => lent.vortex_expect("a lent block").bytes,
+                    At::Scratch(i) => {
+                        &scratch_bytes(&mut scratch[i])?[first * width..(first + n) * width]
+                    }
+                    At::Leaf | At::Output => {
+                        vortex_bail!("a sink reads its blocks from the source or scratch")
+                    }
+                };
+                sink(start, bytes)?;
+            }
             changed.push(validity, start, n, &window);
             start = rows.end;
         }
@@ -430,10 +526,23 @@ fn output_validity(mask: Mask, nullability: Nullability) -> VortexResult<Validit
     Ok(Validity::from_mask(mask, nullability))
 }
 
+/// The full-length validity `validity` of a program's rows, reduced to the rows `mask` selects.
+fn filter_mask(validity: Mask, mask: &MaskValues) -> Mask {
+    let len = mask.true_count();
+    match validity {
+        Mask::AllTrue(_) => Mask::AllTrue(len),
+        Mask::AllFalse(_) => Mask::AllFalse(len),
+        Mask::Values(values) => Mask::from_buffer(filter_bit_buffer(values.bit_buffer(), mask)),
+    }
+}
+
 /// Where a program writes its values.
 enum Target<'t> {
     /// Room for every value of the output type.
     Output(&'t mut [MaybeUninit<u8>]),
+    /// A consumer of each finished block, called with the block's first row and its values'
+    /// bytes. Blocks stay in scratch, so the consumer may keep fewer rows than it is handed.
+    Sink(&'t mut dyn FnMut(usize, &[u8]) -> VortexResult<()>),
     /// The source's own values, which every op overwrites in place.
     Leaf(&'t mut [u8]),
 }

@@ -23,6 +23,7 @@ internals/session
 internals/async-runtime
 internals/vtables
 internals/execution
+internals/filter-fusion
 internals/scan-planning
 internals/scan-execution
 internals/scan-operators

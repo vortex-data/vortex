@@ -53,6 +53,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::builders::PrimitiveBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
@@ -1184,5 +1185,112 @@ fn fuse_standalone_declines_unless_chained_or_direct_output() -> VortexResult<()
         expected_counter(3, 3000, 7, None, &[]),
     )?;
     assert!(!copying_trace.contains("fuse "), "{copying_trace}");
+    Ok(())
+}
+
+/// A filter over a fused chain runs as the chain's last stage: each block is compacted while it is
+/// in scratch, so the chain is driven filtered and its dropped rows are never written out. With
+/// no full-length output to write, every op runs in place in scratch.
+#[test]
+fn filter_runs_as_the_last_stage_of_a_chain() -> VortexResult<()> {
+    let (counter, _) = counter(10, 3000, 0);
+    let mask = Mask::from_iter((0..3000).map(|row| row % 3 != 1));
+    let array = add(add(counter)).filter(mask.clone())?;
+    let expected = expected_counter(10, 3000, 2, None, &[]).filter(mask)?;
+    assert_eq!(
+        fused_eq(array, expected)?,
+        "ExecuteSlot slot=0 parent=vortex.filter(i32, len=2000) child=vortex.test.op(i32, len=3000)
+ExecuteSpine slot=0 parent=vortex.test.op(i32, len=3000) child=vortex.test.op(i32, len=3000)
+ExecuteSpine slot=0 parent=vortex.test.op(i32, len=3000) child=vortex.test.counter(i32, len=3000)
+fuse start array=vortex.test.counter(i32, len=3000)
+fuse extend parent=vortex.test.op(i32, len=3000) ops=1
+fuse extend parent=vortex.test.op(i32, len=3000) ops=2
+drive filtered ops=2 len=3000 selected=2000 into=buffer
+block_op 0 in_place i32->i32 scratch0 -> scratch0
+block_op 1 in_place i32->i32 scratch0 -> scratch0"
+    );
+    Ok(())
+}
+
+/// The filter keeps the validity that the source and the ops give its rows, including a block
+/// that no row is selected from.
+#[test]
+fn filtered_chain_keeps_the_validity_of_its_rows() -> VortexResult<()> {
+    let leaf = direct_counter(10, 2500, 37, true, Some(97));
+    let op = HookOp {
+        delta: 5,
+        null_row: Some(1050),
+        fuse_standalone: true,
+        absorbable: false,
+        in_place: true,
+    };
+    // No row of the block 1024..2048, where the op nulls row 1050, is selected; the other
+    // blocks keep three rows in four.
+    let mask = Mask::from_iter((0..2500).map(|row| !(1024..2048).contains(&row) && row % 4 != 2));
+    let array = hook_op(op, leaf).filter(mask.clone())?;
+    let expected = expected_counter(10, 2500, 5, Some(97), &[1050]).filter(mask)?;
+    let trace = fused_eq(array, expected)?;
+    assert!(trace.contains("drive filtered ops=1 len=2500"), "{trace}");
+    Ok(())
+}
+
+/// Appending a filter over a fused chain to a builder hands the chain to the builder, which runs
+/// the filter as its last stage straight into its own values after those it already holds.
+#[test]
+fn appended_filter_runs_its_chain_into_the_builder() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let (counter, _) = counter(10, 3000, 0);
+    let mask = Mask::from_iter((0..3000).map(|row| row % 5 == 0 || row > 2900));
+    let array = add(counter).filter(mask.clone())?;
+    let mut builder = PrimitiveBuilder::<i32>::with_capacity_in(
+        Nullability::NonNullable,
+        mask.true_count() + 1,
+        ctx.allocator(),
+    );
+    builder.append_value(-1);
+    let traced = trace_op(|| array.append_to_builder(&mut builder, &mut ctx))?;
+    assert_eq!(
+        fusion_lines(&traced.trace.to_string()),
+        "ExecuteSlot slot=0 parent=vortex.filter(i32, len=680) child=vortex.test.op(i32, len=3000)
+ExecuteSpine slot=0 parent=vortex.test.op(i32, len=3000) child=vortex.test.counter(i32, len=3000)
+fuse start array=vortex.test.counter(i32, len=3000)
+fuse extend parent=vortex.test.op(i32, len=3000) ops=1
+drive filtered ops=1 len=3000 selected=680 into=builder
+block_op 0 in_place i32->i32 scratch0 -> scratch0"
+    );
+    let selected = expected_counter(10, 3000, 1, None, &[]).filter(mask)?;
+    let expected = PrimitiveArray::from_iter(
+        std::iter::once(-1).chain(
+            selected
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>()
+                .iter()
+                .copied(),
+        ),
+    );
+    assert_arrays_eq!(builder.finish_into_primitive(), expected, &mut ctx);
+    Ok(())
+}
+
+/// A leaf directly under a filter starts a program with no ops: the filter is its only stage, so
+/// the leaf fills one block at a time and the filter compacts each block in scratch.
+#[test]
+fn leaf_under_a_filter_runs_the_filter_alone() -> VortexResult<()> {
+    let (counter, fills) = counter(10, 3000, 0);
+    let mask = Mask::from_iter((0..3000).map(|row| row % 7 == 3));
+    let array = counter.filter(mask.clone())?;
+    let expected = expected_counter(10, 3000, 0, None, &[]).filter(mask)?;
+    assert_eq!(
+        fused_eq(array, expected)?,
+        "ExecuteSlot slot=0 parent=vortex.filter(i32, len=429) child=vortex.test.counter(i32, len=3000)
+fuse start array=vortex.test.counter(i32, len=3000)
+drive filtered ops=0 len=3000 selected=429 into=buffer"
+    );
+    // Every execution fills the counter a block at a time, in row order.
+    let fills = fills.lock();
+    assert!(!fills.is_empty());
+    for execution in fills.chunks(3) {
+        assert_eq!(execution, [0..1024, 1024..2048, 2048..3000]);
+    }
     Ok(())
 }
