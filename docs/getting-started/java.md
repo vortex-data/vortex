@@ -183,6 +183,9 @@ DataSource some = DataSource.open(
         session, List.of("/data/events/a.vortex", "/data/events/b.vortex"), Map.of());
 ```
 
+`/data/events/*.vortex` matches only files directly under `/data/events/`. Use
+`/data/events/**/*.vortex` to include subdirectories.
+
 The data source opens the first match immediately and opens the other files when the scan
 reaches them.
 
