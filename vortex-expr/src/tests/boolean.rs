@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -33,10 +34,15 @@ use crate::ArrayExprExt;
 use crate::Expression;
 use crate::and;
 use crate::and_collect;
+use crate::boolean;
 use crate::col;
+use crate::eq;
+use crate::gt;
 use crate::lit;
+use crate::numeric;
 use crate::or;
 use crate::or_collect;
+use crate::root;
 use crate::test_harness;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -288,5 +294,33 @@ fn deciding_constant_skips_other_operand() -> VortexResult<()> {
         BoolArray::from_iter([false, false, false]),
         &mut ctx
     );
+    Ok(())
+}
+
+/// Array execution folds `null AND null` and `null OR null` like the expression optimizer does,
+/// so a comparison against the resulting null skips its fallible operand on both paths.
+#[rstest]
+#[case(BooleanOperator::And)]
+#[case(BooleanOperator::Or)]
+fn array_execution_folds_null_operands_before_null_comparison(
+    #[case] operator: BooleanOperator,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    let fallible = || gt(numeric(NumericOperator::Div, root(), lit(0i32)), lit(1i32));
+    assert!(
+        input
+            .clone()
+            .apply(&fallible())?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    let null = || lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+    let expr = eq(fallible(), boolean(operator, null(), null()));
+    let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 3);
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+    assert_arrays_eq!(input.apply(&expr)?, expected, &mut ctx);
     Ok(())
 }

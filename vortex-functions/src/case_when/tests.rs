@@ -1171,3 +1171,32 @@ fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
 
     Ok(())
 }
+
+/// Executing an array folds a constant-false branch like the expression optimizer does, so a
+/// comparison against the resulting null skips its fallible operand on both paths.
+#[test]
+fn array_execution_folds_constant_when_before_null_comparison() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_option_iter([Some(1i64), None]).into_array();
+    // 1 is not a multiple of 10^11, so casting it to scale -11 fails.
+    let fallible = || {
+        cast(
+            root(),
+            DType::Decimal(DecimalDType::new(9, -11), Nullability::Nullable),
+        )
+    };
+    assert!(
+        input
+            .clone()
+            .apply(&fallible())?
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    let expr = gt(fallible(), case_when_no_else(lit(false), fallible()));
+    let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2);
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    assert_arrays_eq!(input.clone().apply_bound(&optimized)?, expected, &mut ctx);
+    assert_arrays_eq!(input.apply(&expr)?, expected, &mut ctx);
+    Ok(())
+}

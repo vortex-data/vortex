@@ -245,9 +245,16 @@ impl ScalarFnVTable for Boolean {
         let left_const = left.as_constant();
         let right_const = right.as_constant();
 
-        // We don't handle Kleene NULL reduction here (.value() returns None
-        // for NULL). This will be reduced in the boolean kernel during
-        // execution. Not handling the case keeps the code much simpler.
+        // `null AND null` and `null OR null` are null. Folding them here, as `simplify` does for
+        // expressions, lets a parent that short-circuits on a null constant, such as a
+        // comparison, see it before it executes a sibling that can fail.
+        if left_const.is_some_and(Scalar::is_null) && right_const.is_some_and(Scalar::is_null) {
+            return Ok(Some(node.new_constant(Scalar::null(node.node_dtype()?))));
+        }
+
+        // The remaining Kleene NULL reductions are not handled here (.value() returns None for
+        // NULL): `null AND true` and `null OR false` fall out of the identity rules below, and
+        // the boolean kernel reduces the rest during execution.
         let left_const = left_const
             .and_then(|s| s.value().cloned())
             .map(|v| v.as_bool());
