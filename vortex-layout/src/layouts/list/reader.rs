@@ -9,11 +9,13 @@ use futures::future::BoxFuture;
 use futures::try_join;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
@@ -23,6 +25,8 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::root;
@@ -189,6 +193,7 @@ impl ListReader {
         let elements_row_count = self.elements.row_count();
         let nullability = self.layout.dtype().nullability();
         let expr = expr.clone();
+        let session = self.session.clone();
 
         let offsets_fut = self.fetch_raw_offsets(&(0..row_count))?;
         let elements_fut = self.fetch_raw_elements(&(0..elements_row_count))?;
@@ -200,11 +205,15 @@ impl ListReader {
 
         Ok(async move {
             let (offsets, elements, validity) = try_join!(offsets_fut, elements_fut, validity_fut)?;
-            // SAFETY: ListLayout is constructed from a valid ListArray and reading its children
-            // without transformation preserves the list invariants.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
-            }
+            let mut ctx = session.create_execution_ctx();
+            let offsets = materialize_host_offsets(offsets, &mut ctx)?;
+            // The children come from a file, which may be corrupted, so validate the offsets.
+            let list = ListArray::try_new(
+                elements,
+                offsets,
+                create_validity(validity, nullability),
+                &mut ctx,
+            )?
             .into_array();
             list.apply_bound(&expr)
         }
@@ -239,8 +248,11 @@ impl ListReader {
 
         Ok(async move {
             let offsets = offsets_fut.await?;
+            let mut ctx = reader.session.create_execution_ctx();
+            let offsets = materialize_host_offsets(offsets, &mut ctx)?;
 
-            let elements_range = elements_range_from_offsets(&offsets, &reader.session)?;
+            let elements_range =
+                elements_range_from_offsets(&offsets, reader.elements.row_count(), &mut ctx)?;
             let elements_fut = reader.fetch_raw_elements(&elements_range)?;
             let validity_fut = fetch_validity(
                 reader.validity.as_ref(),
@@ -250,12 +262,14 @@ impl ListReader {
             let (elements, validity) = try_join!(elements_fut, validity_fut)?;
 
             let offsets = rebase_offsets(offsets, elements_range.start)?;
-            // SAFETY: the selected offsets remain monotonically increasing, rebasing them against
-            // the selected element range preserves their lengths, and validity covers the same
-            // cropped list rows.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
-            }
+            let offsets = materialize_host_offsets(offsets, &mut ctx)?;
+            // The offsets come from a file, which may be corrupted, so validate them.
+            let list = ListArray::try_new(
+                elements,
+                offsets,
+                create_validity(validity, nullability),
+                &mut ctx,
+            )?
             .into_array();
             let list = if selected_mask.all_true() {
                 list
@@ -564,25 +578,44 @@ fn fetch_validity(
     .boxed())
 }
 
+/// Materialize host-resident offsets to a [`PrimitiveArray`] so validation and downstream
+/// execution do not decode compressed or lazy offsets twice.
+fn materialize_host_offsets(offsets: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    if offsets.is_host() {
+        Ok(offsets.execute::<PrimitiveArray>(ctx)?.into_array())
+    } else {
+        Ok(offsets)
+    }
+}
+
 /// Read `offsets[0]` and `offsets[-1]` and return the elements range they bound.
 fn elements_range_from_offsets(
     offsets: &ArrayRef,
-    session: &VortexSession,
+    elements_row_count: u64,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Range<u64>> {
     if offsets.is_empty() {
         return Ok(0..0);
     }
-    let mut exec_ctx = session.create_execution_ctx();
-    let start = offsets
-        .execute_scalar(0, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
-    let end = offsets
-        .execute_scalar(offsets.len() - 1, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
+    let mut offset_at = |index: usize| -> VortexResult<u64> {
+        let offset = offsets.execute_scalar(index, ctx)?;
+        offset
+            .as_primitive_opt()
+            .and_then(|primitive| primitive.as_opt::<u64>())
+            .flatten()
+            .ok_or_else(|| vortex_err!("list offset {offset} at index {index} is not a valid u64"))
+    };
+    let start = offset_at(0)?;
+    let end = offset_at(offsets.len() - 1)?;
+    // The offsets come from a file, which may be corrupted.
+    vortex_ensure!(
+        start <= end,
+        "offsets must be sorted, but the first offset {start} is greater than the last offset {end}"
+    );
+    vortex_ensure!(
+        end <= elements_row_count,
+        "max list offset {end} exceeds elements row count {elements_row_count}"
+    );
     Ok(start..end)
 }
 
@@ -627,12 +660,9 @@ mod tests {
 
     use rstest::rstest;
     use vortex_array::ArrayContext;
-    use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
-    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_buffer::buffer;
     use vortex_expr::Expression;
@@ -974,6 +1004,167 @@ mod tests {
             list.slice(usize::try_from(row_range.start)?..usize::try_from(row_range.end)?)?;
         let mut exec_ctx = session.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut exec_ctx);
+        Ok(())
+    }
+
+    async fn write_child_layout(
+        strategy: &dyn LayoutStrategy,
+        array: ArrayRef,
+        segments: &Arc<TestSegments>,
+        session: &VortexSession,
+    ) -> VortexResult<LayoutRef> {
+        let (ptr, eof) = SequenceId::root().split();
+        strategy
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await
+    }
+
+    async fn new_raw_list_reader(
+        elements_strategy: &dyn LayoutStrategy,
+        elements: ArrayRef,
+        offsets: ArrayRef,
+    ) -> VortexResult<LayoutReaderRef> {
+        let session = layout_test_session().with_tokio();
+        let segments = Arc::new(TestSegments::default());
+        let elements = write_child_layout(elements_strategy, elements, &segments, &session).await?;
+        let offsets =
+            write_child_layout(&FlatLayoutStrategy::default(), offsets, &segments, &session)
+                .await?;
+        let dtype = DType::List(Arc::new(elements.dtype().clone()), Nullability::NonNullable);
+        let layout = ListLayout::new(dtype, elements, offsets, None).into_layout();
+        layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())
+    }
+
+    /// Offsets read from a file are untrusted. Reading a list whose offsets child is not sorted
+    /// must return an error instead of building an invalid `ListArray`. This is the shape of
+    /// the corrupted file in issue #12616.
+    #[rstest]
+    #[case::full_range(buffer![0u64, 4, 2, 4].into_array(), 0..3, "offsets must be sorted")]
+    #[case::bounded(buffer![0u64, 4, 2, 4].into_array(), 0..2, "offsets must be sorted")]
+    #[case::bounded_reversed_endpoints(
+        buffer![0u64, 4, 2, 4].into_array(),
+        1..2,
+        "offsets must be sorted"
+    )]
+    #[case::bounded_nonzero_start_unsorted_interior(
+        buffer![0u64, 2, 3, 2, 4].into_array(),
+        1..4,
+        "offsets must be sorted"
+    )]
+    #[case::bounded_nonzero_start_underflow(
+        buffer![0u64, 2, 1, 4].into_array(),
+        1..3,
+        "overflow"
+    )]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_unsorted_offsets(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let reader = new_raw_list_reader(
+            &FlatLayoutStrategy::default(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::sorted_oob_bounded(
+        buffer![0u64, 2, 10, 10].into_array(),
+        0..2,
+        "exceeds elements row count"
+    )]
+    #[case::empty_oob_range_bounded(
+        buffer![0u64, 5, 5].into_array(),
+        1..2,
+        "exceeds elements row count"
+    )]
+    #[case::sorted_oob_full(buffer![0u64, 2, 10].into_array(), 0..2, "Max offset")]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_out_of_bounds_chunked_elements(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let strategy = chunked_elements_strategy();
+        let reader = new_raw_list_reader(
+            strategy.as_ref(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::full_range(buffer![-1i32, 0, 2].into_array(), 0..2, "outside valid range")]
+    #[case::bounded_negative_start(
+        buffer![-1i32, 0, 2].into_array(),
+        0..1,
+        "is not a valid u64"
+    )]
+    #[case::bounded_negative_end(
+        buffer![0i32, -1, 2].into_array(),
+        0..1,
+        "is not a valid u64"
+    )]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_negative_offsets(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let reader = new_raw_list_reader(
+            &FlatLayoutStrategy::default(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
         Ok(())
     }
 
