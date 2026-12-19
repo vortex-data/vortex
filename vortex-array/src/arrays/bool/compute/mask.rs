@@ -15,14 +15,9 @@ impl MaskReduce for Bool {
     const VALIDITY_IS_METADATA_ONLY: bool = true;
 
     fn mask(array: ArrayView<'_, Bool>, mask: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
+        let validity = array.validity()?.and(Validity::Array(mask.clone()))?;
         Ok(Some(
-            BoolArray::try_new_from_handle(
-                array.bits.clone(),
-                array.meta.offset(),
-                array.len(),
-                array.validity()?.and(Validity::Array(mask.clone()))?,
-            )?
-            .into_array(),
+            BoolArray::with_validity(&array, validity)?.into_array(),
         ))
     }
 }
