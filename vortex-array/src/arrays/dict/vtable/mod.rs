@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Execution of [`Dict`] arrays.
+//!
+//! A row is null if its code or the value it selects is null. The binary builders gather
+//! directly from the dictionary to avoid allocating a temporary view for every row.
+
 use std::hash::Hasher;
 
 use num_traits::AsPrimitive;
@@ -282,8 +287,6 @@ impl VTable for Dict {
 
             let codes = array.codes().clone().execute::<PrimitiveArray>(ctx)?;
 
-            // Decode the children without taking values to the full row count. The
-            // variable-binary builders gather directly through these dictionary codes.
             let values = if array.values().is::<AnyCanonical>() {
                 array.values().clone()
             } else {
@@ -295,19 +298,15 @@ impl VTable for Dict {
             };
             let values = values.as_::<AnyCanonical>();
             let codes = codes.as_view();
-            if let CanonicalView::VarBinView(values) = values
-                && let Some(result) = match_each_varbin_builder!(builder, |builder| {
-                    let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-                    append_dict_to_varbin(codes, values, validity, builder)
-                })
-            {
-                return result;
-            }
-            if let CanonicalView::VarBinView(values) = values
-                && let Some(builder) = builder.as_any_mut().downcast_mut::<VarBinViewBuilder>()
-            {
-                let validity = array.validity()?.execute_mask(array.len(), ctx)?;
-                return append_dict_to_varbinview(codes, values, validity, builder);
+            if let CanonicalView::VarBinView(values) = values {
+                if let Some(result) = match_each_varbin_builder!(builder, |builder| {
+                    append_dict_to_varbin(codes, values, builder, ctx)
+                }) {
+                    return result;
+                }
+                if let Some(builder) = builder.as_any_mut().downcast_mut::<VarBinViewBuilder>() {
+                    return append_dict_to_varbinview(codes, values, builder, ctx);
+                }
             }
             let canonical =
                 take_canonical(values, codes, array.has_all_values_referenced(), ctx)?.into_array();
@@ -343,20 +342,74 @@ fn sparse_take_ratio(dtype: &DType) -> usize {
     }
 }
 
-/// Gathers the dictionary values straight into `builder` as views.
+/// Checks that each non-null code fits in `usize` and indexes a value. Null codes may
+/// contain arbitrary bits.
+fn validate_view_codes<C: IntegerPType>(
+    codes: &[C],
+    validity: &Mask,
+    values_len: usize,
+) -> VortexResult<()> {
+    vortex_ensure_eq!(validity.len(), codes.len());
+
+    let in_bounds = |code: C| code.to_usize().is_some_and(|idx| idx < values_len);
+    let valid = match validity.bit_buffer() {
+        AllOr::All => {
+            let Some(&first) = codes.first() else {
+                return Ok(());
+            };
+
+            // Computing the minimum and maximum lets LLVM vectorize the bounds check.
+            let (min, max) = codes
+                .iter()
+                .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            min >= C::zero() && in_bounds(max)
+        }
+        AllOr::None => true,
+        AllOr::Some(bits) => bits.set_indices().all(|row| in_bounds(codes[row])),
+    };
+    vortex_ensure!(
+        valid,
+        "dictionary code out of bounds for {values_len} values"
+    );
+
+    Ok(())
+}
+
+/// Computes row validity from the decoded codes and values.
 ///
-/// The canonical route first takes the values to full logical length — allocating an intermediate
-/// views buffer proportional to the row count — and then `append_varbinview_array` walks all
-/// those views a second time to rebase their buffer indices onto the builder's. Gathering through
-/// the codes directly instead adopts the dictionary's buffers once (deduplicated across chunks
-/// sharing the dictionary, when the builder deduplicates) and writes each row's rebased view in a
-/// single pass, with no byte copy at all.
+/// Checking non-null codes first protects the bitmap lookup in [`Validity::take`] and
+/// lets both builders reject invalid codes before appending, even when all values are null.
+fn view_gather_validity(
+    codes: ArrayView<'_, Primitive>,
+    values: ArrayView<'_, VarBinView>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Mask> {
+    let code_validity = codes.validity()?.execute_mask(codes.len(), ctx)?;
+    match_each_integer_ptype!(codes.ptype(), |C| {
+        validate_view_codes(codes.as_slice::<C>(), &code_validity, values.len())
+    })?;
+
+    let value_validity = values.validity()?;
+    if value_validity.definitely_no_nulls() {
+        return Ok(code_validity);
+    }
+
+    let validity = value_validity
+        .take(codes.array())?
+        .execute_mask(codes.len(), ctx)?;
+    vortex_ensure_eq!(validity.len(), codes.len());
+
+    Ok(validity)
+}
+
 fn append_dict_to_varbinview(
     codes: ArrayView<'_, Primitive>,
     values: ArrayView<'_, VarBinView>,
-    validity: Mask,
     builder: &mut VarBinViewBuilder,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
+    let validity = view_gather_validity(codes, values, ctx)?;
+
     let views = values.views();
     let buffers = values
         .data_buffers()
@@ -373,29 +426,17 @@ fn append_dict_to_varbinview(
     Ok(())
 }
 
-/// Gathers the dictionary values straight into `builder`.
-///
-/// The canonical route first takes the values to full logical length, which allocates and then
-/// re-reads a views buffer proportional to the row count. The dictionary is usually far smaller
-/// than the column, so resolving each code against it in place skips that intermediate entirely
-/// and leaves one `memcpy` per row as the only work.
 fn append_dict_to_varbin<O: OffsetBuilderPType>(
     codes: ArrayView<'_, Primitive>,
     values: ArrayView<'_, VarBinView>,
-    validity: Mask,
     builder: &mut VarBinBuilder<O>,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<()>
 where
     usize: AsPrimitive<O>,
 {
-    let len = codes.as_ref().len();
-    vortex_ensure_eq!(
-        validity.len(),
-        len,
-        "Dictionary gather validity length mismatch"
-    );
+    let validity = view_gather_validity(codes, values, ctx)?;
 
-    // Resolve the dictionary's storage once so that looking up a code is an O(1) read.
     let views = values.views();
     let buffers = values
         .data_buffers()
@@ -408,8 +449,8 @@ where
     })
 }
 
-// Keep each code-width specialization out of the 8-way dispatch function so LLVM does not blow
-// past its inline budget and leave `BitBuffer::for_each_set_index`'s per-row closure out-of-line.
+// Inlining all eight code widths into the dispatcher can exhaust LLVM's inlining budget
+// and leave a call per valid row in BitBuffer::for_each_set_index.
 #[inline(never)]
 fn append_dict_to_varbin_typed<C: IntegerPType, O: OffsetBuilderPType>(
     codes: &[C],
@@ -421,11 +462,9 @@ fn append_dict_to_varbin_typed<C: IntegerPType, O: OffsetBuilderPType>(
 where
     usize: AsPrimitive<O>,
 {
-    let len = codes.len();
+    let len = validity.len();
     let view = |row: usize| &views[AsPrimitive::<usize>::as_(codes[row])];
 
-    // Both passes below resolve a row through its code, so the byte total comes from the same
-    // walk over the valid rows that the copy will make.
     let num_bytes = match validity.bit_buffer() {
         AllOr::All => (0..len).map(|row| view(row).len() as usize).sum(),
         AllOr::None => {
@@ -440,9 +479,8 @@ where
     };
 
     builder.append_valid_slices(num_bytes, validity, |row| {
-        // SAFETY: the byte-count pass checked every selected code against `views`, and
-        // append_valid_slices visits exactly those same rows. The slices and validity are
-        // immutable, and the length check above bounds every visited row within `codes`.
+        // SAFETY: The byte-count pass indexed both `codes` and `views` for every valid row.
+        // `append_valid_slices` visits the same rows with the same immutable slices and mask.
         let value =
             unsafe { views.get_unchecked(AsPrimitive::<usize>::as_(*codes.get_unchecked(row))) };
         value.bytes(buffers)
@@ -453,6 +491,8 @@ where
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
+    use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -473,53 +513,27 @@ mod tests {
     const LONG: &str = "a string that is far too long to be inlined in a view";
 
     #[test]
-    fn dictionary_gather_rejects_mismatched_validity() -> VortexResult<()> {
-        let ctx = SESSION.create_execution_ctx();
-        let codes = PrimitiveArray::from_iter([0u8, 1]);
-        let values = VarBinViewArray::from_iter([Some("one"), Some("two")], DType::Utf8(Nullable));
-        let mut builder = VarBinBuilder::<i32>::new_in(DType::Utf8(Nullable), ctx.allocator());
-        let result = append_dict_to_varbin(
-            codes.as_view(),
-            values.as_view(),
-            Mask::new_true(3),
-            &mut builder,
-        );
-        assert!(result.is_err());
-        assert_eq!(builder.len(), 0);
-        Ok(())
+    fn dictionary_gather_rejects_mismatched_validity() {
+        assert!(validate_view_codes(&[0u8, 1], &Mask::new_true(3), 2).is_err());
     }
 
     #[test]
     fn dictionary_gather_does_not_read_null_row_codes() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let codes = PrimitiveArray::from_iter([0u8, 255, 1]);
+        let codes = PrimitiveArray::new(
+            buffer![0u8, 255, 1],
+            Validity::from_iter([true, false, true]),
+        );
         let values = VarBinViewArray::from_iter([Some("one"), Some("two")], DType::Utf8(Nullable));
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
         let mut builder = VarBinBuilder::<i32>::new_in(DType::Utf8(Nullable), ctx.allocator());
-        append_dict_to_varbin(
-            codes.as_view(),
-            values.as_view(),
-            Mask::from_iter([true, false, true]),
-            &mut builder,
-        )?;
+
+        dict.append_to_builder(&mut builder, &mut ctx)?;
+
         let expected =
             VarBinViewArray::from_iter([Some("one"), None, Some("two")], DType::Utf8(Nullable));
         assert_arrays_eq!(builder.finish_into_varbin(), expected, &mut ctx);
         Ok(())
-    }
-
-    #[test]
-    #[should_panic(expected = "index out of bounds")]
-    fn dictionary_gather_checks_selected_codes_before_copy() {
-        let ctx = SESSION.create_execution_ctx();
-        let codes = PrimitiveArray::from_iter([0u8, 255]);
-        let values = VarBinViewArray::from_iter([Some("one")], DType::Utf8(Nullable));
-        let mut builder = VarBinBuilder::<i32>::new_in(DType::Utf8(Nullable), ctx.allocator());
-        drop(append_dict_to_varbin(
-            codes.as_view(),
-            values.as_view(),
-            Mask::new_true(2),
-            &mut builder,
-        ));
     }
 
     #[test]
@@ -576,9 +590,12 @@ mod tests {
     #[test]
     fn append_to_view_builder_gathers_through_the_dictionary() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
+        let codes = PrimitiveArray::new(
+            buffer![0u32, 2, 9, 1, 0],
+            Validity::from_iter([true, true, false, true, true]),
+        );
         let dict = DictArray::try_new(
-            PrimitiveArray::from_option_iter([Some(0u32), Some(2), None, Some(1), Some(0)])
-                .into_array(),
+            codes.into_array(),
             VarBinViewArray::from_iter([Some(LONG), None, Some("short")], DType::Utf8(Nullable))
                 .into_array(),
         )?;
@@ -603,6 +620,45 @@ mod tests {
             DType::Utf8(Nullable),
         );
         assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unsigned(buffer![0u8, 9].into_array(), vec![Some("one")])]
+    #[case::wide(buffer![0u64, 1u64 << 32].into_array(), vec![Some("one")])]
+    #[case::negative(buffer![0i32, -1].into_array(), vec![Some("one")])]
+    #[case::nullable_codes(
+        PrimitiveArray::from_option_iter([None, Some(9u8)]).into_array(),
+        vec![Some("one")]
+    )]
+    #[case::nullable_values(buffer![0u8, 9].into_array(), vec![Some("a"), None, Some("b"), None])]
+    #[case::all_null_values(buffer![0u8, 9].into_array(), vec![None])]
+    fn dictionary_gather_rejects_invalid_codes_before_appending(
+        #[case] codes: ArrayRef,
+        #[case] values: Vec<Option<&str>>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = VarBinViewArray::from_iter(values, DType::Utf8(Nullable));
+        let taken = values.into_array().take(codes)?;
+        let mut varbin = VarBinBuilder::<i32>::new_in(DType::Utf8(Nullable), ctx.allocator());
+        let mut view =
+            VarBinViewBuilder::with_capacity_in(DType::Utf8(Nullable), 3, ctx.allocator().clone());
+        let builders: [&mut dyn ArrayBuilder; 2] = [&mut varbin, &mut view];
+
+        for builder in builders {
+            builder.append_scalar(&Scalar::utf8(LONG, Nullable))?;
+            let err = taken
+                .append_to_builder(builder, &mut ctx)
+                .expect_err("the second code is outside the dictionary");
+            assert!(
+                err.to_string().contains("dictionary code out of bounds"),
+                "{err}"
+            );
+
+            let expected = VarBinViewArray::from_iter_nullable_str([Some(LONG)]);
+            assert_arrays_eq!(builder.finish(), expected, &mut ctx);
+        }
+
         Ok(())
     }
 
