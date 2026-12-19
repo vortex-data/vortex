@@ -231,6 +231,22 @@ impl ScalarFnVTable for VariantGet {
     /// core storage unread.
     fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let input = node.child(0);
+        // A nullable parent masks the whole Variant. Push an infallible extraction below
+        // the mask so the next reduction can use the shredded field and its zone maps.
+        // For a complete pack with a non-nullable core and a nullable i32 field "a":
+        //
+        //   get_i32(mask(pack(core, fields), valid), "a")
+        //   → mask(get_i32(pack(core, fields), "a"), valid)
+        //   → mask(fields.a, valid)
+        //
+        // If "a" is absent from the schema, the inner get reads core instead. A fallible
+        // extraction must stay above the mask to avoid errors on hidden rows.
+        if input.scalar_fn().is_some_and(|f| f.is::<Mask>()) && self.is_infallible(options) {
+            let value = node.new_node(VariantGet.bind(options.clone()), &[input.child(0)])?;
+            return node
+                .new_node(Mask.bind(EmptyOptions), &[value, input.child(1)])
+                .map(Some);
+        }
         let Some(pack) = input
             .scalar_fn()
             .and_then(|scalar_fn| scalar_fn.as_opt::<VariantPack>())
