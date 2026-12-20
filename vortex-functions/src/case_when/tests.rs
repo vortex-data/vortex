@@ -43,6 +43,8 @@ use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+use vortex_array::test_harness::ExpectedOutcome;
+use vortex_array::test_harness::assert_execution_paths;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
@@ -837,6 +839,53 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
     assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
     Ok(())
+}
+
+/// The validity of a CASE is the validity of the branch that each row selects, so a null check
+/// reads that branch's validity without evaluating its values, in batch and in row reads alike.
+#[rstest]
+#[case::with_else(true, [true, true, false, false])]
+#[case::without_else(false, [true, false, false, false])]
+fn is_not_null_reads_selected_branch_validity_without_its_values(
+    #[case] has_else: bool,
+    #[case] expected: [bool; 4],
+) {
+    // The null condition falls through to the ELSE branch, whose row there is null.
+    let condition = BoolArray::from_iter([Some(true), Some(false), Some(false), None]).into_array();
+    let numerator =
+        PrimitiveArray::from_option_iter([Some(1i32), Some(2), None, None]).into_array();
+
+    assert_execution_paths(
+        &[condition, numerator],
+        |inputs| {
+            let len = inputs[0].len();
+            // Every valid row of this branch divides by zero.
+            let division = inputs[1].numeric(
+                ConstantArray::new(0i32, len).into_array(),
+                NumericOperator::Div,
+            )?;
+            let children = if has_else {
+                vec![
+                    inputs[0].clone(),
+                    ConstantArray::new(7i32, len).into_array(),
+                    division,
+                ]
+            } else {
+                vec![inputs[0].clone(), division]
+            };
+            ScalarFnArray::try_new(
+                CaseWhen.bind(CaseWhenOptions {
+                    num_when_then_pairs: 1,
+                    has_else,
+                }),
+                children,
+            )?
+            .into_array()
+            .is_not_null()
+        },
+        ExpectedOutcome::Array(BoolArray::from_iter(expected).into_array()),
+        &mut SESSION.create_execution_ctx(),
+    );
 }
 
 #[rstest]

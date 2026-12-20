@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -261,6 +263,23 @@ impl ScalarFnVTable for Zip {
         }
 
         Ok(None)
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch it selects is valid, so select the branches' validities
+        // with the same mask instead of evaluating the branches' values.
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[
+                is_not_null_node(&node.child(0))?,
+                is_not_null_node(&node.child(1))?,
+                node.child(2),
+            ],
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -478,6 +497,8 @@ mod tests {
     use vortex_array::dtype::UnionVariants;
     use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
+    use vortex_array::test_harness::ExpectedOutcome;
+    use vortex_array::test_harness::assert_execution_paths;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -515,6 +536,33 @@ mod tests {
     fn test_display() {
         let expr = zip_expr(lit(true), root(), lit(0i32));
         assert_eq!(expr.to_string(), "zip($, 0i32, true)");
+    }
+
+    /// The validity of a zip is the validity of the branch that each row selects, so a null check
+    /// reads that branch's validity without evaluating its values, in batch and in row reads alike.
+    #[test]
+    fn is_not_null_reads_selected_branch_validity_without_its_values() {
+        let mask = BoolArray::from_iter([Some(true), Some(false), Some(false), None]).into_array();
+        let numerator =
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), None, None]).into_array();
+
+        assert_execution_paths(
+            &[mask, numerator],
+            |inputs| {
+                let len = inputs[0].len();
+                // Every valid row of this branch divides by zero.
+                let division = inputs[1].numeric(
+                    ConstantArray::new(0i32, len).into_array(),
+                    NumericOperator::Div,
+                )?;
+                inputs[0]
+                    .zip(ConstantArray::new(7i32, len).into_array(), division)?
+                    .is_not_null()
+            },
+            // A null mask selects the null `if_false` row.
+            ExpectedOutcome::Array(BoolArray::from_iter([true, true, false, false]).into_array()),
+            &mut SESSION.create_execution_ctx(),
+        );
     }
 
     #[test]
