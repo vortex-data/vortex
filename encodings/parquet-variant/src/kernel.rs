@@ -14,6 +14,8 @@ use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Schema;
+use arrow_schema::extension::ExtensionType;
+use arrow_schema::extension::Uuid as ArrowUuid;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -293,11 +295,21 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(None);
         }
 
+        // Arrow cannot build a fieldless struct. It also builds each field by its data type
+        // alone, ignoring `ARROW:extension:name`, so importing an extension field would
+        // reinterpret Arrow's storage values as that extension, which a cast never does: a
+        // Variant string is not JSON text. UUID is the exception, as Arrow builds its storage
+        // from Variant UUIDs only.
         if let Some(field) = &as_type
             && Schema::new(vec![Arc::clone(field)])
                 .flattened_fields()
                 .iter()
-                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
+                .any(|field| {
+                    matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty())
+                        || field
+                            .extension_type_name()
+                            .is_some_and(|name| name != ArrowUuid::NAME)
+                })
         {
             return Ok(None);
         }
@@ -619,6 +631,7 @@ mod tests {
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
+    use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -667,6 +680,7 @@ mod tests {
     use vortex_functions::expr::variant_pack;
     use vortex_functions::variant_get::VariantPath;
     use vortex_functions::variant_get::VariantPathElement;
+    use vortex_json::Json;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
@@ -1133,6 +1147,42 @@ mod tests {
         let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
 
         let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// A Variant value does not cast to JSON, not even a string, so a JSON target reads as null,
+    /// alone or as a struct field.
+    #[rstest]
+    #[case::json_target(false)]
+    #[case::struct_of_json_target(true)]
+    fn test_variant_get_unshredded_as_json(#[case] in_struct: bool) -> VortexResult<()> {
+        let json = VortexDType::Extension(
+            ExtDType::<Json>::try_new(EmptyMetadata, Nullability::Nullable)?.erased(),
+        );
+        let arr = make_unshredded_json_array(vec![
+            Some(r#"{"a": ""}"#),
+            Some(r#"{"a": "ab"}"#),
+            Some(r#""""#),
+            None,
+        ])?;
+        let dtype = if in_struct {
+            VortexDType::struct_([("a", json.clone())], Nullability::Nullable)
+        } else {
+            json.clone()
+        };
+
+        let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
+
+        let expected = if in_struct {
+            VortexStructArray::try_from_iter_with_validity(
+                [("a", ConstantArray::new(Scalar::null(json), 4).into_array())],
+                Validity::from_iter([true, true, false, false]),
+            )?
+            .into_array()
+        } else {
+            ConstantArray::new(Scalar::null(dtype), 4).into_array()
+        };
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
