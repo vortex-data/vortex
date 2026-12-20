@@ -315,23 +315,13 @@ impl ScalarFnVTable for CaseWhen {
         }
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
-        // The CASE takes the union of its branches' nullabilities, so a simplified branch can be
-        // less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
-        let node_dtype = node.node_dtype()?;
-        let keep_dtype = |rewritten: T| -> VortexResult<T> {
-            if rewritten.node_dtype()? == node_dtype {
-                return Ok(rewritten);
-            }
-            node.new_node(Cast.bind(node_dtype.clone()), &[rewritten])
-        };
-
+    fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         // Fold constant WHEN conditions: drop false/null branches and truncate at the first
-        // unconditionally true branch.
+        // unconditionally true branch. The array optimizer applies this rule too, so executing a
+        // CASE whose conditions are all null sees the same null constant as the optimized
+        // expression, and a strict parent such as `+` does not execute its other operand.
+        let node_dtype = node.node_dtype()?;
+        let keep_dtype = |rewritten: T| keep_case_dtype(node, &node_dtype, rewritten);
         let num_pairs = options.num_when_then_pairs as usize;
         let mut kept_children = Vec::with_capacity(options.num_children());
         let mut changed = false;
@@ -339,9 +329,10 @@ impl ScalarFnVTable for CaseWhen {
         for i in 0..num_pairs {
             let when = node.child(i * 2);
             let then = node.child(i * 2 + 1);
-            if let Some(cond) = when.as_constant() {
+            // A non-boolean WHEN is left for `execute` to reject.
+            if let Some(cond) = when.as_constant().and_then(|cond| cond.as_bool_opt()) {
                 changed = true;
-                if cond.as_bool().value() == Some(true) {
+                if cond.value() == Some(true) {
                     fallback = Some(then);
                     break;
                 }
@@ -373,6 +364,16 @@ impl ScalarFnVTable for CaseWhen {
             )?;
             return keep_dtype(rewritten).map(Some);
         }
+        Ok(None)
+    }
+
+    fn simplify<T: ReduceNode>(
+        &self,
+        options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<Option<T>> {
+        let node_dtype = node.node_dtype()?;
+        let keep_dtype = |rewritten: T| keep_case_dtype(node, &node_dtype, rewritten);
 
         // Rewrite the COALESCE-shaped CASE WHEN into `fill_null`, which references `x`
         // once and lowers to a single fill kernel instead of a `zip`/merge that resolves
@@ -438,6 +439,17 @@ impl ScalarFnVTable for CaseWhen {
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
+}
+
+/// Cast a rewrite of a CASE back to the CASE's dtype.
+///
+/// The CASE takes the union of its branches' nullabilities, so a rewritten branch can be less
+/// nullable than the CASE.
+fn keep_case_dtype<T: ReduceNode>(node: &T, node_dtype: &DType, rewritten: T) -> VortexResult<T> {
+    if &rewritten.node_dtype()? == node_dtype {
+        return Ok(rewritten);
+    }
+    node.new_node(Cast.bind(node_dtype.clone()), &[rewritten])
 }
 
 /// Assemble coarse runs directly; compact fragmented branches before restoring row positions.
