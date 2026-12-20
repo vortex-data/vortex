@@ -108,7 +108,7 @@ impl CompareKernel for Binned {
             let Some(bits) = ids.data().evaluate_predicate(ids.len(), pred)? else {
                 return Ok(None);
             };
-            return finish(bits.slice(rows));
+            return finish(bits.slice(rows).detach_if_oversized());
         }
 
         let (mut out, hits) = if equal {

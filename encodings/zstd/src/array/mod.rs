@@ -898,7 +898,10 @@ impl DecompressedSlice {
         start_buf_index: u32,
     ) -> VortexResult<(Vec<ByteBuffer>, Buffer<BinaryView>)> {
         let n_values = self.value_range()?.len();
-        let value_bytes = detach_if_oversized(self.bytes.slice(self.value_byte_range()?));
+        let value_bytes = self
+            .bytes
+            .slice(self.value_byte_range()?)
+            .detach_if_oversized();
         let (buffers, views) =
             try_reconstruct_views(&value_bytes, start_buf_index, MAX_BUFFER_LEN)?;
         vortex_ensure_eq!(
@@ -936,22 +939,6 @@ impl DecompressedSlice {
             )
         })?;
         Ok((bytes, num_bytes))
-    }
-}
-
-// Detach slices whose excess backing exceeds 25% of len() (or alignment over-allocation).
-const MAX_BACKING_SLACK_DIVISOR: usize = 4;
-
-fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
-    let alignment_slack = buffer
-        .alignment()
-        .as_usize()
-        .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
-    let slack = buffer.backing_capacity().saturating_sub(buffer.len());
-    if slack > alignment_slack.max(buffer.len() / MAX_BACKING_SLACK_DIVISOR) {
-        buffer.detach()
-    } else {
-        buffer
     }
 }
 
@@ -1695,8 +1682,10 @@ impl ZstdData {
         let slice = self.decompress_slice(dtype, unsliced_validity, ctx)?;
         match dtype {
             DType::Primitive(..) => {
-                let slice_values_buffer =
-                    detach_if_oversized(slice.bytes.slice(slice.primitive_byte_range()?));
+                let slice_values_buffer = slice
+                    .bytes
+                    .slice(slice.primitive_byte_range()?)
+                    .detach_if_oversized();
                 let primitive = PrimitiveArray::from_values_byte_buffer(
                     slice_values_buffer,
                     dtype.as_ptype(),

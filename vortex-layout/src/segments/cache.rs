@@ -16,8 +16,6 @@ use moka::policy::EvictionPolicy;
 #[cfg(feature = "moka")]
 use rustc_hash::FxBuildHasher;
 use vortex_array::buffer::BufferHandle;
-#[cfg(feature = "moka")]
-use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 #[cfg(any(test, feature = "moka"))]
 use vortex_error::VortexExpect;
@@ -209,27 +207,9 @@ impl SegmentCache for FileSegmentCache {
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         self.cache
             .0
-            .insert((self.source_id.clone(), id), detach_if_oversized(buffer))
+            .insert((self.source_id.clone(), id), buffer.detach_if_oversized())
             .await;
         Ok(())
-    }
-}
-
-// Detach slices whose excess backing exceeds 25% of len() (or alignment over-allocation).
-#[cfg(feature = "moka")]
-const MAX_BACKING_SLACK_DIVISOR: usize = 4;
-
-#[cfg(feature = "moka")]
-fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
-    let alignment_slack = buffer
-        .alignment()
-        .as_usize()
-        .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
-    let slack = buffer.backing_capacity().saturating_sub(buffer.len());
-    if slack > alignment_slack.max(buffer.len() / MAX_BACKING_SLACK_DIVISOR) {
-        buffer.detach()
-    } else {
-        buffer
     }
 }
 
@@ -346,6 +326,8 @@ mod tests {
     use futures::channel::oneshot;
     use parking_lot::Mutex;
     use rstest::rstest;
+    #[cfg(feature = "moka")]
+    use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
 
     use super::*;

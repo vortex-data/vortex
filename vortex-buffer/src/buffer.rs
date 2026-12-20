@@ -27,6 +27,9 @@ use crate::ByteBuffer;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
+// Detach slices whose excess backing exceeds 25% of the visible byte length (or alignment slack).
+const MAX_BACKING_SLACK_DIVISOR: usize = 4;
+
 /// An immutable buffer of items of `T`.
 ///
 /// Zero-sized element types are rejected at compile time when constructing a buffer.
@@ -409,6 +412,31 @@ impl<T> Buffer<T> {
         );
         out.extend_from_slice(self.as_slice());
         out.freeze()
+    }
+
+    /// Detaches this buffer into a fresh tightly sized allocation if its backing retains more
+    /// slack than alignment padding or 25% of the visible slice size.
+    ///
+    /// Returns an empty unbacked buffer when `self.is_empty()`, and returns `self` unchanged
+    /// when its backing is already tight.
+    pub fn detach_if_oversized(self) -> Self
+    where
+        T: Copy,
+    {
+        if self.is_empty() {
+            return Self::empty_aligned(self.alignment);
+        }
+        let slice_bytes = size_of_val(self.as_slice());
+        let alignment_slack = self
+            .alignment()
+            .as_usize()
+            .max(Alignment::DEFAULT_ALIGNMENT.as_usize());
+        let slack = self.backing_capacity().saturating_sub(slice_bytes);
+        if slack > alignment_slack.max(slice_bytes / MAX_BACKING_SLACK_DIVISOR) {
+            self.detach()
+        } else {
+            self
+        }
     }
 
     pub(crate) fn allocator(&self) -> &BufferAllocatorRef {
@@ -1079,6 +1107,7 @@ mod test {
     use bytes::Bytes;
     use rstest::rstest;
 
+    use super::MAX_BACKING_SLACK_DIVISOR;
     use crate::Alignment;
     use crate::Buffer;
     use crate::BufferBacking;
@@ -1941,5 +1970,112 @@ mod test {
         let empty_detached = big.slice(0..0).detach();
         assert!(empty_detached.is_empty());
         assert_eq!(empty_detached.backing_capacity(), 0);
+    }
+
+    #[test]
+    fn test_detach_if_oversized_byte_buffer() {
+        let big = ByteBuffer::copy_from_aligned(vec![42u8; 4096], Alignment::new(64));
+        let small = big.slice(64..96);
+        let small_ptr = small.as_ptr();
+        let detached = small.detach_if_oversized();
+        assert_ne!(detached.as_ptr(), small_ptr);
+        assert_eq!(detached.as_slice(), &vec![42u8; 32][..]);
+        assert_eq!(detached.alignment(), Alignment::new(64));
+        assert!(detached.backing_capacity() <= 32 + Alignment::DEFAULT_ALIGNMENT.as_usize());
+
+        let tight = big.slice(0..3500);
+        let tight_ptr = tight.as_ptr();
+        let kept = tight.detach_if_oversized();
+        assert_eq!(kept.as_ptr(), tight_ptr);
+        assert_eq!(kept.len(), 3500);
+    }
+
+    #[test]
+    fn test_detach_if_oversized_typed_buffer() {
+        let big = Buffer::<i64>::from_iter(0..1024_i64);
+        let small = big.slice(100..104);
+        let small_ptr = small.as_ptr();
+        let detached = small.detach_if_oversized();
+        assert_ne!(detached.as_ptr(), small_ptr);
+        assert_eq!(detached.as_slice(), &[100, 101, 102, 103]);
+        assert_eq!(detached.alignment(), Alignment::of::<i64>());
+        assert!(
+            detached.backing_capacity()
+                <= 4 * size_of::<i64>() + Alignment::DEFAULT_ALIGNMENT.as_usize()
+        );
+
+        let tight = big.slice(0..900);
+        let tight_ptr = tight.as_ptr();
+        let kept = tight.detach_if_oversized();
+        assert_eq!(kept.as_ptr(), tight_ptr);
+        assert_eq!(kept.len(), 900);
+    }
+
+    #[test]
+    fn test_detach_if_oversized_empty() {
+        let big = ByteBuffer::copy_from_aligned(vec![7u8; 4096], Alignment::new(64));
+        let empty_slice = big.slice(0..0).detach_if_oversized();
+        assert!(empty_slice.is_empty());
+        assert_eq!(empty_slice.alignment(), Alignment::new(64));
+        assert!(empty_slice.backing.is_none());
+        assert_eq!(empty_slice.backing_capacity(), 0);
+
+        let mut cleared = big.clone();
+        cleared.clear();
+        assert_eq!(Arc::strong_count(big.backing.as_ref().unwrap()), 2);
+        let detached = cleared.detach_if_oversized();
+        assert!(detached.is_empty());
+        assert_eq!(detached.alignment(), Alignment::new(64));
+        assert!(detached.backing.is_none());
+        assert_eq!(Arc::strong_count(big.backing.as_ref().unwrap()), 1);
+    }
+
+    #[test]
+    fn test_detach_if_oversized_alignment_slack_boundary() {
+        // Default alignment padding (256 bytes) is tolerated without detaching.
+        let default_align = Alignment::DEFAULT_ALIGNMENT.as_usize();
+        let base_default = ByteBuffer::copy_from(vec![1u8; default_align * 2]);
+        let cap_default = base_default.backing_capacity();
+        let at_limit = base_default.slice(0..cap_default - default_align);
+        let at_limit_ptr = at_limit.as_ptr();
+        assert_eq!(at_limit.detach_if_oversized().as_ptr(), at_limit_ptr);
+
+        let over_limit = base_default.slice(0..cap_default - default_align - 1);
+        let over_limit_ptr = over_limit.as_ptr();
+        let detached = over_limit.detach_if_oversized();
+        assert_ne!(detached.as_ptr(), over_limit_ptr);
+        assert!(detached.backing_capacity() < cap_default);
+
+        // Larger requested alignment raises the tolerated slack to that alignment.
+        let large_align = Alignment::new(4096);
+        let base_large = ByteBuffer::copy_from_aligned(vec![2u8; 8192], large_align);
+        let cap_large = base_large.backing_capacity();
+        let at_large_limit = base_large.slice(0..cap_large - large_align.as_usize());
+        let at_large_limit_ptr = at_large_limit.as_ptr();
+        assert_eq!(
+            at_large_limit.detach_if_oversized().as_ptr(),
+            at_large_limit_ptr
+        );
+
+        let over_large_limit = base_large.slice(0..cap_large - large_align.as_usize() - 1);
+        let over_large_limit_ptr = over_large_limit.as_ptr();
+        let detached_large = over_large_limit.detach_if_oversized();
+        assert_ne!(detached_large.as_ptr(), over_large_limit_ptr);
+        assert_eq!(detached_large.alignment(), large_align);
+        assert!(detached_large.backing_capacity() < cap_large);
+
+        // Above alignment slack, the 25% divisor governs.
+        let base_pct = ByteBuffer::copy_from(vec![3u8; 4096]);
+        let cap_pct = base_pct.backing_capacity();
+        // Smallest length with `cap_pct - n <= n / 4`.
+        let at_pct_len = (4 * cap_pct).div_ceil(5);
+        assert!(at_pct_len / MAX_BACKING_SLACK_DIVISOR > default_align);
+        let at_pct = base_pct.slice(0..at_pct_len);
+        let at_pct_ptr = at_pct.as_ptr();
+        assert_eq!(at_pct.detach_if_oversized().as_ptr(), at_pct_ptr);
+
+        let over_pct = base_pct.slice(0..at_pct_len - 1);
+        let over_pct_ptr = over_pct.as_ptr();
+        assert_ne!(over_pct.detach_if_oversized().as_ptr(), over_pct_ptr);
     }
 }
