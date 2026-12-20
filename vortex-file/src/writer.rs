@@ -189,8 +189,10 @@ impl VortexWriteOptions {
     ///
     /// By default every segment, including the footer, is encrypted with the footer key, and only
     /// the postscript, which records segment locations and key metadata, is stored in plaintext.
-    /// Readers must be opened with a matching
-    /// [`FileDecryption`](crate::encryption::FileDecryption).
+    /// Opening an encrypted footer requires a matching
+    /// [`FileDecryption`](crate::encryption::FileDecryption). With a
+    /// [plaintext footer](FileEncryption::with_plaintext_footer), a keyless reader can read
+    /// plaintext fields without verifying the footer. A configured reader verifies the signature.
     ///
     /// The file-level statistics of a field are protected like its segments: encrypted with the
     /// field's own key when it has one, with the footer key otherwise, and stored in plaintext for
