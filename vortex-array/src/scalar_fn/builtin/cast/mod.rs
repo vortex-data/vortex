@@ -33,7 +33,9 @@ use crate::arrays::Map;
 use crate::arrays::Null;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::Union;
 use crate::arrays::VarBinView;
+use crate::arrays::Variant;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -231,9 +233,10 @@ impl ScalarFnVTable for Cast {
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
-        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        // Identity and outer-nullability-only casts are supported for every canonical encoding;
+        // the canonical encodings' cast kernels declare the rest.
         match args {
-            [source] => source == target,
+            [source] => source.as_nullable() == target.as_nullable(),
             _ => false,
         }
     }
@@ -340,16 +343,10 @@ fn cast_canonical(
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Struct(a) => struct_cast(a, dtype, ctx),
-        CanonicalView::Union(_) => {
-            vortex_bail!(
-                "TODO(connor)[Union]: implement Union casting with conformance coverage for \
-                 outer nullability changes, including validation of nullable-to-nonnullable casts"
-            )
-        }
+        // Variant-changing union casts remain unsupported.
+        CanonicalView::Union(a) => <Union as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Extension(a) => <Extension as CastReduce>::cast(a, dtype),
-        CanonicalView::Variant(_) => {
-            vortex_bail!("Variant arrays don't support casting")
-        }
+        CanonicalView::Variant(a) => <Variant as CastKernel>::cast(a, dtype, ctx),
     }
 }
 
