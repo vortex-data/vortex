@@ -26,7 +26,6 @@ use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexError;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
@@ -49,8 +48,9 @@ use super::read::RequestId;
 use super::slot::FillHooks;
 use super::slot::SharedRead;
 use super::slot::WeakSharedRead;
-use crate::ReadAtRequest;
-use crate::ReadAtStream;
+use crate::CoalescedReadAtRequest;
+use crate::CoalescedReadAtStream;
+use crate::CoalescedReadResult;
 use crate::VortexReadAt;
 use crate::runtime::Handle;
 use crate::runtime::JoinOutcome;
@@ -119,7 +119,7 @@ fn validate_read_result(
 type IoBatchStream = Fuse<BoxStream<'static, Vec<IoRequest>>>;
 
 enum ReadRangeResultsState {
-    Reading(ReadAtStream),
+    Reading(CoalescedReadAtStream),
     Missing,
 }
 
@@ -130,7 +130,7 @@ struct ReadRangeResults {
 }
 
 impl ReadRangeResults {
-    fn new(results: ReadAtStream, requests: Vec<IoRequest>) -> Self {
+    fn new(results: CoalescedReadAtStream, requests: Vec<IoRequest>) -> Self {
         Self {
             state: ReadRangeResultsState::Reading(results),
             remaining: requests.into_iter().map(Some).collect(),
@@ -139,26 +139,17 @@ impl ReadRangeResults {
 }
 
 impl Stream for ReadRangeResults {
-    type Item = (IoRequest, VortexResult<BufferHandle>);
+    type Item = (IoRequest, VortexResult<CoalescedReadResult>);
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
             match &mut self.state {
                 ReadRangeResultsState::Reading(results) => match results.poll_next_unpin(cx) {
-                    Poll::Ready(Some((request, result))) => {
-                        let Some(position) = self.remaining.iter().position(|req| {
-                            req.as_ref().is_some_and(|req| {
-                                req.offset() == request.offset
-                                    && req.len() == request.length
-                                    && req.alignment() == request.alignment
-                            })
-                        }) else {
-                            tracing::warn!(?request, "reader returned an unknown range");
+                    Poll::Ready(Some((index, result))) => {
+                        let Some(req) = self.remaining.get_mut(index).and_then(Option::take) else {
+                            tracing::warn!(index, "reader returned an unknown or duplicate index");
                             continue;
                         };
-                        let req = self.remaining[position]
-                            .take()
-                            .vortex_expect("matched request is present");
                         return Poll::Ready(Some((req, result)));
                     }
                     Poll::Ready(None) => self.state = ReadRangeResultsState::Missing,
@@ -169,7 +160,7 @@ impl Stream for ReadRangeResults {
                         return Poll::Ready(None);
                     };
                     let error = vortex_err!(
-                        "FileSegmentSource: read_ranges ended before resolving request. {:?}",
+                        "FileSegmentSource: read_coalesced ended before resolving request. {:?}",
                         req
                     );
                     return Poll::Ready(Some((req, Err(error))));
@@ -228,12 +219,9 @@ impl<R: VortexReadAt> ReadDriver<R> {
                 "submitting positional read batch"
             );
 
-            let requests = reqs
-                .iter()
-                .map(|req| ReadAtRequest::new(req.offset(), req.len(), req.alignment()))
-                .collect::<Vec<_>>()
-                .into();
-            let results = self.reader.read_ranges(requests);
+            let requests: Arc<[CoalescedReadAtRequest]> =
+                reqs.iter().map(IoRequest::to_coalesced_request).collect();
+            let results = self.reader.read_coalesced(requests);
             self.reads.push(ReadRangeResults::new(results, reqs));
         }
     }
@@ -268,8 +256,16 @@ impl<R: VortexReadAt> Stream for ReadDriver<R> {
         match this.reads.poll_next_unpin(cx) {
             Poll::Ready(Some((req, result))) => {
                 this.num_active -= 1;
-                let result = validate_read_result(&req, result);
-                req.resolve(result);
+                match result {
+                    Ok(CoalescedReadResult::Single(buffer)) => {
+                        let result = validate_read_result(&req, Ok(buffer));
+                        req.resolve(result);
+                    }
+                    Ok(CoalescedReadResult::Scattered(buffers, _)) => {
+                        req.resolve_scattered(buffers);
+                    }
+                    Err(e) => req.resolve(Err(e)),
+                }
                 Poll::Ready(Some(()))
             }
             Poll::Ready(None) if this.num_active == 0 => Poll::Pending,
@@ -573,27 +569,35 @@ mod tests {
 
     use super::SegmentSource;
     use super::*;
+    use crate::ReadAtRequest;
+    use crate::ReadAtStream;
     use crate::runtime::tokio::TokioRuntime;
+    use crate::segments::read::CoalescedRequest;
 
-    fn io_request(id: RequestId, offset: u64, length: usize) -> IoRequest {
+    fn read_request(id: RequestId, offset: u64) -> ReadRequest {
         let (_receiver, callback) = SharedRead::new(None);
-        IoRequest::new_single(ReadRequest {
+        ReadRequest {
             id,
             offset,
-            length,
+            length: 4,
             alignment: Alignment::none(),
             callback,
-        })
+        }
     }
 
     #[tokio::test]
     async fn read_range_results_matches_results_and_reports_missing_requests() {
-        let requests = vec![io_request(0, 0, 4), io_request(1, 4, 4)];
-        let unknown = ReadAtRequest::new(8, 4, Alignment::none());
-        let returned = ReadAtRequest::new(4, 4, Alignment::none());
+        let requests = vec![
+            IoRequest::new_single(read_request(0, 0)),
+            IoRequest::new_single(read_request(1, 4)),
+        ];
         let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
-        let results =
-            futures::stream::iter([(unknown, Ok(buffer.clone())), (returned, Ok(buffer))]).boxed();
+        let results = futures::stream::iter([
+            (2, Ok(CoalescedReadResult::Single(buffer.clone()))),
+            (1, Ok(CoalescedReadResult::Single(buffer.clone()))),
+            (1, Ok(CoalescedReadResult::Single(buffer))),
+        ])
+        .boxed();
 
         let resolved = ReadRangeResults::new(results, requests)
             .collect::<Vec<_>>()
@@ -604,6 +608,33 @@ mod tests {
         assert!(resolved[0].1.is_ok());
         assert_eq!(resolved[1].0.offset(), 0);
         assert!(resolved[1].1.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_range_results_matches_identical_ranges_by_index() -> VortexResult<()> {
+        let coalesced = |id, offset| {
+            let targets = vec![read_request(id, offset), read_request(id + 1, 12)];
+            CoalescedRequest::try_new(0..16, Alignment::new(8), targets)
+                .map(IoRequest::new_coalesced)
+        };
+        let requests = vec![coalesced(0, 0)?, coalesced(2, 4)?];
+        let buffer = BufferHandle::new_host(ByteBuffer::from(vec![0; 4]));
+        let results = futures::stream::iter([1, 0].map(|index| {
+            let buffers = vec![Ok(buffer.clone()), Ok(buffer.clone())];
+            (index, Ok(CoalescedReadResult::Scattered(buffers, 8)))
+        }));
+        let mut batch = ReadRangeResults::new(results.boxed(), requests);
+
+        let (second, result) = batch.next().await.expect("second request");
+        result?;
+        assert_eq!(second.to_coalesced_request().sub_ranges[0].offset, 4);
+        assert!(matches!(batch.remaining.as_slice(), [Some(_), None]));
+
+        let (first, result) = batch.next().await.expect("first request");
+        result?;
+        assert_eq!(first.to_coalesced_request().sub_ranges[0].offset, 0);
+        assert!(batch.remaining.iter().all(Option::is_none));
+        Ok(())
     }
 
     #[derive(Clone)]

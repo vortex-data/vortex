@@ -9,6 +9,11 @@ on:
 jobs:
   fuzz:
     name: "Arrow Roundtrip Fuzz"
+    if: >-
+      github.event_name != 'workflow_run'
+      || contains(github.event.workflow_run.created_at, 'T03:')
+      || contains(github.event.workflow_run.created_at, 'T04:')
+      || contains(github.event.workflow_run.created_at, 'T05:')
     permissions:
       actions: read
       contents: read

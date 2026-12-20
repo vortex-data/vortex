@@ -73,32 +73,18 @@ use crate::sequence::SequentialStream;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// Constraints for dictionary layout encoding.
-///
-/// Note that [`max_len`](Self::max_len) is limited to `u16` (65,535 entries) by design. Since
-/// layout chunks are typically ~8k elements, having more than 64k unique values in a dictionary
-/// means dictionary encoding provides little compression benefit. If a column has very high
-/// cardinality, the fallback encoding strategy should be used instead.
+/// Limits for each shared dictionary. A value that would exceed either limit starts
+/// a new dictionary. The first entry is always admitted so the writer makes progress.
 #[derive(Clone)]
 pub struct DictLayoutConstraints {
-    /// Maximum size of the dictionary in bytes, measured on the values before compression. Once a
-    /// dictionary reaches it, the remaining rows start a new dictionary.
+    /// Maximum size of the dictionary values before compression, in bytes.
     pub max_bytes: usize,
-    /// Maximum dictionary length. Limited to `u16` because dictionaries with more than 64k unique
-    /// values provide diminishing compression returns given typical chunk sizes (~8k elements).
+    /// Maximum number of entries, including any null entry. Defaults to 65,535.
     ///
-    /// The codes dtype is chosen upfront and is at most [`PType::U16`]. Primitive and decimal
-    /// dictionaries use [`PType::U8`] when `max_len <= 256` or the value domain fits in 256 entries
-    /// including any null entry, where a decimal's value domain is that of the integer type its
-    /// dictionary stores values in. String and binary dictionaries use [`PType::U8`] when
-    /// `max_len <= 256`, as
-    /// [`codes_ptype_for_max_len`](vortex_array::builders::dict::codes_ptype_for_max_len) picks.
-    ///
-    /// [`PType::U16`]: vortex_array::dtype::PType::U16
-    /// [`PType::U8`]: vortex_array::dtype::PType::U8
-    ///
-    /// Vortex encoders must always produce unsigned integer codes; signed codes are only accepted for external compatibility.
-    pub max_len: u16,
+    /// The encoder uses `u8` codes for up to 256 entries, `u16` for up to 65,536,
+    /// and `u32` above that. It chooses the width before encoding the first chunk.
+    /// Primitive and decimal encoders also bound the count by the value domain.
+    pub max_len: u32,
 }
 
 impl From<DictLayoutConstraints> for DictConstraints {
@@ -114,7 +100,7 @@ impl Default for DictLayoutConstraints {
     fn default() -> Self {
         Self {
             max_bytes: 2 * 1024 * 1024,
-            max_len: u16::MAX,
+            max_len: u32::from(u16::MAX),
         }
     }
 }
@@ -380,11 +366,11 @@ struct ActiveRun {
 }
 
 impl ActiveRun {
-    fn new(encoder: Box<dyn DictEncoder>, max_len: usize) -> Self {
+    fn new(encoder: Box<dyn DictEncoder>) -> Self {
         Self {
             encoder,
-            // Encoders always admit the first entry, even when `max_len == 0`.
-            referenced: BitBufferMut::new_unset(max_len.max(1)),
+            // Grow with the observed codes. A u32 entry limit could reserve 512 MiB here.
+            referenced: BitBufferMut::empty(),
         }
     }
 }
@@ -397,7 +383,7 @@ struct DictStreamState {
 impl DictStreamState {
     fn new(encoder: Option<Box<dyn DictEncoder>>, constraints: DictConstraints) -> Self {
         Self {
-            active: encoder.map(|encoder| ActiveRun::new(encoder, constraints.max_len)),
+            active: encoder.map(ActiveRun::new),
             constraints,
         }
     }
@@ -425,10 +411,11 @@ impl DictStreamState {
                 mut referenced,
             } = match self.active.take() {
                 Some(active) => active,
-                None => ActiveRun::new(
-                    dict_encoder_in(&remaining, &self.constraints, exec_ctx.allocator().clone()),
-                    self.constraints.max_len,
-                ),
+                None => ActiveRun::new(dict_encoder_in(
+                    &remaining,
+                    &self.constraints,
+                    exec_ctx.allocator().clone(),
+                )),
             };
 
             match encode_chunk(encoder, &remaining, exec_ctx)? {
@@ -496,7 +483,8 @@ fn mark_referenced(
 /// A value is absent unless a present, defined row references it. The other values only hold
 /// stored rows that are not in the logical column, and must not widen the values' statistics.
 fn values_definedness(mut referenced: BitBufferMut, len: usize) -> Definedness {
-    referenced.truncate(len);
+    // Trailing values may only occur in absent or undefined rows.
+    referenced.append_n(false, len - referenced.len());
     Definedness::try_new(Mask::from_buffer(referenced.freeze()), Mask::new_true(len))
         .vortex_expect("referenced mask matches values length")
 }
@@ -796,7 +784,14 @@ enum EncodingState {
 fn mark_codes<C: Copy + Into<u64>>(referenced: &mut BitBufferMut, codes: &[C], rows: &Mask) {
     let mut mark = |codes: &[C]| {
         for &code in codes {
-            referenced.set(usize::try_from(code.into()).vortex_expect("code fits usize"));
+            let index = usize::try_from(code.into()).vortex_expect("code fits usize");
+            if index < referenced.len() {
+                referenced.set(index);
+            } else {
+                // The probe can seed values out of first-seen order.
+                referenced.append_n(false, index - referenced.len());
+                referenced.append_true();
+            }
         }
     };
 

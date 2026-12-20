@@ -3,9 +3,6 @@
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 set -e
 
-SANITIZER=none
-[[ "$TARGET" != file_corruption* ]] || SANITIZER=address
-
 mkdir -p "$WORK_DIR"
 out="$WORK_DIR/status.md"
 fix_state=done
@@ -90,12 +87,18 @@ elif [ "$CLAUDE_OUTCOME" = failure ] && [ "$HAS_CHANGES" != true ]; then
 elif [ "$CLAUDE_OUTCOME" = success ] && [ "$CRASH_REPRODUCED" = true ] &&
   [ "$HAS_CHANGES" = false ]; then
   state="no fix"
-  detail="The session changed no code. Its comment on this issue explains why"
-  detail+=" a person needs to fix the crash."
+  detail="The session changed no code. Its summary below explains why a person"
+  detail+=" needs to fix the crash."
 else
   state="failed"
   fix_state=retry
   detail="A step of the run failed. The run log has the cause."
+fi
+
+summary="$WORK_DIR/comment.md"
+if [ -n "$CLAUDE_OUTCOME" ] && [ "$CLAUDE_OUTCOME" != skipped ] &&
+  [ ! -s "$summary" ]; then
+  echo "::warning::Claude wrote no summary for issue #$ISSUE_NUMBER."
 fi
 
 {
@@ -103,8 +106,11 @@ fi
   echo
   echo "$detail"
   echo
+  if [ -s "$summary" ]; then
+    head -c 60000 "$summary" | sed 's/<!--//g'
+    echo
+  fi
   echo "[Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT]($RUN_URL) ·" \
-    "started $STARTED_AT ·" \
     "finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
   echo "<!-- fuzzer-fix-state: $fix_state -->"

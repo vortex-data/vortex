@@ -42,6 +42,8 @@ use crate::row_index::RowIndex;
 pub mod convertible;
 mod struct_pruning;
 
+pub(crate) use struct_pruning::ReadColumns;
+
 /// Result of splitting a projection into Vortex expressions and leftover DataFusion projections.
 pub struct ProcessedProjection {
     /// Projection evaluated by the Vortex scan.
@@ -58,6 +60,12 @@ pub struct ProcessedProjection {
 /// DataFusion values, nulls, and evaluation errors; see [`DefaultExpressionConverter`] for
 /// the arithmetic exception. Unsupported expressions remain in DataFusion, including when a
 /// file's schema adapter introduces them.
+///
+/// With the default expression adapter, a file scan may convert exact filters and projections
+/// against a schema that holds only the columns, and the struct children read through `get_field`,
+/// that they read. Dynamic filters are converted against the whole logical file schema. A converter
+/// that depends on columns an expression does not reference must decline the expression, or the
+/// scan must use a custom expression adapter, which keeps the whole schemas.
 ///
 /// # Implementing a custom converter
 ///

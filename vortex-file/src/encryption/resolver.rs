@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
@@ -11,9 +12,44 @@ use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use super::EncryptionKey;
 use super::EncryptionSpec;
 use super::FileDecryption;
+use super::KeyRetriever;
 use super::SegmentCipher;
+
+type KeyResult = Result<EncryptionKey, Arc<VortexError>>;
+
+/// Specs with different AAD can name the same key. Share the lookup within a file while
+/// retaining a distinct cipher for every spec.
+struct FileKeys {
+    source: Arc<dyn KeyRetriever>,
+    lookups: Mutex<HashMap<Arc<[u8]>, Shared<BoxFuture<'static, KeyResult>>>>,
+}
+
+#[async_trait]
+impl KeyRetriever for FileKeys {
+    async fn retrieve_key(&self, metadata: &[u8]) -> VortexResult<EncryptionKey> {
+        let lookup = {
+            let mut lookups = self.lookups.lock();
+            lookups
+                .entry(Arc::from(metadata))
+                .or_insert_with_key(|key| {
+                    let source = Arc::clone(&self.source);
+                    let key = Arc::clone(key);
+                    async move { source.retrieve_key(&key).await.map_err(Arc::new) }
+                        .boxed()
+                        .shared()
+                })
+                .clone()
+        };
+        lookup.await.map_err(VortexError::from)
+    }
+
+    fn static_key(&self) -> Option<&EncryptionKey> {
+        self.source.static_key()
+    }
+}
 
 /// The outcome of resolving a spec's cipher. Errors are shared, so that every segment of a spec
 /// whose key is unavailable reports the same error without retrying the retriever.
@@ -28,6 +64,13 @@ pub(crate) struct CipherResolver {
 
 impl CipherResolver {
     pub(crate) fn new(decryption: Option<FileDecryption>) -> Arc<Self> {
+        let decryption = decryption.map(|mut options| {
+            options.keys = Arc::new(FileKeys {
+                source: options.keys,
+                lookups: Mutex::default(),
+            });
+            options
+        });
         Arc::new(Self {
             decryption,
             resolutions: Mutex::default(),
@@ -76,5 +119,89 @@ impl CipherResolver {
             .get(spec)
             .and_then(Shared::peek)
             .map(|resolution| resolution.clone().map_err(VortexError::from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use vortex_buffer::Alignment;
+    use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexExpect;
+    use vortex_error::vortex_bail;
+
+    use super::*;
+    use crate::encryption::EncryptionAlgorithm;
+    use crate::encryption::KeyConfig;
+    use crate::encryption::SegmentRole;
+
+    #[tokio::test]
+    async fn concurrent_specs_share_key_lookups_and_failures() -> VortexResult<()> {
+        let key = KeyConfig::new(EncryptionKey::from([7; 32]), b"shared".as_slice());
+        let first = key.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
+        let second = key.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
+        for fail in [false, true] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&count);
+            let keys = move |_: &[u8]| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if fail {
+                    vortex_bail!("unavailable key");
+                }
+                Ok(EncryptionKey::from([7; 32]))
+            };
+            let resolver = CipherResolver::new(Some(FileDecryption::new(Arc::new(keys))));
+            assert!(resolver.resolved(first.spec()).is_none());
+            let (a, b, c) = tokio::join!(
+                resolver.cipher(first.spec()),
+                resolver.cipher(first.spec()),
+                resolver.cipher(second.spec()),
+            );
+            if fail {
+                assert!(a.is_err() && b.is_err() && c.is_err());
+                assert!(resolver.cipher(second.spec()).await.is_err());
+            } else {
+                let a = a?.vortex_expect("first cipher");
+                let b = b?.vortex_expect("same cipher");
+                let c = c?.vortex_expect("second cipher");
+                assert!(Arc::ptr_eq(&a, &b));
+                assert_eq!(c.spec(), second.spec());
+                assert!(!Arc::ptr_eq(&a, &c));
+            }
+            assert_eq!(resolver.resolved(first.spec()).map(|r| r.is_err()), Some(fail));
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requires_matching_file_prefix() -> VortexResult<()> {
+        let key = EncryptionKey::from([7; 32]);
+        let config = KeyConfig::new(key.clone(), b"key".as_slice());
+        let writer = config.file_cipher(EncryptionAlgorithm::AesGcm, Some(b"file"))?;
+        let bytes = writer.encrypt(
+            SegmentRole::Data(0),
+            &[ByteBuffer::copy_from(b"data")],
+            Alignment::none(),
+        )?;
+        let options = FileDecryption::new(Arc::new(key));
+        let missing = CipherResolver::new(Some(options.clone()));
+        assert!(missing.cipher(writer.spec()).await.is_err());
+        let wrong = CipherResolver::new(Some(options.clone().with_aad_prefix(b"other".as_slice())));
+        let cipher = wrong.cipher(writer.spec()).await?.vortex_expect("cipher");
+        assert!(
+            cipher
+                .decrypt(SegmentRole::Data(0), bytes.clone(), Alignment::none())
+                .is_err()
+        );
+        let reader = CipherResolver::new(Some(options.with_aad_prefix(b"file".as_slice())));
+        let cipher = reader.cipher(writer.spec()).await?.vortex_expect("cipher");
+        let actual = cipher.decrypt(SegmentRole::Data(0), bytes, Alignment::none())?;
+        assert_eq!(actual.as_slice(), b"data");
+        let unbound = config.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
+        assert!(reader.cipher(unbound.spec()).await.is_err());
+        Ok(())
     }
 }
