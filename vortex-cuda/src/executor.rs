@@ -277,9 +277,8 @@ impl CudaExecutionCtx {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. Later work on this stream and tracked reads
-    /// on other streams are ordered after the upload, even if it is still in flight. The driver
-    /// may wait for the copy as a fallback.
+    /// Nonempty uploads wait for earlier work on this stream and the copy itself, so callers
+    /// can reuse or free `data` on return. Tracked reads on other streams follow the upload.
     pub fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
@@ -357,9 +356,8 @@ impl CudaExecutionCtx {
 ///
 /// ## Borrowed vs. pooled host memory
 ///
-/// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns,
-/// even if the stream is still busy. The driver waits for the transfer if needed to ensure CUDA
-/// no longer reads the source.
+/// [`CudaExecutionCtx::copy_to_device`] waits for the transfer before returning so callers can
+/// immediately reuse borrowed host slices.
 ///
 /// Copies from pooled pinned buffers can overlap with CPU work. The pool keeps the page-locked
 /// allocation alive until the DMA transfer completes.
@@ -482,7 +480,8 @@ impl CudaArrayExt for ArrayRef {
         // fusion with subtree fallbacks, and single-kernel fallback.
         // If none succeed, fall back to CPU execution only when all buffers
         // remain host-resident.
-        let gpu_error = match hybrid_dispatch::try_gpu_dispatch(&array, ctx).await {
+        let gpu_error = match hybrid_dispatch::try_gpu_dispatch_optimized(&self, &array, ctx).await
+        {
             Ok(canonical) => return Ok(canonical),
             Err(e) => {
                 debug!(
@@ -506,7 +505,7 @@ impl CudaArrayExt for ArrayRef {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -530,6 +529,7 @@ mod tests {
     use vortex_cuda_driver::sys::CUevent_flags;
 
     use crate::CanonicalCudaExt;
+    use crate::CudaExecutionCtx;
     use crate::CudaKernelEvents;
     use crate::CudaSession;
     use crate::LaunchStrategy;
@@ -538,6 +538,7 @@ mod tests {
     #[derive(Debug)]
     struct CountLaunches {
         record: bool,
+        expected_len: usize,
         calls: AtomicUsize,
     }
 
@@ -547,11 +548,26 @@ mod tests {
         }
 
         fn on_complete(&self, events: &CudaKernelEvents, len: usize) -> VortexResult<()> {
-            assert_eq!(len, 1);
+            assert_eq!(len, self.expected_len);
             events.duration()?;
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
+    }
+
+    /// Count recorded launches and check that each reports the expected number of rows.
+    pub(crate) fn counting_ctx(
+        record: bool,
+        expected_len: usize,
+    ) -> VortexResult<(CudaExecutionCtx, impl Fn() -> usize)> {
+        let strategy = Arc::new(CountLaunches {
+            record,
+            expected_len,
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = CudaSession::create_execution_ctx(&cuda_session())?;
+        let ctx = ctx.with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        Ok((ctx, move || strategy.calls.load(Ordering::Relaxed)))
     }
 
     #[rstest]
@@ -562,12 +578,7 @@ mod tests {
         #[case] record: bool,
         #[case] expected_callbacks: usize,
     ) -> VortexResult<()> {
-        let strategy = Arc::new(CountLaunches {
-            record,
-            calls: AtomicUsize::new(0),
-        });
-        let mut ctx = CudaSession::create_execution_ctx(&cuda_session())?
-            .with_launch_strategy(Arc::<CountLaunches>::clone(&strategy));
+        let (mut ctx, launches) = counting_ctx(record, 1)?;
         let mut ran_external = false;
         ctx.launch_external(1, || {
             ran_external = true;
@@ -585,7 +596,7 @@ mod tests {
             .clone_dtoh(&output)
             .map_err(|e| vortex_err!("Failed to read kernel output: {e}"))?;
         assert_eq!(values, [42]);
-        assert_eq!(strategy.calls.load(Ordering::Relaxed), expected_callbacks);
+        assert_eq!(launches(), expected_callbacks);
         Ok(())
     }
 

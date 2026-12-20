@@ -3,6 +3,8 @@
 
 //! Aggregate framework and cross-encoding tests.
 
+pub(crate) use definedness::TestU64Ext;
+
 mod accumulator;
 mod chunked_kernel;
 mod combined;

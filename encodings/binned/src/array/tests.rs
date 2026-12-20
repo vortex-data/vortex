@@ -4,19 +4,46 @@
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::slice::SliceReduce;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
 use vortex_pivco::Pivco;
 
 use crate::Binned;
+use crate::BinnedArraySlotsExt;
 use crate::BinnedData;
 use crate::test_session;
+
+#[test]
+fn slice_at_second_block_of_aligned_lane_offsets() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    let input = PrimitiveArray::from_iter(16..40u32);
+    let encoded = Binned::encode_pow2_with_options(
+        input.as_view(),
+        ByteOptions::pha().with_block_size(8),
+        &mut ctx,
+    )?;
+    let mut data = encoded.data().clone();
+    data.raw_lane_offsets = data.raw_lane_offsets.ensure_aligned(Alignment::new(64))?;
+    let aligned = Binned::try_new(
+        input.dtype().clone(),
+        input.len(),
+        data,
+        encoded.bin_ids().clone(),
+        Validity::NonNullable,
+    )?;
+    let sliced = Binned::slice(aligned.as_view(), 9..21)?.vortex_expect("Binned slices directly");
+    vortex_array::assert_arrays_eq!(sliced, input.slice(9..21)?, &mut ctx);
+    Ok(())
+}
 
 #[test]
 fn check_residual_lane_lengths_and_padding() -> VortexResult<()> {

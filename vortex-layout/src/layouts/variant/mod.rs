@@ -436,6 +436,7 @@ pub(crate) fn contains_variant(dtype: &DType) -> bool {
         DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
         DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_variant(element),
         DType::Map(map, _) => contains_variant(&map.entries_dtype()),
+        DType::Union(variants, _) => variants.variants().any(|child| contains_variant(&child)),
         DType::Extension(ext) => contains_variant(ext.storage_dtype()),
         _ => false,
     }
