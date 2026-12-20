@@ -1010,7 +1010,18 @@ async fn plaintext_footer_signature() -> VortexResult<()> {
     // A wrong footer key fails verification.
     let wrong_keys: Arc<dyn KeyRetriever> = Arc::new(EncryptionKey::from([0; 32]));
     let wrong = FileDecryption::new(wrong_keys);
-    expect_err(open(bytes.clone(), Some(wrong)), "verify the signature");
+    expect_err(
+        open(bytes.clone(), Some(wrong.clone())),
+        "verify the signature",
+    );
+    expect_err(
+        SESSION
+            .open_options()
+            .with_decryption(wrong)
+            .open_read(bytes.clone())
+            .await,
+        "verify the signature",
+    );
 
     // A modified schema fails verification.
     let offset = bytes
