@@ -22,6 +22,7 @@ use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::FSST;
@@ -132,6 +133,9 @@ impl ArrayPlugin for FSST {
                 len,
             )?;
 
+            let codes_offsets_len = len
+                .checked_add(1)
+                .ok_or_else(|| vortex_err!("FSST array length {len} overflows offsets length"))?;
             let codes_offsets = children.get(
                 1,
                 &DType::Primitive(
@@ -139,7 +143,7 @@ impl ArrayPlugin for FSST {
                     Nullability::NonNullable,
                 ),
                 // VarBin offsets are len + 1
-                len + 1,
+                codes_offsets_len,
             )?;
 
             let codes_validity = deserialize_validity(children, 2, dtype.nullability(), len)?;

@@ -270,6 +270,10 @@ impl FsstDecodePlan {
             "FSST recorded length {total_size} is impossible for {} code bytes",
             codes.len()
         );
+        vortex_ensure!(
+            total_size.checked_add(FSST_DECODE_SLACK).is_some(),
+            "FSST decoded size overflow: {total_size} + {FSST_DECODE_SLACK}"
+        );
 
         Ok(Self {
             codes,
@@ -346,7 +350,16 @@ fn decode_bytes(
     symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN],
     plan: FsstDecodePlan,
 ) -> VortexResult<(ByteBufferMut, PrimitiveArray)> {
-    let mut uncompressed_bytes = ByteBufferMut::with_capacity(plan.total_size + FSST_DECODE_SLACK);
+    let capacity = plan
+        .total_size
+        .checked_add(FSST_DECODE_SLACK)
+        .ok_or_else(|| {
+            vortex_err!(
+                "FSST decoded size overflow: {} + {FSST_DECODE_SLACK}",
+                plan.total_size
+            )
+        })?;
+    let mut uncompressed_bytes = ByteBufferMut::with_capacity(capacity);
     let len = plan.decode_into(
         decompressor,
         symbol_lengths,
@@ -390,8 +403,11 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use super::FsstDecodePlan;
+    use super::decode_bytes;
     use super::fsst_decode_bytes;
     use crate::FSST;
+    use crate::FSST_SYMBOL_TABLE_LEN;
     use crate::FSSTArrayExt;
     use crate::FSSTArraySlotsExt;
     use crate::fsst_compress;
@@ -984,5 +1000,18 @@ mod tests {
 
         assert_decode_rejects_invalid_utf8(&array, &mut ctx);
         Ok(())
+    }
+
+    #[test]
+    fn test_decode_bytes_rejects_total_size_slack_overflow() {
+        let symbols = [Symbol::ZERO; FSST_SYMBOL_TABLE_LEN];
+        let symbol_lengths = [0u8; FSST_SYMBOL_TABLE_LEN];
+        let decompressor = fsst::Decompressor::new(&symbols, &symbol_lengths);
+        let plan = FsstDecodePlan {
+            codes: ByteBuffer::empty(),
+            lengths: PrimitiveArray::empty::<u32>(Nullability::NonNullable),
+            total_size: usize::MAX,
+        };
+        assert!(decode_bytes(&decompressor, &symbol_lengths, plan).is_err());
     }
 }

@@ -27,6 +27,7 @@ use vortex_array::ExecutionResult;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::varbin::VarBinArraySlotsExt;
@@ -35,6 +36,7 @@ use vortex_array::builders::ArrayBuilder;
 use vortex_array::builders::VarBinBuilder;
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::OffsetBuilderPType;
 use vortex_array::dtype::PType;
@@ -42,7 +44,10 @@ use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_varbin_builder;
 use vortex_array::require_child;
 use vortex_array::require_validity;
+use vortex_array::scalar::ScalarValue;
 use vortex_array::serde::ArrayChildren;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
 use vortex_array::vtable::ValidityVTable;
@@ -738,10 +743,15 @@ impl FSSTData {
 
         Self::validate_symbol_lengths(symbol_lengths)?;
 
-        // codes_offsets.len() - 1 == number of elements
-        let codes_len = codes_offsets.len().saturating_sub(1);
-        if codes_len != len {
-            vortex_bail!("codes must have same len as outer array");
+        // codes_offsets must hold `len + 1` elements (never empty, even when `len == 0`).
+        if len
+            .checked_add(1)
+            .is_none_or(|expected| codes_offsets.len() != expected)
+        {
+            vortex_bail!(
+                "codes_offsets length {} must be len + 1 ({len} + 1)",
+                codes_offsets.len()
+            );
         }
 
         if uncompressed_lengths.len() != len {
@@ -770,27 +780,27 @@ impl FSSTData {
         Ok(())
     }
 
-    /// Check that the last codes offset doesn't exceed the codes bytes length.
-    ///
-    /// Only host-resident offsets and bytes are checked. The last offset is executed, so offsets
-    /// in any encoding are checked.
+    /// Validates that host-resident codes offsets are sorted, non-negative, and do not exceed
+    /// `codes_bytes.len()`.
     fn validate_codes_bounds(
         codes_bytes: &BufferHandle,
         codes_offsets: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if codes_bytes.is_on_host() && codes_offsets.is_host() && !codes_offsets.is_empty() {
-            let last_offset: usize =
-                (&codes_offsets.execute_scalar(codes_offsets.len() - 1, ctx)?).try_into()?;
-            vortex_ensure!(
-                last_offset <= codes_bytes.len(),
-                "Last codes offset {} exceeds codes bytes length {}",
-                last_offset,
-                codes_bytes.len()
-            );
+        if !codes_offsets.is_host() {
+            return Ok(());
         }
 
-        Ok(())
+        // Read the offset values directly rather than trusting cached statistics, which may come
+        // from untrusted serialized input.
+        let primitive_offsets = codes_offsets.clone().execute::<PrimitiveArray>(ctx)?;
+        match_each_integer_ptype!(primitive_offsets.ptype(), |P| {
+            validate_codes_offset_slice(
+                codes_offsets,
+                primitive_offsets.as_slice::<P>(),
+                codes_bytes.len(),
+            )
+        })
     }
 
     fn validate_symbol_lengths(symbol_lengths: &[u8]) -> VortexResult<()> {
@@ -931,6 +941,56 @@ impl FSSTData {
     }
 }
 
+fn validate_codes_offset_slice<P>(
+    offsets: &ArrayRef,
+    offsets_slice: &[P],
+    bytes_len: usize,
+) -> VortexResult<()>
+where
+    P: IntegerPType + TryFrom<usize> + Into<ScalarValue>,
+{
+    vortex_ensure!(
+        !offsets_slice.is_empty(),
+        "codes offsets must have at least one element"
+    );
+
+    if let Some(idx) = offsets_slice
+        .windows(2)
+        .position(|window| window[0] > window[1])
+    {
+        vortex_bail!(
+            "codes offsets must be sorted, but offset {} at index {idx} is greater than \
+             offset {} at index {}",
+            offsets_slice[idx],
+            offsets_slice[idx + 1],
+            idx + 1
+        );
+    }
+
+    // The offsets are sorted, so the first offset is the minimum and the last is the maximum.
+    if let (Some(&min), Some(&max)) = (offsets_slice.first(), offsets_slice.last()) {
+        vortex_ensure!(
+            min >= P::zero(),
+            "codes offsets minimum {min} outside valid range [0, {max}]"
+        );
+
+        // An offset type too narrow for the bytes length cannot exceed it.
+        vortex_ensure!(
+            P::try_from(bytes_len).ok().is_none_or(|len| max <= len),
+            "Max codes offset {max} is beyond the length of the codes bytes buffer {bytes_len}"
+        );
+
+        // The checked values are exact, so keep them as statistics. This replaces any untrusted
+        // statistics on `offsets` and saves later scans.
+        let stats = offsets.statistics();
+        stats.set(Stat::IsSorted, Precision::exact(true));
+        stats.set(Stat::Min, Precision::exact(min));
+        stats.set(Stat::Max, Precision::exact(max));
+    }
+
+    Ok(())
+}
+
 pub trait FSSTArrayExt: TypedArrayRef<FSST> {
     fn uncompressed_lengths_dtype(&self) -> &DType {
         self.uncompressed_lengths().dtype()
@@ -983,11 +1043,16 @@ mod test {
     use fsst::Symbol;
     use prost::Message;
     use rstest::rstest;
+    use vortex_array::Array;
     use vortex_array::ArrayDeserialization;
+    use vortex_array::ArrayParts;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::buffer::BufferHandle;
@@ -996,8 +1061,11 @@ mod test {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
     use vortex_array::test_harness::assert_decode_rejects_non_nullable;
     use vortex_array::test_harness::check_metadata;
+    use vortex_array::validity::Validity;
     use vortex_array::vtable::VTable as _;
     use vortex_buffer::Alignment;
     use vortex_buffer::Buffer;
@@ -1013,6 +1081,7 @@ mod test {
     use crate::array::FSSTArraySlotsExt;
     use crate::array::FSSTData;
     use crate::array::FSSTMetadata;
+    use crate::array::FSSTSlots;
     use crate::array::FSSTSymbolTable;
     use crate::array::padded_symbol_table;
     use crate::fsst_compress;
@@ -1379,5 +1448,155 @@ mod test {
         let fsst =
             fsst_compress(&input, &compressor, &mut SESSION.create_execution_ctx())?.into_array();
         assert_decode_rejects_non_nullable(&fsst, &SESSION)
+    }
+
+    #[rstest]
+    #[case::negative_interior_offset(&[0i32, -1, 2], false)]
+    #[case::unsorted_interior_offset(&[0i32, 3, 2, 4], false)]
+    #[case::oob_interior_offset_with_in_bounds_final(&[0i32, 100, 2], false)]
+    #[case::negative_leading_offset(&[-1i32, 0, 2], false)]
+    #[case::oob_final_offset(&[0i32, 2, 5], false)]
+    #[case::chunked_oob_interior_offset_with_in_bounds_final(&[0i32, 100, 2], true)]
+    fn test_deserialize_3buf_rejects_corrupt_codes_offsets(
+        #[case] raw_offsets: &[i32],
+        #[case] chunked: bool,
+    ) -> VortexResult<()> {
+        let len = raw_offsets.len() - 1;
+        let codes_bytes = BufferHandle::new_host(ByteBuffer::copy_from([0xFFu8, b'a', 0xFF, b'b']));
+        let symbols = BufferHandle::new_host(ByteBuffer::empty());
+        let symbol_lengths = BufferHandle::new_host(ByteBuffer::empty());
+        let buffers = [symbols, symbol_lengths, codes_bytes];
+
+        let codes_offsets = if chunked {
+            ChunkedArray::from_iter([
+                PrimitiveArray::from_iter(raw_offsets[..2].iter().copied()).into_array(),
+                PrimitiveArray::from_iter(raw_offsets[2..].iter().copied()).into_array(),
+            ])
+            .into_array()
+        } else {
+            PrimitiveArray::from_iter(raw_offsets.iter().copied()).into_array()
+        };
+        // Attach forged exact statistics to ensure validation inspects raw offset values.
+        codes_offsets
+            .statistics()
+            .set(Stat::IsSorted, Precision::exact(true));
+        codes_offsets
+            .statistics()
+            .set(Stat::Min, Precision::exact(0i32));
+        codes_offsets
+            .statistics()
+            .set(Stat::Max, Precision::exact(2i32));
+
+        let uncompressed_lengths = PrimitiveArray::from_iter(vec![1u32; len]).into_array();
+        let children = vec![uncompressed_lengths, codes_offsets];
+
+        let result = ArrayPlugin::deserialize(
+            &FSST,
+            ArrayDeserialization::new(
+                ArrayPlugin::id(&FSST),
+                &DType::Binary(Nullability::NonNullable),
+                len,
+                &FSSTMetadata {
+                    uncompressed_lengths_ptype: PType::U32 as i32,
+                    codes_offsets_ptype: PType::I32 as i32,
+                }
+                .encode_to_vec(),
+                &buffers,
+                &children.as_slice(),
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_empty_codes_offsets_with_zero_len() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Binary(Nullability::NonNullable);
+        let empty_offsets = PrimitiveArray::empty::<i32>(Nullability::NonNullable).into_array();
+        let empty_lengths = PrimitiveArray::empty::<u32>(Nullability::NonNullable).into_array();
+
+        // Direct construction via `FSST::try_new` with an unchecked empty-offsets `VarBinArray`.
+        // SAFETY: empty offsets are the invalid input `FSST::try_new` must reject.
+        let bad_codes = unsafe {
+            VarBinArray::new_unchecked(
+                empty_offsets.clone(),
+                ByteBuffer::empty(),
+                dtype.clone(),
+                Validity::NonNullable,
+            )
+        };
+        assert!(
+            FSST::try_new(
+                dtype.clone(),
+                Buffer::empty(),
+                Buffer::empty(),
+                bad_codes,
+                empty_lengths.clone(),
+                &mut ctx,
+            )
+            .is_err()
+        );
+
+        // `Array::try_from_parts` -> `FSSTData::validate` -> `FSSTData::validate_parts`.
+        let slots = FSSTSlots {
+            uncompressed_lengths: empty_lengths.clone(),
+            codes_offsets: empty_offsets.clone(),
+            codes_validity: None,
+        }
+        .into_slots();
+        let data = FSSTData::try_new(
+            Buffer::empty(),
+            Buffer::empty(),
+            BufferHandle::new_host(ByteBuffer::empty()),
+            0,
+        )?;
+        assert!(
+            Array::try_from_parts(ArrayParts::new(FSST, dtype.clone(), 0, data, slots)).is_err()
+        );
+
+        // 3-buffer deserialization with empty `codes_offsets` and `len == 0`.
+        let empty = BufferHandle::new_host(ByteBuffer::empty());
+        let buffers = [empty.clone(), empty.clone(), empty];
+        let children = vec![empty_lengths, empty_offsets];
+        let metadata = FSSTMetadata {
+            uncompressed_lengths_ptype: PType::U32 as i32,
+            codes_offsets_ptype: PType::I32 as i32,
+        }
+        .encode_to_vec();
+        assert!(
+            ArrayPlugin::deserialize(
+                &FSST,
+                ArrayDeserialization::new(
+                    ArrayPlugin::id(&FSST),
+                    &dtype,
+                    0,
+                    &metadata,
+                    &buffers,
+                    &children.as_slice(),
+                ),
+                &SESSION,
+            )
+            .is_err()
+        );
+
+        // 3-buffer deserialization with `len == usize::MAX` must error instead of overflowing.
+        assert!(
+            ArrayPlugin::deserialize(
+                &FSST,
+                ArrayDeserialization::new(
+                    ArrayPlugin::id(&FSST),
+                    &dtype,
+                    usize::MAX,
+                    &metadata,
+                    &buffers,
+                    &children.as_slice(),
+                ),
+                &SESSION,
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }
