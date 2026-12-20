@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -263,6 +265,21 @@ impl ScalarFnVTable for Zip {
         Ok(None)
     }
 
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // Each row is valid when the branch it selects is valid. The zip treats a null mask row
+        // as false, so this does too.
+        let if_true = is_not_null_node(&node.child(0))?;
+        let if_false = is_not_null_node(&node.child(1))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[if_true, if_false, node.child(2)],
+        )?))
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         // A null in an unselected branch does not force a null output.
         false
@@ -457,6 +474,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::RunEnd;
@@ -473,9 +491,11 @@ mod tests {
     use vortex_array::builders::VarBinViewBuilder;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
+    use vortex_array::dtype::i256;
     use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
@@ -569,6 +589,46 @@ mod tests {
             .execute_scalar(2, &mut ctx)
             .expect_err("selected division by zero");
         assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    /// A null check over a zip reads only the selected branch's validity, so row reads agree
+    /// with batch execution even when evaluating that branch's values would fail.
+    #[test]
+    fn null_checks_read_selected_branch_validity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let target = DType::Decimal(DecimalDType::new(4, -33), Nullability::Nullable);
+        // Rescaling from scale 47 to -33 needs 10^80, which does not fit in i256.
+        let failing_cast = DecimalArray::from_iter(
+            [i256::ONE, i256::from_i128(2), i256::from_i128(3)],
+            DecimalDType::new(72, 47),
+        )
+        .into_array()
+        .cast(target)?;
+        let if_false =
+            DecimalArray::from_option_iter([None, Some(5i16), None], DecimalDType::new(4, -33))
+                .into_array();
+
+        for (mask, valid) in [
+            ([true, true, true], [true, true, true]),
+            ([true, false, false], [true, true, false]),
+        ] {
+            let zipped = BoolArray::from_iter(mask)
+                .into_array()
+                .zip(failing_cast.clone(), if_false.clone())?;
+            for (checked, expected) in [
+                (zipped.is_not_null()?, valid),
+                (zipped.is_null()?, valid.map(|valid| !valid)),
+            ] {
+                assert_arrays_eq!(checked, BoolArray::from_iter(expected), &mut ctx);
+                for (index, value) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        checked.execute_scalar(index, &mut ctx)?,
+                        Scalar::from(value)
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

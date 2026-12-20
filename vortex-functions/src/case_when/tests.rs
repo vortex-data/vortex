@@ -31,6 +31,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::i256;
 use vortex_array::expr::BoundExpression;
 use vortex_array::proto::dtype as pb_dtype;
 use vortex_array::proto::expr as pb;
@@ -836,6 +837,53 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     );
     assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
     assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
+    Ok(())
+}
+
+/// A null check over a CASE reads only the selected branch's validity, so row reads agree with
+/// batch execution even when evaluating that branch's values would fail.
+#[test]
+fn null_checks_read_selected_branch_validity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let target = DType::Decimal(DecimalDType::new(4, -33), Nullability::Nullable);
+    // Rescaling from scale 47 to -33 needs 10^80, which does not fit in i256.
+    let failing_cast = DecimalArray::from_iter(
+        [i256::ONE, i256::from_i128(2), i256::from_i128(3)],
+        DecimalDType::new(72, 47),
+    )
+    .into_array()
+    .cast(target)?;
+    let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+    let else_branch =
+        DecimalArray::from_option_iter([None, Some(5i16), None], DecimalDType::new(4, -33))
+            .into_array();
+
+    for (has_else, valid) in [(true, [true, true, false]), (false, [true, false, false])] {
+        let mut children = vec![condition.clone(), failing_cast.clone()];
+        if has_else {
+            children.push(else_branch.clone());
+        }
+        let case = ScalarFnArray::try_new(
+            CaseWhen.bind(CaseWhenOptions {
+                num_when_then_pairs: 1,
+                has_else,
+            }),
+            children,
+        )?
+        .into_array();
+        for (checked, expected) in [
+            (case.is_not_null()?, valid),
+            (IsNull::new(case).into_array(), valid.map(|v| !v)),
+        ] {
+            assert_arrays_eq!(checked, BoolArray::from_iter(expected), &mut ctx);
+            for (index, value) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    checked.execute_scalar(index, &mut ctx)?,
+                    Scalar::from(value)
+                );
+            }
+        }
+    }
     Ok(())
 }
 
