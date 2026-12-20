@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use bigdecimal::RoundingMode;
-use datafusion_sqllogictest::DFColumnType;
 use regex::RegexBuilder;
+use sqllogictest::ColumnType;
 use sqllogictest::DBOutput;
 use sqllogictest::Normalizer;
 use sqllogictest::runner::AsyncDB;
@@ -30,6 +30,48 @@ pub enum DuckDBTestError {
     Other(String),
     #[error("Vortex: {0}")]
     Vortex(#[from] VortexError),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum DuckDBColumnType {
+    Boolean,
+    DateTime,
+    Integer,
+    Float,
+    Text,
+    Timestamp,
+    Another,
+}
+
+impl ColumnType for DuckDBColumnType {
+    fn from_char(value: char) -> Option<Self> {
+        match value {
+            'B' => Some(Self::Boolean),
+            'D' => Some(Self::DateTime),
+            'I' => Some(Self::Integer),
+            'P' => Some(Self::Timestamp),
+            'R' => Some(Self::Float),
+            'T' => Some(Self::Text),
+            _ => Some(Self::Another),
+        }
+    }
+
+    fn to_char(&self) -> char {
+        match self {
+            Self::Boolean => 'B',
+            Self::DateTime => 'D',
+            Self::Integer => 'I',
+            Self::Timestamp => 'P',
+            Self::Float => 'R',
+            Self::Text => 'T',
+            Self::Another => '?',
+        }
+    }
+}
+
+#[expect(clippy::ptr_arg)]
+pub fn value_normalizer(s: &String) -> String {
+    s.trim_end().to_string()
 }
 
 struct Inner {
@@ -63,10 +105,7 @@ impl DuckDB {
         })
     }
 
-    /// Turn the DuckDB logical type into a `DFColumnType`, which
-    /// tells the runner what types they are. We use the one from DataFusion
-    /// as its richer than the default one.
-    fn normalize_column_type(logical_type: &LogicalTypeRef) -> DFColumnType {
+    fn normalize_column_type(logical_type: &LogicalTypeRef) -> DuckDBColumnType {
         let type_id = logical_type.as_type_id();
 
         if type_id == LogicalType::int8().as_type_id()
@@ -80,24 +119,24 @@ impl DuckDB {
             || type_id == LogicalType::uint64().as_type_id()
             || type_id == LogicalType::uint128().as_type_id()
         {
-            DFColumnType::Integer
+            DuckDBColumnType::Integer
         } else if type_id == LogicalType::varchar().as_type_id() {
-            DFColumnType::Text
+            DuckDBColumnType::Text
         } else if type_id == LogicalType::bool().as_type_id() {
-            DFColumnType::Boolean
+            DuckDBColumnType::Boolean
         } else if type_id == LogicalType::float32().as_type_id()
             || type_id == LogicalType::float64().as_type_id()
             || logical_type.is_decimal()
         {
-            DFColumnType::Float
+            DuckDBColumnType::Float
         } else if type_id == LogicalType::timestamp().as_type_id()
             || type_id == LogicalType::timestamp_tz().as_type_id()
         {
-            DFColumnType::Timestamp
+            DuckDBColumnType::Timestamp
         } else if type_id == LogicalType::date().as_type_id() {
-            DFColumnType::DateTime
+            DuckDBColumnType::DateTime
         } else {
-            DFColumnType::Another
+            DuckDBColumnType::Another
         }
     }
 }
@@ -206,7 +245,7 @@ fn value_matches(actual: &str, expected: &str) -> bool {
 #[async_trait]
 impl AsyncDB for DuckDB {
     type Error = DuckDBTestError;
-    type ColumnType = DFColumnType;
+    type ColumnType = DuckDBColumnType;
 
     async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>, Self::Error> {
         let r = self.inner.conn.query(sql)?;
@@ -355,12 +394,12 @@ impl std::fmt::Display for ValueDisplayAdapter {
 
 #[cfg(test)]
 mod tests {
-    use datafusion_sqllogictest::DFColumnType;
     use rstest::rstest;
     use vortex_duckdb::duckdb::LogicalType;
     use vortex_duckdb::duckdb::Value;
 
     use super::DuckDB;
+    use super::DuckDBColumnType;
     use super::ValueDisplayAdapter;
     use super::duckdb_validator;
     use super::try_regex_match;
@@ -390,22 +429,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case(LogicalType::int32(), DFColumnType::Integer)]
-    #[case(LogicalType::int64(), DFColumnType::Integer)]
-    #[case(LogicalType::uint32(), DFColumnType::Integer)]
-    #[case(LogicalType::uint64(), DFColumnType::Integer)]
-    #[case(LogicalType::int128(), DFColumnType::Integer)]
-    #[case(LogicalType::uint128(), DFColumnType::Integer)]
-    #[case(LogicalType::varchar(), DFColumnType::Text)]
-    #[case(LogicalType::bool(), DFColumnType::Boolean)]
-    #[case(LogicalType::float32(), DFColumnType::Float)]
-    #[case(LogicalType::float64(), DFColumnType::Float)]
-    #[case(LogicalType::date(), DFColumnType::DateTime)]
-    #[case(LogicalType::timestamp(), DFColumnType::Timestamp)]
-    #[case(LogicalType::timestamp_tz(), DFColumnType::Timestamp)]
+    #[case(LogicalType::int32(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::int64(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::uint32(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::uint64(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::int128(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::uint128(), DuckDBColumnType::Integer)]
+    #[case(LogicalType::varchar(), DuckDBColumnType::Text)]
+    #[case(LogicalType::bool(), DuckDBColumnType::Boolean)]
+    #[case(LogicalType::float32(), DuckDBColumnType::Float)]
+    #[case(LogicalType::float64(), DuckDBColumnType::Float)]
+    #[case(LogicalType::date(), DuckDBColumnType::DateTime)]
+    #[case(LogicalType::timestamp(), DuckDBColumnType::Timestamp)]
+    #[case(LogicalType::timestamp_tz(), DuckDBColumnType::Timestamp)]
     fn test_normalize_column_type(
         #[case] logical_type: LogicalType,
-        #[case] expected: DFColumnType,
+        #[case] expected: DuckDBColumnType,
     ) {
         assert_eq!(DuckDB::normalize_column_type(&logical_type), expected);
     }

@@ -4,9 +4,8 @@
 use vortex_aggregates::is_sorted::IsSorted;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::Sequence;
@@ -18,30 +17,27 @@ use crate::Sequence;
 pub(crate) struct SequenceIsSortedKernel;
 
 impl DynAggregateKernel for SequenceIsSortedKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<IsSorted>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsSorted>() else {
+            return Ok(false);
         };
 
         let Some(array) = batch.as_opt::<Sequence>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         // `is_sorted` short-circuits on len <= 1, but the Chunked accumulator dispatches this
         // kernel per chunk without that outer check, so the length has to be considered here too.
-        let result = Sequence::is_sorted(array.multiplier(), array.len(), options.strict);
+        let strict = acc.args().options.strict;
+        let result = Sequence::is_sorted(array.multiplier(), array.len(), strict);
 
-        Ok(Some(IsSorted::make_partial(
-            batch,
-            result,
-            options.strict,
-            ctx,
-        )?))
+        acc.fold_partial(IsSorted::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 
@@ -62,6 +58,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -83,14 +80,12 @@ mod tests {
         let array =
             Sequence::try_new_typed(10i64, multiplier, Nullability::NonNullable, 1)?.into_array();
 
-        let result = SequenceIsSortedKernel.aggregate(
-            &IsSorted.bind(IsSortedOptions { strict }),
-            &array,
-            &mut ctx,
-        )?;
-
-        let expected = IsSorted::make_partial(&array, true, strict, &mut ctx)?;
-        assert_eq!(result, Some(expected));
+        let aggregate = IsSorted.bind(IsSortedOptions { strict });
+        let mut acc = aggregate.accumulator(array.dtype())?;
+        assert!(SequenceIsSortedKernel.try_accumulate(acc.as_mut(), &array, &mut ctx)?);
+        let mut expected = aggregate.accumulator(array.dtype())?;
+        expected.accumulate(&buffer![10i64].into_array(), &mut ctx)?;
+        assert_eq!(acc.partial_scalar()?, expected.partial_scalar()?);
         Ok(())
     }
 

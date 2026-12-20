@@ -24,6 +24,7 @@ chrono = { workspace = true }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 prost = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -59,4 +60,9 @@ harness = false
 [[bench]]
 name = "parquet_variant_probe"
 path = "benches/probe.rs"
+harness = false
+
+[[bench]]
+name = "parquet_variant_shredding"
+path = "benches/shredding.rs"
 harness = false
