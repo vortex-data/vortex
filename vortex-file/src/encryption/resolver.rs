@@ -19,12 +19,13 @@ use super::KeyRetriever;
 use super::SegmentCipher;
 
 type KeyResult = Result<EncryptionKey, Arc<VortexError>>;
+type KeyLookup = Shared<BoxFuture<'static, KeyResult>>;
 
 /// Specs with different AAD can name the same key. Share the lookup within a file while
 /// retaining a distinct cipher for every spec.
 struct FileKeys {
     source: Arc<dyn KeyRetriever>,
-    lookups: Mutex<HashMap<Arc<[u8]>, Shared<BoxFuture<'static, KeyResult>>>>,
+    lookups: Mutex<HashMap<Arc<[u8]>, KeyLookup>>,
 }
 
 #[async_trait]
@@ -127,6 +128,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use flatbuffers::FlatBufferBuilder;
     use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexExpect;
@@ -136,6 +138,45 @@ mod tests {
     use crate::encryption::EncryptionAlgorithm;
     use crate::encryption::KeyConfig;
     use crate::encryption::SegmentRole;
+    use crate::flatbuffers::footer as fb;
+
+    #[test]
+    fn encrypted_specs_require_file_unique_bytes() -> VortexResult<()> {
+        for len in [0, 15, 16, 17] {
+            let mut builder = FlatBufferBuilder::new();
+            let unique = (len > 0).then(|| builder.create_vector(&vec![0u8; len]));
+            let offset = fb::EncryptionSpec::create(
+                &mut builder,
+                &fb::EncryptionSpecArgs {
+                    algorithm: fb::EncryptionAlgorithm::AesGcm,
+                    aad_file_unique: unique,
+                    ..Default::default()
+                },
+            );
+            builder.finish_minimal(offset);
+            let spec = flatbuffers::root::<fb::EncryptionSpec>(builder.finished_data())?;
+            assert_eq!(EncryptionSpec::read_flatbuffer(&spec).is_ok(), len == 16);
+        }
+        Ok(())
+    }
+
+    struct PendingKeys {
+        calls: AtomicUsize,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl KeyRetriever for PendingKeys {
+        async fn retrieve_key(&self, _: &[u8]) -> VortexResult<EncryptionKey> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            // Let join! poll both other requests while this lookup is pending.
+            tokio::task::yield_now().await;
+            if self.fail {
+                vortex_bail!("unavailable key");
+            }
+            Ok(EncryptionKey::from([7; 32]))
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_specs_share_key_lookups_and_failures() -> VortexResult<()> {
@@ -143,35 +184,34 @@ mod tests {
         let first = key.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
         let second = key.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
         for fail in [false, true] {
-            let count = Arc::new(AtomicUsize::new(0));
-            let calls = Arc::clone(&count);
-            let keys = move |_: &[u8]| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                if fail {
-                    vortex_bail!("unavailable key");
-                }
-                Ok(EncryptionKey::from([7; 32]))
-            };
-            let resolver = CipherResolver::new(Some(FileDecryption::new(Arc::new(keys))));
+            let keys = Arc::new(PendingKeys {
+                calls: AtomicUsize::new(0),
+                fail,
+            });
+            let options = FileDecryption::new(Arc::clone(&keys) as _);
+            let resolver = CipherResolver::new(Some(options));
             assert!(resolver.resolved(first.spec()).is_none());
-            let (a, b, c) = tokio::join!(
+            let (original, repeated, distinct) = tokio::join!(
                 resolver.cipher(first.spec()),
                 resolver.cipher(first.spec()),
                 resolver.cipher(second.spec()),
             );
             if fail {
-                assert!(a.is_err() && b.is_err() && c.is_err());
+                assert!(original.is_err() && repeated.is_err() && distinct.is_err());
                 assert!(resolver.cipher(second.spec()).await.is_err());
             } else {
-                let a = a?.vortex_expect("first cipher");
-                let b = b?.vortex_expect("same cipher");
-                let c = c?.vortex_expect("second cipher");
-                assert!(Arc::ptr_eq(&a, &b));
-                assert_eq!(c.spec(), second.spec());
-                assert!(!Arc::ptr_eq(&a, &c));
+                let original = original?.vortex_expect("first cipher");
+                let repeated = repeated?.vortex_expect("same cipher");
+                let distinct = distinct?.vortex_expect("second cipher");
+                assert!(Arc::ptr_eq(&original, &repeated));
+                assert_eq!(distinct.spec(), second.spec());
+                assert!(!Arc::ptr_eq(&original, &distinct));
             }
-            assert_eq!(resolver.resolved(first.spec()).map(|r| r.is_err()), Some(fail));
-            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                resolver.resolved(first.spec()).map(|r| r.is_err()),
+                Some(fail)
+            );
+            assert_eq!(keys.calls.load(Ordering::Relaxed), 1);
         }
         Ok(())
     }
