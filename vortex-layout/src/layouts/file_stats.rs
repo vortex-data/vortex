@@ -49,6 +49,7 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
+use crate::layouts::zoned::lacks_min_max_kernel;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
@@ -379,9 +380,6 @@ impl StatsAccumulator {
             return Self::empty();
         }
 
-        // When no explicit list is requested, each leaf picks its own default the way
-        // `default_zoned_aggregate_fns` does for zoned layouts: a byte-bounded min/max for
-        // variable-length columns, exact min/max otherwise.
         let default_stats;
         let stats = match stats {
             Some(stats) => stats,
@@ -400,7 +398,8 @@ impl StatsAccumulator {
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if aggregate_fn.return_dtype(&acc_dtype).is_none()
+            if lacks_min_max_kernel(aggregate_fn, &acc_dtype)
+                || aggregate_fn.return_dtype(&acc_dtype).is_none()
                 || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
@@ -1014,6 +1013,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
@@ -1121,6 +1121,22 @@ mod tests {
         assert!(fns.iter().any(|f| f.is::<Min>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMax>()));
         assert!(!fns.iter().any(|f| f.is::<BoundedMin>()));
+    }
+
+    #[rstest]
+    #[case::list(DType::list(i32_dtype(), Nullability::Nullable))]
+    #[case::extension({
+        let list = DType::list(i32_dtype(), Nullability::Nullable);
+        DType::Extension(ordered_extension_dtype(list))
+    })]
+    fn file_stats_omit_unsupported_list_bounds(#[case] dtype: DType) {
+        let bounds = [agg(Stat::Min), agg(Stat::Max)];
+        let defaults = StatsAccumulator::new(&dtype, None, &|_| true);
+        let explicit = StatsAccumulator::new(&dtype, Some(&bounds), &|_| true);
+
+        assert!(defaults.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
+        assert!(!defaults.aggregates.iter().any(|(f, _)| bounds.contains(f)));
+        assert!(explicit.aggregates.is_empty());
     }
 
     #[test]

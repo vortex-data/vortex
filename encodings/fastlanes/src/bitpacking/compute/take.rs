@@ -229,6 +229,9 @@ fn contiguous_ranges(
     let Some(indices) = indices.as_opt::<PiecewiseSequence>() else {
         return Ok(None);
     };
+    if !indices.starts().dtype().is_unsigned_int() {
+        return Ok(None);
+    }
     if indices
         .multipliers()
         .as_opt::<Constant>()

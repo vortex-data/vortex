@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::future::ready;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 
 use arrow_array::RecordBatchOptions;
@@ -82,6 +83,7 @@ use vortex_utils::aliases::dash_map::Entry;
 use crate::VortexAccessPlan;
 use crate::convert::exprs::ExpressionConverter;
 use crate::convert::exprs::ProcessedProjection;
+use crate::convert::exprs::ReadColumns;
 use crate::convert::exprs::raw_projection;
 use crate::convert::schema::calculate_physical_schema;
 use crate::convert::to_record_batch;
@@ -145,8 +147,12 @@ pub(crate) struct VortexOpener {
     pub scan_caches: Arc<FileCache<WeakScanCache>>,
     /// Shared V1 full-file natural splits keyed by path with their object generation.
     pub natural_splits: Arc<FileCache<Arc<NaturalSplits>>>,
-    /// Shared physical Arrow schemas of each file, keyed by path with their object generation.
-    pub file_schemas: Arc<FileCache<SchemaRef>>,
+    /// Shared physical Arrow schemas of each file, keyed by path with their object generation,
+    /// with the read columns they were computed for.
+    pub file_schemas: Arc<FileCache<(Option<Arc<ReadColumns>>, SchemaRef)>>,
+    /// The parts of the file schema that `projection` and `filter` read. See
+    /// [`VortexOpener::read_columns`].
+    pub read_columns: OnceLock<Option<Arc<ReadColumns>>>,
     /// The Vortex expression of each dynamic filter of `filter`, converted once for every file
     /// and partition of the scan. Sharing it lets the scan cache of each file keep the filter's
     /// plans for every partition that scans the file.
@@ -170,6 +176,31 @@ pub(crate) struct VortexOpener {
 pub(crate) type DynamicFilterKey = usize;
 
 impl VortexOpener {
+    /// The parts of the file schema that `projection` and `filter` read, or `None` to reconcile
+    /// and adapt against the whole schema. A custom expression adapter can rewrite an expression
+    /// to read columns that it does not reference, so it keeps the whole schema.
+    fn read_columns(&self) -> DFResult<Option<Arc<ReadColumns>>> {
+        if let Some(read_columns) = self.read_columns.get() {
+            return Ok(read_columns.clone());
+        }
+        let read_columns = if self.expr_adapter_factory.is_equivalent_to_default() {
+            let exprs = self
+                .projection
+                .iter()
+                .map(|projection| &projection.expr)
+                .chain(self.filter.iter());
+            Some(Arc::new(ReadColumns::try_new(
+                exprs,
+                self.table_schema.table_schema(),
+                self.table_schema.file_schema(),
+            )?))
+        } else {
+            None
+        };
+
+        Ok(self.read_columns.get_or_init(|| read_columns).clone())
+    }
+
     /// The predicate without its dynamic filters, and each dynamic filter's columns and Vortex
     /// expression. A dynamic filter is converted once, against the table schema, for the whole
     /// scan.
@@ -282,6 +313,7 @@ impl FileOpener for VortexOpener {
 
         let mut projection = self.projection.clone();
         let (mut filter, dynamic_filters) = self.split_dynamic_filters();
+        let read_columns = self.read_columns()?;
 
         let reader = self.vortex_reader_factory.create_reader(&file, &session)?;
 
@@ -426,35 +458,45 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            // Reconcile against the whole file before adapting expressions. Cache by path and
-            // object generation because every partition needs the same schema, including
-            // extension identity checks.
+            // Key the cache by the reads too: two reads can narrow the table to the same schema
+            // yet prune the file differently.
+            let logical_file_schema = read_columns
+                .as_ref()
+                .map_or(&unified_file_schema, |read_columns| read_columns.schema());
             let this_file_schema = if let Some(entry) = file_schemas.get(&file.object_meta.location)
                 && entry.value().0.matches_meta(&file.object_meta)
+                && entry.value().1.0 == read_columns
             {
-                Arc::clone(&entry.value().1)
+                Arc::clone(&entry.value().1.1)
             } else {
+                let read_dtype = read_columns
+                    .as_ref()
+                    .map(|read_columns| read_columns.prune_dtype(vxf.dtype()));
                 let schema = Arc::new(
-                    calculate_physical_schema(vxf.dtype(), &unified_file_schema, &session.arrow())
-                        .map_err(|e| {
-                            exec_datafusion_err!(
-                                "Failed to compute the physical schema of {}: {e}",
-                                file.path()
-                            )
-                        })?,
+                    calculate_physical_schema(
+                        read_dtype.as_ref().unwrap_or_else(|| vxf.dtype()),
+                        logical_file_schema,
+                        &session.arrow(),
+                    )
+                    .map_err(|e| {
+                        exec_datafusion_err!(
+                            "Failed to compute the physical schema of {}: {e}",
+                            file.path()
+                        )
+                    })?,
                 );
                 file_schemas.insert(
                     file.object_meta.location.clone(),
                     (
                         ObjectGeneration::from_meta(&file.object_meta),
-                        Arc::clone(&schema),
+                        (read_columns.clone(), Arc::clone(&schema)),
                     ),
                 );
                 schema
             };
 
             let expr_adapter = expr_adapter_factory.create(
-                Arc::clone(&unified_file_schema),
+                Arc::clone(logical_file_schema),
                 Arc::clone(&this_file_schema),
             )?;
 
@@ -1340,6 +1382,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2097,6 +2140,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2194,6 +2238,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2382,6 +2427,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2452,6 +2498,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -2673,6 +2720,7 @@ mod tests {
             chunk_budget: ChunkBudget::new(1),
             natural_splits: Default::default(),
             file_schemas: Default::default(),
+            read_columns: Default::default(),
             dynamic_filters: Default::default(),
             has_output_ordering: false,
             expression_converter: Arc::new(DefaultExpressionConverter::default()),
@@ -3263,6 +3311,7 @@ mod tests {
                 .get(&path)
                 .expect("file schema should be cached")
                 .value()
+                .1
                 .1,
         );
         let cached_splits = (!scan_v2).then(|| {
@@ -3285,7 +3334,7 @@ mod tests {
         assert_eq!(opener.file_schemas.len(), 1);
         assert!(Arc::ptr_eq(
             &cached_schema,
-            &opener.file_schemas.get(&path).unwrap().value().1,
+            &opener.file_schemas.get(&path).unwrap().value().1.1,
         ));
         if let Some(cached_splits) = cached_splits {
             assert_eq!(opener.natural_splits.len(), 1);
