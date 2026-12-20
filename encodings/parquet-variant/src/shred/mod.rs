@@ -54,7 +54,7 @@ pub(crate) fn shred(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let shredding = shredding_type(schema)?;
-    visit_rows(array, ctx, |_, _| Ok(()))?;
+    visit_rows(array, 0..array.len(), ctx, |_| Ok(()))?;
     let variants = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     let shredded = shred_variant(&variants, &shredding)?;
 
@@ -65,8 +65,9 @@ pub(crate) fn shred(
 /// binary storage. Validate the bytes before handing them to the Arrow shredder.
 fn visit_rows(
     array: &ArrayView<'_, ParquetVariant>,
+    rows: impl Iterator<Item = usize>,
     ctx: &mut ExecutionCtx,
-    mut visit: impl FnMut(usize, PqVariant<'_, '_>) -> VortexResult<()>,
+    mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
 ) -> VortexResult<()> {
     let value = array
         .value()
@@ -79,14 +80,14 @@ fn visit_rows(
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
     let metadata = metadata.resolved_views();
     let values = values.resolved_views();
-    for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
-        if valid {
-            let value = if present {
+    for row in rows {
+        if valid.value(row) {
+            let value = if present.value(row) {
                 PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
             } else {
                 PqVariant::Null
             };
-            visit(row, value)?;
+            visit(value)?;
         }
     }
     Ok(())

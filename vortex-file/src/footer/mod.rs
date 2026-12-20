@@ -112,6 +112,22 @@ impl Footer {
         Ok(self)
     }
 
+    /// Clones this [`Footer`] with a replacement `root_layout`, clearing file-level statistics
+    /// because the virtual schema may differ from the original footer statistics.
+    pub fn with_root_layout(&self, root_layout: LayoutRef) -> Self {
+        Self {
+            root_layout,
+            segments: Arc::clone(&self.segments),
+            segments_with_metadata: Arc::clone(&self.segments_with_metadata),
+            segments_end: self.segments_end,
+            statistics: None,
+            metadata: Arc::clone(&self.metadata),
+            array_read_ctx: self.array_read_ctx.clone(),
+            encryption_specs: Arc::clone(&self.encryption_specs),
+            approx_byte_size: self.approx_byte_size,
+        }
+    }
+
     pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
         self.approx_byte_size = Some(approx_byte_size);
         self

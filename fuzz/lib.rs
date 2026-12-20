@@ -44,7 +44,7 @@ pub fn init_tracing() {
         .init();
 }
 
-pub fn enable_fuzz_editions(session: &VortexSession) {
+fn enable_fuzz_editions(session: &VortexSession) {
     use vortex::editions::EditionSessionExt;
     use vortex_error::VortexExpect;
 
