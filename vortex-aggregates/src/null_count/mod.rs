@@ -25,7 +25,9 @@ use vortex_session::registry::CachedId;
 
 /// Return the number of null values in an array.
 pub fn null_count(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
-    if let Precision::Exact(null_count_scalar) = array.statistics().get(Stat::NullCount) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(null_count_scalar) = array.statistics().get(Stat::NullCount)
+    {
         return usize::try_from(&null_count_scalar)
             .map_err(|e| e.with_context("Failed to convert null count stat to usize"));
     }

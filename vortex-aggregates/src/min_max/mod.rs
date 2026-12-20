@@ -89,7 +89,12 @@ pub fn min_max(
     ensure_min_max_supported(array.dtype())?;
 
     if !options.skip_nans && has_nan_values(array.dtype()) {
-        match array.statistics().get_as::<u64>(Stat::NaNCount) {
+        let nan_count = if ctx.ignore_stats() {
+            Precision::Absent
+        } else {
+            array.statistics().get_as::<u64>(Stat::NaNCount)
+        };
+        match nan_count {
             // NaN-free: identical to the NaN-skipping path below, including its stat caching.
             Precision::Exact(0) => {}
             // At least one NaN value poisons both extrema.
@@ -111,14 +116,16 @@ pub fn min_max(
     // arrays, where `skip_nans` has no effect.
 
     // Short-circuit using cached array statistics.
-    let cached_min = array.statistics().get(Stat::Min).as_exact();
-    let cached_max = array.statistics().get(Stat::Max).as_exact();
-    if let Some((min, max)) = cached_min.zip(cached_max) {
-        let value_dtype = minmax_value_dtype(array.dtype());
-        return Ok(Some(MinMaxResult {
-            min: min.cast(&value_dtype)?,
-            max: max.cast(&value_dtype)?,
-        }));
+    if !ctx.ignore_stats() {
+        let cached_min = array.statistics().get(Stat::Min).as_exact();
+        let cached_max = array.statistics().get(Stat::Max).as_exact();
+        if let Some((min, max)) = cached_min.zip(cached_max) {
+            let value_dtype = minmax_value_dtype(array.dtype());
+            return Ok(Some(MinMaxResult {
+                min: min.cast(&value_dtype)?,
+                max: max.cast(&value_dtype)?,
+            }));
+        }
     }
 
     if array.is_empty() || array.valid_count(ctx)? == 0 {
@@ -135,7 +142,9 @@ pub fn min_max(
     let result = MinMaxResult::from_scalar(&result_scalar)?;
 
     // Cache the computed min/max as statistics.
-    if let Some(r) = &result {
+    if !ctx.ignore_stats()
+        && let Some(r) = &result
+    {
         if let Some(min_value) = r.min.value() {
             array
                 .statistics()
@@ -439,11 +448,11 @@ impl AggregateFnVTable for MinMax {
         args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         // NaN-aware shortcircuits only apply to NaN-including float min/max; everything else
         // takes the default dispatch path.
-        if args.options.skip_nans || !args.dtype.is_float() {
+        if ctx.ignore_stats() || args.options.skip_nans || !args.dtype.is_float() {
             return Ok(false);
         }
         match batch.statistics().get_as::<u64>(Stat::NaNCount) {

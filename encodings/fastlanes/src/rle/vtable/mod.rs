@@ -255,7 +255,9 @@ fn validate_parts(
     );
 
     vortex_ensure!(
-        offset + length <= indices.len(),
+        offset
+            .checked_add(length)
+            .is_some_and(|end| end <= indices.len()),
         "RLE offset + length, {offset} + {length}, must not exceed the indices length {}",
         indices.len()
     );
@@ -286,11 +288,14 @@ mod tests {
     use vortex_array::ArrayDeserialization;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::test_harness::check_metadata;
     use vortex_array::vtable::VTable;
+    use vortex_buffer::Buffer;
     use vortex_error::VortexResult;
 
     use super::RLE;
@@ -380,5 +385,19 @@ mod tests {
                 .contains("Cannot convert DType utf8 into PType")
         }));
         Ok(())
+    }
+
+    #[test]
+    fn test_try_new_rejects_overflowing_offset_and_length() {
+        let values = PrimitiveArray::from_iter([1u32]).into_array();
+        let indices = PrimitiveArray::from_iter(Buffer::from(vec![0u8; 1024])).into_array();
+        let offsets = PrimitiveArray::from_iter([0u64]).into_array();
+
+        let err = RLE::try_new(values, indices, offsets, 1, usize::MAX).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must not exceed the indices length"),
+            "unexpected error: {err}"
+        );
     }
 }

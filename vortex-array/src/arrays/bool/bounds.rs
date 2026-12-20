@@ -46,7 +46,8 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
     );
 
     let stats = array.statistics();
-    if let Some(all_true) = stats.get_as::<bool>(Stat::Min).as_exact()
+    if !ctx.ignore_stats()
+        && let Some(all_true) = stats.get_as::<bool>(Stat::Min).as_exact()
         && let Some(any_true) = stats.get_as::<bool>(Stat::Max).as_exact()
     {
         return Ok(Some(BoolBounds { all_true, any_true }));
@@ -59,8 +60,10 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
         SessionMinMax::Bounds(min, max) => {
             if let (Some(all_true), Some(any_true)) = (min.as_bool().value(), max.as_bool().value())
             {
-                stats.set(Stat::Min, Precision::exact(all_true));
-                stats.set(Stat::Max, Precision::exact(any_true));
+                if !ctx.ignore_stats() {
+                    stats.set(Stat::Min, Precision::exact(all_true));
+                    stats.set(Stat::Max, Precision::exact(any_true));
+                }
                 return Ok(Some(BoolBounds { all_true, any_true }));
             }
         }
@@ -85,8 +88,10 @@ pub fn bool_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Opt
         all_true: true_count == valid,
         any_true: true_count > 0,
     };
-    stats.set(Stat::Min, Precision::exact(bounds.all_true));
-    stats.set(Stat::Max, Precision::exact(bounds.any_true));
+    if !ctx.ignore_stats() {
+        stats.set(Stat::Min, Precision::exact(bounds.all_true));
+        stats.set(Stat::Max, Precision::exact(bounds.any_true));
+    }
     Ok(Some(bounds))
 }
 

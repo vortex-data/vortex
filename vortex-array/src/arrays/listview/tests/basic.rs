@@ -17,12 +17,16 @@ use crate::arrays::ListArray;
 use crate::arrays::ListViewArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::listview::ListViewArrayExt;
+use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::listview::list_view_from_list;
 use crate::assert_arrays_eq;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::scalar::Scalar;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -542,4 +546,75 @@ fn test_try_new_rejects_negative_signed_offsets_and_sizes() {
         err.to_string().contains("cannot have negative"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn test_validate_overwrites_forged_stats_and_referenced_bounds_ignore_them() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = buffer![10i32, 20, 30, 40, 50].into_array();
+    let offsets = buffer![1i32, 3].into_array();
+    let sizes = buffer![2i32, 1].into_array();
+
+    // Attach forged negative/out-of-bounds wire stats before validation.
+    offsets.statistics().set(Stat::Min, Precision::exact(-5i32));
+    offsets
+        .statistics()
+        .set(Stat::Max, Precision::exact(999i32));
+    sizes.statistics().set(Stat::Min, Precision::exact(-3i32));
+    sizes.statistics().set(Stat::Max, Precision::exact(999i32));
+
+    let listview =
+        ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut ctx)?;
+
+    // Validation must overwrite Min/Max on offsets and sizes with verified bounds.
+    assert_eq!(
+        listview.offsets().statistics().get_as::<i32>(Stat::Min),
+        Precision::exact(1i32)
+    );
+    assert_eq!(
+        listview.offsets().statistics().get_as::<i32>(Stat::Max),
+        Precision::exact(3i32)
+    );
+    assert_eq!(
+        listview.sizes().statistics().get_as::<i32>(Stat::Min),
+        Precision::exact(1i32)
+    );
+    assert_eq!(
+        listview.sizes().statistics().get_as::<i32>(Stat::Max),
+        Precision::exact(2i32)
+    );
+    assert_eq!(listview.referenced_element_bounds(&mut ctx)?, (1, 4));
+
+    // Even if stats are forged afterwards, referenced_element_bounds ignores them and never panics.
+    listview
+        .offsets()
+        .statistics()
+        .set(Stat::Min, Precision::exact(-100i32));
+    listview
+        .offsets()
+        .statistics()
+        .set(Stat::Max, Precision::exact(500i32));
+    listview
+        .sizes()
+        .statistics()
+        .set(Stat::Max, Precision::exact(500i32));
+    assert_eq!(listview.referenced_element_bounds(&mut ctx)?, (1, 4));
+
+    // Constant-offset branch with forged negative/huge sizes stats also ignores them.
+    let same_offsets = buffer![2i32, 2].into_array();
+    let varied_sizes = buffer![1i32, 2].into_array();
+    let same_lv = ListViewArray::try_new(
+        buffer![10i32, 20, 30, 40, 50].into_array(),
+        same_offsets,
+        varied_sizes,
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    same_lv
+        .sizes()
+        .statistics()
+        .set(Stat::Max, Precision::exact(-7i32));
+    assert_eq!(same_lv.referenced_element_bounds(&mut ctx)?, (2, 4));
+
+    Ok(())
 }

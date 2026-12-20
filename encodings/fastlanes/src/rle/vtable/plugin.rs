@@ -111,7 +111,7 @@ impl ArrayPlugin for RLE {
             values_idx_offsets,
         }
         .into_slots();
-        let data = RLEData::try_new(metadata.offset as usize)?;
+        let data = RLEData::try_new(usize::try_from(metadata.offset)?)?;
         Ok(Array::try_from_parts(ArrayParts::new(
             self.clone(),
             dtype.clone(),
