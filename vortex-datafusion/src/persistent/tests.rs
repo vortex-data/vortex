@@ -10,16 +10,19 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::array::DictionaryArray;
 use datafusion::arrow::array::FixedSizeBinaryArray;
 use datafusion::arrow::array::Int32Array;
+use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::array::ListArray;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::array::RunArray;
 use datafusion::arrow::array::StringArray;
 use datafusion::arrow::array::TimestampNanosecondArray;
 use datafusion::arrow::array::UInt32Array;
+use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::Field;
 use datafusion::arrow::datatypes::Int32Type;
 use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::datatypes::UInt32Type;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::provider::DefaultTableFactory;
@@ -32,6 +35,7 @@ use datafusion_common::ScalarValue;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::compute::concat_batches;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
 use datafusion_common::stats::Precision;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
@@ -42,21 +46,30 @@ use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::Operator;
+use datafusion_expr::ScalarUDF;
+use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions as df_expr;
 use datafusion_physical_expr::projection::ProjectionExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
+use datafusion_physical_expr_adapter::PhysicalExprAdapter;
+use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
 use datafusion_physical_plan::display::DisplayableExecutionPlan;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::Count;
+use hegel::TestCase;
+use hegel::generators as gs;
 use insta::assert_snapshot;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use parking_lot::Mutex;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
@@ -1220,7 +1233,8 @@ async fn test_copy_fixed_shape_tensor_column() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`.
+/// Infer table `t` from a JSON file and a file containing `other`, both with column `value`, child
+/// `s.b` holding the same strings, and plain columns `id` and `s.a`.
 async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessionContext> {
     let session = VortexSession::default();
     vortex_json::initialize(&session);
@@ -1234,7 +1248,11 @@ async fn json_table_with_other_file(other: ArrayRef) -> anyhow::Result<TestSessi
     let json = ExtensionArray::new(json_dtype, strings).into_array();
 
     for (path, column) in [("table/json.vortex", json), ("table/other.vortex", other)] {
-        let array = StructArray::from_fields(&[("value", column)])?.into_array();
+        let id = buffer![1i32].into_array();
+        let nested = StructArray::from_fields(&[("a", id.clone()), ("b", column.clone())])?;
+        let array =
+            StructArray::from_fields(&[("id", id), ("value", column), ("s", nested.into_array())])?
+                .into_array();
         let mut writer = ObjectStoreWrite::new(Arc::clone(&ctx.store), &path.into()).await?;
         session
             .write_options()
@@ -1272,6 +1290,515 @@ async fn test_scan_rejects_plain_file_in_extension_column() -> anyhow::Result<()
     );
 
     Ok(())
+}
+
+/// The plain file scans for a query that reads neither `value` nor `s.b`, and still fails for a
+/// query whose projection or filter reads either one.
+#[tokio::test]
+async fn test_scan_checks_only_read_columns_and_children() -> anyhow::Result<()> {
+    let plain_strings = VarBinArray::from(vec![r#"{"x":2}"#]).into_array();
+    let ctx = json_table_with_other_file(plain_strings).await?;
+
+    for sql in ["SELECT id FROM t", "SELECT get_field(s, 'a') FROM t"] {
+        let batches = ctx.session.sql(sql).await?.collect().await?;
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, 2, "{sql}");
+    }
+
+    for (sql, field) in [
+        ("SELECT value FROM t", "value"),
+        (
+            "SELECT id FROM t WHERE character_length(value) > 0",
+            "value",
+        ),
+        ("SELECT get_field(s, 'b') FROM t", "s.b"),
+    ] {
+        let error = ctx.session.sql(sql).await?.collect().await.expect_err(sql);
+        assert!(
+            error.to_string().contains(&format!(
+                "Failed to compute the physical schema of table/other.vortex: Execution error: Field {field} must name no Arrow extension type"
+            )),
+            "{sql}: {error}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Scan `file` through `source` narrowed to `projection`, with `expr_adapter` if given.
+async fn scan_projection(
+    ctx: &TestSessionContext,
+    source: &VortexSource,
+    projection: &ProjectionExprs,
+    file: &str,
+    expr_adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+) -> anyhow::Result<RecordBatch> {
+    let source = source
+        .try_pushdown_projection(projection)?
+        .expect("projection accepted");
+    let meta = ctx.store.head(&file.into()).await?;
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file(PartitionedFile::new(file, meta.size))
+        .with_expr_adapter(expr_adapter)
+        .build();
+    let plan = DataSourceExec::from_data_source(config);
+    let schema = plan.schema();
+    let batches = collect(plan, ctx.session.task_ctx()).await?;
+    Ok(concat_batches(&schema, &batches)?)
+}
+
+/// Write `struct.vortex`, which stores `s: {a, b}` and `id`, and return a source over the table
+/// `s: {a}, id`.
+async fn struct_file_with_unread_child(
+    ctx: &TestSessionContext,
+) -> anyhow::Result<(SchemaRef, VortexSource)> {
+    let a = Field::new("a", DataType::Int32, false);
+    let b = Field::new("b", DataType::Int32, false);
+    let stored = arrow_array::StructArray::new(
+        vec![a.clone(), b].into(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(Int32Array::from(vec![10, 20])),
+        ],
+        None,
+    );
+    let id = Field::new("id", DataType::Int32, false);
+    let batch = RecordBatch::try_from_iter(vec![
+        ("s", Arc::new(stored) as Arc<dyn Array>),
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![7, 8])) as Arc<dyn Array>,
+        ),
+    ])?;
+    ctx.write_arrow_batch("struct.vortex", &batch).await?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new_struct("s", vec![a], false),
+        id,
+    ]));
+    let source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    );
+    Ok((schema, source))
+}
+
+/// Reading `s` whole and reading only `s.a` narrow the table's `s: {a}` to the same schema, but
+/// prune the file's `s: {a, b}` differently. Projections of one source share its per-file schema
+/// cache, so neither read may reuse the physical schema of the other, in either order.
+#[rstest]
+#[tokio::test]
+async fn test_projections_of_one_source_keep_their_file_schemas(
+    #[values(false, true)] whole_first: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let (schema, source) = struct_file_with_unread_child(&ctx).await?;
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let read_a = ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+        vec![Arc::clone(&s), df_expr::lit("a")],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?;
+    let whole = ProjectionExprs::from_indices(&[0], &schema);
+    let leaf = ProjectionExprs::from(vec![ProjectionExpr::new(Arc::new(read_a), "a")]);
+
+    let a = Arc::new(Int32Array::from(vec![1, 2])) as Arc<dyn Array>;
+    let whole_expected = RecordBatch::try_new(
+        Arc::new(whole.project_schema(&schema)?),
+        vec![Arc::new(arrow_array::StructArray::new(
+            vec![Field::new("a", DataType::Int32, false)].into(),
+            vec![Arc::clone(&a)],
+            None,
+        ))],
+    )?;
+    let leaf_expected = RecordBatch::try_new(Arc::new(leaf.project_schema(&schema)?), vec![a])?;
+
+    let mut reads = vec![(whole, whole_expected), (leaf, leaf_expected)];
+    if !whole_first {
+        reads.reverse();
+    }
+    for (projection, expected) in reads {
+        let result = scan_projection(&ctx, &source, &projection, "struct.vortex", None).await?;
+        assert_eq!(result, expected, "{projection:?}");
+    }
+
+    Ok(())
+}
+
+/// Reading `s['a']` checks and converts only `a`, but an explicit cast of the whole struct still
+/// converts every child: an unread child that fails the cast or the table's type check fails the
+/// query, as it does when the query reads `s` whole.
+#[rstest]
+#[case::cast_overflows_unread_child(
+    DataType::Int64,
+    DataType::Int8,
+    "While casting struct field 'b'"
+)]
+#[case::unread_child_mismatches_table(
+    DataType::Utf8,
+    DataType::Utf8,
+    "Failed to compute the physical schema of cast.vortex: Execution error: Failed to convert dtype to arrow: Vortex DType is i64 which is not compatible with Utf8"
+)]
+#[tokio::test]
+async fn test_explicit_struct_cast_converts_unread_children(
+    #[case] table_b: DataType,
+    #[case] cast_b: DataType,
+    #[case] expected_error: &str,
+    #[values(false, true)] projection_pushdown: bool,
+    #[values(false, true)] scan_v2: bool,
+) -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let stored = arrow_array::StructArray::new(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]
+        .into(),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![1000])),
+        ],
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(stored) as Arc<dyn Array>)])?;
+    ctx.write_arrow_batch("cast.vortex", &batch).await?;
+
+    let schema = Arc::new(Schema::new(vec![Field::new_struct(
+        "s",
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", table_b, false),
+        ],
+        false,
+    )]));
+    let source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    )
+    .with_options(crate::VortexTableOptions {
+        scan_v2,
+        projection_pushdown,
+        ..Default::default()
+    });
+    let read_a = |struct_expr: Arc<dyn PhysicalExpr>| -> anyhow::Result<ProjectionExprs> {
+        let read: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+            vec![struct_expr, df_expr::lit("a")],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?);
+        Ok(ProjectionExprs::from(vec![ProjectionExpr::new(read, "a")]))
+    };
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let cast_type = DataType::Struct(
+        vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", cast_b, false),
+        ]
+        .into(),
+    );
+    let cast_s = Arc::new(df_expr::CastExpr::new(Arc::clone(&s), cast_type, None));
+
+    let field_read = scan_projection(&ctx, &source, &read_a(s)?, "cast.vortex", None).await?;
+    assert_eq!(
+        field_read.column(0).as_ref(),
+        &Int64Array::from(vec![1]) as &dyn Array
+    );
+
+    let error = scan_projection(&ctx, &source, &read_a(cast_s)?, "cast.vortex", None)
+        .await
+        .expect_err("the cast converts the unread child");
+    assert!(error.to_string().contains(expected_error), "{error}");
+
+    Ok(())
+}
+
+/// An expression adapter factory that records the logical schema of each adapter it creates.
+#[derive(Debug, Default)]
+struct RecordingAdapterFactory {
+    logical_schemas: Mutex<Vec<SchemaRef>>,
+}
+
+impl PhysicalExprAdapterFactory for RecordingAdapterFactory {
+    fn create(
+        &self,
+        logical_file_schema: SchemaRef,
+        physical_file_schema: SchemaRef,
+    ) -> DFResult<Arc<dyn PhysicalExprAdapter>> {
+        self.logical_schemas
+            .lock()
+            .push(Arc::clone(&logical_file_schema));
+        DefaultPhysicalExprAdapterFactory.create(logical_file_schema, physical_file_schema)
+    }
+}
+
+/// A custom adapter can rewrite an expression to read a column that it does not reference, so it
+/// gets the whole table schema, even when the projection reads one child of one column.
+#[tokio::test]
+async fn test_custom_expr_adapter_gets_whole_table_schema() -> anyhow::Result<()> {
+    let ctx = TestSessionContext::default();
+    let (schema, source) = struct_file_with_unread_child(&ctx).await?;
+    let s: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("s", 0));
+    let read_a = ScalarFunctionExpr::try_new(
+        Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+        vec![s, df_expr::lit("a")],
+        &schema,
+        Arc::new(ConfigOptions::new()),
+    )?;
+    let leaf = ProjectionExprs::from(vec![ProjectionExpr::new(Arc::new(read_a), "a")]);
+    let factory = Arc::new(RecordingAdapterFactory::default());
+
+    let result = scan_projection(
+        &ctx,
+        &source,
+        &leaf,
+        "struct.vortex",
+        Some(Arc::clone(&factory) as Arc<dyn PhysicalExprAdapterFactory>),
+    )
+    .await?;
+
+    assert_eq!(
+        result.column(0).as_ref(),
+        &Int32Array::from(vec![1, 2]) as &dyn Array
+    );
+    let logical_schemas = factory.logical_schemas.lock();
+    assert!(!logical_schemas.is_empty());
+    for logical in logical_schemas.iter() {
+        assert_eq!(logical, &schema);
+    }
+
+    Ok(())
+}
+
+/// The types a generated struct child can have in the table or in a file.
+const CHILD_TYPES: [DataType; 3] = [DataType::Int32, DataType::Int64, DataType::Utf8];
+
+/// Draws `rows` values of `data_type`, with nulls only when `nullable`.
+fn draw_child_values(
+    tc: &TestCase,
+    data_type: &DataType,
+    nullable: bool,
+    rows: usize,
+) -> Arc<dyn Array> {
+    let valid = || !nullable || tc.draw(gs::weighted_booleans(0.8));
+    match data_type {
+        DataType::Int32 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::integers::<i32>())))
+                .collect::<Int32Array>(),
+        ),
+        DataType::Int64 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::integers::<i64>())))
+                .collect::<Int64Array>(),
+        ),
+        DataType::Utf8 => Arc::new(
+            (0..rows)
+                .map(|_| valid().then(|| tc.draw(gs::from_regex(r"-?[0-9]{1,3}|[a-z]{1,2}"))))
+                .collect::<StringArray>(),
+        ),
+        other => unreachable!("no generator for {other}"),
+    }
+}
+
+/// Writes the struct column `s` with `children` and parent `nulls` to `path`.
+async fn write_struct_file(
+    ctx: &TestSessionContext,
+    path: &str,
+    children: Vec<(Field, Arc<dyn Array>)>,
+    nulls: Option<Vec<bool>>,
+) -> anyhow::Result<()> {
+    let (fields, columns): (Vec<_>, Vec<_>) = children.into_iter().unzip();
+    let s = arrow_array::StructArray::try_new(fields.into(), columns, nulls.map(Into::into))?;
+    let batch = RecordBatch::try_from_iter(vec![("s", Arc::new(s) as Arc<dyn Array>)])?;
+    ctx.write_arrow_batch(path, &batch).await
+}
+
+/// Scans `path` over the table `s: {children}`, projecting `s[name]` for each of `reads` and
+/// keeping the rows where `s[filter]` is not null. A residual filter wraps the read in a safe cast,
+/// which Vortex does not convert, so DataFusion evaluates it on the scan output.
+async fn scan_struct_reads(
+    ctx: &TestSessionContext,
+    path: &str,
+    children: Vec<Field>,
+    reads: &[&str],
+    filter: Option<(&str, bool)>,
+    options: crate::VortexTableOptions,
+    expr_adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+) -> anyhow::Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![Field::new_struct("s", children, true)]));
+    let read = |key: &str| -> anyhow::Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(GetFieldFunc::new())),
+            vec![Arc::new(df_expr::Column::new("s", 0)), df_expr::lit(key)],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )?))
+    };
+    let mut source = VortexSource::new(
+        TableSchema::from(Arc::clone(&schema)),
+        VortexSession::default(),
+    )
+    .with_options(options);
+    if let Some((key, residual)) = filter {
+        let mut filtered = read(key)?;
+        if residual {
+            let safe = CastOptions {
+                safe: true,
+                format_options: DEFAULT_FORMAT_OPTIONS,
+            };
+            filtered = Arc::new(df_expr::CastExpr::new(
+                filtered,
+                DataType::LargeUtf8,
+                Some(safe),
+            ));
+        }
+        let not_null = Arc::new(df_expr::IsNotNullExpr::new(filtered));
+        let pushed = source
+            .try_pushdown_filters(vec![not_null], &ConfigOptions::new())?
+            .updated_node
+            .expect("filter accepted");
+        source = pushed
+            .downcast_ref::<VortexSource>()
+            .expect("Vortex source")
+            .clone();
+    }
+    let projection = reads
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Ok(ProjectionExpr::new(read(key)?, format!("r{i}"))))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    scan_projection(
+        ctx,
+        &source,
+        &ProjectionExprs::from(projection),
+        path,
+        expr_adapter,
+    )
+    .await
+}
+
+/// A scan with the default adapter reads only the struct children that its projection and filter
+/// read, so it must behave like a scan with the whole-schema check of a file that stores only those
+/// children: it fails exactly when that scan fails, and otherwise returns the same values.
+fn check_narrowed_scan_matches_scan_of_read_children(tc: &TestCase) -> anyhow::Result<()> {
+    let rows = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let width = tc.draw(gs::integers::<usize>().min_value(1).max_value(5));
+    let mut table_children = Vec::with_capacity(width);
+    // Each stored child with the index of the table child it stores, if any.
+    let mut stored = Vec::new();
+    for i in 0..width {
+        let name = format!("c{i}");
+        let table_type = tc.draw(gs::sampled_from(CHILD_TYPES.to_vec()));
+        let table_nullable = tc.draw(gs::weighted_booleans(0.7));
+        table_children.push(Field::new(&name, table_type.clone(), table_nullable));
+        // Most stored children match the table, so that most scans get past the children they read.
+        let (file_type, nullable) = match tc.draw(gs::integers::<u8>().max_value(4)) {
+            0 => continue,
+            1..=3 => (table_type, table_nullable && tc.draw(gs::booleans())),
+            _ => (
+                tc.draw(gs::sampled_from(CHILD_TYPES.to_vec())),
+                tc.draw(gs::booleans()),
+            ),
+        };
+        let values = draw_child_values(tc, &file_type, nullable, rows);
+        stored.push((Some(i), Field::new(name, file_type, nullable), values));
+    }
+    for i in 0..tc.draw(gs::integers::<usize>().max_value(2)) {
+        let file_type = tc.draw(gs::sampled_from(CHILD_TYPES.to_vec()));
+        let values = draw_child_values(tc, &file_type, true, rows);
+        stored.push((None, Field::new(format!("x{i}"), file_type, true), values));
+    }
+    if tc.draw(gs::booleans()) {
+        stored.reverse();
+    }
+    let nulls = tc.draw(gs::booleans()).then(|| {
+        (0..rows)
+            .map(|_| tc.draw(gs::booleans()))
+            .collect::<Vec<_>>()
+    });
+    let child = || gs::integers::<usize>().max_value(width - 1);
+    let reads = tc.draw(gs::vecs(child()).min_size(1).max_size(3));
+    let filter = tc.draw(gs::optional(child()));
+    let residual = tc.draw(gs::booleans());
+    let options = crate::VortexTableOptions {
+        scan_v2: tc.draw(gs::booleans()),
+        projection_pushdown: tc.draw(gs::booleans()),
+        ..Default::default()
+    };
+
+    let is_read = |i: &usize| reads.contains(i) || filter == Some(*i);
+    let read_stored = stored
+        .iter()
+        .filter(|(i, ..)| i.as_ref().is_some_and(is_read))
+        .map(|(_, field, values)| (field.clone(), Arc::clone(values)))
+        .collect::<Vec<_>>();
+    // Vortex has no Arrow form for a struct without children.
+    tc.assume(!read_stored.is_empty());
+    let read_children = table_children
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| is_read(i))
+        .map(|(_, field)| field.clone())
+        .collect::<Vec<_>>();
+    let read_names = reads
+        .iter()
+        .map(|&i| table_children[i].name().as_str())
+        .collect::<Vec<_>>();
+    let filter_name = filter.map(|i| (table_children[i].name().as_str(), residual));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (narrowed, oracle) = runtime.block_on(async {
+        let ctx = TestSessionContext::default();
+        let all_stored = stored
+            .iter()
+            .map(|(_, field, values)| (field.clone(), Arc::clone(values)))
+            .collect();
+        write_struct_file(&ctx, "wide.vortex", all_stored, nulls.clone()).await?;
+        write_struct_file(&ctx, "read.vortex", read_stored, nulls).await?;
+        let narrowed = scan_struct_reads(
+            &ctx,
+            "wide.vortex",
+            table_children.clone(),
+            &read_names,
+            filter_name,
+            options.clone(),
+            None,
+        )
+        .await;
+        // A factory other than the default keeps the whole schemas.
+        let whole_schema_check: Arc<dyn PhysicalExprAdapterFactory> =
+            Arc::new(RecordingAdapterFactory::default());
+        let oracle = scan_struct_reads(
+            &ctx,
+            "read.vortex",
+            read_children,
+            &read_names,
+            filter_name,
+            options,
+            Some(whole_schema_check),
+        )
+        .await;
+        anyhow::Ok((narrowed, oracle))
+    })?;
+
+    match (narrowed, oracle) {
+        (Ok(narrowed), Ok(oracle)) => assert_eq!(narrowed.columns(), oracle.columns()),
+        (Err(_), Err(_)) => {}
+        (narrowed, oracle) => {
+            panic!("narrowed scan: {narrowed:?}, scan of read children: {oracle:?}")
+        }
+    }
+    Ok(())
+}
+
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
+fn hegel_narrowed_scan_matches_scan_of_read_children(tc: TestCase) {
+    check_narrowed_scan_matches_scan_of_read_children(&tc)
+        .expect("narrowed scan differential failed");
 }
 
 /// An all-null file can join a JSON table without inventing an extension identity for any value.

@@ -107,18 +107,55 @@ mod tests {
     use std::sync::LazyLock;
 
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::Constant;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::session::ArraySession;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn nested_slice_within_one_run_keeps_the_row_in_array_form() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty()
+            .with::<ArraySession>()
+            .create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let runs = RunEnd::try_new(buffer![3u32, 6].into_array(), values.clone(), &mut ctx)?;
+
+        let single = runs.slice(4..5)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(!single.is::<Constant>());
+        assert!(!single.is::<RunEnd>());
+        assert_arrays_eq!(single, values.slice(1..2)?, &mut ctx);
+
+        let pair = runs.slice(4..6)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(pair.is::<RunEnd>());
+        let expected = FixedSizeListArray::try_new(
+            buffer![3i32, 4, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?;
+        assert_arrays_eq!(pair, expected, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn slice_array() {

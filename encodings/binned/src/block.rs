@@ -5,12 +5,26 @@
 
 use binned::DecodeLuts;
 use binned::read_lane_offsets;
+use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_pivco::Pivco;
 
 use crate::BinnedData;
+
+impl BinnedData {
+    /// Stream Pivco blocks only when they align with the residuals.
+    pub(crate) fn aligned_pivco<'a>(&self, ids: &'a ArrayRef) -> Option<ArrayView<'a, Pivco>> {
+        ids.as_opt::<Pivco>().filter(|p| {
+            p.data().block_size() == self.block_size()
+                && p.data().offset() == 0
+                && p.data().encoded_len() == ids.len()
+        })
+    }
+}
 
 pub(super) struct Decoder {
     luts: DecodeLuts,
