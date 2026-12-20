@@ -5,11 +5,11 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::ProbeState;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
-use vortex_pivco::Pivco;
 
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
@@ -33,7 +33,7 @@ impl OperationsVTable<Binned> for Binned {
             // No residuals: the bin's lower bound is the value.
             let sym = array
                 .bin_ids()
-                .execute_scalar(index, ctx)?
+                .execute_scalar(data.offset() + index, ctx)?
                 .as_primitive()
                 .typed_value::<u8>()
                 .ok_or_else(|| vortex_err!("Binned bin_ids scalar unexpectedly null"))?;
@@ -46,15 +46,13 @@ impl OperationsVTable<Binned> for Binned {
             let block = pos / data.block_size();
             let decoder = Decoder::new(data)?;
             let read = |ids: &[u8]| decoder.block(block, ids)?.value(pos % data.block_size());
-            if let Some(pb) = array.bin_ids().as_opt::<Pivco>() {
+            let ids = array.bin_ids().optimize_ctx(ctx)?;
+            if let Some(pb) = data.aligned_pivco(&ids) {
                 pb.data().with_decoded_block(block, read)?
             } else {
                 let start = block * data.block_size();
-                let end = (start + data.block_size()).min(array.len());
-                let ids = array
-                    .bin_ids()
-                    .slice(start..end)?
-                    .execute::<PrimitiveArray>(ctx)?;
+                let end = start.saturating_add(data.block_size()).min(ids.len());
+                let ids = ids.slice(start..end)?.execute::<PrimitiveArray>(ctx)?;
                 read(ids.as_slice::<u8>())?
             }
         };

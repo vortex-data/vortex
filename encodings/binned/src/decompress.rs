@@ -11,14 +11,17 @@ use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
+use vortex_array::validity::Validity;
 use vortex_array::vtable::ValidityVTable;
+use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
-use vortex_pivco::Pivco;
 
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
+use crate::BinnedData;
 use crate::block::Block;
 use crate::block::Decoder;
 
@@ -129,6 +132,7 @@ fn decode_blocks<T: NativePType>(
     let data = array.data();
     let decoder = Decoder::new(data)?;
     let mut out = BufferMut::<T>::zeroed_in(array.len(), ctx.allocator().clone());
+    let ids = array.bin_ids().optimize_ctx(ctx)?;
     let mut visit = |b: usize, start: usize, syms: &[u8]| -> VortexResult<()> {
         let block = decoder.block(b, syms)?;
         let skip = data.offset().saturating_sub(start);
@@ -137,18 +141,32 @@ fn decode_blocks<T: NativePType>(
         unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
         Ok(())
     };
-    if let Some(pivco) = array.bin_ids().as_opt::<Pivco>() {
+    if let Some(pivco) = data.aligned_pivco(&ids) {
         pivco
             .data()
-            .try_for_each_selected_block(array.len(), |_, _, _| true, visit)?;
+            .try_for_each_selected_block(ids.len(), |_, _, _| true, visit)?;
     } else {
-        // Generic IDs already cover just the logical rows.
-        let ids = array.bin_ids().clone().execute::<PrimitiveArray>(ctx)?;
+        let ids = ids.execute::<PrimitiveArray>(ctx)?;
         for (b, syms) in ids.as_slice::<u8>().chunks(data.block_size()).enumerate() {
-            visit(b, data.offset() + b * data.block_size(), syms)?;
+            visit(b, b * data.block_size(), syms)?;
         }
     }
     Ok(PrimitiveArray::new(out.freeze(), Binned::validity(array)?))
+}
+
+pub(crate) fn ordered_to_primitive(
+    ordered: Vec<u64>,
+    ptype: PType,
+    data: &BinnedData,
+    validity: Validity,
+) -> PrimitiveArray {
+    if ptype == PType::U64 {
+        return PrimitiveArray::new(Buffer::from(ordered), validity);
+    }
+    match_each_ordered_ptype!(ptype, data, |T, convert| {
+        let values: Buffer<T> = ordered.into_iter().map(convert).collect();
+        PrimitiveArray::new(values, validity)
+    })
 }
 
 /// Convert a single ordered value with the same rules as bulk decode.
