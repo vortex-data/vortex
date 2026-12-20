@@ -516,16 +516,17 @@ impl EncryptionSpec {
             fb::EncryptionAlgorithm::AesGcm => EncryptionAlgorithm::AesGcm,
             other => vortex_bail!("Unsupported encryption algorithm {}", other.0),
         };
+        let unique = fb.aad_file_unique().map(|v| v.bytes()).unwrap_or_default();
+        if algorithm == EncryptionAlgorithm::AesGcm && unique.len() != AAD_FILE_UNIQUE_LEN {
+            vortex_bail!("AES-GCM requires {AAD_FILE_UNIQUE_LEN} file-unique AAD bytes");
+        }
         Ok(Self {
             algorithm,
             key_metadata: fb
                 .key_metadata()
                 .map(|bytes| Arc::from(bytes.bytes()))
                 .unwrap_or_else(|| Arc::from([])),
-            aad_file_unique: fb
-                .aad_file_unique()
-                .map(|bytes| Arc::from(bytes.bytes()))
-                .unwrap_or_else(|| Arc::from([])),
+            aad_file_unique: Arc::from(unique),
             requires_aad_prefix: fb.requires_aad_prefix(),
         })
     }
