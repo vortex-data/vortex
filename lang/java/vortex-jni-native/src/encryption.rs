@@ -11,8 +11,12 @@ use jni::JValue;
 use jni::JavaVM;
 use jni::objects::JByteArray;
 use jni::objects::JObject;
+use jni::objects::JObjectArray;
+use jni::objects::JString;
 use jni::refs::Global;
 use jni::strings::JNIStr;
+use vortex::dtype::Field;
+use vortex::dtype::FieldPath;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::file::encryption::EncryptionKey;
@@ -58,6 +62,19 @@ pub(crate) fn extract_key_config(env: &mut Env, obj: &JObject) -> Result<KeyConf
     Ok(KeyConfig::new(key, metadata))
 }
 
+fn extract_string_array(env: &mut Env, arr: &JObjectArray) -> Result<Vec<String>, JNIError> {
+    let len = arr.len(env)?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = arr.get_element(env, i)?;
+        let jstr = env.cast_local::<JString>(elem)?;
+        let s = jstr.try_to_string(env)?;
+        env.delete_local_ref(jstr);
+        out.push(s);
+    }
+    Ok(out)
+}
+
 /// Extract an optional `dev.vortex.api.FileEncryption` into a Rust [`FileEncryption`].
 pub(crate) fn extract_file_encryption(
     env: &mut Env,
@@ -81,6 +98,44 @@ pub(crate) fn extract_file_encryption(
     if let Some(aad_prefix) = extract_optional_bytes(env, obj, jni::jni_str!("rawAadPrefix"))? {
         encryption = encryption.with_aad_prefix(aad_prefix);
     }
+
+    let field_paths_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyPaths"),
+            jni::jni_sig!("()[[Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let field_paths_arr = env.cast_local::<JObjectArray>(field_paths_obj)?;
+    let field_count = field_paths_arr.len(env)?;
+
+    let field_configs_obj = env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyConfigs"),
+            jni::jni_sig!("()[Ldev/vortex/api/KeyConfig;"),
+            &[],
+        )?
+        .l()?;
+    let field_configs_arr = env.cast_local::<JObjectArray>(field_configs_obj)?;
+
+    for i in 0..field_count {
+        let path_obj = field_paths_arr.get_element(env, i)?;
+        let path_arr = env.cast_local::<JObjectArray>(path_obj)?;
+        let parts = extract_string_array(env, &path_arr)?;
+        env.delete_local_ref(path_arr);
+
+        let cfg_obj = field_configs_arr.get_element(env, i)?;
+        let cfg = extract_key_config(env, &cfg_obj)?;
+        env.delete_local_ref(cfg_obj);
+
+        let field_path = FieldPath::from_iter(parts.iter().map(|s| Field::from(s.as_str())));
+        encryption = encryption.with_field_key(field_path, cfg);
+    }
+    env.delete_local_ref(field_paths_arr);
+    env.delete_local_ref(field_configs_arr);
+
     Ok(Some(encryption))
 }
 
@@ -145,6 +200,17 @@ pub(crate) fn extract_file_decryption(
         .z()?
     {
         decryption = decryption.with_plaintext_cache();
+    }
+    if !env
+        .call_method(
+            obj,
+            jni::jni_str!("fieldKeyStatistics"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        decryption = decryption.without_field_key_statistics();
     }
     Ok(Some(decryption))
 }
