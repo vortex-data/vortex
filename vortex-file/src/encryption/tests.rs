@@ -439,8 +439,21 @@ async fn plaintext_cache_requires_field_key() -> VortexResult<()> {
     read_field(&file, SECRET_COLUMN).await?;
 
     let file = open(FileDecryption::new(keys(false))).await?;
+    let stats = file.footer().statistics().vortex_expect("file statistics");
+    assert!(stats.aggregates()[0].is_empty());
+    assert!(!stats.aggregates()[2].is_empty());
     read_field(&file, "numbers").await?;
     expect_err(read_field(&file, SECRET_COLUMN).await, "access denied");
+
+    // A failed lookup belongs to the restricted open. It must not suppress the
+    // same field's statistics or segments when a reader regains access.
+    let restored = open(decryption()).await?;
+    let stats = restored
+        .footer()
+        .statistics()
+        .vortex_expect("file statistics");
+    assert!(!stats.aggregates()[0].is_empty());
+    assert_reads_all(&restored).await?;
     Ok(())
 }
 
@@ -712,7 +725,7 @@ async fn field_key() -> VortexResult<()> {
 
     // A virtual schema clears the old statistics and their field assignments, but
     // the segment keys are still needed to read the underlying layouts.
-    let replaced = footer.with_root_layout(footer.layout().clone());
+    let replaced = footer.with_root_layout(Arc::clone(footer.layout()));
     assert_eq!(replaced.encryption_specs(), footer.encryption_specs());
     assert!(replaced.statistics().is_none());
     assert!(replaced.statistics_encryption().is_empty());
