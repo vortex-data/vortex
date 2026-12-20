@@ -420,4 +420,80 @@ public final class EncryptionTest {
                 .encryption(conflictingMetadata)
                 .build());
     }
+
+    @Test
+    void plaintextFooterAndPlaintextFields() throws IOException {
+        byte[] footerKey = makeKey(32, 0x19);
+        byte[] secretKey = makeKey(32, 0x91);
+        byte[] footerId = "footer".getBytes(UTF_8);
+        byte[] secretId = "secret".getBytes(UTF_8);
+
+        FileEncryption encryption = FileEncryption.builder(KeyConfig.of(footerKey, footerId))
+                .plaintextFooter(true)
+                .plaintextFields(true)
+                .fieldKey("secret", KeyConfig.of(secretKey, secretId))
+                .build();
+
+        BufferAllocator alloc = ArrowAllocation.rootAllocator();
+        Session session = encryptingSession();
+        MemoryWritable writable = new MemoryWritable();
+        try (VortexWriter writer = VortexWriter.builder(session, writable, sampleSchema(), alloc)
+                .putMetadata("m", "encrypted-meta".getBytes(UTF_8))
+                .encryption(encryption)
+                .build()) {
+            writeSampleBatch(writer, alloc, 7, List.of("classified"));
+            writer.close();
+        }
+
+        MemoryReadable readable = new MemoryReadable("mem://plaintext-footer.vortex", writable.bytes());
+
+        // Keyless reader can inspect schema, splits, and plaintext column `id`, but cannot read `secret` or metadata.
+        assertEquals(2L, NativeFiles.splits(session, readable).length);
+        assertThrows(RuntimeException.class, () -> NativeFiles.readMetadata(session, readable));
+        try (DataSource keyless = DataSource.open(session, readable)) {
+            assertEquals(
+                    List.of("id", "secret"),
+                    keyless.arrowSchema(alloc).getFields().stream()
+                            .map(Field::getName)
+                            .toList());
+            Expression idOnly = Expression.pack(new String[] {"id"}, new Expression[] {Expression.column("id")}, false);
+            Scan scan = keyless.scan(ScanOptions.builder().projection(idOnly).build());
+            List<Integer> ids = new ArrayList<>();
+            while (scan.hasNext()) {
+                Partition p = scan.next();
+                try (ArrowReader reader = p.scanArrow(alloc)) {
+                    while (reader.loadNextBatch()) {
+                        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                        IntVector vec = (IntVector) root.getVector("id");
+                        for (int i = 0; i < root.getRowCount(); i++) {
+                            ids.add(vec.get(i));
+                        }
+                    }
+                }
+            }
+            assertEquals(List.of(7), ids);
+            assertThrows(IOException.class, () -> readRows(keyless, alloc, ScanOptions.of()));
+        }
+
+        // Wrong footer key fails GMAC footer signature verification; valid keys read everything.
+        byte[] wrongFooterKey = makeKey(32, 0x99);
+        assertThrows(
+                RuntimeException.class, () -> DataSource.open(session, readable, FileDecryption.of(wrongFooterKey)));
+
+        FileDecryption valid = FileDecryption.of(metadata -> {
+            if (Arrays.equals(metadata, footerId)) {
+                return footerKey;
+            }
+            if (Arrays.equals(metadata, secretId)) {
+                return secretKey;
+            }
+            throw new IOException("unknown key");
+        });
+        assertArrayEquals(
+                "encrypted-meta".getBytes(UTF_8),
+                NativeFiles.readMetadata(session, readable, valid).get("m"));
+        try (DataSource ds = DataSource.open(session, readable, valid)) {
+            assertEquals(List.of("7:classified"), readRows(ds, alloc, ScanOptions.of()));
+        }
+    }
 }

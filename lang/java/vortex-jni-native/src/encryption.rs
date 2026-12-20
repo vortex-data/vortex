@@ -98,6 +98,28 @@ pub(crate) fn extract_file_encryption(
     if let Some(aad_prefix) = extract_optional_bytes(env, obj, jni::jni_str!("rawAadPrefix"))? {
         encryption = encryption.with_aad_prefix(aad_prefix);
     }
+    if env
+        .call_method(
+            obj,
+            jni::jni_str!("plaintextFooter"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        encryption = encryption.with_plaintext_footer();
+    }
+    if env
+        .call_method(
+            obj,
+            jni::jni_str!("plaintextFields"),
+            jni::jni_sig!("()Z"),
+            &[],
+        )?
+        .z()?
+    {
+        encryption = encryption.with_plaintext_fields();
+    }
 
     let field_paths_obj = env
         .call_method(

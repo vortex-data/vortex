@@ -24,6 +24,8 @@ public final class FileEncryption {
     private final KeyConfig footerKey;
     private final byte[] aadPrefix;
     private final List<FieldKeyBinding> fieldKeys;
+    private final boolean plaintextFooter;
+    private final boolean plaintextFields;
 
     private record FieldKeyBinding(List<String> path, KeyConfig key) {}
 
@@ -31,6 +33,8 @@ public final class FileEncryption {
         this.footerKey = builder.footerKey;
         this.aadPrefix = builder.aadPrefix;
         this.fieldKeys = List.copyOf(builder.fieldKeys);
+        this.plaintextFooter = builder.plaintextFooter;
+        this.plaintextFields = builder.plaintextFields;
     }
 
     /** Encrypt the file with {@code footerKey} and default options. */
@@ -63,6 +67,16 @@ public final class FileEncryption {
         return Optional.ofNullable(aadPrefix).map(byte[]::clone);
     }
 
+    /** Whether the footer is stored in plaintext and signed with {@link #footerKey()}. */
+    public boolean plaintextFooter() {
+        return plaintextFooter;
+    }
+
+    /** Whether fields without a field key of their own are stored in plaintext. */
+    public boolean plaintextFields() {
+        return plaintextFields;
+    }
+
     byte[] rawAadPrefix() {
         return aadPrefix;
     }
@@ -88,9 +102,29 @@ public final class FileEncryption {
         private final KeyConfig footerKey;
         private byte[] aadPrefix;
         private final List<FieldKeyBinding> fieldKeys = new ArrayList<>();
+        private boolean plaintextFooter;
+        private boolean plaintextFields;
 
         private Builder(KeyConfig footerKey) {
             this.footerKey = Objects.requireNonNull(footerKey, "footerKey");
+        }
+
+        /**
+         * Store the footer, layout, dtype, and shared statistics in plaintext, signed with {@link #footerKey()}.
+         * Readers without decryption keys can inspect the schema and read plaintext fields, while readers with the
+         * footer key verify the footer signature. User metadata segments remain encrypted.
+         */
+        public Builder plaintextFooter(boolean plaintextFooter) {
+            this.plaintextFooter = plaintextFooter;
+            return this;
+        }
+
+        /**
+         * Store fields without a field key of their own in plaintext instead of encrypting them with the footer key.
+         */
+        public Builder plaintextFields(boolean plaintextFields) {
+            this.plaintextFields = plaintextFields;
+            return this;
         }
 
         /**
