@@ -47,6 +47,7 @@ mod tests;
 mod validity;
 mod value;
 
+pub(crate) use chain::FilterSink;
 pub(crate) use chain::FusedChain;
 pub(crate) use chain::fusable_ptype;
 pub use program::BlockProgram;

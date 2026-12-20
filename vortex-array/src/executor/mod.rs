@@ -27,6 +27,9 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_mask::Mask;
+use vortex_mask::MaskValues;
+use vortex_mask::MaskValuesRef;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
@@ -44,6 +47,7 @@ use crate::arrays::Filter;
 use crate::arrays::ScalarFn;
 use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::block::BlockOp;
+use crate::block::FilterSink;
 use crate::block::FusedChain;
 use crate::block::MAX_UNFUSED_LEN;
 use crate::block::fusable_ptype;
@@ -208,11 +212,36 @@ impl ArrayRef {
     /// Step 2b is skipped while `current_builder` is active. `AppendChild` partially consumes an
     /// array: some slots already live in the builder, so a parent rewrite would observe
     /// inconsistent state and could lose or duplicate accumulated builder data.
-    #[allow(clippy::cognitive_complexity)]
     pub fn execute_until<M: Matcher + 'static>(
         self,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        match self.execute_until_inner::<M>(ctx, None)? {
+            Executed::Array(array) => Ok(array),
+            Executed::Sunk => vortex_bail!("an execution without a sink sank its result"),
+        }
+    }
+
+    /// [`execute_until`](Self::execute_until) a filter, handing `sink` the fused chain that
+    /// produces the filter's child instead of driving it, when there is one directly below the
+    /// filter. Returns `None` when `sink` took the result.
+    pub(crate) fn execute_until_or_sink<M: Matcher + 'static>(
+        self,
+        sink: &mut dyn FilterSink,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        Ok(match self.execute_until_inner::<M>(ctx, Some(sink))? {
+            Executed::Array(array) => Some(array),
+            Executed::Sunk => None,
+        })
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    fn execute_until_inner<'s, M: Matcher + 'static>(
+        self,
+        ctx: &mut ExecutionCtx,
+        mut sink: Option<&mut (dyn FilterSink + 's)>,
+    ) -> VortexResult<Executed> {
         // Cloning the context's kernels releases the borrow of `ctx`, which the kernels need.
         let ctx_kernels = Arc::clone(&ctx.kernels);
 
@@ -266,13 +295,14 @@ impl ArrayRef {
                 // instead of being put back, and the chain is driven in place of the parents
                 // that extend it.
                 if done_canonical && current_builder.is_none() {
-                    match try_fuse(&mut stack, current_array, ctx)? {
-                        Ok(driven) => {
+                    match try_fuse(&mut stack, current_array, sink.as_deref_mut(), ctx)? {
+                        Fused::Driven(driven) => {
                             current_array = driven;
                             child_rewritten = false;
                             continue;
                         }
-                        Err(child) => current_array = child,
+                        Fused::Sunk => return Ok(Executed::Sunk),
+                        Fused::Declined(child) => current_array = child,
                     }
                 }
                 match stack.pop() {
@@ -286,7 +316,7 @@ impl ArrayRef {
                         // free when the array is already marked as optimized.
                         current_array = optimizer.optimize_array(&current_array)?;
                         trace_op!(record_execute_until_return(&current_array));
-                        return Ok(current_array);
+                        return Ok(Executed::Array(current_array));
                     }
                     Some(frame) => {
                         let _slot_idx = frame.slot_idx;
@@ -437,13 +467,14 @@ impl ArrayRef {
             // it in their place. This edge had its execute_parent probes in 2a and 2b, so fusing
             // skips no kernel.
             if current_builder.is_none() {
-                match try_fuse(&mut stack, current_array, ctx)? {
-                    Ok(driven) => {
+                match try_fuse(&mut stack, current_array, sink.as_deref_mut(), ctx)? {
+                    Fused::Driven(driven) => {
                         current_array = driven;
                         child_rewritten = false;
                         continue;
                     }
-                    Err(child) => current_array = child,
+                    Fused::Sunk => return Ok(Executed::Sunk),
+                    Fused::Declined(child) => current_array = child,
                 }
             }
 
@@ -597,25 +628,48 @@ impl ArrayRef {
     }
 }
 
+/// What an execution produced.
+enum Executed {
+    /// The array it executed to.
+    Array(ArrayRef),
+    /// Nothing: a [`FilterSink`] took the values of the filter at its root.
+    Sunk,
+}
+
+/// What [`try_fuse`] did with the array it was handed.
+enum Fused {
+    /// Drove a chain: the values of the last parent it reached, or of the filter above it.
+    Driven(ArrayRef),
+    /// Handed the chain under the root filter to the execution's [`FilterSink`].
+    Sunk,
+    /// Nothing: the array, handed back.
+    Declined(ArrayRef),
+}
+
 /// On the way up, start a block program from `child` with the spine parent suspended on the top
 /// of the stack, extend it with each spine parent above that transforms blocks, popping their
 /// frames, and drive it: the values of the last parent it reached. Returns `child` back if the
 /// first parent has no op, or `child` is not a leaf yet.
+///
+/// When the chain stops under a filter, the filter is the program's last stage: the chain is
+/// driven filtered, in place of the filter, so the rows it drops are never written out. A filter
+/// at the root of an execution with a `sink` hands the chain to the sink instead.
 fn try_fuse(
     stack: &mut Vec<StackFrame>,
     child: ArrayRef,
+    sink: Option<&mut (dyn FilterSink + '_)>,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Result<ArrayRef, ArrayRef>> {
+) -> VortexResult<Fused> {
     // The op first, so a parent without one costs no source.
     let Some(mut op) = take_op(stack, child.dtype(), ctx)? else {
-        return Ok(Err(child));
+        return fuse_leaf_under_filter(stack, child, sink, ctx);
     };
     let Some(mut source) = child.block_source(ctx)? else {
         // Not a leaf yet: the child executes, and the op waits in its frame for the result. A
         // chain that starts below reaches it there, so whether it would start a program alone
         // is decided only over a leaf.
         stack.last_mut().vortex_expect("the op's frame").op = Some(op);
-        return Ok(Err(child));
+        return Ok(Fused::Declined(child));
     };
     // An op that declines a program on its own still fuses under a fusing grandparent, or when
     // it overwrites the output that the source decodes into directly. The grandparent's frame
@@ -626,7 +680,7 @@ fn try_fuse(
         || (source.output_source().is_some() && overwrites_output(stack, &child, op.as_ref()));
     if !standalone {
         stack.last_mut().vortex_expect("the op's frame").fuse = false;
-        return Ok(Err(child));
+        return Ok(Fused::Declined(child));
     }
     ensure_child_invariants(&child, stack.last().vortex_expect("the op's frame"))?;
     let mut chain = FusedChain::start(&child, source)?;
@@ -638,6 +692,9 @@ fn try_fuse(
         let expected_dtype = parent.dtype().clone();
         chain.push(&parent, op)?;
         let Some(next) = take_op(stack, chain.dtype(), ctx)? else {
+            if let Some(mask) = filter_above(stack) {
+                return drive_under_filter(stack, chain, &mask, sink, ctx);
+            }
             let driven = chain.drive(ctx)?;
             vortex_ensure_eq!(
                 driven.len(),
@@ -649,9 +706,84 @@ fn try_fuse(
                 &expected_dtype,
                 "Fused chain result dtype mismatch"
             );
-            return Ok(Ok(driven));
+            return Ok(Fused::Driven(driven));
         };
         op = next;
+    }
+}
+
+/// Start a program with no ops from `child`, a leaf directly under a filter, so that the filter
+/// is the program's only stage: the leaf decodes a block at a time and each block is compacted
+/// while it is in scratch, rather than the leaf decoding every row and the filter then copying
+/// the rows it keeps.
+///
+/// A canonical child is left to the filter, which gathers from its buffer directly. So is a child
+/// of at most [`MAX_UNFUSED_LEN`] rows, whose decoded rows stay in cache. The filter's
+/// execute-parent kernels have already declined `child`: this runs after their probes.
+fn fuse_leaf_under_filter(
+    stack: &mut Vec<StackFrame>,
+    child: ArrayRef,
+    sink: Option<&mut (dyn FilterSink + '_)>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Fused> {
+    let Some(mask) = filter_above(stack) else {
+        return Ok(Fused::Declined(child));
+    };
+    if AnyCanonical::matches(&child)
+        || child.len() <= MAX_UNFUSED_LEN
+        || fusable_ptype(&child).is_none()
+    {
+        return Ok(Fused::Declined(child));
+    }
+    let Some(source) = child.block_source(ctx)? else {
+        return Ok(Fused::Declined(child));
+    };
+    let chain = FusedChain::start(&child, source)?;
+    // Release the leaf, so a buffer it owned is again the source's alone.
+    drop(child);
+    drive_under_filter(stack, chain, &mask, sink, ctx)
+}
+
+/// Drive `chain` with the filter on the top of the stack, whose rows `mask` selects, as its last
+/// stage, in place of the filter: into a new array, or into the execution's `sink` when the
+/// filter is the root.
+fn drive_under_filter(
+    stack: &mut Vec<StackFrame>,
+    chain: FusedChain,
+    mask: &MaskValues,
+    sink: Option<&mut (dyn FilterSink + '_)>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Fused> {
+    // The filter's frame stands for the filter, whose values these are.
+    let frame = stack.pop().vortex_expect("the filter's frame");
+    if stack.is_empty()
+        && let Some(sink) = sink
+    {
+        sink.sink(chain, mask, ctx)?;
+        return Ok(Fused::Sunk);
+    }
+    let driven = chain.drive_filtered(mask, ctx)?;
+    vortex_ensure_eq!(
+        driven.len(),
+        frame.parent_array.len(),
+        "Filtered chain result length mismatch"
+    );
+    Ok(Fused::Driven(driven))
+}
+
+/// The mask of the filter suspended on the top of the stack while its child executes, if it
+/// selects some rows but not all and no builder is active there. A chain below such a filter can
+/// run the filter as its last stage. The filter's execute-parent kernels and reduce rules have
+/// already declined the chain's top parent, which reached the filter as its child.
+fn filter_above(stack: &[StackFrame]) -> Option<MaskValuesRef> {
+    let frame = stack.last()?;
+    if frame.parent_builder.is_some() || frame.slot_idx != 0 {
+        return None;
+    }
+    let filter = frame.parent_array.as_opt::<Filter>()?;
+    match filter.data().filter_mask() {
+        Mask::Values(values) => Some(MaskValuesRef::clone(values)),
+        Mask::AllTrue(_) | Mask::AllFalse(_) => None,
     }
 }
 

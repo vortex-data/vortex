@@ -459,6 +459,29 @@ mod tests {
         session
     });
 
+    /// BitPacked's filter kernel declines blocked widths, so a filter over them is the only stage
+    /// of a block program from the BitPacked leaf: each block is unpacked into scratch and
+    /// compacted there, instead of unpacking every row and then filtering. The filter keeps the
+    /// validity of its rows, and a block it selects nothing from is still filled.
+    #[test]
+    fn filter_over_blocked_widths_unpacks_into_scratch() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let widths = [3, 11, 0, 7];
+        let input =
+            PrimitiveArray::from_option_iter((0..4000u32).map(|row| {
+                (row % 29 != 0).then_some(row & ((1 << widths[row as usize / 1024]) - 1))
+            }));
+        let packed = bitpack_encode_blocked(&input, &widths, Some(0), &mut ctx)?.into_array();
+        let mask = vortex_mask::Mask::from_iter(
+            (0..4000).map(|row| row % 3 != 0 && !(1024..2048).contains(&row)),
+        );
+        let filtered = packed.filter(mask.clone())?;
+        let trace = fusion::fusion_trace(filtered.clone(), &SESSION)?;
+        assert!(trace.contains("drive filtered ops=0 len=4000"), "{trace}");
+        assert_arrays_eq!(filtered, input.into_array().filter(mask)?, &mut ctx);
+        Ok(())
+    }
+
     #[test]
     fn blocked_widths_under_a_parent() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();

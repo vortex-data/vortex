@@ -3,9 +3,12 @@
 
 //! The fused chain the executor carries up its stack while it builds a block program.
 
+use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 
 use super::BlockOp;
 use super::BlockProgram;
@@ -15,6 +18,7 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::ExtensionArray;
 use crate::dtype::DType;
+use crate::dtype::NativePType;
 use crate::dtype::PType;
 use crate::stats::StatsSet;
 use crate::trace_op;
@@ -81,6 +85,54 @@ impl FusedChain {
             _ => values.with_stats_set(self.stats).into_array(),
         })
     }
+}
+
+impl FusedChain {
+    /// Run the program, keeping only the rows `mask` selects: the values of a filter over the
+    /// parent the chain stands for. The rows the filter drops never leave the program's scratch.
+    pub(crate) fn drive_filtered(
+        self,
+        mask: &MaskValues,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let values = self
+            .program
+            .run_filtered(mask, self.dtype.nullability(), ctx)?;
+        Ok(match &self.dtype {
+            DType::Extension(ext) => {
+                ExtensionArray::try_new(ext.clone(), values.into_array())?.into_array()
+            }
+            _ => values.into_array(),
+        })
+    }
+
+    /// Run the program and append the values of the rows `mask` selects to `out`, returning
+    /// their validity. The chain must produce values of type `T`.
+    pub(crate) fn drive_filtered_into<T: NativePType>(
+        self,
+        mask: &MaskValues,
+        out: &mut BufferMut<T>,
+    ) -> VortexResult<Mask> {
+        trace_op!(record_block_drive_filtered(
+            self.program.ops(),
+            self.len,
+            mask.true_count(),
+            "builder"
+        ));
+        self.program.run_filtered_into(mask, out)
+    }
+}
+
+/// Receives a fused chain whose parent is the filter at the root of an execution, in place of
+/// the executor driving it into a new array. See [`crate::ArrayRef::execute_until_or_sink`].
+pub(crate) trait FilterSink {
+    /// Consume `chain`, whose rows `mask` filters.
+    fn sink(
+        &mut self,
+        chain: FusedChain,
+        mask: &MaskValues,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()>;
 }
 
 /// The primitive type of an array the executor can fuse: its own, or its storage type for an
