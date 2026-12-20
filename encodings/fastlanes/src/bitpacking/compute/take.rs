@@ -13,6 +13,7 @@ use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PiecewiseSequence;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
@@ -27,6 +28,7 @@ use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::patches::Patches;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
@@ -45,6 +47,7 @@ use crate::BitPacked;
 use crate::BitPackedArrayExt;
 use crate::BitWidthsView;
 use crate::FL_CHUNK_SIZE;
+use crate::take_chunks::check_indices;
 use crate::take_chunks::chunked_positions;
 use crate::take_chunks::nullable_positions;
 use crate::take_chunks::take_in_order;
@@ -77,6 +80,16 @@ impl TakeExecute for BitPacked {
         let BitWidthsView::Global(bit_width) = array.bit_widths() else {
             return Ok(None);
         };
+        if indices
+            .validity()?
+            .execute_mask(indices.len(), ctx)?
+            .all_false()
+        {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
         // If the indices are large enough, it's faster to flatten and take the primitive array.
         if indices.len() * FULL_ARRAY_DECODE_RATIO > array.len() {
             let prim = array.array().clone().execute::<PrimitiveArray>(ctx)?;
@@ -777,10 +790,8 @@ fn take_primitive<T: NativePType + BitPacking, I: IntegerPType>(
     }
 
     let index_validity = indices.validity()?.execute_mask(indices.len(), ctx)?;
-    // Like the rest of BitPacked's take, this trusts the caller for the bounds of valid indices: a
-    // check costs as much as the take for small batches of `u64` indices, which the baseline
-    // instruction set cannot compare in vectors.
     let indices_slice = indices.as_slice::<I>();
+    check_indices(indices_slice, &index_validity, array.len())?;
     let chunks = PackedChunks::new(array.packed_slice::<T>(), usize::from(bit_width));
     let offset = usize::from(array.offset());
     let sparse_limit = unpack_chunk_threshold::<T>();
@@ -903,6 +914,7 @@ mod tests {
     use vortex_array::builders::builder_with_capacity_in;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::take::test_take_conformance;
+    use vortex_array::compute::conformance::take::test_take_out_of_bounds;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
@@ -2027,6 +2039,15 @@ mod tests {
             .take(sparse_indices)?
             .execute::<PrimitiveArray>(&mut ctx);
         assert!(sparse_err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_take_bitpacked_out_of_bounds_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_iter(0u32..300).into_array();
+        let packed = BitPacked::encode(&values, 9, &mut ctx)?.into_array();
+        test_take_out_of_bounds(&packed, &mut ctx);
         Ok(())
     }
 }

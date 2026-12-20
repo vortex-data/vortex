@@ -4,6 +4,10 @@
 use num_traits::AsPrimitive;
 use num_traits::Zero;
 use vortex_error::VortexExpect;
+use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 
 use crate::BitBuffer;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -18,7 +22,7 @@ use crate::bit::get_bit_unchecked;
 // Vec
 const COLLECT_TO_VEC: usize = 4096;
 
-/// Select bits at indices into a new BitBuffer
+/// Select bits at indices into a new [`BitBuffer`], panicking if any valid index is out of bounds.
 pub fn take_bits<I>(
     bits: BitBufferView<'_>,
     indices: &[I],
@@ -27,55 +31,140 @@ pub fn take_bits<I>(
 where
     I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
 {
+    try_take_bits(bits, indices, validity).vortex_expect("take index out of bounds")
+}
+
+/// Select bits at indices into a new [`BitBuffer`], returning an error if any valid index is out
+/// of bounds.
+pub fn try_take_bits<I>(
+    bits: BitBufferView<'_>,
+    indices: &[I],
+    validity: Option<BitBufferView<'_>>,
+) -> VortexResult<BitBuffer>
+where
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
+{
     if let Some(validity) = validity {
-        assert_eq!(validity.len(), indices.len());
+        vortex_ensure_eq!(
+            validity.len(),
+            indices.len(),
+            "validity length must match indices length"
+        );
     }
 
-    if indices.is_empty() || bits.is_empty() {
-        return BitBuffer::new_unset(indices.len());
+    if indices.is_empty() {
+        return Ok(BitBuffer::new_unset(0));
     }
 
-    // If we don't have a lot of indices, mostly full/empty case is very fast.
-    // This is, for example, the case of comparing a dict to a constant.
-    if bits.len() <= indices.len() * 64 {
-        match bits.true_count() {
-            0 => return BitBuffer::new_unset(indices.len()),
-            count if count == bits.len() => return BitBuffer::new_set(indices.len()),
-            1 => {
-                let target = bits.select(0).vortex_expect("one set bit");
-                return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
-                    // SAFETY: we're already iterating over every index, a bound
-                    // is excessive
-                    unsafe { indices.get_unchecked(i) }.as_() == target
-                });
-            }
-            count if count == bits.len() - 1 => {
-                let target = first_unset(bits).vortex_expect("one unset bit");
-                return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
-                    // SAFETY: we're already iterating over every index, a bound
-                    // is excessive
-                    unsafe { indices.get_unchecked(i) }.as_() != target
-                });
-            }
-            _ => {}
+    if bits.is_empty() {
+        if let Some(validity) = validity {
+            vortex_ensure!(validity.true_count() == 0, "take index out of bounds");
+            return Ok(BitBuffer::new_unset(indices.len()));
         }
+        vortex_bail!("take index out of bounds");
     }
 
     let Some(validity) = validity else {
-        // iterating over indices here for a bounds check is faster than a
-        // per-element branch in [] operator.
+        // Iterating over indices here for a bounds check is faster than a per-element branch in
+        // the `[]` operator, and must happen before the nearly-full/empty fast paths.
         let first = indices[0];
         let (min, max) = indices
             .iter()
             .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-        assert!(
+        vortex_ensure!(
             min >= I::zero() && max.try_into().is_ok_and(|max| max < bits.len()),
             "take index out of bounds"
         );
-        return take_all_valid(bits, indices);
+
+        if let Some(taken) = try_take_nearly_constant(bits, indices, None)? {
+            return Ok(taken);
+        }
+        return Ok(take_all_valid(bits, indices));
     };
 
+    if let Some(taken) = try_take_nearly_constant(bits, indices, Some(validity))? {
+        return Ok(taken);
+    }
+
     take_nullable(bits, indices, validity)
+}
+
+/// Fast path for bitmaps that are all-zero, all-one, or differ at a single bit.
+///
+/// When `validity` is `None`, the caller has already verified every index is in bounds. When
+/// `validity` is `Some`, valid indices are checked only when one of the fast paths triggers.
+fn try_take_nearly_constant<I>(
+    bits: BitBufferView<'_>,
+    indices: &[I],
+    validity: Option<BitBufferView<'_>>,
+) -> VortexResult<Option<BitBuffer>>
+where
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
+{
+    if bits.len() > indices.len() * 64 {
+        return Ok(None);
+    }
+
+    match bits.true_count() {
+        0 => {
+            if let Some(validity) = validity {
+                validate_nullable_indices(indices, validity, bits.len())?;
+            }
+            Ok(Some(BitBuffer::new_unset(indices.len())))
+        }
+        count if count == bits.len() => {
+            if let Some(validity) = validity {
+                validate_nullable_indices(indices, validity, bits.len())?;
+            }
+            Ok(Some(BitBuffer::new_set(indices.len())))
+        }
+        1 => {
+            if let Some(validity) = validity {
+                validate_nullable_indices(indices, validity, bits.len())?;
+            }
+            let target = bits.select(0).vortex_expect("one set bit");
+            Ok(Some(BitBuffer::collect_bool_multiversioned(
+                indices.len(),
+                |i| {
+                    // SAFETY: we're already iterating over every index, a bound is excessive
+                    unsafe { indices.get_unchecked(i) }.as_() == target
+                },
+            )))
+        }
+        count if count == bits.len() - 1 => {
+            if let Some(validity) = validity {
+                validate_nullable_indices(indices, validity, bits.len())?;
+            }
+            let target = first_unset(bits).vortex_expect("one unset bit");
+            Ok(Some(BitBuffer::collect_bool_multiversioned(
+                indices.len(),
+                |i| {
+                    // SAFETY: we're already iterating over every index, a bound is excessive
+                    unsafe { indices.get_unchecked(i) }.as_() != target
+                },
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn validate_nullable_indices<I>(
+    indices: &[I],
+    validity: BitBufferView<'_>,
+    len: usize,
+) -> VortexResult<()>
+where
+    I: TryInto<usize> + Ord + Zero + Copy,
+{
+    for i in validity.set_indices() {
+        // SAFETY: `validity.len() == indices.len()`.
+        let idx = unsafe { *indices.get_unchecked(i) };
+        vortex_ensure!(
+            idx >= I::zero() && idx.try_into().is_ok_and(|u| u < len),
+            "take index out of bounds"
+        );
+    }
+    Ok(())
 }
 
 /// Takes the bits at `indices`, which the caller checked to be in bounds.
@@ -90,6 +179,7 @@ fn take_all_valid<I: AsPrimitive<usize>>(bits: BitBufferView<'_>, indices: &[I])
     #[cfg(target_arch = "x86_64")]
     if (bits.len() > COLLECT_TO_VEC || is_x86_feature_detected!("avx512f"))
         && let Some(taken) = gather(bits, indices, None)
+            .vortex_expect("all-valid indices were already checked to be in bounds")
     {
         return taken;
     }
@@ -113,14 +203,17 @@ fn take_all_valid<I: AsPrimitive<usize>>(bits: BitBufferView<'_>, indices: &[I])
 }
 
 /// Takes the bits at `indices` where `validity` is set. The other indices can hold any value.
-fn take_nullable<I: AsPrimitive<usize>>(
+fn take_nullable<I>(
     bits: BitBufferView<'_>,
     indices: &[I],
     validity: BitBufferView<'_>,
-) -> BitBuffer {
+) -> VortexResult<BitBuffer>
+where
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
+{
     #[cfg(target_arch = "x86_64")]
-    if let Some(taken) = gather(bits, indices, Some(validity)) {
-        return taken;
+    if let Some(taken) = gather(bits, indices, Some(validity))? {
+        return Ok(taken);
     }
 
     if bits.len() <= COLLECT_TO_VEC {
@@ -148,7 +241,7 @@ fn gather<I: AsPrimitive<usize>>(
     bits: BitBufferView<'_>,
     indices: &[I],
     validity: Option<BitBufferView<'_>>,
-) -> Option<BitBuffer> {
+) -> VortexResult<Option<BitBuffer>> {
     if bits.len() > COLLECT_TO_VEC {
         return avx2::take(bits, indices, validity);
     }
@@ -157,14 +250,32 @@ fn gather<I: AsPrimitive<usize>>(
     avx2::take(BitBufferView::new(&padded, bits.len()), indices, validity)
 }
 
+#[inline]
+fn index_to_usize_checked<I>(idx: I) -> usize
+where
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
+{
+    if const { size_of::<I>() > size_of::<usize>() } {
+        if idx < I::zero() {
+            usize::MAX
+        } else {
+            idx.try_into().unwrap_or(usize::MAX)
+        }
+    } else {
+        // Signed types `<= usize` sign-extend negative values to `>= isize::MAX as usize`, which
+        // always exceeds `max_index < bits.len() <= isize::MAX`.
+        idx.as_()
+    }
+}
+
 fn take_with_validity<I>(
     indices: &[I],
     validity: BitBufferView<'_>,
     max_index: usize,
     read: impl Fn(usize) -> bool,
-) -> BitBuffer
+) -> VortexResult<BitBuffer>
 where
-    I: AsPrimitive<usize>,
+    I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
 {
     let total = indices.len();
     let groups = total / 8;
@@ -188,7 +299,7 @@ where
         let mut packed = 0u8;
         for bit in 0..8 {
             // SAFETY: full groups stay within indices
-            let idx = unsafe { indices.get_unchecked(group * 8 + bit) }.as_();
+            let idx = index_to_usize_checked(unsafe { *indices.get_unchecked(group * 8 + bit) });
             let keep = (usize::from(valid >> bit) & 1).wrapping_neg();
             let masked = idx & keep;
             let clamped = masked.min(max_index);
@@ -199,11 +310,11 @@ where
         unsafe { out.push_unchecked(packed) };
     }
 
-    assert_eq!(violations, 0, "take index out of bounds");
+    vortex_ensure!(violations == 0, "take index out of bounds");
 
     let tail = total % 8;
     if tail == 0 {
-        return BitBuffer::new(out.freeze(), total);
+        return Ok(BitBuffer::new(out.freeze(), total));
     }
 
     let start = groups * 8;
@@ -212,17 +323,17 @@ where
     for bit in 0..tail {
         let pos = start + bit;
         // SAFETY: pos stays within indices
-        let idx = unsafe { indices.get_unchecked(pos) }.as_();
+        let idx = index_to_usize_checked(unsafe { *indices.get_unchecked(pos) });
         // SAFETY: validity has same length as indices
         let keep =
             (unsafe { get_bit_unchecked(ptr, validity_offset + pos) } as usize).wrapping_neg();
         let masked = idx & keep;
-        assert!(masked <= max_index, "take index out of bounds");
+        vortex_ensure!(masked <= max_index, "take index out of bounds");
         packed |= (read(masked) as u8) << bit;
     }
     // SAFETY: out has sufficient capacity
     unsafe { out.push_unchecked(packed) };
-    BitBuffer::new(out.freeze(), total)
+    Ok(BitBuffer::new(out.freeze(), total))
 }
 
 /// Expands each bit into a bool, with a table that holds the 8 bools of each byte value.
@@ -344,6 +455,7 @@ mod tests {
     use rstest::rstest;
 
     use super::take_bits;
+    use super::try_take_bits;
     use crate::BitBuffer;
 
     fn random_bits(len: usize) -> BitBuffer {
@@ -539,5 +651,45 @@ mod tests {
         // `1u128 << 64` truncates to 0 via `as usize`, which previously bypassed `max.as_() < 10`
         // and let `999u128` read out of bounds.
         let _taken = take_bits(bits.as_view(), &[999u128, 1u128 << 64], None);
+    }
+
+    #[test]
+    fn try_take_bits_rejects_out_of_bounds_fast_paths() {
+        // Empty source with valid index must fail; all-null validity still succeeds.
+        let empty = BitBuffer::new_unset(0);
+        assert!(try_take_bits(empty.as_view(), &[0u32], None).is_err());
+        let all_valid = BitBuffer::new_set(1);
+        assert!(try_take_bits(empty.as_view(), &[0u32], Some(all_valid.as_view())).is_err());
+        let all_null = BitBuffer::new_unset(1);
+        assert_eq!(
+            try_take_bits(empty.as_view(), &[99u32], Some(all_null.as_view())).unwrap(),
+            BitBuffer::new_unset(1)
+        );
+
+        // Nearly-constant fast paths (0, len, 1, len-1 set bits) must still bounds check.
+        let validity = BitBuffer::from(vec![true, false]);
+        for bits in [
+            BitBuffer::new_unset(10),
+            BitBuffer::new_set(10),
+            BitBuffer::collect_bool(10, |i| i == 3),
+            BitBuffer::collect_bool(10, |i| i != 3),
+        ] {
+            assert!(try_take_bits(bits.as_view(), &[0u32, 10], None).is_err());
+            assert!(try_take_bits(bits.as_view(), &[-1i8, 0], None).is_err());
+            assert!(try_take_bits(bits.as_view(), &[10u32, 99], Some(validity.as_view())).is_err());
+            assert!(try_take_bits(bits.as_view(), &[0u32, 99], Some(validity.as_view())).is_ok());
+        }
+
+        // Wide nullable index truncation must not silently wrap to 0.
+        let mixed = BitBuffer::collect_bool(10, |i| i % 2 == 0);
+        let valid_first = BitBuffer::from(vec![true, false]);
+        assert!(
+            try_take_bits(
+                mixed.as_view(),
+                &[1u128 << 64, 0],
+                Some(valid_first.as_view())
+            )
+            .is_err()
+        );
     }
 }

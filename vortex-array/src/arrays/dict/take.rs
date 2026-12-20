@@ -3,6 +3,7 @@
 
 use smallvec::SmallVec;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 
 use super::Dict;
@@ -274,15 +275,21 @@ impl ExecuteParentKernel<Constant> for DictConstantCodesKernel {
         if child_idx != 0 || parent.is_empty() {
             return Ok(None);
         }
-        let value = match array.scalar().as_primitive().as_::<usize>() {
-            Some(code) => match parent.values().execute_scalar(code, ctx) {
+        let code = array.scalar().as_primitive();
+        let value = match code.as_opt::<usize>() {
+            Some(Some(code)) => match parent.values().execute_scalar(code, ctx) {
                 Ok(scalar) => scalar.cast(parent.dtype())?,
                 // Invalid extension values must not prevent storage access or structural
                 // operations.
                 Err(_) if parent.values().is::<Extension>() => return Ok(None),
                 Err(err) => return Err(err),
             },
-            None => Scalar::null(parent.dtype().as_nullable()),
+            Some(None) => Scalar::null(parent.dtype().as_nullable()),
+            None => vortex_bail!(
+                "index {} out of bounds from 0 to {}",
+                code,
+                parent.values().len()
+            ),
         };
 
         Ok(Some(ConstantArray::new(value, parent.len()).into_array()))

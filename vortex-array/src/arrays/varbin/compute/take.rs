@@ -15,7 +15,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
-use vortex_error::vortex_panic;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
 
@@ -23,12 +22,16 @@ use crate::ArrayRef;
 use crate::Columnar;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::arrays::ConstantArray;
 use crate::arrays::PiecewiseSequence;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBin;
 use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::try_piece_range;
+use crate::arrays::dict::validate_take_indices;
+use crate::arrays::dict::validate_unsigned_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
@@ -43,6 +46,7 @@ use crate::dtype::UnsignedPType;
 use crate::executor::ExecutionCtx;
 use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
+use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 /// The widened offset type used for a taken `VarBinArray`: offsets are widened to at least 32 bits
@@ -147,6 +151,14 @@ impl TakeExecute for VarBin {
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let indices_mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        if matches!(indices_mask, Mask::AllFalse(_)) {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
+
         let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
         let last_offset = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
@@ -167,10 +179,6 @@ impl TakeExecute for VarBin {
         let validity = array.validity()?.take(indices)?;
 
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
-        let indices_mask = indices
-            .as_ref()
-            .validity()?
-            .execute_mask(indices.as_ref().len(), ctx)?;
 
         let views = match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
             match_each_integer_ptype!(indices.ptype(), |I| {
@@ -179,7 +187,7 @@ impl TakeExecute for VarBin {
                     data.as_slice(),
                     indices.as_slice::<I>(),
                     &indices_mask,
-                )
+                )?
             })
         });
 
@@ -198,7 +206,9 @@ fn take_views<O: UnsignedPType, I: IntegerPType + AsPrimitive<usize>>(
     data: &[u8],
     indices: &[I],
     mask: &Mask,
-) -> Buffer<BinaryView> {
+) -> VortexResult<Buffer<BinaryView>> {
+    validate_take_indices(indices, mask, offsets.len().saturating_sub(1))?;
+
     let build = |idx: usize| -> BinaryView {
         let start: usize = offsets[idx].as_();
         let stop: usize = offsets[idx + 1].as_();
@@ -217,7 +227,7 @@ fn take_views<O: UnsignedPType, I: IntegerPType + AsPrimitive<usize>>(
         }
     };
 
-    match mask.bit_buffer() {
+    Ok(match mask.bit_buffer() {
         AllOr::All => Buffer::from_trusted_len_iter(indices.iter().map(|i| build(i.as_()))),
         AllOr::None => {
             Buffer::from_trusted_len_iter(iter::repeat_n(BinaryView::default(), indices.len()))
@@ -231,7 +241,7 @@ fn take_views<O: UnsignedPType, I: IntegerPType + AsPrimitive<usize>>(
                 }
             }))
         }
-    }
+    })
 }
 
 /// Take from a VarBin. Referenced bytes are copied
@@ -266,10 +276,17 @@ pub fn take_varbin(
     // offsets get widened to either 32- or 64-bit (to avoid overflow); the built output offsets
     // are reinterpreted back to `out_offset_ptype` to preserve the result's offset signedness.
     let out_offset_ptype = taken_offset_ptype(offsets.ptype());
+    let orig_indices_ptype = indices.ptype();
     let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
-    let indices = indices.reinterpret_cast(indices.ptype().to_unsigned());
+    let indices = indices.reinterpret_cast(orig_indices_ptype.to_unsigned());
 
     match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+        validate_unsigned_take_indices(
+            indices.as_slice::<I>(),
+            orig_indices_ptype,
+            &indices_validity,
+            array.len(),
+        )?;
         match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
             take::<I, O>(
                 dtype,
@@ -303,7 +320,7 @@ fn take_contiguous_ranges(
 
     let result = match lengths {
         Columnar::Constant(lengths) => {
-            let length = constant_unsigned_usize(&lengths);
+            let length = constant_unsigned_usize(&lengths)?;
             gather_slices_constant_dispatch(
                 &starts,
                 length,
@@ -366,9 +383,7 @@ fn take<Index: IntegerPType, Offset: IntegerPType>(
     let mut current_offset = 0usize;
 
     for &idx in indices {
-        let idx = idx
-            .to_usize()
-            .unwrap_or_else(|| vortex_panic!("Failed to convert index to usize: {}", idx));
+        let idx: usize = idx.as_();
         let start = offsets[idx];
         let stop = offsets[idx + 1];
 
@@ -380,10 +395,8 @@ fn take<Index: IntegerPType, Offset: IntegerPType>(
 
     let mut new_data = ByteBufferMut::with_capacity(current_offset);
 
-    for idx in indices {
-        let idx = idx
-            .to_usize()
-            .unwrap_or_else(|| vortex_panic!("Failed to convert index to usize: {}", idx));
+    for &idx in indices {
+        let idx: usize = idx.as_();
         let start = offsets[idx]
             .to_usize()
             .vortex_expect("Failed to cast max offset to usize");
@@ -442,7 +455,7 @@ fn gather_slices_constant_start_dispatch<S>(
     out_offset_ptype: PType,
 ) -> VortexResult<GatheredPiecewiseVarBin>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
 {
     match offsets.ptype() {
         PType::U8 => gather_slices_constant_length::<S, u8>(
@@ -510,7 +523,7 @@ fn gather_slices_start_dispatch<S>(
     out_offset_ptype: PType,
 ) -> VortexResult<GatheredPiecewiseVarBin>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
 {
     match_each_unsigned_integer_ptype!(lengths.ptype(), |L| {
         gather_slices_start_length_dispatch::<S, L>(
@@ -533,8 +546,8 @@ fn gather_slices_start_length_dispatch<S, L>(
     out_offset_ptype: PType,
 ) -> VortexResult<GatheredPiecewiseVarBin>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
 {
     match offsets.ptype() {
         PType::U8 => gather_slices::<S, L, u8>(
@@ -582,7 +595,7 @@ fn gather_slices_constant_length<S, Offset>(
     out_offset_ptype: PType,
 ) -> VortexResult<GatheredPiecewiseVarBin>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
     Offset: IntegerPType,
 {
     let computed_len = starts
@@ -595,17 +608,18 @@ where
         "PiecewiseSequenceArray expanded length does not match declared length",
     );
 
+    let array_len = offsets.len().saturating_sub(1);
     let mut new_offsets = Offsets::with_capacity(out_offset_ptype, output_len + 1);
     new_offsets.push(0);
     let mut output_bytes = 0usize;
 
-    for start in starts {
-        let start = start.as_();
+    for &start in starts {
         if length == 0 {
             continue;
         }
 
-        let offset_range = &offsets[start..][..=length];
+        let range = try_piece_range(start.into(), length as u64, array_len)?;
+        let offset_range = &offsets[range.start..=range.end];
         let byte_start = offset_range[0].as_();
         let byte_end = offset_range[length].as_();
         vortex_ensure!(
@@ -633,12 +647,12 @@ where
     let mut new_data = ByteBufferMut::with_capacity(output_bytes);
     let spare = &mut new_data.spare_capacity_mut()[..output_bytes];
     let mut cursor = 0usize;
-    for start in starts {
-        let start = start.as_();
+    for &start in starts {
         if length == 0 {
             continue;
         }
 
+        let start = usize::try_from(start.into())?;
         let offset_range = &offsets[start..][..=length];
         let byte_start = offset_range[0].as_();
         let byte_end = offset_range[length].as_();
@@ -670,24 +684,24 @@ fn gather_slices<S, L, Offset>(
     out_offset_ptype: PType,
 ) -> VortexResult<GatheredPiecewiseVarBin>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
     Offset: IntegerPType,
 {
+    let array_len = offsets.len().saturating_sub(1);
     let mut new_offsets = Offsets::with_capacity(out_offset_ptype, output_len + 1);
     new_offsets.push(0);
     let mut output_bytes = 0usize;
 
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start = start.as_();
-        let length = length.as_();
-        if length == 0 {
+        let range = try_piece_range(start.into(), length.into(), array_len)?;
+        if range.is_empty() {
             continue;
         }
 
-        let offset_range = &offsets[start..][..=length];
+        let offset_range = &offsets[range.start..=range.end];
         let byte_start = offset_range[0].as_();
-        let byte_end = offset_range[length].as_();
+        let byte_end = offset_range[range.len()].as_();
         vortex_ensure!(
             byte_start <= byte_end && byte_end <= data.len(),
             "VarBin offsets range {byte_start}..{byte_end} exceeds data length {}",
@@ -719,11 +733,11 @@ where
     let spare = &mut new_data.spare_capacity_mut()[..output_bytes];
     let mut cursor = 0usize;
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start = start.as_();
-        let length = length.as_();
+        let length = usize::try_from(length.into())?;
         if length == 0 {
             continue;
         }
+        let start = usize::try_from(start.into())?;
 
         let offset_range = &offsets[start..][..=length];
         let byte_start = offset_range[0].as_();
@@ -766,15 +780,13 @@ fn take_nullable<Index: IntegerPType, Offset: IntegerPType>(
     let mut valid_indices = Vec::with_capacity(indices.len());
 
     // First pass: calculate offsets and validity
-    for (data_idx, index_valid) in indices.iter().zip(indices_validity.iter()) {
+    for (&data_idx, index_valid) in indices.iter().zip(indices_validity.iter()) {
         if !index_valid {
             validity_buffer.append(false);
             new_offsets.push(current_offset);
             continue;
         }
-        let data_idx_usize = data_idx
-            .to_usize()
-            .unwrap_or_else(|| vortex_panic!("Failed to convert index to usize: {}", data_idx));
+        let data_idx_usize: usize = data_idx.as_();
         if data_validity.value(data_idx_usize) {
             validity_buffer.append(true);
             let start = offsets[data_idx_usize];

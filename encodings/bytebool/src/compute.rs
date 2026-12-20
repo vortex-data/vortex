@@ -3,7 +3,6 @@
 
 use std::mem::MaybeUninit;
 
-use num_traits::AsPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -29,8 +28,8 @@ use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
-use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
 use super::ByteBool;
@@ -117,7 +116,7 @@ impl TakeExecute for ByteBool {
         let mut taken = BufferMut::<u8>::with_capacity_in(len, ctx.allocator().clone());
         let out = &mut taken.spare_capacity_mut()[..len];
         match_each_integer_ptype!(indices.ptype(), |I| {
-            take_bytes_into(values, indices.as_slice::<I>(), &indices_mask, out)
+            take_bytes_into(values, indices.as_slice::<I>(), &indices_mask, out)?;
         });
 
         // SAFETY: every branch wrote all `len` lanes before returning `Ok`.
@@ -172,7 +171,8 @@ impl BooleanKernel for ByteBool {
     }
 }
 
-/// Writes `values[indices[i]]` into `out[i]` for each valid index; panics if one is out of bounds.
+/// Writes `values[indices[i]]` into `out[i]` for each valid index; returns an error if one is out
+/// of bounds.
 ///
 /// `indices_mask` must not be [`Mask::AllFalse`]; all-null indices are handled by the caller.
 fn take_bytes_into<I: IntegerPType>(
@@ -180,22 +180,23 @@ fn take_bytes_into<I: IntegerPType>(
     indices: &[I],
     indices_mask: &Mask,
     out: &mut [MaybeUninit<u8>],
-) {
-    // A negative index wraps to a huge `usize` and fails the lookup like any other
-    // out-of-bounds index. Null indices are exempt from the bounds check.
-    let value_at = |index: I| values.get(AsPrimitive::<usize>::as_(index)).copied();
+) -> VortexResult<()> {
+    // Negative and out-of-range indices fail `to_usize()` / `values.get()`. Null indices are
+    // exempt from the bounds check.
+    let value_at = |index: I| index.to_usize().and_then(|i| values.get(i)).copied();
     let gathered = match indices_mask {
         Mask::AllTrue(_) => indices.try_map_into(out, value_at),
         Mask::AllFalse(_) => unreachable!("all-null indices return early"),
         Mask::Values(mask) => indices.try_map_masked_into(mask.bit_buffer(), out, value_at),
     };
     if let Err(position) = gathered {
-        let index: usize = indices[position].as_();
-        vortex_panic!(
-            "take index {index} out of bounds for length {}",
+        vortex_bail!(
+            "index {} out of bounds from 0 to {}",
+            indices[position],
             values.len()
         );
     }
+    Ok(())
 }
 
 fn truthy_bit_buffer(array: ArrayView<'_, ByteBool>) -> BitBuffer {
@@ -222,6 +223,7 @@ mod tests {
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::mask::test_mask_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
+    use vortex_array::compute::conformance::take::test_take_out_of_bounds;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::vortex_err;
@@ -434,5 +436,11 @@ mod tests {
     fn test_bytebool_consistency(#[case] array: ByteBoolArray) {
         let ctx = &mut SESSION.create_execution_ctx();
         test_array_consistency(&array.into_array(), ctx);
+    }
+
+    #[test]
+    fn test_take_out_of_bounds_returns_error() {
+        let array = bb((0..300).map(|i| i % 2 == 0).collect()).into_array();
+        test_take_out_of_bounds(&array, &mut SESSION.create_execution_ctx());
     }
 }

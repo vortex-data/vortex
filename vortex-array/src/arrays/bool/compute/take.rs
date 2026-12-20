@@ -4,7 +4,7 @@
 use itertools::Itertools as _;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
-use vortex_buffer::take_bits;
+use vortex_buffer::try_take_bits;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -21,6 +21,8 @@ use crate::arrays::PiecewiseSequence;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::try_piece_range;
+use crate::arrays::dict::validate_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::dtype::UnsignedPType;
@@ -49,10 +51,15 @@ impl TakeExecute for Bool {
             ));
         }
 
+        let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
+
         if matches!(mask, Mask::AllTrue(_)) && !array.dtype().is_nullable() {
             let source = array.bit_buffer_view();
             let count = source.true_count();
             if count == 0 || count == source.len() {
+                match_each_integer_ptype!(indices_values.ptype(), |I| {
+                    validate_take_indices(indices_values.as_slice::<I>(), &mask, array.len())?;
+                });
                 return Ok(Some(
                     ConstantArray::new(
                         Scalar::bool(
@@ -66,13 +73,12 @@ impl TakeExecute for Bool {
             }
         }
 
-        let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
         let buffer = match_each_integer_ptype!(indices_values.ptype(), |I| {
-            take_bits(
+            try_take_bits(
                 array.bit_buffer_view(),
                 indices_values.as_slice::<I>(),
                 mask.values().map(|values| values.bit_buffer().as_view()),
-            )
+            )?
         });
 
         let validity = array.validity()?.take(indices)?;
@@ -93,7 +99,7 @@ fn take_contiguous_ranges(
     let output_len = indices_ref.len();
     let buffer = match lengths {
         Columnar::Constant(lengths) => {
-            let length = constant_unsigned_usize(&lengths);
+            let length = constant_unsigned_usize(&lengths)?;
             match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
                 take_bit_slices_constant_length(
                     &source,
@@ -130,7 +136,7 @@ fn take_bit_slices_constant_length<S>(
     output_len: usize,
 ) -> VortexResult<BitBuffer>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
 {
     let computed_len = starts
         .len()
@@ -143,9 +149,9 @@ where
     );
 
     let mut values = BitBufferMut::with_capacity(output_len);
-    for start in starts {
-        let start = start.as_();
-        values.append_buffer(&source.slice(start..).slice(..length));
+    for &start in starts {
+        let range = try_piece_range(start.into(), length as u64, source.len())?;
+        values.append_buffer(&source.slice(range));
     }
 
     Ok(values.freeze())
@@ -158,14 +164,13 @@ fn take_bit_slices<S, L>(
     output_len: usize,
 ) -> VortexResult<BitBuffer>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
 {
     let mut values = BitBufferMut::with_capacity(output_len);
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start = start.as_();
-        let length = length.as_();
-        values.append_buffer(&source.slice(start..).slice(..length));
+        let range = try_piece_range(start.into(), length.into(), source.len())?;
+        values.append_buffer(&source.slice(range));
     }
 
     vortex_ensure_eq!(

@@ -38,6 +38,7 @@ use crate::ProbeState;
 use crate::arrays::PiecewiseSequence;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::dict::validate_unsigned_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
@@ -1117,10 +1118,11 @@ impl Patches {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<Self>> {
         let take_indices_validity = take_indices.validity()?;
+        let orig_ptype = take_indices.ptype();
         // Take indices are non-negative; reinterpret to unsigned so the `TakeT` dimension
-        // dispatches over 4 widths instead of 8.
-        let take_indices_unsigned =
-            take_indices.reinterpret_cast(take_indices.ptype().to_unsigned());
+        // dispatches over 4 widths instead of 8. Bounds checking caps signed types at `I::MAX + 1`
+        // so negative values never wrap into large arrays.
+        let take_indices_unsigned = take_indices.reinterpret_cast(orig_ptype.to_unsigned());
         let patch_indices = self.indices.clone().execute::<PrimitiveArray>(ctx)?;
         let chunk_offsets = self
             .chunk_offsets()
@@ -1132,9 +1134,16 @@ impl Patches {
         let (values_indices, new_indices) =
             match_each_unsigned_integer_ptype!(patch_indices.ptype(), |PatchT| {
                 match_each_unsigned_integer_ptype!(take_indices_unsigned.ptype(), |TakeT| {
+                    let take_slice = take_indices_unsigned.as_slice::<TakeT>();
+                    validate_unsigned_take_indices(
+                        take_slice,
+                        orig_ptype,
+                        &take_validity,
+                        self.array_len,
+                    )?;
                     self.take_search_typed(
                         patch_indices.as_slice::<PatchT>(),
-                        take_indices_unsigned.as_slice::<TakeT>(),
+                        take_slice,
                         chunk_offsets.as_ref(),
                         take_validity,
                         include_nulls,
@@ -1244,9 +1253,10 @@ impl Patches {
     ) -> VortexResult<Option<Self>> {
         let indices = self.indices.clone().execute::<PrimitiveArray>(ctx)?;
         let new_length = take_indices.len();
-        // Take indices are non-negative; reinterpret to unsigned (4 widths instead of 8).
-        let take_indices_unsigned =
-            take_indices.reinterpret_cast(take_indices.ptype().to_unsigned());
+        let orig_ptype = take_indices.ptype();
+        // Take indices are non-negative; reinterpret to unsigned (4 widths instead of 8). Bounds
+        // checking caps signed types at `I::MAX + 1` so negative values never wrap into large arrays.
+        let take_indices_unsigned = take_indices.reinterpret_cast(orig_ptype.to_unsigned());
 
         let min_index = self.min_index(ctx)?;
         let max_index = self.max_index(ctx)?;
@@ -1259,6 +1269,12 @@ impl Patches {
                         .execute_mask(take_indices.len(), ctx)?;
                     let take_nullability = take_indices.validity()?.nullability();
                     let take_slice = take_indices_unsigned.as_slice::<TakeIndices>();
+                    validate_unsigned_take_indices(
+                        take_slice,
+                        orig_ptype,
+                        &take_validity,
+                        self.array_len,
+                    )?;
                     take_map::<_, TakeIndices>(
                         indices.as_slice::<Indices>(),
                         take_slice,
@@ -1390,9 +1406,6 @@ where
         BufferMut::<u64>::with_capacity_in(take_indices.len(), allocator.clone());
 
     for (idx_in_take, &take_idx) in take_indices.iter().enumerate() {
-        let ti = usize::try_from(take_idx)
-            .map_err(|_| vortex_err!("Failed to convert index to usize"))?;
-
         // If we have to take nulls the take index doesn't matter, make it 0 for consistency
         let is_null = match take_validity.bit_buffer() {
             AllOr::All => false,
@@ -1404,12 +1417,16 @@ where
                 new_sparse_indices.push(idx_in_take as u64);
                 value_indices.push(0);
             }
-        } else if ti >= min_index && ti <= max_index {
-            let ti_as_i = I::try_from(ti)
-                .map_err(|_| vortex_err!("take index does not fit in index type"))?;
-            if let Some(&value_index) = sparse_index_to_value_index.get(&ti_as_i) {
-                new_sparse_indices.push(idx_in_take as u64);
-                value_indices.push(value_index as u64);
+        } else {
+            let ti = usize::try_from(take_idx)
+                .map_err(|_| vortex_err!("Failed to convert index to usize"))?;
+            if ti >= min_index && ti <= max_index {
+                let ti_as_i = I::try_from(ti)
+                    .map_err(|_| vortex_err!("take index does not fit in index type"))?;
+                if let Some(&value_index) = sparse_index_to_value_index.get(&ti_as_i) {
+                    new_sparse_indices.push(idx_in_take as u64);
+                    value_indices.push(value_index as u64);
+                }
             }
         }
     }
@@ -1749,7 +1766,7 @@ impl SortedRuns {
     ) -> Option<Self> {
         match lengths {
             Columnar::Constant(length) => {
-                let length = constant_unsigned_usize(&length);
+                let length = constant_unsigned_usize(&length).ok()?;
                 let sorted = match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
                     constant_runs_are_sorted(starts.as_slice::<S>(), length, array_len)
                 });
@@ -1789,22 +1806,27 @@ impl SortedRuns {
     }
 }
 
-fn constant_runs_are_sorted<S: UnsignedPType>(
+fn constant_runs_are_sorted<S: UnsignedPType + Into<u64>>(
     starts: &[S],
     length: usize,
     array_len: usize,
 ) -> bool {
-    let end = |start: &S| -> usize {
-        let start: usize = start.as_();
-        start.saturating_add(length)
-    };
-    starts.last().is_some_and(|last| end(last) <= array_len)
-        && starts.windows(2).all(|w| end(&w[0]) <= w[1].as_())
+    let end =
+        |start: &S| -> Option<usize> { usize::try_from((*start).into()).ok()?.checked_add(length) };
+    starts
+        .last()
+        .and_then(end)
+        .is_some_and(|last_end| last_end <= array_len)
+        && starts.windows(2).all(|w| {
+            end(&w[0])
+                .zip(usize::try_from(w[1].into()).ok())
+                .is_some_and(|(prev_end, next_start)| prev_end <= next_start)
+        })
 }
 
 /// Returns the output offset of each run followed by the total length, or `None` unless the runs
 /// are ascending, non-overlapping, and in bounds.
-fn sorted_run_offsets<S: UnsignedPType, L: UnsignedPType>(
+fn sorted_run_offsets<S: UnsignedPType + Into<u64>, L: UnsignedPType + Into<u64>>(
     starts: &[S],
     lengths: &[L],
     array_len: usize,
@@ -1813,7 +1835,8 @@ fn sorted_run_offsets<S: UnsignedPType, L: UnsignedPType>(
     let mut total = 0;
     let mut end = 0;
     for (&start, &length) in starts.iter().zip(lengths) {
-        let (start, length): (usize, usize) = (start.as_(), length.as_());
+        let start = usize::try_from(start.into()).ok()?;
+        let length = usize::try_from(length.into()).ok()?;
         if start < end {
             return None;
         }
@@ -2224,7 +2247,7 @@ mod test {
     fn take_search_chunked_interleaved() {
         let mut ctx = SESSION.create_execution_ctx();
         let patches = Patches::new(
-            30,
+            100,
             0,
             buffer![5u64, 10, 20, 25].into_array(),
             buffer![100_i32, 200, 300, 400].into_array(),
@@ -3539,21 +3562,18 @@ mod test {
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let materialized = indices.clone().execute::<PrimitiveArray>(&mut ctx)?;
-        let expected = patches.take_search(materialized, false, &mut ctx)?;
-        let actual = patches.take(indices, &mut ctx)?;
+        let expected = patches.take_search(materialized, false, &mut ctx);
+        let actual = patches.take(indices, &mut ctx);
 
         match (actual, expected) {
-            (None, None) => {}
-            (Some(actual), Some(expected)) => {
+            (Err(_), Err(_)) => {}
+            (Ok(None), Ok(None)) => {}
+            (Ok(Some(actual)), Ok(Some(expected))) => {
                 assert_eq!(actual.array_len(), expected.array_len());
                 assert_arrays_eq!(actual.indices(), expected.indices(), &mut ctx);
                 assert_arrays_eq!(actual.values(), expected.values(), &mut ctx);
             }
-            (actual, expected) => panic!(
-                "expected {} patches, got {}",
-                expected.map_or(0, |p| p.num_patches()),
-                actual.map_or(0, |p| p.num_patches())
-            ),
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
         }
         Ok(())
     }

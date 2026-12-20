@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::TypeId;
 use std::arch::x86_64::__m128i;
 use std::arch::x86_64::__m256;
 use std::arch::x86_64::__m256i;
@@ -27,6 +28,8 @@ use std::slice::from_raw_parts;
 use fearless_simd::Level;
 use fearless_simd::Simd;
 use num_traits::AsPrimitive;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 use crate::BitBuffer;
 use crate::BitBufferView;
@@ -39,22 +42,32 @@ pub(super) fn take<I: AsPrimitive<usize>>(
     bits: BitBufferView<'_>,
     indices: &[I],
     validity: Option<BitBufferView<'_>>,
-) -> Option<BitBuffer> {
-    let avx2 = Level::new().as_avx2()?;
+) -> VortexResult<Option<BitBuffer>> {
+    let Some(avx2) = Level::new().as_avx2() else {
+        return Ok(None);
+    };
     if bits.len() >= (1 << 31) - 8 {
-        return None;
+        return Ok(None);
     }
     let last_dword = (bits.offset() + bits.len() - 1) / 32;
     if (last_dword + 1) * 4 > bits.inner().len() {
-        return None;
+        return Ok(None);
     }
 
     let size = size_of::<I>();
     if size == size_of::<u16>() {
+        // Reinterpreting signed `i16` indices as `u16` maps negative values to `32768..=65535`,
+        // which would pass the unsigned bounds check when `bits.len() > i16::MAX + 1`.
+        if validity.is_some()
+            && TypeId::of::<I>() != TypeId::of::<u16>()
+            && bits.len() > (i16::MAX as usize) + 1
+        {
+            return Ok(None);
+        }
         // SAFETY: if no validity is provided, caller has verified the indices
         // are in bounds of "bits". If validity is provided, we clamp every
-        // index so it never produces an out of bound reads and panic if any
-        // clamped index isn't equal to original index.
+        // index so it never produces an out of bound reads and return an error
+        // if any clamped index isn't equal to original index.
         let indices = unsafe { from_raw_parts(indices.as_ptr().cast::<u16>(), indices.len()) };
         let indices_ptr: *const u16 = indices.as_ptr();
         unsafe {
@@ -66,11 +79,14 @@ pub(super) fn take<I: AsPrimitive<usize>>(
                 // 32-bit integers in __m256i
                 _mm256_cvtepu16_epi32(vector)
             };
-            return Some(avx2.vectorize(|| take_group(bits, indices, validity, group)));
+            return avx2
+                .vectorize(|| take_group(bits, indices, validity, group))
+                .map(Some);
         }
     }
     if size == size_of::<u32>() {
-        // SAFETY: see u16 case above
+        // SAFETY: see u16 case above (`bits.len() < (1 << 31) - 8`, so negative `i32` values
+        // always exceed `bits.len() - 1` when viewed as `u32`).
         let indices = unsafe { from_raw_parts(indices.as_ptr().cast::<u32>(), indices.len()) };
         let indices_ptr: *const u32 = indices.as_ptr();
         unsafe {
@@ -79,10 +95,12 @@ pub(super) fn take<I: AsPrimitive<usize>>(
                 // copy 256 bits into __m256i
                 _mm256_loadu_si256(group_ptr)
             };
-            return Some(avx2.vectorize(|| take_group(bits, indices, validity, group)));
+            return avx2
+                .vectorize(|| take_group(bits, indices, validity, group))
+                .map(Some);
         }
     }
-    None
+    Ok(None)
 }
 
 /// By the time we call this function we already handle cases of u16 and u32
@@ -96,7 +114,7 @@ unsafe fn take_group<I: AsPrimitive<usize>>(
     indices: &[I],
     validity: Option<BitBufferView<'_>>,
     load_group: impl Fn(usize) -> __m256i,
-) -> BitBuffer {
+) -> VortexResult<BitBuffer> {
     let inner = bits.inner();
     let base = inner.as_ptr();
     let zero: __m256i = _mm256_setzero_si256();
@@ -169,7 +187,7 @@ unsafe fn take_lanes<I>(
     gather: impl Fn(usize, __m256i) -> (__m256i, __m256i),
     max_index: usize,
     validity: Option<(&[u8], usize)>,
-) -> BitBuffer
+) -> VortexResult<BitBuffer>
 where
     I: AsPrimitive<usize>,
 {
@@ -224,11 +242,11 @@ where
     let in_bounds: __m256 = _mm256_castsi256_ps(in_bounds);
     // per-element 1 if MSB is set, 0 otherwise
     let msb = _mm256_movemask_ps(in_bounds);
-    assert_eq!(msb, 0xFF, "index out of bounds");
+    vortex_ensure!(msb == 0xFF, "take index out of bounds");
 
     let tail = total % 8;
     if tail == 0 {
-        return BitBuffer::new(out.freeze(), total);
+        return Ok(BitBuffer::new(out.freeze(), total));
     }
 
     let start = groups * 8;
@@ -244,12 +262,12 @@ where
         // SAFETY: pos stays within indices
         let idx = unsafe { indices.get_unchecked(pos) }.as_() & keep;
         // A small bitmap is padded with zeros, so a read past its end does not panic by itself.
-        assert!(idx <= max_index, "take index out of bounds");
+        vortex_ensure!(idx <= max_index, "take index out of bounds");
 
         let value = get_bit(inner, bits.offset() + idx);
         byte |= (value as u8) << bit;
     }
     // SAFETY: out has sufficient capacity
     unsafe { out.push_unchecked(byte) }
-    BitBuffer::new(out.freeze(), total)
+    Ok(BitBuffer::new(out.freeze(), total))
 }

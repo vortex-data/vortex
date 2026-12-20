@@ -19,19 +19,24 @@ use crate::ArrayRef;
 use crate::Columnar;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::arrays::ConstantArray;
 use crate::arrays::PiecewiseSequence;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::try_piece_range;
+use crate::arrays::dict::validate_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::varbinview::BinaryView;
 use crate::buffer::BufferHandle;
+use crate::dtype::IntegerPType;
 use crate::dtype::UnsignedPType;
 use crate::executor::ExecutionCtx;
 use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
+use crate::scalar::Scalar;
 
 impl TakeExecute for VarBinView {
     /// Take involves creating a new array that references the old array, just with the given set of views.
@@ -52,15 +57,19 @@ impl TakeExecute for VarBinView {
             indices.dtype()
         );
 
+        let indices_mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        if matches!(indices_mask, Mask::AllFalse(_)) {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
+
         let validity = array.validity()?.take(indices)?;
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
 
-        let indices_mask = indices
-            .as_ref()
-            .validity()?
-            .execute_mask(indices.as_ref().len(), ctx)?;
         let views_buffer = match_each_integer_ptype!(indices.ptype(), |I| {
-            take_views(array.views(), indices.as_slice::<I>(), &indices_mask)
+            take_views(array.views(), indices.as_slice::<I>(), &indices_mask)?
         });
 
         // SAFETY: taking all components at same indices maintains invariants
@@ -93,7 +102,7 @@ fn take_contiguous_ranges(
     let output_len = indices_ref.len();
     let views = match lengths {
         Columnar::Constant(lengths) => {
-            let length = constant_unsigned_usize(&lengths);
+            let length = constant_unsigned_usize(&lengths)?;
             match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
                 gather_view_slices_constant_length(
                     source,
@@ -134,15 +143,17 @@ fn take_contiguous_ranges(
     }
 }
 
-fn take_views<I: AsPrimitive<usize>>(
+fn take_views<I: IntegerPType + AsPrimitive<usize>>(
     views_ref: &[BinaryView],
     indices: &[I],
     mask: &Mask,
-) -> Buffer<BinaryView> {
+) -> VortexResult<Buffer<BinaryView>> {
+    validate_take_indices(indices, mask, views_ref.len())?;
+
     // NOTE(ngates): this deref is not actually trivial, so we run it once.
     // We do not use iter_bools directly, since the resulting dyn iterator cannot
     // implement TrustedLen.
-    match mask.bit_buffer() {
+    Ok(match mask.bit_buffer() {
         AllOr::All => {
             Buffer::<BinaryView>::from_trusted_len_iter(indices.iter().map(|i| views_ref[i.as_()]))
         }
@@ -156,7 +167,7 @@ fn take_views<I: AsPrimitive<usize>>(
             buffer.for_each_set_index(|i| output[i] = views_ref[indices[i].as_()]);
             views.freeze()
         }
-    }
+    })
 }
 
 fn gather_view_slices_constant_length<S>(
@@ -166,7 +177,7 @@ fn gather_view_slices_constant_length<S>(
     output_len: usize,
 ) -> VortexResult<Buffer<BinaryView>>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
 {
     let computed_len = starts
         .len()
@@ -182,10 +193,17 @@ where
     let spare = &mut views.spare_capacity_mut()[..output_len];
     let mut cursor = 0usize;
     for &start in starts {
-        let start = start.as_();
-        let src = &source[start..][..length];
-        spare[cursor..][..src.len()].write_copy_of_slice(src);
-        cursor += src.len();
+        let range = try_piece_range(start.into(), length as u64, source.len())?;
+        let src = &source[range];
+        let next_cursor = cursor
+            .checked_add(src.len())
+            .ok_or_else(|| vortex_err!("PiecewiseSequenceArray output length overflows usize"))?;
+        vortex_ensure!(
+            next_cursor <= output_len,
+            "PiecewiseSequenceArray expanded length does not match declared length",
+        );
+        spare[cursor..next_cursor].write_copy_of_slice(src);
+        cursor = next_cursor;
     }
     // SAFETY: the loop initialized the prefix `0..cursor` of the spare capacity.
     unsafe { views.set_len(cursor) };
@@ -204,18 +222,24 @@ fn gather_view_slices<S, L>(
     output_len: usize,
 ) -> VortexResult<Buffer<BinaryView>>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
 {
     let mut views = BufferMut::<BinaryView>::with_capacity(output_len);
     let spare = &mut views.spare_capacity_mut()[..output_len];
     let mut cursor = 0usize;
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start = start.as_();
-        let length = length.as_();
-        let src = &source[start..][..length];
-        spare[cursor..][..src.len()].write_copy_of_slice(src);
-        cursor += src.len();
+        let range = try_piece_range(start.into(), length.into(), source.len())?;
+        let src = &source[range];
+        let next_cursor = cursor
+            .checked_add(src.len())
+            .ok_or_else(|| vortex_err!("PiecewiseSequenceArray output length overflows usize"))?;
+        vortex_ensure!(
+            next_cursor <= output_len,
+            "PiecewiseSequenceArray expanded length does not match declared length",
+        );
+        spare[cursor..next_cursor].write_copy_of_slice(src);
+        cursor = next_cursor;
     }
     // SAFETY: the loop initialized the prefix `0..cursor` of the spare capacity.
     unsafe { views.set_len(cursor) };

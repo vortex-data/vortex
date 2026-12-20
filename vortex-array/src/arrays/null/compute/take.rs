@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
+use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -12,29 +12,25 @@ use crate::arrays::Null;
 use crate::arrays::NullArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::validate_take_indices;
 use crate::match_each_integer_ptype;
 
 impl TakeExecute for Null {
-    #[expect(clippy::cast_possible_truncation)]
     fn take(
         array: ArrayView<'_, Null>,
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        if matches!(mask, Mask::AllFalse(_)) {
+            return Ok(Some(NullArray::new(indices.len()).into_array()));
+        }
+
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
 
-        // Enforce all indices are valid
+        // Enforce all valid indices are in bounds; null positions may hold arbitrary payloads.
         match_each_integer_ptype!(indices.ptype(), |T| {
-            for index in indices.as_slice::<T>() {
-                if (*index as usize) >= array.len() {
-                    vortex_bail!(
-                        "index {} out of bounds from {} to {}",
-                        *index as usize,
-                        0,
-                        array.len()
-                    );
-                }
-            }
+            validate_take_indices(indices.as_slice::<T>(), &mask, array.len())?;
         });
 
         Ok(Some(NullArray::new(indices.len()).into_array()))

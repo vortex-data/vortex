@@ -8,6 +8,8 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::dict::out_of_bounds_index_err;
+use vortex_array::arrays::dict::take_index_limit;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -19,27 +21,12 @@ use vortex_buffer::BitBuffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_compute::lane_kernels::IndexedSourceExt;
-use vortex_error::VortexError;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 use vortex_mask::Mask;
 
 use crate::Sequence;
 use crate::eval;
 use crate::eval::SequenceValue;
-
-#[cold]
-fn out_of_bounds_error(raw_index: u64, ptype: PType, len: usize) -> VortexError {
-    let bytes = raw_index.to_le_bytes();
-    let index: i128 = match ptype {
-        PType::I8 => i8::from_le_bytes([bytes[0]]).into(),
-        PType::I16 => i16::from_le_bytes([bytes[0], bytes[1]]).into(),
-        PType::I32 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).into(),
-        PType::I64 => i64::from_le_bytes(bytes).into(),
-        _ => raw_index.into(),
-    };
-    vortex_err!("index {index} out of bounds from 0 to {len}")
-}
 
 /// Evaluates the sequence at every index.
 ///
@@ -56,14 +43,7 @@ fn take_inner<T: UnsignedPType + Into<u64>, O: SequenceValue + UnsignedPType>(
     let (base, multiplier) = array.wrapping_parts::<O>()?;
     let ptype = array.dtype().as_ptype();
     let len = array.len();
-    // Reinterpreted negative signed indices have their sign bit set, so capping the unsigned
-    // upper bound at `I::MAX + 1` rejects them even when `len > I::MAX`. Comparing in `u64`
-    // also avoids truncating `u64` indices on 32-bit targets.
-    let limit = if indices_ptype.is_signed_int() {
-        (len as u64).min(indices_ptype.max_value_as_u64() + 1)
-    } else {
-        len as u64
-    };
+    let limit = take_index_limit(len, indices_ptype);
     let value_at = |index: T| {
         (index.into() < limit).then(|| eval::wrapping_value(base, multiplier, index.as_()))
     };
@@ -74,13 +54,13 @@ fn take_inner<T: UnsignedPType + Into<u64>, O: SequenceValue + UnsignedPType>(
         None => {
             indices
                 .try_map_into(out, value_at)
-                .map_err(|pos| out_of_bounds_error(indices[pos].into(), indices_ptype, len))?;
+                .map_err(|pos| out_of_bounds_index_err(indices[pos].into(), indices_ptype, len))?;
             Validity::from(result_nullability)
         }
         Some(bits) => {
             indices
                 .try_map_masked_into(bits, out, value_at)
-                .map_err(|pos| out_of_bounds_error(indices[pos].into(), indices_ptype, len))?;
+                .map_err(|pos| out_of_bounds_index_err(indices[pos].into(), indices_ptype, len))?;
             Validity::from(bits.clone())
         }
     };
