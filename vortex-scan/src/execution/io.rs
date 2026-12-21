@@ -563,6 +563,8 @@ mod tests {
             row_offset: 0,
             values,
             chunk_rows: 1,
+            fine_chunk_rows: 1,
+            chunks_per_slot: 1,
             skip_unselective_dynamic: false,
         });
 

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+mod element_index;
+pub(crate) mod execute;
+pub(crate) mod lengths;
+
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use vortex_array::EmptyMetadata;
@@ -10,14 +15,22 @@ use vortex_array::dtype::Nullability;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
+pub use self::element_index::ElementIndex;
+use self::execute::ListSource;
+use crate::execution::operators::UNBOUNDED;
 use crate::plan::Plan;
 use crate::plan::PlanId;
 use crate::plan::PlanParts;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
+use crate::plan::pipeline::Chain;
+use crate::plan::pipeline::Compiler;
+use crate::plan::pipeline::Scan;
+use crate::plan::selection::selected_slice;
 
 const ELEMENTS: usize = 0;
 const OFFSETS: usize = 1;
@@ -29,8 +42,11 @@ const VALIDITY: usize = 2;
 pub struct ListPack;
 
 /// Operator-specific list assembly data.
-#[derive(Clone, Debug)]
-pub struct ListPackData;
+#[derive(Clone, Debug, Default)]
+pub struct ListPackData {
+    /// Which element rows hold which lists, when the storage format records it.
+    index: Option<ElementIndex>,
+}
 
 /// A plan that assembles a list from its children.
 pub type ListPackPlan = Plan<ListPack>;
@@ -50,9 +66,36 @@ impl ListPackPlan {
             dtype,
             row_count,
             slots,
-            data: ListPackData,
+            data: ListPackData::default(),
         }
         .into_typed()
+    }
+
+    /// [`Self::from_slots_unchecked`], with an index of the element rows that hold the lists.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::from_slots_unchecked`]. `index` must anchor lists of this plan at the
+    /// element rows their stored offsets give.
+    pub unsafe fn from_slots_indexed_unchecked(
+        dtype: DType,
+        row_count: u64,
+        slots: PlanSlots,
+        index: Option<ElementIndex>,
+    ) -> Self {
+        PlanParts {
+            vtable: ListPack,
+            dtype,
+            row_count,
+            slots,
+            data: ListPackData { index },
+        }
+        .into_typed()
+    }
+
+    /// The index of the element rows that hold the lists, when the storage format records one.
+    pub fn element_index(&self) -> Option<&ElementIndex> {
+        self.data().index.as_ref()
     }
 
     /// Creates a list assembly from `elements` and `offsets`.
@@ -122,6 +165,61 @@ impl PlanVTable for ListPack {
             _ => Cow::Owned(format!("slot[{slot}]")),
         }
     }
+
+    fn compile(
+        plan: &Plan<Self>,
+        rows: Range<u64>,
+        mask: &Mask,
+        compiler: &mut Compiler<'_>,
+    ) -> VortexResult<Option<Chain>> {
+        // Only the offsets from the first selected list to the last are needed.
+        let Some((span, mask)) = selected_slice(mask, 0..mask.len()) else {
+            return Ok(None);
+        };
+        let rows = rows.start + span.start as u64..rows.start + span.end as u64;
+        let offsets = plan.offsets()?;
+        let list_rows = rows.clone();
+        let offset_rows = rows.start..rows.end + 1;
+        let Some(offsets_chain) =
+            compiler.compile(&offsets, offset_rows, &Mask::new_true(mask.len() + 1))?
+        else {
+            vortex_bail!("ListPack offsets compiled to nothing");
+        };
+        let mut chains = vec![offsets_chain];
+        let validity = plan.validity()?;
+        if let Some(validity) = &validity {
+            let Some(chain) = compiler.compile(validity, rows, &mask)? else {
+                vortex_bail!("ListPack validity compiled to nothing");
+            };
+            chains.push(chain);
+        }
+        let elements = plan.elements()?;
+        // An index says which element rows hold the lists, so the segments of those rows are
+        // asked for with the offsets, a round before the offsets can say which they are, and
+        // recorded so that a list around this one reads them ahead too. Without an index the
+        // offsets are read first.
+        let ahead = match plan.element_index() {
+            Some(index) if compiler.wants_ahead() => index.element_selection(&list_rows, &mask)?,
+            _ => None,
+        };
+        let ahead = match ahead {
+            Some((rows, mask)) => Scan::segments_ahead(compiler.session(), &elements, rows, &mask)?,
+            None => Vec::new(),
+        };
+        for &segment in &ahead {
+            compiler.register_ahead(segment);
+        }
+        let source = ListSource::new(
+            elements,
+            offsets.dtype().clone(),
+            validity.is_some(),
+            mask,
+            compiler.values().clone(),
+            compiler.row_offset(),
+            ahead,
+        );
+        Ok(Some(compiler.join_with(chains, |_| UNBOUNDED, source)))
+    }
 }
 
 fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexResult<()> {
@@ -178,3 +276,6 @@ fn validate_slots(dtype: &DType, row_count: u64, slots: &PlanSlots) -> VortexRes
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

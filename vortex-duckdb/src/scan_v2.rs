@@ -41,11 +41,13 @@ use vortex::scan::prepare::ChunkPlanner;
 use vortex::scan::prepare::PreparedScan;
 use vortex::scan::prepare::PrunePlanner;
 use vortex::scan::selection::Selection;
+use vortex::utils::parallelism::get_available_parallelism;
 
 use crate::RUNTIME;
 
 /// The chunks a thread runs beside each other on its run, so one chunk's reads overlap another's
-/// compute.
+/// compute. A thread takes a chunk beside the one it runs only while the file has more left than
+/// the machine has cores: with fewer, that chunk is one an idle thread would have run.
 const CHUNKS_PER_THREAD: usize = 2;
 
 /// One file's V2 scan, shared by the threads scanning it.
@@ -138,7 +140,7 @@ impl FileScan {
     pub(crate) fn next_array(&self, run: &mut Run) -> VortexResult<Option<ArrayRef>> {
         loop {
             while run.live_roots() < CHUNKS_PER_THREAD {
-                match self.next_work() {
+                match self.next_work(run.live_roots() > 0) {
                     Some(Work::Chunk(scope, chunk)) => {
                         run.admit(chunk, scope, self.io.session());
                     }
@@ -160,9 +162,15 @@ impl FileScan {
         }
     }
 
-    /// Takes the next chunk or batch of the file, or `None` once every one has been taken.
-    fn next_work(&self) -> Option<Work> {
+    /// Takes the next chunk or batch of the file, or `None` once every one has been taken. A
+    /// thread that runs a chunk already asks for one `beside` it, and gets it only while more are
+    /// left than there are cores to take them.
+    fn next_work(&self, beside: bool) -> Option<Work> {
         let mut queue = self.queue.lock();
+        // DuckDB runs a thread per core unless told otherwise.
+        if beside && queue.len() <= get_available_parallelism().unwrap_or(1) {
+            return None;
+        }
         let work = queue.pop_front()?;
         if queue.is_empty() {
             self.exhausted.store(true, Ordering::Release);

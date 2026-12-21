@@ -639,6 +639,13 @@ impl FileOpener for VortexOpener {
                 scan_file.segments =
                     shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
+                // Without a filter every row is output, so a limit is the first rows of the file:
+                // the partitions that hold them supply them, and the rest supply nothing.
+                let unfiltered_limit = limit.filter(|_| {
+                    residual_filter.is_none()
+                        && native_filter.is_none()
+                        && file.extensions.get::<VortexAccessPlan>().is_none()
+                });
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
                     .with_some_filter(native_filter)
@@ -649,10 +656,16 @@ impl FileOpener for VortexOpener {
                 if let Some(bytes) = byte_range {
                     // Every partition maps the same byte boundary to the same row boundary.
                     let rows = partition_row_range(bytes, file.object_meta.size, vxf.row_count());
+                    let rows = match unfiltered_limit {
+                        Some(limit) => rows.start..rows.end.min(limit),
+                        None => rows,
+                    };
                     if rows.is_empty() {
                         return Ok(stream::empty().boxed());
                     }
                     builder = builder.with_row_range(rows);
+                } else if let Some(limit) = unfiltered_limit {
+                    builder = builder.with_row_range(0..limit.min(vxf.row_count()));
                 }
                 if let Some(selection) = file
                     .extensions
@@ -1695,6 +1708,41 @@ mod tests {
             Some(1)
         );
 
+        Ok(())
+    }
+
+    /// Without a filter, the byte ranges of a file supply a limit between them once: its first
+    /// rows, whichever range holds them.
+    #[tokio::test]
+    async fn test_open_supplies_an_unfiltered_limit_once_a_file() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "unfiltered-limit/file.vortex";
+        let batch = record_batch!(("a", Int32, (0..100_000).map(Some).collect::<Vec<_>>()))?;
+        write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+        let meta = object_store.head(&Path::from(file_path)).await?;
+        let size = i64::try_from(meta.size)?;
+        let file = PartitionedFile::from(meta);
+
+        let mut opener = make_opener(object_store, TableSchema::from(batch.schema()), None);
+        opener.scan_v2 = true;
+        let mut halves = Vec::new();
+        for limit in [None, Some(3)] {
+            opener.limit = limit;
+            let mut rows = Vec::new();
+            for range in [(0, size / 2), (size / 2, size)] {
+                let batches = opener
+                    .open(file.clone().with_range(range.0, range.1))?
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                rows.push(batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+            }
+            halves.push(rows);
+        }
+        // Both ranges hold rows, and only the first supplies the limit.
+        assert!(halves[0].iter().all(|&rows| rows > 0), "{halves:?}");
+        assert_eq!(halves[0].iter().sum::<usize>(), 100_000);
+        assert_eq!(halves[1], vec![3, 0]);
         Ok(())
     }
 

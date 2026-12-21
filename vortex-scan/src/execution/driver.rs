@@ -13,8 +13,10 @@
 
 use std::future;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::task::Poll;
 
+use async_lock::OnceCell;
 use async_lock::Semaphore;
 use async_lock::SemaphoreGuardArc;
 use futures::SinkExt;
@@ -135,7 +137,10 @@ impl ScanDriver {
     ) -> BoxStream<'static, VortexResult<A>> {
         let scan = Arc::new(scan);
         let map_fn: MapFn<A> = Arc::new(map_fn);
-        let in_flight = self.concurrency;
+        // A slot carries a full chunk. A scan whose chunks are cut smaller runs as many of them
+        // in a slot as make one up, so that as much of it is in flight as of any other scan.
+        let share = scan.chunks_per_slot.max(1);
+        let in_flight = self.concurrency * share;
         let inline = in_flight == 0;
         let scope = WorkScope {
             file_ordinal: 0,
@@ -148,6 +153,7 @@ impl ScanDriver {
         let slots = self
             .budget
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
+        let mut shared_slot = SharedSlot::new(share);
         let batches = run_stream(self.handle, root, scope, io, map_fn, inline)
             .map_ok(move |yielded| match yielded {
                 Yielded::Batch(start, batch) => {
@@ -162,8 +168,9 @@ impl ScanDriver {
                     let Some((own, shared)) = slots.clone() else {
                         return chunk_stream(&handle, chunk, scope, io, map_fn);
                     };
+                    let slot = shared_slot.next();
                     stream::once(async move {
-                        let slot = acquire_slot(own, shared).await;
+                        slot.get_or_init(|| acquire_slot(own, shared)).await;
                         chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
                             let _ = &slot;
                             batch
@@ -203,6 +210,37 @@ async fn acquire_slot(own: Arc<Semaphore>, shared: Arc<Semaphore>) -> SemaphoreG
     match futures::future::select(Box::pin(own.acquire_arc()), Box::pin(shared.acquire_arc())).await
     {
         Either::Left((slot, _)) | Either::Right((slot, _)) => slot,
+    }
+}
+
+/// A slot, acquired by the first chunk to run in it and held until the last one ends.
+type Slot = Arc<OnceCell<SemaphoreGuardArc>>;
+
+/// Hands the chunks of a scan their slots: `share` consecutive chunks run in each.
+struct SharedSlot {
+    share: usize,
+    /// The slot the last chunk was handed, and how many more chunks may join it.
+    last: Option<(Weak<OnceCell<SemaphoreGuardArc>>, usize)>,
+}
+
+impl SharedSlot {
+    fn new(share: usize) -> Self {
+        Self { share, last: None }
+    }
+
+    /// The slot the next chunk runs in: the last chunk's when it has room and a chunk still
+    /// runs in it, or else a new one.
+    fn next(&mut self) -> Slot {
+        if let Some((slot, room)) = &mut self.last
+            && *room > 0
+            && let Some(slot) = slot.upgrade()
+        {
+            *room -= 1;
+            return slot;
+        }
+        let slot = Arc::new(OnceCell::new());
+        self.last = Some((Arc::downgrade(&slot), self.share - 1));
+        slot
     }
 }
 

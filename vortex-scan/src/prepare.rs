@@ -27,6 +27,7 @@ pub use crate::execution::cache::WeakScanCache;
 use crate::execution::rows_per_chunk;
 use crate::plan::optimize;
 use crate::plan::plan_row_idx_expression;
+use crate::plan::values_per_row;
 use crate::selection::Selection;
 use crate::source::ScanInput;
 use crate::strict_sorted_buffer::StrictSortedBuffer;
@@ -184,6 +185,32 @@ impl ScanBuilder {
         } else {
             MAX_ROWS_PER_CHUNK
         };
+        // Rows are sized for columns of one value each. A scan that reads lists holds as many
+        // values in a row as its lists hold elements, so its chunks and slots are sized by
+        // values: a chunk, the unit of parallel work, holds about `CHUNK_VALUES` and no more
+        // rows than any other scan's, and a driver's slot carries about `SLOT_VALUES`, so the
+        // chunks that make one up run in it together. Rows of long or nested lists come in
+        // smaller chunks, and chunks of short or mostly empty lists share a slot.
+        let (values_per_row, lists) = values_per_row(&projection)?;
+        let (chunk_rows, chunks_per_slot, fine_chunk_rows) = if lists {
+            // A float cast saturates, and the quotient is positive.
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "saturating cast of a positive quotient"
+            )]
+            let rows_holding = |values: f64| {
+                ((values / values_per_row) as usize)
+                    .checked_next_power_of_two()
+                    .map_or(usize::MAX, |rows| rows.max(MIN_ROWS_PER_CHUNK))
+            };
+            let slot_rows = rows_holding(SLOT_VALUES);
+            let chunk_rows = chunk_rows.min(rows_holding(CHUNK_VALUES)).min(slot_rows);
+            let fine_chunk_rows = chunk_rows.min(rows_holding(FINE_CHUNK_VALUES));
+            (chunk_rows, slot_rows / chunk_rows, fine_chunk_rows)
+        } else {
+            (chunk_rows, 1, chunk_rows)
+        };
         let values = cache.values();
         Ok(PreparedScan {
             session: self.session,
@@ -197,10 +224,28 @@ impl ScanBuilder {
             row_offset: self.row_offset,
             values,
             chunk_rows,
+            fine_chunk_rows,
+            chunks_per_slot,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
         })
     }
 }
+
+/// The leaf values a chunk aims to hold. A chunk is computed on one task, so this is how finely
+/// a scan of heavy rows is cut for the cores.
+const CHUNK_VALUES: f64 = 2_097_152.0;
+/// The leaf values one of a driver's slots aims to carry. A slot's reads are in flight
+/// together, so on object storage this is what bounds the throughput of a scan. A driver has
+/// four slots a core, so with fewer cores a slot has to carry more for the same bytes in flight.
+const SLOT_VALUES: f64 = 16_777_216.0;
+/// The fewest leaf values of a chunk of a scan that pruning left little of. Such a scan cuts
+/// its chunks finer, down to this, so that the rows it keeps spread over the cores; below it a
+/// chunk's fixed cost, compiling its plan, outweighs what it decodes.
+const FINE_CHUNK_VALUES: f64 = 65_536.0;
+/// The fewest rows of a chunk, however much each row weighs. A chunk compiles its plan and sets
+/// up its filter whatever its rows, a cost by column, so a filter that keeps few rows of a
+/// table of heavy ones pays it once for every chunk it looks at.
+const MIN_ROWS_PER_CHUNK: usize = 512;
 
 pub(crate) fn filtered_rows_per_chunk(
     dtype: &DType,
