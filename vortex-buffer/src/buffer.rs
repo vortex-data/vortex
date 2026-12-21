@@ -1674,8 +1674,7 @@ mod test {
         );
         assert_panics_with(
             || {
-                let buf = ByteBuffer::copy_from_aligned([0u8; 16], Alignment::new(8))
-                    .slice(1..9);
+                let buf = ByteBuffer::copy_from_aligned([0u8; 16], Alignment::new(8)).slice(1..9);
                 drop(buf.slice_with_alignment(0..8, Alignment::new(8)));
             },
             "must be aligned to",
