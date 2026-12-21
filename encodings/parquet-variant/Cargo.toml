@@ -48,7 +48,7 @@ vortex-enum = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-file = { workspace = true, features = ["tokio"] }
 vortex-hegel = { workspace = true }
-vortex-io = { workspace = true, features = ["tokio"] }
+vortex-io = { workspace = true, features = ["smol", "tokio"] }
 vortex-layout = { workspace = true, features = ["_test-harness"] }
 vortex-uuid = { workspace = true }
 

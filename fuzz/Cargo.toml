@@ -22,6 +22,7 @@ native = [
     "zstd",
     "vortex-file",
     "vortex/files",
+    "vortex-io/smol",
     "dep:prost",
     "vortex/parquet-variant",
     "dep:arrow-array",
