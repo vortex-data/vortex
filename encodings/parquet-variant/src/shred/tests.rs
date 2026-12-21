@@ -458,6 +458,13 @@ fn hidden_nested_variants_do_not_contribute_dictionary_entries() -> VortexResult
         Validity::AllInvalid,
         &mut ctx,
     )?;
+    // The mask also applies when it precedes the first dictionary owner.
+    let fields = StructArray::try_from_iter([("event", child.clone())])?;
+    let input = VariantArray::try_new(core.clone(), Some(fields.into_array()))?.into_array();
+    let outer = MaskedArray::try_new(input, Validity::AllInvalid, &mut ctx)?.into_array();
+    let hidden = unify_variant_shredding(outer, &mut ctx)?;
+    assert!(hidden.all_invalid(&mut ctx)?);
+
     let masked = MaskedArray::try_new(child, Validity::AllInvalid, &mut ctx)?;
     for field in [object.into_array(), list.into_array(), masked.into_array()] {
         let fields = StructArray::try_from_iter([("event", field)])?;
@@ -816,6 +823,37 @@ fn nested_conflict_preserves_compatible_sibling_rows() -> VortexResult<()> {
             .mask_eq(&Validity::from_iter([true, false, true]), 3, &mut ctx)?
     );
     assert_arrays_eq!(unified, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unrelated_leaf_residual_does_not_prevent_promotion() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":1,"b":"one"}"#,
+        r#"{"a":"next","b":"keep"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8()), ("b", utf8())]))?;
+    let second = shred_into(raw.slice(1..2)?, object(&[("b", utf8())]))?;
+    let unified = unify_variant_shredding(
+        ChunkedArray::from_iter([first, second]).into_array(),
+        &mut ctx,
+    )?;
+    assert!(
+        unified
+            .as_::<ParquetVariant>()
+            .typed_value()
+            .unwrap()
+            .all_valid(&mut ctx)?
+    );
+    let logical = unified.execute::<VariantArray>(&mut ctx)?.into_array();
+    assert_arrays_eq!(
+        typed_field(&logical, "b")?,
+        VarBinViewArray::from_iter_nullable_str([Some("one"), Some("keep")]),
+        &mut ctx
+    );
+    assert_arrays_eq!(logical, raw, &mut ctx);
     Ok(())
 }
 

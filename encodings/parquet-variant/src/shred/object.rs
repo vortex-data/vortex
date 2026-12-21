@@ -69,10 +69,21 @@ pub(crate) fn try_promote_shadowed_fields(
             continue;
         }
         let column = object.unmasked_field(i);
-        if let Some(leaf) = complete_leaf(column, ctx)?
+        if let Some(wrapper) = column.as_opt::<Struct>()
+            && let Some(leaf) = wrapper.unmasked_field_by_name_opt("typed_value")
+            && !leaf.dtype().is_nested()
             && let Ok(dtype) = shredding_type(leaf.dtype())
-            && column.all_valid(ctx)?
         {
+            // Existing residuals in other rows are independent of this patch.
+            let valid = column.validity()?.execute_mask(column.len(), ctx)?;
+            let occupied = match wrapper.unmasked_field_by_name_opt("value") {
+                Some(value) => value.validity()?.execute_mask(column.len(), ctx)?,
+                None => Mask::new_false(column.len()),
+            };
+            for position in positions {
+                let row = rows[position];
+                eligible[position] &= valid.value(row) && !occupied.value(row);
+            }
             fields.push(Field::new(object.names()[i].as_ref(), dtype, true));
         } else {
             for position in positions {
