@@ -863,9 +863,8 @@ mod tests {
                 for _ in 0..100_000 {
                     expr = crate::not(expr);
                 }
-                let depth = expr.fold_up(|_, children| {
-                    Ok(1usize + children.first().copied().unwrap_or(0))
-                })?;
+                let depth = expr
+                    .fold_up(|_, children| Ok(1usize + children.first().copied().unwrap_or(0)))?;
                 assert_eq!(depth, 100_001);
                 Ok(())
             })?
