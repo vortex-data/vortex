@@ -4,12 +4,17 @@
 //! PolarSignals benchmark implementation.
 
 use std::fs;
+use std::sync::Arc;
 
 use anyhow::Result;
+use arrow_schema::DataType;
+use arrow_schema::Field;
+use arrow_schema::Schema;
 use url::Url;
 
 use super::data::generate_polarsignals_parquet;
 use super::schema::STACKTRACES_SCHEMA;
+use super::schema::label_fields;
 use crate::Benchmark;
 use crate::BenchmarkDataset;
 use crate::Format;
@@ -115,7 +120,7 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn dataset_display(&self) -> String {
-        format!("polarsignals(sf={})", self.scale_factor)
+        format!("{}(sf={})", self.dataset_name(), self.scale_factor)
     }
 
     fn data_url(&self) -> &Url {
@@ -123,10 +128,27 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn table_specs(&self) -> Vec<TableSpec> {
-        vec![TableSpec::new(
-            "stacktraces",
-            Some(STACKTRACES_SCHEMA.clone()),
-        )]
+        let mut fields = STACKTRACES_SCHEMA.fields().to_vec();
+        let labels = label_fields()
+            .iter()
+            .map(|label| {
+                let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+                let values = Arc::new(Field::new("values", label.data_type().clone(), true));
+                label
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::RunEndEncoded(run_ends, values))
+            })
+            .collect();
+        fields[0] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
+        vec![
+            TableSpec::new("stacktraces", Some(STACKTRACES_SCHEMA.clone())),
+            TableSpec::new("stacktraces_run_end", Some(Schema::new(fields))),
+        ]
+    }
+
+    fn expected_row_count(&self, query_idx: usize) -> Option<usize> {
+        (query_idx == 13).then_some(self.n_rows)
     }
 
     #[expect(clippy::expect_used)]
