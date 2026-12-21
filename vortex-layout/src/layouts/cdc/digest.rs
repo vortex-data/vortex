@@ -356,8 +356,31 @@ fn nested_digests(
         (mix64(seed ^ range(row).len() as u64), 4)
     });
 
-    // Consecutive small lists share one batch. For overlapping or out-of-order
-    // views, restart at the requested element if it falls outside the cache.
+    fold_elements(&mut rows, &mask, range, |window| {
+        child_digests(&elements.slice(window)?, ctx)
+    })?;
+    Ok(rows)
+}
+
+fn fold_elements(
+    rows: &mut [RowDigest],
+    mask: &Mask,
+    range: impl Fn(usize) -> Range<usize>,
+    mut load: impl FnMut(Range<usize>) -> VortexResult<Vec<RowDigest>>,
+) -> VortexResult<()> {
+    // Bound aligned batches by the visible element window. A reverse scan
+    // then reads each batch once, just like a forward scan.
+    let mut first = usize::MAX;
+    let mut last = 0;
+    for (index, valid) in mask.iter().enumerate() {
+        if valid {
+            let span = range(index);
+            if !span.is_empty() {
+                first = first.min(span.start);
+                last = last.max(span.end);
+            }
+        }
+    }
     let mut window = 0..0;
     let mut batch = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
@@ -367,12 +390,9 @@ fn nested_digests(
         let mut span = range(index);
         while !span.is_empty() {
             if !window.contains(&span.start) {
-                let end = span.start.saturating_add(ELEMENT_BATCH).min(elements.len());
-                if end <= span.start {
-                    return Err(vortex_err!("list element offset exceeds child length"));
-                }
-                window = span.start..end;
-                batch = child_digests(&elements.slice(window.clone())?, ctx)?;
+                let start = span.start - span.start % ELEMENT_BATCH;
+                window = start.max(first)..start.saturating_add(ELEMENT_BATCH).min(last);
+                batch = load(window.clone())?;
             }
             let stop = span.end.min(window.end);
             for element in &batch[span.start - window.start..stop - window.start] {
@@ -381,7 +401,7 @@ fn nested_digests(
             span.start = stop;
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 /// Read an offsets or sizes array into element indices.
@@ -528,6 +548,24 @@ mod tests {
         assert_eq!(rows, row_digests(&shredded, &mut ctx)?);
         assert_ne!(rows[0].hash, rows[2].hash);
         assert_eq!(rows[1].width, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn descending_singletons_read_each_element_once() -> VortexResult<()> {
+        let n = ELEMENT_BATCH * 2 + 3;
+        let mut work = 0;
+        let mut rows = vec![RowDigest::default(); n];
+        fold_elements(
+            &mut rows,
+            &Mask::new_true(n),
+            |i| n - i - 1..n - i,
+            |window| {
+                work += window.len();
+                Ok(vec![RowDigest::default(); window.len()])
+            },
+        )?;
+        assert_eq!(work, n);
         Ok(())
     }
 
