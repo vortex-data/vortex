@@ -131,15 +131,6 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
     type NodeTy = BoundExpression;
 
     fn visit_down(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
-        // Traversal recurses into substituted children, resolving binder-emitted `RowCount` in one pass.
-        if expr.is::<RowCount>() {
-            return match self.binder.bind_row_count()? {
-                Some(bound) => Ok(Transformed::yes(bound)),
-                None => Ok(Transformed::yes(
-                    self.binder.missing_stat(expr.dtype().clone())?,
-                )),
-            };
-        }
         if !expr.is::<StatFn>() {
             return Ok(Transformed::no(expr));
         }
@@ -156,6 +147,17 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
     }
 
     fn visit_up(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
+        // A statistic can expand to a row count or to an expression containing
+        // one. The upward visit sees both the replacement root and its children.
+        if expr.is::<RowCount>() {
+            return match self.binder.bind_row_count()? {
+                Some(bound) => Ok(Transformed::yes(bound)),
+                None => Ok(Transformed::yes(
+                    self.binder.missing_stat(expr.dtype().clone())?,
+                )),
+            };
+        }
+
         // `a or a` and `a and a` are idempotent under Kleene three-valued logic.
         let is_duplicate = expr
             .as_opt::<Boolean>()
@@ -214,6 +216,7 @@ mod tests {
         input_scope: DType,
         stats_scope: DType,
         bind_nan_count: bool,
+        all_rows_nan: bool,
     }
 
     impl TestBinder {
@@ -234,6 +237,7 @@ mod tests {
                     Nullability::NonNullable,
                 ),
                 bind_nan_count,
+                all_rows_nan: false,
             }
         }
     }
@@ -260,6 +264,13 @@ mod tests {
             };
 
             if stat == Stat::NaNCount && self.bind_nan_count {
+                if self.all_rows_nan {
+                    return Ok(Some(
+                        RowCountFn
+                            .new_expr(EmptyOptions, [])
+                            .bind(&self.stats_scope)?,
+                    ));
+                }
                 Ok(Some(
                     get_item("f_nan_count", root()).bind(&self.stats_scope)?,
                 ))
@@ -293,6 +304,18 @@ mod tests {
             bound,
             lit(Scalar::null(DType::Bool(Nullability::Nullable))).bind(&binder.stats_scope)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn row_count_at_replacement_root_resolves_in_the_same_pass() -> VortexResult<()> {
+        let mut binder = TestBinder::new(true);
+        binder.all_rows_nan = true;
+
+        let predicate = nan_count(col("f")).bind(&binder.input_scope)?;
+        let bound = try_bind_stats(predicate, &binder)?;
+
+        assert_eq!(bound, Some(lit(10u64).bind(&binder.stats_scope)?));
         Ok(())
     }
 
