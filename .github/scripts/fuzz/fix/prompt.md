@@ -19,7 +19,7 @@ bugs, no fallbacks to unoptimized/default/null values, no special-casing the
 crashing input, and no loosening the harness oracle. Invalid caller input
 returns `VortexError`; broken internal invariants stay panics and are fixed
 where broken. If the real fix requires a design decision, change no code and
-explain the root cause and options on the issue.
+explain the root cause and options in the summary.
 
 If you fix it:
 
@@ -37,7 +37,6 @@ If you fix it:
    (max 3). Keep scratch files in `${WORK_DIR}` and touch no repo files after
    the final review.
 
-Always post one summary comment with
-`gh issue comment ${ISSUE_NUMBER} --body-file ${WORK_DIR}/comment.md` covering
-the root cause, changed code (or why a human must decide), checks run, and
-review verdict.
+Always write one summary to `${WORK_DIR}/comment.md` covering root cause,
+changed code (or why a human must decide), and review verdict. Don't post this
+summary yourself.

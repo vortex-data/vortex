@@ -33,7 +33,7 @@ impl CastReduce for Bool {
             return Ok(None);
         };
         Ok(Some(
-            BoolArray::new(array.to_bit_buffer(), new_validity).into_array(),
+            BoolArray::with_validity(&array, new_validity)?.into_array(),
         ))
     }
 }

@@ -124,6 +124,12 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     /// Returns the name of the nth child of the expr.
     fn child_name(&self, options: &Self::Options, child_idx: usize) -> ChildName;
 
+    /// Zero-based indices of arguments that must be literals when binding an expression.
+    /// Each index must be in bounds for every arity accepted with these options.
+    fn literal_indices(&self, _options: &Self::Options) -> &'static [usize] {
+        &[]
+    }
+
     /// Format an expression tree in a human-readable SQL-style format.
     ///
     /// The expression may be either an unbound or a bound expression.
