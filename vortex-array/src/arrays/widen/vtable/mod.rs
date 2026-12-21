@@ -10,8 +10,6 @@ mod operations;
 
 mod plugin;
 pub use plugin::WidenPlugin;
-
-
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
