@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Each canonical type has its own digest path. The cases exceed the usual budget
+// to exercise every path alongside independent boundary, slicing, and replay checks.
 // Tests build synthetic data where lossy numeric casts are harmless.
 #![allow(clippy::cast_possible_truncation)]
 
@@ -475,6 +477,14 @@ fn digests_distinguish_rows_of_every_value_type(
         digests.iter().all(|digest| digest.width > 0),
         "{kind}: rows carry no serialized width"
     );
+
+    // These pairs have identical lengths or tags and differ only in payload.
+    match kind {
+        "list" => assert_ne!(digests[0].hash, digests[3].hash),
+        "map" | "union" => assert_ne!(digests[0].hash, digests[2].hash),
+        "struct" | "fixed_size_list" => assert_ne!(digests[0].hash, digests[1].hash),
+        _ => {}
+    }
 
     let distinct: HashSet<u64> = digests.iter().map(|digest| digest.hash).collect();
     if kind == "null" {

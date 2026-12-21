@@ -16,6 +16,7 @@
 //! Writes a JSON report with per-chunk maps to `target/xet_cdc_dedupe.json` (override with the
 //! `XET_CDC_OUT` environment variable).
 
+use std::borrow::Cow;
 use std::fs;
 use std::ops::Range;
 use std::time::Instant;
@@ -166,10 +167,10 @@ struct ChunkMap {
 }
 
 /// Split `data` into Xet chunks and mark each chunk that also occurs in `other`.
-fn chunk_map(data: &[u8], other_chunk_set: &HashSet<&[u8]>) -> ChunkMap {
+fn chunk_map(data: &[u8], ranges: &[Range<usize>], other_chunk_set: &HashSet<&[u8]>) -> ChunkMap {
     let mut chunks = Vec::new();
     let mut shared_bytes = 0usize;
-    for range in xet_chunks(data) {
+    for range in ranges {
         let shared = other_chunk_set.contains(&data[range.clone()]);
         if shared {
             shared_bytes += range.len();
@@ -183,8 +184,8 @@ fn chunk_map(data: &[u8], other_chunk_set: &HashSet<&[u8]>) -> ChunkMap {
     }
 }
 
-fn chunk_set(data: &[u8]) -> HashSet<&[u8]> {
-    xet_chunks(data).into_iter().map(|r| &data[r]).collect()
+fn chunk_set<'a>(data: &'a [u8], ranges: &[Range<usize>]) -> HashSet<&'a [u8]> {
+    ranges.iter().map(|r| &data[r.clone()]).collect()
 }
 
 fn chunks_json(map: &ChunkMap) -> serde_json::Value {
@@ -202,38 +203,38 @@ async fn main() -> anyhow::Result<()> {
 
     println!("generating {BASE_ROWS} base rows...");
     let base = make_rows(42, 0, BASE_ROWS);
-    let next_id = BASE_ROWS as u64;
-
-    // Each scenario derives an edited second version of the base dataset. Untouched rows keep
-    // their exact content: only positions shift.
-    let scenarios: Vec<(&str, Vec<Row>)> = vec![
-        ("rewrite", base.clone()),
-        ("append 2%", {
-            let mut rows = base.clone();
-            rows.extend(make_rows(43, next_id, BASE_ROWS / 50));
-            rows
-        }),
-        ("insert 10k @ 40%", {
-            let mut rows = base.clone();
-            let at = 2 * BASE_ROWS / 5;
-            rows.splice(at..at, make_rows(44, next_id, 10_000));
-            rows
-        }),
-        ("delete 10k @ 60%", {
-            let mut rows = base.clone();
-            let at = 3 * BASE_ROWS / 5;
-            rows.drain(at..at + 10_000);
-            rows
-        }),
-        ("update 10k @ 25%", {
-            let mut rows = base.clone();
-            let at = BASE_ROWS / 4;
-            let mut rng = SplitMix64(45);
-            for row in &mut rows[at..at + 10_000] {
-                row.value = f64::from_bits((rng.next() >> 12) | (1023u64 << 52));
-            }
-            rows
-        }),
+    // Materialize one edit at a time. Only edited scenarios clone the input rows.
+    type Edit = fn(&mut Vec<Row>);
+    let scenarios: [(&str, Option<Edit>); 5] = [
+        ("rewrite", None),
+        (
+            "append 2%",
+            Some(|rows| rows.extend(make_rows(43, BASE_ROWS as u64, BASE_ROWS / 50))),
+        ),
+        (
+            "insert 10k @ 40%",
+            Some(|rows| {
+                let at = 2 * BASE_ROWS / 5;
+                rows.splice(at..at, make_rows(44, BASE_ROWS as u64, 10_000));
+            }),
+        ),
+        (
+            "delete 10k @ 60%",
+            Some(|rows| {
+                let at = 3 * BASE_ROWS / 5;
+                rows.drain(at..at + 10_000);
+            }),
+        ),
+        (
+            "update 10k @ 25%",
+            Some(|rows| {
+                let at = BASE_ROWS / 4;
+                let mut rng = SplitMix64(45);
+                for row in &mut rows[at..at + 10_000] {
+                    row.value = f64::from_bits((rng.next() >> 12) | (1023u64 << 52));
+                }
+            }),
+        ),
     ];
 
     let mut report = Vec::new();
@@ -247,7 +248,8 @@ async fn main() -> anyhow::Result<()> {
         let started = Instant::now();
         let (v1, v1_column_sizes) = write_file(&session, cdc, &base).await?;
         let write_secs = started.elapsed().as_secs_f64();
-        let v1_set = chunk_set(&v1);
+        let v1_ranges = xet_chunks(&v1);
+        let v1_set = chunk_set(&v1, &v1_ranges);
 
         // Sanity: the written file must read back with the right number of rows.
         let row_count = session
@@ -261,8 +263,13 @@ async fn main() -> anyhow::Result<()> {
             v1.len() as f64 / (1 << 20) as f64,
         );
 
-        for (name, rows) in &scenarios {
-            let (v2, _) = write_file(&session, cdc, rows).await?;
+        for (name, edit) in scenarios {
+            let mut rows = Cow::Borrowed(base.as_slice());
+            if let Some(edit) = edit {
+                edit(rows.to_mut());
+            }
+            let (v2, _) = write_file(&session, cdc, &rows).await?;
+            drop(rows);
             if let Ok(dir) = std::env::var("XET_CDC_DUMP") {
                 fs::create_dir_all(&dir)?;
                 let tag = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -270,9 +277,10 @@ async fn main() -> anyhow::Result<()> {
                 fs::write(format!("{dir}/{writer_name}_v2_{tag}.vortex"), &v2)?;
             }
 
-            let v2_set = chunk_set(&v2);
-            let v2_map = chunk_map(&v2, &v1_set);
-            let v1_map = chunk_map(&v1, &v2_set);
+            let v2_ranges = xet_chunks(&v2);
+            let v2_set = chunk_set(&v2, &v2_ranges);
+            let v2_map = chunk_map(&v2, &v2_ranges, &v1_set);
+            let v1_map = chunk_map(&v1, &v1_ranges, &v2_set);
 
             // Multiple occurrences of a new chunk require a single upload.
             let new_bytes: usize = v2_set.difference(&v1_set).map(|chunk| chunk.len()).sum();
@@ -308,4 +316,32 @@ async fn main() -> anyhow::Result<()> {
     fs::write(&out_path, serde_json::to_vec_pretty(&report)?)?;
     println!("\nwrote chunk-level report to {out_path}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xet_cut_positions() {
+        // Reference offsets from the scalar GEAR recurrence with the Xet table.
+        // The final three bytes give a match exactly at the first legal cut.
+        let mut data = vec![0; 8192];
+        data[8189..].copy_from_slice(&[2, 49, 251]);
+        data.resize(8192 + 131072 + 7, 0);
+        assert_eq!(xet_chunks(&data), [0..8192, 8192..139264, 139264..139271]);
+
+        let mut rng = SplitMix64(10_000);
+        let data: Vec<_> = (0..150_000).map(|_| rng.next().to_le_bytes()[0]).collect();
+        assert_eq!(
+            xet_chunks(&data),
+            [
+                0..34293,
+                34293..59098,
+                59098..83736,
+                83736..143609,
+                143609..150000
+            ]
+        );
+    }
 }
