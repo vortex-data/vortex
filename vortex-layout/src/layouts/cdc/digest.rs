@@ -47,8 +47,10 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::union::UnionArrayExt;
 use vortex_array::arrays::union::UnionArraySlotsExt;
 use vortex_array::arrays::varbinview::VarBinViewArrayExt;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -166,20 +168,19 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
         }
 
         Canonical::Struct(array) => {
-            let fields = array
-                .iter_unmasked_fields()
-                .map(|field| child_digests(field, ctx))
-                .collect::<VortexResult<Vec<_>>>()?;
-            leaf_digests(len, &array.struct_validity(), ctx, |row, seed| {
-                let mut digest = RowDigest {
-                    hash: seed,
-                    width: 0,
-                };
-                for field in &fields {
-                    digest.fold(field[row]);
+            let validity = array.struct_validity();
+            let mask = validity.execute_mask(len, ctx)?;
+            let mut rows = leaf_digests(len, &validity, ctx, |_, seed| (seed, 0))?;
+            // Keep one field in memory at a time and fold it in declaration order.
+            for field in array.iter_unmasked_fields() {
+                let children = child_digests(field, ctx)?;
+                for ((row, child), valid) in rows.iter_mut().zip(children).zip(mask.iter()) {
+                    if valid {
+                        row.fold(child);
+                    }
                 }
-                (digest.hash, digest.width)
-            })
+            }
+            Ok(rows)
         }
 
         Canonical::FixedSizeList(array) => {
@@ -216,37 +217,22 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
         Canonical::Union(array) => {
             let type_ids = array.type_ids().clone().execute::<PrimitiveArray>(ctx)?;
             let tags = type_ids.as_slice::<u8>();
-            // Unions are sparse: every child is row-aligned with the union, so each child is
-            // digested once and the tag selects which digest a row takes.
-            let children = array
-                .iter_children()
-                .map(|child| child_digests(child, ctx))
-                .collect::<VortexResult<Vec<_>>>()?;
             let variants = array.variants();
-            // A union's nulls live in its type ids rather than in a validity slot.
-            leaf_digests(
-                len,
-                &PrimitiveArrayExt::validity(&type_ids),
-                ctx,
-                |row, seed| {
-                    let tag = tags[row];
-                    let seed = mix64(seed ^ u64::from(tag));
-                    match variants
-                        .tag_to_child_index(tag)
-                        .and_then(|child| children.get(child))
-                    {
-                        Some(child) => {
-                            let mut digest = RowDigest {
-                                hash: seed,
-                                width: 1,
-                            };
-                            digest.fold(child[row]);
-                            (digest.hash, digest.width)
-                        }
-                        None => (seed, 1),
+            let validity = PrimitiveArrayExt::validity(&type_ids);
+            let mask = validity.execute_mask(len, ctx)?;
+            let mut rows = leaf_digests(len, &validity, ctx, |row, seed| {
+                (mix64(seed ^ u64::from(tags[row])), 1)
+            })?;
+            // Sparse children are row-aligned. Keep just the selected digest for each row.
+            for (index, child) in array.iter_children().enumerate() {
+                let children = child_digests(child, ctx)?;
+                for (row, valid) in mask.iter().enumerate() {
+                    if valid && variants.tag_to_child_index(tags[row]) == Some(index) {
+                        rows[row].fold(children[row]);
                     }
-                },
-            )
+                }
+            }
+            Ok(rows)
         }
 
         Canonical::Extension(array) => child_digests(array.storage(), ctx),
@@ -256,7 +242,6 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
         // themselves, at the cost of materializing one per row.
         Canonical::Variant(array) => {
             let mut probe = array.clone().into_array().repeated_probe();
-            let marker_width = u64::from(array.dtype().is_nullable());
             (0..len)
                 .map(|row| {
                     let scalar = probe.execute_scalar(row, ctx)?;
@@ -270,7 +255,7 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
                     scalar.hash(&mut hasher);
                     Ok(RowDigest {
                         hash: mix64(mix64(1) ^ hasher.digest),
-                        width: hasher.width + marker_width,
+                        width: scalar_width(&scalar),
                     })
                 })
                 .collect()
@@ -388,18 +373,62 @@ fn collect_indices<P: Copy + TryInto<usize>>(values: &[P]) -> VortexResult<Vec<u
         .collect()
 }
 
+/// Apply the row budget rules to a Variant payload independently of its Rust
+/// hash representation. Dynamic values carry a one-byte kind tag. Variable
+/// lengths use four bytes, and nullable values carry a validity byte.
+fn scalar_width(scalar: &Scalar) -> u64 {
+    let marker = u64::from(scalar.dtype().is_nullable());
+    if scalar.is_null() {
+        return marker;
+    }
+    let payload = match scalar.dtype() {
+        DType::Null => 0,
+        DType::Bool(_) => 1,
+        DType::Primitive(ptype, _) => ptype.byte_width() as u64,
+        DType::Decimal(dtype, _) => dtype.canonical_values_type().byte_width() as u64,
+        DType::FixedSizeBinary(size, _) => u64::from(*size),
+        DType::Utf8(_) | DType::Binary(_) => 4 + scalar.approx_nbytes() as u64,
+        DType::List(..) | DType::FixedSizeList(..) => {
+            4 + scalar
+                .as_list()
+                .elements()
+                .into_iter()
+                .flatten()
+                .map(|item| scalar_width(&item))
+                .sum::<u64>()
+        }
+        DType::Map(..) => {
+            4 + scalar
+                .as_map()
+                .entries()
+                .map(|(k, v)| scalar_width(&k) + scalar_width(&v))
+                .sum::<u64>()
+        }
+        DType::Struct(..) => scalar
+            .as_struct()
+            .fields_iter()
+            .into_iter()
+            .flatten()
+            .map(|field| scalar_width(&field))
+            .sum(),
+        DType::Union(..) => 1 + scalar.as_union().child().as_ref().map_or(0, scalar_width),
+        DType::Variant(_) => 1 + scalar.as_variant().value().map_or(0, scalar_width),
+        // Storage already carries the extension's nullability.
+        DType::Extension(_) => return scalar_width(&scalar.as_extension().to_storage_scalar()),
+    };
+    marker + payload
+}
+
 /// A [`Hasher`] that folds written bytes into a whitened digest, so values with no flat buffer
 /// to walk can be digested through their [`Hash`] implementation.
 #[derive(Default)]
 struct DigestHasher {
     digest: u64,
-    width: u64,
 }
 
 impl Hasher for DigestHasher {
     fn write(&mut self, bytes: &[u8]) {
         self.digest = fold_bytes(self.digest, bytes);
-        self.width += bytes.len() as u64;
     }
 
     fn finish(&self) -> u64 {
@@ -412,6 +441,7 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::UnionArray;
     use vortex_array::dtype::DecimalDType;
@@ -435,6 +465,53 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(actual.iter().all(|row| row.width == 8));
         Ok(())
+    }
+
+    #[test]
+    fn overlapping_sliced_lists_match_compact_rows() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let view = ListViewArray::try_new(
+            buffer![99i32, 2, 3, 4, 88].into_array(),
+            buffer![0u32, 2, 4, 1, 4].into_array(),
+            buffer![1u32, 2, 0, 2, 1].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array()
+        .slice(1..4)?
+        .execute::<Canonical>(&mut ctx)?;
+        let compact = ListViewArray::try_new(
+            buffer![3i32, 4, 2, 3].into_array(),
+            buffer![0u32, 2, 2].into_array(),
+            buffer![2u32, 0, 2].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        let rows = row_digests(&view, &mut ctx)?;
+        assert_eq!(rows, row_digests(&Canonical::List(compact), &mut ctx)?);
+        assert_eq!(
+            rows.iter().map(|row| row.width).collect::<Vec<_>>(),
+            [12, 4, 12]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variant_budget_counts_logical_payloads() {
+        let number = Scalar::from(7i32);
+        let list = Scalar::list(
+            number.dtype().clone(),
+            vec![number.clone(), number.clone()],
+            Nullability::NonNullable,
+        );
+        assert_eq!(scalar_width(&Scalar::variant(number)), 1 + 4);
+        assert_eq!(scalar_width(&Scalar::variant(list)), 1 + 4 + 8);
+        let text = Scalar::utf8("abc", Nullability::Nullable);
+        assert_eq!(scalar_width(&Scalar::variant(text)), 1 + 1 + 4 + 3);
+        assert_eq!(
+            scalar_width(&Scalar::null(DType::Variant(Nullability::Nullable))),
+            1
+        );
     }
 
     #[test]
