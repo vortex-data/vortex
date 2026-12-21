@@ -30,6 +30,8 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::approx_distinct::ApproxDistinct;
+use vortex_aggregates::approx_distinct::ApproxDistinctOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
@@ -133,8 +135,12 @@ use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::constant::ConstantStrategy;
+use vortex_layout::layouts::dict::DictLayoutEncoding;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
@@ -214,13 +220,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_148 } else { 70_084 }
+    if cfg!(feature = "zstd") { 70_228 } else { 70_164 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_244
+        55_324
     )
 )]
 #[tokio::test]
@@ -2717,6 +2723,48 @@ async fn write_read_roundtrip(array: ArrayRef) -> VortexResult<ArrayRef> {
         .await
 }
 
+#[tokio::test]
+async fn sparse_nested_struct_runs_preserve_constant_fields() -> VortexResult<()> {
+    let batch = |float, validity| {
+        let float = PrimitiveArray::from_option_iter([float; 2]);
+        let inner = StructArray::try_from_iter_with_validity(
+            [
+                ("float", float.into_array()),
+                ("required", ConstantArray::new(7i32, 2).into_array()),
+            ],
+            Validity::from_iter([true, false]),
+        )?;
+        StructArray::try_from_iter_with_validity([("inner", inner)], validity)
+            .map(IntoArray::into_array)
+    };
+    let present = batch(Some(0.0f64), Validity::AllValid)?;
+    let absent = batch(None, Validity::AllInvalid)?;
+    let input =
+        ChunkedArray::from_iter([absent.clone(), present, absent.clone(), absent]).into_array();
+
+    // Validity records one chunk per batch. A constant leaf gets one flat layout for all batches.
+    let chunked = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+    let constant = ConstantStrategy::new(chunked.clone(), FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(Arc::new(chunked), Arc::new(constant));
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .write(&mut buf, input.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let root = file.footer().layout();
+    assert_eq!(root.slot(0)?.expect("validity").children()?.len(), 3);
+    let inner = root.slot(1)?.expect("inner");
+    for slot in [1, 2] {
+        assert!(inner.slot(slot)?.expect("field").is::<Flat>());
+    }
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, input, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 /// A `list<list<i32>>` column round-trips through the `TableStrategy` dispatcher, exercising list
 /// decomposition recursing into itself (the outer list's `elements` are themselves lists).
 #[tokio::test]
@@ -2931,6 +2979,78 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     assert!(file.file_stats().is_none());
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// `ApproxDistinct` is only written when the unstable edition is enabled. Its sketches merge
+/// across chunks, so values repeated in several chunks count once and nulls do not count.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+async fn approx_distinct_needs_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let approx_distinct = ApproxDistinct.bind(ApproxDistinctOptions::default());
+    let dtype = DType::struct_(
+        [("numbers", DType::Primitive(I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let chunks = [
+        vec![Some(1), Some(2), None, Some(3)],
+        vec![Some(3), Some(4), None],
+        vec![Some(4), Some(5), Some(1)],
+    ]
+    .into_iter()
+    .map(|chunk| {
+        let numbers = PrimitiveArray::from_option_iter(chunk).into_array();
+        Ok(StructArray::from_fields(&[("numbers", numbers)])?.into_array())
+    })
+    .collect::<VortexResult<Vec<_>>>()?;
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(vec![approx_distinct.clone()])
+        .write(&mut buf, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error
+                .to_string()
+                .contains("vortex.approx_distinct.hll not permitted"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let source = session.open_options().open_buffer(buf)?.data_source()?;
+    let partial = source
+        .field_statistic(&field_path!(numbers), &approx_distinct)
+        .await?
+        .as_exact()
+        .expect("stored partial");
+    let mut accumulator =
+        approx_distinct.accumulator(&DType::Primitive(I32, Nullability::Nullable))?;
+    accumulator.combine_partials(&partial)?;
+    assert_eq!(
+        accumulator.final_scalar()?,
+        Scalar::primitive(5_u64, Nullability::NonNullable)
+    );
     Ok(())
 }
 
@@ -3882,6 +4002,58 @@ async fn test_segment_ordering_dict_codes_before_values() -> VortexResult<()> {
     );
     check_dict_ordering(root.as_ref(), segment_specs);
 
+    Ok(())
+}
+
+#[rstest]
+#[case::default(None, 2 << 20, PType::U16, &[65_535, 2])]
+#[case::last_u16(Some(65_536), 2 << 20, PType::U16, &[65_536, 1])]
+#[case::first_u32(Some(65_537), 2 << 20, PType::U32, &[65_537])]
+#[case::byte_limit(Some(u32::MAX), 32_768 * 16, PType::U32, &[32_768, 32_768, 1])]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn dict_entry_and_byte_limits(
+    #[case] max_len: Option<u32>,
+    #[case] max_bytes: usize,
+    #[case] code_type: PType,
+    #[case] expected_lengths: &[u64],
+) -> VortexResult<()> {
+    // A low-cardinality probe selects the dictionary layout. Each distinct string
+    // fits in a 16-byte view, so the byte limit gives an exact entry count.
+    let array = VarBinViewArray::from_iter_str(
+        (0..8192)
+            .map(|i| i % 3)
+            .chain(0..65_537)
+            .map(|i| i.to_string()),
+    )
+    .into_array();
+    let mut builder =
+        crate::WriteStrategyBuilder::from_session(&SESSION).with_dict_max_bytes(max_bytes);
+    if let Some(max_len) = max_len {
+        builder = builder.with_dict_max_len(max_len);
+    }
+    let mut bytes = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .write(&mut bytes, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(bytes)?;
+    let mut lengths = Vec::new();
+    for layout in file.footer().layout().depth_first_traversal() {
+        let layout = layout?;
+        if layout.is::<DictLayoutEncoding>() {
+            let children = layout.children()?;
+            lengths.push(children[0].row_count());
+            assert_eq!(
+                children[1].dtype(),
+                &DType::Primitive(code_type, Nullability::NonNullable)
+            );
+        }
+    }
+    assert_eq!(lengths, expected_lengths);
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
     Ok(())
 }
 

@@ -8,9 +8,13 @@ use rstest::rstest;
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayRef;
 use vortex::array::IntoArray;
+use vortex::array::arrays::DictArray;
 use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::Slice;
+use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::slice::SliceKernel;
 use vortex::array::assert_arrays_eq;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::patches::Patches;
 use vortex::buffer::Buffer;
 use vortex::buffer::buffer;
@@ -25,6 +29,7 @@ use vortex::encodings::fastlanes::BitPacked;
 use vortex::encodings::fastlanes::BitPackedArrayExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_array::VortexSessionExecute;
@@ -32,6 +37,7 @@ use vortex_array::VortexSessionExecute;
 use super::*;
 use crate::CanonicalCudaExt;
 use crate::CudaDispatchMode;
+use crate::dynamic_dispatch::DispatchPlan;
 use crate::executor::CudaArrayExt;
 use crate::session::CudaSession;
 
@@ -298,6 +304,53 @@ fn without_chunk_offsets(encoded: &ALPRDArray) -> VortexResult<ALPRDArray> {
     )
 }
 
+fn optimized_alp_rd_slice(encoded: ALPRDArray) -> VortexResult<ArrayRef> {
+    let slice = encoded
+        .into_array()
+        .slice(1..9)?
+        .optimize_ctx(&DEFAULT_SESSION)?;
+    assert!(slice.as_::<Slice>().child().is::<ALPRD>());
+    Ok(slice)
+}
+
+#[test]
+fn test_alp_rd_slice_without_chunk_offsets_is_unfused() -> VortexResult<()> {
+    let encoded = encode(&values(16, &[5], &[]));
+    let legacy = optimized_alp_rd_slice(without_chunk_offsets(&encoded)?)?;
+    let compatible = optimized_alp_rd_slice(encoded)?;
+    assert!(matches!(
+        DispatchPlan::new(&legacy, CudaDispatchMode::Auto)?,
+        DispatchPlan::Unfused
+    ));
+    assert!(matches!(
+        DispatchPlan::new(&compatible, CudaDispatchMode::Auto)?,
+        DispatchPlan::Fused(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_dict_defers_alp_rd_slice_without_chunk_offsets() -> VortexResult<()> {
+    let encoded = encode(&values(16, &[5], &[]));
+    let slice = optimized_alp_rd_slice(without_chunk_offsets(&encoded)?)?;
+    let dict = DictArray::try_new(buffer![0u8, 4, 1].into_array(), slice.clone())?
+        .into_array()
+        .optimize_ctx(&DEFAULT_SESSION)?;
+    let DispatchPlan::PartiallyFused {
+        pending_subtrees, ..
+    } = DispatchPlan::new(&dict, CudaDispatchMode::Auto)?
+    else {
+        vortex_bail!("expected a partially fused dictionary");
+    };
+    assert_eq!(pending_subtrees.len(), 1);
+    assert!(ArrayRef::ptr_eq(&pending_subtrees[0], &slice));
+    assert!(matches!(
+        DispatchPlan::new(&pending_subtrees[0], CudaDispatchMode::Auto)?,
+        DispatchPlan::Unfused
+    ));
+    Ok(())
+}
+
 #[crate::test]
 async fn test_cuda_alp_rd_without_chunk_offsets_decodes_on_the_cpu() -> VortexResult<()> {
     let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
@@ -310,6 +363,17 @@ async fn test_cuda_alp_rd_without_chunk_offsets_decodes_on_the_cpu() -> VortexRe
             .await
             .is_err(),
         "the kernel needs chunk offsets"
+    );
+    let sliced = optimized_alp_rd_slice(old_file_array.clone())?
+        .execute_cuda(&mut cuda_ctx)
+        .await?
+        .into_host(cuda_ctx.execution_ctx())
+        .await?
+        .into_array();
+    assert_arrays_eq!(
+        sliced,
+        array.clone().into_array().slice(1..9)?,
+        &mut SESSION.create_execution_ctx()
     );
     let result = old_file_array
         .into_array()
