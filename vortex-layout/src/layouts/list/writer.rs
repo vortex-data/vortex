@@ -86,10 +86,11 @@ pub struct ListLayoutStrategy {
 /// How far apart the entries of a list's [`ListElementIndex`] are, by default: the writer adds
 /// entries each time the uncompressed bytes of the list's elements pass a multiple of this.
 ///
-/// A read of some lists then fetches less than this many bytes of elements before the ones it
-/// needs and at most this many after. It is the size the file writer cuts a column into chunks
-/// at by default, so that is about a chunk at either end. The index costs about seven bytes
-/// for each multiple.
+/// A read of some lists then fetches about this many bytes of elements, at most, before the
+/// ones it needs and after them. It is the size the file writer cuts a column into chunks at by
+/// default, so that is about a chunk at either end. The bytes are an estimate that takes the
+/// elements written together as the same size, so the distance is longer beside an element far
+/// larger than its neighbours. The index costs about seven bytes for each multiple.
 pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {

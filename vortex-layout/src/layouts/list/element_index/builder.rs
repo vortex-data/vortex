@@ -5,6 +5,7 @@
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 
 use crate::layouts::list::ListElementIndex;
@@ -14,11 +15,14 @@ use crate::layouts::list::ListElementIndex;
 /// The index always holds the first and the last offset. Between them it gets an entry about
 /// every `spacing` uncompressed bytes of the elements: each time the bytes written pass a
 /// multiple of the spacing, two lists get an entry, the first to start at or after that point
-/// and the list before it when it holds the point. So the elements the index gives for a run of
-/// lists start less than one spacing of bytes before the run's elements and end at most one
-/// after, however long any one list is.
+/// and the list before it when it holds the point.
 ///
-/// The bytes of a chunk's elements are taken as spread evenly over them.
+/// The builder is told the bytes of a chunk's elements as one number and takes them as spread
+/// evenly over the chunk's elements. Where they are, the elements the index gives for a run of
+/// lists start less than one spacing of bytes before the run's elements and end at most one
+/// after, however long any one list is. Where the elements of a chunk differ in size, the
+/// entries within it are further apart or closer together than the spacing, by no more than
+/// the bytes of that chunk.
 #[derive(Clone, Debug)]
 pub struct ListElementIndexBuilder {
     /// The uncompressed bytes of elements between entries. Zero adds no entries.
@@ -58,8 +62,11 @@ impl ListElementIndexBuilder {
     /// elements from the offset before the chunk's lists to the chunk's last offset.
     pub fn append(&mut self, offsets: &[u64], bytes: u64) -> VortexResult<()> {
         let byte_base = self.bytes;
-        self.bytes += bytes;
+        let Some(total) = byte_base.checked_add(bytes) else {
+            vortex_bail!("The elements of a list column hold more bytes than a u64 can count");
+        };
         let Some(&last) = offsets.last() else {
+            self.bytes = total;
             return Ok(());
         };
         // The list row of the first of the offsets, and the offset of the list before it.
@@ -73,6 +80,7 @@ impl ListElementIndexBuilder {
             before <= offsets[0] && offsets.is_sorted(),
             "The offsets of a list column must never decrease"
         );
+        self.bytes = total;
         if first_list == 0 {
             self.first = offsets[0];
         }
@@ -90,9 +98,11 @@ impl ListElementIndexBuilder {
         };
         let last = position(last);
         let mut from = 0;
-        // The first multiple of the spacing past the list before.
-        let mut point = (position(before) / self.spacing + 1).saturating_mul(self.spacing);
-        while point <= last {
+        // The first multiple of the spacing past a byte position, if a u64 holds it.
+        let spacing = self.spacing;
+        let next_point = |position: u64| (position / spacing + 1).checked_mul(spacing);
+        let mut next = next_point(position(before));
+        while let Some(point) = next.filter(|&point| point <= last) {
             // The first list to start at or after the point.
             let at = from + offsets[from..].partition_point(|&offset| position(offset) < point);
             let (list, offset) = (first_list + at as u64, offsets[at]);
@@ -103,7 +113,7 @@ impl ListElementIndexBuilder {
             }
             self.push(list, offset);
             from = at;
-            point = (start / self.spacing + 1).saturating_mul(self.spacing);
+            next = next_point(start);
         }
         Ok(())
     }
@@ -279,5 +289,29 @@ mod tests {
         let mut builder = ListElementIndexBuilder::new(4);
         builder.append(&[0, 3], 3).unwrap();
         assert!(builder.append(offsets, 4).is_err());
+    }
+
+    /// No multiple of the spacing lies past the last byte a u64 can count, so the entries end
+    /// there.
+    #[test]
+    fn entries_end_at_the_last_byte_a_u64_counts() -> VortexResult<()> {
+        let mut builder = ListElementIndexBuilder::new(2);
+        builder.append(&[0, 1], u64::MAX)?;
+        let index = builder.finish()?;
+        assert_eq!(index.list_rows(), &[0, 1]);
+        assert_eq!(index.element_rows(), &[0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn append_rejects_more_bytes_than_a_u64_counts() -> VortexResult<()> {
+        let mut builder = ListElementIndexBuilder::new(2);
+        builder.append(&[0, 1], u64::MAX)?;
+        assert!(builder.append(&[2], 1).is_err());
+        // The chunk that was rejected left no trace.
+        let index = builder.finish()?;
+        assert_eq!(index.list_rows(), &[0, 1]);
+        assert_eq!(index.element_rows(), &[0, 1]);
+        Ok(())
     }
 }
