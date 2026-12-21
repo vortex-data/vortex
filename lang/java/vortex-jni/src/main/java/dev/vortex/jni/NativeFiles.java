@@ -181,7 +181,7 @@ public final class NativeFiles {
      * {@link #splits(Session, NativeReadable)} with optional {@code decryption} (may be {@code null} for plaintext
      * files).
      */
-    public static long[] splits(Session session, NativeReadable readable, FileDecryption decryption) {
+    public static long[] splitsWithDecryption(Session session, NativeReadable readable, FileDecryption decryption) {
         return splitsFromReadable(session, readable, null, decryption);
     }
 
