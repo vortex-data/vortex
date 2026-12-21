@@ -460,6 +460,7 @@ fn sample_rows(kind: &str, ctx: &mut ExecutionCtx) -> VortexResult<Canonical> {
                     Scalar::utf8("x", Nullability::NonNullable),
                     Scalar::from(3i64),
                     Scalar::utf8("long", Nullability::NonNullable),
+                    Scalar::utf8("wide", Nullability::NonNullable),
                 ]
                 .map(|value| ConstantArray::new(Scalar::variant(value), 1).into_array()),
                 DType::Variant(Nullability::NonNullable),
@@ -513,8 +514,9 @@ fn digests_distinguish_rows_of_every_value_type(
             // One type tag, plus the primitive width or length-prefixed string.
             assert_eq!(
                 digests.iter().map(|row| row.width).collect::<Vec<_>>(),
-                [5, 6, 9, 9]
+                [5, 6, 9, 9, 9]
             );
+            assert_ne!(digests[3].hash, digests[4].hash);
         }
         "varbinview" | "struct" | "fixed_size_list" => assert_ne!(digests[0].hash, digests[1].hash),
         _ => {}
