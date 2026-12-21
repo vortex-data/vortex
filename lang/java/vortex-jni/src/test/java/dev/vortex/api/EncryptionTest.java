@@ -279,10 +279,19 @@ public final class EncryptionTest {
         }
         assertEquals(3, calls.get());
 
+        AtomicInteger failures = new AtomicInteger();
         FileDecryption failing = FileDecryption.of(metadata -> {
+            failures.incrementAndGet();
             throw new IOException("kms unavailable");
         });
-        assertThrows(RuntimeException.class, () -> DataSource.open(session, uri, Map.of(), failing));
+        RuntimeException failure =
+                assertThrows(RuntimeException.class, () -> DataSource.open(session, uri, Map.of(), failing));
+        assertTrue(failures.get() > 0);
+        Throwable cause = failure;
+        while (cause != null && !cause.toString().contains("kms unavailable")) {
+            cause = cause.getCause();
+        }
+        assertTrue(cause != null, failure.toString());
     }
 
     @Test
