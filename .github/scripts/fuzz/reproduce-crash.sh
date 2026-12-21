@@ -7,7 +7,7 @@ shopt -s nullglob
 read -r -a FUZZ_ENV <<< "$EXTRA_ENV"
 [ "${#FUZZ_ENV[@]}" -eq 0 ] || export "${FUZZ_ENV[@]}"
 
-ARTIFACTS="fuzz/artifacts/$FUZZ_NAME"
+ARTIFACTS="fuzz/artifacts/$FUZZ_TARGET"
 SEEN=$(mktemp)
 REPRODUCED=$(mktemp)
 mkdir -p fuzz_repro
@@ -15,7 +15,7 @@ mkdir -p fuzz_repro
 run() {
   timeout --kill-after=10 "$1" \
     "$GITHUB_WORKSPACE/fuzz-binaries/$FUZZ_TARGET" "$2" \
-    "-rss_limit_mb=${RSS_LIMIT_MB:-2048}" \
+    "-rss_limit_mb=$RSS_LIMIT_MB" \
     --corruption-files=fuzz/corruption_files 2>&1
 }
 
@@ -48,7 +48,7 @@ reproduce() {
 DEADLINE=$((SECONDS + 600))
 for artifact in "$ARTIFACTS"/{leak,timeout,oom,crash}-*; do
   if [ "$SECONDS" -gt "$DEADLINE" ]; then break; fi
-  while [ "$(jobs -rp | wc -l)" -ge "${REPRO_JOBS:-1}" ]; do wait -n; done
+  while [ "$(jobs -rp | wc -l)" -ge "$FUZZ_JOBS" ]; do wait -n; done
   reproduce "$artifact" &
 done
 wait

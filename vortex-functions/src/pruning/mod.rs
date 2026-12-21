@@ -68,6 +68,7 @@ mod like_variant;
 mod set_disjoint;
 #[cfg(test)]
 mod tests;
+mod variant_keys;
 
 /// Register the stats rewrite rules for this crate's scalar functions.
 pub fn initialize(session: &VortexSession) {
@@ -88,6 +89,10 @@ pub fn initialize(session: &VortexSession) {
     stats.register_rewrite(DynamicComparisonAllNonNanStatsRewrite);
     stats.register_rewrite(DynamicExpressionStatsRewrite);
     stats.register_stat_derivation(LowerStatDerivation);
+    stats.register_stat_derivation(variant_keys::VariantGetStats);
+    session
+        .kernels()
+        .register_scalar_fn(variant_keys::KeyAbsent);
     // Built only by the `IN` pruning rules, so registered only to execute.
     session.kernels().register_scalar_fn(SetDisjoint);
 }

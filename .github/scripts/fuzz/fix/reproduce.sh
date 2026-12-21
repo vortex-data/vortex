@@ -4,7 +4,7 @@
 set -e
 
 RUST_BACKTRACE=full timeout 120s \
-  cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none \
+  cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev "--sanitizer=$SANITIZER" \
   "$TARGET" "$CRASH_FILE_PATH" -- -runs=1 \
   "-rss_limit_mb=$RSS_LIMIT_MB" \
   --corruption-files=fuzz/corruption_files \

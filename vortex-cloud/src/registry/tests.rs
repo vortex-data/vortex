@@ -317,6 +317,7 @@ fn test_opendal_schemes_reach_the_opendal_builder() -> Result<(), Box<dyn std::e
 #[case("tablets/~~all~0/data.vortex", "tablets/~~all~0/data.vortex")]
 #[case("dir/a[1].vortex", "dir/a[1].vortex")]
 #[case("dir/a%23b.vortex", "dir/a#b.vortex")]
+#[case("dir/a%3Fb.vortex", "dir/a?b.vortex")]
 #[case("dir/a%20b.vortex", "dir/a b.vortex")]
 #[case("dir/a%2520b.vortex", "dir/a%20b.vortex")]
 fn test_resolve_reports_literal_key(
@@ -408,6 +409,34 @@ fn test_cos_cold_lookup_validates_url_path() -> Result<(), Box<dyn std::error::E
     let fresh = Registry::with_vars(vars);
     let (_store, path) = fresh.resolve(&Url::parse("cos://bucket/a/b")?)?;
     assert_eq!(path, Path::from("a/b"));
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case("s3://my-bucket/a")]
+#[case("https://example.com/a")]
+fn test_query_and_fragment_rejected_on_cold_and_warm(
+    #[case] base: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let warm = registry();
+    warm.resolve(&Url::parse(base)?)?;
+
+    for (suffix, component, escape) in [
+        ("?versionId=pinXYZ", "query", "%3F"),
+        ("?X-Amz-Signature=super-secret-token", "query", "%3F"),
+        ("?", "query", "%3F"),
+        ("#b.vortex", "fragment", "%23"),
+        ("#", "fragment", "%23"),
+    ] {
+        let url = Url::parse(&format!("{base}{suffix}"))?;
+        for reg in [&registry(), &warm] {
+            let message = reg.resolve(&url).unwrap_err().to_string();
+            assert!(message.contains(component), "{url}: {message}");
+            assert!(message.contains(escape), "{url}: {message}");
+            assert!(!message.contains("super-secret-token"));
+            assert!(!message.contains("b.vortex"));
+        }
+    }
     Ok(())
 }
 

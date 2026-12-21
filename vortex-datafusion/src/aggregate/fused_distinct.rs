@@ -51,20 +51,20 @@ use vortex::array::ExecutionCtx;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Filter;
+use vortex::array::arrays::Masked;
 use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::ScalarFn;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::StructArray;
-use vortex::array::arrays::Masked;
-use vortex::array::arrays::ScalarFn;
 use vortex::array::arrays::VarBinViewArray;
-use vortex::array::arrays::masked::MaskedArraySlotsExt;
-use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::filter::FilterArraySlotsExt;
+use vortex::array::arrays::masked::MaskedArraySlotsExt;
+use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::match_each_integer_ptype;
+use vortex::array::scalar_fn::builtin::cast::Cast;
 use vortex::mask::Mask;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -328,11 +328,9 @@ impl ExecutionPlan for VortexFusedDistinctExec {
     ) -> DFResult<SendableRecordBatchStream> {
         let (run, tx_opt, rx) = {
             let mut guard = self.active_run.lock();
-            let run = Arc::clone(
-                guard.get_or_insert_with(|| {
-                    Arc::new(FusedDistinctRun::new(self.num_scanners, self.num_shards))
-                }),
-            );
+            let run = Arc::clone(guard.get_or_insert_with(|| {
+                Arc::new(FusedDistinctRun::new(self.num_scanners, self.num_shards))
+            }));
             let tx_opt = if partition < self.num_scanners {
                 Some(run.take_scanner_senders(partition)?)
             } else {
@@ -1042,17 +1040,27 @@ impl ScannerState {
                                 let ib1 = s1[i + 1] as usize;
                                 let ib2 = s1[i + 2] as usize;
                                 let ib3 = s1[i + 3] as usize;
-                                if ib0 < v1_len { seen_mask[ib0] |= c0_to_bit[ia0]; }
-                                if ib1 < v1_len { seen_mask[ib1] |= c0_to_bit[ia1]; }
-                                if ib2 < v1_len { seen_mask[ib2] |= c0_to_bit[ia2]; }
-                                if ib3 < v1_len { seen_mask[ib3] |= c0_to_bit[ia3]; }
+                                if ib0 < v1_len {
+                                    seen_mask[ib0] |= c0_to_bit[ia0];
+                                }
+                                if ib1 < v1_len {
+                                    seen_mask[ib1] |= c0_to_bit[ia1];
+                                }
+                                if ib2 < v1_len {
+                                    seen_mask[ib2] |= c0_to_bit[ia2];
+                                }
+                                if ib3 < v1_len {
+                                    seen_mask[ib3] |= c0_to_bit[ia3];
+                                }
                                 i += 4;
                             }
                             while i < n {
                                 let ia = (s0[i] as usize).min(v0_len);
                                 h0[ia] += 1;
                                 let ib = s1[i] as usize;
-                                if ib < v1_len { seen_mask[ib] |= c0_to_bit[ia]; }
+                                if ib < v1_len {
+                                    seen_mask[ib] |= c0_to_bit[ia];
+                                }
                                 i += 1;
                             }
                             for k in 0..=v0_len {
@@ -1385,10 +1393,18 @@ fn pack_inline_words(bytes: &[u8]) -> [u64; 4] {
     let mut out = [0u8; INLINE_MAX_LEN];
     out[..bytes.len()].copy_from_slice(bytes);
     [
-        u64::from_ne_bytes([out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]),
-        u64::from_ne_bytes([out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]]),
-        u64::from_ne_bytes([out[16], out[17], out[18], out[19], out[20], out[21], out[22], out[23]]),
-        u64::from_ne_bytes([out[24], out[25], out[26], out[27], out[28], out[29], out[30], out[31]]),
+        u64::from_ne_bytes([
+            out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        ]),
+        u64::from_ne_bytes([
+            out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
+        ]),
+        u64::from_ne_bytes([
+            out[16], out[17], out[18], out[19], out[20], out[21], out[22], out[23],
+        ]),
+        u64::from_ne_bytes([
+            out[24], out[25], out[26], out[27], out[28], out[29], out[30], out[31],
+        ]),
     ]
 }
 
@@ -1446,25 +1462,6 @@ pub(super) fn shard_for_hash(h: u64, num_shards: usize) -> usize {
     } else {
         top % num_shards
     }
-}
-
-#[inline]
-pub(super) fn bytes_eq_fast(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if a.len() == 32 {
-        let a0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-        let b0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let a1 = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
-        let b1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        let a2 = u64::from_le_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]]);
-        let b2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
-        let a3 = u64::from_le_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]]);
-        let b3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
-        return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
-    }
-    a == b
 }
 
 struct ShardDistinctMaskSet {

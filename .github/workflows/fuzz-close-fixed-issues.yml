@@ -3,12 +3,7 @@ name: Close Fixed Fuzzer Issues
 on:
   schedule:
     - cron: "0 0 * * *"  # every night at midnight UTC
-  workflow_dispatch:
-    inputs:
-      dry_run:
-        description: "Run without closing issues (retest only)"
-        type: boolean
-        default: false
+  workflow_dispatch: { }
 
 permissions:
   issues: write
@@ -72,7 +67,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          DRY_RUN: ${{ inputs.dry_run }}
           RUST_BACKTRACE: "1"
           ASAN_OPTIONS: ${{ matrix.runner == 'gpu' && 'protect_shadow_gap=0' || '' }}
         run: .github/scripts/fuzz/close-fixed-issues.sh

@@ -9,9 +9,9 @@
 //! columns. An optional order-preserving tree (`OP-PHA`) answers `<`, `<=`, `>` and `>=` on the
 //! encoded bitmaps.
 //!
-//! The array stores the tree in its metadata and two buffers: per-block `u32` offsets and the
-//! concatenated block payloads. Every read goes through a zero-copy [`pivco::BytesView`] over
-//! those buffers:
+//! The array stores the tree in metadata and three independent buffers for the directory,
+//! node headers and block bodies. Each pair of little-endian `u32` offsets indexes the two
+//! streams. Reads borrow the buffers through [`pivco::BytesView`].
 //!
 //! | Operation | Strategy |
 //! | --- | --- |
@@ -53,6 +53,8 @@ pub use array::PivcoMetadata;
 pub use array::PivcoSlots;
 pub use array::pivco_id;
 pub use pivco::ByteOptions;
+pub use pivco::BytePredicate;
+pub use pivco::MAX_BYTE_BLOCK_SIZE;
 pub use pivco::PivcoTreeMode;
 pub use pivco::estimate_byte_compressed_bits;
 use vortex_array::ArrayVTable;

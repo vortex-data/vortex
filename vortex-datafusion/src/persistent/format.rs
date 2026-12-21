@@ -702,11 +702,7 @@ impl FileFormat for VortexFormat {
                             else {
                                 return ColumnStatistics::default();
                             };
-                            aggregate_stats_to_df(
-                                &aggregates,
-                                bound.dtype(),
-                                field.data_type(),
-                            )
+                            aggregate_stats_to_df(&aggregates, bound.dtype(), field.data_type())
                         }
                     });
                     join_all(futs).await
@@ -784,16 +780,6 @@ impl FileFormat for VortexFormat {
 }
 
 #[cfg(test)]
-fn scalar_stat_to_df(
-    stat: vortex::expr::stats::Stat,
-    value: vortex::expr::stats::Precision<vortex::scalar::ScalarValue>,
-    stats_dtype: &vortex::dtype::DType,
-    target_dtype: &arrow_schema::DataType,
-) -> DFPrecision<datafusion_common::ScalarValue> {
-    crate::convert::stats::cast_scalar_stat_to_df(stat, value, stats_dtype, target_dtype)
-}
-
-#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
@@ -828,6 +814,7 @@ mod tests {
     use crate::convert::DefaultExpressionConverter;
     use crate::convert::ProcessedProjection;
     use crate::convert::scalar_from_df;
+    use crate::convert::stats::cast_scalar_stat_to_df;
     use crate::convert::stats::constant_distinct_count;
 
     #[tokio::test]
@@ -956,8 +943,8 @@ mod tests {
         stats.set(Stat::Max, Precision::exact(1_999i64));
         stats.set(Stat::NullCount, Precision::exact(0u64));
         let target_dtype = DataType::Timestamp(TimeUnit::Microsecond, None);
-        let min = scalar_stat_to_df(Stat::Min, stats.get(Stat::Min), &dtype, &target_dtype);
-        let max = scalar_stat_to_df(Stat::Max, stats.get(Stat::Max), &dtype, &target_dtype);
+        let min = cast_scalar_stat_to_df(Stat::Min, stats.get(Stat::Min), &dtype, &target_dtype);
+        let max = cast_scalar_stat_to_df(Stat::Max, stats.get(Stat::Max), &dtype, &target_dtype);
 
         assert_eq!(
             min,
@@ -1024,7 +1011,7 @@ mod tests {
         };
 
         assert_eq!(
-            scalar_stat_to_df(stat, value, scalar.dtype(), &target_dtype),
+            cast_scalar_stat_to_df(stat, value, scalar.dtype(), &target_dtype),
             expected
         );
         Ok(())
@@ -1053,7 +1040,7 @@ mod tests {
             .cloned()
             .ok_or_else(|| vortex_err!("expected non-null scalar"))?;
         assert_eq!(
-            scalar_stat_to_df(stat, Precision::Exact(value), scalar.dtype(), &target_dtype),
+            cast_scalar_stat_to_df(stat, Precision::Exact(value), scalar.dtype(), &target_dtype),
             DFPrecision::Absent
         );
         Ok(())
