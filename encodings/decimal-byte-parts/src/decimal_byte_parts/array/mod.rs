@@ -39,6 +39,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use super::LOWER_PART_DTYPE;
@@ -309,6 +310,18 @@ impl<T: TypedArrayRef<DecimalByteParts>> DecimalBytePartsArrayExt for T {}
 
 impl OperationsVTable<DecimalByteParts> for DecimalByteParts {
     type ProbeState = ();
+
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, DecimalByteParts>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let slot = DecimalBytePartsSlots::MSP;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("DecimalByteParts slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
 
     fn probe_scalar(
         state: &mut ProbeState<'_, DecimalByteParts>,

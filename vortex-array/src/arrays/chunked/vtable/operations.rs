@@ -12,9 +12,54 @@ use crate::arrays::Chunked;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::chunked::ChunkedSlots;
 use crate::scalar::Scalar;
+use crate::validity::Validity;
+
+#[derive(Debug, Default)]
+pub struct ChunkedProbeState {
+    uniform_validity: Option<Option<bool>>,
+}
+
+fn uniform_validity(array: ArrayView<'_, Chunked>) -> VortexResult<Option<bool>> {
+    let mut uniform = None;
+    for chunk in array.iter_chunks() {
+        let valid = match chunk.validity()? {
+            Validity::NonNullable | Validity::AllValid => true,
+            Validity::AllInvalid => false,
+            Validity::Array(_) => return Ok(None),
+        };
+        if uniform.is_some_and(|uniform| uniform != valid) {
+            return Ok(None);
+        }
+        uniform = Some(valid);
+    }
+    Ok(uniform)
+}
 
 impl OperationsVTable<Chunked> for Chunked {
-    type ProbeState = ();
+    type ProbeState = ChunkedProbeState;
+
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, Chunked>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let array = state.array();
+        if let Some(retained) = state.retained() {
+            let uniform = match retained.uniform_validity {
+                Some(uniform) => uniform,
+                None => *retained.uniform_validity.insert(uniform_validity(array)?),
+            };
+            if let Some(valid) = uniform {
+                return Ok(valid);
+            }
+        }
+        let (chunk, index) = state.array().find_chunk_idx(index)?;
+        let slot = ChunkedSlots::CHUNKS_OFFSET + chunk;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("Chunked slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
 
     fn probe_scalar(
         state: &mut ProbeState<'_, Chunked>,

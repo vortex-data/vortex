@@ -19,6 +19,18 @@ use crate::for_::array::FoRSlots;
 impl OperationsVTable<FoR> for FoR {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, FoR>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let slot = FoRSlots::ENCODED;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("FoR slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, FoR>,
         index: usize,

@@ -15,6 +15,18 @@ use crate::scalar::Scalar;
 impl OperationsVTable<Map> for Map {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, Map>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let slot = MapSlots::ENTRIES;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("Map slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, Map>,
         index: usize,

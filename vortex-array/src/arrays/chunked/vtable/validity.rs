@@ -4,7 +4,6 @@
 use itertools::Itertools;
 use vortex_error::VortexResult;
 
-use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::array::ValidityVTable;
 use crate::arrays::Chunked;
@@ -24,14 +23,5 @@ impl ValidityVTable<Chunked> for Chunked {
         };
 
         Ok(validity)
-    }
-
-    fn is_valid(
-        array: ArrayView<'_, Chunked>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let (chunk, offset) = array.find_chunk_idx(index)?;
-        array.chunk(chunk).is_valid(offset, ctx)
     }
 }

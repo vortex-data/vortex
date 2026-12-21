@@ -186,6 +186,19 @@ fn slice_reduce<V: SliceReduce>(
 impl OperationsVTable<Slice> for Slice {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, Slice>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let index = state.array().range.start + index;
+        let slot = SliceSlots::CHILD;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("Slice slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, Slice>,
         index: usize,
@@ -210,14 +223,6 @@ impl OperationsVTable<Slice> for Slice {
 impl ValidityVTable<Slice> for Slice {
     fn validity(array: ArrayView<'_, Slice>) -> VortexResult<Validity> {
         array.child().validity()?.slice(array.range.clone())
-    }
-
-    fn is_valid(
-        array: ArrayView<'_, Slice>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        array.child().is_valid(array.range.start + index, ctx)
     }
 }
 

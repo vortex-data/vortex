@@ -190,9 +190,17 @@ impl<'a, V: VTable> ProbeState<'a, V> {
     /// Will use the cached state to resolve the query.
     #[inline]
     pub fn is_valid(&mut self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        if !self.array.array().dtype().is_nullable() {
+            return Ok(true);
+        }
+        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(self, index, ctx)
+    }
+
+    #[inline]
+    pub fn naive_is_valid(&mut self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         let array = self.array.array();
         match &mut self.retained {
-            None => is_valid_once(array, index, ctx),
+            None => array.validity()?.execute_is_valid(index, ctx),
             Some(retained) => retained.is_valid(array, index, ctx),
         }
     }

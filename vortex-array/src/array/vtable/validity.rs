@@ -4,7 +4,6 @@
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
-use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::array::VTable;
 use crate::validity::Validity;
@@ -26,14 +25,6 @@ pub trait ValidityVTable<V: VTable> {
     /// If this returns [`Validity::Array`], the child array must have the same length as `array`
     /// and non-nullable boolean dtype.
     fn validity(array: ArrayView<'_, V>) -> VortexResult<Validity>;
-
-    fn is_valid(
-        array: ArrayView<'_, V>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        Self::validity(array)?.execute_is_valid(index, ctx)
-    }
 }
 
 /// An implementation of the [`ValidityVTable`] for arrays that delegate validity entirely
@@ -52,14 +43,6 @@ where
 {
     fn validity(array: ArrayView<'_, V>) -> VortexResult<Validity> {
         V::validity_child(array).validity()
-    }
-
-    fn is_valid(
-        array: ArrayView<'_, V>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        V::validity_child(array).is_valid(index, ctx)
     }
 }
 

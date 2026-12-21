@@ -268,6 +268,19 @@ fn copies(child: &ArrayRef, len: usize) -> VortexResult<impl Iterator<Item = Arr
 impl OperationsVTable<Repeated> for Repeated {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, Repeated>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let index = index % state.array().child().len();
+        let slot = RepeatedSlots::CHILD;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("Repeated slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, Repeated>,
         index: usize,
@@ -292,13 +305,5 @@ impl OperationsVTable<Repeated> for Repeated {
 impl ValidityVTable<Repeated> for Repeated {
     fn validity(array: ArrayView<'_, Repeated>) -> VortexResult<Validity> {
         repeat_validity(array.child().validity()?, array.len())
-    }
-
-    fn is_valid(
-        array: ArrayView<'_, Repeated>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        array.child().is_valid(index % array.child().len(), ctx)
     }
 }

@@ -242,6 +242,18 @@ impl Default for ZigZagData {
 impl OperationsVTable<ZigZag> for ZigZag {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, ZigZag>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let slot = ZigZagSlots::ENCODED;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("ZigZag slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, ZigZag>,
         index: usize,
