@@ -24,6 +24,7 @@
 
 use std::fmt;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
@@ -35,6 +36,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
+use crate::Compressor;
 use crate::compressor::leaf_validity_slot;
 use crate::scheme::CompressorContext;
 use crate::scheme::Scheme;
@@ -65,6 +67,8 @@ pub struct Child {
     pub kind: ChildKind,
     /// The child array.
     pub array: ArrayRef,
+    /// Optional compressor override chosen by the parent scheme for this child.
+    pub compressor: Option<Arc<dyn Compressor>>,
 }
 
 impl Child {
@@ -76,6 +80,7 @@ impl Child {
                 index,
             },
             array,
+            compressor: None,
         }
     }
 
@@ -84,7 +89,17 @@ impl Child {
         Self {
             kind: ChildKind::Validity,
             array: bitmap,
+            compressor: None,
         }
+    }
+
+    /// Overrides the [`Compressor`] used to compress this child.
+    ///
+    /// For example, a parent scheme that knows a child's shape (such as monotonic offsets) can
+    /// attach an [`OrderedCompressor`](crate::OrderedCompressor) to skip ratio estimation.
+    pub fn with_compressor(mut self, compressor: Arc<dyn Compressor>) -> Self {
+        self.compressor = Some(compressor);
+        self
     }
 }
 
@@ -151,6 +166,9 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
+/// Callback invoked only when an [`Encoded`] result is accepted as the winning encoding.
+pub(crate) type WinCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// A scheme's encoding, with its children not compressed yet.
 ///
 /// The compressor compresses every child in [`compress`](Self::compress) and the bitmap in
@@ -169,6 +187,8 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
+    /// Optional callback run only if this encoding is accepted as the winner at this node.
+    on_win: Option<WinCallback>,
 }
 
 impl Debug for Encoded {
@@ -194,6 +214,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
+            on_win: None,
         }
     }
 
@@ -259,7 +280,10 @@ impl Encoded {
     /// children, then calls `wrap` with its output and the children that remain: the outer ones.
     ///
     /// The outer encoding registers no validity of its own: the result keeps this encoding's,
-    /// which [`with_validity`](Self::with_validity) on the result would replace.
+    /// which [`with_validity`](Self::with_validity) on the result would replace. Any [`on_win`]
+    /// callback registered on the inner encoding is preserved.
+    ///
+    /// [`on_win`]: Self::on_win
     pub fn wrap(
         self,
         compress: Vec<Child>,
@@ -273,6 +297,7 @@ impl Encoded {
             validity,
             ctor,
             uses_compress,
+            on_win,
         } = self;
         inner_compress.extend(compress);
         inner_keep.extend(keep);
@@ -285,7 +310,25 @@ impl Encoded {
                 wrap(inner, children, exec_ctx)
             }),
             uses_compress,
+            on_win,
         }
+    }
+
+    /// Registers a callback invoked only if this encoding is accepted as the winner at the current
+    /// cascade node.
+    ///
+    /// Stateful schemes use this to publish newly trained state (such as an FSST symbol table)
+    /// without letting losing trials, rejected expansions, or losing drift challengers overwrite
+    /// committed state. Calling this again chains the new callback after any existing one.
+    pub fn on_win(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_win = match self.on_win.take() {
+            Some(prev) => Some(Arc::new(move || {
+                prev();
+                callback();
+            })),
+            None => Some(Arc::new(callback)),
+        };
+        self
     }
 
     /// Registers the encoding's validity. Its bitmap, if any, is compressed.
@@ -308,9 +351,23 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children and constructor.
-    pub(crate) fn into_parts(self) -> (Vec<Child>, Vec<Child>, Option<Validity>, EncodedCtor) {
-        (self.compress, self.keep, self.validity, self.ctor)
+    /// Splits the encoding into its children, constructor, and optional win callback.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<Child>,
+        Vec<Child>,
+        Option<Validity>,
+        EncodedCtor,
+        Option<WinCallback>,
+    ) {
+        (
+            self.compress,
+            self.keep,
+            self.validity,
+            self.ctor,
+            self.on_win,
+        )
     }
 }
 

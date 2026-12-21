@@ -24,6 +24,7 @@ use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
 use crate::scheme::EncodedChildren;
 use crate::scheme::SchemeId;
+use crate::scheme::WinCallback;
 
 impl CascadingCompressor {
     /// Compresses the children of an [`Encoded`] and builds its array from them.
@@ -47,11 +48,23 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
+        self.compress_encoded_with_callback(scheme, encoded, compress_ctx, exec_ctx)
+            .map(|(array, _)| array)
+    }
+
+    /// Like [`Self::compress_encoded`], also returning any [`Encoded::on_win`] callback.
+    pub(crate) fn compress_encoded_with_callback(
+        &self,
+        scheme: SchemeId,
+        encoded: Encoded,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, Option<WinCallback>)> {
         vortex_ensure!(
             !encoded.is_uses_compress(),
             "scheme {scheme} does not implement Scheme::encode, so it has no encoding to compress"
         );
-        let (compress, keep, validity, ctor) = encoded.into_parts();
+        let (compress, keep, validity, ctor, on_win) = encoded.into_parts();
 
         let compressed = compress
             .into_iter()
@@ -75,7 +88,7 @@ impl CascadingCompressor {
         #[cfg(debug_assertions)]
         registered.check(scheme, &array)?;
 
-        Ok(array)
+        Ok((array, on_win))
     }
 
     /// Compresses or keeps a registered child, as the scheme requested unless the policy
@@ -91,11 +104,31 @@ impl CascadingCompressor {
         match (decision, child.kind) {
             (ChildDecision::Keep, _) => Ok(child.array),
             (ChildDecision::Compress, ChildKind::Cascade { scheme, index }) => {
-                self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
+                if let Some(custom) = child.compressor {
+                    let compressor = if compress_ctx.is_estimating() {
+                        custom.fork().unwrap_or(custom)
+                    } else {
+                        custom
+                    };
+                    compressor.compress(&child.array, exec_ctx)
+                } else {
+                    self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
+                }
             }
-            (ChildDecision::Compress, ChildKind::Validity) => Ok(self
-                .compress_bitmap(&child.array, exec_ctx)?
-                .unwrap_or(child.array)),
+            (ChildDecision::Compress, ChildKind::Validity) => {
+                if let Some(custom) = child.compressor {
+                    let compressor = if compress_ctx.is_estimating() {
+                        custom.fork().unwrap_or(custom)
+                    } else {
+                        custom
+                    };
+                    compressor.compress(&child.array, exec_ctx)
+                } else {
+                    Ok(self
+                        .compress_bitmap(&child.array, exec_ctx)?
+                        .unwrap_or(child.array))
+                }
+            }
         }
     }
 

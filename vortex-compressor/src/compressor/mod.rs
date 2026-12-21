@@ -6,27 +6,68 @@
 mod cascade;
 mod constant;
 mod encoded;
+mod ordered;
+mod plan_reuse;
 mod sample;
 mod select;
 mod structural;
 
+use std::fmt::Debug;
 use std::sync::Arc;
 
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
+pub use ordered::OrderedCompressor;
+pub use plan_reuse::PlanReuseOptions;
 pub use sample::aligned_chunk_slices;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
 pub(crate) use sample::sample_slices;
 pub(crate) use structural::leaf_validity_slot;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
+use vortex_error::VortexResult;
 
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildPolicy;
 use crate::scheme::ChildSelection;
 use crate::scheme::DescendantExclusion;
+use crate::scheme::IntoScheme;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::fork_scheme;
+
+/// A (potentially stateful) array compressor.
+///
+/// One instance may compress multiple chunks of a single logical column, including concurrently
+/// across threads. Call [`Self::fork`] to obtain an independent instance with fresh mutable state
+/// for another column or child slot.
+pub trait Compressor: Debug + Send + Sync + 'static {
+    /// Compresses `array`, optionally reusing and updating internal state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if canonicalization or compression fails.
+    fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates an independent compressor with fresh mutable state and the same configuration.
+    ///
+    /// Stateless compressors inherit the default (`None`), allowing callers to share one [`Arc`].
+    fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        None
+    }
+}
+
+impl Compressor for Arc<dyn Compressor> {
+    fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.as_ref().compress(array, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        self.as_ref().fork()
+    }
+}
 
 /// Synthetic scheme ID used for the compressor's own root-level cascading.
 pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
@@ -54,7 +95,7 @@ pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
 #[derive(Debug, Clone)]
 pub struct CascadingCompressor {
     /// The enabled compression schemes.
-    schemes: Vec<&'static dyn Scheme>,
+    schemes: Vec<Arc<dyn Scheme>>,
 
     /// Descendant exclusion rules for the compressor's own cascading (e.g. excluding Dict from
     /// list offsets).
@@ -62,6 +103,9 @@ pub struct CascadingCompressor {
 
     /// Overrides schemes' decisions about which children to compress.
     child_policy: Option<Arc<dyn ChildPolicy>>,
+
+    /// Cross-chunk plan reuse configuration, or `None` to select schemes independently per chunk.
+    plan_reuse: Option<PlanReuseOptions>,
 
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
     allow_constant: bool,
@@ -74,24 +118,77 @@ pub struct CascadingCompressor {
 }
 
 impl CascadingCompressor {
+    /// Creates a new compressor with no leaf schemes.
+    ///
+    /// Built-in constant detection and structural recursion still apply. Add schemes with
+    /// [`Self::with_scheme`] or [`Self::with_schemes`].
+    pub fn empty() -> Self {
+        Self::new(std::iter::empty::<Arc<dyn Scheme>>())
+    }
+
     /// Creates a new compressor with the given schemes.
     ///
     /// Root-level exclusion rules (e.g. excluding Dict from list offsets) are built automatically.
-    pub fn new(schemes: Vec<&'static dyn Scheme>) -> Self {
+    /// Cross-chunk plan reuse is enabled by default with [`PlanReuseOptions::default`].
+    pub fn new(schemes: impl IntoIterator<Item = impl IntoScheme>) -> Self {
         // Root exclusion: exclude IntDict from list/listview offsets (monotonically
         // increasing data where dictionary encoding is wasteful).
         let root_exclusions = vec![DescendantExclusion {
             excluded: IntDictScheme.id(),
             children: ChildSelection::One(structural::root_list_children::OFFSETS),
         }];
+        let schemes = schemes.into_iter().map(IntoScheme::into_scheme).collect();
 
         Self {
             schemes,
             root_exclusions,
             child_policy: None,
+            plan_reuse: Some(PlanReuseOptions::default()),
             allow_constant: true,
             allow_masked: true,
             variant_storage: None,
+        }
+    }
+
+    /// Appends a scheme to this compressor.
+    pub fn with_scheme(mut self, scheme: impl IntoScheme) -> Self {
+        self.schemes.push(scheme.into_scheme());
+        self
+    }
+
+    /// Appends multiple schemes to this compressor.
+    pub fn with_schemes(mut self, schemes: impl IntoIterator<Item = impl IntoScheme>) -> Self {
+        self.schemes
+            .extend(schemes.into_iter().map(IntoScheme::into_scheme));
+        self
+    }
+
+    /// Configures cross-chunk plan reuse, or disables plan reuse and stateful scheme commits when
+    /// `None` is passed.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.plan_reuse = options;
+        self
+    }
+
+    /// Returns the configured [`PlanReuseOptions`], or `None` when plan reuse is disabled.
+    pub fn plan_reuse(&self) -> Option<PlanReuseOptions> {
+        self.plan_reuse
+    }
+
+    /// Creates an independent compressor with the same configuration and freshly forked stateful
+    /// schemes and empty node state.
+    pub fn fork_fresh(&self) -> Self {
+        Self {
+            schemes: self.schemes.iter().map(fork_scheme).collect(),
+            root_exclusions: self.root_exclusions.clone(),
+            child_policy: self.child_policy.clone(),
+            plan_reuse: self.plan_reuse,
+            allow_constant: self.allow_constant,
+            allow_masked: self.allow_masked,
+            variant_storage: self
+                .variant_storage
+                .as_ref()
+                .map(|storage| Arc::new(storage.fork_fresh())),
         }
     }
 
@@ -121,6 +218,18 @@ impl CascadingCompressor {
     pub fn with_variant_storage_compressor(mut self, compressor: CascadingCompressor) -> Self {
         self.variant_storage = Some(Arc::new(compressor));
         self
+    }
+}
+
+impl Compressor for CascadingCompressor {
+    fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        CascadingCompressor::compress(self, array, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        self.plan_reuse
+            .is_some()
+            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn Compressor>)
     }
 }
 

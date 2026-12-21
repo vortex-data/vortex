@@ -4,6 +4,7 @@
 //! BtrBlocks-specific compressor wrapping the generic [`CascadingCompressor`].
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -12,6 +13,7 @@ use vortex_session::VortexSession;
 
 use crate::BtrBlocksCompressorBuilder;
 use crate::CascadingCompressor;
+use crate::Compressor;
 
 /// The BtrBlocks-style compressor with all built-in schemes pre-registered.
 ///
@@ -39,7 +41,7 @@ use crate::CascadingCompressor;
 ///     .exclude_schemes([IntDictScheme.id()])
 ///     .build();
 /// ```
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct BtrBlocksCompressor(
     /// The underlying cascading compressor.
     pub CascadingCompressor,
@@ -53,9 +55,29 @@ impl BtrBlocksCompressor {
         BtrBlocksCompressorBuilder::from_session(session).build()
     }
 
+    /// Creates an independent [`BtrBlocksCompressor`] with freshly forked stateful schemes and
+    /// empty node state.
+    pub fn fork_fresh(&self) -> Self {
+        Self(self.0.fork_fresh())
+    }
+
     /// Compresses an array using BtrBlocks-inspired compression.
+    #[expect(
+        clippy::same_name_method,
+        reason = "inherent method so callers do not need Compressor in scope"
+    )]
     pub fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.0.compress(array, ctx)
+    }
+}
+
+impl Compressor for BtrBlocksCompressor {
+    fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.0.compress(array, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        Compressor::fork(&self.0)
     }
 }
 

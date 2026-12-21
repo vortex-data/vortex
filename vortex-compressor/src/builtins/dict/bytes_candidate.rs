@@ -174,6 +174,7 @@ fn estimate_bytes_dictionary(
     data.get_or_insert_with(|| TrialOutput {
         scheme: scheme.id(),
         array: compressed,
+        on_win: None,
     });
     if !score_is_best(score, best_so_far) {
         return Ok(EstimateVerdict::Skip);

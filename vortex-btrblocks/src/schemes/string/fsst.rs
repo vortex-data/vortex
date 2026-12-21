@@ -3,6 +3,10 @@
 
 //! FSST (Fast Static Symbol Table) string compression.
 
+use std::fmt;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -20,6 +24,7 @@ use vortex_error::VortexResult;
 use vortex_fsst::FSST;
 use vortex_fsst::FSSTArrayExt;
 use vortex_fsst::FSSTArraySlotsExt;
+use vortex_fsst::FsstCompressor;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 
@@ -35,8 +40,55 @@ use crate::Scheme;
 /// [`crate::CompressionSession`] (alongside `OnPairScheme`); the sample-based selector
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct FSSTScheme;
+///
+/// Use [`FSSTScheme::with_compressor`] to seed a pre-trained symbol table up front. Each forked
+/// column/cascade node starts with its own mutable table slot and preserves any configured seed.
+pub struct FSSTScheme {
+    /// Optional caller-provided seed table used before a fresh table is learned.
+    initial: Option<Arc<FsstCompressor>>,
+    /// Learned symbol table committed by winning encodes at this cascade node.
+    #[allow(dead_code)]
+    trained: Arc<RwLock<Option<Arc<FsstCompressor>>>>,
+}
+
+impl fmt::Debug for FSSTScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FSSTScheme")
+            .field("has_initial", &self.initial.is_some())
+            .field("has_trained", &self.trained.read().is_some())
+            .finish()
+    }
+}
+
+impl Default for FSSTScheme {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FSSTScheme {
+    /// Creates an FSST scheme with no pre-trained symbol table.
+    pub fn new() -> Self {
+        Self {
+            initial: None,
+            trained: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Creates an FSST scheme seeded with a pre-trained symbol table from
+    /// [`fsst_train_compressor`].
+    pub fn with_compressor(compressor: FsstCompressor) -> Self {
+        Self::with_shared_compressor(Arc::new(compressor))
+    }
+
+    /// Like [`Self::with_compressor`], sharing an existing [`Arc`] without re-boxing it.
+    pub fn with_shared_compressor(compressor: Arc<FsstCompressor>) -> Self {
+        Self {
+            initial: Some(compressor),
+            trained: Arc::new(RwLock::new(None)),
+        }
+    }
+}
 
 impl Scheme for FSSTScheme {
     fn scheme_name(&self) -> &'static str {
@@ -49,6 +101,13 @@ impl Scheme for FSSTScheme {
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![FSST.id(), VarBin.id()]
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Scheme>> {
+        Some(Arc::new(Self {
+            initial: self.initial.clone(),
+            trained: Arc::new(RwLock::new(None)),
+        }))
     }
 
     /// Children: lengths=0, code_offsets=1.
@@ -81,8 +140,12 @@ impl Scheme for FSSTScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+        let fsst = if let Some(initial) = &self.initial {
+            fsst_compress(array, initial, exec_ctx)?
+        } else {
+            let trained = fsst_train_compressor(array, exec_ctx)?;
+            fsst_compress(array, &trained, exec_ctx)?
+        };
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()

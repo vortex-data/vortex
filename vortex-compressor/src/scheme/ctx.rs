@@ -27,6 +27,16 @@ pub struct CompressorContext {
     /// Whether we're compressing only to measure a ratio, with the output discarded.
     is_trial: bool,
 
+    /// Whether this call is running inside speculative estimation (including whole-input trials
+    /// whose output may still lose to another scheme).
+    is_estimating: bool,
+
+    /// Whether this call is replaying the node's previously winning scheme.
+    is_replay: bool,
+
+    /// Zero-based chunk index observed at the current node.
+    chunk_index: u64,
+
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
 
@@ -51,6 +61,9 @@ impl CompressorContext {
         Self {
             is_sample: false,
             is_trial: false,
+            is_estimating: false,
+            is_replay: false,
+            chunk_index: 0,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -74,6 +87,28 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Whether this call is running inside speculative estimation (either a discarded trial or a
+    /// whole-input estimate that has not yet won selection).
+    pub(crate) fn is_estimating(&self) -> bool {
+        self.is_trial || self.is_estimating
+    }
+
+    /// Whether this call is replaying the node's previously winning scheme.
+    ///
+    /// Stateful schemes (such as FSST) reuse their cached state when `is_replay()` is `true` and
+    /// train fresh when challenged with `is_replay() == false`.
+    pub fn is_replay(&self) -> bool {
+        self.is_replay
+    }
+
+    /// Zero-based chunk index at this cascade node (`0` for stateless one-shot compression).
+    ///
+    /// Schemes that evaluate periodically (for example once every 60 chunks) can check this in
+    /// [`Scheme::expected_compression_ratio`](crate::scheme::Scheme::expected_compression_ratio).
+    pub fn chunk_index(&self) -> u64 {
+        self.chunk_index
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -116,24 +151,47 @@ impl CompressorContext {
         self
     }
 
+    /// Returns a context marked as replaying or running fresh selection.
+    #[allow(dead_code)]
+    pub(crate) fn with_replay(mut self, is_replay: bool) -> Self {
+        self.is_replay = is_replay;
+        self
+    }
+
+    /// Sets the chunk index for this cascade node.
+    #[allow(dead_code)]
+    pub(crate) fn with_chunk_index(mut self, chunk_index: u64) -> Self {
+        self.chunk_index = chunk_index;
+        self
+    }
+
     /// Returns a context marked as compressing a subsample, which is also a trial.
     pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
-        self.is_trial = true;
-        self
+        self.with_trial()
     }
 
     /// Returns a context marked as a trial whose output is discarded.
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
+        self.is_estimating = true;
+        self.is_replay = false;
         self
     }
 
-    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
+    /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
+    pub(crate) fn with_estimating(mut self) -> Self {
+        self.is_estimating = true;
+        self
+    }
+
+    /// Returns a fresh root context, preserving sampling, trial mode, and chunk index from `self`.
     pub(crate) fn fresh_root(&self) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
+            is_estimating: self.is_estimating,
+            chunk_index: self.chunk_index,
             ..Self::new()
         }
     }
@@ -148,6 +206,7 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
+        self.is_replay = false;
         self.cascade_history.push((id, child_index));
         self
     }

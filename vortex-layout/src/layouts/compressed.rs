@@ -12,6 +12,8 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::Compressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -28,16 +30,29 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A boxed compressor function from arrays into compressed arrays.
+/// A boxed compressor from arrays into compressed arrays.
 ///
-/// API consumers are free to implement this trait to provide new plugin compressors.
+/// Stateless plugins only implement [`Self::compress_chunk`]. Stateful plugins that reuse
+/// compression plans or trained scheme state across chunks of a column can also override
+/// [`Self::fork`] to instantiate an independent compressor per column.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates an independent compressor instance for a single logical column, if stateful.
+    ///
+    /// Stateless plugins inherit the default (`None`), sharing `self` across all columns.
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        None
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.as_ref().fork()
     }
 }
 
@@ -50,9 +65,38 @@ where
     }
 }
 
+impl CompressorPlugin for CascadingCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+    }
+}
+
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.0
+            .plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+    }
+}
+
+impl CompressorPlugin for Arc<dyn Compressor> {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
     }
 }
 
@@ -70,6 +114,7 @@ pub struct CompressingStrategy {
     compressor: Arc<dyn CompressorPlugin>,
     stats: Arc<[Stat]>,
     concurrency: usize,
+    stateful: bool,
 }
 
 impl CompressingStrategy {
@@ -80,6 +125,7 @@ impl CompressingStrategy {
             compressor: Arc::new(compressor),
             stats: Stat::all().collect(),
             concurrency: get_available_parallelism().unwrap_or(1),
+            stateful: true,
         }
     }
 
@@ -88,6 +134,16 @@ impl CompressingStrategy {
     /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Configures whether the strategy forks an independent per-column compressor via
+    /// [`CompressorPlugin::fork`] when supported by the compressor.
+    ///
+    /// Defaults to `true`. Pass `false` to compress every chunk independently through
+    /// [`CompressorPlugin::compress_chunk`] without per-column state.
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
         self
     }
 

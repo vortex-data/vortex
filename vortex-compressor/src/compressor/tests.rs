@@ -104,7 +104,10 @@ use crate::stats::GenerateStatsOptions;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 fn compressor() -> CascadingCompressor {
-    CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
+    CascadingCompressor::empty()
+        .with_scheme(IntDictScheme)
+        .with_scheme(FloatDictScheme)
+        .with_scheme(StringDictScheme)
 }
 
 fn estimate_test_data() -> ArrayAndStats {
@@ -500,6 +503,7 @@ impl Scheme for TrialStoringScheme {
                 data.get_or_insert_with(|| TrialOutput {
                     scheme: TrialStoringScheme.id(),
                     array,
+                    on_win: None,
                 });
                 Ok(EstimateVerdict::Skip)
             },
@@ -684,7 +688,7 @@ fn test_ancestor_exclusion_child_selections() {
 /// Without other candidates, the default wins without being sampled: its `compress` panics.
 #[test]
 fn always_use_wins_immediately_without_competitors() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&ImmediateAlwaysUseScheme]);
+    let compressor = CascadingCompressor::new([ImmediateAlwaysUseScheme]);
     let schemes: [&'static dyn Scheme; 1] = [&ImmediateAlwaysUseScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -708,7 +712,9 @@ fn always_use_default_competes_with_candidates(
     #[case] candidate: &'static dyn Scheme,
     #[case] expected: SchemeId,
 ) -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![candidate, &SampledAlwaysUseScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(candidate)
+        .with_scheme(SampledAlwaysUseScheme);
     let schemes: [&'static dyn Scheme; 2] = [candidate, &SampledAlwaysUseScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -727,8 +733,9 @@ fn always_use_default_competes_with_candidates(
 /// chosen rather than no scheme.
 #[test]
 fn always_use_default_is_chosen_without_valid_estimates() -> VortexResult<()> {
-    let compressor =
-        CascadingCompressor::new(vec![&ZeroBytesSamplingScheme, &ZeroBytesAlwaysUseScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ZeroBytesSamplingScheme)
+        .with_scheme(ZeroBytesAlwaysUseScheme);
     let schemes: [&'static dyn Scheme; 2] = [&ZeroBytesSamplingScheme, &ZeroBytesAlwaysUseScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -745,7 +752,9 @@ fn always_use_default_is_chosen_without_valid_estimates() -> VortexResult<()> {
 
 #[test]
 fn callback_skip_is_ignored() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&CallbackSkipScheme, &DirectRatioScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(CallbackSkipScheme)
+        .with_scheme(DirectRatioScheme);
     let schemes: [&'static dyn Scheme; 2] = [&CallbackSkipScheme, &DirectRatioScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -763,7 +772,9 @@ fn callback_skip_is_ignored() -> VortexResult<()> {
 
 #[test]
 fn callback_ratio_competes_numerically() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&DirectRatioScheme, &CallbackRatioScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(DirectRatioScheme)
+        .with_scheme(CallbackRatioScheme);
     let schemes: [&'static dyn Scheme; 2] = [&DirectRatioScheme, &CallbackRatioScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -781,7 +792,9 @@ fn callback_ratio_competes_numerically() -> VortexResult<()> {
 
 #[test]
 fn zero_byte_sample_loses_to_finite_ratio() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&HugeRatioScheme, &ZeroBytesSamplingScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(HugeRatioScheme)
+        .with_scheme(ZeroBytesSamplingScheme);
     let schemes: [&'static dyn Scheme; 2] = [&HugeRatioScheme, &ZeroBytesSamplingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -803,7 +816,7 @@ fn exact_zero_bytes_beats_every_finite_ratio() -> VortexResult<()> {
     let competitors: [&'static dyn Scheme; 2] = [&FiniteSamplingScheme, &HugeRatioScheme];
     for competitor in competitors {
         let schemes: [&'static dyn Scheme; 2] = [competitor, &ZeroBytesSamplingScheme];
-        let compressor = CascadingCompressor::new(schemes.to_vec());
+        let compressor = CascadingCompressor::new(schemes);
         let data = estimate_test_data();
         let mut exec_ctx = SESSION.create_execution_ctx();
 
@@ -825,7 +838,9 @@ fn exact_zero_bytes_beats_every_finite_ratio() -> VortexResult<()> {
 
 #[test]
 fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&ZeroBytesSamplingScheme, &HugeRatioScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ZeroBytesSamplingScheme)
+        .with_scheme(HugeRatioScheme);
     let schemes: [&'static dyn Scheme; 2] = [&ZeroBytesSamplingScheme, &HugeRatioScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -842,7 +857,7 @@ fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
 
 #[test]
 fn zero_byte_sample_alone_selects_no_scheme() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&ZeroBytesSamplingScheme]);
+    let compressor = CascadingCompressor::new([ZeroBytesSamplingScheme]);
     let schemes: [&'static dyn Scheme; 1] = [&ZeroBytesSamplingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -923,7 +938,9 @@ fn callback_always_use_overrides_pass_one_best() -> VortexResult<()> {
     // `HugeRatioScheme` returns an immediate `Ratio(100.0)` in pass 1;
     // `CallbackAlwaysUseScheme` returns `AlwaysUse` from its deferred callback in pass 2.
     // The deferred `AlwaysUse` must still win.
-    let compressor = CascadingCompressor::new(vec![&HugeRatioScheme, &CallbackAlwaysUseScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(HugeRatioScheme)
+        .with_scheme(CallbackAlwaysUseScheme);
     let schemes: [&'static dyn Scheme; 2] = [&HugeRatioScheme, &CallbackAlwaysUseScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -944,7 +961,9 @@ fn threshold_reflects_pass_one_best() -> VortexResult<()> {
     let _guard = OBSERVER_LOCK.lock();
     *OBSERVED_THRESHOLD.lock() = None;
 
-    let compressor = CascadingCompressor::new(vec![&DirectRatioScheme, &ThresholdObservingScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(DirectRatioScheme)
+        .with_scheme(ThresholdObservingScheme);
     let schemes: [&'static dyn Scheme; 2] = [&DirectRatioScheme, &ThresholdObservingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -964,8 +983,9 @@ fn threshold_is_none_when_only_prior_is_zero_bytes() -> VortexResult<()> {
     let _guard = OBSERVER_LOCK.lock();
     *OBSERVED_THRESHOLD.lock() = None;
 
-    let compressor =
-        CascadingCompressor::new(vec![&ZeroBytesSamplingScheme, &ThresholdObservingScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ZeroBytesSamplingScheme)
+        .with_scheme(ThresholdObservingScheme);
     let schemes: [&'static dyn Scheme; 2] = [&ZeroBytesSamplingScheme, &ThresholdObservingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -984,7 +1004,7 @@ fn threshold_is_none_when_no_prior_scheme() -> VortexResult<()> {
     let _guard = OBSERVER_LOCK.lock();
     *OBSERVED_THRESHOLD.lock() = None;
 
-    let compressor = CascadingCompressor::new(vec![&ThresholdObservingScheme]);
+    let compressor = CascadingCompressor::new([ThresholdObservingScheme]);
     let schemes: [&'static dyn Scheme; 1] = [&ThresholdObservingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1003,8 +1023,9 @@ fn threshold_updates_from_earlier_deferred_callback() -> VortexResult<()> {
 
     // Both schemes are deferred. The first callback registers `Ratio(3.0)`; the second
     // callback must observe it as its threshold.
-    let compressor =
-        CascadingCompressor::new(vec![&CallbackRatioScheme, &ThresholdObservingScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(CallbackRatioScheme)
+        .with_scheme(ThresholdObservingScheme);
     let schemes: [&'static dyn Scheme; 2] = [&CallbackRatioScheme, &ThresholdObservingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1024,8 +1045,9 @@ fn callbacks_observe_samples_registered_after_them() -> VortexResult<()> {
     let _guard = OBSERVER_LOCK.lock();
     *OBSERVED_THRESHOLD.lock() = None;
 
-    let compressor =
-        CascadingCompressor::new(vec![&ThresholdObservingScheme, &FiniteSamplingScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ThresholdObservingScheme)
+        .with_scheme(FiniteSamplingScheme);
     let schemes: [&'static dyn Scheme; 2] = [&ThresholdObservingScheme, &FiniteSamplingScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1042,7 +1064,9 @@ fn callbacks_observe_samples_registered_after_them() -> VortexResult<()> {
 
 #[test]
 fn smaller_trial_output_replaces_an_overpromising_winner() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&OverpromisingScheme, &TrialStoringScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(OverpromisingScheme)
+        .with_scheme(TrialStoringScheme);
     let array = PrimitiveArray::from_iter((0..1024i64).map(|value| value % 4)).into_array();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
@@ -1059,7 +1083,7 @@ fn all_null_sample_gives_no_estimate() -> VortexResult<()> {
     let array =
         PrimitiveArray::from_option_iter((0..100_000).map(|index| (index == 0).then_some(index)))
             .into_array();
-    let compressor = CascadingCompressor::new(vec![&FiniteSamplingScheme]);
+    let compressor = CascadingCompressor::new([FiniteSamplingScheme]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
@@ -1079,8 +1103,9 @@ fn ratio_tie_between_immediate_and_deferred_favors_immediate() -> VortexResult<(
     // Both schemes produce the same `Ratio(2.0)`, one from pass 1 (immediate) and one from
     // pass 2 (deferred callback). Pass 1 locks in first, and strict `>` tie-breaking means
     // the deferred callback's equal ratio cannot displace it.
-    let compressor =
-        CascadingCompressor::new(vec![&CallbackMatchingRatioScheme, &DirectRatioScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(CallbackMatchingRatioScheme)
+        .with_scheme(DirectRatioScheme);
     let schemes: [&'static dyn Scheme; 2] = [&CallbackMatchingRatioScheme, &DirectRatioScheme];
     let data = estimate_test_data();
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1106,7 +1131,7 @@ fn all_null_array_compresses_to_constant() -> VortexResult<()> {
 
     // The compressor should produce a `ConstantArray` for an all-null array regardless of
     // which schemes are registered.
-    let compressor = CascadingCompressor::new(vec![&IntDictScheme]);
+    let compressor = CascadingCompressor::new([IntDictScheme]);
     let mut exec_ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&array, &mut exec_ctx)?;
     assert!(compressed.is::<Constant>());
@@ -1129,7 +1154,7 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
     )
     .into_array();
 
-    let compressor = CascadingCompressor::new(vec![&FloatDictScheme]);
+    let compressor = CascadingCompressor::new([FloatDictScheme]);
 
     // A context with default stats_options (count_distinct_values = false) and
     // marked as a sample so the function skips the sampling step and compresses
@@ -1230,7 +1255,7 @@ impl Scheme for FixedTableScheme {
 fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..102_400i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
+    let compressor = CascadingCompressor::new([FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
@@ -1251,7 +1276,7 @@ fn sampling_amortizes_fixed_nbytes_over_the_full_array() -> VortexResult<()> {
 fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<()> {
     let array =
         PrimitiveArray::new(Buffer::from_iter(0..8192i32), Validity::NonNullable).into_array();
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::UNCHUNKED]);
+    let compressor = CascadingCompressor::new([FixedTableScheme::UNCHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
 
     let score = estimate_compression_ratio_with_sampling(
@@ -1273,7 +1298,7 @@ fn sampling_charges_fixed_nbytes_in_full_without_subsampling() -> VortexResult<(
 /// for 300k non-null rows, 1 chunk for 300k rows with 50% nulls).
 #[test]
 fn test_sampling_scales_fixed_nbytes_by_valid_chunks() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&FixedTableScheme::CHUNKED]);
+    let compressor = CascadingCompressor::new([FixedTableScheme::CHUNKED]);
     let mut exec_ctx = SESSION.create_execution_ctx();
     let values = Buffer::from_iter(0..300_000_i32);
     let half_null = Validity::from(BitBuffer::from_iter((0..300_000usize).map(|i| i % 2 == 0)));
@@ -1420,7 +1445,7 @@ fn map_compression_preserves_repeated_entry_children() -> VortexResult<()> {
 #[test]
 fn test_nested_list_offsets_use_fresh_root_ctx() -> VortexResult<()> {
     let mut exec_ctx = SESSION.create_execution_ctx();
-    let comp = CascadingCompressor::new(vec![&IntDictScheme]);
+    let comp = CascadingCompressor::new([IntDictScheme]);
     let outer = SchemeId {
         name: "test.outer_scheme",
     };
@@ -1580,7 +1605,7 @@ fn extension_with_lazy_storage_is_not_passed_through() -> VortexResult<()> {
     let array = ExtensionArray::new(dtype, storage).into_array();
     let mut exec_ctx = SESSION.create_execution_ctx();
 
-    let compressed = CascadingCompressor::new(Vec::new()).compress(&array, &mut exec_ctx)?;
+    let compressed = CascadingCompressor::empty().compress(&array, &mut exec_ctx)?;
 
     assert!(
         !compressed.depth_first_traversal().any(|a| a.is::<Slice>()),
@@ -1668,7 +1693,7 @@ impl Scheme for CountingConstantU64 {
 #[test]
 fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
     let mut exec_ctx = SESSION.create_execution_ctx();
-    let comp = CascadingCompressor::new(Vec::new());
+    let comp = CascadingCompressor::empty();
     let rows = 1_024;
     let fsl = FixedSizeListArray::new(
         PrimitiveArray::from_iter(iter::repeat_n(7u64, rows * 4)).into_array(),
@@ -1711,7 +1736,9 @@ fn test_nested_fsl_reuses_sample_trial_output() -> VortexResult<()> {
     static LEAF: CountingConstantU64 = CountingConstantU64(AtomicUsize::new(0));
     LEAF.0.store(0, Ordering::Relaxed);
     let mut exec_ctx = SESSION.create_execution_ctx();
-    let comp = CascadingCompressor::new(vec![&SampleFslScheme, &LEAF]);
+    let comp = CascadingCompressor::empty()
+        .with_scheme(SampleFslScheme)
+        .with_scheme(&LEAF as &'static dyn Scheme);
 
     let depth = 6usize;
     let rows = 4_096usize;
@@ -1843,7 +1870,7 @@ fn alternating_ints() -> ArrayRef {
 #[cfg(debug_assertions)]
 #[test]
 fn unregistered_child_is_rejected() {
-    let compressor = CascadingCompressor::new(vec![&LEAKY_DICT]);
+    let compressor = CascadingCompressor::new([&LEAKY_DICT as &'static dyn Scheme]);
     let err = compressor
         .compress(&alternating_ints(), &mut SESSION.create_execution_ctx())
         .expect_err("the values child was never registered");
@@ -1857,9 +1884,8 @@ fn unregistered_child_is_rejected() {
 #[test]
 fn policy_sees_each_registered_child() -> VortexResult<()> {
     let policy = Arc::new(RecordingPolicy::default());
-    let compressor =
-        CascadingCompressor::new(vec![&KEEPING_DICT])
-            .with_child_policy(Arc::<RecordingPolicy>::clone(&policy));
+    let compressor = CascadingCompressor::new([&KEEPING_DICT as &'static dyn Scheme])
+        .with_child_policy(Arc::<RecordingPolicy>::clone(&policy));
     let input = alternating_ints();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;
@@ -1887,7 +1913,8 @@ fn policy_can_compress_a_kept_child() -> VortexResult<()> {
     });
     // With the kept values compressed, the policy is asked about the values' own children too,
     // and the result still round-trips.
-    let compressor = CascadingCompressor::new(vec![&KEEPING_DICT]).with_child_policy(policy);
+    let compressor =
+        CascadingCompressor::new([&KEEPING_DICT as &'static dyn Scheme]).with_child_policy(policy);
     let input = alternating_ints();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;
@@ -1971,7 +1998,7 @@ impl Scheme for NoEncodingScheme {
 
 #[test]
 fn compress_only_scheme_still_works() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&CompressOnlyDictScheme]);
+    let compressor = CascadingCompressor::new([CompressOnlyDictScheme]);
     let input = PrimitiveArray::from_option_iter((0..4096).map(|i| (i % 7 != 0).then_some(i % 3)))
         .into_array();
     let mut ctx = SESSION.create_execution_ctx();
@@ -1983,7 +2010,7 @@ fn compress_only_scheme_still_works() -> VortexResult<()> {
 
 #[test]
 fn scheme_without_encoding_is_rejected() {
-    let compressor = CascadingCompressor::new(vec![&NoEncodingScheme]);
+    let compressor = CascadingCompressor::new([NoEncodingScheme]);
     let err = compressor
         .compress(&alternating_ints(), &mut SESSION.create_execution_ctx())
         .expect_err("the scheme cannot encode anything");
@@ -2038,7 +2065,7 @@ impl Scheme for UnusedChildScheme {
 
 #[test]
 fn unused_child_is_rejected() {
-    let compressor = CascadingCompressor::new(vec![&UnusedChildScheme]);
+    let compressor = CascadingCompressor::new([UnusedChildScheme]);
     let err = compressor
         .compress(&alternating_ints(), &mut SESSION.create_execution_ctx())
         .expect_err("the kept child was never used");
@@ -2115,7 +2142,9 @@ impl Scheme for StatsThenSkipScheme {
 /// bitmap becomes a constant without going through the compressor again.
 #[test]
 fn all_valid_bitmap_reuses_statistics() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&StatsThenSkipScheme, &CountingBoolScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(StatsThenSkipScheme)
+        .with_scheme(CountingBoolScheme);
     let input = PrimitiveArray::new(
         (0..4096).collect::<Buffer<i32>>(),
         Validity::Array(BoolArray::from_iter(iter::repeat_n(true, 4096)).into_array()),
@@ -2180,7 +2209,9 @@ impl Scheme for PassThroughScheme {
 /// canonical inside that child, here the dictionary's kept values, is not the scheme's to register.
 #[test]
 fn returning_a_compressed_child_passes_the_check() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&PassThroughScheme, &KEEPING_DICT]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(PassThroughScheme)
+        .with_scheme(&KEEPING_DICT as &'static dyn Scheme);
     let input = alternating_ints();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;
@@ -2230,7 +2261,7 @@ impl Scheme for WholeLeafScheme {
 /// constant.
 #[test]
 fn whole_leaf_encoding_stores_compressed_validity() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&WholeLeafScheme]);
+    let compressor = CascadingCompressor::new([WholeLeafScheme]);
     let input = PrimitiveArray::new(
         (0..4096).collect::<Buffer<i32>>(),
         Validity::Array(BoolArray::from_iter(iter::repeat_n(true, 4096)).into_array()),
@@ -2249,7 +2280,7 @@ fn whole_leaf_encoding_stores_compressed_validity() -> VortexResult<()> {
 
 #[test]
 fn test_container_children_preserve_is_sample() -> VortexResult<()> {
-    let comp = CascadingCompressor::new(Vec::new());
+    let comp = CascadingCompressor::empty();
     let mut ctx = SESSION.create_execution_ctx();
     let sample_ctx = CompressorContext::new().with_sampling();
 
@@ -2416,7 +2447,7 @@ impl Scheme for WrappingDictScheme {
 /// registered after the inner encoding's own.
 #[test]
 fn wrapped_encoding_builds_from_inner_output() -> VortexResult<()> {
-    let compressor = CascadingCompressor::new(vec![&WrappingDictScheme]);
+    let compressor = CascadingCompressor::new([WrappingDictScheme]);
     let input = alternating_ints();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&input, &mut ctx)?;

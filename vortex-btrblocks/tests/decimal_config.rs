@@ -245,11 +245,11 @@ fn wide_decimal_parts_roundtrip(
         DecimalArray::new(values, DecimalDType::new(38, 2), validity, &mut ctx)
     }
     .into_array();
-    let mut builder = BtrBlocksCompressorBuilder::empty().with_new_scheme(&DECIMAL_V2);
+    let mut builder = BtrBlocksCompressorBuilder::empty().with_new_scheme(DECIMAL_V2);
     if compress_children {
         builder = builder
-            .with_new_scheme(&FOR_V1)
-            .with_new_scheme(&BITPACKING_V1);
+            .with_new_scheme(FOR_V1)
+            .with_new_scheme(BITPACKING_V1);
     }
     let compressed = builder.build().compress(&array, &mut ctx)?;
     let parts = compressed

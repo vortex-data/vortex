@@ -136,8 +136,10 @@ mod tests {
     #[test]
     fn selects_between_exact_and_piecewise_sequences() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor =
-            CascadingCompressor::new(vec![&SequenceScheme, &PiecewiseSequenceScheme, &DELTA]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(SequenceScheme)
+            .with_scheme(PiecewiseSequenceScheme)
+            .with_scheme(DELTA);
         let exact = PrimitiveArray::from_iter((0..65_536i64).map(|i| i * 53_000)).into_array();
         let compressed = compressor.compress(&exact, &mut ctx)?;
         assert!(compressed.is::<Sequence>());
@@ -159,7 +161,7 @@ mod tests {
     #[test]
     fn irregular_gaps_skip_piecewise() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&PiecewiseSequenceScheme]);
+        let compressor = CascadingCompressor::new([PiecewiseSequenceScheme]);
         let array = PrimitiveArray::from_iter((0..4096i64).map(|i| i + i / 4)).into_array();
         let compressed = compressor.compress(&array, &mut ctx)?;
         assert!(!compressed.is::<PiecewiseSequence>());

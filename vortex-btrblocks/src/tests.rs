@@ -90,6 +90,7 @@ use crate::BtrBlocksCompressorBuilder;
 use crate::ChildDecision;
 use crate::ChildPolicy;
 use crate::ChildRequest;
+use crate::IntoScheme;
 use crate::SESSION;
 use crate::Scheme;
 use crate::SchemeExt;
@@ -226,7 +227,7 @@ fn test_leaf_validity_is_compressed(
         _ => unreachable!(),
     };
     let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
     assert!(compressed.validity()?.to_array(input.len()).nbytes() < 100);
@@ -425,7 +426,7 @@ fn test_fixed_size_list_prefers_dense_when_elements_compress_better_than_sparse(
     static FSL_PROBE: PrimitiveProbe = PrimitiveProbe::new("test.fsl_probe", PType::U8, false);
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
-        .with_new_scheme(&FSL_PROBE)
+        .with_new_scheme(&FSL_PROBE as &'static dyn Scheme)
         .build();
     let rows = 8_000;
     let list_size: u32 = 16;
@@ -533,8 +534,8 @@ fn test_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.nested_leaf", PType::U64, true);
     LEAF.reset();
     let comp = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&FixedSizeListSparseScheme)
-        .with_new_scheme(&LEAF)
+        .with_new_scheme(FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF as &'static dyn Scheme)
         .build();
 
     let depth = 6usize;
@@ -581,8 +582,8 @@ fn nested_nullable_fsl(depth: usize, rows: usize, valid_bits: usize) -> ArrayRef
 fn test_small_nested_nullable_fsl_bounds_recursive_trials() -> VortexResult<()> {
     static LEAF: PrimitiveProbe = PrimitiveProbe::new("test.small_nested_leaf", PType::U64, false);
     let comp = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&FixedSizeListSparseScheme)
-        .with_new_scheme(&LEAF)
+        .with_new_scheme(FixedSizeListSparseScheme)
+        .with_new_scheme(&LEAF as &'static dyn Scheme)
         .build();
 
     for depth in [2usize, 8] {
@@ -628,9 +629,9 @@ fn test_temporal_avoids_full_storage_compression() -> VortexResult<()> {
     static PROBE: PrimitiveProbe = PrimitiveProbe::new("test.temporal_probe", PType::I64, false);
     PROBE.reset();
     let comp = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&TemporalScheme)
-        .with_new_scheme(&RunEndScheme)
-        .with_new_scheme(&PROBE)
+        .with_new_scheme(TemporalScheme)
+        .with_new_scheme(RunEndScheme)
+        .with_new_scheme(&PROBE as &'static dyn Scheme)
         .build();
 
     let rows = 4_096;
@@ -703,7 +704,7 @@ fn test_integer_scheme_compresses_its_validity(
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(scheme)
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -722,7 +723,7 @@ fn test_bitpacking_skips_small_savings(
     let input = PrimitiveArray::from_iter((0..7u8).cycle().take(10_000).map(|v| min_value + v))
         .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&BITPACKING_V2)
+        .with_new_scheme(BITPACKING_V2)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -754,7 +755,7 @@ fn test_float_scheme_compresses_its_validity(
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(scheme)
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -880,20 +881,26 @@ static ONPAIR: OnPairScheme = OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
 
 /// A string or binary scheme that stores its input's validity registers it, so it is compressed.
 #[rstest]
-#[case::fsst(&FSSTScheme, DType::Utf8(Nullability::Nullable))]
-#[case::onpair(&ONPAIR, DType::Utf8(Nullability::Nullable))]
-#[cfg_attr(feature = "zstd", case::string_zstd(&string::ZstdScheme, DType::Utf8(Nullability::Nullable)))]
+#[case::fsst(FSSTScheme::new(), DType::Utf8(Nullability::Nullable))]
+#[case::onpair(&ONPAIR as &'static dyn Scheme, DType::Utf8(Nullability::Nullable))]
 #[cfg_attr(
     feature = "zstd",
-    case::string_zstd_buffers(&string::ZstdBuffersScheme, DType::Utf8(Nullability::Nullable))
+    case::string_zstd(string::ZstdScheme, DType::Utf8(Nullability::Nullable))
 )]
-#[cfg_attr(feature = "zstd", case::binary_zstd(&binary::ZstdScheme, DType::Binary(Nullability::Nullable)))]
 #[cfg_attr(
     feature = "zstd",
-    case::binary_zstd_buffers(&binary::ZstdBuffersScheme, DType::Binary(Nullability::Nullable))
+    case::string_zstd_buffers(string::ZstdBuffersScheme, DType::Utf8(Nullability::Nullable))
+)]
+#[cfg_attr(
+    feature = "zstd",
+    case::binary_zstd(binary::ZstdScheme, DType::Binary(Nullability::Nullable))
+)]
+#[cfg_attr(
+    feature = "zstd",
+    case::binary_zstd_buffers(binary::ZstdBuffersScheme, DType::Binary(Nullability::Nullable))
 )]
 fn test_bytes_scheme_compresses_its_validity(
-    #[case] scheme: &'static dyn Scheme,
+    #[case] scheme: impl IntoScheme,
     #[case] dtype: DType,
 ) -> VortexResult<()> {
     let input = VarBinViewArray::from_iter(
@@ -905,7 +912,7 @@ fn test_bytes_scheme_compresses_its_validity(
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(scheme)
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -937,7 +944,7 @@ fn test_zstd_compacts_and_compresses_its_validity(
     .slice(0..4_096)?;
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(scheme)
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -956,8 +963,8 @@ fn test_varbin_validity_is_compressed() -> VortexResult<()> {
     )
     .into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&VarBinScheme)
-        .with_new_scheme(&BoolRunEndScheme)
+        .with_new_scheme(VarBinScheme)
+        .with_new_scheme(BoolRunEndScheme)
         .build();
     let compressed = assert_roundtrip(&compressor, &input)?;
 
@@ -1068,8 +1075,8 @@ impl ChildPolicy for KeepEverything {
 fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
     let input = PrimitiveArray::from_iter((0..8_192).map(|i| i / 8)).into_array();
     let mut builder = BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&RunEndScheme)
-        .with_new_scheme(&BITPACKING_V1);
+        .with_new_scheme(RunEndScheme)
+        .with_new_scheme(BITPACKING_V1);
     if keep {
         builder = builder.with_child_policy(Arc::new(KeepEverything));
     }
@@ -1088,7 +1095,9 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
 #[test]
 fn binned_numeric_selection() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let compressor = CascadingCompressor::new(vec![&BinnedIntScheme, &BinnedFloatScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(BinnedIntScheme)
+        .with_scheme(BinnedFloatScheme);
     let short = PrimitiveArray::from_iter(0..1024u32).into_array();
     assert!(compressor.compress(&short, &mut ctx)?.is::<Primitive>());
 

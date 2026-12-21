@@ -578,8 +578,7 @@ mod tests {
             }
         }))
         .into_array();
-        let built =
-            CascadingCompressor::new(vec![&SampleEncodeScheme]).compress(&sample, &mut ctx)?;
+        let built = CascadingCompressor::new([SampleEncodeScheme]).compress(&sample, &mut ctx)?;
         let sparse = built.as_opt::<Sparse>().expect("expected Sparse");
         assert!(sparse.fill_scalar().is_null());
         assert_eq!(sparse.patches().num_patches(), 600);
@@ -625,7 +624,7 @@ mod tests {
         let wide = VarBinViewArray::from_iter_str((0..1_024).map(|i| format!("{i:04}{pad}")));
         assert_eq!(zstd_var_bin_view_values_per_frame(&wide, &mut ctx)?, 256);
 
-        let compressed = CascadingCompressor::new(vec![&string::ZstdScheme])
+        let compressed = CascadingCompressor::new([string::ZstdScheme])
             .compress(&wide.clone().into_array(), &mut ctx)?;
         assert!(compressed.is::<Zstd>(), "expected Zstd");
         assert_eq!(compressed.nbuffers(), 4);
