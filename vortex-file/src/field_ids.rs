@@ -1100,8 +1100,8 @@ mod tests {
         ]);
         let mut values = Field::new("values", DataType::Struct(storage), true);
         values.metadata_mut().insert(
-            "ARROW:extension:name".into(),
-            "arrow.parquet.variant".into(),
+            "ARROW:extension:name".to_owned(),
+            "arrow.parquet.variant".to_owned(),
         );
         let encoded = DataType::RunEndEncoded(
             Arc::new(Field::new("run_ends", DataType::Int32, false)),
@@ -1110,7 +1110,7 @@ mod tests {
         let mut field = Field::new("events", encoded, true);
         field
             .metadata_mut()
-            .insert(VORTEX_FIELD_ID_ARROW_META_KEY.into(), "7".into());
+            .insert(VORTEX_FIELD_ID_ARROW_META_KEY.to_owned(), "7".to_owned());
         let schema = Schema::new(vec![field]);
         let ids = FieldIds::from_arrow_schema(&schema)?.vortex_expect("field ID");
         assert_eq!(ids.slots(), &[Some(FieldId::new(7))]);
