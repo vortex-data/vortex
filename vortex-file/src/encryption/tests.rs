@@ -325,6 +325,7 @@ async fn plaintext_cache() -> VortexResult<()> {
     assert_reads_all(&file).await?;
     let (ciphertext, cached) = cached_data_segment(&file, &cache, 0);
     assert_eq!(cached.as_slice(), ciphertext.as_slice());
+    assert!(cache.segments.lock().keys().all(|id| **id & (1 << 31) == 0));
 
     let (file, cache) = open_with_cache(bytes.clone(), decryption().with_plaintext_cache()).await?;
     assert_reads_all(&file).await?;
@@ -533,6 +534,15 @@ async fn standalone_footer() -> VortexResult<()> {
         .flat_map(|buffer| buffer.as_slice().iter().copied())
         .collect::<Vec<u8>>();
     let footer = deserialize_footer(&footer_bytes, decryption()).await?;
+
+    // Keep the data segments intact but make the embedded footer unusable.
+    let eof = bytes.len() - EOF_SIZE;
+    let ps_len = usize::from(u16::from_le_bytes([bytes[eof + 2], bytes[eof + 3]]));
+    let postscript = Postscript::read_flatbuffer_bytes(&bytes[eof - ps_len..eof])?;
+    let mut damaged = ByteBufferMut::copy_from(&bytes);
+    damaged[usize::try_from(postscript.footer.offset)?] ^= 1;
+    let bytes = damaged.freeze();
+    expect_err(open(bytes.clone(), Some(decryption())), "Failed to decrypt");
     let file = SESSION
         .open_options()
         .with_decryption(decryption())
