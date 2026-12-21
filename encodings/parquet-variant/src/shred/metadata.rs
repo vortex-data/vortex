@@ -240,6 +240,7 @@ pub(crate) fn visit_different_dictionaries(
     owner: &ArrayRef,
     ctx: &mut ExecutionCtx,
     mut visit: impl FnMut(
+        &mut ExecutionCtx,
         usize,
         &VarBinViewArray,
         &VariantMetadata<'_>,
@@ -280,6 +281,7 @@ pub(crate) fn visit_different_dictionaries(
         {
             if different {
                 visit(
+                    ctx,
                     row,
                     &child,
                     &VariantMetadata::try_new(source_bytes)?,
@@ -303,7 +305,7 @@ pub(crate) fn visit_different_dictionaries(
         }
         previous = Some((source_bytes, target_bytes, different));
         if different {
-            visit(row, &child, &source, &target)?;
+            visit(ctx, row, &child, &source, &target)?;
         }
     }
     Ok(())
@@ -363,7 +365,7 @@ fn collect_nested(
                 // A packed child can come from a different Parquet file. Reserve
                 // its names before any sibling starts encoding against the owner.
                 let mut independent = false;
-                visit_different_dictionaries(storage, owner, ctx, |row, child, _, _| {
+                visit_different_dictionaries(storage, owner, ctx, |_, row, child, _, _| {
                     independent = true;
                     rows[row].push(Contribution::Dictionary(child.bytes_at(row)));
                     Ok(())
