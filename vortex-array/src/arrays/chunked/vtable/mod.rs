@@ -123,6 +123,11 @@ impl VTable for Chunked {
         if let Some(offsets) = cached_offsets {
             validate_chunk_offsets(offsets, slots.len() + 1, len)?;
         }
+        vortex_ensure_eq!(
+            data.nchunks,
+            slots.len(),
+            "ChunkedArray chunk count does not match the number of slots",
+        );
 
         let mut total_len = 0usize;
         for (idx, slot) in slots.iter().enumerate() {

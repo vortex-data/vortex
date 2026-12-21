@@ -721,6 +721,20 @@ fn try_from_parts_uninitialized_cloned_data_computes_independent_offsets() -> Vo
     )?;
     assert!(original.chunk_offsets.get().is_none());
 
+    // Replacing all chunks by a single chunk of the same length would leave
+    // the displayed count stale, even before offsets have been initialized.
+    let mut replacement = ArraySlots::with_capacity(1);
+    replacement.push(Some(buffer![1u64, 2, 3, 4].into_array()));
+    let err = ChunkedArray::try_from_parts(ArrayParts::new(
+        Chunked,
+        dtype.clone(),
+        4,
+        original.clone().into_data(),
+        replacement,
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("chunk count"), "{err}");
+
     let mut slots = ArraySlots::with_capacity(2);
     slots.push(Some(buffer![1u64].into_array()));
     slots.push(Some(buffer![2u64, 3, 4].into_array()));

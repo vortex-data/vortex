@@ -51,7 +51,7 @@ pub struct ChunkedSlots {
 #[derive(Debug)]
 pub struct ChunkedData {
     // Display has access only to the data, not the child slots.
-    nchunks: usize,
+    pub(super) nchunks: usize,
     /// Lazily computed cumulative chunk boundary offsets (`0`, `len_0`, `len_0 + len_1`, ...).
     pub(super) chunk_offsets: OnceLock<Arc<[usize]>>,
     /// The next child to visit while executing slots or appending into a builder.
