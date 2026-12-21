@@ -32,14 +32,12 @@ use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 
 use super::LOWER_PART_DTYPE;
@@ -168,7 +166,7 @@ impl VTable for DecimalByteParts {
     type TypedArrayData = DecimalBytePartsData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ DecimalBytePartsSlots::MSP }>;
 
     fn id(&self) -> ArrayId {
         decimal_byte_parts_v2_id()
@@ -311,18 +309,6 @@ impl<T: TypedArrayRef<DecimalByteParts>> DecimalBytePartsArrayExt for T {}
 impl OperationsVTable<DecimalByteParts> for DecimalByteParts {
     type ProbeState = ();
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, DecimalByteParts>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = DecimalBytePartsSlots::MSP;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("DecimalByteParts slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
-
     fn probe_scalar(
         state: &mut ProbeState<'_, DecimalByteParts>,
         index: usize,
@@ -381,12 +367,6 @@ impl OperationsVTable<DecimalByteParts> for DecimalByteParts {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
-    }
-}
-
-impl ValidityChild<DecimalByteParts> for DecimalByteParts {
-    fn validity_child(array: ArrayView<'_, DecimalByteParts>) -> ArrayRef {
-        array.msp().clone()
     }
 }
 

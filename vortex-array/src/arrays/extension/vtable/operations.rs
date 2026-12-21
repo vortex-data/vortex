@@ -16,18 +16,6 @@ use crate::scalar::Scalar;
 impl OperationsVTable<Extension> for Extension {
     type ProbeState = ();
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, Extension>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = ExtensionSlots::STORAGE;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("Extension slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
-
     fn probe_scalar(
         state: &mut ProbeState<'_, Extension>,
         index: usize,
