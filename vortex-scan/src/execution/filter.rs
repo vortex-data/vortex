@@ -308,7 +308,8 @@ fn reads_row_count(expression: &BoundExpression) -> bool {
 ///
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
 /// announces the projection's, so the conjuncts run back to back and the projection's reads
-/// coalesce with them.
+/// coalesce with them. A scan with a limit does not announce: it reads a chunk's projection only
+/// once the chunk is granted rows.
 pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
@@ -507,12 +508,6 @@ impl Planner for FilterPlanner {
                 rows.clone(),
                 &selected.mask,
             )?;
-            let projection = segments_read(
-                session,
-                std::iter::once(&self.scan.projection),
-                rows,
-                &selected.mask,
-            )?;
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
             hint(
@@ -522,13 +517,23 @@ impl Planner for FilterPlanner {
                 &mut seen,
                 &mut batch,
             );
-            hint(
-                &mut self.next_hint,
-                IoIntent::Announce,
-                &projection,
-                &mut seen,
-                &mut batch,
-            );
+            // Few chunks of a limited scan are granted rows to project, and an announced read
+            // can ride along with any read near it, granted or not.
+            if self.scan.limit.is_none() {
+                let projection = segments_read(
+                    session,
+                    std::iter::once(&self.scan.projection),
+                    rows,
+                    &selected.mask,
+                )?;
+                hint(
+                    &mut self.next_hint,
+                    IoIntent::Announce,
+                    &projection,
+                    &mut seen,
+                    &mut batch,
+                );
+            }
             if !batch.is_empty() {
                 return Ok(PlannerOutput::NeedsIO(batch));
             }

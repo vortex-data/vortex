@@ -428,6 +428,9 @@ planners. A parent planner never sees its children's output, because batches go 
   running.
 - **Dynamic conjuncts.** A limited scan never skips an unselective dynamic conjunct: a row the
   conjunct would reject must not take a row of the budget.
+- **No announced projection.** A `FilterPlanner` of a limited scan does not announce its
+  projection's segments, because few chunks are granted rows to project. A granted chunk reads
+  its projection after its filter, which costs a round trip where the two would have coalesced.
 
 Chunks already in flight when the budget runs out have run their filter for nothing. That
 overshoot only costs filter work: it is bounded by the chunks in flight.
