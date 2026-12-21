@@ -121,8 +121,8 @@ Encryption is described as follows:
 - The postscript itself is not authenticated, so readers configured for decryption reject an encrypted file whose
   `DType`, layout, statistics, footer, or user metadata segment is not encrypted or signed with the footer key's spec,
   or whose encrypted statistics segment uses a spec that the footer does not list. Otherwise an attacker could strip the
-  protection of these segments and forge their content. The footer, which is authenticated, records the
-  `vortex.encrypted` layouts, so an attacker cannot remove the encryption of data segments either.
+  protection of these segments and forge their content. The separately authenticated layout segment records the
+  hierarchy of `vortex.encrypted` layouts. Each layout indexes an encryption spec in the authenticated footer.
 - Keys are never stored in the file. The opaque `key_metadata` of an `EncryptionSpec` identifies the key to the
   reader, for example by a key management service key id.
 - AES-128, AES-192, and AES-256 are supported, selected by the length of the key.

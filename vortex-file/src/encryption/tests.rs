@@ -739,6 +739,23 @@ async fn standalone_footer() -> VortexResult<()> {
         .collect::<Vec<u8>>();
     let footer = deserialize_footer(&footer_bytes, decryption()).await?;
 
+    assert_eq!(footer.dtype(), array()?.dtype());
+    assert_eq!(footer.row_count(), array()?.len() as u64);
+    assert_eq!(footer.layout().encoding_id().as_str(), ENCRYPTED_LAYOUT_ID);
+    assert!(footer.statistics().is_some());
+    assert_eq!(
+        footer
+            .metadata_segments()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        ["meta"]
+    );
+    let wrong = FileDecryption::new(Arc::new(EncryptionKey::from([0; 32])));
+    expect_err(
+        deserialize_footer(&footer_bytes, wrong).await,
+        "Failed to decrypt",
+    );
+
     // Keep the data segments intact but make the embedded footer unusable.
     let eof = bytes.len() - EOF_SIZE;
     let ps_len = usize::from(u16::from_le_bytes([bytes[eof + 2], bytes[eof + 3]]));
@@ -751,7 +768,12 @@ async fn standalone_footer() -> VortexResult<()> {
         .open_options()
         .with_decryption(decryption())
         .with_footer(footer)
+        .include_metadata()
         .open_buffer(bytes)?;
+    assert_eq!(
+        file.metadata_segment("meta").map(ByteBuffer::as_slice),
+        Some(SECRET.as_bytes())
+    );
     assert_reads_all(&file).await
 }
 
