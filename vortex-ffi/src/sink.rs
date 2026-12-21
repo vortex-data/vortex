@@ -317,11 +317,20 @@ mod tests {
             }
             true
         };
-        // Ensure the file has a row even if finish wins the race.
-        assert!(push(0));
-        let mut accepted = vec![0];
+        // Prove that concurrent pushes succeed while the writer is open.
         std::thread::scope(|scope| {
-            let handles: Vec<_> = (1..=4)
+            for value in 1..=4 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert!(push(value));
+                });
+            }
+            barrier.wait();
+        });
+        let mut accepted = vec![1, 2, 3, 4];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (5..=8)
                 .map(|value| {
                     let barrier = &barrier;
                     scope.spawn(move || {
@@ -339,7 +348,7 @@ mod tests {
                 }
             }
         });
-        assert!(!push(5));
+        assert!(!push(9));
         unsafe {
             vx_array_sink_finish(sink, &raw mut error);
             assert!(!error.is_null());
