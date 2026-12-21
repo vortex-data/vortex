@@ -79,6 +79,7 @@ impl ArrayChildren for VecChildren {
     fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         let child = self
             .0
+            .as_slice()
             .get(index)
             .ok_or_else(|| vortex_err!("missing child {index}"))?
             .clone();

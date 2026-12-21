@@ -34,7 +34,7 @@ use crate::dtype::Nullability;
 use crate::dtype::PType;
 
 /// Child index of the serialized `u64` cumulative chunk offsets on the wire.
-pub(super) const WIRE_CHUNK_OFFSETS_CHILD: usize = 0;
+pub(in crate::arrays::chunked) const WIRE_CHUNK_OFFSETS_CHILD: usize = 0;
 /// First child index of the serialized chunk arrays on the wire.
 const WIRE_CHUNKS_CHILD_OFFSET: usize = 1;
 
