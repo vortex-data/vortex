@@ -53,9 +53,13 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 vortex-cuda = { path = ".", features = ["_test-harness"] }
-vortex-fsst = { workspace = true, features = ["_test-harness"] }
+vortex-fsst = { path = "../encodings/fsst", default-features = false, features = [
+    "_test-harness",
+] }
 
 [build-dependencies]
 bindgen = { workspace = true }

@@ -72,11 +72,18 @@ rand = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-io = { workspace = true, features = ["tokio"] }
-vortex-layout = { workspace = true, features = ["_test-harness", "moka"] }
-vortex-scan = { workspace = true }
-vortex-temporal = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-io = { path = "../vortex-io", default-features = false, features = [
+    "tokio",
+] }
+vortex-layout = { path = "../vortex-layout", default-features = false, features = [
+    "_test-harness",
+    "moka",
+] }
+vortex-scan = { path = "../vortex-scan", default-features = false }
+vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
 
 [lints]
 workspace = true
