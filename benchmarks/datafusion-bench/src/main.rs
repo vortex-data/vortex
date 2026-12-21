@@ -203,27 +203,25 @@ async fn main() -> anyhow::Result<()> {
             |query_idx, (session, format), query| {
                 let plans = Arc::clone(&collected_plans);
 
-                Box::pin(
-                    async move {
-                        let timer = Instant::now();
-                        let (batches, plan) = execute_query(session, query).await?;
-                        let time = timer.elapsed();
+                Box::pin(async move {
+                    let timer = Instant::now();
+                    let (batches, plan) = execute_query(session, query).await?;
+                    let time = timer.elapsed();
 
-                        // Store plan for metrics (only store once per query/format combination)
-                        if show_metrics {
-                            let mut plans_mut = plans.lock();
-                            // Only store if we don't already have this query/format combo
-                            if !plans_mut
-                                .iter()
-                                .any(|(idx, f, _)| *idx == query_idx && *f == *format)
-                            {
-                                plans_mut.push((query_idx, *format, Arc::clone(&plan)));
-                            }
+                    // Store plan for metrics (only store once per query/format combination)
+                    if show_metrics {
+                        let mut plans_mut = plans.lock();
+                        // Only store if we don't already have this query/format combo
+                        if !plans_mut
+                            .iter()
+                            .any(|(idx, f, _)| *idx == query_idx && *f == *format)
+                        {
+                            plans_mut.push((query_idx, *format, Arc::clone(&plan)));
                         }
+                    }
 
-                        anyhow::Ok((Some(time), DataFusionQueryResult(batches)))
-                    },
-                )
+                    anyhow::Ok((Some(time), DataFusionQueryResult(batches)))
+                })
             },
         )
         .await?;
