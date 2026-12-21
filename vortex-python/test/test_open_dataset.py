@@ -3,6 +3,7 @@
 
 """Reading many Vortex files as one dataset with :func:`vortex.open_dataset`."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
@@ -15,6 +16,7 @@ from vortex.store import LocalStore
 
 import vortex as vx
 import vortex.expr as ve
+import vortex.polars_
 
 # Rows of each file, keyed by its path below the dataset directory. Sorted path order is
 # a.vortex, b/b.vortex, c.vortex, so the dataset reads rows 0..30 in order.
@@ -183,6 +185,16 @@ def test_polars_reads_every_file(root: Path):
 
     assert result.to_dicts() == [{"even": False, "n": 13}, {"even": True, "n": 12}]
     assert frame.head(12).collect()["x"].to_list() == list(range(12))
+
+
+def test_polars_reader_limits_rows_across_files(root: Path, monkeypatch: pytest.MonkeyPatch):
+    # Observe the Arrow batches before the Polars adapter trims them to the requested size.
+    def first_page(_dtype: vx.DType, read: Callable[..., pa.RecordBatchReader]) -> pl.LazyFrame:
+        return pl.DataFrame(read(["x"], None, 12).read_all()).lazy()
+
+    monkeypatch.setattr(vortex.polars_, "lazy_frame", first_page)
+    frame = vx.open_dataset(root / "data").to_polars()
+    assert frame.collect()["x"].to_list() == list(range(12))
 
 
 def test_file_reads_take_a_concurrency(root: Path):
