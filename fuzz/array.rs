@@ -51,6 +51,7 @@ use crate::error::VortexFuzzResult;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
 use crate::tree::grow;
+#[cfg(feature = "native")]
 use crate::variant::has_variant;
 
 pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
@@ -315,6 +316,7 @@ fn aggregates(
     step: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexFuzzResult<()> {
+    #[cfg(feature = "native")]
     if has_variant(expected.dtype()) {
         return Ok(());
     }
