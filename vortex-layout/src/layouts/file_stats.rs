@@ -1187,14 +1187,28 @@ mod tests {
         let list = DType::list(i32_dtype(), Nullability::Nullable);
         DType::Extension(ordered_extension_dtype(list))
     })]
-    fn file_stats_omit_unsupported_list_bounds(#[case] dtype: DType) {
+    fn file_stats_reserve_empty_slots_for_unsupported_list_bounds(#[case] dtype: DType) {
         let bounds = [agg(Stat::Min), agg(Stat::Max)];
         let defaults = StatsAccumulator::new(&dtype, None, &|_| true);
         let explicit = StatsAccumulator::new(&dtype, Some(&bounds), &|_| true);
 
-        assert!(defaults.aggregates.iter().any(|(f, _)| f.is::<NullCount>()));
-        assert!(!defaults.aggregates.iter().any(|(f, _)| bounds.contains(f)));
-        assert!(explicit.aggregates.is_empty());
+        assert!(
+            defaults
+                .aggregates
+                .iter()
+                .any(|(f, acc)| f.is::<NullCount>() && acc.is_some())
+        );
+        assert_eq!(explicit.aggregates.len(), bounds.len());
+        for stats in [defaults, explicit] {
+            for bound in &bounds {
+                assert!(
+                    stats
+                        .aggregates
+                        .iter()
+                        .any(|(f, acc)| f == bound && acc.is_none())
+                );
+            }
+        }
     }
 
     #[test]
