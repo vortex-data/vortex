@@ -17,6 +17,7 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_buffer::Buffer;
@@ -248,6 +249,14 @@ fn test_deserialize_rejects_unsupported_dtype() -> VortexResult<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn test_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+    let values = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]);
+    let pco = Pco::from_primitive(values.as_view(), 3, 0, &mut SESSION.create_execution_ctx())?
+        .into_array();
+    assert_decode_rejects_non_nullable(&pco, &SESSION)
 }
 
 #[test]

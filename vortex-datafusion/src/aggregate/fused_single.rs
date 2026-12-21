@@ -791,19 +791,17 @@ impl ExecutionPlan for VortexFusedSingleAggExec {
                             // parallel across all scanners.
                             let probe_col = mode.col_idx();
                             let opener_ref = &opener;
-                            let local_probed: Vec<ProbedFile> =
-                                stream::iter(files)
-                                    .map(|file| async move {
-                                        let bounds =
-                                            read_i64_col_bounds(opener_ref, &file, probe_col)
-                                                .await
-                                                .ok()
-                                                .flatten();
-                                        ProbedFile { file, bounds }
-                                    })
-                                    .buffer_unordered(8)
-                                    .collect()
-                                    .await;
+                            let local_probed: Vec<ProbedFile> = stream::iter(files)
+                                .map(|file| async move {
+                                    let bounds = read_i64_col_bounds(opener_ref, &file, probe_col)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                    ProbedFile { file, bounds }
+                                })
+                                .buffer_unordered(8)
+                                .collect()
+                                .await;
                             run_scan.record_probed(local_probed);
                             let is_leader = run_scan.probe_barrier.wait().await.is_leader();
                             if is_leader {

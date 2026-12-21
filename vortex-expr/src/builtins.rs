@@ -30,7 +30,7 @@ pub trait ExprBuiltins: Sized {
     /// Cast to the given data type.
     fn cast(&self, dtype: DType) -> VortexResult<Expression>;
 
-    /// Replace null values with the given fill value.
+    /// Replace null values with a literal of the same base dtype as the input.
     fn fill_null(&self, fill_value: Expression) -> VortexResult<Expression>;
 
     /// Get item by field name (for struct types).

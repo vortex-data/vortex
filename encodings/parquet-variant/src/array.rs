@@ -487,16 +487,19 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
         return Ok(shredded);
     };
 
-    let mut names = Vec::with_capacity(struct_array.names().len());
-    let mut fields = Vec::with_capacity(struct_array.names().len());
-    for (name, field) in struct_array
-        .names()
-        .iter()
-        .zip(struct_array.iter_unmasked_fields())
-    {
-        names.push(FieldName::from(name.as_ref()));
+    // Parquet Variant shredded object fields must be sorted lexicographically by name, as required
+    // by the Parquet Variant shredding spec (and checked by `unshred_variant`).
+    let indices = struct_array.struct_fields().indices_sorted_by_name();
+    let mut names = Vec::with_capacity(indices.len());
+    let mut fields = Vec::with_capacity(indices.len());
+    for i in indices {
+        let name = &struct_array.names()[i];
+        if names.last() == Some(name) {
+            return Err(vortex_err!("duplicate Parquet Variant object field {name}"));
+        }
+        names.push(name.clone());
         fields.push(parquet_shredded_field_from_logical(
-            field.clone(),
+            struct_array.unmasked_field(i).clone(),
             mode,
             ctx,
         )?);
@@ -632,11 +635,15 @@ mod tests {
     use vortex_array::arrays::List;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Struct;
+    use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::list::ListArraySlotsExt;
+    use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowExportOptions;
@@ -1127,6 +1134,52 @@ mod tests {
                 "row {idx}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicate_shredded_object_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let object = VortexStructArray::try_new(
+            FieldNames::from(["a", "z", "a"]),
+            vec![
+                PrimitiveArray::from_iter([1i32]).into_array(),
+                PrimitiveArray::from_iter([2i32]).into_array(),
+                PrimitiveArray::from_iter([3i32]).into_array(),
+            ],
+            1,
+            Validity::NonNullable,
+        )?;
+        assert_eq!(object.struct_fields().indices_sorted_by_name(), [0, 2, 1]);
+        let err =
+            parquet_typed_value_from_logical_shredded(object.into_array(), &mut ctx).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate Parquet Variant object field a")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_typed_value_sorts_shredded_object_fields_lexicographically() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let logical_unsorted = VortexStructArray::try_new(
+            FieldNames::from(["z", "a"]),
+            vec![
+                PrimitiveArray::from_iter([10i32, 20]).into_array(),
+                PrimitiveArray::from_iter([1i32, 2]).into_array(),
+            ],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+
+        let rebuilt = parquet_typed_value_from_logical_shredded(logical_unsorted, &mut ctx)?;
+        let rebuilt_struct = rebuilt
+            .as_opt::<Struct>()
+            .ok_or_else(|| vortex_err!("expected rebuilt struct"))?;
+        let field_names: Vec<&str> = rebuilt_struct.names().iter().map(AsRef::as_ref).collect();
+        assert_eq!(field_names, vec!["a", "z"]);
         Ok(())
     }
 }

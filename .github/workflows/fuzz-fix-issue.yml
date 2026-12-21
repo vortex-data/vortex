@@ -28,7 +28,6 @@ jobs:
     name: "Attempt to Fix Fuzzer Crash"
     if: >-
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-        !startsWith(github.event_name, 'pull_request') &&
       (github.event_name != 'workflow_run' ||
        github.event.workflow_run.head_branch == github.event.repository.default_branch)
 
@@ -53,7 +52,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - run: cp -r .github/scripts/fuzz/fix "$RUNNER_TEMP/fuzz-fix-ci"
+      - run: |
+          cp -r .github/scripts/fuzz/fix "$RUNNER_TEMP/fuzz-fix-ci"
+          echo "WORK_DIR=$RUNNER_TEMP/fuzz-fix" >> "$GITHUB_ENV"
 
       - name: Fetch issue details
         id: fetch_issue
@@ -61,7 +62,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/fetch-issue.sh"
 
       - name: Post started status
@@ -73,13 +73,10 @@ jobs:
           message: |
             Fuzzer fix started. This comment will update when it finishes.
             [Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
-            Started ${{ steps.fetch_issue.outputs.started_at }}
             <!-- fuzzer-fix-state: started -->
 
       - name: Extract crash details
         id: extract
-        env:
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/extract-crash.sh"
 
       - name: Check for an open fix pull request
@@ -99,7 +96,6 @@ jobs:
           ARTIFACT_ID: ${{ steps.extract.outputs.artifact_id }}
           TARGET: ${{ steps.extract.outputs.target }}
           CRASH_FILE: ${{ steps.extract.outputs.crash_file }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/download-crash.sh"
 
       # cargo test/clippu use stable
@@ -135,7 +131,6 @@ jobs:
         if: steps.open_pr.outputs.exists == 'false'
         env:
           TARGET: ${{ steps.extract.outputs.target }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/build-target.sh"
 
       - name: Reproduce crash
@@ -145,7 +140,6 @@ jobs:
           TARGET: ${{ steps.extract.outputs.target }}
           CRASH_FILE_PATH: ${{ steps.download.outputs.crash_file_path }}
           RSS_LIMIT_MB: ${{ steps.extract.outputs.rss_limit_mb }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/reproduce.sh"
 
       - name: Generate GitHub App token for the Claude session
@@ -155,7 +149,7 @@ jobs:
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-issues: write
+          permission-issues: read
 
       - name: Render the prompt
         id: prompt
@@ -166,7 +160,6 @@ jobs:
           CRASH_FILE_PATH: ${{ steps.download.outputs.crash_file_path }}
           RSS_LIMIT_MB: ${{ steps.extract.outputs.rss_limit_mb }}
           REPRO_SUMMARY: ${{ steps.reproduce.outputs.repro_summary }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/render-prompt.sh"
 
       - name: Attempt to fix crash with Claude
@@ -192,7 +185,7 @@ jobs:
             --effort high
             --max-turns 150
             --add-dir ${{ runner.temp }}/fuzz-fix
-            --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(gh issue comment:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
+            --allowedTools "Read,Write,Edit,Glob,Grep,Agent,Skill(fuzz-fix-review),Skill(fuzz-fix-review *),Bash(cargo:*),Bash(RUST_BACKTRACE=* cargo:*),Bash(git diff:*),Bash(git status:*),Bash(git show:*),Bash(git log:*),Bash(git blame:*),Bash(git grep:*),Bash(find:*),Bash(ls:*),Bash(cat:*),Bash(head:*),Bash(tail:*),Bash(xxd:*),Bash(jq:*)"
 
       - name: Record the Claude session
         id: session
@@ -210,16 +203,6 @@ jobs:
           retention-days: 90
           overwrite: true
 
-      - name: Check that Claude commented on the issue
-        if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-          BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}[bot]
-          SINCE: ${{ steps.fetch_issue.outputs.started_at }}
-        run: "$RUNNER_TEMP/fuzz-fix-ci/check-comment.sh"
-
       - name: Stage fix
         id: stage
         if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
@@ -228,14 +211,10 @@ jobs:
       - name: Read review verdict
         id: review
         if: ${{ !cancelled() && steps.reproduce.outputs.crash_reproduced == 'true' }}
-        env:
-          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
         run: "$RUNNER_TEMP/fuzz-fix-ci/read-verdict.sh"
 
       - name: Save unapproved fix as an artifact
         if: ${{ !cancelled() && steps.stage.outputs.has_changes == 'true' && steps.review.outputs.verdict != 'approve' }}
-        env:
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: git diff --cached > "$WORK_DIR/proposed-fix.patch"
 
       - name: Upload unapproved fix and review
@@ -272,7 +251,6 @@ jobs:
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           ISSUE_TITLE: ${{ steps.fetch_issue.outputs.issue_title }}
-          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
         run: "$RUNNER_TEMP/fuzz-fix-ci/push-fix.sh"
 
       - name: Open draft pull request for fix branch
@@ -285,8 +263,6 @@ jobs:
           BRANCH_NAME: ${{ steps.commit.outputs.branch }}
           PR_TITLE: ${{ steps.commit.outputs.title }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          REVIEW_FILE: ${{ runner.temp }}/fuzz-fix/review.json
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: "$RUNNER_TEMP/fuzz-fix-ci/open-pr.sh"
 
@@ -295,6 +271,7 @@ jobs:
         if: ${{ always() && steps.status_started.outcome == 'success' }}
         env:
           JOB_STATUS: ${{ job.status }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
           OPEN_PR_URL: ${{ steps.open_pr.outputs.url }}
           EXTRACT_OUTCOME: ${{ steps.extract.outcome }}
           MISSING_IN_ARTIFACT: ${{ steps.download.outputs.missing_in_artifact }}
@@ -308,10 +285,7 @@ jobs:
           VERDICT: ${{ steps.review.outputs.verdict }}
           UNAPPROVED_URL: ${{ steps.upload_unapproved.outputs.artifact-url }}
           PR_URL: ${{ steps.pr.outputs.url }}
-          STARTED_AT: ${{ steps.fetch_issue.outputs.started_at }}
-          RUN_LINK: "[Run ${{ github.run_id }}, attempt ${{ github.run_attempt }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          WORK_DIR: ${{ runner.temp }}/fuzz-fix
         run: "$RUNNER_TEMP/fuzz-fix-ci/final-status.sh"
 
       - name: Post final status
