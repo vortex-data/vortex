@@ -75,7 +75,7 @@ vortex = { path = ".", features = ["tokio"] }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 
 [features]
-default = ["files", "parquet-variant", "wasm-bindgen", "zstd"]
+default = ["files", "parquet-variant", "smol", "wasm-bindgen", "zstd"]
 custom-labels = ["vortex-io/custom-labels"]
 files = ["dep:vortex-file"]
 memmap2 = ["vortex-buffer/memmap2"]
@@ -87,6 +87,7 @@ object_store_registry = ["object_store", "vortex-cloud/registry"]
 hf = ["object_store_registry", "vortex-cloud/hf"]
 # OpenDAL-backed schemes (`cos://`, `oss://`) in the object store registry.
 opendal = ["object_store_registry", "vortex-cloud/opendal"]
+smol = ["vortex-io/smol"]
 tokio = [
     "vortex-error/tokio",
     "vortex-file?/tokio",
@@ -136,6 +137,7 @@ harness = false
 name = "write_compression"
 harness = false
 test = false
+required-features = ["files", "smol"]
 
 [[bench]]
 name = "filter_chunked"
