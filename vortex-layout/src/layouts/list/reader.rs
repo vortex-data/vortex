@@ -407,7 +407,6 @@ impl LayoutReader for ListReader {
 
             let row_range = split_range.row_range();
             let grid_size = list_split_grid_size(self.layout.row_count());
-            let index = self.layout.element_index();
             let mut last_split = None;
             for element_split in element_splits.into_sorted_deduped() {
                 let Some(split) = map_element_split_to_outer_grid(
@@ -418,10 +417,6 @@ impl LayoutReader for ListReader {
                 ) else {
                     continue;
                 };
-                // The grid only estimates which list an element boundary falls in. The lists
-                // between two entries of the index hold exactly the element rows between them,
-                // so a split cut on an entry reads no element row of the split beside it.
-                let split = index.next_entry(split).unwrap_or(split);
                 if split <= row_range.start {
                     continue;
                 }
@@ -1277,32 +1272,6 @@ mod tests {
         let mut exec_ctx = session.create_execution_ctx();
         assert_arrays_eq!(result, list.slice(1..2)?, &mut exec_ctx);
         assert_eq!(source.requests(), 6);
-        Ok(())
-    }
-
-    /// The splits of a list are cut on entries of its index, not where the grid estimates an
-    /// element chunk to start. Four empty lists come before four lists of four elements, so the
-    /// grid puts the first element chunks in lists that hold no element.
-    #[tokio::test]
-    async fn splits_are_cut_on_index_entries() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let list = ListArray::try_new(
-            PrimitiveArray::from_iter(0..16_i32).into_array(),
-            buffer![0u32, 0, 0, 0, 0, 4, 8, 12, 16].into_array(),
-            Validity::NonNullable,
-            &mut ctx,
-        )?
-        .into_array();
-        let (segments, layout, session) =
-            write_layout(&chunked_elements_list_strategy(), list).await?;
-        let index = layout.as_::<List>().element_index().clone();
-        assert_eq!(index.list_rows(), &[0, 4, 5, 6, 7, 8]);
-        assert_eq!(index.element_rows(), &[0, 0, 4, 8, 12, 16]);
-
-        let reader =
-            layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
-        let splits = SplitBy::Layout.splits(reader.as_ref(), &(0..8), &[FieldMask::All])?;
-        assert_eq!(splits, index.list_rows());
         Ok(())
     }
 

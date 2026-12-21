@@ -1020,8 +1020,8 @@ mod tests {
     }
 
     /// A struct of 6,400 rows: field `a` is chunked every 150 rows, and field `l` is a list layout
-    /// with four elements per row, chunked every four elements and indexed at every chunk. The
-    /// list reader maps them to its grid of 64 cells, one every 100 rows.
+    /// with four elements per row, chunked every four elements. The list reader maps them to its
+    /// grid of 64 cells, one every 100 rows.
     fn struct_with_list_layout() -> VortexResult<(Arc<dyn SegmentSource>, LayoutRef)> {
         let rows = 6_400u32;
         let mut ctx = SESSION.create_execution_ctx();
@@ -1047,11 +1047,7 @@ mod tests {
         .with_field_writer(FieldPath::from_name("a"), chunked_every(150))
         .with_field_writer(
             FieldPath::from_name("l"),
-            Arc::new(
-                ListLayoutStrategy::default()
-                    .with_elements(chunked_every(4))
-                    .with_element_index_spacing(16),
-            ),
+            Arc::new(ListLayoutStrategy::default().with_elements(chunked_every(4))),
         );
 
         let segments2 = Arc::<TestSegments>::clone(&segments);

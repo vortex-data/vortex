@@ -121,12 +121,6 @@ impl ListElementIndex {
         let start = self.element_rows[before.min(last)];
         start..self.element_rows[after.min(last)].max(start)
     }
-
-    /// The first list row at or after `list` that has an entry.
-    pub fn next_entry(&self, list: u64) -> Option<u64> {
-        let at = self.list_rows.partition_point(|&row| row < list);
-        self.list_rows.get(at).copied()
-    }
 }
 
 /// A [`ListElementIndex`] as a list layout's metadata stores it.
@@ -236,17 +230,6 @@ mod tests {
                 }
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn next_entry_is_the_first_at_or_after_a_list() -> VortexResult<()> {
-        let index = ListElementIndex::try_new(vec![0, 4, 9], vec![0, 10, 30])?;
-        assert_eq!(index.next_entry(0), Some(0));
-        assert_eq!(index.next_entry(1), Some(4));
-        assert_eq!(index.next_entry(4), Some(4));
-        assert_eq!(index.next_entry(5), Some(9));
-        assert_eq!(index.next_entry(10), None);
         Ok(())
     }
 
