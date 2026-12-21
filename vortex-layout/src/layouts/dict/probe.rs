@@ -151,7 +151,15 @@ pub(super) fn probe_dictionary(
     let entries = dict.values().len();
     let non_null_distinct = entries.saturating_sub(usize::from(has_nulls));
     if non_null_distinct <= 1 {
-        let est = uncompressed_bytes / canonical_array.len() as u64;
+        // Retain one valid value plus the validity bitmap for sparse samples.
+        let validity_bytes = if has_nulls {
+            (canonical_array.len() as u64).div_ceil(8)
+        } else {
+            0
+        };
+        let est = uncompressed_bytes
+            .div_ceil(valid_count as u64)
+            .saturating_add(validity_bytes);
         return Ok(DictProbe::reject(uncompressed_bytes, est));
     }
 
@@ -635,9 +643,9 @@ fn estimate_bytes_plain(dtype: &DType, count: u64, payload_bytes: u64) -> u64 {
 fn packed_bytes(count: u64, bits: u64, raw_byte_width: u64) -> u64 {
     let raw = count.saturating_mul(raw_byte_width);
     let packed = count
-        .max(FASTLANES_BLOCK_LEN)
-        .saturating_mul(bits)
-        .div_ceil(8);
+        .div_ceil(FASTLANES_BLOCK_LEN)
+        .saturating_mul(FASTLANES_BLOCK_LEN / 8)
+        .saturating_mul(bits);
     raw.min(packed)
 }
 
@@ -669,7 +677,26 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::DictProbe;
+    use super::packed_bytes;
     use super::probe_dictionary;
+
+    #[test]
+    fn charge_partial_blocks() {
+        assert_eq!(packed_bytes(1024, 1, 1), 128);
+        assert_eq!(packed_bytes(1025, 1, 1), 256);
+        assert_eq!(packed_bytes(1025, 8, 1), 1025);
+    }
+
+    #[test]
+    fn sparse_constant_retains_value_and_validity() -> VortexResult<()> {
+        let value = "x".repeat(8192);
+        let sample = VarBinViewArray::from_iter_nullable_str(
+            (0..4096).map(|i| (i < 4).then_some(value.as_str())),
+        )
+        .into_array();
+        assert!(probe(sample)?.estimated_bytes >= 8192 + 512);
+        Ok(())
+    }
 
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<ArraySession>());
@@ -812,13 +839,22 @@ mod tests {
         assert!(accepted.accepted.is_some());
         let mut ctx = SESSION.create_execution_ctx();
         for constraints in [
-            DictConstraints { max_len: 2, ..CONSTRAINTS },
-            DictConstraints { max_bytes: 1, ..CONSTRAINTS },
+            DictConstraints {
+                max_len: 2,
+                ..CONSTRAINTS
+            },
+            DictConstraints {
+                max_bytes: 1,
+                ..CONSTRAINTS
+            },
         ] {
             let result = probe_dictionary(&sample, &constraints, &mut ctx)?;
             assert!(result.accepted.is_none());
             assert_eq!(result.uncompressed_bytes, accepted.uncompressed_bytes);
-            assert_eq!(result.estimated_bytes, (5 + super::BYTES_OFFSET_OVERHEAD) * 4096);
+            assert_eq!(
+                result.estimated_bytes,
+                (5 + super::BYTES_OFFSET_OVERHEAD) * 4096
+            );
         }
         Ok(())
     }

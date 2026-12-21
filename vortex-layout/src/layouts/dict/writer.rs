@@ -243,7 +243,7 @@ impl LayoutStrategy for DictStrategy {
             let mut exec_ctx = session.create_execution_ctx();
             let probe = probe_dictionary(&peeked.sample, &constraints, &mut exec_ctx)?;
             ctx.backpressure()
-                .record_probe(probe.uncompressed_bytes, probe.estimated_bytes);
+                .record_input_probe(probe.uncompressed_bytes, probe.estimated_bytes);
 
             if let Some(accepted) = probe.accepted {
                 let mut encoder =
@@ -815,9 +815,12 @@ struct PeekedProbe {
 /// Peeks chunks until they hold `probe_len` rows, returning the leading `probe_len` rows along
 /// with the peeked chunks and the remainder of the stream, or `None` if the stream is empty.
 async fn peek_probe_sample(
-    mut stream: BoxStream<'static, SequencedChunk>,
+    stream: BoxStream<'static, SequencedChunk>,
     probe_len: usize,
 ) -> VortexResult<Option<PeekedProbe>> {
+    // A short probe consumes EOF. Neither the seeded encoder nor fallback
+    // may poll the upstream stream again after that.
+    let mut stream = stream.fuse();
     let mut peeked = Vec::new();
     let mut peeked_len = 0;
     while peeked_len < probe_len {
@@ -846,7 +849,7 @@ async fn peek_probe_sample(
     Ok(Some(PeekedProbe {
         sample,
         peeked,
-        rest: stream,
+        rest: stream.boxed(),
         sample_is_single_chunk,
     }))
 }
@@ -1319,6 +1322,7 @@ mod tests {
     #[rstest]
     #[case::small_chunks(10, 10)]
     #[case::shorter_than_probe(5, 10)]
+    #[case::one_short_chunk(1, 50)]
     #[case::exact_probe_then_more(3, 100)]
     #[case::one_large_chunk(1, 200)]
     fn probe_samples_leading_rows(
@@ -1408,8 +1412,10 @@ mod tests {
         .into_array();
         let dtype = values.dtype().clone();
         let (mut sequence_id, eof) = SequenceId::root().split();
-        let input: Vec<VortexResult<_>> =
-            vec![Ok(SequentialChunk::fully_defined(sequence_id.advance(), values))];
+        let input: Vec<VortexResult<_>> = vec![Ok(SequentialChunk::fully_defined(
+            sequence_id.advance(),
+            values,
+        ))];
         drop(sequence_id);
 
         let layout = block_on(|handle| async move {

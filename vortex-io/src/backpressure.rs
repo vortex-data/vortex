@@ -47,6 +47,7 @@ struct WriteState {
     buffered: AtomicU64,
     scopes: Mutex<Vec<Weak<Scope>>>,
     overall: Ratio,
+    input_probes: Ratio,
     /// The uncompressed bytes of the chunks that were written as constants, which take no space.
     constant: AtomicU64,
 }
@@ -116,6 +117,7 @@ impl Backpressure {
                 buffered: AtomicU64::new(0),
                 scopes: Mutex::new(vec![Arc::downgrade(&scope)]),
                 overall: Ratio::default(),
+                input_probes: Ratio::default(),
                 constant: AtomicU64::new(0),
             }),
             scope,
@@ -169,7 +171,8 @@ impl Backpressure {
     }
 
     /// Returns the compressed bytes divided by the uncompressed bytes over all the samples of the
-    /// write, or one if there is no sample.
+    /// write. Until a compressed chunk is available, use input column probes
+    /// for batches that are still queued, falling back to one without a probe.
     ///
     /// The constant bytes are included only after the first compressed sample. Thus a write that
     /// starts with constant columns does not estimate its other data at zero bytes.
@@ -177,6 +180,7 @@ impl Backpressure {
         self.write
             .overall
             .measured(self.write.constant.load(Ordering::Relaxed))
+            .or_else(|| self.write.input_probes.measured(0))
             .unwrap_or(DEFAULT_COMPRESSION_RATIO)
     }
 
@@ -225,6 +229,14 @@ impl Backpressure {
     pub fn record_ratio(&self, uncompressed: u64, compressed: u64) {
         self.scope.ratio.record(uncompressed, compressed);
         self.write.overall.record(uncompressed, compressed);
+    }
+
+    /// Records a probe of an input column, also estimating the global ratio
+    /// for queued batches until compression has produced a measurement.
+    /// Derived streams such as dictionary codes use [Self::record_probe] only.
+    pub fn record_input_probe(&self, uncompressed: u64, compressed: u64) {
+        self.record_probe(uncompressed, compressed);
+        self.write.input_probes.record(uncompressed, compressed);
     }
 
     /// Records an estimated compression ratio for this scope. The first measured chunk
@@ -336,6 +348,19 @@ mod tests {
         assert_eq!(root.estimated_pending_bytes(), 200 + 400);
         codes.record_ratio(100, 50);
         assert_eq!(root.estimated_pending_bytes(), 300 + 500);
+    }
+
+    #[test]
+    fn queued_input_uses_column_probes_until_compression() {
+        let root = Backpressure::new();
+        let _queued = root.reserve_pending(1000);
+        let column = root.child();
+        column.record_input_probe(300, 60);
+        root.child().record_input_probe(100, 40);
+        column.child().record_probe(100, 10);
+        assert_eq!(root.estimated_pending_bytes(), 250);
+        column.record_ratio(100, 30);
+        assert_eq!(root.estimated_pending_bytes(), 300);
     }
 
     #[test]
