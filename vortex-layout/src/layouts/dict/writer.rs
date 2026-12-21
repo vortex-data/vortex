@@ -63,6 +63,7 @@ use crate::LayoutWriterContext;
 use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
+use crate::layouts::compressed::PlanReuseScope;
 use crate::layouts::dict::DictLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -232,6 +233,11 @@ impl LayoutStrategy for DictStrategy {
         // Each of these pairs becomes a child dict layout.
         let runs = DictionaryTransformer::new(dict_stream);
 
+        // The runs of one column are similar, so their codes streams share a forked compressor,
+        // and so do their values streams.
+        let codes_scope = PlanReuseScope::new();
+        let values_scope = PlanReuseScope::new();
+
         let handle = session.handle();
         let dtype2 = dtype.clone();
         let child_layouts = stream! {
@@ -247,7 +253,10 @@ impl LayoutStrategy for DictStrategy {
                 };
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                let ctx2 = ctx
+                    .clone()
+                    .with_child_scope()
+                    .with_plan_reuse_scope(codes_scope.clone());
                 if let Some((uncompressed, compressed)) = codes_probe {
                     ctx2.backpressure().record_ratio(uncompressed, compressed);
                 }
@@ -265,7 +274,10 @@ impl LayoutStrategy for DictStrategy {
 
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                let ctx2 = ctx
+                    .clone()
+                    .with_child_scope()
+                    .with_plan_reuse_scope(values_scope.clone());
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let dtype2 = dtype2.clone();
                 let session2 = session.clone();

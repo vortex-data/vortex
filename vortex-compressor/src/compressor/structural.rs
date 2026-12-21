@@ -32,6 +32,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::ROOT_SCHEME_ID;
+use super::VALIDITY_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
 
@@ -66,9 +67,14 @@ impl CascadingCompressor {
     pub(super) fn compress_bitmap(
         &self,
         bitmap: &ArrayRef,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let compressed = self.compress(bitmap, exec_ctx)?;
+        let compressed = self.compress_with_ctx(
+            bitmap,
+            compress_ctx.structural_child(VALIDITY_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
         let must_replace = !self.allow_constant && bitmap.is::<Constant>();
         Ok((must_replace || compressed.nbytes() < bitmap.nbytes()).then_some(compressed))
     }
@@ -183,14 +189,15 @@ impl CascadingCompressor {
     ) -> VortexResult<ArrayRef> {
         let list_array = list_array.reset_offsets(true, exec_ctx)?;
 
-        let compressed_elems =
-            self.compress_with_ctx(list_array.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let compressed_elems = self.compress_with_ctx(
+            list_array.elements(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
+        let offset_ctx = compress_ctx.list_metadata(root_list_children::OFFSETS);
         let list_offsets_primitive = list_array
             .offsets()
             .clone()
@@ -224,14 +231,15 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let compressed_elems =
-            self.compress_with_ctx(list_view.elements(), compress_ctx.fresh_root(), exec_ctx)?;
+        let compressed_elems = self.compress_with_ctx(
+            list_view.elements(),
+            compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
+            exec_ctx,
+        )?;
 
         // Start from a fresh root context (preserving sampling mode) so root exclusion rules
         // apply at index 0 and nested lists do not exhaust an ancestor's cascade budget.
-        let offset_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::OFFSETS);
+        let offset_ctx = compress_ctx.list_metadata(root_list_children::OFFSETS);
         let list_view_offsets_primitive = list_view
             .offsets()
             .clone()
@@ -243,9 +251,7 @@ impl CascadingCompressor {
             exec_ctx,
         )?;
 
-        let sizes_ctx = compress_ctx
-            .fresh_root()
-            .descend_with_scheme(ROOT_SCHEME_ID, root_list_children::SIZES);
+        let sizes_ctx = compress_ctx.list_metadata(root_list_children::SIZES);
         let list_view_sizes_primitive = list_view
             .sizes()
             .clone()
@@ -293,14 +299,22 @@ impl CascadingCompressor {
     pub(super) fn compress_physical_slots(
         &self,
         array: &ArrayRef,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let slots = array
             .slots()
             .iter()
-            .map(|slot| {
+            .enumerate()
+            .map(|(idx, slot)| {
                 slot.as_ref()
-                    .map(|child| self.compress(child, exec_ctx))
+                    .map(|child| {
+                        self.compress_with_ctx(
+                            child,
+                            compress_ctx.structural_child(ROOT_SCHEME_ID, idx),
+                            exec_ctx,
+                        )
+                    })
                     .transpose()
             })
             .collect::<VortexResult<ArraySlots>>()?;

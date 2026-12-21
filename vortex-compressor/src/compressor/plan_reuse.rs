@@ -3,8 +3,20 @@
 
 //! Configuration options for adaptive cross-chunk plan reuse.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+
+use super::Compressor;
+use crate::scheme::Scheme;
+use crate::scheme::SchemeId;
+use crate::scheme::fork_scheme;
 
 /// Options controlling cross-chunk plan reuse in [`CascadingCompressor`](crate::CascadingCompressor).
 ///
@@ -73,14 +85,12 @@ impl PlanReuseOptions {
 }
 
 /// Returns `true` if `ratio` lies within `[baseline * (1 - max_deviation), baseline / (1 - max_deviation)]`.
-#[allow(dead_code)]
 pub(crate) fn ratio_within(ratio: f64, baseline: f64, max_deviation: f64) -> bool {
     let keep = 1.0 - max_deviation;
     ratio >= baseline * keep && ratio * keep <= baseline
 }
 
 /// Returns the compression ratio, which is infinite for an empty output.
-#[allow(dead_code)]
 pub(crate) fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
     if after_nbytes == 0 {
         f64::INFINITY
@@ -88,3 +98,133 @@ pub(crate) fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
         before_nbytes as f64 / after_nbytes as f64
     }
 }
+
+/// Last winning scheme and baseline ratio recorded at a single cascade node.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedPlan {
+    /// Logical dtype this plan was selected for.
+    pub(crate) dtype: DType,
+    /// Scheme that last won at this node.
+    pub(crate) winner: SchemeId,
+    /// Baseline compression ratio (`before_nbytes / after_nbytes`).
+    pub(crate) baseline_ratio: f64,
+    /// Consecutive replays accepted since the last baseline update.
+    pub(crate) replays: usize,
+}
+
+/// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
+///
+/// Each node owns freshly forked scheme instances so sibling columns, struct fields, and cascade
+/// children keep independent state (such as trained FSST symbol tables), along with a cached
+/// winning plan and lazily-created child nodes. All locks are held only for brief metadata reads
+/// and swaps — never across encoding or estimation.
+#[derive(Debug)]
+pub(crate) struct NodeState {
+    /// Template schemes used to fork child nodes lazily.
+    templates: Arc<[Arc<dyn Scheme>]>,
+    /// Independent scheme instances for this cascade node.
+    schemes: Vec<Arc<dyn Scheme>>,
+    /// Number of chunks observed at this node.
+    chunks_seen: AtomicU64,
+    /// Cached winning scheme and ratio baseline, if any.
+    plan: RwLock<Option<CachedPlan>>,
+    /// Child node states keyed by `(owner_scheme_id, child_index)`.
+    children: RwLock<FxHashMap<(SchemeId, usize), Arc<NodeState>>>,
+    /// Forked custom child compressors keyed by `(owner_scheme_id, child_index)`.
+    child_compressors: RwLock<FxHashMap<(SchemeId, usize), Arc<dyn Compressor>>>,
+}
+
+impl NodeState {
+    /// Creates a fresh node by forking every stateful scheme in `template_schemes`.
+    pub(crate) fn new(template_schemes: &[Arc<dyn Scheme>]) -> Arc<Self> {
+        let templates: Arc<[Arc<dyn Scheme>]> = template_schemes.iter().cloned().collect();
+        Self::from_templates(templates)
+    }
+
+    /// Creates a fresh node sharing `templates`.
+    fn from_templates(templates: Arc<[Arc<dyn Scheme>]>) -> Arc<Self> {
+        let schemes = templates.iter().map(fork_scheme).collect();
+        Arc::new(Self {
+            templates,
+            schemes,
+            chunks_seen: AtomicU64::new(0),
+            plan: RwLock::new(None),
+            children: RwLock::new(FxHashMap::default()),
+            child_compressors: RwLock::new(FxHashMap::default()),
+        })
+    }
+
+    /// Returns this node's independent scheme instances.
+    pub(crate) fn schemes(&self) -> &[Arc<dyn Scheme>] {
+        &self.schemes
+    }
+
+    /// Assigns the next zero-based chunk index at this node.
+    pub(crate) fn next_chunk_index(&self) -> u64 {
+        self.chunks_seen.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Snapshots the currently cached winning plan, if any.
+    pub(crate) fn plan(&self) -> Option<CachedPlan> {
+        self.plan.read().clone()
+    }
+
+    /// Records an accepted replay of `winner`, incrementing its consecutive replay count if
+    /// `winner` is still the active plan for `dtype`.
+    pub(crate) fn record_replay(&self, dtype: &DType, winner: SchemeId) {
+        let mut guard = self.plan.write();
+        if let Some(plan) = guard.as_mut()
+            && plan.winner == winner
+            && plan.dtype == *dtype
+        {
+            plan.replays = plan.replays.saturating_add(1);
+        }
+    }
+
+    /// Publishes a newly selected (or re-baselined) winning plan at this node.
+    pub(crate) fn record_winner(&self, dtype: DType, winner: SchemeId, baseline_ratio: f64) {
+        *self.plan.write() = Some(CachedPlan {
+            dtype,
+            winner,
+            baseline_ratio,
+            replays: 0,
+        });
+    }
+
+    /// Returns the child [`NodeState`] for `(owner, index)`, creating and forking it lazily.
+    pub(crate) fn child(&self, owner: SchemeId, index: usize) -> Arc<NodeState> {
+        let key = (owner, index);
+        if let Some(existing) = self.children.read().get(&key) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.children.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| NodeState::from_templates(Arc::clone(&self.templates))),
+        )
+    }
+
+    /// Returns the forked custom child [`Compressor`] for `(owner, index)`, creating it lazily.
+    pub(crate) fn child_compressor(
+        &self,
+        owner: SchemeId,
+        index: usize,
+        template: &Arc<dyn Compressor>,
+    ) -> Arc<dyn Compressor> {
+        let key = (owner, index);
+        if let Some(existing) = self.child_compressors.read().get(&key) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.child_compressors.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| template.fork().unwrap_or_else(|| Arc::clone(template))),
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "plan_reuse_tests.rs"]
+mod tests;

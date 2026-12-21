@@ -4,9 +4,11 @@
 //! Compression context for recursive compression.
 
 use std::fmt;
+use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 
+use crate::compressor::NodeState;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
@@ -37,6 +39,9 @@ pub struct CompressorContext {
     /// Zero-based chunk index observed at the current node.
     chunk_index: u64,
 
+    /// Per-node state handle for stateful compression, absent during trials or stateless mode.
+    node: Option<Arc<NodeState>>,
+
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
 
@@ -64,6 +69,7 @@ impl CompressorContext {
             is_estimating: false,
             is_replay: false,
             chunk_index: 0,
+            node: None,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -151,15 +157,24 @@ impl CompressorContext {
         self
     }
 
+    /// Attaches a per-node state handle for stateful compression.
+    pub(crate) fn with_node(mut self, node: Arc<NodeState>) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// Borrows the per-node state handle at this cascade position, if any.
+    pub(crate) fn node(&self) -> Option<&Arc<NodeState>> {
+        self.node.as_ref()
+    }
+
     /// Returns a context marked as replaying or running fresh selection.
-    #[allow(dead_code)]
     pub(crate) fn with_replay(mut self, is_replay: bool) -> Self {
         self.is_replay = is_replay;
         self
     }
 
     /// Sets the chunk index for this cascade node.
-    #[allow(dead_code)]
     pub(crate) fn with_chunk_index(mut self, chunk_index: u64) -> Self {
         self.chunk_index = chunk_index;
         self
@@ -176,6 +191,7 @@ impl CompressorContext {
         self.is_trial = true;
         self.is_estimating = true;
         self.is_replay = false;
+        self.node = None;
         self
     }
 
@@ -185,15 +201,26 @@ impl CompressorContext {
         self
     }
 
-    /// Returns a fresh root context, preserving sampling, trial mode, and chunk index from `self`.
-    pub(crate) fn fresh_root(&self) -> Self {
+    /// Returns a fresh root context for a structural child (such as a struct field or list
+    /// element), preserving sampling/trial mode and descending into the child's [`NodeState`].
+    pub(crate) fn structural_child(&self, owner: SchemeId, index: usize) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
             is_estimating: self.is_estimating,
             chunk_index: self.chunk_index,
+            node: self.node.as_ref().map(|node| node.child(owner, index)),
             ..Self::new()
         }
+    }
+
+    /// Structural root context for list/listview metadata (offsets or sizes), preserving root
+    /// exclusions while tracking state under its own child node.
+    pub(crate) fn list_metadata(&self, index: usize) -> Self {
+        let mut child = self.structural_child(ROOT_SCHEME_ID, index);
+        child.cascade_history.push((ROOT_SCHEME_ID, index));
+        child.allowed_cascading -= 1;
+        child
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is
@@ -207,6 +234,7 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.is_replay = false;
+        self.node = self.node.as_ref().map(|node| node.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self
     }

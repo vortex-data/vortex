@@ -238,7 +238,7 @@ impl LayoutStrategy for StructStrategy {
                 let child_eof = eof.split_off();
                 let session = session.clone();
                 let is_validity = index == 0 && is_nullable;
-                let ctx = ctx.clone();
+                let ctx = ctx.with_plan_reuse_branch(index as u64);
                 let segment_sink = Arc::clone(&segment_sink);
                 handle.spawn_nested(move |_| {
                     // Validity is written through the validity strategy; every other field

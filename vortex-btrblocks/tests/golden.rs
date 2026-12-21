@@ -121,12 +121,12 @@ fn golden_snapshots(
     for (name, array) in entries {
         let (rendered, compressed) = {
             let mut exec_ctx = SESSION.create_execution_ctx();
-            let compressed = compressor.compress(&array, &mut exec_ctx)?;
+            let compressed = compressor.fork_fresh().compress(&array, &mut exec_ctx)?;
             (render(&array, &compressed), compressed)
         };
         let (rendered_again, compressed_again) = {
             let mut exec_ctx = SESSION.create_execution_ctx();
-            let compressed = compressor.compress(&array, &mut exec_ctx)?;
+            let compressed = compressor.fork_fresh().compress(&array, &mut exec_ctx)?;
             (render(&array, &compressed), compressed)
         };
         assert_eq!(

@@ -15,6 +15,7 @@ use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
+use super::VALIDITY_SCHEME_ID;
 use crate::CascadingCompressor;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
@@ -108,7 +109,10 @@ impl CascadingCompressor {
                     let compressor = if compress_ctx.is_estimating() {
                         custom.fork().unwrap_or(custom)
                     } else {
-                        custom
+                        match compress_ctx.node() {
+                            Some(node) => node.child_compressor(scheme, index, &custom),
+                            None => custom.fork().unwrap_or(custom),
+                        }
                     };
                     compressor.compress(&child.array, exec_ctx)
                 } else {
@@ -120,12 +124,15 @@ impl CascadingCompressor {
                     let compressor = if compress_ctx.is_estimating() {
                         custom.fork().unwrap_or(custom)
                     } else {
-                        custom
+                        match compress_ctx.node() {
+                            Some(node) => node.child_compressor(VALIDITY_SCHEME_ID, 0, &custom),
+                            None => custom.fork().unwrap_or(custom),
+                        }
                     };
                     compressor.compress(&child.array, exec_ctx)
                 } else {
                     Ok(self
-                        .compress_bitmap(&child.array, exec_ctx)?
+                        .compress_bitmap(&child.array, compress_ctx, exec_ctx)?
                         .unwrap_or(child.array))
                 }
             }

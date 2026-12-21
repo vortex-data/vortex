@@ -461,7 +461,7 @@ impl LayoutStrategy for ZonedStrategy {
         let data_layout = self
             .child
             .write_stream(
-                ctx.clone(),
+                ctx.with_plan_reuse_branch(0),
                 Arc::clone(&segment_sink),
                 stream,
                 data_eof,
@@ -479,7 +479,7 @@ impl LayoutStrategy for ZonedStrategy {
             .collect::<VortexResult<Vec<_>>>()?;
 
         let mut written = Vec::new();
-        for (zone_len, zone_table) in zone_tables {
+        for (index, (zone_len, zone_table)) in zone_tables.into_iter().enumerate() {
             let Some((zone_table, aggregate_fns)) = zone_table else {
                 continue;
             };
@@ -490,7 +490,7 @@ impl LayoutStrategy for ZonedStrategy {
             let zones_layout = self
                 .stats
                 .write_stream(
-                    ctx.clone(),
+                    ctx.with_plan_reuse_branch((index + 1) as u64),
                     Arc::clone(&segment_sink),
                     stats_stream,
                     eof.split_off(),
