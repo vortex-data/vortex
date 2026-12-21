@@ -30,6 +30,8 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::approx_distinct::ApproxDistinct;
+use vortex_aggregates::approx_distinct::ApproxDistinctOptions;
 use vortex_aggregates::first::First;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
@@ -3076,6 +3078,78 @@ async fn nested_variant_file_stats_keep_first_last_and_sibling_min() -> VortexRe
     assert_eq!(
         stat_value(ids, Stat::Min),
         Precision::exact(ScalarValue::from(3i32))
+    );
+    Ok(())
+}
+
+/// `ApproxDistinct` is only written when the unstable edition is enabled. Its sketches merge
+/// across chunks, so values repeated in several chunks count once and nulls do not count.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+async fn approx_distinct_needs_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let approx_distinct = ApproxDistinct.bind(ApproxDistinctOptions::default());
+    let dtype = DType::struct_(
+        [("numbers", DType::Primitive(I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let chunks = [
+        vec![Some(1), Some(2), None, Some(3)],
+        vec![Some(3), Some(4), None],
+        vec![Some(4), Some(5), Some(1)],
+    ]
+    .into_iter()
+    .map(|chunk| {
+        let numbers = PrimitiveArray::from_option_iter(chunk).into_array();
+        Ok(StructArray::from_fields(&[("numbers", numbers)])?.into_array())
+    })
+    .collect::<VortexResult<Vec<_>>>()?;
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(vec![approx_distinct.clone()])
+        .write(&mut buf, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error
+                .to_string()
+                .contains("vortex.approx_distinct.hll not permitted"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let source = session.open_options().open_buffer(buf)?.data_source()?;
+    let partial = source
+        .field_statistic(&field_path!(numbers), &approx_distinct)
+        .await?
+        .as_exact()
+        .expect("stored partial");
+    let mut accumulator =
+        approx_distinct.accumulator(&DType::Primitive(I32, Nullability::Nullable))?;
+    accumulator.combine_partials(&partial)?;
+    assert_eq!(
+        accumulator.final_scalar()?,
+        Scalar::primitive(5_u64, Nullability::NonNullable)
     );
     Ok(())
 }
