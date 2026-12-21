@@ -304,24 +304,19 @@ jobs:
             ${{ matrix.row_group_rows && format('--opt row-group-rows={0}', matrix.row_group_rows) || '' }} \
             ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
 
-      # setup-benchmark.sh pins every running process to the housekeeping CPUs, so it waits for
-      # the upload rather than throttling it.
-      - parallel:
-          - name: Upload data
-            if: matrix.remote_key != null && (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false)
-            shell: bash
-            env:
-              AWS_REGION: "us-east-1"
-              REMOTE_STORAGE: "s3://vortex-ci-benchmark-datasets/${{ github.ref_name }}/${{ github.run_id }}/${{ inputs.matrix_preset }}/${{ matrix.remote_key }}/"
-            run: |
-              aws s3 rm --recursive "$REMOTE_STORAGE"
-              aws s3 cp --recursive "${{ matrix.local_dir }}" "$REMOTE_STORAGE"
+      - name: Upload data
+        if: matrix.remote_key != null && (inputs.mode != 'pr' || github.event.pull_request.head.repo.fork == false)
+        shell: bash
+        env:
+          AWS_REGION: "us-east-1"
+          REMOTE_STORAGE: "s3://vortex-ci-benchmark-datasets/${{ github.ref_name }}/${{ github.run_id }}/${{ inputs.matrix_preset }}/${{ matrix.remote_key }}/"
+        run: |
+          aws s3 rm --recursive "$REMOTE_STORAGE"
+          aws s3 cp --recursive "${{ matrix.local_dir }}" "$REMOTE_STORAGE"
 
       - name: Setup benchmark environment
         run: sudo bash scripts/setup-benchmark.sh
 
-      # The run steps pass the same row groups as "Generate data". A fork PR runs an S3 entry
-      # here, on local data, and a benchmark that expects other row groups removes that data.
       - name: Run ${{ matrix.name }} benchmark
         if: matrix.remote_key == null || github.event.pull_request.head.repo.fork == true
         shell: bash

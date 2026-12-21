@@ -37,7 +37,6 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
-#[cfg(target_os = "linux")]
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
 use vortex::scan::analysis::referenced_field_paths;
