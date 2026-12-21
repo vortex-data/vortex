@@ -43,10 +43,10 @@ use vortex_mask::Mask;
 use vortex_utils::aliases::hash_set::HashSet;
 
 /// Number of stratified slices inspected by the head check.
-const HEAD_SLICES: usize = 16;
+const HEAD_SLICES: usize = 32;
 
 /// Number of adjacent rows inspected in each head slice.
-const HEAD_SLICE_LEN: usize = 16;
+const HEAD_SLICE_LEN: usize = 8;
 
 /// Total rows inspected by the head check.
 const HEAD_ROWS: usize = HEAD_SLICES * HEAD_SLICE_LEN;
