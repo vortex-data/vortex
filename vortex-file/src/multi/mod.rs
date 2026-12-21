@@ -425,17 +425,26 @@ mod tests {
             .await?;
         let bytes = output.freeze();
         for supplied in [override_first, !override_first, false] {
-            let file = open_cached(&session, Some("file"), Arc::new(bytes.clone()), None, &|opts| {
-                let opts = opts.include_metadata();
-                if supplied {
-                    opts.with_field_ids(ids.clone())
-                } else {
-                    opts
-                }
-            })
+            let file = open_cached(
+                &session,
+                Some("file"),
+                Arc::new(bytes.clone()),
+                None,
+                &|opts| {
+                    let opts = opts.include_metadata();
+                    if supplied {
+                        opts.with_field_ids(ids.clone())
+                    } else {
+                        opts
+                    }
+                },
+            )
             .await?;
             assert_eq!(file.field_ids()?, supplied.then_some(&ids));
-            assert_eq!(file.metadata_segment("key"), Some(&ByteBuffer::copy_from(b"value")));
+            assert_eq!(
+                file.metadata_segment("key"),
+                Some(&ByteBuffer::copy_from(b"value"))
+            );
         }
         Ok(())
     }

@@ -723,7 +723,8 @@ public final class JNIWriterTest {
         Schema schema = new Schema(List.of(parent));
         BufferAllocator allocator = ArrowAllocation.rootAllocator();
         Session session = Session.create();
-        try (VortexWriter writer = VortexWriter.builder(session, path, schema, allocator).build();
+        try (VortexWriter writer =
+                        VortexWriter.builder(session, path, schema, allocator).build();
                 VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
             root.allocateNew();
             StructVector point = (StructVector) root.getVector("point");
@@ -761,7 +762,9 @@ public final class JNIWriterTest {
         System.arraycopy(reserved, 0, bytes, offset, reserved.length);
         Files.write(file, bytes);
         try (DataSource source = DataSource.open(session, path)) {
-            assertEquals(personSchema().getFields().size(), source.arrowSchema(allocator).getFields().size());
+            assertEquals(
+                    personSchema().getFields().size(),
+                    source.arrowSchema(allocator).getFields().size());
             assertThrows(RuntimeException.class, () -> source.arrowSchema(allocator, true));
         }
     }

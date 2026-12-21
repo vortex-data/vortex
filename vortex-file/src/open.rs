@@ -849,8 +849,8 @@ mod tests {
     #[tokio::test]
     async fn cached_field_ids_skip_only_the_reserved_segment() -> VortexResult<()> {
         let session = test_session();
-        let array =
-            StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?.into_array();
+        let array = StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?
+            .into_array();
         let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(7))])?;
         let mut output = ByteBufferMut::empty();
         session
