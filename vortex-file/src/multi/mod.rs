@@ -3,26 +3,26 @@
 
 //! Builder for constructing a [`MultiLayoutDataSource`] from multiple Vortex files.
 
-mod session;
+mod cache;
 #[cfg(feature = "object_store")]
 mod uri;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+pub use cache::CachedFile;
+pub use cache::FooterCache;
+pub use cache::InMemoryFooterCache;
+pub use cache::open_cached;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream;
-use session::CachedFile;
-pub use session::MultiFileSession;
-use session::MultiFileSessionExt;
 use tracing::debug;
 #[cfg(feature = "object_store")]
 pub use uri::parse_uri_or_path;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_io::VortexReadAt;
 use vortex_io::filesystem::FileListing;
 use vortex_io::filesystem::FileSystemRef;
 use vortex_layout::LayoutReaderRef;
@@ -70,6 +70,7 @@ pub struct MultiFileDataSource {
     /// List of (glob, optional filesystem) pairs to resolve.
     /// When the filesystem is None, a local filesystem will be created in build().
     glob_sources: Vec<(String, Option<FileSystemRef>)>,
+    footer_cache: Option<Arc<dyn FooterCache>>,
     open_options_fn: Arc<dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync>,
 }
 
@@ -84,6 +85,7 @@ impl MultiFileDataSource {
         Self {
             session,
             glob_sources: Vec::new(),
+            footer_cache: None,
             open_options_fn: Arc::new(|opts| opts),
         }
     }
@@ -120,6 +122,12 @@ impl MultiFileDataSource {
         f: impl Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync + 'static,
     ) -> Self {
         self.open_options_fn = Arc::new(f);
+        self
+    }
+
+    /// Configure a host-owned [`FooterCache`] to reuse footers across opens.
+    pub fn with_footer_cache(mut self, footer_cache: Arc<dyn FooterCache>) -> Self {
+        self.footer_cache = Some(footer_cache);
         self
     }
 
@@ -178,7 +186,14 @@ impl MultiFileDataSource {
         // Open first file eagerly for dtype.
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
-        let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
+        let first_file = open_file(
+            first_fs,
+            first_file_listing,
+            &self.session,
+            self.footer_cache.as_deref(),
+            open_fn,
+        )
+        .await?;
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes: Vec<Option<u64>> = all_files.iter().map(|(file, _)| file.size).collect();
@@ -190,6 +205,7 @@ impl MultiFileDataSource {
                     fs: Arc::clone(fs),
                     file: file.clone(),
                     session: self.session.clone(),
+                    footer_cache: self.footer_cache.as_ref().map(Arc::clone),
                     open_options_fn: Arc::clone(&self.open_options_fn),
                 }) as Arc<dyn LayoutReaderFactory>
             })
@@ -230,80 +246,34 @@ fn create_local_filesystem(_session: &VortexSession) -> VortexResult<FileSystemR
     );
 }
 
-/// Open a single Vortex file, checking the session's footer cache.
+/// Open a single Vortex file, optionally checking a host-provided footer cache.
 async fn open_file(
     fs: &FileSystemRef,
     file: &FileListing,
     session: &VortexSession,
+    footer_cache: Option<&dyn FooterCache>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
     tracing::trace!(path = %file.path, "opening vortex file");
 
     let source = fs.open_read(&file.path).await?;
-    let key = source.uri().is_none().then_some(file.path.as_str());
-    open_cached(session, key, source, file.size, open_options_fn).await
-}
-
-/// Open a Vortex file and cache its footer on the session.
-/// Subsequent calls to this function will reuse the footer from cache. When the options include
-/// user-defined metadata, the metadata is cached too, and later opens that include it do not
-/// read it again.
-///
-/// "key" is the optional cache key provided by user. If it's not found,
-/// source.uri() is probed. If there's no uri(), open_cached errors.
-pub async fn open_cached(
-    session: &VortexSession,
-    mut key: Option<&str>,
-    source: Arc<dyn VortexReadAt>,
-    file_size: Option<u64>,
-    open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
-) -> VortexResult<VortexFile> {
-    let uri = source.uri().cloned();
-    if key.is_none() {
-        key = uri.as_deref();
-    }
-    let Some(key) = key else {
-        vortex_bail!("Missing cache key");
-    };
-
-    let mut options = open_options_fn(session.open_options());
-    if let Some(size) = file_size {
-        options = options.with_file_size(size);
-    }
-
-    let wants_metadata = options.includes_metadata();
-    let cached = session.multi_file().get_file(key);
-    let Some(cached) = cached else {
-        let file = options.open(source).await?;
-        session.multi_file().put_file(
-            key,
-            CachedFile {
-                footer: file.footer().clone(),
-                metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
-            },
-        );
-        return Ok(file);
-    };
-
-    options = options.with_footer(cached.footer.clone());
-    if !wants_metadata {
+    let Some(footer_cache) = footer_cache else {
+        let mut options = open_options_fn(session.open_options());
+        if let Some(size) = file.size {
+            options = options.with_file_size(size);
+        }
         return options.open(source).await;
-    }
-
-    if let Some(metadata) = cached.metadata {
-        let file = options.with_include_metadata(false).open(source).await?;
-        return Ok(file.with_metadata(metadata));
-    }
-
-    let file = options.open(source).await?;
-    session.multi_file().put_file(
+    };
+    let key = source.uri().is_none().then_some(file.path.as_str());
+    open_cached(
+        session,
+        footer_cache,
         key,
-        CachedFile {
-            footer: cached.footer,
-            metadata: Some(Arc::clone(file.metadata())),
-        },
-    );
-    Ok(file)
+        source,
+        file.size,
+        open_options_fn,
+    )
+    .await
 }
 
 /// A [`LayoutReaderFactory`] that lazily opens a single Vortex file and returns its layout reader.
@@ -311,6 +281,7 @@ struct VortexFileReaderFactory {
     fs: FileSystemRef,
     file: FileListing,
     session: VortexSession,
+    footer_cache: Option<Arc<dyn FooterCache>>,
     open_options_fn: Arc<dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync>,
 }
 
@@ -321,6 +292,7 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
             &self.fs,
             &self.file,
             &self.session,
+            self.footer_cache.as_deref(),
             self.open_options_fn.as_ref(),
         )
         .await?;
@@ -356,11 +328,14 @@ mod tests {
     fn metadata_session() -> VortexSession {
         let session = VortexSession::empty()
             .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with::<MultiFileSession>();
+            .with::<RuntimeSession>();
         crate::register_default_encodings(&session);
         crate::enable_all_registered_array_encodings(&session);
         session
+    }
+
+    fn footer_cache() -> InMemoryFooterCache {
+        InMemoryFooterCache::new(100 * 1024 * 1024)
     }
 
     async fn write_metadata_file(
@@ -378,12 +353,18 @@ mod tests {
 
     async fn open_cached_file(
         session: &VortexSession,
+        cache: &dyn FooterCache,
         bytes: ByteBuffer,
         include_metadata: bool,
     ) -> VortexResult<VortexFile> {
-        open_cached(session, Some("file"), Arc::new(bytes), None, &|opts| {
-            opts.with_include_metadata(include_metadata)
-        })
+        open_cached(
+            session,
+            cache,
+            Some("file"),
+            Arc::new(bytes),
+            None,
+            &|opts| opts.with_include_metadata(include_metadata),
+        )
         .await
     }
 
@@ -393,16 +374,17 @@ mod tests {
         #[values(false, true)] metadata_first: bool,
     ) -> VortexResult<()> {
         let session = metadata_session();
+        let cache = footer_cache();
         let expected = ByteBuffer::copy_from(b"cached metadata");
         let bytes = write_metadata_file(&session, expected.clone()).await?;
 
         for include in [metadata_first, !metadata_first] {
-            let file = open_cached_file(&session, bytes.clone(), include).await?;
+            let file = open_cached_file(&session, &cache, bytes.clone(), include).await?;
             assert_eq!(file.metadata_segment("key"), include.then_some(&expected));
         }
 
         // An empty source makes any attempt to reread the footer or metadata fail.
-        let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;
+        let cached = open_cached_file(&session, &cache, ByteBuffer::empty(), true).await?;
         assert_eq!(cached.metadata_segment("key"), Some(&expected));
         Ok(())
     }
@@ -410,19 +392,20 @@ mod tests {
     #[tokio::test]
     async fn footer_only_insert_keeps_cached_metadata() -> VortexResult<()> {
         let session = metadata_session();
+        let cache = footer_cache();
         let expected = ByteBuffer::copy_from(b"cached metadata");
         let bytes = write_metadata_file(&session, expected.clone()).await?;
-        let file = open_cached_file(&session, bytes, true).await?;
+        let file = open_cached_file(&session, &cache, bytes, true).await?;
 
         // A concurrent footer-only open can finish after the metadata open.
-        session.multi_file().put_file(
+        cache.put(
             "file",
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: None,
             },
         );
-        let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;
+        let cached = open_cached_file(&session, &cache, ByteBuffer::empty(), true).await?;
         assert_eq!(cached.metadata_segment("key"), Some(&expected));
         Ok(())
     }
@@ -430,11 +413,12 @@ mod tests {
     #[tokio::test]
     async fn large_metadata_only_caches_the_footer() -> VortexResult<()> {
         let session = metadata_session();
+        let cache = footer_cache();
         let expected = ByteBuffer::zeroed(2 * 1024 * 1024);
         let bytes = write_metadata_file(&session, expected.clone()).await?;
-        let file = open_cached_file(&session, bytes, true).await?;
+        let file = open_cached_file(&session, &cache, bytes, true).await?;
         assert_eq!(file.metadata_segment("key"), Some(&expected));
-        let cached = session.multi_file().get_file("file");
+        let cached = cache.get("file");
         assert!(cached.is_some_and(|file| file.metadata.is_none()));
         Ok(())
     }
@@ -485,12 +469,8 @@ mod tests {
     // cache must not let one file's metadata leak into another (URI isolation).
     #[tokio::test]
     async fn test_multi_file_metadata_isolated_per_uri() -> VortexResult<()> {
-        let session = VortexSession::empty()
-            .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with::<MultiFileSession>();
-        crate::register_default_encodings(&session);
-        crate::enable_all_registered_array_encodings(&session);
+        let session = metadata_session();
+        let cache = footer_cache();
 
         let mut out_a = ByteBufferMut::empty();
         session
@@ -519,8 +499,8 @@ mod tests {
             path: "b.vortex".to_string(),
             size: None,
         };
-        let fa = open_file(&fs, &a_listing, &session, &include).await?;
-        let fb = open_file(&fs, &b_listing, &session, &include).await?;
+        let fa = open_file(&fs, &a_listing, &session, Some(&cache), &include).await?;
+        let fb = open_file(&fs, &b_listing, &session, Some(&cache), &include).await?;
 
         assert_eq!(
             fa.metadata_segment("k").map(ByteBuffer::as_slice),
@@ -543,12 +523,7 @@ mod tests {
         #[case] expected_rows: u64,
         #[values(false, true)] empty_projection: bool,
     ) -> VortexResult<()> {
-        let session = VortexSession::empty()
-            .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with::<MultiFileSession>();
-        crate::register_default_encodings(&session);
-        crate::enable_all_registered_array_encodings(&session);
+        let session = metadata_session();
 
         let mut bytes = ByteBufferMut::empty();
         session
