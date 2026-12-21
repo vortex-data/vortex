@@ -812,13 +812,22 @@ mod tests {
         assert!(accepted.accepted.is_some());
         let mut ctx = SESSION.create_execution_ctx();
         for constraints in [
-            DictConstraints { max_len: 2, ..CONSTRAINTS },
-            DictConstraints { max_bytes: 1, ..CONSTRAINTS },
+            DictConstraints {
+                max_len: 2,
+                ..CONSTRAINTS
+            },
+            DictConstraints {
+                max_bytes: 1,
+                ..CONSTRAINTS
+            },
         ] {
             let result = probe_dictionary(&sample, &constraints, &mut ctx)?;
             assert!(result.accepted.is_none());
             assert_eq!(result.uncompressed_bytes, accepted.uncompressed_bytes);
-            assert_eq!(result.estimated_bytes, (5 + super::BYTES_OFFSET_OVERHEAD) * 4096);
+            assert_eq!(
+                result.estimated_bytes,
+                (5 + super::BYTES_OFFSET_OVERHEAD) * 4096
+            );
         }
         Ok(())
     }
