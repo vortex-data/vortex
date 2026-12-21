@@ -272,8 +272,14 @@ impl FieldIds {
         ids: &[i32],
         validity: Option<&[u8]>,
     ) -> VortexResult<Self> {
+        Self::validate_slot_count(dtype, ids.len())?;
+        Self::from_validated_ids(ids, validity)
+    }
+
+    /// The caller validated the ID count against the dtype. The mapping below
+    /// preserves that count, including slots whose validity bit is clear.
+    fn from_validated_ids(ids: &[i32], validity: Option<&[u8]>) -> VortexResult<Self> {
         let slot_count = ids.len();
-        Self::validate_slot_count(dtype, slot_count)?;
         if let Some(bitmap) = validity {
             let expected_len = slot_count.div_ceil(8);
             vortex_ensure_eq!(
@@ -299,9 +305,7 @@ impl FieldIds {
                 is_valid.then_some(FieldId::new(raw))
             })
             .collect();
-        let field_ids = Self::from_slots_unchecked(slots)?;
-        field_ids.validate_for_dtype(dtype)?;
-        Ok(field_ids)
+        Self::from_slots_unchecked(slots)
     }
 
     /// Builds a [`FieldIds`] from `(path, id)` pairs resolved against `dtype`.
@@ -461,7 +465,7 @@ impl FieldIds {
                 Self::validate_slot_count(dtype, ids.as_ref().map_or(0, |v| v.len()))?;
                 let ids: Vec<i32> = ids.map(|v| v.iter().collect()).unwrap_or_default();
                 let validity = dense.validity().map(|v| v.bytes());
-                Self::from_raw_parts(dtype, &ids, validity)
+                Self::from_validated_ids(&ids, validity)
             }
             fb::FieldIdsEncoding::NONE => {
                 vortex_bail!("FieldIds table has no encoding")
