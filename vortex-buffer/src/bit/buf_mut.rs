@@ -682,11 +682,18 @@ impl BitBufferMut {
     /// Append a new boolean into the bit buffer, incrementing the length.
     #[inline]
     pub fn append(&mut self, value: bool) {
-        if value {
-            self.append_true()
+        let bit = self.offset + self.len;
+        let index = bit / 8;
+        let shift = bit % 8;
+        let encoded = u8::from(value) << shift;
+        if index == self.buffer.len() {
+            self.buffer.push(encoded);
         } else {
-            self.append_false()
+            // Clear only the destination bit, even if a mutable byte view dirtied it.
+            let byte = &mut self.buffer.as_mut_slice()[index];
+            *byte = (*byte & !(1 << shift)) | encoded;
         }
+        self.len += 1;
     }
 
     /// Append a new true value to the buffer.
