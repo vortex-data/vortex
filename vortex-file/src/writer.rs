@@ -513,6 +513,14 @@ impl VortexWriteOptions {
         pin_mut!(recv_stream);
         while let Some(segment_buffer) = recv_stream.next().await {
             let segment = segment_buffer.resolve().await?;
+            // Validate the sealed length before emitting any padding or segment bytes.
+            let length = segment
+                .buffers
+                .iter()
+                .try_fold(0u32, |total, buffer| {
+                    total.checked_add(u32::try_from(buffer.len()).ok()?)
+                })
+                .ok_or_else(|| vortex_err!("segment buffer length exceeds maximum u32"))?;
 
             // Add any padding required to align the segment.
             let position = write.position();
@@ -529,8 +537,6 @@ impl VortexWriteOptions {
                     write.write_all(buffer).await?;
                 }
             }
-            let length = u32::try_from(write.position() - offset)
-                .map_err(|_| vortex_err!("segment buffer length exceeds maximum u32"))?;
             segment_specs.push(SegmentSpec {
                 offset,
                 length,
