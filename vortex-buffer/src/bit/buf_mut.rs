@@ -685,13 +685,14 @@ impl BitBufferMut {
         let bit = self.offset + self.len;
         let index = bit / 8;
         let shift = bit % 8;
-        let encoded = u8::from(value) << shift;
-        if index == self.buffer.len() {
-            self.buffer.push(encoded);
+        if let Some(byte) = self.buffer.as_mut_slice().get_mut(index) {
+            // Keep the logical prefix and replace all spare bits, including any
+            // dirtied through a mutable byte view.
+            let mask = 1u8 << shift;
+            *byte = (*byte & (mask - 1)) | (mask & u8::from(value).wrapping_neg());
         } else {
-            // Clear only the destination bit, even if a mutable byte view dirtied it.
-            let byte = &mut self.buffer.as_mut_slice()[index];
-            *byte = (*byte & !(1 << shift)) | encoded;
+            debug_assert_eq!(shift, 0);
+            self.buffer.push(u8::from(value));
         }
         self.len += 1;
     }
@@ -814,8 +815,8 @@ impl BitBufferMut {
 
     /// Get the underlying bytes as a mutable slice.
     ///
-    /// Callers mutating the slice must keep spare trailing bits beyond `offset + len` zeroed, as
-    /// `append_false` and `append_buffer` rely on that invariant.
+    /// Spare trailing bits beyond `offset + len` are outside the logical buffer.
+    /// Appending overwrites them before they become visible.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.buffer.as_mut_slice()

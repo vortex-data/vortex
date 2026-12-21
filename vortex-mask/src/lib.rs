@@ -578,19 +578,12 @@ impl Mask {
     #[inline]
     pub fn value(&self, idx: usize) -> bool {
         match self {
-            Mask::AllTrue(len) => {
+            Mask::AllTrue(len) | Mask::AllFalse(len) => {
                 assert!(
                     idx < *len,
                     "index {idx} out of bounds for mask of length {len}"
                 );
-                true
-            }
-            Mask::AllFalse(len) => {
-                assert!(
-                    idx < *len,
-                    "index {idx} out of bounds for mask of length {len}"
-                );
-                false
+                matches!(self, Mask::AllTrue(_))
             }
             Mask::Values(values) => values.buffer.value(idx),
         }
