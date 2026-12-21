@@ -10,6 +10,8 @@
     reason = "integer dictionary code dispatch and hash-table indexing truncate/expand across ptypes"
 )]
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Formatter;
@@ -782,20 +784,10 @@ impl ScannerState {
         self.local_k0_counts[idx] += delta;
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_bytes_to_shard(&mut self, bytes: &[u8], mask: u64) {
         if bytes.len() == INLINE_MAX_LEN {
-            // Single 32-byte load directly into 4 u64 registers for both hashing and storage.
-            let p = bytes.as_ptr();
-            // SAFETY: bytes.len() == 32.
-            let (w0, w1, w2, w3) = unsafe {
-                (
-                    p.cast::<u64>().read_unaligned(),
-                    p.add(8).cast::<u64>().read_unaligned(),
-                    p.add(16).cast::<u64>().read_unaligned(),
-                    p.add(24).cast::<u64>().read_unaligned(),
-                )
-            };
+            let [w0, w1, w2, w3] = pack_inline_words(bytes);
             let lane0 = (w0 ^ w2).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let lane1 = (w1 ^ w3).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             let mut h = (lane0 ^ lane1.rotate_left(27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1393,22 +1385,22 @@ fn pack_inline_words(bytes: &[u8]) -> [u64; 4] {
     let mut out = [0u8; INLINE_MAX_LEN];
     out[..bytes.len()].copy_from_slice(bytes);
     [
-        u64::from_ne_bytes([
+        u64::from_le_bytes([
             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
         ]),
-        u64::from_ne_bytes([
+        u64::from_le_bytes([
             out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15],
         ]),
-        u64::from_ne_bytes([
+        u64::from_le_bytes([
             out[16], out[17], out[18], out[19], out[20], out[21], out[22], out[23],
         ]),
-        u64::from_ne_bytes([
+        u64::from_le_bytes([
             out[24], out[25], out[26], out[27], out[28], out[29], out[30], out[31],
         ]),
     ]
 }
 
-#[inline(always)]
+#[inline]
 fn eq_inline_words(a: &[u64; 4], b: &[u64; 4]) -> bool {
     ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
 }
@@ -1500,7 +1492,7 @@ impl ShardDistinctMaskSet {
             let idx = (hash_len as usize) & self.mask;
             // SAFETY: `idx` is masked to `0..self.slots.len()`; prefetch is a non-faulting hint.
             unsafe {
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                x86_64::_mm_prefetch::<{ x86_64::_MM_HINT_T0 }>(
                     self.slots.as_ptr().add(idx).cast::<i8>(),
                 );
             }
@@ -1525,12 +1517,12 @@ impl ShardDistinctMaskSet {
                 self.insert_inline_no_grow(&entries[i]);
             }
         }
-        for &(_, g0_mask, ref bytes) in &chunk.long_entries {
-            *self.overflow_long.entry(bytes.clone()).or_insert(0) |= g0_mask;
+        for (_, g0_mask, bytes) in &chunk.long_entries {
+            *self.overflow_long.entry(bytes.clone()).or_insert(0) |= *g0_mask;
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn insert_inline_no_grow(&mut self, e: &InlineEntry) {
         let mut idx = (e.hash_len as usize) & self.mask;
         loop {
