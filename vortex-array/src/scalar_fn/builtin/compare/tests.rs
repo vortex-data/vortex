@@ -1563,6 +1563,7 @@ fn compare_mode_agrees_with_total_order(
 
 #[rstest]
 #[case::default(CompareOptions::from(CompareOperator::Eq))]
+#[case::unspecified(CompareOptions::new(CompareOperator::Lt, CompareMode::UNSPECIFIED))]
 #[case::total_order(CompareOptions::new(CompareOperator::Eq, CompareMode::TOTAL_ORDER))]
 #[case::datafusion(CompareOptions::new(CompareOperator::Lt, DATAFUSION))]
 #[case::pyarrow(CompareOptions::new(CompareOperator::NotEq, PYARROW))]
@@ -1572,7 +1573,21 @@ fn compare_options_round_trip(#[case] options: CompareOptions) -> VortexResult<(
         .serialize(&options)?
         .vortex_expect("compare options serialize");
 
-    assert_eq!(Compare.deserialize(&bytes, &SESSION)?, options);
+    let decoded = Compare.deserialize(&bytes, &SESSION)?;
+    assert_eq!(decoded, options);
+    if decoded.compare_mode() == CompareMode::UNSPECIFIED {
+        let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+        assert_eq!(
+            Compare.return_dtype(&decoded, &[int.clone(), int])?,
+            DType::Bool(Nullability::NonNullable)
+        );
+        assert!(
+            Compare
+                .return_dtype(&decoded, &[float.clone(), float])
+                .is_err()
+        );
+    }
     Ok(())
 }
 

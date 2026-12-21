@@ -250,16 +250,22 @@ impl StatsRewriteRule for LikeStatsRewrite {
         };
 
         let source = expr.child(0);
-        let Some((source_min, source_max)) = min(source, session).zip(max(source, session)) else {
-            return Ok(None);
-        };
+        let bounds = || min(source, session).zip(max(source, session));
         Ok(match LikeVariant::from_str(pattern) {
-            Some(LikeVariant::Exact(text)) => Some(or(
-                gt(source_min, lit(text.as_ref()))?,
-                lt(source_max, lit(text.as_ref()))?,
-            )),
+            Some(LikeVariant::Exact(text)) => {
+                let Some((source_min, source_max)) = bounds() else {
+                    return Ok(None);
+                };
+                Some(or(
+                    gt(source_min, lit(text.as_ref()))?,
+                    lt(source_max, lit(text.as_ref()))?,
+                ))
+            }
             Some(LikeVariant::Prefix(prefix)) => {
                 let Some(successor) = prefix.to_string().increment().ok() else {
+                    return Ok(None);
+                };
+                let Some((source_min, source_max)) = bounds() else {
                     return Ok(None);
                 };
                 Some(or(
