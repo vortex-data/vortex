@@ -226,7 +226,9 @@ fn head_slice_starts(len: usize) -> impl Iterator<Item = usize> {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        start + (state % (slack as u64 + 1)) as usize
+        let offset = usize::try_from(state % (slack as u64 + 1))
+            .vortex_expect("the offset is bounded by the stratum length");
+        start + offset
     })
 }
 
