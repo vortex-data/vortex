@@ -159,8 +159,10 @@ impl OpenFileReader {
     /// if any; without it, the open reads the generation from the source.
     async fn open(path: &str, generation: Option<FileGeneration>) -> VortexResult<Self> {
         let (source, fs_path) = open_source(path).await?;
-        let file =
-            open_cached(&SESSION, Some(&fs_path), source, generation, &|options| options).await?;
+        let file = open_cached(&SESSION, Some(&fs_path), source, generation, &|options| {
+            options
+        })
+        .await?;
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
         Ok(OpenFileReader {

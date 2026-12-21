@@ -366,6 +366,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use futures::FutureExt;
+    use futures::future::BoxFuture;
     #[cfg(feature = "object_store")]
     use object_store::ObjectStoreExt;
     #[cfg(feature = "object_store")]
@@ -374,8 +376,6 @@ mod tests {
     use object_store::memory::InMemory;
     #[cfg(feature = "object_store")]
     use object_store::path::Path as ObjectPath;
-    use futures::FutureExt;
-    use futures::future::BoxFuture;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::buffer::BufferHandle;
@@ -755,7 +755,9 @@ mod tests {
                 size_calls: Arc::clone(&size_calls),
                 generation_calls: Arc::clone(&generation_calls),
             };
-            open_cached(&session, Some("counted"), Arc::new(source), None, &|opts| opts)
+            open_cached(&session, Some("counted"), Arc::new(source), None, &|opts| {
+                opts
+            })
         };
 
         // A miss and then a hit each send one generation request and no size request.
