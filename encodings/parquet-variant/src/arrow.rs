@@ -449,7 +449,7 @@ fn nested_storage(
         // Typed fields can have residual children of their own. Expose them
         // before changing dictionaries so the same check reaches every leaf.
         let mut independent = false;
-        visit_different_dictionaries(storage, owner, ctx, |_, _, _, _| {
+        visit_different_dictionaries(storage, owner, ctx, |_, _, _, _, _| {
             independent = true;
             Ok(())
         })?;
@@ -469,11 +469,16 @@ fn nested_storage(
         && let Some(raw) = &value
         && !raw.validity()?.definitely_all_null()
     {
-        let values = raw.clone().execute::<VarBinViewArray>(ctx)?;
-        let views = values.resolved_views();
+        let mut values = None;
         let mut updates = Vec::new();
-        visit_different_dictionaries(storage, owner, ctx, |row, _, child, parent| {
-            let variant = PqVariant::try_new_with_metadata(child.clone(), views.bytes(row))?;
+        visit_different_dictionaries(storage, owner, ctx, |ctx, row, _, child, parent| {
+            // Keep the original encoding if no visible row needs translation.
+            let array = match &mut values {
+                Some(array) => array,
+                slot @ None => slot.insert(raw.clone().execute::<VarBinViewArray>(ctx)?),
+            };
+            let bytes = array.bytes_at(row);
+            let variant = PqVariant::try_new_with_metadata(child.clone(), &bytes)?;
             let mut metadata = ReadOnlyMetadataBuilder::new(parent);
             let mut bytes = ValueBuilder::new();
             ValueBuilder::try_append_variant(
@@ -483,7 +488,8 @@ fn nested_storage(
             updates.push((row, bytes.into_inner()));
             Ok(())
         })?;
-        if !updates.is_empty() {
+        if let Some(values) = values {
+            let views = values.resolved_views();
             let valid = raw.validity()?.execute_mask(raw.len(), ctx)?;
             let mut updates = updates.iter().peekable();
             let remapped = VarBinViewArray::from_iter_nullable_bin((0..raw.len()).map(|row| {

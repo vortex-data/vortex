@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! The suite exceeds twenty cases because dictionary ownership, ancestor
+//! validity, promotion and fallback are independent per row. Writer tests
+//! also check storage and chunk boundaries that in-memory reads cannot cover.
+
 mod unsupported;
 
 use std::sync::Arc;
