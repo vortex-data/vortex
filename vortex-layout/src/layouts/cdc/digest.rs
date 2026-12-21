@@ -170,7 +170,7 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
         Canonical::Struct(array) => {
             let validity = array.struct_validity();
             let mask = validity.execute_mask(len, ctx)?;
-            let mut rows = leaf_digests(len, &validity, ctx, |_, seed| (seed, 0))?;
+            let mut rows = masked_digests(&mask, validity.nullability(), |_, seed| (seed, 0));
             // Keep one field in memory at a time and fold it in declaration order.
             for field in array.iter_unmasked_fields() {
                 let children = child_digests(field, ctx)?;
@@ -220,9 +220,9 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
             let variants = array.variants();
             let validity = PrimitiveArrayExt::validity(&type_ids);
             let mask = validity.execute_mask(len, ctx)?;
-            let mut rows = leaf_digests(len, &validity, ctx, |row, seed| {
+            let mut rows = masked_digests(&mask, validity.nullability(), |row, seed| {
                 (mix64(seed ^ u64::from(tags[row])), 1)
-            })?;
+            });
             // Sparse children are row-aligned. Keep just the selected digest for each row.
             for (index, child) in array.iter_children().enumerate() {
                 let children = child_digests(child, ctx)?;
@@ -277,16 +277,27 @@ fn leaf_digests(
     len: usize,
     validity: &Validity,
     ctx: &mut ExecutionCtx,
-    mut value: impl FnMut(usize, u64) -> (u64, u64),
+    value: impl FnMut(usize, u64) -> (u64, u64),
 ) -> VortexResult<Vec<RowDigest>> {
+    let mask = validity.execute_mask(len, ctx)?;
+    Ok(masked_digests(&mask, validity.nullability(), value))
+}
+
+/// Seed row digests from an already evaluated validity mask.
+fn masked_digests(
+    mask: &Mask,
+    nullability: Nullability,
+    mut value: impl FnMut(usize, u64) -> (u64, u64),
+) -> Vec<RowDigest> {
+    let len = mask.len();
     // A non-nullable dtype serializes no validity marker at all.
-    let marker_width = u64::from(validity.nullability() == Nullability::Nullable);
+    let marker_width = u64::from(nullability == Nullability::Nullable);
     let valid_seed = mix64(1);
     let null_digest = RowDigest {
         hash: mix64(0),
         width: marker_width,
     };
-    Ok(match validity.execute_mask(len, ctx)? {
+    match mask {
         Mask::AllTrue(_) => (0..len)
             .map(|row| {
                 let (hash, width) = value(row, valid_seed);
@@ -313,7 +324,7 @@ fn leaf_digests(
                 }
             })
             .collect(),
-    })
+    }
 }
 
 /// Digest fixed-width values stored back to back in `bytes`.
