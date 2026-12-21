@@ -699,34 +699,13 @@ impl BitBufferMut {
     /// Append a new true value to the buffer.
     #[inline]
     pub fn append_true(&mut self) {
-        let bit_pos = self.offset + self.len;
-        let byte_pos = bit_pos / 8;
-        let bit_in_byte = bit_pos % 8;
-
-        // Ensure buffer has enough bytes
-        if byte_pos >= self.buffer.len() {
-            self.buffer.push(0u8);
-        }
-
-        // Set the bit
-        self.buffer.as_mut_slice()[byte_pos] |= 1 << bit_in_byte;
-        self.len += 1;
+        self.append(true);
     }
 
     /// Append a new false value to the buffer.
     #[inline]
     pub fn append_false(&mut self) {
-        let bit_pos = self.offset + self.len;
-        let byte_pos = bit_pos / 8;
-
-        if byte_pos >= self.buffer.len() {
-            self.buffer.push(0u8);
-        } else {
-            // Safe callers can mutate spare trailing bits via `as_mut_slice()`, so clear the bit.
-            self.buffer.as_mut_slice()[byte_pos] &= !(1 << (bit_pos % 8));
-        }
-
-        self.len += 1;
+        self.append(false);
     }
 
     /// Append several boolean values into the bit buffer. After this operation,
