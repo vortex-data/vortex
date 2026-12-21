@@ -267,12 +267,12 @@ impl CompareMode {
         self == Self::TOTAL_ORDER
     }
 
-    /// Keeps only orders that can affect a comparison of values of `dtype`.
+    /// Normalize float-free literals to match the total-order comparison builders.
     pub fn for_dtype(self, dtype: &DType) -> Self {
         if contains_float(dtype) {
             self
         } else {
-            Self::UNSPECIFIED
+            Self::TOTAL_ORDER
         }
     }
 
