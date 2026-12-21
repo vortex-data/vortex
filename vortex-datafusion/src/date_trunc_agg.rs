@@ -343,8 +343,9 @@ impl ExecutionPlan for VortexDateTruncAggExec {
                         continue;
                     }
                     if let Some(count) = count
-                        && let Some((_, stats)) =
-                            opener.projected_column_stats_in(&file, col_idx, &vxf).await?
+                        && let Some((_, stats)) = opener
+                            .projected_column_stats_in(&file, col_idx, &vxf)
+                            .await?
                         && stats.null_count == DFPrecision::Exact(0)
                         && let (Some(min), Some(max)) =
                             (stats.min_value.get_value(), stats.max_value.get_value())

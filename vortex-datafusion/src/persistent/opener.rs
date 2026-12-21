@@ -560,15 +560,14 @@ impl FileOpener for VortexOpener {
                 && byte_range.is_none()
                 && limit.is_none()
                 && file.extensions.get::<VortexAccessPlan>().is_none()
+                && let Ok(row_count) = usize::try_from(vxf.row_count())
             {
-                if let Ok(row_count) = usize::try_from(vxf.row_count()) {
-                    let batch = RecordBatch::try_new_with_options(
-                        Arc::clone(&output_schema),
-                        vec![],
-                        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-                    )?;
-                    return Ok(stream::once(ready(Ok(batch))).boxed());
-                }
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::clone(&output_schema),
+                    vec![],
+                    &RecordBatchOptions::new().with_row_count(Some(row_count)),
+                )?;
+                return Ok(stream::once(ready(Ok(batch))).boxed());
             }
 
             let stream = if use_v2 {
@@ -615,8 +614,7 @@ impl FileOpener for VortexOpener {
                 Ok(driver.run_prepared(scan, map_batch))
             } else {
                 // Share V1 layout readers across partitions of the same file generation.
-                let layout_reader =
-                    shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
+                let layout_reader = shared_layout_reader(&layout_readers, &file.object_meta, &vxf)?;
 
                 let mut scan_builder = ScanBuilder::new(vxf.session().clone(), layout_reader)
                     .with_projection(scan_projection)
@@ -633,8 +631,7 @@ impl FileOpener for VortexOpener {
                     // When scanning a full indexed file without a row limit, avoid fragmenting
                     // splits on the unprojected indexed column's data chunks so companion columns
                     // coalesce cleanly into single object-store reads.
-                    scan_builder = scan_builder
-                        .with_split_by(SplitBy::RowCount(2_097_152));
+                    scan_builder = scan_builder.with_split_by(SplitBy::RowCount(2_097_152));
                 }
                 // In V1, 0 means use the default concurrency rather than clamping to 1; V2 also accepts zero.
                 if let Some(concurrency) = scan_concurrency.filter(|&concurrency| concurrency > 0) {
@@ -824,9 +821,10 @@ impl VortexOpener {
             return Ok(Arc::clone(&entry.value().1.1));
         }
 
-        let logical_file_schema = read_columns
-            .as_ref()
-            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
         let read_dtype = read_columns
             .as_ref()
             .map(|columns| columns.prune_dtype(vxf.dtype()));
@@ -925,14 +923,16 @@ impl VortexOpener {
         let split_rows = row_range.end - row_range.start;
 
         let read_columns = self.read_columns()?;
-        let logical_file_schema = read_columns
-            .as_ref()
-            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
         let this_file_schema = self.file_physical_schema(file, vxf)?;
 
-        let expr_adapter = self
-            .expr_adapter_factory
-            .create(Arc::clone(logical_file_schema), Arc::clone(&this_file_schema))?;
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(logical_file_schema),
+            Arc::clone(&this_file_schema),
+        )?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
         let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
         let target_arrow_type = adapted.data_type(&this_file_schema)?;
@@ -981,12 +981,14 @@ impl VortexOpener {
         }
         let this_file_schema = self.file_physical_schema(file, vxf)?;
         let read_columns = self.read_columns()?;
-        let logical_file_schema = read_columns
-            .as_ref()
-            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
-        let expr_adapter = self
-            .expr_adapter_factory
-            .create(Arc::clone(logical_file_schema), Arc::clone(&this_file_schema))?;
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(logical_file_schema),
+            Arc::clone(&this_file_schema),
+        )?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
         let (filter, dynamic_filters) = self.split_dynamic_filters();
         if !dynamic_filters.is_empty() {
@@ -4157,8 +4159,7 @@ mod tests {
         let ts = PrimitiveArray::from_iter([100i64, 200, 300, 400]).into_array();
         let opt_val =
             PrimitiveArray::from_option_iter([Some(10i64), None, Some(20), Some(30)]).into_array();
-        let array =
-            VxStruct::from_fields(&[("ts", ts), ("opt_val", opt_val)])?.into_array();
+        let array = VxStruct::from_fields(&[("ts", ts), ("opt_val", opt_val)])?.into_array();
 
         let strategy = WriteStrategyBuilder::from_session(&session)
             .with_row_block_size(2)
