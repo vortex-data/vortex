@@ -372,9 +372,16 @@ impl FieldWriterHook for FieldKeys {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 
-    struct AssignId;
+    use super::*;
+    use crate::encryption::EncryptionAlgorithm;
+    use crate::encryption::EncryptionKey;
+
+    struct AssignId {
+        inner: SegmentCipher,
+        outer: SegmentCipher,
+    }
 
     #[async_trait]
     impl SegmentSink for AssignId {
@@ -393,24 +400,55 @@ mod tests {
             seal: SegmentSeal,
         ) -> VortexResult<SegmentId> {
             let id = SegmentId::from(42u32);
-            assert_eq!(seal(id, buffers)?.as_slice(), &[42]);
+            let bytes = seal(id, buffers)?;
+            assert_eq!(bytes.len(), b"data".len() + self.inner.overhead());
+            assert!(
+                self.outer
+                    .decrypt(SegmentRole::Data(*id), bytes.clone(), Alignment::none())
+                    .is_err()
+            );
+            assert!(
+                self.inner
+                    .decrypt(SegmentRole::Data(*id + 1), bytes.clone(), Alignment::none())
+                    .is_err()
+            );
+            let plain = self
+                .inner
+                .decrypt(SegmentRole::Data(*id), bytes, Alignment::none())?;
+            assert_eq!(plain.as_slice(), b"data");
             Ok(id)
         }
     }
 
     #[tokio::test]
     async fn nested_sink_preserves_innermost_seal_and_assigned_id() -> VortexResult<()> {
+        let cipher = |byte: u8| {
+            KeyConfig::new(EncryptionKey::from([byte; 32]), vec![byte])
+                .file_cipher(EncryptionAlgorithm::AesGcm, None)
+        };
+        let keys = AssignId {
+            inner: cipher(1)?,
+            outer: cipher(2)?,
+        };
+        let segments = SegmentKeys::default();
+        let seal = |cipher, spec| {
+            EncryptingStrategy::new(
+                Arc::new(FlatLayoutStrategy::default()),
+                cipher,
+                spec,
+                segments.clone(),
+            )
+            .seal
+        };
+        let outer_seal = seal(keys.outer.clone(), 0);
+        let inner_seal = seal(keys.inner.clone(), 1);
         let outer = SealingSegmentSink {
-            inner: Arc::new(AssignId),
-            seal: Arc::new(|_, _| unreachable!("outer seal must not replace an inner seal")),
+            inner: Arc::new(keys),
+            seal: outer_seal,
         };
         let inner = SealingSegmentSink {
             inner: Arc::new(outer),
-            seal: Arc::new(|id, buffers| {
-                assert_eq!(*id, 42);
-                assert_eq!(buffers[0].as_slice(), b"data");
-                Ok(ByteBuffer::copy_from([42u8]))
-            }),
+            seal: inner_seal,
         };
         let id = inner
             .write(
@@ -419,6 +457,7 @@ mod tests {
             )
             .await?;
         assert_eq!(*id, 42);
+        assert_eq!(segments.0.lock()[*id as usize], Some(1));
         Ok(())
     }
 }
