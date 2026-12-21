@@ -192,6 +192,10 @@ impl VortexOpenOptions {
         self
     }
 
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12790"
+    )]
     pub(crate) fn decryption(&self) -> Option<&FileDecryption> {
         self.decryption.as_ref()
     }

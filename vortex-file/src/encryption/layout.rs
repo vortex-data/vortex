@@ -79,6 +79,10 @@ pub(crate) struct EncryptedMetadata {
 impl Encrypted {
     /// Wrap `child`, whose data segments are encrypted with the key of the footer's encryption
     /// spec `spec`.
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12789"
+    )]
     pub(crate) fn wrap(child: LayoutRef, spec: u16) -> LayoutRef {
         let dtype = child.dtype().clone();
         let row_count = child.row_count();

@@ -24,6 +24,10 @@
 mod cipher;
 mod layout;
 mod resolver;
+#[allow(
+    dead_code,
+    reason = "Connected by the next encryption stack change in #12789"
+)]
 mod strategy;
 
 use std::fmt;
@@ -42,7 +46,6 @@ use zeroize::Zeroize;
 pub(crate) use self::cipher::*;
 pub(crate) use self::layout::*;
 pub(crate) use self::resolver::*;
-pub(crate) use self::strategy::*;
 use crate::Footer;
 use crate::flatbuffers::footer as fb;
 
@@ -267,6 +270,10 @@ impl FileEncryption {
         &self.footer_key
     }
 
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12789"
+    )]
     pub(crate) fn validate(&self) -> VortexResult<()> {
         if self.algorithm == EncryptionAlgorithm::None {
             vortex_bail!("EncryptionAlgorithm::None cannot be used to encrypt a file");
@@ -319,6 +326,10 @@ impl FileDecryption {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12790"
+    )]
     pub(crate) fn static_key(&self) -> Option<&EncryptionKey> {
         self.keys.static_key()
     }
