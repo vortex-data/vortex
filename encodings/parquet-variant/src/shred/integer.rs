@@ -42,7 +42,7 @@ pub(super) fn preserve_integer_types(
 
 /// Visit only paths to integer columns and record implicit casts in column order.
 enum IntegerColumns<'a> {
-    Leaf(&'a ArrayRef, Vec<(usize, Vec<u8>)>),
+    Leaf(&'a ArrayRef, Vec<(usize, std::ops::Range<usize>)>, Vec<u8>),
     Object(Vec<(usize, &'a str, Self)>),
     List(&'a ListArray, Box<Self>),
 }
@@ -53,7 +53,7 @@ impl<'a> IntegerColumns<'a> {
             .column_by_name("typed_value")
             .ok_or_else(|| vortex_err!("missing typed_value in shredded Variant"))?;
         Ok(match typed.data_type() {
-            dtype if dtype.is_signed_integer() => Some(Self::Leaf(typed, Vec::new())),
+            dtype if dtype.is_signed_integer() => Some(Self::Leaf(typed, Vec::new(), Vec::new())),
             DataType::Struct(fields) => {
                 let mut children = Vec::new();
                 for (idx, field) in fields.iter().enumerate() {
@@ -74,7 +74,7 @@ impl<'a> IntegerColumns<'a> {
     fn observe(&mut self, row: usize, value: Variant<'_, '_>) -> VortexResult<bool> {
         let mut changed = false;
         match (self, value) {
-            (Self::Leaf(typed, updates), value) if typed.is_valid(row) => {
+            (Self::Leaf(typed, updates, payload), value) if typed.is_valid(row) => {
                 if matches!(
                     (typed.data_type(), &value),
                     (DataType::Int8, Variant::Int8(_))
@@ -86,7 +86,9 @@ impl<'a> IntegerColumns<'a> {
                 }
                 let mut builder = VariantBuilder::new();
                 builder.try_append_value(value)?;
-                updates.push((row, builder.try_finish()?.1));
+                let start = payload.len();
+                payload.extend_from_slice(&builder.try_finish()?.1);
+                updates.push((row, start..payload.len()));
                 changed = true;
             }
             (Self::Object(children), Variant::Object(object)) => {
@@ -113,7 +115,7 @@ impl<'a> IntegerColumns<'a> {
             .find("typed_value")
             .ok_or_else(|| vortex_err!("missing typed_value in shredded Variant"))?;
         columns[idx] = match self {
-            Self::Leaf(typed, updates) => {
+            Self::Leaf(typed, updates, payload) => {
                 if updates.is_empty() {
                     return Ok(wrapper.clone());
                 }
@@ -124,9 +126,9 @@ impl<'a> IntegerColumns<'a> {
                 let mut updates = updates.iter().peekable();
                 let mut valid = NullBufferBuilder::new(typed.len());
                 let values = BinaryViewArray::from_iter((0..typed.len()).map(|row| {
-                    if let Some((_, bytes)) = updates.next_if(|(i, _)| *i == row) {
+                    if let Some((_, range)) = updates.next_if(|(i, _)| *i == row) {
                         valid.append_null();
-                        Some(bytes.as_slice())
+                        Some(&payload[range.clone()])
                     } else {
                         valid.append(typed.is_valid(row));
                         residual.is_valid(row).then(|| residual.value(row))

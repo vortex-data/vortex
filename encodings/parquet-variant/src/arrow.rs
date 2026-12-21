@@ -318,19 +318,36 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     owner: Option<&ArrayRef>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    prepare_visible_variant(input, typed_value, mode, owner, Validity::NonNullable, ctx)
+}
+
+// A mask may enclose the first logical Variant, before any dictionary owns
+// its nested residuals. Carry it independently until we reach physical storage.
+fn prepare_visible_variant(
+    input: ArrayRef,
+    typed_value: Option<ArrayRef>,
+    mode: PrepareMode,
+    owner: Option<&ArrayRef>,
+    visible: Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let array = execute_for_export(&input, ctx)?;
     if let Some(variant) = array.as_opt::<Variant>() {
         let mut core = variant.core_storage().clone();
         let Some(shredded) = variant.shredded() else {
-            return prepare_variant_for_export_with_mode(core, typed_value, mode, owner, ctx);
+            return prepare_visible_variant(core, typed_value, mode, owner, visible, ctx);
         };
         // Nested residuals use the owning row's dictionary for both Arrow
         // export and unification. Reserve names before preparing any sibling.
         let metadata = if let Some(owner) = owner {
-            Some(mask_shredded_child(owner, &core.validity()?, ctx)?)
+            Some(mask_shredded_child(
+                owner,
+                &visible.clone().and(core.validity()?)?,
+                ctx,
+            )?)
         } else if has_nested_variant(shredded.dtype()) {
             let storage =
-                prepare_variant_for_export_with_mode(core.clone(), None, mode, None, ctx)?;
+                prepare_visible_variant(core.clone(), None, mode, None, visible.clone(), ctx)?;
             let metadata = nested_metadata(storage.as_::<ParquetVariant>(), shredded, ctx)?;
             // Reuse concatenated physical storage. A null constant needs its typed
             // child to distinguish a fallback null from a residual value.
@@ -352,15 +369,24 @@ pub(crate) fn prepare_variant_for_export_with_mode(
             owner,
             ctx,
         )?;
-        let storage = prepare_variant_for_export_with_mode(core, Some(inner), mode, owner, ctx)?;
+        let storage = prepare_visible_variant(core, Some(inner), mode, owner, visible, ctx)?;
         return attach_typed_value(storage, typed_value, mode, ctx);
     }
 
     if let Some(storage) = array.as_opt::<ParquetVariant>() {
         let array = if let Some(metadata) = owner {
-            nested_storage(storage, metadata, mode, ctx)?
-        } else {
+            let metadata = mask_shredded_child(metadata, &visible, ctx)?;
+            nested_storage(storage, &metadata, mode, ctx)?
+        } else if visible.definitely_no_nulls() {
             array
+        } else {
+            ParquetVariant::try_new(
+                visible.and(storage.validity()?)?,
+                storage.metadata().clone(),
+                storage.value().cloned(),
+                storage.typed_value().cloned(),
+            )?
+            .into_array()
         };
         return attach_typed_value(array, typed_value, mode, ctx);
     }
@@ -372,19 +398,17 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     }
 
     if is_non_empty_chunked(&array) {
-        return prepare_chunked_variant_for_export(&array, typed_value, mode, owner, ctx);
+        return prepare_chunked_variant_for_export(&array, typed_value, mode, owner, visible, ctx);
     }
 
     // The nested child may also be hidden by an ancestor's validity.
     if let Some(masked) = array.as_opt::<Masked>() {
-        let owner = owner
-            .map(|metadata| mask_shredded_child(metadata, &masked.masked_validity(), ctx))
-            .transpose()?;
-        let child = prepare_variant_for_export_with_mode(
+        let child = prepare_visible_variant(
             masked.child().clone(),
             typed_value,
             mode,
-            owner.as_ref(),
+            owner,
+            visible.and(masked.masked_validity())?,
             ctx,
         )?;
         let storage = child.as_::<ParquetVariant>();
@@ -497,6 +521,7 @@ fn prepare_chunked_variant_for_export(
     typed_value: Option<ArrayRef>,
     mode: PrepareMode,
     owner: Option<&ArrayRef>,
+    visible: Validity,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let chunked = array.as_::<Chunked>();
@@ -512,11 +537,12 @@ fn prepare_chunked_variant_for_export(
         let chunk_owner = owner
             .map(|metadata| metadata.slice(offset..end))
             .transpose()?;
-        chunks.push(prepare_variant_for_export_with_mode(
+        chunks.push(prepare_visible_variant(
             chunk.clone(),
             typed_value,
             mode,
             chunk_owner.as_ref(),
+            visible.slice(offset..end)?,
             ctx,
         )?);
         offset = end;
@@ -544,11 +570,12 @@ fn prepare_chunked_variant_for_export(
     }
 
     // An absent owner makes even a non-nullable physical child hidden.
-    let mut storage = if owner.is_some_and(|m| m.dtype().is_nullable()) {
-        StorageBuilder::new(&array.dtype().as_nullable())
-    } else {
-        StorageBuilder::new(array.dtype())
-    };
+    let mut storage =
+        if !visible.definitely_no_nulls() || owner.is_some_and(|m| m.dtype().is_nullable()) {
+            StorageBuilder::new(&array.dtype().as_nullable())
+        } else {
+            StorageBuilder::new(array.dtype())
+        };
     for chunk in chunks {
         let chunk = if unshred && chunk.as_::<ParquetVariant>().typed_value().is_some() {
             unshred_storage(chunk.as_::<ParquetVariant>(), ctx)?
