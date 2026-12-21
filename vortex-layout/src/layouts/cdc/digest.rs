@@ -368,19 +368,7 @@ fn fold_elements(
     range: impl Fn(usize) -> Range<usize>,
     mut load: impl FnMut(Range<usize>) -> VortexResult<Vec<RowDigest>>,
 ) -> VortexResult<()> {
-    // Bound aligned batches by the visible element window. A reverse scan
-    // then reads each batch once, just like a forward scan.
-    let mut first = usize::MAX;
-    let mut last = 0;
-    for (index, valid) in mask.iter().enumerate() {
-        if valid {
-            let span = range(index);
-            if !span.is_empty() {
-                first = first.min(span.start);
-                last = last.max(span.end);
-            }
-        }
-    }
+    let count = rows.len();
     let mut window = 0..0;
     let mut batch = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
@@ -390,8 +378,28 @@ fn fold_elements(
         let mut span = range(index);
         while !span.is_empty() {
             if !window.contains(&span.start) {
-                let start = span.start - span.start % ELEMENT_BATCH;
-                window = start.max(first)..start.saturating_add(ELEMENT_BATCH).min(last);
+                // Coalesce adjacent or overlapping spans in either direction.
+                // Scattered ListViews must never digest the gaps between rows.
+                window = span.start..span.end.min(span.start.saturating_add(ELEMENT_BATCH));
+                if window.len() < ELEMENT_BATCH {
+                    for next in index + 1..count {
+                        if !mask.value(next) {
+                            continue;
+                        }
+                        let upcoming = range(next);
+                        if upcoming.is_empty() {
+                            continue;
+                        }
+                        if upcoming.start > window.end || upcoming.end < window.start {
+                            break;
+                        }
+                        let merged = window.start.min(upcoming.start)..window.end.max(upcoming.end);
+                        if merged.len() > ELEMENT_BATCH {
+                            break;
+                        }
+                        window = merged;
+                    }
+                }
                 batch = load(window.clone())?;
             }
             let stop = span.end.min(window.end);
@@ -548,6 +556,24 @@ mod tests {
         assert_eq!(rows, row_digests(&shredded, &mut ctx)?);
         assert_ne!(rows[0].hash, rows[2].hash);
         assert_eq!(rows[1].width, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn alternating_singletons_only_load_requested_elements() -> VortexResult<()> {
+        let offsets = [0, ELEMENT_BATCH, 0, ELEMENT_BATCH];
+        let mut rows = [RowDigest::default(); 4];
+        let mut work = 0;
+        fold_elements(
+            &mut rows,
+            &Mask::new_true(4),
+            |row| offsets[row]..offsets[row] + 1,
+            |window| {
+                work += window.len();
+                Ok(vec![RowDigest::default(); window.len()])
+            },
+        )?;
+        assert_eq!(work, 4);
         Ok(())
     }
 
