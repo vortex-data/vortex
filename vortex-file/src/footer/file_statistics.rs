@@ -910,7 +910,7 @@ mod tests {
 
         let read = read_raw(&bytes, &dtype)?;
         assert!(read.get(0).0.get(&min_fn()).is_absent());
-        assert_eq!(value(read.get(1).0, &min_fn()), Precision::exact(7i32.into()));
+        assert_eq!(value(read.get(1).0, &min_fn()), Precision::exact(7i32));
         Ok(())
     }
 
