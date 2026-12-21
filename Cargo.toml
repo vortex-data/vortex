@@ -295,7 +295,10 @@ tpchgen-arrow = { version = "4.0.0", default-features = false, features = [
 tracing = { version = "0.1.41", default-features = false }
 tracing-perfetto = "0.1.5"
 tracing-subscriber = "0.3"
-twox-hash = "2.1.2"
+twox-hash = { version = "2.1.2", default-features = false, features = [
+    "std",
+    "xxhash3_64",
+] }
 url = "2.5.7"
 uuid = "1.23"
 wasm-bindgen-futures = "0.4.58"
