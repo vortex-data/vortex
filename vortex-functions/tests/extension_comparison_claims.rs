@@ -19,6 +19,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::StructArray;
@@ -149,8 +150,7 @@ mod tests {
     fn test_uuid_equality_on_every_execution_path() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = ExtDType::<Uuid>::try_new(UuidMetadata::default(), NonNullable)?.erased();
-        let bytes = Buffer::from_iter([0u8; 16].into_iter().chain([1u8; 16])).into_array();
-        let storage = FixedSizeListArray::try_new(bytes, 16, Validity::NonNullable, 2)?;
+        let storage = FixedSizeBinaryArray::from_iter([[0u8; 16], [1u8; 16]], 16);
         let lhs = ExtensionArray::new(dtype, storage.into_array()).into_array();
         let rhs = ConstantArray::new(lhs.execute_scalar(0, &mut ctx)?, lhs.len()).into_array();
 
