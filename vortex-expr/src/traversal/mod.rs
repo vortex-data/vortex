@@ -465,7 +465,7 @@ pub trait NodeExt: Node {
         &'a self,
         mut f: impl FnMut(&'a Self, SmallVec<[R; 4]>) -> VortexResult<R>,
     ) -> VortexResult<R> {
-        let mut stack: SmallVec<[FoldUpFrame<'a, Self, R>; 8]> = SmallVec::new();
+        let mut stack: Vec<FoldUpFrame<'a, Self, R>> = Vec::new();
         stack.push(FoldUpFrame::new(self)?);
 
         loop {
