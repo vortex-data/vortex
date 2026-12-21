@@ -357,6 +357,33 @@ mod tests {
     }
 
     #[test]
+    fn authenticates_footer_binding_and_metadata_key() -> VortexResult<()> {
+        let cipher = cipher(32)?;
+        let payload = ByteBuffer::copy_from(b"payload");
+        for (role, changed) in [
+            (
+                SegmentRole::Footer(b"binding-a"),
+                SegmentRole::Footer(b"binding-b"),
+            ),
+            (
+                SegmentRole::Metadata("key-a"),
+                SegmentRole::Metadata("key-b"),
+            ),
+        ] {
+            let bytes = cipher.encrypt(role, std::slice::from_ref(&payload), Alignment::none())?;
+            assert_eq!(
+                cipher.decrypt(role, bytes.clone(), Alignment::none())?,
+                payload
+            );
+            let err = cipher
+                .decrypt(changed, bytes, Alignment::none())
+                .unwrap_err();
+            assert!(err.to_string().contains("Failed to decrypt"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_other_file() -> VortexResult<()> {
         // Same key and key metadata, but a different file, and so different per-file AAD bytes.
         let encrypted = cipher(32)?.encrypt(
