@@ -223,6 +223,7 @@ mod tests {
     use vortex::array::IntoArray;
     use vortex::array::VortexSessionExecute;
     use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::VarBinViewArray;
     use vortex::array::assert_arrays_eq;
     use vortex::array::stream::ArrayStreamExt;
     use vortex::array::validity::Validity;
@@ -562,6 +563,52 @@ mod tests {
 
             vx_dtype_free(dtype);
             vx_session_free(session);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_compact_option_compresses_repeated_string_prefixes() {
+        // A long shared prefix with a unique suffix favors Zstd over a dictionary.
+        let expected = VarBinViewArray::from_iter_str(
+            (0..16_384).map(|i| format!("{}-{i:08}", "prefix/".repeat(32))),
+        )
+        .into_array();
+        // SAFETY: all handles and the borrowed file path stay alive through close.
+        unsafe {
+            let session = vx_session_new();
+            let dtype = vx_dtype::new(expected.dtype().clone());
+            let array = vx_array::new(expected.clone());
+            let [default_size, compact_size] = [false, true].map(|compact| {
+                let file = NamedTempFile::new().unwrap();
+                let path = vx_view::from_str(file.path().to_str().unwrap());
+                let options = vx_write_options {
+                    compact,
+                    content_defined_chunking: true,
+                };
+                let mut error = std::ptr::null_mut();
+                let sink = vx_array_sink_open_file_opts(
+                    session,
+                    path,
+                    dtype,
+                    &raw const options,
+                    &raw mut error,
+                );
+                assert!(error.is_null());
+                vx_array_sink_push(sink, array, &raw mut error);
+                assert!(error.is_null());
+                vx_array_sink_close(sink, &raw mut error);
+                assert!(error.is_null());
+                assert_written(session, path, expected.clone());
+                file.as_file().metadata().unwrap().len()
+            });
+            vx_array_free(array);
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+            assert!(
+                compact_size < default_size,
+                "{compact_size} vs {default_size}"
+            );
         }
     }
 

@@ -58,7 +58,7 @@ def test_new_root_cap_uses_overview_urgency_order():
     assert [target.number for target, _ in chosen] == [99]
 
 
-def test_draft_and_normalized_label_changes_invalidate_cached_verdict():
+def test_drafts_are_skipped_and_label_changes_invalidate_cached_verdict():
     original = item(1, kind="pr", labels=["bug"])
     verdict = rules.Verdict(rules.Owes.VORTEX, "ready", original.events[-1].at, NOW, Tier.LOW, "duplicate")
     channel = channel_with(
@@ -67,14 +67,17 @@ def test_draft_and_normalized_label_changes_invalidate_cached_verdict():
         asked_at=NOW.timestamp(),
         verdict_context=rules.verdict_context(original),
     )
-    changed = item(1, kind="pr", draft=True, labels=["security"])
+    draft = item(1, kind="pr", draft=True, labels=["bug"])
+    assert chosen_numbers([draft], channel) == []
+    assert rules.assess(draft, NOW, verdict) is None
 
+    changed = item(1, kind="pr", labels=["security"])
     assert chosen_numbers([changed], channel) == [1]
     assert evaluate.held([changed], channel, NOW, frozenset()) == set()
     assessment = rules.assess(changed, NOW, verdict, cached_context=channel.roots[1].state.verdict_context)
     assert assessment is not None
-    assert assessment.owes is rules.Owes.CONTRIBUTOR
-    assert assessment.tier is Tier.NORMAL
+    assert not assessment.from_claude
+    assert assessment.tier is Tier.HIGH
 
 
 def test_claude_looks_again_after_new_activity_but_at_most_once_an_hour():

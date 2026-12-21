@@ -6,10 +6,12 @@
 
 use std::sync::Arc;
 
+use futures::stream;
 use gearhash::DEFAULT_TABLE;
 use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
+use vortex_array::MaskFuture;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
@@ -25,6 +27,7 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::MapDType;
@@ -33,11 +36,13 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::UnionVariants;
 use vortex_array::scalar::Scalar;
 use vortex_array::serde::SerializeOptions;
+use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::root;
 use vortex_io::Backpressure;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSessionExt;
@@ -90,6 +95,13 @@ fn test_options() -> ContentDefinedChunkingOptions {
 
 fn cuts_for(rows: &[u64], options: &ContentDefinedChunkingOptions) -> VortexResult<Vec<usize>> {
     Ok(RollingCutter::new(options).process_rows(&digests_of(rows)?))
+}
+
+#[test]
+fn sequential_values_have_stable_cut_positions() -> VortexResult<()> {
+    let rows = (0..1024u64).collect::<Vec<_>>();
+    assert_eq!(cuts_for(&rows, &test_options())?, [598, 905]);
+    Ok(())
 }
 
 #[test]
@@ -215,19 +227,17 @@ fn assert_cuts_resynchronize(
     options: &ContentDefinedChunkingOptions,
 ) {
     let resync_rows = 3 * (options.max_chunk_bytes as usize / 8);
-    let tail1: Vec<_> = cuts1
-        .iter()
-        .filter(|&&cut| cut > edit_at + resync_rows)
-        .map(|cut| len1 - cut)
-        .collect();
-    let tail2: HashSet<_> = cuts2.iter().map(|cut| len2 - cut).collect();
-    assert!(!tail1.is_empty());
-    for end_distance in tail1 {
-        assert!(
-            tail2.contains(&end_distance),
-            "cut at end-distance {end_distance} did not re-synchronize"
-        );
-    }
+    // Compare the same suffix on both sides, including any extra cuts after the edit.
+    let suffix_len = len1 - edit_at - resync_rows;
+    let suffix = |cuts: &[usize], len: usize| {
+        cuts.iter()
+            .map(|cut| len - cut)
+            .filter(|&distance| distance < suffix_len)
+            .collect::<Vec<_>>()
+    };
+    let original = suffix(cuts1, len1);
+    assert!(!original.is_empty());
+    assert_eq!(suffix(cuts2, len2), original);
 }
 
 #[test]
@@ -282,44 +292,58 @@ fn cuts_resynchronize_for_low_entropy_columns() -> VortexResult<()> {
     Ok(())
 }
 
-#[test]
-fn strategy_emits_content_defined_blocks() -> VortexResult<()> {
+#[rstest]
+#[case::single_batch(200_000)]
+#[case::split_batches(1031)]
+fn strategy_emits_content_defined_blocks(#[case] batch_size: usize) -> VortexResult<()> {
     let rows = random_rows(4, 200_000);
-    let expected_cuts = cuts_for(&rows, &test_options())?;
-    let array = PrimitiveArray::from_iter(rows.iter().copied());
-
-    let ctx = ArrayContext::empty();
-    let segments = Arc::new(TestSegments::default());
+    let mut expected_cuts = cuts_for(&rows, &test_options())?;
+    if expected_cuts.last() != Some(&rows.len()) {
+        expected_cuts.push(rows.len());
+    }
+    let expected = PrimitiveArray::from_iter(rows.iter().copied()).into_array();
+    let batches = rows
+        .chunks(batch_size)
+        .map(|batch| Ok(PrimitiveArray::from_iter(batch.iter().copied()).into_array()))
+        .collect::<Vec<VortexResult<ArrayRef>>>();
     let (ptr, eof) = SequenceId::root().split();
-
+    let input = ArrayStreamAdapter::new(expected.dtype().clone(), stream::iter(batches));
     let child = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
     let strategy = CdcRepartitionStrategy::new(child, test_options());
 
-    let stream = array.into_array().to_array_stream().sequenced(ptr);
-    let layout = block_on(|handle| async move {
+    block_on(|handle| async move {
         let session = new_session().with_handle(handle);
-        strategy
+        let segments = Arc::new(TestSegments::default());
+        let layout = strategy
             .write_stream(
-                ctx.into(),
+                ArrayContext::empty().into(),
                 Arc::<TestSegments>::clone(&segments),
-                stream,
+                input.sequenced(ptr),
                 eof,
                 &session,
             )
-            .await
-    })?;
+            .await?;
+        assert_eq!(layout.nchildren(), expected_cuts.len());
+        let mut start = 0;
+        for (i, end) in expected_cuts.into_iter().enumerate() {
+            let child = layout
+                .slot(i)?
+                .ok_or_else(|| vortex_err!("chunk slot missing"))?;
+            assert_eq!(child.row_count(), (end - start) as u64);
+            start = end;
+        }
 
-    assert_eq!(layout.row_count(), 200_000);
-    // One child per cut, plus the tail after the last cut (the data is random, so a cut
-    // landing exactly at the end has negligible probability).
-    assert_eq!(layout.nchildren(), expected_cuts.len() + 1);
-    for (i, window) in expected_cuts.windows(2).enumerate() {
-        let child = layout
-            .slot(i + 1)?
-            .ok_or_else(|| vortex_err!("chunk slot missing"))?;
-        assert_eq!(child.row_count(), (window[1] - window[0]) as u64);
-    }
-    Ok(())
+        let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+        let actual = reader
+            .projection_evaluation(
+                &(0..layout.row_count()),
+                &root().bind(reader.dtype())?,
+                MaskFuture::new_true(expected.len()),
+            )?
+            .await?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+        Ok(())
+    })
 }
 
 /// A four-row canonical array of `kind`, whose rows all differ in content.

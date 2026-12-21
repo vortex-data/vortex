@@ -197,8 +197,10 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
@@ -206,13 +208,16 @@ mod tests {
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::Nullability::Nullable;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_session::registry::CachedId;
 
     use super::*;
     use crate::layouts::chunked::Chunked;
@@ -417,6 +422,24 @@ mod tests {
         let layout = round_trip(vec![chunk()?, chunk()?], dtype)?;
 
         assert!(layout.is::<Flat>());
+        Ok(())
+    }
+
+    #[test]
+    fn test_lists_of_opaque_values_round_trip() -> VortexResult<()> {
+        static ID: CachedId = CachedId::new("test.opaque");
+        let dtype = ForeignExtDType::from_parts(*ID, vec![], i64_dtype())?;
+        let elements = ExtensionArray::new(dtype, buffer![1i64, 2].into_array());
+        let lists = ListArray::try_new(
+            elements.into_array(),
+            buffer![0u32, 1, 2].into_array(),
+            Validity::NonNullable,
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array();
+        let dtype = lists.dtype().clone();
+
+        round_trip(vec![lists], dtype)?;
         Ok(())
     }
 

@@ -13,6 +13,7 @@
 ///
 /// Layout (contiguous bytes):
 ///   [PlanHeader]
+///   [FilterOffsets, filtered kernels only]
 ///   [PackedStage 0][ScalarOp × N0]
 ///   [PackedStage 1][ScalarOp × N1]
 ///   ...
@@ -122,6 +123,12 @@ PTYPE_HOST_DEVICE constexpr uint8_t ptype_byte_width(PTypeTag tag) {
 /// so that bindgen can export it as a Rust constant (bindgen cannot evaluate
 /// expressions involving other macros or sizeof).
 #define KERNEL_FIXED_SHARED_BYTES 512
+
+/// Filtered kernels also cache a 32-bit mask word and its output offset per thread.
+#define FILTER_SHARED_BYTES 512
+
+/// Up to this many 1,024-row tiles, sum counts directly instead of scanning them.
+#define FILTER_MAX_BOUNDED_TILES 1025
 
 #ifdef __cplusplus
 extern "C" {

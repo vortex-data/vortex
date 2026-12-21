@@ -376,6 +376,14 @@ impl StructFields {
         self.0.names.len()
     }
 
+    /// Returns field indices in lexicographic name order, preserving the order of equal names.
+    pub fn indices_sorted_by_name(&self) -> Vec<usize> {
+        let names = self.names();
+        let mut indices: Vec<_> = (0..self.nfields()).collect();
+        indices.sort_by_key(|&i| &names[i]);
+        indices
+    }
+
     /// Returns the name of the field at the given index
     pub fn field_name(&self, index: usize) -> Option<&FieldName> {
         self.0.names.get(index)
