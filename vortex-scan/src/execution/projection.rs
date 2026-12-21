@@ -17,6 +17,7 @@ use vortex_mask::Mask;
 use crate::execution::PreparedScan;
 use crate::execution::SelectedRows;
 use crate::execution::adaptor::AdaptorStep;
+use crate::execution::limit::probe;
 use crate::execution::adaptor::Piece;
 use crate::execution::adaptor::ScanAdaptor;
 use crate::execution::pipeline::Scan;
@@ -163,6 +164,10 @@ impl Morsel for ProjectionMorsel {
             vortex_bail!("ProjectionMorsel: compute called after Done");
         }
         let Some(adaptor) = self.adaptor.as_mut() else {
+            probe::PROJECTED_ROWS.fetch_add(
+                self.selected.mask.true_count() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let scan = Scan::try_new(
                 self.scan.session.clone(),
                 selected(

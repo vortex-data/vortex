@@ -3,6 +3,7 @@
 
 //! Cuts a scan's rows into chunks and plans each one.
 
+use std::collections::VecDeque;
 use std::iter::StepBy;
 use std::ops::Range;
 use std::ops::RangeInclusive;
@@ -86,6 +87,29 @@ pub(crate) fn scan_chunks(rows: Range<u64>, rows_per_chunk: usize) -> ScanChunks
     }
 }
 
+/// EXPERIMENT: the first chunks of a scan limited to `limit` rows: the first holds about the
+/// limit's rows, and at least a block, and each one after is twice as long, until a chunk would
+/// reach `rows_per_chunk`. Cuts lie on the row grid.
+fn ramp_chunks(rows: &Range<u64>, limit: u64, rows_per_chunk: usize) -> VecDeque<Range<u64>> {
+    let block = ROW_BLOCK_SIZE as u64;
+    let mut size = limit.div_ceil(block).max(1).saturating_mul(block);
+    let mut start = rows.start;
+    let mut chunks = VecDeque::new();
+    while size < rows_per_chunk as u64 && start < rows.end {
+        let aligned = start.saturating_add(size) / block * block;
+        let end = if aligned > start {
+            aligned
+        } else {
+            start.saturating_add(size)
+        }
+        .min(rows.end);
+        chunks.push_back(start..end);
+        start = end;
+        size = size.saturating_mul(2);
+    }
+    chunks
+}
+
 pub(crate) struct ScanChunks {
     next: u64,
     end: u64,
@@ -122,6 +146,8 @@ impl Iterator for ScanChunks {
 pub struct ChunkPlanner {
     scan: Arc<PreparedScan>,
     rows: Range<u64>,
+    /// EXPERIMENT: the small first chunks of a limited scan, each twice the one before.
+    ramp: VecDeque<Range<u64>>,
     chunks: ScanChunks,
     selection: Selection,
     /// The rows zone pruning kept, over `rows`, or `None` when nothing was pruned.
@@ -140,7 +166,12 @@ impl ChunkPlanner {
         selection: Selection,
         kept: Option<Mask>,
     ) -> Self {
-        let chunks = scan_chunks(rows.clone(), scan.chunk_rows);
+        let ramp = match &scan.limit {
+            Some(limit) if scan.chunk_ramp => ramp_chunks(&rows, limit.rows(), scan.chunk_rows),
+            _ => VecDeque::new(),
+        };
+        let rest = ramp.back().map_or(rows.start, |chunk| chunk.end)..rows.end;
+        let chunks = scan_chunks(rest, scan.chunk_rows);
         let dynamic_versions = scan
             .filter
             .as_ref()
@@ -149,6 +180,7 @@ impl ChunkPlanner {
         Self {
             scan,
             rows,
+            ramp,
             chunks,
             selection,
             kept,
@@ -183,7 +215,7 @@ impl IoConsumer for ChunkPlanner {
 
 impl Planner for ChunkPlanner {
     fn state(&self) -> State {
-        if self.chunks.is_empty() {
+        if self.ramp.is_empty() && self.chunks.is_empty() {
             State::Done
         } else {
             State::NeedsCompute
@@ -191,16 +223,31 @@ impl Planner for ChunkPlanner {
     }
 
     fn compute(&mut self) -> VortexResult<PlannerOutput> {
-        while let Some(chunk) = self.chunks.next() {
+        // The driver asks for a chunk when it has room to run one: once the limit is spent, no
+        // later chunk can contribute a row.
+        while !self.scan.is_spent()
+            && let Some(chunk) = self.ramp.pop_front().or_else(|| self.chunks.next())
+        {
             let scope = WorkScope {
                 file_ordinal: 0,
                 rows: chunk,
             };
             let kept = self.kept.as_ref().map(|kept| (kept, self.rows.start));
-            if let Some(selected) = select_chunk(scope, &self.selection, kept) {
-                let scope = selected.scope.clone();
-                return Ok(PlannerOutput::Spawn(scope, self.chunk_planner(selected)));
-            }
+            let Some(selected) = select_chunk(scope, &self.selection, kept) else {
+                continue;
+            };
+            // Without a filter every selected row is returned, so the chunk's surviving rows
+            // are known here: take them from the limit, in row order, before projecting.
+            let selected = if self.scan.filter.is_none() {
+                match self.scan.grant(selected) {
+                    Some(selected) => selected,
+                    None => continue,
+                }
+            } else {
+                selected
+            };
+            let scope = selected.scope.clone();
+            return Ok(PlannerOutput::Spawn(scope, self.chunk_planner(selected)));
         }
         Ok(PlannerOutput::Done)
     }

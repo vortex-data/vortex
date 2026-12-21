@@ -25,6 +25,7 @@ pub mod zone_map;
 mod adaptor;
 mod chunk;
 mod filter;
+pub mod limit;
 mod projection;
 mod prune;
 mod selection;
@@ -48,6 +49,7 @@ pub(crate) use self::chunk::rows_per_chunk;
 pub(crate) use self::chunk::scan_chunks;
 use self::filter::FilterPlanner;
 pub use self::filter::FilterPlans;
+pub use self::limit::RowLimit;
 use self::projection::ProjectionPlanner;
 pub use self::prune::PruneNext;
 pub use self::prune::PrunePlanner;
@@ -92,6 +94,13 @@ pub struct PreparedScan {
     /// dynamic conjunct was for every scan of the file; this scan's engine decides whether to act
     /// on it, as only an engine that applies its dynamic filters again may.
     pub(crate) skip_unselective_dynamic: bool,
+    /// EXPERIMENT: the budget the scan's planners reserve their surviving rows from.
+    pub(crate) limit: Option<RowLimit>,
+    /// EXPERIMENT: whether a limited scan starts with small chunks that double in size.
+    pub(crate) chunk_ramp: bool,
+    /// EXPERIMENT: whether a chunk's filter announces its projection's segments, so a source
+    /// that coalesces reads folds them into the filter's.
+    pub(crate) announce_projection: bool,
 }
 
 impl PreparedScan {
@@ -114,6 +123,25 @@ impl PreparedScan {
     /// served from it by segment.
     pub fn io(&self) -> Arc<dyn IoService> {
         Arc::new(SegmentScanIo::new(Arc::clone(&self.segments)))
+    }
+
+    /// The scan's row limit, when it has one.
+    pub fn limit(&self) -> Option<&RowLimit> {
+        self.limit.as_ref()
+    }
+
+    /// The rows of `selected` the scan's limit grants, or all of them without a limit. Called
+    /// once per chunk, where its surviving rows are known and before their projection is built.
+    fn grant(&self, selected: SelectedRows) -> Option<SelectedRows> {
+        match &self.limit {
+            Some(limit) => limit.grant(selected),
+            None => Some(selected),
+        }
+    }
+
+    /// Whether the scan's limit is spent, so no more work can contribute a row.
+    fn is_spent(&self) -> bool {
+        self.limit.as_ref().is_some_and(RowLimit::is_spent)
     }
 
     /// The planner of one chunk's selected rows: its conjuncts when the scan has a filter, else

@@ -20,6 +20,7 @@ use crate::execution::MAX_ROWS_PER_CHUNK;
 pub use crate::execution::PreparedScan;
 pub use crate::execution::PruneNext;
 pub use crate::execution::PrunePlanner;
+pub use crate::execution::RowLimit;
 use crate::execution::ROW_BLOCK_SIZE;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
@@ -45,6 +46,9 @@ pub struct ScanBuilder {
     row_offset: u64,
     skip_unselective_dynamic: bool,
     prepare_io: Option<BoxFuture<'static, VortexResult<()>>>,
+    limit: Option<u64>,
+    chunk_ramp: bool,
+    announce_projection: bool,
 }
 
 impl ScanBuilder {
@@ -61,7 +65,28 @@ impl ScanBuilder {
             row_offset: 0,
             skip_unselective_dynamic: false,
             prepare_io: None,
+            limit: None,
+            chunk_ramp: false,
+            announce_projection: true,
         }
+    }
+
+    /// EXPERIMENT: whether a chunk's filter announces the segments of its projection.
+    pub fn with_projection_announce(mut self, announce: bool) -> Self {
+        self.announce_projection = announce;
+        self
+    }
+
+    /// EXPERIMENT: returns any `limit` rows the filter and the selection keep.
+    pub fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// EXPERIMENT: starts a limited scan with small chunks that double in size.
+    pub fn with_chunk_ramp(mut self, ramp: bool) -> Self {
+        self.chunk_ramp = ramp;
+        self
     }
 
     /// The output dtype after projection.
@@ -198,6 +223,9 @@ impl ScanBuilder {
             values,
             chunk_rows,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
+            limit: self.limit.map(RowLimit::new),
+            chunk_ramp: self.chunk_ramp,
+            announce_projection: self.announce_projection,
         })
     }
 }
