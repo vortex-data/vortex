@@ -9,24 +9,26 @@
 use vortex_array::ArrayRef;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateDTypes;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
-use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::dtype::DType;
-use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::is_constant::IsConstant;
+use crate::is_constant::is_constant;
 use crate::is_sorted::IsSorted;
+use crate::is_sorted::is_sorted;
+use crate::is_sorted::is_strict_sorted;
 use crate::max::Max;
 use crate::min::Min;
 use crate::min_max::MinMax;
+use crate::min_max::MinMaxPartial;
 use crate::min_max::MinMaxResult;
 use crate::min_max::min_max;
 use crate::sum::Sum;
@@ -36,136 +38,86 @@ use crate::sum::Sum;
 pub(crate) struct WidenArrayAggregate;
 
 impl DynAggregateKernel for WidenArrayAggregate {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
+    ) -> VortexResult<bool> {
         let Some(widen) = batch.as_opt::<Widen>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let values = widen.values();
         let logical_dtype = batch.dtype();
-
-        if logical_dtype.is_decimal() {
-            return aggregate_decimal(aggregate_fn, values, logical_dtype, ctx);
+        if !logical_dtype.is_int() && !logical_dtype.is_decimal() {
+            return Ok(false);
         }
 
-        if !logical_dtype.is_int() {
-            return Ok(None);
+        if let Some(acc) = accumulator.downcast_mut::<Sum>() {
+            if logical_dtype.is_decimal() {
+                // Only the Stat::Sum path sums each batch from zero. Adding each value to the
+                // running sum can overflow at different points.
+                if Stat::from_aggregate_fn(acc.aggregate_fn()) != Some(Stat::Sum) {
+                    return Ok(false);
+                }
+
+                // Sum converts stored values to the logical accumulator width before adding.
+                let values = values.clone().execute::<Columnar>(ctx)?;
+                let mut partial = acc.empty_partial()?;
+                Sum.accumulate(acc.args(), &mut partial, &values, ctx)?;
+                acc.fold_partial(partial)?;
+                return Ok(true);
+            }
+
+            if !is_exact_sum(acc.aggregate_fn(), batch, values) {
+                return Ok(false);
+            }
         }
 
-        if aggregate_fn.is::<Sum>() && !is_exact_sum(aggregate_fn, batch, values) {
-            return Ok(None);
+        if let Some(acc) = accumulator.downcast_mut::<IsConstant>() {
+            let constant = is_constant(values, ctx)?;
+            acc.fold_partial(IsConstant::make_partial(batch, constant, ctx)?)?;
+            return Ok(true);
         }
 
-        let partial = aggregate_values(aggregate_fn, values, logical_dtype, ctx)?;
-
-        Ok(Some(partial))
-    }
-}
-
-/// Selects decimal aggregates whose child values produce the canonical partial.
-fn aggregate_decimal(
-    aggregate_fn: &AggregateFnRef,
-    values: &ArrayRef,
-    logical_dtype: &DType,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Scalar>> {
-    if let Some(options) = aggregate_fn.as_opt::<Sum>() {
-        // This kernel returns a batch total. Only the Stat::Sum path sums each batch from zero.
-        // Other variants add to the running sum and can overflow at different points.
-        if Stat::from_aggregate_fn(aggregate_fn) != Some(Stat::Sum) {
-            return Ok(None);
+        if let Some(acc) = accumulator.downcast_mut::<IsSorted>() {
+            let sorted = if acc.args().options.strict {
+                is_strict_sorted(values, ctx)?
+            } else {
+                is_sorted(values, ctx)?
+            };
+            acc.fold_partial(IsSorted::make_partial(batch, sorted, ctx)?)?;
+            return Ok(true);
         }
 
-        let partial = decimal_sum_partial(values, options, logical_dtype, ctx)?;
+        if let Some(acc) = accumulator.downcast_mut::<MinMax>() {
+            let Some(MinMaxResult { min, max }) = min_max(values, ctx, *acc.args().options)? else {
+                return Ok(true);
+            };
+            let element_dtype = logical_dtype.as_nonnullable();
+            let result = MinMaxResult {
+                min: min.cast(&element_dtype)?,
+                max: max.cast(&element_dtype)?,
+            };
+            acc.fold_partial(MinMaxPartial::from_result(acc.args(), Some(result))?)?;
+            return Ok(true);
+        }
 
-        return Ok(Some(partial));
+        let aggregate_fn = accumulator.aggregate_fn();
+        if !(aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() || aggregate_fn.is::<Sum>()) {
+            return Ok(false);
+        }
+
+        // Min, Max and integer Sum use the final scalar as their partial. Cast the child's
+        // result to the logical state dtype before merging it into the destination.
+        let partial_dtype = aggregate_fn.state_dtype(accumulator.input_dtype()).vortex_expect(
+            "the served aggregate accepts the logical dtype when it accepts the narrower values",
+        );
+        let result = aggregate_fn.aggregate(values, ctx)?;
+        accumulator.combine_partials(&result.cast(&partial_dtype)?)?;
+        Ok(true)
     }
-
-    // Kernel registrations apply to the whole encoding. Keep this decimal allowlist so adding an
-    // integer aggregate cannot enable it here without checking its partials against canonical decimal
-    // execution. Every other decimal aggregate uses the default path.
-    if !(aggregate_fn.is::<MinMax>()
-        || aggregate_fn.is::<Min>()
-        || aggregate_fn.is::<Max>()
-        || aggregate_fn.is::<IsConstant>()
-        || aggregate_fn.is::<IsSorted>())
-    {
-        return Ok(None);
-    }
-
-    let partial = aggregate_values(aggregate_fn, values, logical_dtype, ctx)?;
-
-    Ok(Some(partial))
-}
-
-/// Computes a child partial and casts it to the logical aggregate state dtype.
-fn aggregate_values(
-    aggregate_fn: &AggregateFnRef,
-    values: &ArrayRef,
-    logical_dtype: &DType,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    let partial_dtype = aggregate_fn.state_dtype(logical_dtype).vortex_expect(
-        "the served aggregate accepts the logical dtype when it accepts the narrower values",
-    );
-
-    if let Some(options) = aggregate_fn.as_opt::<MinMax>() {
-        return min_max_partial(values, *options, logical_dtype, partial_dtype, ctx);
-    }
-
-    let mut accumulator = aggregate_fn.accumulator(values.dtype())?;
-    accumulator.accumulate(values, ctx)?;
-
-    accumulator.flush()?.cast(&partial_dtype)
-}
-
-/// Computes a decimal [`Sum`] batch partial without materializing the widened array.
-///
-/// Checked arithmetic overflow or a batch total outside the result precision produces null.
-/// Null rows are skipped, and empty or all-null batches produce zero.
-fn decimal_sum_partial(
-    values: &ArrayRef,
-    options: &NumericalAggregateOpts,
-    logical_dtype: &DType,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    // Sum converts each stored value to the accumulator width selected by these logical dtypes
-    // before adding it. The child width never limits the sum. Widen preserves values, scale, and
-    // validity, so the additions, precision checks, and output dtype match the widened array.
-    let dtypes = AggregateDTypes::try_new(&Sum, options, logical_dtype.clone())?;
-    let args = dtypes.args(options);
-    let values = values.clone().execute::<Columnar>(ctx)?;
-
-    let mut partial = Sum.empty_partial(args)?;
-    Sum.accumulate(args, &mut partial, &values, ctx)?;
-
-    Sum.to_scalar(args, &partial)
-}
-
-/// Builds a logical [`MinMax`] partial from the child's cached or computed extrema.
-///
-/// [`min_max`] uses exact cached extrema before scanning the child. Extrema have the non-nullable
-/// logical dtype, even for nullable inputs. A batch with no valid values has a null partial.
-fn min_max_partial(
-    values: &ArrayRef,
-    options: NumericalAggregateOpts,
-    logical_dtype: &DType,
-    partial_dtype: DType,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    let Some(MinMaxResult { min, max }) = min_max(values, ctx, options)? else {
-        return Ok(Scalar::null(partial_dtype));
-    };
-
-    let element_dtype = logical_dtype.as_nonnullable();
-    let extrema = vec![min.cast(&element_dtype)?, max.cast(&element_dtype)?];
-
-    Ok(Scalar::struct_(partial_dtype, extrema))
 }
 
 /// Returns whether the [`Sum`] of the values of `batch` equals the sum of the canonical batch.

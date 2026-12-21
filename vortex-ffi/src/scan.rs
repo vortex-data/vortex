@@ -13,6 +13,7 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_schema::ArrowError;
 use arrow_schema::Field;
 use futures::StreamExt;
+use roaring::RoaringTreemap;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::VortexSessionExecute;
@@ -45,6 +46,7 @@ use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::expression::vx_expression;
 use crate::session::vx_session;
+use crate::string::vx_view;
 
 pub enum VxScan {
     Pending(Box<dyn DataSourceScan>),
@@ -99,20 +101,26 @@ pub enum vx_scan_selection_include {
     VX_SELECTION_INCLUDE_RANGE = 1,
     /// Exclude rows at the indices in vx_scan_selection.idx.
     VX_SELECTION_EXCLUDE_RANGE = 2,
+    /// Include rows in vx_scan_selection.roaring_bitmap.
+    VX_SELECTION_INCLUDE_ROARING = 3,
+    /// Exclude rows in vx_scan_selection.roaring_bitmap.
+    VX_SELECTION_EXCLUDE_ROARING = 4,
 }
 
 /// Scan row selection.
-/// "idx" is copied while calling vx_data_source_scan and can be freed after.
+/// The caller may free the selection data once vx_data_source_scan returns.
 #[repr(C)]
 #[cfg_attr(test, derive(Default))]
 pub struct vx_scan_selection {
-    /// Used only when "include" is not VX_SELECTION_INCLUDE_ALL.
-    /// If set, must point to an array of len "idx_len" row_indices.
+    /// Selection mode. VX_SELECTION_INCLUDE_ALL ignores the remaining fields.
+    pub include: vx_scan_selection_include,
+    /// Strictly increasing row indices for *_RANGE modes.
     /// May be NULL when idx_len is 0.
     pub idx: *const u64,
-    /// Used only when "include" is not VX_SELECTION_INCLUDE_ALL
+    /// Number of row indices in idx for *_RANGE modes.
     pub idx_len: usize,
-    pub include: vx_scan_selection_include,
+    /// Portable Roaring64 bytes for *_ROARING modes.
+    pub roaring_bitmap: vx_view,
 }
 
 /// Scan options. All fields are optional. To return everything,
@@ -167,6 +175,12 @@ fn selection_indices(selection: &vx_scan_selection) -> VortexResult<StrictSorted
     StrictSortedBuffer::try_new(Buffer::copy_from(buf))
 }
 
+fn selection_roaring(selection: &vx_scan_selection) -> VortexResult<RoaringTreemap> {
+    // SAFETY: The caller keeps the bitmap bytes alive until vx_data_source_scan returns.
+    let bytes = unsafe { selection.roaring_bitmap.as_bytes()? };
+    Ok(RoaringTreemap::deserialize_from(bytes)?)
+}
+
 fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
     if opts.is_null() {
         return Ok(ScanRequest::default());
@@ -193,6 +207,12 @@ fn scan_request(opts: *const vx_scan_options) -> VortexResult<ScanRequest> {
         }
         vx_scan_selection_include::VX_SELECTION_EXCLUDE_RANGE => {
             Selection::ExcludeByIndex(selection_indices(selection)?)
+        }
+        vx_scan_selection_include::VX_SELECTION_INCLUDE_ROARING => {
+            Selection::IncludeRoaring(selection_roaring(selection)?)
+        }
+        vx_scan_selection_include::VX_SELECTION_EXCLUDE_ROARING => {
+            Selection::ExcludeRoaring(selection_roaring(selection)?)
         }
     };
 
@@ -443,6 +463,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+    use roaring::RoaringTreemap;
     use rstest::rstest;
     use tempfile::NamedTempFile;
     use vortex::VortexSessionDefault;
@@ -453,6 +474,9 @@ mod tests {
     use vortex::array::arrays::VarBinViewArray;
     use vortex::array::validity::Validity;
     use vortex::error::VortexResult;
+    use vortex::expr::col;
+    use vortex::expr::gt_eq;
+    use vortex::expr::lit;
     use vortex::scan::selection::Selection;
     use vortex::session::SessionExt;
     use vortex::session::SessionVar;
@@ -470,11 +494,16 @@ mod tests {
     use crate::dtype::vx_dtype;
     use crate::dtype::vx_dtype_free;
     use crate::expression::vx_binary_operator;
+    use crate::expression::vx_expression;
     use crate::expression::vx_expression_binary;
     use crate::expression::vx_expression_free;
     use crate::expression::vx_expression_get_item;
     use crate::expression::vx_expression_literal;
+    use crate::expression::vx_expression_merge;
+    use crate::expression::vx_expression_pack;
     use crate::expression::vx_expression_root;
+    use crate::expression::vx_expression_row_idx;
+    use crate::expression::vx_expression_select;
     use crate::scalar::vx_scalar_free;
     use crate::scalar::vx_scalar_new_u64;
     use crate::scan::vx_data_source_scan;
@@ -774,6 +803,61 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn test_row_indices_with_selection_and_filter() -> VortexResult<()> {
+        let heights = PrimitiveArray::from_option_iter([Some(20_000u64), Some(30_000)]);
+        let positions = PrimitiveArray::from_iter([100u64, 150]);
+        let expected = StructArray::from_fields(&[
+            ("height", heights.into_array()),
+            ("position", positions.into_array()),
+        ])?;
+
+        // SAFETY: The names and child handles live through each constructor call.
+        let projection = unsafe {
+            let root = vx_expression_root();
+            let height = vx_view::from_str("height");
+            let selected = vx_expression_select(&raw const height, 1, root);
+            vx_expression_free(root);
+
+            let name = vx_view::from_str("position");
+            let row = vx_expression_row_idx().cast_const();
+            let packed = vx_expression_pack(&raw const name, &raw const row, 1, false);
+            vx_expression_free(row);
+
+            let children = [selected.cast_const(), packed.cast_const()];
+            let projection = vx_expression_merge(children.as_ptr(), children.len());
+            vx_expression_free(selected);
+            vx_expression_free(packed);
+            assert!(!projection.is_null());
+            projection
+        };
+        let filter = vx_expression::new(gt_eq(col("age"), lit(100u64)));
+        let indices = [5u64, 100, 150];
+        let opts = vx_scan_options {
+            projection,
+            filter,
+            selection: vx_scan_selection {
+                include: vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE,
+                idx: indices.as_ptr(),
+                idx_len: indices.len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (array, _) = scan(&raw const opts);
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(vx_array::as_ref(array), expected, &mut ctx);
+        // SAFETY: We own the returned array and both expressions, and the scan has finished.
+        unsafe {
+            vx_array_free(array);
+            vx_expression_free(filter);
+            vx_expression_free(projection);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_row_range() {
         let opts = vx_scan_options {
             row_range_begin: 50,
@@ -793,9 +877,10 @@ mod tests {
         let indices = [0u64, 50, 100, 150, 199];
         let opts = vx_scan_options {
             selection: vx_scan_selection {
+                include: vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE,
                 idx: indices.as_ptr(),
                 idx_len: indices.len(),
-                include: vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -807,6 +892,73 @@ mod tests {
     }
 
     #[rstest]
+    #[case(vx_scan_selection_include::VX_SELECTION_INCLUDE_ROARING, true)]
+    #[case(vx_scan_selection_include::VX_SELECTION_EXCLUDE_ROARING, false)]
+    fn test_roaring_selection(
+        #[case] include: vx_scan_selection_include,
+        #[case] selected: bool,
+    ) -> VortexResult<()> {
+        let mut bytes = Vec::new();
+        RoaringTreemap::from_iter([1, 3, 1 << 32]).serialize_into(&mut bytes)?;
+        let opts = vx_scan_options {
+            selection: vx_scan_selection {
+                include,
+                roaring_bitmap: vx_view::from_bytes(&bytes),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let selection = super::scan_request(&raw const opts)?.selection;
+        drop(bytes);
+        assert_eq!(selection.contains(1), selected);
+        assert_eq!(selection.contains(2), !selected);
+        assert_eq!(selection.contains(1 << 32), selected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_truncated_roaring_selection() {
+        let opts = vx_scan_options {
+            selection: vx_scan_selection {
+                include: vx_scan_selection_include::VX_SELECTION_INCLUDE_ROARING,
+                roaring_bitmap: vx_view::from_bytes(&[0; 7]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(super::scan_request(&raw const opts).is_err());
+    }
+
+    #[rstest]
+    #[case(vx_scan_selection_include::VX_SELECTION_INCLUDE_ROARING, &[10, 13])]
+    #[case(vx_scan_selection_include::VX_SELECTION_EXCLUDE_ROARING, &[11, 12, 14])]
+    #[cfg_attr(miri, ignore)]
+    fn test_scan_with_roaring_selection(
+        #[case] include: vx_scan_selection_include,
+        #[case] expected_indices: &[usize],
+    ) -> VortexResult<()> {
+        let mut bytes = Vec::new();
+        RoaringTreemap::from_iter([5, 10, 13, 15]).serialize_into(&mut bytes)?;
+        let opts = vx_scan_options {
+            row_range_begin: 10,
+            row_range_end: 15,
+            selection: vx_scan_selection {
+                include,
+                roaring_bitmap: vx_view::from_bytes(&bytes),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (array, source) = scan(&raw const opts);
+        let expected = expected_rows(&source, expected_indices);
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(vx_array::as_ref(array), expected, &mut ctx);
+        // SAFETY: The scan returned an owned array that we no longer use.
+        unsafe { vx_array_free(array) };
+        Ok(())
+    }
+
+    #[rstest]
     #[case(vx_scan_selection_include::VX_SELECTION_INCLUDE_RANGE, true)]
     #[case(vx_scan_selection_include::VX_SELECTION_EXCLUDE_RANGE, false)]
     fn test_empty_selection_with_null_pointer(
@@ -815,9 +967,10 @@ mod tests {
     ) -> VortexResult<()> {
         let opts = vx_scan_options {
             selection: vx_scan_selection {
+                include,
                 idx: ptr::null(),
                 idx_len: 0,
-                include,
+                ..Default::default()
             },
             ..Default::default()
         };

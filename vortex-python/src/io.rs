@@ -13,6 +13,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pyfunction;
+use pyo3::types::PyString;
 use pyo3_object_store::PyObjectStore;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
@@ -241,6 +242,22 @@ impl<'py> FromPyObject<'_, 'py> for AnyVortexStore {
     }
 }
 
+/// A single edition name or a sequence of names, in selection order.
+#[derive(Default)]
+pub(crate) struct EditionNames(Vec<String>);
+
+impl<'py> FromPyObject<'_, 'py> for EditionNames {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_instance_of::<PyString>() {
+            Ok(Self(vec![obj.extract()?]))
+        } else {
+            obj.extract().map(Self)
+        }
+    }
+}
+
 /// Write an array to a Vortex file.
 ///
 /// Parameters
@@ -255,10 +272,10 @@ impl<'py> FromPyObject<'_, 'py> for AnyVortexStore {
 /// store : vortex.store.AzureStore | vortex.store.CosStore | vortex.store.GCSStore | vortex.store.HfStore | vortex.store.HTTPStore | vortex.store.LocalStore | vortex.store.MemoryStore | vortex.store.S3Store | None
 ///     An optional object store configuration to use for writing the output.
 ///
-/// edition : str | None
-///     An optional Vortex edition, for example ``"core2025.10.0"``. The file then contains only
-///     the formats of this edition, so that older Vortex readers can read it. If None, the
-///     default edition is used.
+/// edition : str | Sequence[str] | None
+///     One edition name or a sequence such as ``["preview", "unstable"]``.
+///     The last name in each family wins. Other families keep their defaults.
+///     ``None`` and an empty sequence use the defaults.
 ///
 /// Examples
 /// --------
@@ -300,9 +317,9 @@ pub fn write<'py>(
     iter: &Bound<'py, PyAny>,
     path: &str,
     store: Option<AnyVortexStore>,
-    edition: Option<&str>,
+    edition: Option<EditionNames>,
 ) -> PyVortexResult<()> {
-    write_inner(py, iter, path, store, edition, None)
+    write_inner(py, iter, path, store, &edition.unwrap_or_default().0, None)
 }
 
 /// Write a Vortex file to a caller-provided binary output stream.
@@ -317,19 +334,19 @@ pub fn write<'py>(
 ///     The data to write.
 /// output : object
 ///     The binary file object that receives the encoded bytes. No seeking is needed.
-/// edition : str | None
-///     The Vortex edition to write, or ``None`` for the default.
+/// edition : str | Sequence[str] | None
+///     One or more edition names, as in :func:`vortex.io.write`. Defaults to ``None``.
 #[pyfunction]
 #[pyo3(signature = (iter, output, *, edition = None))]
 fn write_to<'py>(
     py: Python<'py>,
     iter: &Bound<'py, PyAny>,
     output: &Bound<'py, PyAny>,
-    edition: Option<String>,
+    edition: Option<EditionNames>,
 ) -> PyVortexResult<()> {
     PyVortexWriteOptions {
         use_compact_encodings: false,
-        edition,
+        editions: edition.unwrap_or_default().0,
     }
     .write_to(py, iter, output)
 }
@@ -343,7 +360,7 @@ fn write_to<'py>(
 #[pyclass(name = "VortexWriteOptions", module = "io", frozen)]
 pub(crate) struct PyVortexWriteOptions {
     use_compact_encodings: bool,
-    edition: Option<String>,
+    editions: Vec<String>,
 }
 
 #[pymethods]
@@ -353,7 +370,7 @@ impl PyVortexWriteOptions {
     pub fn default() -> Self {
         Self {
             use_compact_encodings: false,
-            edition: None,
+            editions: Vec::new(),
         }
     }
 
@@ -388,24 +405,24 @@ impl PyVortexWriteOptions {
     pub fn compact() -> Self {
         Self {
             use_compact_encodings: true,
-            edition: None,
+            editions: Vec::new(),
         }
     }
 
-    /// Return a copy of these options that writes with the Vortex edition ``edition``.
+    /// Return a copy of these options with the given editions enabled.
     ///
-    /// The file then contains only the formats of this edition, so that older Vortex readers can
-    /// read it. For example, ``"core2025.10.0"`` writes files that Vortex 0.73 can read.
+    /// Each name replaces the previous selection for its family, including selections from
+    /// earlier calls. Other families are unchanged.
     ///
     /// Parameters
     /// ----------
-    /// edition : str
-    ///     The name of the edition, for example ``"core2025.10.0"``.
+    /// edition : str | Sequence[str]
+    ///     One name such as ``"core2025.10.0"`` or a sequence of names.
     ///
     /// Raises
     /// ------
     /// ValueError
-    ///     If Vortex does not know the edition.
+    ///     If any edition is unknown.
     ///
     /// Examples
     /// --------
@@ -413,12 +430,14 @@ impl PyVortexWriteOptions {
     /// >>> import vortex as vx
     /// >>> a = vx.array([0, 1, 2, 3, None, 4])
     /// >>> vx.io.VortexWriteOptions.default().with_edition("core2025.10.0").write(a, "a.vortex") # doctest: +SKIP
-    pub fn with_edition(&self, edition: String) -> PyResult<Self> {
-        write_session(Some(&edition)).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    pub fn with_edition(&self, edition: EditionNames) -> PyResult<Self> {
+        let mut editions = self.editions.clone();
+        editions.extend(edition.0);
+        write_session(&editions).map_err(|error| PyValueError::new_err(error.to_string()))?;
 
         Ok(Self {
             use_compact_encodings: self.use_compact_encodings,
-            edition: Some(edition),
+            editions,
         })
     }
 
@@ -465,7 +484,7 @@ impl PyVortexWriteOptions {
         path: &str,
         store: Option<AnyVortexStore>,
     ) -> PyVortexResult<()> {
-        write_inner(py, iter, path, store, self.edition.as_deref(), Some(self))
+        write_inner(py, iter, path, store, &self.editions, Some(self))
     }
 
     /// Write a Vortex file to a binary output stream with these options.
@@ -478,7 +497,7 @@ impl PyVortexWriteOptions {
         output: &Bound<'py, PyAny>,
     ) -> PyVortexResult<()> {
         let output = PyWritable::try_new(output)?;
-        let session = write_session(self.edition.as_deref())?;
+        let session = write_session(&self.editions)?;
         let iter = WriteInput::validate(iter)?.into_array_iter(py)?;
         py.detach(|| {
             self.write_options(&session)
@@ -523,10 +542,10 @@ fn write_inner<'py>(
     iter: &Bound<'py, PyAny>,
     path: &str,
     store: Option<AnyVortexStore>,
-    edition: Option<&str>,
+    editions: &[String],
     options: Option<&PyVortexWriteOptions>,
 ) -> PyVortexResult<()> {
-    let session = write_session(edition)?;
+    let session = write_session(editions)?;
     let resolved = resolve_store(path, store.map(|x| x.into_inner()))?;
     let input = WriteInput::validate(iter)?;
     let write_options = match options {

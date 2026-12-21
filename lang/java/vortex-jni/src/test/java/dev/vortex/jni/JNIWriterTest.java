@@ -22,6 +22,7 @@ import dev.vortex.api.VortexWriteSummary;
 import dev.vortex.api.VortexWriter;
 import dev.vortex.arrow.ArrowAllocation;
 import dev.vortex.io.NativeWritable;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -38,6 +39,7 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.DurationVector;
 import org.apache.arrow.vector.FixedSizeBinaryVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarBinaryVector;
@@ -49,6 +51,7 @@ import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.complex.impl.UnionMapWriter;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -548,6 +551,71 @@ public final class JNIWriterTest {
 
         DataSource ds = DataSource.open(session, writePath);
         assertEquals(new DataSource.RowCount.Exact(3L), ds.rowCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWriterEditionsAreLocal(boolean toStream) throws IOException {
+        final class Sink extends ByteArrayOutputStream implements NativeWritable {}
+
+        Session session = Session.create();
+        session.enableEdition("core2025.10.0");
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        String path = tempDir.resolve("mixed.vortex").toUri().toString();
+        Sink sink = new Sink();
+        // Map requires a newer core edition and duration requires unstable.
+        Schema schema = new Schema(List.of(
+                mapSchema().findField("map"), Field.nullable("elapsed", new ArrowType.Duration(TimeUnit.MICROSECOND))));
+        VortexWriter.Builder builder = toStream
+                ? VortexWriter.builder(session, sink, schema, allocator)
+                : VortexWriter.builder(session, path, schema, allocator);
+        try (VortexWriter writer = builder.editions("core2026.08.2", "unstable").build();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            DurationVector elapsed = (DurationVector) root.getVector("elapsed");
+            elapsed.allocateNew(3);
+            elapsed.setSafe(0, 42L);
+            elapsed.setSafe(1, 43L);
+            elapsed.setSafe(2, 44L);
+            populateMapRoot(root);
+            writer.writeBatch(root, allocator);
+            assertEquals(3L, writer.finish().rowCount());
+        }
+        if (toStream) {
+            assertTrue(sink.size() > 0);
+        } else {
+            try (DataSource source = DataSource.open(session, path)) {
+                assertEquals(new DataSource.RowCount.Exact(3L), source.rowCount());
+            }
+        }
+
+        VortexWriter.Builder original = toStream
+                ? VortexWriter.builder(session, new Sink(), schema, allocator)
+                : VortexWriter.builder(session, path, schema, allocator);
+        IOException rejected = assertThrows(IOException.class, original::build);
+        assertTrue(rejected.getCause().getMessage().contains("Map DType not permitted"));
+    }
+
+    @Test
+    public void testUnknownEditionLeavesSessionUnchanged() throws IOException {
+        Session session = Session.create();
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        String path = tempDir.resolve("editions.vortex").toUri().toString();
+        Schema schema = new Schema(List.of(Field.nullable("elapsed", new ArrowType.Duration(TimeUnit.MICROSECOND))));
+
+        RuntimeException error =
+                assertThrows(RuntimeException.class, () -> session.enableEditions("unstable", "unknown"));
+        assertTrue(error.getMessage().contains("Unknown Vortex edition: unknown"));
+        IOException rejected =
+                assertThrows(IOException.class, () -> VortexWriter.builder(session, path, schema, allocator)
+                        .build());
+        assertTrue(rejected.getCause().getMessage().contains("vortex.duration not permitted"));
+
+        session.enableEditions("unstable", "preview");
+        try (VortexWriter writer = VortexWriter.builder(session, path, schema, allocator)
+                .editions("core2026.08.3")
+                .build()) {
+            assertEquals(0L, writer.finish().rowCount());
+        }
     }
 
     /** The compact strategy trades read throughput for size, and the file it writes reads like any other. */

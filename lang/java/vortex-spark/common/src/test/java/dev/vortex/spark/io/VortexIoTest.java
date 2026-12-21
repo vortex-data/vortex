@@ -17,10 +17,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.SerializableWritable;
+import org.apache.spark.SparkConf;
+import org.apache.spark.serializer.JavaSerializer;
+import org.apache.spark.serializer.KryoSerializer;
+import org.apache.spark.serializer.SerializerInstance;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import scala.reflect.ClassTag;
+import scala.reflect.ClassTag$;
 
 final class VortexIoTest {
     @TempDir
@@ -139,6 +147,23 @@ final class VortexIoTest {
         assertEquals(4, shipped.readConcurrency());
         assertEquals(3, shipped.splitConcurrency());
         assertEquals("https://storage.example", shipped.hadoopConf().get("fs.s3a.endpoint"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void broadcastConfigurationSurvivesSparkSerialization(boolean kryo) {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.s3a.endpoint", "https://storage.example");
+        SparkConf sparkConf = new SparkConf(false);
+        SerializerInstance serializer =
+                (kryo ? new KryoSerializer(sparkConf) : new JavaSerializer(sparkConf)).newInstance();
+        ClassTag<SerializableWritable<Configuration>> tag = ClassTag$.MODULE$.apply(SerializableWritable.class);
+
+        // A local task can reuse the driver's broadcast object. Round-trip it as a remote executor would.
+        SerializableWritable<Configuration> shipped =
+                serializer.deserialize(serializer.serialize(VortexIo.broadcastValue(conf), tag), tag);
+
+        assertEquals("https://storage.example", shipped.value().get("fs.s3a.endpoint"));
     }
 
     private static VortexOptions options(String key, String value) {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 //! End-to-end file tests for edition-gated UUID writing (`FixedSizeList(u8)[16]` under default
-//! editions, `FixedSizeBinary[16]` under `UNSTABLE`) and read-side legacy upgrade.
+//! editions, `FixedSizeBinary[16]` under `PREVIEW`) and read-side legacy upgrade.
 
 #![cfg(feature = "files")]
 #![allow(clippy::tests_outside_test_module)]
@@ -31,7 +31,7 @@ use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::dtype::extension::ExtDType;
-use vortex::editions::UNSTABLE;
+use vortex::editions::PREVIEW;
 use vortex::encodings::uuid::Uuid;
 use vortex::encodings::uuid::UuidMetadata;
 use vortex::error::VortexExpect;
@@ -204,7 +204,7 @@ async fn default_edition_writes_fsl_and_upgrades_on_read() -> VortexResult<()> {
 }
 
 #[tokio::test]
-async fn nested_uuid_and_unstable_edition_gate() -> VortexResult<()> {
+async fn nested_uuid_and_preview_edition_gate() -> VortexResult<()> {
     let default_session = VortexSession::default();
     let mut ctx = default_session.create_execution_ctx();
     let uuid_dtype =
@@ -269,11 +269,11 @@ async fn nested_uuid_and_unstable_edition_gate() -> VortexResult<()> {
         &mut default_session.create_execution_ctx()
     );
 
-    // UNSTABLE edition writes FixedSizeBinary[16] directly on disk.
-    let unstable_session = VortexSession::default();
-    unstable_session.enable_edition(UNSTABLE)?;
+    // PREVIEW edition writes FixedSizeBinary[16] directly on disk.
+    let preview_session = VortexSession::default();
+    preview_session.enable_edition(PREVIEW)?;
     let mut fsb_bytes = ByteBufferMut::empty();
-    unstable_session
+    preview_session
         .write_options()
         .write(&mut fsb_bytes, table.clone().to_array_stream())
         .await?;
