@@ -155,7 +155,6 @@ use vortex_layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
-use vortex_session::registry::Id;
 use vortex_session::registry::ReadContext;
 use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
@@ -3236,7 +3235,7 @@ async fn write_custom_raw_segment_passthrough() -> VortexResult<()> {
     let source = PrimitiveArray::from_iter([1i64, 2, 3]).into_array();
     let mut src_buf = ByteBufferMut::empty();
     // Put the primitive encoding at index zero, ahead of the sorted session IDs.
-    let primitive = Id::new_static("vortex.primitive");
+    let primitive = source.encoding_id();
     SESSION
         .write_options()
         .write_custom(
