@@ -422,7 +422,6 @@ async fn plaintext_cache() -> VortexResult<()> {
     assert_reads_all(&file).await?;
     assert!(cache.plaintext_hits.load(Ordering::Relaxed) > before);
 
-
     // Without the column key, its segments stay out of the plaintext cache and the other
     // fields remain readable.
     let (file, _) = open_with_cache(
