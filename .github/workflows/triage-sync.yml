@@ -17,10 +17,10 @@ name: Triage sync
 #   with ANTHROPIC_ORGANIZATION_ID and ANTHROPIC_SERVICE_ACCOUNT_ID
 
 on:
-  # Uncomment the schedule after the two-week on-call break. Joe takes the first shift.
-  # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
-  # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
+  # Uncomment the schedule to resume triage after the two-week break.
   # schedule:
+    # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
+    # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
   #   - cron: "2-59/5 7-23 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -40,10 +40,6 @@ on:
         description: Only delete every message that this bot posted in the channel
         type: boolean
         default: false
-
-# Clear ONCALL_LOGIN after Joe's shift to use SLACK_TRIAGE_ONCALL_ID again.
-env:
-  ONCALL_LOGIN: joseph-isaacs
 
 permissions: { }
 
@@ -78,8 +74,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_TRIAGE_BOT_TOKEN }}
           SLACK_USERS_JSON: ${{ secrets.SLACK_TRIAGE_USERS_JSON }}
-          ONCALL_SLACK_ID: &oncall >-
-            ${{ fromJSON(secrets.SLACK_TRIAGE_USERS_JSON || '{}')[env.ONCALL_LOGIN] || vars.SLACK_TRIAGE_ONCALL_ID }}
+          ONCALL_SLACK_ID: ${{ vars.SLACK_TRIAGE_ONCALL_ID }}
           CHANNEL_ID: ${{ vars.SLACK_TRIAGE_CHANNEL_ID }}
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_TRIAGE }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
@@ -166,7 +161,7 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_TRIAGE_BOT_TOKEN }}
           CHANNEL_ID: ${{ vars.SLACK_TRIAGE_CHANNEL_ID }}
-          ONCALL_SLACK_ID: *oncall
+          ONCALL_SLACK_ID: ${{ vars.SLACK_TRIAGE_ONCALL_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           mention=""
