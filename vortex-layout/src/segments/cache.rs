@@ -7,25 +7,17 @@ use std::task::Poll;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::poll_fn;
-#[cfg(feature = "moka")]
-use moka::future::Cache;
-#[cfg(feature = "moka")]
-use moka::future::CacheBuilder;
-#[cfg(feature = "moka")]
-use moka::policy::EvictionPolicy;
-#[cfg(feature = "moka")]
-use rustc_hash::FxBuildHasher;
+use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
-#[cfg(feature = "moka")]
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
-#[cfg(any(test, feature = "moka"))]
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_metrics::Counter;
 use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
+use vortex_utils::cache::EvictionPolicy;
+use vortex_utils::cache::WeightedCache;
 
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
@@ -40,9 +32,9 @@ use crate::segments::SegmentSource;
 /// `VortexOpenOptions::with_segment_cache`. A [`SegmentId`] is unique only within one file, so a
 /// cache that many files share must also key its entries by file. Give each file its own
 /// implementation of this trait that holds the [`SegmentSourceId`] of that file and adds it to
-/// the key, as `MokaSegmentCache::for_file` does with `FileSegmentCache`.
+/// the key, as [`InMemorySegmentCache::for_file`] does with [`FileSegmentCache`].
 ///
-/// The Python bindings accept only a `MokaSegmentCache`. A cache written in Python can use the
+/// The Python bindings accept only an [`InMemorySegmentCache`]. A cache written in Python can use the
 /// same design as `PyReadable` in `vortex-python`:
 ///
 /// - The Python object has the methods `get(key: str, segment_id: int) -> Buffer | None` and
@@ -82,8 +74,7 @@ impl SegmentCache for NoOpSegmentCache {
     }
 }
 
-/// Which segments a [`MokaSegmentCache`] evicts when it is full.
-#[cfg(feature = "moka")]
+/// Which segments an [`InMemorySegmentCache`] evicts when it is full.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SegmentEviction {
     /// Admit every new segment and evict the least recently used. Suits a cache shared by readers
@@ -129,34 +120,28 @@ impl From<Arc<str>> for SegmentSourceId {
     }
 }
 
-/// An in-memory Moka cache of segments, capped by total buffer bytes, that any number of files can
+/// An in-memory cache of segments, capped by total buffer bytes, that any number of files can
 /// share.
 ///
 /// A [`SegmentId`] is unique only within one file, so files use the cache through a
 /// [`FileSegmentCache`] from [`Self::for_file`], which adds a [`SegmentSourceId`]. Opening the
 /// same file again with the same ID reuses the segments an earlier open read.
-#[cfg(feature = "moka")]
 #[derive(Clone)]
-pub struct MokaSegmentCache(Cache<(SegmentSourceId, SegmentId), ByteBuffer, FxBuildHasher>);
+pub struct InMemorySegmentCache(
+    Arc<Mutex<WeightedCache<(SegmentSourceId, SegmentId), ByteBuffer>>>,
+);
 
-#[cfg(feature = "moka")]
-impl MokaSegmentCache {
-    /// Construct a Moka-backed cache capped by total buffer bytes.
+impl InMemorySegmentCache {
+    /// Construct an in-memory cache capped by total buffer bytes.
     pub fn new(max_capacity_bytes: u64, eviction: SegmentEviction) -> Self {
-        let eviction_policy = match eviction {
-            SegmentEviction::Lru => EvictionPolicy::lru(),
-            SegmentEviction::TinyLfu => EvictionPolicy::tiny_lfu(),
+        let policy = match eviction {
+            SegmentEviction::Lru => EvictionPolicy::Lru,
+            SegmentEviction::TinyLfu => EvictionPolicy::TinyLfu,
         };
-        Self(
-            CacheBuilder::new(max_capacity_bytes)
-                .name("vortex-segment-cache")
-                .weigher(|_, buffer: &ByteBuffer| {
-                    u32::try_from(buffer.backing_capacity().min(u32::MAX as usize))
-                        .vortex_expect("must fit")
-                })
-                .eviction_policy(eviction_policy)
-                .build_with_hasher(FxBuildHasher),
-        )
+        Self(Arc::new(Mutex::new(WeightedCache::new(
+            max_capacity_bytes,
+            policy,
+        ))))
     }
 
     /// The view of this cache for the file identified by `source_id`.
@@ -168,58 +153,52 @@ impl MokaSegmentCache {
     }
 
     /// The total backing bytes retained by the cached segments.
-    ///
-    /// Recent inserts and evictions may not be counted yet; call [`Self::run_pending_tasks`] first
-    /// for an exact value.
     pub fn weighted_size(&self) -> u64 {
-        self.0.weighted_size()
+        self.0.lock().weighted_size()
     }
 
-    /// The number of cached segments, with the same caveat as [`Self::weighted_size`].
+    /// The number of cached segments.
     pub fn entry_count(&self) -> u64 {
-        self.0.entry_count()
-    }
-
-    /// Apply pending inserts and evictions, so that the counts are exact.
-    pub async fn run_pending_tasks(&self) {
-        self.0.run_pending_tasks().await;
+        self.0.lock().len() as u64
     }
 
     /// Remove every cached segment.
     pub fn invalidate_all(&self) {
-        self.0.invalidate_all();
+        let drained = self.0.lock().clear();
+        drop(drained);
     }
 }
 
-/// One file's view of a [`MokaSegmentCache`]; see [`MokaSegmentCache::for_file`].
-#[cfg(feature = "moka")]
+/// One file's view of an [`InMemorySegmentCache`]; see [`InMemorySegmentCache::for_file`].
 #[derive(Clone)]
 pub struct FileSegmentCache {
-    cache: MokaSegmentCache,
+    cache: InMemorySegmentCache,
     source_id: SegmentSourceId,
 }
 
-#[cfg(feature = "moka")]
 #[async_trait]
 impl SegmentCache for FileSegmentCache {
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
-        Ok(self.cache.0.get(&(self.source_id.clone(), id)).await)
+        let key = (self.source_id.clone(), id);
+        Ok(self.cache.0.lock().get(&key).cloned())
     }
 
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
-        self.cache
+        let buffer = detach_if_oversized(buffer);
+        let weight = buffer.backing_capacity() as u64;
+        let displaced = self
+            .cache
             .0
-            .insert((self.source_id.clone(), id), detach_if_oversized(buffer))
-            .await;
+            .lock()
+            .insert((self.source_id.clone(), id), buffer, weight);
+        drop(displaced);
         Ok(())
     }
 }
 
 // Detach slices whose excess backing exceeds 25% of len() (or alignment over-allocation).
-#[cfg(feature = "moka")]
 const MAX_BACKING_SLACK_DIVISOR: usize = 4;
 
-#[cfg(feature = "moka")]
 fn detach_if_oversized(buffer: ByteBuffer) -> ByteBuffer {
     let alignment_slack = buffer
         .alignment()
@@ -347,16 +326,16 @@ mod tests {
     use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::VortexExpect;
 
     use super::*;
 
-    #[cfg(feature = "moka")]
     #[rstest]
     #[case::lru(SegmentEviction::Lru)]
     #[case::tiny_lfu(SegmentEviction::TinyLfu)]
     #[tokio::test]
     async fn shared_cache_separates_files(#[case] eviction: SegmentEviction) -> VortexResult<()> {
-        let shared = MokaSegmentCache::new(1 << 20, eviction);
+        let shared = InMemorySegmentCache::new(1 << 20, eviction);
         let a = shared.for_file("a");
         let b = shared.for_file("b");
         let id = SegmentId::from(0);
@@ -374,7 +353,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "moka")]
     #[rstest]
     #[case::lru(SegmentEviction::Lru)]
     #[case::tiny_lfu(SegmentEviction::TinyLfu)]
@@ -382,14 +360,13 @@ mod tests {
     async fn shared_cache_is_capped_by_bytes(
         #[case] eviction: SegmentEviction,
     ) -> VortexResult<()> {
-        let shared = MokaSegmentCache::new(1000, eviction);
+        let shared = InMemorySegmentCache::new(1000, eviction);
         let file = shared.for_file("file");
         for i in 0..10u32 {
             file.put(SegmentId::from(i), ByteBuffer::copy_from(vec![0u8; 400]))
                 .await?;
         }
 
-        shared.run_pending_tasks().await;
         assert!(shared.weighted_size() <= 1000);
         assert!(shared.entry_count() <= 2);
 
@@ -400,7 +377,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "moka")]
     fn shares_allocation(inner: &ByteBuffer, outer: &ByteBuffer) -> bool {
         outer
             .as_slice()
@@ -408,14 +384,13 @@ mod tests {
             .contains(&inner.as_slice().as_ptr())
     }
 
-    #[cfg(feature = "moka")]
     #[tokio::test]
     async fn shared_cache_detaches_oversized_slice() -> VortexResult<()> {
         let coalesced = ByteBuffer::copy_from_aligned(vec![7u8; 1 << 20], Alignment::new(64));
         let segment = coalesced.slice(4096..4096 + 128);
         assert!(shares_allocation(&segment, &coalesced));
 
-        let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let cache = InMemorySegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
         cache.put(SegmentId::from(0), segment.clone()).await?;
 
         let cached = cache
@@ -428,7 +403,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "moka")]
     #[rstest]
     #[case::small_default_align(16, 1)]
     #[case::small_large_align(16, 4096)]
@@ -439,7 +413,7 @@ mod tests {
         #[case] alignment: usize,
     ) -> VortexResult<()> {
         let segment = ByteBuffer::copy_from_aligned(vec![9u8; len], Alignment::new(alignment));
-        let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let cache = InMemorySegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
         cache.put(SegmentId::from(0), segment.clone()).await?;
 
         let cached = cache
@@ -451,22 +425,19 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "moka")]
     #[tokio::test]
     async fn shared_cache_weighs_by_backing_capacity() -> VortexResult<()> {
-        let shared = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru);
+        let shared = InMemorySegmentCache::new(1 << 20, SegmentEviction::Lru);
         let file = shared.for_file("file");
 
         let tight = ByteBuffer::copy_from_aligned(vec![1u8; 64], Alignment::new(4096));
         assert!(tight.backing_capacity() > tight.len());
         file.put(SegmentId::from(0), tight.clone()).await?;
-        shared.run_pending_tasks().await;
         assert_eq!(shared.weighted_size(), tight.backing_capacity() as u64);
 
         let backing = ByteBuffer::copy_from_aligned(vec![2u8; 10_000], Alignment::new(64));
         let large_slice = backing.slice(0..8_500);
         file.put(SegmentId::from(1), large_slice.clone()).await?;
-        shared.run_pending_tasks().await;
         assert_eq!(
             shared.weighted_size(),
             (tight.backing_capacity() + backing.backing_capacity()) as u64
@@ -474,7 +445,6 @@ mod tests {
 
         let small_slice = backing.slice(0..128);
         file.put(SegmentId::from(2), small_slice).await?;
-        shared.run_pending_tasks().await;
         let cached_small = file
             .get(SegmentId::from(2))
             .await?
@@ -489,10 +459,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "moka")]
     struct StaticSource(ByteBuffer);
 
-    #[cfg(feature = "moka")]
     impl SegmentSource for StaticSource {
         fn request(&self, _id: SegmentId) -> SegmentFuture {
             let segment = self.0.clone();
@@ -500,12 +468,11 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "moka")]
     #[tokio::test]
     async fn cache_miss_detaches_only_oversized_backing() -> VortexResult<()> {
         let coalesced = ByteBuffer::copy_from_aligned(vec![7u8; 1 << 20], Alignment::new(64));
         let oversized_slice = coalesced.slice(4096..4096 + 128);
-        let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let cache = InMemorySegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
         let adapter = SegmentCacheSourceAdapter::new(
             Arc::new(cache.clone()),
             Arc::new(StaticSource(oversized_slice.clone())),
@@ -554,10 +521,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "moka")]
     #[tokio::test]
     async fn cache_lookup_preserves_registration_and_demand_order() -> VortexResult<()> {
-        let cache = MokaSegmentCache::new(1024, SegmentEviction::Lru).for_file("file");
+        let cache = InMemorySegmentCache::new(1024, SegmentEviction::Lru).for_file("file");
         let hit = SegmentId::from(0);
         cache.put(hit, ByteBuffer::copy_from(b"cached")).await?;
         let source = Arc::new(CountingSource::default());

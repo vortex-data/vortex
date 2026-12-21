@@ -80,7 +80,6 @@ vortex-io = { path = "../vortex-io", default-features = false, features = [
 ] }
 vortex-layout = { path = "../vortex-layout", default-features = false, features = [
     "_test-harness",
-    "moka",
 ] }
 vortex-scan = { path = "../vortex-scan", default-features = false }
 vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
