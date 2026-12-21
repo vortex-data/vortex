@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::hash::Hasher;
 
 pub use arc_swap_map::ArcSwapMap;
+pub use session::SessionCache;
 pub use session::SessionGuard;
 pub use session::VortexSession;
 pub use session::VortexSessionVar;

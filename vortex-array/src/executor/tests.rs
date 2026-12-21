@@ -124,7 +124,7 @@ fn execution_ctx_snapshot_marks_parents_with_kernels() {
 
 #[test]
 fn execution_ctx_uses_default_iteration_limit() {
-    let ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = VortexSession::empty().create_execution_ctx();
     assert_eq!(ctx.max_iterations(), 1 << 22);
 }
 
