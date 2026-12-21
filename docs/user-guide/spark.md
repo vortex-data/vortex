@@ -8,6 +8,8 @@ artifact matching both the Spark and Scala versions in the application:
 | `dev.vortex:vortex-spark-3.5_2.12` | 3.5.x          | 2.12  |
 | `dev.vortex:vortex-spark-3.5_2.13` | 3.5.x          | 2.13  |
 | `dev.vortex:vortex-spark-4.0_2.13` | 4.0.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.1_2.13` | 4.1.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.2_2.13` | 4.2.x to 4.3.x | 2.13  |
 
 Use the `all` classifier JAR. It bundles the Vortex JNI bindings, native libraries for Linux
 (x86_64 and aarch64), macOS (aarch64), and Windows (x86_64), and relocated Arrow, Guava, and
@@ -286,3 +288,7 @@ executor creates the session one time and uses it for the life of the JVM.
 | `ArrayType`        | List                                  |
 | `StructType`       | Struct                                |
 | `MapType`          | Map                                   |
+| `VariantType`      | Variant (Spark 4.x)                   |
+
+The Spark 4 connectors read and write `VARIANT` columns (top-level and nested inside structs,
+arrays, and maps) using Vortex's Parquet Variant extension (`arrow.parquet.variant`).
