@@ -156,22 +156,21 @@ mod native_cli {
 
     #[cfg(test)]
     mod tests {
+        use std::ffi::OsString;
+        use std::sync::Arc;
+
+        use arrow_array::ArrayRef;
+        use arrow_array::Int64Array;
+        use arrow_array::RecordBatch;
+        use parquet::arrow::ArrowWriter;
         use vortex::VortexSessionDefault;
+        use vortex::buffer::ByteBuffer;
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::io::session::RuntimeSessionExt;
         use vortex::session::VortexSession;
 
         #[tokio::test]
         async fn convert_preserves_content_defined_boundaries() -> anyhow::Result<()> {
-            use std::ffi::OsString;
-            use std::sync::Arc;
-
-            use arrow_array::ArrayRef;
-            use arrow_array::Int64Array;
-            use arrow_array::RecordBatch;
-            use parquet::arrow::ArrowWriter;
-            use vortex::buffer::ByteBuffer;
-            use vortex::file::OpenOptionsSessionExt;
-            use vortex::io::session::RuntimeSessionExt;
-
             let session = VortexSession::default().with_tokio();
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("rows.parquet");
