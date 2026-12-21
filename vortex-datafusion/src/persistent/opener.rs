@@ -3056,7 +3056,7 @@ mod tests {
     #[case::not_an_equality(byte_length(lowered()), gt(byte_length(lowered()), vx_lit(1u64)))]
     // Reading a column is cheap.
     #[case::plain_column(get_item("s", root()), eq(get_item("s", root()), vx_lit("a")))]
-    // `0.0 = -0.0`, so an equal float is not necessarily the same value.
+    // Folding is restricted to integer primitives even when total order distinguishes signed zeros.
     #[case::float(
         get_item("f", root()),
         compare_with_mode(
