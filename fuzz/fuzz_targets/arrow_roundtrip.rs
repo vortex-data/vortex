@@ -197,10 +197,6 @@ impl EnumInput {
     }
 }
 
-/// An array with valid storage for its logical dtype.
-///
-/// Input decoding errors are returned to the fuzz engine. Failures to construct the selected
-/// dtype or wrap its generated storage are generator defects and panic.
 #[derive(Debug)]
 struct VariantInput {
     rows: Vec<Scalar>,
@@ -234,9 +230,7 @@ impl VariantInput {
 
 #[derive(Debug)]
 enum ArrowRoundTrip {
-    /// Storage was generated from this array's dtype.
     Array(ArrayRef),
-    /// An enum with an independent record of its codes and declared variants.
     Enum(EnumInput),
     Variant(VariantInput),
 }

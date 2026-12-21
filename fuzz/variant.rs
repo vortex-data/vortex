@@ -30,6 +30,18 @@ use vortex_parquet_variant::ParquetVariant;
 
 use crate::SESSION;
 
+pub(crate) fn has_variant(dtype: &DType) -> bool {
+    match dtype {
+        DType::Variant(_) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => has_variant(element),
+        DType::Map(map, _) => has_variant(&map.key_dtype()) || has_variant(&map.value_dtype()),
+        DType::Struct(fields, _) => fields.fields().any(|field| has_variant(&field)),
+        DType::Union(variants, _) => variants.variants().any(|variant| has_variant(&variant)),
+        DType::Extension(extension) => has_variant(extension.storage_dtype()),
+        _ => false,
+    }
+}
+
 pub fn unshredded(rows: &[Scalar], nullability: Nullability) -> ArrayRef {
     let null = Scalar::null(DType::Null);
     let values = rows.iter().map(|row| row.as_variant().value());

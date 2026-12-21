@@ -34,7 +34,6 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
-use vortex_array::dtype::DType;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_btrblocks::BtrBlocksCompressor;
 #[cfg(feature = "zstd")]
@@ -52,6 +51,7 @@ use crate::error::VortexFuzzResult;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
 use crate::tree::grow;
+use crate::variant::has_variant;
 
 pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
@@ -347,18 +347,6 @@ fn aggregates(
     )?;
     same(first(expected, ctx), first(actual, ctx), "first", step)?;
     same(last(expected, ctx), last(actual, ctx), "last", step)
-}
-
-fn has_variant(dtype: &DType) -> bool {
-    match dtype {
-        DType::Variant(_) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => has_variant(element),
-        DType::Map(map, _) => has_variant(&map.key_dtype()) || has_variant(&map.value_dtype()),
-        DType::Struct(fields, _) => fields.fields().any(|field| has_variant(&field)),
-        DType::Union(variants, _) => variants.variants().any(|variant| has_variant(&variant)),
-        DType::Extension(extension) => has_variant(extension.storage_dtype()),
-        _ => false,
-    }
 }
 
 #[expect(clippy::result_large_err)]
