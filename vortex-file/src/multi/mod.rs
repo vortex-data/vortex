@@ -364,6 +364,8 @@ impl LayoutReaderFactory for VortexFileReaderFactory {
 mod tests {
     use std::fmt;
     use std::ops::Range;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use rstest::rstest;
     use vortex_array::IntoArray;
@@ -576,14 +578,25 @@ mod tests {
             .is_err()
         );
         assert!(
-            open_cached(&session, Some("a.vortex"), Arc::new(bytes), None, &|opts| {
-                opts.with_decryption(FileDecryption::new(Arc::new(key_a.clone())))
-            })
+            open_cached(
+                &session,
+                Some("a.vortex"),
+                Arc::new(bytes.clone()),
+                None,
+                &|opts| { opts.with_decryption(FileDecryption::new(Arc::new(key_a.clone()))) }
+            )
             .await
             .is_err()
         );
-        let dynamic = FileDecryption::new(Arc::new(move |_: &[u8]| Ok(key_a.clone())))
-            .with_aad_prefix(b"a.vortex".as_slice());
+        let revoked = Arc::new(AtomicBool::new(false));
+        let denied = Arc::clone(&revoked);
+        let dynamic = FileDecryption::new(Arc::new(move |_: &[u8]| {
+            if denied.load(Ordering::Relaxed) {
+                vortex_bail!("access revoked");
+            }
+            Ok(key_a.clone())
+        }))
+        .with_aad_prefix(b"a.vortex".as_slice());
         assert!(
             open_cached(
                 &session,
@@ -591,6 +604,28 @@ mod tests {
                 Arc::new(ByteBuffer::empty()),
                 None,
                 &|opts| opts.with_decryption(dynamic.clone()),
+            )
+            .await
+            .is_err()
+        );
+        // A successful dynamic lookup must not authorize the next open.
+        let open_dynamic = |opts: VortexOpenOptions| opts.with_decryption(dynamic.clone());
+        open_cached(
+            &session,
+            Some("a.vortex"),
+            Arc::new(bytes.clone()),
+            None,
+            &open_dynamic,
+        )
+        .await?;
+        revoked.store(true, Ordering::Relaxed);
+        assert!(
+            open_cached(
+                &session,
+                Some("a.vortex"),
+                Arc::new(bytes),
+                None,
+                &open_dynamic
             )
             .await
             .is_err()

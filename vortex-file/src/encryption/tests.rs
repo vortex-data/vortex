@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! The cases exceed the usual test budget because the file format has independent
+//! trust boundaries for the footer, layout, data, metadata, and caches. Each
+//! tampering case must fail at the boundary it targets, even after a valid open.
+
 use std::fs;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use flatbuffers::FlatBufferBuilder;
 use futures::TryStreamExt;
@@ -347,13 +353,18 @@ async fn encrypted_layout_requires_its_file() -> VortexResult<()> {
 /// A segment cache recording what it holds.
 #[derive(Default)]
 struct RecordingCache {
+    plaintext_hits: AtomicUsize,
     segments: Mutex<HashMap<SegmentId, ByteBuffer>>,
 }
 
 #[async_trait::async_trait]
 impl SegmentCache for RecordingCache {
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
-        Ok(self.segments.lock().get(&id).cloned())
+        let found = self.segments.lock().get(&id).cloned();
+        if found.is_some() && *id & (1 << 31) != 0 {
+            self.plaintext_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(found)
     }
 
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
@@ -407,7 +418,10 @@ async fn plaintext_cache() -> VortexResult<()> {
     assert_eq!(cached.len() + NONCE_TAG_LEN, ciphertext.len());
     assert_ne!(cached.as_slice(), &ciphertext[..cached.len()]);
     // A second scan is served from the plaintext cache.
+    let before = cache.plaintext_hits.load(Ordering::Relaxed);
     assert_reads_all(&file).await?;
+    assert!(cache.plaintext_hits.load(Ordering::Relaxed) > before);
+
 
     // Without the column key, its segments stay out of the plaintext cache and the other
     // fields remain readable.

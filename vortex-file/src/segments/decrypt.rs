@@ -131,12 +131,15 @@ impl SegmentSource for DecryptingSegmentSource {
         // is retrieved.
         let read = self.inner.request(id);
         async move {
-            let encrypted = read.await?.try_into_host()?.await?;
-            let cipher = resolver
-                .cipher(&spec)
-                .await
-                .map_err(|err| vortex_err!("Cannot decrypt segment {}: {err}", *id))?
-                .ok_or_else(|| vortex_err!("Encrypted segment {} has a plaintext spec", *id))?;
+            let resolve = async {
+                resolver
+                    .cipher(&spec)
+                    .await
+                    .map_err(|err| vortex_err!("Cannot decrypt segment {}: {err}", *id))?
+                    .ok_or_else(|| vortex_err!("Encrypted segment {} has a plaintext spec", *id))
+            };
+            let fetch = async { read.await?.try_into_host()?.await };
+            let (cipher, encrypted) = futures::try_join!(resolve, fetch)?;
             let role = match &metadata_key {
                 Some(key) => SegmentRole::Metadata(key),
                 None => SegmentRole::Data(*id),
