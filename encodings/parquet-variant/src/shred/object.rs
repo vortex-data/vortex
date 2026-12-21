@@ -91,14 +91,18 @@ pub(crate) fn try_promote_shadowed_fields(
             }
         }
     }
-    let mut compatible = Mask::from_iter(eligible);
-    if fields.is_empty() || compatible.all_false() {
+    let eligible = Mask::from_iter(eligible);
+    if fields.is_empty() || eligible.all_false() {
         return Ok(None);
     }
+    // Compact the eligible rows before shredding. Patch offsets below are
+    // relative to this smaller input, including when a middle row falls back.
+    let candidates = conflicts.intersect_by_rank(&eligible);
+    let mut compatible = Mask::new_true(candidates.true_count());
     let input = ParquetVariant::try_new(
         Validity::NonNullable,
-        metadata.as_array().filter(conflicts.clone())?,
-        Some(residual.as_array().filter(conflicts.clone())?),
+        metadata.as_array().filter(candidates.clone())?,
+        Some(residual.as_array().filter(candidates.clone())?),
         None,
     )?;
     let target = DataType::Struct(fields.into());
@@ -120,14 +124,17 @@ pub(crate) fn try_promote_shadowed_fields(
             return Ok(None);
         };
         if let Some(value) = wrapper.unmasked_field_by_name_opt("value") {
-            compatible = &compatible & &!value.validity()?.execute_mask(rows.len(), ctx)?;
+            compatible = &compatible
+                & &!value
+                    .validity()?
+                    .execute_mask(candidates.true_count(), ctx)?;
             if compatible.all_false() {
                 return Ok(None);
             }
         }
         patches.push((name, patch.clone()));
     }
-    let promoted_rows = conflicts.intersect_by_rank(&compatible);
+    let promoted_rows = candidates.intersect_by_rank(&compatible);
     let mut positions = compatible
         .iter()
         .enumerate()
