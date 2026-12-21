@@ -42,7 +42,7 @@ use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_utils::aliases::hash_set::HashSet;
 
-/// Number of evenly spaced slices inspected by the head check.
+/// Number of stratified slices inspected by the head check.
 const HEAD_SLICES: usize = 16;
 
 /// Number of adjacent rows inspected in each head slice.
@@ -212,10 +212,17 @@ pub(super) fn probe_dictionary(
     }
 }
 
-/// Returns the 16 evenly spaced 16-row slice starts across `len` rows (requires `len > HEAD_ROWS`).
+/// Take one non-overlapping slice per stratum. Vary its position deterministically
+/// to avoid a constant stride that aliases periodic data.
 fn head_slice_starts(len: usize) -> impl Iterator<Item = usize> {
-    let span = len - HEAD_SLICE_LEN;
-    (0..HEAD_SLICES).map(move |slice| slice * span / (HEAD_SLICES - 1))
+    let stride = len / HEAD_SLICES;
+    let remainder = len % HEAD_SLICES;
+    (0..HEAD_SLICES).map(move |slice| {
+        let start = slice * stride + slice.min(remainder);
+        let slack = stride + usize::from(slice < remainder) - HEAD_SLICE_LEN;
+        let phase = (slice * slice + 3 * slice) % HEAD_SLICES;
+        start + (slack as u128 * phase as u128 / HEAD_SLICES as u128) as usize
+    })
 }
 
 /// Inspects `HEAD_ROWS` stratified rows and returns `Some(estimated_bytes)` when every sampled
@@ -793,6 +800,14 @@ mod tests {
         )
         .into_array();
         assert!(probe(high_card)?.accepted.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_integers_reach_frequency_probe() -> VortexResult<()> {
+        let sample = PrimitiveArray::from_iter((0..4096i32).map(|i| (i % 256) * 1_000_000));
+        let result = probe(sample.into_array())?;
+        assert!(result.accepted.is_some());
         Ok(())
     }
 
