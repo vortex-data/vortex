@@ -449,7 +449,7 @@ fn nested_storage(
         // Typed fields can have residual children of their own. Expose them
         // before changing dictionaries so the same check reaches every leaf.
         let mut independent = false;
-        visit_different_dictionaries(storage, owner, ctx, |_, _, _| {
+        visit_different_dictionaries(storage, owner, ctx, |_, _, _, _| {
             independent = true;
             Ok(())
         })?;
@@ -472,7 +472,7 @@ fn nested_storage(
         let values = raw.clone().execute::<VarBinViewArray>(ctx)?;
         let views = values.resolved_views();
         let mut updates = Vec::new();
-        visit_different_dictionaries(storage, owner, ctx, |row, child, parent| {
+        visit_different_dictionaries(storage, owner, ctx, |row, _, child, parent| {
             let variant = PqVariant::try_new_with_metadata(child.clone(), views.bytes(row))?;
             let mut metadata = ReadOnlyMetadataBuilder::new(parent);
             let mut bytes = ValueBuilder::new();
