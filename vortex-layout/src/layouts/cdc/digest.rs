@@ -40,7 +40,6 @@ use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
-use vortex_array::arrays::listview::ListViewRebuildMode;
 use vortex_array::arrays::map::MapArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -186,28 +185,27 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
         Canonical::FixedSizeList(array) => {
             let list_size = usize::try_from(array.list_size())
                 .map_err(|_| vortex_err!("fixed size list size overflows usize"))?;
-            let elements = child_digests(array.elements(), ctx)?;
             nested_digests(
                 len,
                 &array.fixed_size_list_validity(),
                 ctx,
-                &elements,
+                array.elements(),
                 |row| row * list_size..(row + 1) * list_size,
             )
         }
 
         Canonical::List(array) => {
-            // Sliced list views retain the original elements. Restrict this pass to the
-            // referenced window so successive row blocks do not rescan the whole column.
-            let array = array.rebuild(ListViewRebuildMode::TrimElements, ctx)?;
-            let elements = child_digests(array.elements(), ctx)?;
             // List views may overlap and need not ascend, so each row's range comes from its own
             // offset and size rather than from a cumulative scan of the offsets.
             let offsets = to_indices(array.offsets(), ctx)?;
             let sizes = to_indices(array.sizes(), ctx)?;
-            nested_digests(len, &array.listview_validity(), ctx, &elements, |row| {
-                offsets[row]..offsets[row] + sizes[row]
-            })
+            nested_digests(
+                len,
+                &array.listview_validity(),
+                ctx,
+                array.elements(),
+                |row| offsets[row]..offsets[row] + sizes[row],
+            )
         }
 
         // A map is stored as a list of non-nullable {key, value} structs, and that list also
@@ -343,26 +341,47 @@ fn fixed_width_digests(
     })
 }
 
-/// Digest rows whose content is a range of a child array's already-digested elements.
+/// Limit temporary child digests to 128 KiB per level, even for one huge list.
+const ELEMENT_BATCH: usize = 8192;
+
 fn nested_digests(
     len: usize,
     validity: &Validity,
     ctx: &mut ExecutionCtx,
-    elements: &[RowDigest],
-    mut range: impl FnMut(usize) -> Range<usize>,
+    elements: &ArrayRef,
+    range: impl Fn(usize) -> Range<usize>,
 ) -> VortexResult<Vec<RowDigest>> {
-    leaf_digests(len, validity, ctx, |row, seed| {
-        let range = range(row);
-        // The element count joins the digest so that `[1, 2]` and `[1, 2, 2]` cannot collide.
-        let mut digest = RowDigest {
-            hash: mix64(seed ^ range.len() as u64),
-            width: 4,
-        };
-        for element in &elements[range] {
-            digest.fold(*element);
+    let mask = validity.execute_mask(len, ctx)?;
+    let mut rows = masked_digests(&mask, validity.nullability(), |row, seed| {
+        (mix64(seed ^ range(row).len() as u64), 4)
+    });
+
+    // Consecutive small lists share one batch. For overlapping or out-of-order
+    // views, restart at the requested element if it falls outside the cache.
+    let mut window = 0..0;
+    let mut batch = Vec::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        if !mask.value(index) {
+            continue;
         }
-        (digest.hash, digest.width)
-    })
+        let mut span = range(index);
+        while !span.is_empty() {
+            if !window.contains(&span.start) {
+                let end = span.start.saturating_add(ELEMENT_BATCH).min(elements.len());
+                if end <= span.start {
+                    return Err(vortex_err!("list element offset exceeds child length"));
+                }
+                window = span.start..end;
+                batch = child_digests(&elements.slice(window.clone())?, ctx)?;
+            }
+            let stop = span.end.min(window.end);
+            for element in &batch[span.start - window.start..stop - window.start] {
+                row.fold(*element);
+            }
+            span.start = stop;
+        }
+    }
+    Ok(rows)
 }
 
 /// Read an offsets or sizes array into element indices.
@@ -450,11 +469,13 @@ impl Hasher for DigestHasher {
 #[cfg(test)]
 mod tests {
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::UnionArray;
+    use vortex_array::arrays::VariantArray;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::UnionVariants;
     use vortex_buffer::buffer;
@@ -475,6 +496,67 @@ mod tests {
         }
         assert_eq!(actual, expected);
         assert!(actual.iter().all(|row| row.width == 8));
+        Ok(())
+    }
+
+    #[test]
+    fn shredded_and_unshredded_variant_digests_match() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Variant(Nullability::Nullable);
+        let core = |first: i32| -> VortexResult<ArrayRef> {
+            let values = [
+                Scalar::variant(Scalar::from(first)).cast(&dtype)?,
+                Scalar::null(dtype.clone()),
+                Scalar::variant(Scalar::from(3i32)).cast(&dtype)?,
+            ];
+            Ok(ChunkedArray::try_new(
+                values.map(|s| ConstantArray::new(s, 1).into_array()),
+                dtype.clone(),
+            )?
+            .into_array())
+        };
+        let plain = Canonical::Variant(VariantArray::try_new(core(10)?, None)?);
+        let typed = PrimitiveArray::from_option_iter([Some(10i32), Some(20), None]);
+        let shredded =
+            Canonical::Variant(VariantArray::try_new(core(1)?, Some(typed.into_array()))?);
+        let rows = row_digests(&plain, &mut ctx)?;
+        assert_eq!(rows, row_digests(&shredded, &mut ctx)?);
+        assert_ne!(rows[0].hash, rows[2].hash);
+        assert_eq!(rows[1].width, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn large_overlapping_lists_preserve_order_across_batches() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let n = ELEMENT_BATCH + 17;
+        let values = PrimitiveArray::from_iter(0..n as u64).into_array();
+        let spans = [0..n, 5..n, 0..n, 0..n];
+        let rows = nested_digests(
+            4,
+            &Validity::from_iter([true, true, false, true]),
+            &mut ctx,
+            &values,
+            |i| spans[i].clone(),
+        )?;
+        let children = child_digests(&values, &mut ctx)?;
+        for i in [0, 1, 3] {
+            let mut expected = RowDigest {
+                hash: mix64(mix64(1) ^ spans[i].len() as u64),
+                width: 5,
+            };
+            for child in &children[spans[i].clone()] {
+                expected.fold(*child);
+            }
+            assert_eq!(rows[i], expected);
+        }
+        assert_eq!(
+            rows[2],
+            RowDigest {
+                hash: mix64(0),
+                width: 1
+            }
+        );
         Ok(())
     }
 
