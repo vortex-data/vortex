@@ -540,7 +540,11 @@ impl VortexOpener {
             {
                 leftover_projection
                     .iter()
-                    .map(|p| p.expr.downcast_ref::<df_expr::Column>().map(df_expr::Column::index))
+                    .map(|p| {
+                        p.expr
+                            .downcast_ref::<df_expr::Column>()
+                            .map(df_expr::Column::index)
+                    })
                     .collect::<Option<Vec<_>>>()
             } else {
                 None
@@ -711,7 +715,9 @@ impl VortexOpener {
             if let Some(file_pruner) = file_pruner
                 && file_pruner.is_watching()
             {
-                Ok(OpenedScan::Arrow(PrunableStream::new(file_pruner, stream).boxed()))
+                Ok(OpenedScan::Arrow(
+                    PrunableStream::new(file_pruner, stream).boxed(),
+                ))
             } else {
                 Ok(OpenedScan::Arrow(stream))
             }
@@ -823,9 +829,10 @@ impl VortexOpener {
             return Ok(Arc::clone(&entry.value().1.1));
         }
 
-        let logical_file_schema = read_columns
-            .as_ref()
-            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
         let read_dtype = read_columns
             .as_ref()
             .map(|columns| columns.prune_dtype(vxf.dtype()));
@@ -914,14 +921,16 @@ impl VortexOpener {
         let split_rows = row_range.end - row_range.start;
 
         let read_columns = self.read_columns()?;
-        let logical_file_schema = read_columns
-            .as_ref()
-            .map_or(self.table_schema.file_schema(), |columns| columns.schema());
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
         let this_file_schema = self.file_physical_schema(file, &vxf)?;
 
-        let expr_adapter = self
-            .expr_adapter_factory
-            .create(Arc::clone(logical_file_schema), Arc::clone(&this_file_schema))?;
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(logical_file_schema),
+            Arc::clone(&this_file_schema),
+        )?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
         let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
         let target_arrow_type = adapted.data_type(&this_file_schema)?;
