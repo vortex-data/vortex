@@ -1061,6 +1061,36 @@ fn unification_fills_missing_leaves_without_masking_siblings() -> VortexResult<(
 }
 
 #[test]
+fn nested_conflict_preserves_compatible_sibling_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"one","b":"first","c":{"name":"x"}}"#,
+        r#"{"c":{"name":"y"},"b":"second"}"#,
+        r#"{"a":"two","b":"third"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(
+        raw.slice(0..1)?,
+        object(&[
+            ("a", utf8()),
+            ("b", utf8()),
+            ("c", object(&[("name", utf8())])),
+        ]),
+    )?;
+    let second = shred_into(raw.slice(1..3)?, object(&[("b", utf8())]))?;
+    let chunks = ChunkedArray::from_iter([first, second]).into_array();
+    let unified = unify_variant_shredding(chunks, &mut ctx)?;
+    let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(
+        typed
+            .validity()?
+            .mask_eq(&Validity::from_iter([true, false, true]), 3, &mut ctx)?
+    );
+    assert_arrays_eq!(unified, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn incompatible_residual_only_masks_its_own_row() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
