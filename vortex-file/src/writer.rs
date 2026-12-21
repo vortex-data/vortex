@@ -64,6 +64,7 @@ use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
+use vortex_layout::layouts::zoned::zoned_v2_id;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequentialChunk;
 use vortex_layout::sequence::SequentialStreamAdapter;
@@ -212,7 +213,7 @@ impl VortexWriteOptions {
     /// writing only the full nested post-order statistics (`entry_sets` and `partials`).
     ///
     /// Nested statistics are only written if enabled with [`Self::include_nested_statistics`];
-    /// otherwise no file-level statistics are written.
+    /// otherwise no footer statistics are written. Zone maps are configured separately.
     ///
     /// Readers built before nested file stats existed only look at `field_stats` and reject a file
     /// whose `field_stats` doesn't have one entry per top-level struct field. To keep the file
@@ -226,10 +227,10 @@ impl VortexWriteOptions {
     /// Include the full nested post-order statistics (`entry_sets` and `partials`) in the file,
     /// alongside the legacy top-level-only statistics (`field_stats`).
     ///
-    /// By default only the legacy statistics are written, and readers see the file the way they
-    /// see one written before nested file stats existed: with statistics for top-level fields
-    /// only. Since the legacy format has a fixed slot per
-    /// [`Stat`](vortex_array::stats::Stat), aggregates without one are not recorded.
+    /// The default writer uses whole-column zone maps when the edition permits them, and
+    /// legacy top-level statistics otherwise. Request nested statistics to retain the footer
+    /// for readers that prune synchronously. Only the nested format supports aggregates
+    /// without a fixed [`Stat`](vortex_array::stats::Stat) slot.
     pub fn include_nested_statistics(mut self) -> Self {
         self.write_nested_statistics = true;
         self
@@ -374,16 +375,20 @@ impl VortexWriteOptions {
         } else {
             ctx
         };
+        let default_file_stats_zone_maps =
+            self.strategy.is_none() && ctx.allows_layout(&zoned_v2_id());
         let strategy = match self.strategy {
             Some(strategy) => strategy,
             None => {
                 let mut compressor = BtrBlocksCompressorBuilder::from_session(&self.session);
+                let mut builder = WriteStrategyBuilder::from_session(&self.session);
                 if !enforce_editions {
                     compressor = compressor.disable_editions();
                 }
-                WriteStrategyBuilder::from_session(&self.session)
-                    .with_btrblocks_builder(compressor)
-                    .build()
+                if default_file_stats_zone_maps {
+                    builder = builder.with_file_stats_zone_maps();
+                }
+                builder.with_btrblocks_builder(compressor).build()
             }
         };
         let dtype = stream.dtype().clone();
@@ -402,7 +407,14 @@ impl VortexWriteOptions {
                 }),
         )
         .sendable();
-        let omit_statistics = self.file_statistics.is_empty()
+        // When the default strategy emits whole-column zone maps (`vortex.zoned.v2`) and the
+        // caller did not request nested or custom footer statistics, omit the legacy footer
+        // statistics sidecar to avoid duplicating both computation and metadata.
+        let covered_by_file_stats_zone_maps = default_file_stats_zone_maps
+            && !self.write_nested_statistics
+            && self.file_statistics.is_default();
+        let omit_statistics = covered_by_file_stats_zone_maps
+            || self.file_statistics.is_empty()
             || (!self.write_nested_statistics && !self.write_legacy_statistics);
         let file_statistics = if omit_statistics {
             FileStatsSelection::new().with_default(vec![])
