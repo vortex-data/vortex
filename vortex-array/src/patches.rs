@@ -1705,8 +1705,17 @@ fn take_indices_with_search_fn<
     let mut values_indices = BufferMut::with_capacity_in(take_indices.len(), allocator.clone());
     let mut new_indices = BufferMut::with_capacity_in(take_indices.len(), allocator.clone());
 
+    // The validity describes the entire take array. Check its length once
+    // instead of checking uniform masks again for every search.
+    assert_eq!(take_validity.len(), take_indices.len());
+    let validity = take_validity.bit_buffer();
     for (new_patch_idx, &take_idx) in take_indices.iter().enumerate() {
-        if !take_validity.value(new_patch_idx) {
+        let is_null = match validity {
+            AllOr::All => false,
+            AllOr::None => true,
+            AllOr::Some(bits) => !bits.value(new_patch_idx),
+        };
+        if is_null {
             if include_nulls {
                 // For nulls, patch index doesn't matter - use 0 for consistency
                 values_indices.push(0u64);

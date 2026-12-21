@@ -577,14 +577,16 @@ impl Mask {
     /// Panics if the index is out of bounds.
     #[inline]
     pub fn value(&self, idx: usize) -> bool {
+        // Check the common length once so sequential scans can hoist the
+        // bounds check even when the representation is only known at runtime.
+        let len = self.len();
+        assert!(
+            idx < len,
+            "index {idx} out of bounds for mask of length {len}"
+        );
         match self {
-            Mask::AllTrue(len) | Mask::AllFalse(len) => {
-                assert!(
-                    idx < *len,
-                    "index {idx} out of bounds for mask of length {len}"
-                );
-                matches!(self, Mask::AllTrue(_))
-            }
+            Mask::AllTrue(_) => true,
+            Mask::AllFalse(_) => false,
             Mask::Values(values) => values.buffer.value(idx),
         }
     }
