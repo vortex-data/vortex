@@ -53,25 +53,24 @@ impl StatsRewriteRule for SpatialContainsPrune {
         // Geometric coordinates treat `-0.0` and `+0.0` as the same position; total-order
         // comparisons would otherwise treat `+0.0 > -0.0` as outside and prune matching zones.
         let mode = CompareMode::new(FloatOrder::ZerosEqual);
-        let gt = |lhs, rhs| compare_with_mode(CompareOperator::Gt, mode, lhs, rhs);
-        let lt = |lhs, rhs| compare_with_mode(CompareOperator::Lt, mode, lhs, rhs);
+        let compare_coordinate = |op, lhs, rhs| compare_with_mode(op, mode, lhs, rhs);
         let outside = if is_column(expr.child(0)) {
             // Every row's box lies inside the aggregate box. If even that union cannot cover
             // the constant, no individual geometry can contain it.
             [
-                gt(field("xmin"), lit(query.min().x))?,
-                gt(field("ymin"), lit(query.min().y))?,
-                lt(field("xmax"), lit(query.max().x))?,
-                lt(field("ymax"), lit(query.max().y))?,
+                compare_coordinate(CompareOperator::Gt, field("xmin"), lit(query.min().x))?,
+                compare_coordinate(CompareOperator::Gt, field("ymin"), lit(query.min().y))?,
+                compare_coordinate(CompareOperator::Lt, field("xmax"), lit(query.max().x))?,
+                compare_coordinate(CompareOperator::Lt, field("ymax"), lit(query.max().y))?,
             ]
         } else {
             // The union may extend outside the constant while some rows remain inside it.
             // Only strict separation proves every row is outside; touching boxes must scan.
             [
-                gt(field("xmin"), lit(query.max().x))?,
-                gt(field("ymin"), lit(query.max().y))?,
-                lt(field("xmax"), lit(query.min().x))?,
-                lt(field("ymax"), lit(query.min().y))?,
+                compare_coordinate(CompareOperator::Gt, field("xmin"), lit(query.max().x))?,
+                compare_coordinate(CompareOperator::Gt, field("ymin"), lit(query.max().y))?,
+                compare_coordinate(CompareOperator::Lt, field("xmax"), lit(query.min().x))?,
+                compare_coordinate(CompareOperator::Lt, field("ymax"), lit(query.min().y))?,
             ]
         };
         let [xmin, ymin, xmax, ymax] = outside;
