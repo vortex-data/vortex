@@ -100,6 +100,10 @@ impl AggregateFnVTable for Min {
         NumericalAggregateOpts::deserialize(metadata)
     }
 
+    fn validate_accumulator(&self, options: &Self::Options, dtype: &DType) -> VortexResult<()> {
+        MinMax.validate_accumulator(options, dtype)
+    }
+
     fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         MinMax
             .return_dtype(options, input_dtype)

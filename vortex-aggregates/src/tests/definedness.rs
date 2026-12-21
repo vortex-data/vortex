@@ -562,6 +562,12 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
             let partial = partial.expect("supported aggregate has a partial dtype");
 
             if needs_extrema(&aggregate) && !supports_min_max(stored) {
+                if aggregate.is::<Min>() || aggregate.is::<Max>() || aggregate.is::<MinMax>() {
+                    assert!(aggregate.accumulator(stored).is_err());
+                    assert!(aggregate.accumulator_grouped(stored).is_err());
+                    continue;
+                }
+
                 let mut acc = aggregate.accumulator(stored)?;
                 let err = acc
                     .accumulate(batch, &mut ctx)

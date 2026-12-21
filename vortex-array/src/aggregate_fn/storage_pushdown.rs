@@ -165,6 +165,13 @@ impl<A: AggregateFnVTable, E: ExtVTable> AggregateFnVTable for ExtensionStorageP
         self.aggregate.deserialize(metadata, session)
     }
 
+    fn validate_accumulator(&self, options: &Self::Options, dtype: &DType) -> VortexResult<()> {
+        if let Some(storage) = self.storage_dtype(dtype) {
+            self.aggregate.validate_accumulator(options, storage)?;
+        }
+        Ok(())
+    }
+
     fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         self.aggregate
             .return_dtype(options, self.storage_dtype(input_dtype)?)

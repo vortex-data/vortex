@@ -129,10 +129,21 @@ impl StatsSet {
         array_dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        Self::from_flatbuffer_with_bounds(fb, array_dtype, session, true)
+    }
+
+    /// Skip decoding the scalar for each list element when an array discards its bounds.
+    pub(crate) fn from_flatbuffer_with_bounds(
+        fb: &fba::ArrayStats<'_>,
+        array_dtype: &DType,
+        session: &VortexSession,
+        include_bounds: bool,
+    ) -> VortexResult<Self> {
         let mut stats_set = StatsSet::default();
 
         for stat in Stat::all() {
             match stat {
+                Stat::Min | Stat::Max if !include_bounds => continue,
                 Stat::IsConstant => {
                     if let Some(is_constant) = fb.is_constant() {
                         stats_set.set(Stat::IsConstant, Precision::Exact(is_constant.into()));

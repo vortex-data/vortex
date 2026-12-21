@@ -818,7 +818,10 @@ impl<'a> SerializedArrayView<'a> {
 
         // Populate statistics from the serialized array.
         if let Some(stats) = self.flatbuffer().stats() {
-            let mut stats = StatsSet::from_flatbuffer(&stats, dtype, session)?;
+            // Older arrays can carry list bounds. File and zone statistics are read separately.
+            let include_bounds = !matches!(dtype, DType::List(..) | DType::FixedSizeList(..));
+            let mut stats =
+                StatsSet::from_flatbuffer_with_bounds(&stats, dtype, session, include_bounds)?;
             // Arrays with 0 or 1 elements are always (strict) sorted. Older writers could store
             // a sortedness hint that says otherwise, so the intrinsic fact takes precedence.
             if len <= 1 {
@@ -1209,6 +1212,7 @@ mod tests {
     use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::session::ArraySession;
+    use crate::stats::StatsProvider;
     use crate::test_harness::assert_decode_rejects_non_nullable;
     use crate::validity::Validity;
 
@@ -1532,6 +1536,57 @@ mod tests {
             PrimitiveArray::from_iter(0..8i32),
             &mut session.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_skips_stored_list_bounds_but_keeps_null_count() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let bytes = PrimitiveArray::from_iter([1u8, 2]).into_array();
+        let validity = Validity::from_iter([true, false]);
+        let lists = ListArray::try_new(
+            bytes.clone(),
+            PrimitiveArray::from_iter([0u32, 1, 2]).into_array(),
+            validity.clone(),
+            &mut ctx,
+        )?;
+        let fixed = FixedSizeListArray::try_new(bytes, 1, validity, 2)?;
+
+        for array in [lists.into_array(), fixed.into_array()] {
+            let first = array.execute_scalar(0, &mut ctx)?;
+            let bound = first.into_value().expect("valid row");
+            let cache = array.statistics();
+            cache.set(Stat::Min, Precision::Exact(bound.clone()));
+            cache.set(Stat::Max, Precision::Inexact(bound));
+            cache.set(Stat::NullCount, Precision::Exact(1u64.into()));
+
+            let write_ctx = ArrayContext::empty();
+            let blob = serialize_blob(&array, &write_ctx, &SESSION)?;
+            let serialized = SerializedArray::try_from(blob)?;
+            let stats = serialized.flatbuffer().stats().expect("stored stats");
+            assert!(stats.min().is_some() && stats.max().is_some());
+
+            let read_ctx = ReadContext::new(write_ctx.to_ids());
+            let decoded = serialized.decode(array.dtype(), array.len(), &read_ctx, &SESSION)?;
+            assert!(decoded.statistics().get(Stat::Min).is_absent());
+            assert!(decoded.statistics().get(Stat::Max).is_absent());
+            assert_eq!(
+                decoded.statistics().get(Stat::NullCount),
+                Precision::Exact(1u64.into())
+            );
+
+            // Inspect the wire bytes directly. Decoding would hide a missing writer filter.
+            let buffers = array.serialize_with_fallback_and_bound_filter(
+                &write_ctx,
+                &SESSION,
+                &SerializeOptions::default(),
+                |_| false,
+            )?;
+            let tree = SerializedArray::from_array_tree(buffers[buffers.len() - 2].clone())?;
+            let stats = tree.flatbuffer().stats().expect("stored null count");
+            assert!(stats.min().is_none() && stats.max().is_none());
+            assert_eq!(stats.null_count(), Some(1));
+        }
         Ok(())
     }
 

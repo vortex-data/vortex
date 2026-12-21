@@ -652,6 +652,27 @@ mod tests {
     }
 
     #[test]
+    fn read_stored_byte_list_min_without_an_accumulator() -> VortexResult<()> {
+        let bound = Scalar::fixed_size_list(
+            DType::from(PType::U8),
+            vec![1u8.into(), 2u8.into()],
+            Nullability::Nullable,
+        );
+        let dtype = bound.dtype();
+        assert!(min_fn().accumulator(dtype).is_err());
+        let min = stat(min_fn(), bound.clone(), dtype);
+        let stats = FileStatistics::new_with_dtype(
+            Arc::from([AggregateStats::new(vec![min])]),
+            Arc::from([AggregateStats::default()]),
+            dtype,
+        );
+
+        let read = read_back(&stats, dtype)?;
+        assert_eq!(read.get(0).0.get(&min_fn()), Precision::Exact(bound));
+        Ok(())
+    }
+
+    #[test]
     fn nested_round_trip_resolves_by_path() -> VortexResult<()> {
         let inner = DType::struct_([("b", i32_dtype())], Nullability::Nullable);
         let file_dtype = DType::struct_([("a", inner.clone())], Nullability::NonNullable);

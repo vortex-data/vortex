@@ -375,6 +375,10 @@ impl AggregateFnVTable for MinMax {
         Ok(None)
     }
 
+    fn validate_accumulator(&self, _options: &Self::Options, dtype: &DType) -> VortexResult<()> {
+        ensure_min_max_supported(dtype)
+    }
+
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         supports_min_max_binding(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
@@ -1294,40 +1298,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case::min(Stat::Min, 9, 1)]
-    #[case::max(Stat::Max, 1, 9)]
-    fn uncached_list_batch_fails_after_a_cached_bound(
+    fn cached_list_bounds_do_not_enable_aggregation(
         #[values(false, true)] wrap_in_extension: bool,
-        #[case] stat: Stat,
-        #[case] cached_value: i32,
-        #[case] uncached_value: i32,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let first = list_scalar(cached_value, wrap_in_extension)?;
-        let second = list_scalar(uncached_value, wrap_in_extension)?;
+        let scalar = list_scalar(1, wrap_in_extension)?;
+        let array = ConstantArray::new(scalar.clone(), 1).into_array();
+        let value = scalar.into_value().expect("non-null list");
+        for stat in [Stat::Min, Stat::Max] {
+            array.statistics().set(stat, Precision::Exact(value.clone()));
+            let aggregate = stat_aggregate_fn(stat).expect("min and max are aggregates");
+            assert!(aggregate.aggregate(&array, &mut ctx).is_err());
+        }
 
-        let cached = ConstantArray::new(first.clone(), 1).into_array();
-        let uncached = ConstantArray::new(second, 1).into_array();
-        let value = first
-            .value()
-            .vortex_expect("list_scalar builds a non-null list");
-        cached
-            .statistics()
-            .set(stat, Precision::Exact(value.clone()));
-
-        let aggregate = stat_aggregate_fn(stat).vortex_expect("both test cases use min or max");
-        let mut acc = aggregate.accumulator(cached.dtype())?;
-
-        acc.accumulate(&cached, &mut ctx)?;
-        assert_eq!(acc.final_scalar()?, first);
-
-        let err = acc
-            .accumulate(&uncached, &mut ctx)
-            .expect_err("the uncached list has no min/max kernel");
-
-        assert!(err.to_string().contains("min_max kernel"), "{err}");
-        assert_eq!(compute_stat(&uncached, stat, &mut ctx)?, None);
-
+        let options = NumericalAggregateOpts::default();
+        assert!(Accumulator::try_new(MinMax, options, array.dtype().clone()).is_err());
+        assert!(min_max(&array, &mut ctx, options).is_err());
         Ok(())
     }
 

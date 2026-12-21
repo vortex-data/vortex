@@ -229,6 +229,11 @@ impl<T: BinaryCombined> AggregateFnVTable for Combined<T> {
         BinaryCombined::deserialize(&self.0, metadata, session)
     }
 
+    fn validate_accumulator(&self, options: &Self::Options, dtype: &DType) -> VortexResult<()> {
+        self.0.left().validate_accumulator(&options.0, dtype)?;
+        self.0.right().validate_accumulator(&options.1, dtype)
+    }
+
     fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
         BinaryCombined::return_dtype(&self.0, options, input_dtype)
     }
