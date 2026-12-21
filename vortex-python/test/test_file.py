@@ -544,6 +544,12 @@ def test_write_with_content_defined_chunking(tmp_path, compact: bool) -> None:
     base.with_content_defined_chunking().write(ids, path)
     assert vx.open(path).splits() == [(0, 36_162), (36_162, 50_000)]
 
+    custom_path = str(tmp_path / "custom-splits.vortex")
+    options.write(ids, custom_path)
+    splits = vx.open(custom_path).splits()
+    assert sum(end - start for start, end in splits) == len(ids)
+    assert all(0 < (end - start) * 4 <= 32 * 1024 for start, end in splits)
+
 
 def test_content_defined_chunking_rejects_invalid_options() -> None:
     with pytest.raises(ValueError, match="min_chunk_bytes"):

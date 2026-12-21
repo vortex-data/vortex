@@ -134,16 +134,16 @@ impl Display for CompareOptions {
 impl Compare {
     /// Creates a lazy comparison of `lhs` with `rhs` that orders values in `compare_mode`.
     ///
-    /// The operands must have the same logical dtype, ignoring nullability, even when they are
-    /// empty or null. Extension dtypes must match, including their metadata; storage dtypes are
-    /// distinct.
+    /// Both operands must have the same logical dtype, including extension metadata, and hold the
+    /// [claim required by the operator](CompareOperator::required_claim). Only nullability can
+    /// differ. These requirements apply even when an operand is empty or null.
     ///
     /// Use [`CompareMode::TOTAL_ORDER`] when the comparison must keep `-0.0` and `+0.0` distinct,
     /// as compression must.
     ///
     /// # Errors
     ///
-    /// Returns an error if the children have different lengths or incompatible dtypes.
+    /// Returns an error if the operands have different lengths or fail the dtype requirements.
     pub fn try_new(
         lhs: ArrayRef,
         rhs: ArrayRef,
@@ -210,10 +210,10 @@ impl ScalarFnVTable for Compare {
         fmt_infix(options, expr, f)
     }
 
-    fn return_dtype(&self, _options: &CompareOptions, arg_dtypes: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, options: &CompareOptions, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let lhs = &arg_dtypes[0];
         let rhs = &arg_dtypes[1];
-        validate_comparison_dtypes(lhs, rhs)?;
+        validate_operands(lhs, rhs, options.operator)?;
 
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
@@ -221,11 +221,13 @@ impl ScalarFnVTable for Compare {
     fn supports(
         &self,
         _supports: SupportsFn<'_>,
-        _options: &CompareOptions,
+        options: &CompareOptions,
         args: &[DType],
     ) -> bool {
         match args {
-            [lhs, rhs] => lhs.eq_ignore_nullability(rhs) && comparable(lhs),
+            [lhs, rhs] => {
+                lhs.eq_ignore_nullability(rhs) && lhs.holds(options.operator.required_claim())
+            }
             _ => false,
         }
     }
@@ -291,8 +293,9 @@ impl ScalarFnVTable for Compare {
 pub trait CompareKernel: VTable {
     /// Compares `lhs` with `rhs`, or returns `None` to use the default comparison path.
     ///
-    /// Operand dtypes must match, ignoring nullability. [`CompareExecuteAdaptor`] checks this before
-    /// dispatch; direct callers must satisfy the same requirement.
+    /// [`CompareExecuteAdaptor`] checks the [operand requirements](Compare::try_new) before
+    /// dispatch. Direct callers must supply matching logical dtypes, ignoring nullability. Kernels
+    /// that compare extension storage must return `None` if the dtype lacks the required claim.
     fn compare(
         lhs: ArrayView<'_, Self>,
         rhs: &ArrayRef,
@@ -328,11 +331,11 @@ where
         let cmp_op = parent.options.operator();
         let mode = parent.options.compare_mode();
 
-        // Get the ScalarFnArray to access children
         let Some(scalar_fn_array) = parent.as_opt::<ScalarFn>() else {
             return Ok(None);
         };
-        // Normalize so `array` is always LHS, swapping the operator if needed
+
+        // The kernel expects the encoded array on the left.
         // TODO(joe): should be go this here or in the Rule/Kernel
         let (cmp_op, other) = match child_idx {
             0 => (cmp_op, scalar_fn_array.get_child(1)),
@@ -340,7 +343,7 @@ where
             _ => return Ok(None),
         };
 
-        validate_comparison_dtypes(array.dtype(), other.dtype())?;
+        validate_operands(array.dtype(), other.dtype(), cmp_op)?;
 
         let len = array.len();
         let nullable = array.dtype().is_nullable() || other.dtype().is_nullable();
@@ -390,7 +393,7 @@ pub(crate) fn execute_compare(
     mode: CompareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
+    validate_operands(lhs.dtype(), rhs.dtype(), op)?;
 
     let nullable = lhs.dtype().is_nullable() || rhs.dtype().is_nullable();
 
@@ -470,12 +473,10 @@ fn compare_arrays(
     }
 }
 
-/// Returns whether [`Compare`] can compare two values of `dtype`.
+/// Returns whether the native comparison kernels support the storage of `dtype`.
 ///
-/// Every value type is comparable except `Union` and `Variant`. A struct, list, fixed-size list,
-/// or map is comparable when all of its fields, elements, keys, and values are, and an extension
-/// type is comparable when its storage type is. Functions that execute through [`Compare`] can
-/// use this to declare the dtypes they support.
+/// An extension can have comparable storage without declaring equality or ordering. To check a
+/// logical comparison, use [`DType::holds`] with [`CompareOperator::required_claim`].
 pub fn comparable(dtype: &DType) -> bool {
     match dtype {
         DType::Null
@@ -511,11 +512,15 @@ fn extension_storage(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
     Ok(ext.storage_array().clone())
 }
 
-/// Compares scalars with matching dtypes, ignoring nullability.
+/// Compares two scalars in total order.
 ///
-/// Returns null if either operand is null, and an error if the operand dtypes differ.
+/// Returns null if either operand is null and both satisfy the [dtype requirements](Compare::try_new).
+///
+/// # Errors
+///
+/// Returns an error if the operands fail those requirements or their values cannot be compared.
 pub fn scalar_cmp(lhs: &Scalar, rhs: &Scalar, operator: CompareOperator) -> VortexResult<Scalar> {
-    validate_comparison_dtypes(lhs.dtype(), rhs.dtype())?;
+    validate_operands(lhs.dtype(), rhs.dtype(), operator)?;
 
     if lhs.is_null() | rhs.is_null() {
         return Ok(Scalar::null(DType::Bool(Nullability::Nullable)));
@@ -544,8 +549,13 @@ pub fn scalar_cmp(lhs: &Scalar, rhs: &Scalar, operator: CompareOperator) -> Vort
     Ok(Scalar::bool(result, nullability))
 }
 
-/// Checks the shared dtype requirement before comparison fast paths or encoding kernels run.
-pub(super) fn validate_comparison_dtypes(lhs: &DType, rhs: &DType) -> VortexResult<()> {
+/// Checks the logical operands before any empty, null, or encoded comparison can return a result.
+fn validate_operands(lhs: &DType, rhs: &DType, operator: CompareOperator) -> VortexResult<()> {
+    validate_comparison_dtypes(lhs, rhs)?;
+    lhs.require_claim(operator.required_claim(), operator)
+}
+
+fn validate_comparison_dtypes(lhs: &DType, rhs: &DType) -> VortexResult<()> {
     vortex_ensure!(
         lhs.eq_ignore_nullability(rhs),
         "Comparison requires equal dtypes ignoring nullability, got {lhs} and {rhs}"

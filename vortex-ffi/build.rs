@@ -12,7 +12,6 @@ use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::declarations::DEFAULT_CORE_EDITION;
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(vortex_asan)");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -24,13 +23,6 @@ fn main() {
     // Skip cbindgen under sanitizers: its nested expansion build drops the sanitizer flag and
     // mismatches the sanitizer-built deps.
     let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-
-    if rustflags.contains("address") {
-        println!("cargo:info=building with asan");
-        println!("cargo:rustc-cfg=vortex_asan");
-        println!("cargo:info=Skipping header generation due to sanitizers");
-        return;
-    }
 
     if rustflags.contains("sanitizer") {
         println!("cargo:info=Skipping header generation due to sanitizers");

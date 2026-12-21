@@ -23,11 +23,13 @@ use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::extension::ExtensionArraySlotsExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArrayExt;
 use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArrayExt;
 use vortex_array::arrays::map::MapArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::ToI256;
@@ -199,6 +201,9 @@ fn dtype_row_encodable(dtype: &DType) -> bool {
         DType::Struct(fields, _) => fields.fields().all(|f| dtype_row_encodable(&f)),
         DType::List(elem, _) | DType::FixedSizeList(elem, ..) => dtype_row_encodable(elem),
         DType::Map(map_dtype, _) => dtype_row_encodable(&map_dtype.entries_dtype()),
+        DType::Extension(ext) => {
+            dtype.holds(Claim::Ord) && dtype_row_encodable(ext.storage_dtype())
+        }
         _ => false,
     }
 }
@@ -424,6 +429,7 @@ fn row_keys(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowKey
             Ok(keys)
         }
         Canonical::Map(a) => row_keys(a.entries(), ctx),
+        Canonical::Extension(a) => row_keys(a.storage(), ctx),
         c => unreachable!(
             "unsupported dtypes are rejected before oracle construction: {:?}",
             c.dtype()

@@ -36,6 +36,10 @@ if [[ "$CRASH_FILE" == oom-* ]]; then
   RSS_LIMIT_MB=2048
 fi
 
+SANITIZER=none
+[[ "$TARGET" != file_corruption* ]] || SANITIZER=address
+echo "SANITIZER=$SANITIZER" >> "$GITHUB_ENV"
+
 {
   echo "target=$TARGET"
   echo "crash_file=$CRASH_FILE"

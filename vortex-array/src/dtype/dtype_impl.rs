@@ -344,6 +344,33 @@ impl DType {
         }
     }
 
+    /// Returns whether the type guarantees at most one distinct non-null value.
+    ///
+    /// Callers comparing arrays must first establish that their top-level validity masks match.
+    /// A null list differs from a valid list of nulls. Within a valid row, child nulls count
+    /// as values, so a nullable child can distinguish two otherwise identical rows.
+    pub(crate) fn has_one_or_fewer_non_null_values(&self) -> bool {
+        match self {
+            Null | FixedSizeBinary(0, _) | FixedSizeList(_, 0, _) => true,
+            FixedSizeList(element, ..) => element.has_one_or_fewer_values(),
+            Struct(fields, _) => fields.field_dtypes().all(Self::has_one_or_fewer_values),
+            Union(variants, _) if variants.len() == 1 => {
+                variants.variants().all(|arm| arm.has_one_or_fewer_values())
+            }
+            Extension(ext) => ext.storage_dtype().has_one_or_fewer_non_null_values(),
+            _ => false,
+        }
+    }
+
+    /// Counts null as a possible value when this type occurs inside a container.
+    fn has_one_or_fewer_values(&self) -> bool {
+        match self {
+            Null => true,
+            Extension(ext) => ext.storage_dtype().has_one_or_fewer_values(),
+            _ => !self.is_nullable() && self.has_one_or_fewer_non_null_values(),
+        }
+    }
+
     /// Returns the number of bytes occupied by a single scalar of this fixed-width type.
     ///
     /// Returns `None` for variable-width types and sizes that exceed [`usize::MAX`].
@@ -757,6 +784,16 @@ mod tests {
         );
         assert_eq!(a.to_string(), "fixed_size_binary[4]");
         assert_eq!(a.as_nullable().to_string(), "fixed_size_binary[4]?");
+    }
+
+    #[test]
+    fn singleton_list_counts_child_nulls() {
+        let empty = DType::FixedSizeBinary(0, NonNullable);
+        let nullable = DType::FixedSizeList(Arc::new(empty.clone()), 2, Nullable);
+        assert!(nullable.has_one_or_fewer_non_null_values());
+
+        let nullable_child = DType::FixedSizeList(Arc::new(empty.as_nullable()), 2, NonNullable);
+        assert!(!nullable_child.has_one_or_fewer_non_null_values());
     }
 
     #[test]

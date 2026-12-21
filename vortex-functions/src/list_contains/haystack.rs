@@ -485,17 +485,19 @@ impl HaystackState for RowSet {
         needles: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(BitBuffer, Validity)> {
+        // Execute the needles even when no element can match, as the other haystacks do: the
+        // needles may fail, and the membership of a row must not hide that.
+        let needles = needles
+            .clone()
+            .execute::<RecursiveCanonical>(ctx)?
+            .0
+            .into_array();
         if self.indices.is_empty() {
             return Ok((
                 BitBuffer::full_in(false, needles.len(), ctx.allocator().clone()),
                 needles.validity()?,
             ));
         }
-        let needles = needles
-            .clone()
-            .execute::<RecursiveCanonical>(ctx)?
-            .0
-            .into_array();
         // The comparator materializes child buffers, validity, and nested offsets once. Each
         // search then reads those buffers directly.
         let compare = build_row_comparator(&self.elements, &needles, ctx)?;
