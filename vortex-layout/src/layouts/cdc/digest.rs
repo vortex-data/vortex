@@ -65,7 +65,9 @@ impl RowDigest {
     /// Fold a nested or sibling value into this row's digest.
     #[inline]
     fn fold(&mut self, other: Self) {
-        self.hash = mix64(self.hash ^ other.hash);
+        // A sibling can equal the accumulated digest, e.g. (x, {x}). Keep the two
+        // operands asymmetric so equal inputs do not cancel.
+        self.hash = mix64(self.hash.rotate_left(23).wrapping_add(other.hash));
         self.width += other.width;
     }
 }
@@ -99,6 +101,16 @@ pub(super) fn row_digests(
     canonical: &Canonical,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Vec<RowDigest>> {
+    let mut rows = content_digests(canonical, ctx)?;
+    // Empty structs and other zero-width rows still need to advance the cutter.
+    // Charge this minimum only once, after accounting for all nested fields.
+    for row in &mut rows {
+        row.width = row.width.max(1);
+    }
+    Ok(rows)
+}
+
+fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowDigest>> {
     let len = canonical.len();
     match canonical {
         // A null column has no content to distinguish its rows, so every row digests alike and
@@ -223,7 +235,14 @@ pub(super) fn row_digests(
                         .tag_to_child_index(tag)
                         .and_then(|child| children.get(child))
                     {
-                        Some(child) => (mix64(seed ^ child[row].hash), 1 + child[row].width),
+                        Some(child) => {
+                            let mut digest = RowDigest {
+                                hash: seed,
+                                width: 1,
+                            };
+                            digest.fold(child[row]);
+                            (digest.hash, digest.width)
+                        }
                         None => (seed, 1),
                     }
                 },
@@ -262,7 +281,7 @@ pub(super) fn row_digests(
 /// Digest a child array, canonicalizing it first.
 fn child_digests(child: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowDigest>> {
     let child = child.clone().execute::<Canonical>(ctx)?;
-    row_digests(&child, ctx)
+    content_digests(&child, ctx)
 }
 
 /// Digest the rows of an array.
@@ -392,6 +411,11 @@ impl Hasher for DigestHasher {
 mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::UnionArray;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::UnionVariants;
     use vortex_buffer::buffer;
 
     use super::*;
@@ -410,6 +434,63 @@ mod tests {
         }
         assert_eq!(actual, expected);
         assert!(actual.iter().all(|row| row.width == 8));
+        Ok(())
+    }
+
+    #[test]
+    fn union_tag_and_matching_value_do_not_cancel() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let left = PrimitiveArray::from_iter([5i32, 0]).into_array();
+        let right = PrimitiveArray::from_iter([0i64, 9]).into_array();
+        let variants = UnionVariants::try_new(
+            ["left", "right"].into(),
+            vec![left.dtype().clone(), right.dtype().clone()],
+            vec![5, 9],
+        )?;
+        let array = UnionArray::try_new(
+            PrimitiveArray::from_iter([5u8, 9]).into_array(),
+            variants,
+            [left, right],
+        )?;
+        let rows = row_digests(&Canonical::Union(array), &mut ctx)?;
+        assert_ne!(rows[0].hash, rows[1].hash);
+        assert!(rows.iter().all(|row| row.hash != mix64(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_width_follows_precision_across_input_buffers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(8, 2);
+        let narrow = DecimalArray::new(buffer![-7i32, 8], dtype, Validity::NonNullable, &mut ctx);
+        let wide = DecimalArray::new(buffer![-7i128, 8], dtype, Validity::NonNullable, &mut ctx);
+        assert_eq!(
+            row_digests(&Canonical::Decimal(narrow), &mut ctx)?,
+            row_digests(&Canonical::Decimal(wide), &mut ctx)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_nested_values_do_not_cancel() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let x = PrimitiveArray::from_iter([1i64, 2, 1]).into_array();
+        let nested = StructArray::from_fields(&[("x", x.clone())])?.into_array();
+        let rows = StructArray::from_fields(&[("x", x), ("nested", nested)])?;
+        let digests = row_digests(&Canonical::Struct(rows), &mut ctx)?;
+        assert_ne!(digests[0].hash, digests[1].hash);
+        assert_eq!(digests[0], digests[2]);
+        assert!(digests.iter().all(|row| row.width == 16));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_rows_advance_the_byte_budget() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let empty = StructArray::try_new(Default::default(), [], 100, Validity::NonNullable)?;
+        let digests = row_digests(&Canonical::Struct(empty), &mut ctx)?;
+        assert_eq!(digests.len(), 100);
+        assert!(digests.iter().all(|row| row.width == 1));
         Ok(())
     }
 
