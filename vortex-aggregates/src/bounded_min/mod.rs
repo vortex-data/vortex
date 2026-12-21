@@ -254,7 +254,7 @@ fn merge_min(partial: &mut BoundedMinPartial, min: Scalar, max_bytes: usize) -> 
 
 fn supported_dtype<'a>(_options: &BoundedMinOptions, input_dtype: &'a DType) -> Option<&'a DType> {
     MinMax
-        .return_dtype(&NumericalAggregateOpts::default(), input_dtype)
+        .partial_dtype(&NumericalAggregateOpts::default(), input_dtype)
         .map(|_| input_dtype)
 }
 

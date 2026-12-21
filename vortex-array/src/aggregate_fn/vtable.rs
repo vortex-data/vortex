@@ -72,7 +72,6 @@ impl AggregateDTypes {
                 dtype
             )
         })?;
-        vtable.validate_accumulator(options, &dtype)?;
         Ok(Self::new(dtype, return_dtype, partial_dtype))
     }
 
@@ -178,14 +177,6 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
     ///
     /// Returns `None` if unsupported. Must not depend on `input_dtype`'s top-level nullability.
     fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType>;
-
-    /// Check whether an accumulator can consume batches of this dtype.
-    ///
-    /// Called after resolving both dtypes. An aggregate can still describe a stored partial
-    /// for pruning even when it can no longer compute that partial from new batches.
-    fn validate_accumulator(&self, _options: &Self::Options, _dtype: &DType) -> VortexResult<()> {
-        Ok(())
-    }
 
     /// The partial state of a group with no accumulated values.
     ///

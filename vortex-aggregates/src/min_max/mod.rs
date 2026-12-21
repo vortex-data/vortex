@@ -375,16 +375,12 @@ impl AggregateFnVTable for MinMax {
         Ok(None)
     }
 
-    fn validate_accumulator(&self, _options: &Self::Options, dtype: &DType) -> VortexResult<()> {
-        ensure_min_max_supported(dtype)
-    }
-
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supports_min_max_binding(input_dtype).then(|| make_minmax_dtype(input_dtype))
+        supports_min_max(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
 
-    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        self.return_dtype(options, input_dtype)
+    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max_binding(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -1318,20 +1314,20 @@ mod tests {
     }
 
     #[test]
-    fn list_and_fixed_size_list_return_dtype() {
+    fn list_bounds_only_have_a_stored_state_dtype() {
         let element_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
         let list_dtype = DType::List(Arc::new(element_dtype.clone()), Nullability::Nullable);
         let fixed_size_list_dtype =
             DType::FixedSizeList(Arc::new(element_dtype), 1, Nullability::Nullable);
 
-        assert_eq!(
-            MinMax.return_dtype(&NumericalAggregateOpts::default(), &list_dtype),
-            Some(make_minmax_dtype(&list_dtype))
-        );
-        assert_eq!(
-            MinMax.return_dtype(&NumericalAggregateOpts::default(), &fixed_size_list_dtype),
-            Some(make_minmax_dtype(&fixed_size_list_dtype))
-        );
+        let options = NumericalAggregateOpts::default();
+        for dtype in [list_dtype, fixed_size_list_dtype] {
+            assert!(MinMax.return_dtype(&options, &dtype).is_none());
+            assert_eq!(
+                MinMax.partial_dtype(&options, &dtype),
+                Some(make_minmax_dtype(&dtype))
+            );
+        }
     }
 
     #[test]
