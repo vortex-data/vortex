@@ -797,20 +797,16 @@ fn row_count_rejects_zones_overrunning_the_layout(
         Validity::AllValid,
     )
     .into_array();
-    let zone_map = zone_map_of(
+    // The row-count column is built when the scope is constructed.
+    let message = zone_map_of(
         PType::U64.into(),
         &[(Stat::NullCount, null_counts)],
         zone_len,
         row_count,
     )
-    .unwrap();
-
-    let pruning_expr = falsify(&is_not_null(root()), PType::U64.into());
-    let message = zone_map
-        .prune(&pruning_expr, &SESSION)
-        .err()
-        .map(|err| err.to_string())
-        .unwrap_or_default();
+    .err()
+    .map(|err| err.to_string())
+    .unwrap_or_default();
     assert!(
         message.contains("more than the"),
         "zone_len {zone_len} x {num_zones} zones over {row_count} rows should have been \
