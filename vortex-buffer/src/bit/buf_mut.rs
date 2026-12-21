@@ -1661,14 +1661,4 @@ mod tests {
         assert_eq!(zero.freeze(), bitbuffer![false, true]);
         assert_eq!(one.freeze(), bitbuffer![true, false]);
     }
-
-    #[test]
-    fn test_bitbuffer_mut_single_literal_macro() {
-        let mut zero: BitBufferMut = bitbuffer_mut![0];
-        let mut one: BitBufferMut = bitbuffer_mut![1];
-        zero.append_true();
-        one.append_false();
-        assert_eq!(zero.freeze(), bitbuffer![false, true]);
-        assert_eq!(one.freeze(), bitbuffer![true, false]);
-    }
 }
