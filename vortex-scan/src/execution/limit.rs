@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! EXPERIMENT: a scan's row limit, as a budget its planners reserve their surviving rows from.
+//! A scan's row limit, as a budget its planners reserve their surviving rows from.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -11,13 +11,19 @@ use vortex_error::VortexExpect;
 
 use super::SelectedRows;
 
-/// A limit of any `rows` rows, shared by every planner that can contribute rows to a scan.
+/// A limit of `rows` rows, shared by every planner that can contribute rows to a scan.
 ///
-/// A planner reserves where it learns which of its rows survive, just before it builds their
-/// projection: the chunk planner for a scan without a filter, a chunk's filter planner once its
-/// conjuncts have run. Only granted rows are projected.
+/// No planner sees the batches another produces, so the limit is a budget. A planner reserves
+/// from it where it learns which of its rows survive, just before it builds their projection:
+/// the chunk planner for a scan without a filter, and a chunk's filter planner once its conjuncts
+/// have run. Only granted rows are projected, so the scan returns exactly the limit's rows, or
+/// every surviving row when there are fewer.
+///
+/// The limit grants the rows that reserve first. Without a filter that is the scan's first rows,
+/// because the chunk planner reserves in row order. With one it is the rows of whichever chunks
+/// finish their filter first.
 #[derive(Clone)]
-pub struct RowLimit(Arc<Budget>);
+pub(crate) struct RowLimit(Arc<Budget>);
 
 struct Budget {
     rows: u64,
@@ -25,8 +31,7 @@ struct Budget {
 }
 
 impl RowLimit {
-    /// A limit of `rows` rows: those that reserve first.
-    pub fn new(rows: u64) -> Self {
+    pub(crate) fn new(rows: u64) -> Self {
         Self(Arc::new(Budget {
             rows,
             remaining: AtomicU64::new(rows),
@@ -34,22 +39,17 @@ impl RowLimit {
     }
 
     /// The rows the limit grants in all.
-    pub fn rows(&self) -> u64 {
+    pub(crate) fn rows(&self) -> u64 {
         self.0.rows
     }
 
-    /// The rows granted so far.
-    pub fn granted(&self) -> u64 {
-        self.0.rows - self.0.remaining.load(Ordering::Relaxed)
-    }
-
     /// Whether every row has been granted, so no more work can contribute one.
-    pub fn is_spent(&self) -> bool {
+    pub(crate) fn is_spent(&self) -> bool {
         self.0.remaining.load(Ordering::Relaxed) == 0
     }
 
     /// Reserves up to `rows` rows, and returns how many the limit grants.
-    pub fn reserve(&self, rows: u64) -> u64 {
+    fn reserve(&self, rows: u64) -> u64 {
         self.0
             .remaining
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -73,27 +73,5 @@ impl RowLimit {
         }
         let granted = usize::try_from(granted).vortex_expect("fewer rows than the chunk selects");
         SelectedRows::narrowed(selected.scope, selected.mask.limit(granted))
-    }
-}
-
-/// EXPERIMENT: counters of the work a scan did, read by the limit experiment.
-pub mod probe {
-    use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
-
-    /// Chunks whose filter started.
-    pub static FILTER_CHUNKS: AtomicU64 = AtomicU64::new(0);
-    /// Rows a conjunct evaluation started over.
-    pub static FILTER_ROWS: AtomicU64 = AtomicU64::new(0);
-    /// Rows a projection morsel started over.
-    pub static PROJECTED_ROWS: AtomicU64 = AtomicU64::new(0);
-
-    /// Reads and resets the counters: filter chunks, filter rows, projected rows.
-    pub fn take() -> (u64, u64, u64) {
-        (
-            FILTER_CHUNKS.swap(0, Ordering::Relaxed),
-            FILTER_ROWS.swap(0, Ordering::Relaxed),
-            PROJECTED_ROWS.swap(0, Ordering::Relaxed),
-        )
     }
 }

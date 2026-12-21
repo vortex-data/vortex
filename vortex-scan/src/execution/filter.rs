@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bit_vec::BitVec;
 use parking_lot::Mutex;
@@ -38,7 +37,6 @@ use super::SelectedRows;
 use super::adaptor::AdaptorStep;
 use super::adaptor::Piece;
 use super::adaptor::ScanAdaptor;
-use super::limit::probe;
 use super::projection::ProjectionPlanner;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
@@ -488,16 +486,14 @@ impl Planner for FilterPlanner {
         let Some(selected) = &self.selected else {
             return Ok(PlannerOutput::Done);
         };
-        // Checked at every step, before any read is published: a chunk that can no longer
-        // contribute a row ends here, and retiring releases the reads it has outstanding.
+        // Checked at every step: a chunk that can no longer contribute a row ends here, and
+        // retiring releases the reads it has outstanding.
         if self.scan.is_spent() {
             self.selected = None;
             return Ok(PlannerOutput::Done);
         }
         if !self.announced {
             self.announced = true;
-            probe::FILTER_CHUNKS.fetch_add(1, Ordering::Relaxed);
-            probe::FILTER_ROWS.fetch_add(selected.mask.true_count() as u64, Ordering::Relaxed);
             let session = &self.scan.session;
             let rows = selected.scope.rows.clone();
             let predicates = segments_read(
@@ -526,15 +522,13 @@ impl Planner for FilterPlanner {
                 &mut seen,
                 &mut batch,
             );
-            if self.scan.announce_projection {
-                hint(
-                    &mut self.next_hint,
-                    IoIntent::Announce,
-                    &projection,
-                    &mut seen,
-                    &mut batch,
-                );
-            }
+            hint(
+                &mut self.next_hint,
+                IoIntent::Announce,
+                &projection,
+                &mut seen,
+                &mut batch,
+            );
             if !batch.is_empty() {
                 return Ok(PlannerOutput::NeedsIO(batch));
             }
@@ -576,7 +570,7 @@ impl Planner for FilterPlanner {
             return Ok(PlannerOutput::Continue);
         }
         let selected = self.selected.take().vortex_expect("selected rows exist");
-        // The chunk's surviving rows are known: take them from the limit before projecting.
+        // The chunk's surviving rows are known: take them from the limit before projecting them.
         let Some(selected) = self.scan.grant(selected) else {
             return Ok(PlannerOutput::Done);
         };

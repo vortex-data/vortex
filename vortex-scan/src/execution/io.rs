@@ -565,8 +565,6 @@ mod tests {
             chunk_rows: 1,
             skip_unselective_dynamic: false,
             limit: None,
-            chunk_ramp: false,
-            announce_projection: true,
         });
 
         struct ParentPlanner(VecDeque<(WorkScope, Box<dyn Planner>)>);

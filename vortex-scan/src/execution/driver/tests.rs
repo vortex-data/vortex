@@ -582,3 +582,107 @@ async fn huge_row_count_plans_chunks_lazily() -> VortexResult<()> {
     assert_eq!(batch.len(), MAX_ROWS_PER_CHUNK);
     Ok(())
 }
+
+/// Without a filter a limited scan returns its first rows, whatever order its chunks finish in.
+#[rstest]
+#[tokio::test]
+async fn limit_without_filter_returns_first_rows(
+    #[values(false, true)] ordered: bool,
+) -> VortexResult<()> {
+    let limit = MAX_ROWS_PER_CHUNK as u64 + 5;
+    let builder = chunked_builder(3).with_limit(limit);
+    let (dtype, handle) = (builder.dtype().clone(), builder.session().handle());
+    let batches: Vec<ArrayRef> = ScanDriver::new(handle, 2, ordered)
+        .run(builder)
+        .try_collect()
+        .await?;
+    let ctx = &mut VortexSession::empty().create_execution_ctx();
+    // Unordered batches arrive in any order, but every one starts at its chunk's first row.
+    let mut batches = batches
+        .into_iter()
+        .map(|batch| {
+            let first = batch.execute_scalar(0, ctx)?;
+            Ok((first.as_primitive().typed_value::<u64>(), batch))
+        })
+        .collect::<VortexResult<Vec<_>>>()?;
+    batches.sort_by_key(|(first, _)| *first);
+    let batches: Vec<ArrayRef> = batches.into_iter().map(|(_, batch)| batch).collect();
+    let actual = ChunkedArray::try_new(batches, dtype)?;
+    assert_arrays_eq!(
+        actual.into_array(),
+        Buffer::from_iter(0..limit).into_array(),
+        ctx
+    );
+    Ok(())
+}
+
+/// A chunk whose filter keeps more rows than the limit has left projects only the earliest.
+#[tokio::test]
+async fn limit_with_filter_projects_only_granted_rows() -> VortexResult<()> {
+    let builder = builder();
+    let dtype = builder.dtype().clone();
+    let builder = builder
+        .with_some_filter(Some(gt(root(), lit(10_u64)).bind(&dtype)?))
+        .with_limit(3);
+    let batches: Vec<ArrayRef> = driver().run(builder).try_collect().await?;
+    assert_arrays_eq!(
+        ChunkedArray::try_new(batches, dtype)?.into_array(),
+        Buffer::from_iter(11_u64..14).into_array(),
+        &mut VortexSession::empty().create_execution_ctx()
+    );
+    Ok(())
+}
+
+/// Chunks filter at once, so a filtered limit returns the rows of whichever finish first: exactly
+/// the limit's rows, each of which passes the filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limit_with_filter_returns_exactly_its_rows_across_chunks() -> VortexResult<()> {
+    let (threshold, limit) = (10_u64, MAX_ROWS_PER_CHUNK + 7);
+    let builder = chunked_builder(4);
+    let dtype = builder.dtype().clone();
+    let builder = builder
+        .with_some_filter(Some(gt(root(), lit(threshold)).bind(&dtype)?))
+        .with_limit(limit as u64);
+    let handle = builder.session().handle();
+    let batches: Vec<ArrayRef> = ScanDriver::new(handle, 4, false)
+        .run(builder)
+        .try_collect()
+        .await?;
+    assert_eq!(
+        batches.iter().map(|batch| batch.len()).sum::<usize>(),
+        limit
+    );
+    let ctx = &mut VortexSession::empty().create_execution_ctx();
+    for batch in &batches {
+        let first = batch.execute_scalar(0, ctx)?;
+        assert!(first.as_primitive().typed_value::<u64>() > Some(threshold));
+    }
+    Ok(())
+}
+
+/// A limit the scan cannot fill returns every row, and a limit of zero returns none.
+#[rstest]
+#[case(100, 20)]
+#[case(0, 0)]
+#[tokio::test]
+async fn limit_bounds_rows_returned(#[case] limit: u64, #[case] rows: usize) -> VortexResult<()> {
+    let batches: Vec<ArrayRef> = driver()
+        .run(builder().with_limit(limit))
+        .try_collect()
+        .await?;
+    assert_eq!(batches.iter().map(|batch| batch.len()).sum::<usize>(), rows);
+    Ok(())
+}
+
+/// The stream of a limited scan ends at its last row: it plans no chunk it does not need.
+#[tokio::test]
+async fn limit_ends_a_scan_of_unbounded_rows() -> VortexResult<()> {
+    let builder = rows_builder(u64::MAX).with_limit(10);
+    let handle = builder.session().handle();
+    let batches: Vec<ArrayRef> = ScanDriver::new(handle, 4, false)
+        .run(builder)
+        .try_collect()
+        .await?;
+    assert_eq!(batches.iter().map(|batch| batch.len()).sum::<usize>(), 10);
+    Ok(())
+}

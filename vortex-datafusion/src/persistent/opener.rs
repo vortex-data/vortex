@@ -591,6 +591,12 @@ impl FileOpener for VortexOpener {
             let native_limit = limit
                 .filter(|_| scan_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
+            // The V2 scan returns the first `limit` rows only without a filter. With one it
+            // returns the rows of whichever chunks finish filtering first, which a scan with an
+            // output ordering cannot use. The `LimitStream` below still bounds the output.
+            let scan_limit = limit.filter(|_| {
+                residual_filter.is_none() && (native_filter.is_none() || !has_output_ordering)
+            });
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
             let stream = if scan_v2 {
                 let mut scan_file = vxf.scan_file();
@@ -622,6 +628,9 @@ impl FileOpener for VortexOpener {
                 // A shredded Variant stores its schema in a segment. Resolve deferred metadata
                 // before the synchronous planner asks for the dtypes of the layout's children.
                 let mut builder = EngineScanBuilder::from(builder);
+                if let Some(limit) = scan_limit {
+                    builder = builder.with_limit(limit);
+                }
                 builder.resolve_io().await.map_err(|e| {
                     exec_datafusion_err!("Failed to load Vortex scan metadata: {e}")
                 })?;

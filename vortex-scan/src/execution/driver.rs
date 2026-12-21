@@ -24,7 +24,6 @@ use futures::channel::mpsc;
 use futures::future::Either;
 use futures::stream;
 use futures::stream::BoxStream;
-use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -39,7 +38,6 @@ use crate::planning::planner::WorkScope;
 use crate::prepare::ChunkPlanner;
 use crate::prepare::PreparedScan;
 use crate::prepare::PrunePlanner;
-use crate::prepare::RowLimit;
 use crate::prepare::ScanBuilder;
 
 /// Runs a scan on the session's runtime.
@@ -48,85 +46,6 @@ pub struct ScanDriver {
     concurrency: usize,
     budget: Option<ChunkBudget>,
     ordered: bool,
-    /// EXPERIMENT: whether a limited scan's stream ends when its last row is delivered.
-    limit_stop: bool,
-    /// EXPERIMENT: the chunks a limited scan starts with in flight, doubling as they end.
-    limit_ramp: Option<RampPolicy>,
-}
-
-/// EXPERIMENT: how a limited scan widens the chunks it has started.
-#[derive(Clone, Copy, Debug)]
-pub struct RampPolicy {
-    /// The chunks started before any has ended.
-    pub initial: usize,
-    /// The most the chunks started may grow by, as a multiple of the chunks that have ended.
-    pub factor: usize,
-    /// Whether to start as many chunks as the rows found so far say the limit still needs,
-    /// with half as many again, instead of always growing by `factor`.
-    pub guided: bool,
-}
-
-/// EXPERIMENT: gates the chunks a limited scan starts. It starts few, and each chunk that ends
-/// with the limit unspent raises how many may have started, so a scan whose first chunks fill
-/// the limit never starts the rest.
-#[derive(Clone)]
-struct Ramp {
-    policy: RampPolicy,
-    limit: RowLimit,
-    window: Arc<Semaphore>,
-    /// The chunks allowed to have started, and the chunks that have ended.
-    state: Arc<Mutex<(usize, usize)>>,
-}
-
-impl Ramp {
-    fn new(policy: RampPolicy, limit: RowLimit) -> Self {
-        let initial = policy.initial.max(1);
-        Self {
-            policy,
-            limit,
-            window: Arc::new(Semaphore::new(initial)),
-            state: Arc::new(Mutex::new((initial, 0))),
-        }
-    }
-
-    /// Waits until the chunk may start.
-    async fn enter(self) -> Widen {
-        self.window.acquire_arc().await.forget();
-        Widen { ramp: self }
-    }
-}
-
-/// Held by a running chunk: dropping it raises the chunks that may have started.
-struct Widen {
-    ramp: Ramp,
-}
-
-impl Drop for Widen {
-    fn drop(&mut self) {
-        let ramp = &self.ramp;
-        let mut state = ramp.state.lock();
-        let (allowed, done) = &mut *state;
-        *done += 1;
-        let target = if ramp.limit.is_spent() {
-            // Chunks still waiting end at their first step: let them all through.
-            allowed.saturating_add(1 << 20)
-        } else {
-            let grown = done.saturating_mul(ramp.policy.factor.max(2));
-            let found = ramp.limit.granted();
-            let target = if ramp.policy.guided && found > 0 {
-                // The chunks the limit needs at the rows found per chunk so far, and half again.
-                let needed = (ramp.limit.rows() as f64 * 1.5 * *done as f64 / found as f64).ceil();
-                (needed as usize).min(grown)
-            } else {
-                grown
-            };
-            target.max(*done + 1)
-        };
-        if target > *allowed {
-            ramp.window.add_permits(target - *allowed);
-            *allowed = target;
-        }
-    }
 }
 
 /// A bound on the chunks in flight that the scans of several drivers share, so a scan with more
@@ -158,23 +77,7 @@ impl ScanDriver {
             concurrency,
             budget: None,
             ordered,
-            limit_stop: true,
-            limit_ramp: None,
         }
-    }
-
-    /// EXPERIMENT: whether a limited scan's stream ends as soon as its last row is delivered,
-    /// dropping the chunks still running. On by default.
-    pub fn with_limit_stop(mut self, stop: bool) -> Self {
-        self.limit_stop = stop;
-        self
-    }
-
-    /// EXPERIMENT: starts a limited scan with few chunks, widening as they end without filling
-    /// the limit, up to the driver's concurrency.
-    pub fn with_limit_ramp(mut self, policy: Option<RampPolicy>) -> Self {
-        self.limit_ramp = policy;
-        self
     }
 
     /// A driver spawning on `handle` whose chunks take their slots from `budget`, shared with
@@ -186,8 +89,6 @@ impl ScanDriver {
             concurrency: budget.chunks + 1,
             budget: Some(budget),
             ordered,
-            limit_stop: true,
-            limit_ramp: None,
         }
     }
 
@@ -242,14 +143,7 @@ impl ScanDriver {
         };
         let io = scan.io();
         let root = compose(&scan);
-        let limit = scan.limit().cloned();
-        // Without a filter the chunk planner grants the rows in order as it emits chunks, so it
-        // never starts one the limit does not need: there is nothing to hold back.
-        let ramp = limit
-            .clone()
-            .zip(self.limit_ramp)
-            .filter(|_| scan.filter.is_some())
-            .map(|(limit, policy)| Ramp::new(policy, limit));
+        let limit = scan.limit.as_ref().map(|limit| limit.rows());
         let (chunk_handle, chunk_io, chunk_map) =
             (self.handle.clone(), Arc::clone(&io), Arc::clone(&map_fn));
         let slots = self
@@ -266,21 +160,13 @@ impl ScanDriver {
                         Arc::clone(&chunk_io),
                         Arc::clone(&chunk_map),
                     );
-                    let (slots, ramp) = (slots.clone(), ramp.clone());
-                    if slots.is_none() && ramp.is_none() {
+                    let Some((own, shared)) = slots.clone() else {
                         return chunk_stream(&handle, chunk, scope, io, map_fn);
-                    }
+                    };
                     stream::once(async move {
-                        let widen = match ramp {
-                            Some(ramp) => Some(ramp.enter().await),
-                            None => None,
-                        };
-                        let slot = match slots {
-                            Some((own, shared)) => Some(acquire_slot(own, shared).await),
-                            None => None,
-                        };
+                        let slot = acquire_slot(own, shared).await;
                         chunk_stream(&handle, chunk, scope, io, map_fn).map(move |batch| {
-                            let _ = (&slot, &widen);
+                            let _ = &slot;
                             batch
                         })
                     })
@@ -295,10 +181,10 @@ impl ScanDriver {
             let _ = &scan;
             Poll::Ready(None)
         }));
-        // The planners grant a limit's rows exactly, so the scan is over when they are delivered.
+        // The planners grant a limit's rows exactly, so the scan is over once they are delivered.
         let batches = match limit {
-            Some(limit) if self.limit_stop => until_rows(batches.boxed(), limit.rows()),
-            _ => batches.boxed(),
+            Some(limit) => until_rows(batches.boxed(), limit),
+            None => batches.boxed(),
         };
         if !self.ordered {
             return batches.map_ok(|(_, _, batch)| batch).boxed();
@@ -316,8 +202,8 @@ impl ScanDriver {
     }
 }
 
-/// Ends `batches` once they have delivered `rows` rows, without polling for another batch:
-/// dropping the stream aborts the chunks still running and clears their reads.
+/// Ends `batches` once they have delivered `rows` rows, without waiting for the chunks still
+/// running: dropping the stream aborts them and drops the reads they have not started.
 fn until_rows<A: Send + 'static>(
     batches: BoxStream<'static, VortexResult<(u64, usize, A)>>,
     rows: u64,
@@ -483,14 +369,9 @@ fn chunk_stream<A: Send + 'static>(
                 Progress::Batch(batch) => {
                     let start = batch.scope.rows.start;
                     let rows = batch.array.len();
-                    let batch = map_fn(batch.array);
+                    let batch = map_fn(batch.array).map(|batch| (start, rows, batch));
                     let failed = batch.is_err();
-                    if send
-                        .send(batch.map(|batch| (start, rows, batch)))
-                        .await
-                        .is_err()
-                        || failed
-                    {
+                    if send.send(batch).await.is_err() || failed {
                         return Ok(());
                     }
                 }

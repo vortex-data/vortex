@@ -20,8 +20,8 @@ use crate::execution::MAX_ROWS_PER_CHUNK;
 pub use crate::execution::PreparedScan;
 pub use crate::execution::PruneNext;
 pub use crate::execution::PrunePlanner;
-pub use crate::execution::RowLimit;
 use crate::execution::ROW_BLOCK_SIZE;
+use crate::execution::RowLimit;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
@@ -35,7 +35,7 @@ use crate::strict_sorted_buffer::StrictSortedBuffer;
 /// Prepares a scan on the planner-driven executor.
 ///
 /// This builder plans a source without reading its payloads.
-/// Driving the plan is the engine's: see [`PreparedScan`]. Row limits are not supported.
+/// Driving the plan is the engine's: see [`PreparedScan`].
 pub struct ScanBuilder {
     session: VortexSession,
     file: ScanInput,
@@ -47,8 +47,6 @@ pub struct ScanBuilder {
     skip_unselective_dynamic: bool,
     prepare_io: Option<BoxFuture<'static, VortexResult<()>>>,
     limit: Option<u64>,
-    chunk_ramp: bool,
-    announce_projection: bool,
 }
 
 impl ScanBuilder {
@@ -66,26 +64,17 @@ impl ScanBuilder {
             skip_unselective_dynamic: false,
             prepare_io: None,
             limit: None,
-            chunk_ramp: false,
-            announce_projection: true,
         }
     }
 
-    /// EXPERIMENT: whether a chunk's filter announces the segments of its projection.
-    pub fn with_projection_announce(mut self, announce: bool) -> Self {
-        self.announce_projection = announce;
-        self
-    }
-
-    /// EXPERIMENT: returns any `limit` rows the filter and the selection keep.
+    /// Returns at most `limit` of the rows the selection and the filter keep.
+    ///
+    /// Without a filter these are the first such rows of the scan. With a filter they are the
+    /// rows of whichever chunks finish filtering first, so the scan returns no particular
+    /// `limit` rows, even when the driver yields batches in row order: an engine that needs the
+    /// first rows of a filtered scan applies the limit itself.
     pub fn with_limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
-        self
-    }
-
-    /// EXPERIMENT: starts a limited scan with small chunks that double in size.
-    pub fn with_chunk_ramp(mut self, ramp: bool) -> Self {
-        self.chunk_ramp = ramp;
         self
     }
 
@@ -224,8 +213,6 @@ impl ScanBuilder {
             chunk_rows,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
             limit: self.limit.map(RowLimit::new),
-            chunk_ramp: self.chunk_ramp,
-            announce_projection: self.announce_projection,
         })
     }
 }
