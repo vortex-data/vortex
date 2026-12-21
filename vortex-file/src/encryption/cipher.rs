@@ -39,6 +39,10 @@ type Aes192Gcm = AesGcm<Aes192, U12>;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SegmentRole<'a> {
     /// A segment of the segment map, by index.
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12788"
+    )]
     Data(u32),
     DType,
     Layout,
@@ -157,6 +161,9 @@ impl SegmentCipher {
         key: EncryptionKey,
         aad_prefix: &[u8],
     ) -> VortexResult<Self> {
+        if spec.requires_aad_prefix && aad_prefix.is_empty() {
+            vortex_bail!("A required AAD prefix must not be empty");
+        }
         // Length-prefix the application-defined prefix, so that it cannot run into the bytes that
         // follow it.
         let prefix_len = u32::try_from(aad_prefix.len()).map_err(|_| {

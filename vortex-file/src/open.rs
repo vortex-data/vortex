@@ -395,7 +395,9 @@ impl VortexOpenOptions {
                     deserializer.prefix_data(more_data);
                 }
                 DeserializeStep::NeedFileSize => unreachable!("We passed file_size above"),
-                DeserializeStep::NeedKeys => vortex_error::vortex_bail!("Encrypted files require decryption support"),
+                DeserializeStep::NeedKeys => {
+                    vortex_error::vortex_bail!("Encrypted files require decryption support")
+                }
                 DeserializeStep::Done(footer) => break Ok::<_, VortexError>(footer),
             }
         }?;
