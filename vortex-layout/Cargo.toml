@@ -28,14 +28,12 @@ fearless_simd = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc", "async-await", "executor"] }
 itertools = { workspace = true }
-moka = { workspace = true, features = ["future"], optional = true }
 once_cell = { workspace = true, features = ["parking_lot"] }
 parking_lot = { workspace = true }
 pastey = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 roaring = { workspace = true }
-rustc-hash = { workspace = true, optional = true }
 smallvec = { workspace = true }
 termtree = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
@@ -85,14 +83,10 @@ vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-featu
 vortex-zstd = { path = "../encodings/zstd", default-features = false }
 
 [features]
-default = ["moka", "wasm-bindgen"]
+default = ["wasm-bindgen"]
 _test-harness = ["vortex-array/_test-harness"]
-moka = ["dep:moka", "dep:rustc-hash"]
 tokio = ["dep:tokio", "vortex-error/tokio"]
-# `moka` enables uuid's `v4`, which needs a randomness source on wasm32-unknown-unknown.
-# Disable this to supply your own instead, by depending on uuid from your own manifest with
-# one of `js`, `rng-getrandom` (plus a getrandom backend), or `rng-rand` enabled.
-wasm-bindgen = ["dep:uuid"]
+wasm-bindgen = []
 
 [[bench]]
 name = "zone_map_prune"
@@ -101,9 +95,6 @@ harness = false
 [[bench]]
 name = "layout_serde"
 harness = false
-
-[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-uuid = { workspace = true, features = ["js"], optional = true }
 
 [[bench]]
 name = "bloom_filter"
@@ -129,6 +120,3 @@ required-features = ["_test-harness"]
 
 [lints]
 workspace = true
-
-[package.metadata.cargo-shear]
-ignored = ["uuid"]
