@@ -100,7 +100,7 @@ impl ListElementIndexBuilder {
         let mut from = 0;
         // The first multiple of the spacing past a byte position, if a u64 holds it.
         let spacing = self.spacing;
-        let next_point = |position: u64| (position / spacing + 1).checked_mul(spacing);
+        let next_point = |position: u64| (position / spacing).checked_add(1)?.checked_mul(spacing);
         let mut next = next_point(position(before));
         while let Some(point) = next.filter(|&point| point <= last) {
             // The first list to start at or after the point.
@@ -293,9 +293,11 @@ mod tests {
 
     /// No multiple of the spacing lies past the last byte a u64 can count, so the entries end
     /// there.
-    #[test]
-    fn entries_end_at_the_last_byte_a_u64_counts() -> VortexResult<()> {
-        let mut builder = ListElementIndexBuilder::new(2);
+    #[rstest]
+    fn entries_end_at_the_last_byte_a_u64_counts(
+        #[values(1, 2, u64::MAX)] spacing: u64,
+    ) -> VortexResult<()> {
+        let mut builder = ListElementIndexBuilder::new(spacing);
         builder.append(&[0, 1], u64::MAX)?;
         let index = builder.finish()?;
         assert_eq!(index.list_rows(), &[0, 1]);

@@ -26,7 +26,8 @@ use vortex_error::vortex_err;
 /// The first entry is for list row zero and the last is for the list count, the row after the
 /// last list, so every run of lists lies between two entries. A column of no lists has the one
 /// entry that is both. Which lists lie between the first and the last entry is for the writer
-/// to choose: [`ListElementIndexBuilder`] spaces them by the chunks the elements are cut into.
+/// to choose: [`ListElementIndexBuilder`] gives one about every so many uncompressed bytes of
+/// the elements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListElementIndex {
     list_rows: Arc<[u64]>,
