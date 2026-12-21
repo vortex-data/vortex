@@ -347,16 +347,20 @@ impl FooterSerializer {
         };
 
         // The footer authenticates the postscript entries it cannot otherwise protect.
-        let binding = postscript_binding(
-            dtype_segment.is_some(),
-            statistics_segment.is_some(),
-            metadata_segments
-                .iter()
-                .map(|entry: &PostscriptMetadata| entry.key.as_str()),
-            encrypted_statistics
-                .iter()
-                .map(|entry: &EncryptedStatistics| entry.fields.as_slice()),
-        );
+        let binding = if cipher.is_some() {
+            postscript_binding(
+                dtype_segment.is_some(),
+                statistics_segment.is_some(),
+                metadata_segments
+                    .iter()
+                    .map(|entry: &PostscriptMetadata| entry.key.as_str()),
+                encrypted_statistics
+                    .iter()
+                    .map(|entry: &EncryptedStatistics| entry.fields.as_slice()),
+            )
+        } else {
+            Vec::new()
+        };
         let (buffer, footer_segment) = write_flatbuffer(
             &mut self.offset,
             &FooterFlatBufferWriter {
