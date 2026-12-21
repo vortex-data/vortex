@@ -369,3 +369,56 @@ impl FieldWriterHook for FieldKeys {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AssignId;
+
+    #[async_trait]
+    impl SegmentSink for AssignId {
+        async fn write(
+            &self,
+            _seq: SequenceId,
+            _buffers: Vec<ByteBuffer>,
+        ) -> VortexResult<SegmentId> {
+            unreachable!("a sealed write must carry its seal")
+        }
+
+        async fn write_sealed(
+            &self,
+            _seq: SequenceId,
+            buffers: Vec<ByteBuffer>,
+            seal: SegmentSeal,
+        ) -> VortexResult<SegmentId> {
+            let id = SegmentId::from(42u32);
+            assert_eq!(seal(id, buffers)?.as_slice(), &[42]);
+            Ok(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_sink_preserves_innermost_seal_and_assigned_id() -> VortexResult<()> {
+        let outer = SealingSegmentSink {
+            inner: Arc::new(AssignId),
+            seal: Arc::new(|_, _| unreachable!("outer seal must not replace an inner seal")),
+        };
+        let inner = SealingSegmentSink {
+            inner: Arc::new(outer),
+            seal: Arc::new(|id, buffers| {
+                assert_eq!(*id, 42);
+                assert_eq!(buffers[0].as_slice(), b"data");
+                Ok(ByteBuffer::copy_from([42u8]))
+            }),
+        };
+        let id = inner
+            .write(
+                SequenceId::root().advance(),
+                vec![ByteBuffer::copy_from(b"data")],
+            )
+            .await?;
+        assert_eq!(*id, 42);
+        Ok(())
+    }
+}
