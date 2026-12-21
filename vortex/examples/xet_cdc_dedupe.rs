@@ -186,6 +186,20 @@ fn chunk_map(data: &[u8], ranges: &[Range<usize>], other_chunk_set: &HashSet<&[u
     }
 }
 
+/// Charge each new chunk once, but count all occurrences in the file size.
+fn upload_stats(previous: &HashSet<&[u8]>, current: &HashSet<&[u8]>, total: usize) -> (usize, f64) {
+    let uploaded = current
+        .difference(previous)
+        .map(|chunk| chunk.len())
+        .sum::<usize>();
+    let dedup = if total == 0 {
+        0.0
+    } else {
+        100.0 * (total - uploaded) as f64 / total as f64
+    };
+    (uploaded, dedup)
+}
+
 fn chunk_set<'a>(data: &'a [u8], ranges: &[Range<usize>]) -> HashSet<&'a [u8]> {
     ranges.iter().map(|r| &data[r.clone()]).collect()
 }
@@ -290,10 +304,7 @@ async fn main() -> anyhow::Result<()> {
             let v2_map = chunk_map(&v2, &v2_ranges, &v1_set);
             let v1_map = chunk_map(&v1, &v1_ranges, &v2_set);
 
-            // Multiple occurrences of a new chunk require a single upload.
-            let new_bytes: usize = v2_set.difference(&v1_set).map(|chunk| chunk.len()).sum();
-            let dedup_pct =
-                100.0 * (v2_map.total_bytes - new_bytes) as f64 / v2_map.total_bytes as f64;
+            let (new_bytes, dedup_pct) = upload_stats(&v1_set, &v2_set, v2_map.total_bytes);
             println!(
                 "{:<10} {:<18} {:>7.1}MB {:>7.1}MB {:>10.2}MB {:>9.1}%",
                 writer_name,
@@ -335,6 +346,20 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_new_chunks_upload_once() {
+        let previous = chunk_set(b"old!", &[0..2, 2..4]);
+        let data = b"old!XYXY";
+        let ranges = [0..2, 2..4, 4..6, 6..8];
+        let current = chunk_set(data, &ranges);
+        let map = chunk_map(data, &ranges, &previous);
+        assert_eq!(map.shared_bytes, 4);
+        assert_eq!(map.total_bytes, 8);
+        let (bytes, percentage) = upload_stats(&previous, &current, map.total_bytes);
+        assert_eq!(bytes, 2);
+        assert!((percentage - 75.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn xet_cut_positions() {
