@@ -93,6 +93,18 @@ fn simd_matches_scalar(#[values(0, 5)] offset: usize, #[values(64, 151)] len: us
     }
 }
 
+#[test]
+fn every_selection_byte_matches_scalar() {
+    // Each byte drives one, two or four shuffles. Together they have 50% density,
+    // so all four widths enter the SIMD path on NEON.
+    let len = 256 * 8;
+    let bits = make_bits(len, 0, |i| (i / 8) & (1 << (i % 8)) != 0);
+    check(&(0..len).map(|i| i as u8).collect::<Vec<_>>(), &bits);
+    check(&(0..len as u16).collect::<Vec<_>>(), &bits);
+    check(&(0..len as u32).collect::<Vec<_>>(), &bits);
+    check(&(0..len as u64).collect::<Vec<_>>(), &bits);
+}
+
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 fn check_engagement<T: Copy + PartialEq + std::fmt::Debug>(
     values: &[T],
@@ -193,14 +205,14 @@ fn avx2_kernels_match_scalar() {
                 let u32_values: Vec<u32> = (0..len as u32).collect();
                 let u64_values: Vec<u64> = (0..len as u64).collect();
                 check_kernel(
-                    generic::compress_generic_8::<false>,
-                    generic::compress_generic_8::<true>,
+                    generic::compress::<1, false>,
+                    generic::compress::<1, true>,
                     &u8_values,
                     &bits,
                 );
                 check_kernel(
-                    generic::compress_generic_16::<false>,
-                    generic::compress_generic_16::<true>,
+                    generic::compress::<2, false>,
+                    generic::compress::<2, true>,
                     &u16_values,
                     &bits,
                 );
