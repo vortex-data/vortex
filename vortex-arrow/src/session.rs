@@ -342,6 +342,7 @@ pub type ArrowEncodingExportFn =
 pub(crate) struct EncodingExporter {
     pub(crate) encoding: ArrayId,
     pub(crate) export: ArrowEncodingExportFn,
+    pub(crate) builtin: bool,
 }
 
 impl Debug for EncodingExporter {
@@ -420,31 +421,55 @@ pub struct ArrowSession {
 }
 
 impl ArrowSession {
-    /// Create a session without plugins or encoding exporters that can look up the extension
-    /// dtypes of `dtype_session` by Vortex ID.
+    /// Create a session with the built-in encoding exporters and no extension plugins that can
+    /// look up the extension dtypes of `dtype_session` by Vortex ID.
     fn new(dtype_session: &DTypeSession) -> Self {
-        Self {
+        let session = Self {
             exporters: ArrowExporterRegistry::default(),
             exporters_by_vortex: VortexExporterRegistry::default(),
             importers: ArrowImporterRegistry::default(),
             encoding_exporters: EncodingExporterRegistry::default(),
             ext_dtypes: dtype_session.registry().clone(),
-        }
+        };
+        crate::executor::register_builtin_encoding_exporters(&session);
+        session
     }
 
     /// Register `export` for arrays of `encoding` exported to Arrow types of `kind`.
     ///
-    /// Exporters for one pair are tried in registration order. A top-level
-    /// [`DataType::Dictionary`] target takes the dictionary export first, so exporters for that
-    /// kind only see nested dictionary targets.
+    /// Custom exporters are tried in registration order before built-in fallbacks.
+    /// A dictionary target whose field names an Arrow extension type skips encoding exporters,
+    /// since they receive only the Arrow type.
     pub fn register_encoding_exporter(
         &self,
         kind: ArrowTypeKind,
         encoding: ArrayId,
         export: ArrowEncodingExportFn,
     ) {
-        self.encoding_exporters
-            .push(kind, EncodingExporter { encoding, export });
+        self.encoding_exporters.push(
+            kind,
+            EncodingExporter {
+                encoding,
+                export,
+                builtin: false,
+            },
+        );
+    }
+
+    pub(crate) fn register_builtin_encoding_exporter(
+        &self,
+        kind: ArrowTypeKind,
+        encoding: ArrayId,
+        export: ArrowEncodingExportFn,
+    ) {
+        self.encoding_exporters.push(
+            kind,
+            EncodingExporter {
+                encoding,
+                export,
+                builtin: true,
+            },
+        );
     }
 
     /// All exporters registered for `kind`, or `None` if there are none.
