@@ -30,7 +30,6 @@ workspace = true
 
 [dev-dependencies]
 divan = { workspace = true }
-enum-iterator = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }

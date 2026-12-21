@@ -198,7 +198,7 @@ mod benchmarks {
     }
 
     fn clear_stats(array: &ArrayRef) {
-        for stat in enum_iterator::all::<Stat>() {
+        for stat in Stat::all() {
             array.statistics().clear(stat);
         }
         for child in array.children_iter() {

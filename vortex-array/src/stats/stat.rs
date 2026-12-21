@@ -5,8 +5,6 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
-use enum_iterator::Sequence;
-use enum_iterator::all;
 use num_enum::IntoPrimitive;
 use num_enum::TryFromPrimitive;
 use vortex_session::registry::CachedId;
@@ -27,17 +25,7 @@ use crate::stats::StatType;
 use crate::stats::UpperBound;
 
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Sequence,
-    IntoPrimitive,
-    TryFromPrimitive,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, IntoPrimitive, TryFromPrimitive,
 )]
 #[repr(u8)]
 pub enum Stat {
@@ -252,8 +240,23 @@ impl Stat {
         }
     }
 
+    /// Every [`Stat`] variant in discriminant order.
+    ///
+    /// cbindgen:ignore
+    pub const ALL: [Self; 9] = [
+        Self::IsConstant,
+        Self::IsSorted,
+        Self::IsStrictSorted,
+        Self::Max,
+        Self::Min,
+        Self::Sum,
+        Self::NullCount,
+        Self::UncompressedSizeInBytes,
+        Self::NaNCount,
+    ];
+
     pub fn all() -> impl Iterator<Item = Stat> {
-        all::<Self>()
+        Self::ALL.into_iter()
     }
 }
 
@@ -325,15 +328,32 @@ fn supports_uncompressed_size_in_bytes(dtype: &DType) -> bool {
 
 #[cfg(test)]
 mod test {
-    use enum_iterator::all;
-
     use crate::stats::Stat;
+
+    #[test]
+    fn all_lists_every_stat() {
+        for (idx, stat) in Stat::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(u8::from(stat)), idx);
+            // Exhaustive match so adding a `Stat` variant requires updating `Stat::ALL`.
+            match stat {
+                Stat::IsConstant
+                | Stat::IsSorted
+                | Stat::IsStrictSorted
+                | Stat::Max
+                | Stat::Min
+                | Stat::Sum
+                | Stat::NullCount
+                | Stat::UncompressedSizeInBytes
+                | Stat::NaNCount => {}
+            }
+        }
+    }
 
     #[test]
     fn has_same_dtype_as_array() {
         assert!(Stat::Min.has_same_dtype_as_array());
         assert!(Stat::Max.has_same_dtype_as_array());
-        for stat in all::<Stat>().filter(|s| !matches!(s, Stat::Min | Stat::Max)) {
+        for stat in Stat::all().filter(|s| !matches!(s, Stat::Min | Stat::Max)) {
             assert!(!stat.has_same_dtype_as_array());
         }
     }
