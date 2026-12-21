@@ -38,6 +38,7 @@ use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Patched;
+use vortex_array::arrays::PiecewiseSequence;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -53,6 +54,7 @@ use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
+use vortex_binned::Binned;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_compressor::CascadingCompressor;
@@ -90,6 +92,7 @@ use crate::ChildPolicy;
 use crate::ChildRequest;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
 #[cfg(feature = "zstd")]
 use crate::schemes::binary;
 use crate::schemes::binary::VarBinScheme;
@@ -97,11 +100,14 @@ use crate::schemes::boolean::BoolRunEndScheme;
 use crate::schemes::fixed_size_list::FixedSizeListSparseScheme;
 use crate::schemes::float::ALPRDScheme;
 use crate::schemes::float::ALPScheme;
+use crate::schemes::float::BinnedFloatScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::float::PcoScheme as FloatPcoScheme;
+use crate::schemes::integer::BinnedIntScheme;
 use crate::schemes::integer::BitPackingScheme;
 #[cfg(feature = "pco")]
 use crate::schemes::integer::PcoScheme as IntPcoScheme;
+use crate::schemes::integer::PiecewiseSequenceScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
 #[cfg(feature = "zstd")]
@@ -352,12 +358,19 @@ fn test_delta_chosen_for_restarting_series() -> VortexResult<()> {
     }))
     .into_array();
 
-    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
-        .unrestricted()
+    // Preserve Delta coverage when the writer cannot use the unstable wire format.
+    let builder = BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
+    let without_piecewise = builder
+        .clone()
+        .exclude_schemes([PiecewiseSequenceScheme.id()])
         .build();
-    let compressed = assert_roundtrip(&compressor, &input)?;
-    assert!(compressed.is::<Delta>());
-    assert!(compressed.nbytes() * 16 < input.nbytes());
+    let delta = assert_roundtrip(&without_piecewise, &input)?;
+    assert!(delta.is::<Delta>());
+    assert!(delta.nbytes() * 16 < input.nbytes());
+
+    let piecewise = assert_roundtrip(&builder.build(), &input)?;
+    assert!(piecewise.is::<PiecewiseSequence>());
+    assert!(piecewise.nbytes() < delta.nbytes());
 
     Ok(())
 }
@@ -1069,5 +1082,43 @@ fn test_child_policy_overrides_schemes(#[case] keep: bool) -> VortexResult<()> {
         .flatten()
         .all(ArrayRef::is_canonical);
     assert_eq!(children_canonical, keep);
+    Ok(())
+}
+
+#[test]
+fn binned_numeric_selection() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = CascadingCompressor::new(vec![&BinnedIntScheme, &BinnedFloatScheme]);
+    let short = PrimitiveArray::from_iter(0..1024u32).into_array();
+    assert!(compressor.compress(&short, &mut ctx)?.is::<Primitive>());
+
+    let mut rng = StdRng::seed_from_u64(191);
+    let mut values = (0..65_536)
+        .map(|_| {
+            if rng.random_range(0..8) == 0 {
+                rng.random_range(1..1_000_000i32)
+            } else {
+                0
+            }
+        })
+        .collect::<Vec<_>>();
+    // Four decode blocks still fall below the 16,384-row threshold for table learning.
+    let short_skewed = PrimitiveArray::from_iter(values[..8_192].iter().copied()).into_array();
+    let compressed = compressor.compress(&short_skewed, &mut ctx)?;
+    assert!(compressed.is::<Primitive>());
+    let floats = PrimitiveArray::from_iter(values.iter().map(|&v| f64::from(v) * 0.5)).into_array();
+    let positive = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+    // A negative outside the estimator's stride still rules out Pow2.
+    values[31] = -1;
+    let signed = PrimitiveArray::from_iter(values).into_array();
+    for (input, pow2) in [(positive, true), (signed, false), (floats, false)] {
+        let encoded = compressor.compress(&input, &mut ctx)?;
+        let binned = encoded
+            .as_opt::<Binned>()
+            .expect("skewed column should use Binned");
+        assert_eq!(binned.data().is_pow2_table(), pow2);
+        assert_eq!(binned.data().block_size(), 2_048);
+        assert_arrays_eq!(encoded, input, &mut ctx);
+    }
     Ok(())
 }
