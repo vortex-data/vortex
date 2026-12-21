@@ -34,6 +34,7 @@ use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
+use vortex_layout::layouts::zoned::lacks_min_max_kernel;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -395,6 +396,9 @@ fn aggregate_stats_from_partials(
         let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
             continue;
         };
+        if lacks_min_max_kernel(aggregate_fn, dtype) {
+            continue;
+        }
         let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
             vortex_err!("aggregate {aggregate_fn} does not support field dtype {dtype}")
         })?;
@@ -652,27 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn read_stored_byte_list_min_without_an_accumulator() -> VortexResult<()> {
-        let bound = Scalar::fixed_size_list(
-            DType::from(PType::U8),
-            vec![1u8.into(), 2u8.into()],
-            Nullability::Nullable,
-        );
-        let dtype = bound.dtype();
-        assert!(min_fn().accumulator(dtype).is_err());
-        let min = stat(min_fn(), bound.clone(), dtype);
-        let stats = FileStatistics::new_with_dtype(
-            Arc::from([AggregateStats::new(vec![min])]),
-            Arc::from([AggregateStats::default()]),
-            dtype,
-        );
-
-        let read = read_back(&stats, dtype)?;
-        assert_eq!(read.get(0).0.get(&min_fn()), Precision::Exact(bound));
-        Ok(())
-    }
-
-    #[test]
     fn nested_round_trip_resolves_by_path() -> VortexResult<()> {
         let inner = DType::struct_([("b", i32_dtype())], Nullability::Nullable);
         let file_dtype = DType::struct_([("a", inner.clone())], Nullability::NonNullable);
@@ -909,6 +892,26 @@ mod tests {
         encode_varint(partial.len() as u64, &mut prefixed);
         prefixed.extend_from_slice(&partial);
         Ok((options, prefixed))
+    }
+
+    #[test]
+    fn skip_list_min_and_read_the_next_field() -> VortexResult<()> {
+        let element = Arc::new(DType::from(PType::U8));
+        let bytes = DType::FixedSizeList(element, 2, Nullability::Nullable);
+        let dtype = DType::struct_(
+            [("key", bytes), ("col", i32_dtype())],
+            Nullability::NonNullable,
+        );
+        let (options, known_partial) = min_spec_and_partial(7)?;
+        // The reader should skip the list bound by length without decoding its payload.
+        let mut partials = vec![3, 0xde, 0xad, 0xbe];
+        partials.extend_from_slice(&known_partial);
+        let bytes = raw_file_stats(&[("vortex.min", &options)], &[&[0]], &[0, 0], &partials);
+
+        let read = read_raw(&bytes, &dtype)?;
+        assert!(read.get(0).0.get(&min_fn()).is_absent());
+        assert_eq!(value(read.get(1).0, &min_fn()), Precision::exact(7i32.into()));
+        Ok(())
     }
 
     #[test]

@@ -92,7 +92,7 @@ pub(crate) fn try_aggregate_fns_from_specs(
 }
 
 /// Whether `aggregate` needs extrema that cannot be computed for `dtype`.
-pub(crate) fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
+pub fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
     let needs_extrema = aggregate.is::<Min>()
         || aggregate.is::<Max>()
         || aggregate.is::<MinMax>()

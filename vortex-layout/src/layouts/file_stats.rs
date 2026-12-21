@@ -248,19 +248,6 @@ impl AggregateStat {
         partial: Scalar,
         dtype: &DType,
     ) -> VortexResult<Self> {
-        // Old files can hold list bounds. Min and Max store their result as the partial,
-        // so reading one needs no accumulator over the original column.
-        if (aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>())
-            && lacks_min_max_kernel(&aggregate_fn, dtype)
-            && aggregate_fn.state_dtype(dtype).as_ref() == Some(partial.dtype())
-        {
-            return Ok(Self {
-                aggregate_fn,
-                value: Precision::exact(partial.clone()),
-                partial: Some(partial),
-            });
-        }
-
         let mut accumulator = aggregate_fn.accumulator(dtype)?;
         accumulator.combine_partials(&partial)?;
         let value = Precision::exact(accumulator.final_scalar()?);

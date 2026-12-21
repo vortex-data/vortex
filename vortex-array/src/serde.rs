@@ -818,10 +818,7 @@ impl<'a> SerializedArrayView<'a> {
 
         // Populate statistics from the serialized array.
         if let Some(stats) = self.flatbuffer().stats() {
-            // Older arrays can carry list bounds. File and zone statistics are read separately.
-            let include_bounds = !matches!(dtype, DType::List(..) | DType::FixedSizeList(..));
-            let mut stats =
-                StatsSet::from_flatbuffer_with_bounds(&stats, dtype, session, include_bounds)?;
+            let mut stats = StatsSet::from_flatbuffer(&stats, dtype, session)?;
             // Arrays with 0 or 1 elements are always (strict) sorted. Older writers could store
             // a sortedness hint that says otherwise, so the intrinsic fact takes precedence.
             if len <= 1 {
