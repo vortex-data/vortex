@@ -107,8 +107,7 @@ impl TakeExecute for Shared {
             return Ok(None);
         }
         let source = array.source();
-        if source.is::<Constant>()
-            || indices.len().saturating_mul(SPARSE_DENOMINATOR) < array.len()
+        if source.is::<Constant>() || indices.len().saturating_mul(SPARSE_DENOMINATOR) < array.len()
         {
             return Ok(Some(source.take(indices.clone())?));
         }
