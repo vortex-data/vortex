@@ -19,7 +19,8 @@ namespace vortex {
  * finish() writes the footer and finalizes the file.
  * Not calling finish() leaves file corrupted.
  *
- * Writer methods are thread-unsafe.
+ * Concurrent push calls may interleave at array boundaries. finish() rejects
+ * further arrays. Wait for all calls to return before moving or destroying the writer.
  */
 class Writer {
 public:

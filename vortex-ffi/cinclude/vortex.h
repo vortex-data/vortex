@@ -369,8 +369,11 @@ typedef struct vx_array vx_array;
  *
  * ## Thread Safety
  *
- * Serialize access to the sink. After the final push, close or abort it exactly once.
- * Either operation consumes the sink and invalidates all pointers to it.
+ * Concurrent pushes are serialized in unspecified order. Use separate error
+ * outputs for concurrent calls. `vx_array_sink_finish` stops accepting pushes
+ * without releasing the handle. Once all callers have returned, release it
+ * with `vx_array_sink_free`. Alternatively, after joining all producers, use
+ * `vx_array_sink_close` or `vx_array_sink_abort` to consume the handle directly.
  */
 typedef struct vx_array_sink vx_array_sink;
 
@@ -1796,16 +1799,29 @@ vx_array_sink_open_file(const vx_session *session, vx_view path, const vx_dtype 
 void vx_array_sink_push(vx_array_sink *sink, const vx_array *array, vx_error **error_out);
 
 /**
- * Closes an array sink, must be called to ensure all the values pushed to the sink are written
- * to the external resource.
+ * Finish writing without freeing the handle. This may race with pushes.
+ * A push accepted before finish is included. Later pushes and repeated
+ * finish calls return an error. Free the handle even if finishing fails.
+ */
+void vx_array_sink_finish(vx_array_sink *sink, vx_error **error_out);
+
+/**
+ * Finish writing and consume the handle. Requires exclusive access.
+ * Do not use the handle again, even if closing fails.
  */
 void vx_array_sink_close(vx_array_sink *sink, vx_error **error_out);
 
 /**
- * Abort an array sink. File footer is not written, and file is left invalid.
- * Don't use sink after this call.
+ * Abort an array sink and consume the handle. Requires exclusive access.
+ * An unfinished file will have no footer.
  */
 void vx_array_sink_abort(vx_array_sink *sink);
+
+/**
+ * Release the sink after all calls have returned, aborting any unfinished
+ * write. Requires exclusive access and invalidates all pointers to the sink.
+ */
+void vx_array_sink_free(vx_array_sink *sink);
 
 /**
  * Free a vx_struct_column_builder
