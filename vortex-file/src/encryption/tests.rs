@@ -231,6 +231,40 @@ fn spec_flatbuffer_roundtrip() -> VortexResult<()> {
 }
 
 #[tokio::test]
+async fn external_dtype_and_metadata_segments() -> VortexResult<()> {
+    let mut buf = ByteBufferMut::empty();
+    let data = array()?;
+    let dtype = data.dtype().clone();
+    SESSION
+        .write_options()
+        .exclude_dtype()
+        .with_metadata_segment("z", ByteBuffer::copy_from(b"last"))
+        .with_metadata_segment("a", ByteBuffer::copy_from(b"first"))
+        .with_encryption(FileEncryption::new(footer_key()))
+        .write(&mut buf, data.to_array_stream())
+        .await?;
+    let file = SESSION
+        .open_options()
+        .with_dtype(dtype)
+        .with_decryption(decryption())
+        .include_metadata()
+        .open_buffer(buf.freeze())?;
+    for (key, value) in [("a", "first"), ("z", "last")] {
+        assert_eq!(
+            file.metadata_segment(key).map(ByteBuffer::as_slice),
+            Some(value.as_bytes())
+        );
+    }
+    expect_err(
+        file.segment_source()
+            .request(SegmentId::from(u32::MAX))
+            .await,
+        "Missing segment",
+    );
+    assert_reads_all(&file).await
+}
+
+#[tokio::test]
 async fn roundtrip() -> VortexResult<()> {
     let bytes = write(Some(FileEncryption::new(footer_key()))).await?;
 
