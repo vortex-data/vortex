@@ -50,6 +50,8 @@ pub struct ChunkedSlots {
 
 #[derive(Debug)]
 pub struct ChunkedData {
+    // Display has access only to the data, not the child slots.
+    nchunks: usize,
     /// Lazily computed cumulative chunk boundary offsets (`0`, `len_0`, `len_0 + len_1`, ...).
     pub(super) chunk_offsets: OnceLock<Arc<[usize]>>,
     /// The next child to visit while executing slots or appending into a builder.
@@ -63,6 +65,7 @@ impl Clone for ChunkedData {
             None => OnceLock::new(),
         };
         Self {
+            nchunks: self.nchunks,
             chunk_offsets,
             next_child_slot: self.next_child_slot,
         }
@@ -70,8 +73,8 @@ impl Clone for ChunkedData {
 }
 
 impl Display for ChunkedData {
-    fn fmt(&self, _f: &mut Formatter<'_>) -> std::fmt::Result {
-        Ok(())
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nchunks={}", self.nchunks)
     }
 }
 
@@ -143,8 +146,9 @@ pub trait ChunkedArrayExt: TypedArrayRef<Chunked> {
 impl<T: TypedArrayRef<Chunked>> ChunkedArrayExt for T {}
 
 impl ChunkedData {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(nchunks: usize) -> Self {
         Self {
+            nchunks,
             chunk_offsets: OnceLock::new(),
             next_child_slot: ChunkedSlots::CHUNKS_OFFSET,
         }
@@ -152,6 +156,7 @@ impl ChunkedData {
 
     pub(super) fn with_offsets(chunk_offsets: Arc<[usize]>) -> Self {
         Self {
+            nchunks: chunk_offsets.len().saturating_sub(1),
             chunk_offsets: OnceLock::from(chunk_offsets),
             next_child_slot: ChunkedSlots::CHUNKS_OFFSET,
         }
@@ -237,7 +242,7 @@ impl Array<Chunked> {
             Chunked,
             dtype,
             len,
-            ChunkedData::new(),
+            ChunkedData::new(slots.len()),
             slots,
         ))
     }
