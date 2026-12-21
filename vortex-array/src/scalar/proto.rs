@@ -20,6 +20,7 @@ use crate::dtype::DType;
 use crate::dtype::PType;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
+use crate::dtype::session::DTypeSessionExt;
 use crate::proto::scalar as pb;
 use crate::proto::scalar::ListValue;
 use crate::proto::scalar::UnionValue as PbUnionValue;
@@ -258,16 +259,17 @@ impl ScalarValue {
         dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Option<Self>> {
+        if let DType::Extension(ext) = dtype {
+            return match session.dtypes().registry().get(&ext.id()) {
+                Some(plugin) => plugin.deserialize_scalar(ext, value, session),
+                None => Self::from_proto(value, ext.storage_dtype(), session),
+            };
+        }
+
         let kind = value
             .kind
             .as_ref()
             .ok_or_else(|| vortex_err!("Scalar value missing kind"))?;
-
-        // `DType::Extension` store their serialized values using the storage `DType`.
-        let dtype = match dtype {
-            DType::Extension(ext) => ext.storage_dtype(),
-            _ => dtype,
-        };
 
         Ok(match kind {
             Kind::NullValue(_) => None,

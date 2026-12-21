@@ -78,8 +78,8 @@ allocation:
 - Derive lengths from the logical length where possible, and require any stored length to match
   exactly. A stored length that is only bounded below lets a small file claim a large physical size.
 - Use checked arithmetic for lengths computed from metadata.
-- Run these checks before reading children. The in-memory children passed to a deserializer assert
-  that each child has the requested data type and length.
+- Run these checks before reading children. Every child must have the requested data type and
+  length.
 
 Values that need a scan to check, such as offsets that must not decrease, are validated where they
 are read.

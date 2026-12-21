@@ -111,6 +111,9 @@ pub(crate) fn from_arrow_data_type(
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
             DType::Binary(nullability)
         }
+        DataType::FixedSizeBinary(width) => {
+            DType::FixedSizeBinary(from_arrow_fixed_size_binary_width(*width)?, nullability)
+        }
         DataType::Date32 => DType::Extension(Date::new(TimeUnit::Days, nullability).erased()),
         DataType::Date64 => {
             DType::Extension(Date::new(TimeUnit::Milliseconds, nullability).erased())
@@ -209,7 +212,6 @@ pub(crate) fn from_arrow_fields_naive(fields: &Fields) -> VortexResult<StructFie
 /// Naive conversion from a Vortex `DType` to the nearest Arrow physical data type.
 pub(crate) fn to_data_type_naive(dtype: &DType) -> VortexResult<DataType> {
     Ok(match dtype {
-        DType::FixedSizeBinary(..) => vortex_bail!("FixedSizeBinary is not supported yet"),
         DType::Null => DataType::Null,
         DType::Bool(_) => DataType::Boolean,
         DType::Primitive(ptype, _) => match ptype {
@@ -243,6 +245,9 @@ pub(crate) fn to_data_type_naive(dtype: &DType) -> VortexResult<DataType> {
         }
         DType::Utf8(_) => DataType::Utf8View,
         DType::Binary(_) => DataType::BinaryView,
+        DType::FixedSizeBinary(width, _) => {
+            DataType::FixedSizeBinary(to_arrow_fixed_size_binary_width(*width)?)
+        }
         // There are four kinds of lists: List (32-bit offsets), Large List (64-bit), List View
         // (32-bit), Large List View (64-bit). We cannot both guarantee zero-copy and commit to an
         // Arrow dtype because we do not how large our offsets are.
@@ -318,6 +323,18 @@ pub(crate) fn to_data_type_naive(dtype: &DType) -> VortexResult<DataType> {
 
             vortex_bail!("Unsupported extension type \"{}\"", ext_dtype.id())
         }
+    })
+}
+
+pub(crate) fn from_arrow_fixed_size_binary_width(width: i32) -> VortexResult<u32> {
+    u32::try_from(width).map_err(|_| {
+        vortex_err!("Arrow FixedSizeBinary byte width must be non-negative, got {width}")
+    })
+}
+
+pub(crate) fn to_arrow_fixed_size_binary_width(width: u32) -> VortexResult<i32> {
+    i32::try_from(width).map_err(|_| {
+        vortex_err!("FixedSizeBinary byte width must fit in Arrow's i32 range, got {width}")
     })
 }
 
@@ -626,10 +643,9 @@ mod test {
 
     // Regression test for https://github.com/vortex-data/vortex/issues/8346: unsupported Arrow
     // types must return an error instead of panicking with `unimplemented!`.
-    #[rstest]
-    #[case::interval(DataType::Interval(arrow_schema::IntervalUnit::DayTime))]
-    #[case::fixed_size_binary(DataType::FixedSizeBinary(3))]
-    fn test_try_from_arrow_unsupported_type_errors(#[case] data_type: DataType) {
+    #[test]
+    fn test_try_from_arrow_unsupported_type_errors() {
+        let data_type = DataType::Interval(arrow_schema::IntervalUnit::DayTime);
         let err = from_arrow_data_type(&data_type, Nullability::NonNullable)
             .expect_err("unsupported Arrow type should not convert")
             .to_string();

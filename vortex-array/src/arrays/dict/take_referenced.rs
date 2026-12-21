@@ -55,7 +55,7 @@ pub fn take_referenced(
 
     // Finish the dense fallback here so the executor does not retry the same marking pass.
     let decoded = values.execute::<Canonical>(ctx)?.into_array();
-    let taken = take_canonical(decoded.as_::<AnyCanonical>(), indices.as_view(), ctx)?;
+    let taken = take_canonical(decoded.as_::<AnyCanonical>(), indices.as_view(), false, ctx)?;
     Ok(Some(taken.into_array()))
 }
 

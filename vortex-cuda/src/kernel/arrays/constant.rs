@@ -20,6 +20,7 @@ use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
+use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
@@ -62,7 +63,12 @@ impl CudaExecute for ConstantNumericExecutor {
         match array.scalar().dtype() {
             DType::Primitive(ptype, nullability) => {
                 let validity: Validity = nullability.into();
-                match_each_native_simd_ptype!(*ptype, |P| {
+                // The fill kernel only copies bits, so f16 can use the u16 kernel.
+                let kernel_ptype = match ptype {
+                    PType::F16 => PType::U16,
+                    _ => *ptype,
+                };
+                match_each_native_simd_ptype!(kernel_ptype, |P| {
                     materialize_constant_primitive::<P>(array, validity, ctx).await
                 })
             }
@@ -92,17 +98,16 @@ where
 {
     let array_len = array.len();
     if array_len == 0 {
-        return Ok(Canonical::Primitive(PrimitiveArray::empty::<P>(
-            validity.nullability(),
-        )));
+        return Canonical::try_empty(array.dtype());
     }
 
-    // Extract the scalar value
-    let value: P = array
+    let value = array
         .scalar()
         .as_primitive()
-        .typed_value::<P>()
-        .ok_or_else(|| vortex_err!("Expected non-null primitive scalar value"))?;
+        .pvalue()
+        .ok_or_else(|| vortex_err!("Expected non-null primitive scalar value"))?
+        .reinterpret_cast(P::PTYPE)
+        .cast::<P>()?;
 
     // Allocate output buffer on device
     let mut output_buffer = ctx.device_alloc::<P>(array_len)?;
@@ -124,7 +129,7 @@ where
 
     Ok(Canonical::Primitive(PrimitiveArray::from_buffer_handle(
         buffer_handle,
-        P::PTYPE,
+        array.dtype().as_ptype(),
         validity,
     )))
 }
@@ -198,6 +203,7 @@ mod tests {
     use vortex::array::arrays::ConstantArray;
     use vortex::array::assert_arrays_eq;
     use vortex::dtype::NativePType;
+    use vortex::dtype::half::f16;
     use vortex::error::VortexExpect;
     use vortex::error::VortexResult;
     use vortex::scalar::Scalar;
@@ -235,6 +241,14 @@ mod tests {
     #[case::i16(make_constant_array(-1234i16, 2050), PrimitiveArray::from_iter(std::iter::repeat_n(-1234i16, 2050)))]
     #[case::i32(make_constant_array(-100000i32, 2050), PrimitiveArray::from_iter(std::iter::repeat_n(-100000i32, 2050)))]
     #[case::i64(make_constant_array(-1000000i64, 2050), PrimitiveArray::from_iter(std::iter::repeat_n(-1000000i64, 2050)))]
+    #[case::f16(
+        make_constant_array(f16::from_f32(-3.25), 2050),
+        PrimitiveArray::from_iter(std::iter::repeat_n(f16::from_f32(-3.25), 2050))
+    )]
+    #[case::empty_f16(
+        make_constant_array(f16::ZERO, 0),
+        PrimitiveArray::from_iter(std::iter::empty::<f16>())
+    )]
     #[case::f32(
         make_constant_array(1.23f32, 2050),
         PrimitiveArray::from_iter(std::iter::repeat_n(1.23f32, 2050))

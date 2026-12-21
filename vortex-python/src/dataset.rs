@@ -15,7 +15,6 @@ use futures::future;
 use futures::ready;
 use futures::stream;
 use futures::stream::BoxStream;
-use glob::MatchOptions;
 use glob::Pattern;
 use object_store::ObjectStore;
 use pyo3::exceptions::PyIndexError;
@@ -60,6 +59,7 @@ use crate::arrays::PyArrayRef;
 use crate::arrow::IntoPyArrow;
 use crate::arrow::ToPyArrow;
 use crate::current_runtime;
+use crate::dtype::PyDType;
 use crate::error::PyVortexResult;
 use crate::expr::PyExpr;
 use crate::file::row_indices;
@@ -546,6 +546,13 @@ impl PyVortexDataset {
         Arc::clone(&self_.schema).to_pyarrow(self_.py())
     }
 
+    /// The Vortex row type, including enum variants that are absent from the Arrow schema.
+    #[getter]
+    #[pyo3(name = "dtype")]
+    fn dtype_(self_: PyRef<Self>) -> PyResult<Bound<PyDType>> {
+        PyDType::init(self_.py(), self_.dtype().clone())
+    }
+
     /// The default read concurrency of the dataset, or `None` for the automatic default.
     #[getter]
     fn concurrency(&self) -> Option<usize> {
@@ -860,13 +867,6 @@ fn has_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?', '['])
 }
 
-fn glob_match_options() -> MatchOptions {
-    MatchOptions {
-        require_literal_separator: true,
-        ..MatchOptions::new()
-    }
-}
-
 /// Resolve `source` to `(FileSystemRef, FileListing)` pairs in sorted path order.
 ///
 /// When `expand` is true, existing literal files are taken literally before globbing, directories
@@ -947,13 +947,7 @@ async fn discover_source(
         // S3 403 on prefix-scoped roles or Windows invalid-name on `*`) so globbing runs.
         return Ok(vec![(fs, listing)]);
     } else {
-        let compiled = Pattern::new(&glob_key)
-            .map_err(|e| vortex_err!("invalid glob pattern {source:?}: {e}"))?;
-        let options = glob_match_options();
-        let raw: Vec<FileListing> = fs.glob(&glob_key)?.try_collect().await?;
-        raw.into_iter()
-            .filter(|listing| compiled.matches_with(&listing.path, options))
-            .collect()
+        fs.glob(&glob_key)?.try_collect().await?
     };
 
     listings.sort_by(|a, b| a.path.cmp(&b.path));

@@ -5,7 +5,6 @@ use std::error::Error;
 use std::io::Error as IoError;
 use std::sync::Arc;
 
-use arrow_array::RecordBatchReader;
 use arrow_array::ffi_stream::RecordBatchStreamReader;
 use arrow_schema::Schema;
 use pyo3::exceptions::PyIndexError;
@@ -14,17 +13,16 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pyfunction;
+use pyo3::types::PyString;
 use pyo3_object_store::PyObjectStore;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::iter::ArrayIterator;
-use vortex::array::iter::ArrayIteratorAdapter;
 use vortex::array::iter::ArrayIteratorExt;
 use vortex::buffer::Buffer;
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::dtype::DType;
-use vortex::error::VortexError;
 use vortex::error::VortexResult;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
@@ -39,6 +37,8 @@ use vortex_arrow::ArrowSessionExt;
 
 use crate::arrays::PyArray;
 use crate::arrays::PyArrayRef;
+use crate::arrays::from_arrow::import_record_batches;
+use crate::arrays::from_arrow::schema_has_ordered_dictionary;
 use crate::arrow::FromPyArrow;
 use crate::classes::record_batch_reader_class;
 use crate::classes::table_class;
@@ -242,6 +242,22 @@ impl<'py> FromPyObject<'_, 'py> for AnyVortexStore {
     }
 }
 
+/// A single edition name or a sequence of names, in selection order.
+#[derive(Default)]
+pub(crate) struct EditionNames(Vec<String>);
+
+impl<'py> FromPyObject<'_, 'py> for EditionNames {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_instance_of::<PyString>() {
+            Ok(Self(vec![obj.extract()?]))
+        } else {
+            obj.extract().map(Self)
+        }
+    }
+}
+
 /// Write an array to a Vortex file.
 ///
 /// Parameters
@@ -256,10 +272,10 @@ impl<'py> FromPyObject<'_, 'py> for AnyVortexStore {
 /// store : vortex.store.AzureStore | vortex.store.CosStore | vortex.store.GCSStore | vortex.store.HfStore | vortex.store.HTTPStore | vortex.store.LocalStore | vortex.store.MemoryStore | vortex.store.S3Store | None
 ///     An optional object store configuration to use for writing the output.
 ///
-/// edition : str | None
-///     An optional Vortex edition, for example ``"core2025.10.0"``. The file then contains only
-///     the formats of this edition, so that older Vortex readers can read it. If None, the
-///     default edition is used.
+/// edition : str | Sequence[str] | None
+///     One edition name or a sequence such as ``["preview", "unstable"]``.
+///     The last name in each family wins. Other families keep their defaults.
+///     ``None`` and an empty sequence use the defaults.
 ///
 /// Examples
 /// --------
@@ -301,9 +317,9 @@ pub fn write<'py>(
     iter: &Bound<'py, PyAny>,
     path: &str,
     store: Option<AnyVortexStore>,
-    edition: Option<&str>,
+    edition: Option<EditionNames>,
 ) -> PyVortexResult<()> {
-    write_inner(py, iter, path, store, edition, None)
+    write_inner(py, iter, path, store, &edition.unwrap_or_default().0, None)
 }
 
 /// Write a Vortex file to a caller-provided binary output stream.
@@ -318,19 +334,19 @@ pub fn write<'py>(
 ///     The data to write.
 /// output : object
 ///     The binary file object that receives the encoded bytes. No seeking is needed.
-/// edition : str | None
-///     The Vortex edition to write, or ``None`` for the default.
+/// edition : str | Sequence[str] | None
+///     One or more edition names, as in :func:`vortex.io.write`. Defaults to ``None``.
 #[pyfunction]
 #[pyo3(signature = (iter, output, *, edition = None))]
 fn write_to<'py>(
     py: Python<'py>,
     iter: &Bound<'py, PyAny>,
     output: &Bound<'py, PyAny>,
-    edition: Option<String>,
+    edition: Option<EditionNames>,
 ) -> PyVortexResult<()> {
     PyVortexWriteOptions {
         use_compact_encodings: false,
-        edition,
+        editions: edition.unwrap_or_default().0,
     }
     .write_to(py, iter, output)
 }
@@ -344,7 +360,7 @@ fn write_to<'py>(
 #[pyclass(name = "VortexWriteOptions", module = "io", frozen)]
 pub(crate) struct PyVortexWriteOptions {
     use_compact_encodings: bool,
-    edition: Option<String>,
+    editions: Vec<String>,
 }
 
 #[pymethods]
@@ -354,7 +370,7 @@ impl PyVortexWriteOptions {
     pub fn default() -> Self {
         Self {
             use_compact_encodings: false,
-            edition: None,
+            editions: Vec::new(),
         }
     }
 
@@ -389,24 +405,24 @@ impl PyVortexWriteOptions {
     pub fn compact() -> Self {
         Self {
             use_compact_encodings: true,
-            edition: None,
+            editions: Vec::new(),
         }
     }
 
-    /// Return a copy of these options that writes with the Vortex edition ``edition``.
+    /// Return a copy of these options with the given editions enabled.
     ///
-    /// The file then contains only the formats of this edition, so that older Vortex readers can
-    /// read it. For example, ``"core2025.10.0"`` writes files that Vortex 0.73 can read.
+    /// Each name replaces the previous selection for its family, including selections from
+    /// earlier calls. Other families are unchanged.
     ///
     /// Parameters
     /// ----------
-    /// edition : str
-    ///     The name of the edition, for example ``"core2025.10.0"``.
+    /// edition : str | Sequence[str]
+    ///     One name such as ``"core2025.10.0"`` or a sequence of names.
     ///
     /// Raises
     /// ------
     /// ValueError
-    ///     If Vortex does not know the edition.
+    ///     If any edition is unknown.
     ///
     /// Examples
     /// --------
@@ -414,12 +430,14 @@ impl PyVortexWriteOptions {
     /// >>> import vortex as vx
     /// >>> a = vx.array([0, 1, 2, 3, None, 4])
     /// >>> vx.io.VortexWriteOptions.default().with_edition("core2025.10.0").write(a, "a.vortex") # doctest: +SKIP
-    pub fn with_edition(&self, edition: String) -> PyResult<Self> {
-        write_session(Some(&edition)).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    pub fn with_edition(&self, edition: EditionNames) -> PyResult<Self> {
+        let mut editions = self.editions.clone();
+        editions.extend(edition.0);
+        write_session(&editions).map_err(|error| PyValueError::new_err(error.to_string()))?;
 
         Ok(Self {
             use_compact_encodings: self.use_compact_encodings,
-            edition: Some(edition),
+            editions,
         })
     }
 
@@ -466,7 +484,7 @@ impl PyVortexWriteOptions {
         path: &str,
         store: Option<AnyVortexStore>,
     ) -> PyVortexResult<()> {
-        write_inner(py, iter, path, store, self.edition.as_deref(), Some(self))
+        write_inner(py, iter, path, store, &self.editions, Some(self))
     }
 
     /// Write a Vortex file to a binary output stream with these options.
@@ -479,7 +497,7 @@ impl PyVortexWriteOptions {
         output: &Bound<'py, PyAny>,
     ) -> PyVortexResult<()> {
         let output = PyWritable::try_new(output)?;
-        let session = write_session(self.edition.as_deref())?;
+        let session = write_session(&self.editions)?;
         let iter = WriteInput::validate(iter)?.into_array_iter(py)?;
         py.detach(|| {
             self.write_options(&session)
@@ -524,10 +542,10 @@ fn write_inner<'py>(
     iter: &Bound<'py, PyAny>,
     path: &str,
     store: Option<AnyVortexStore>,
-    edition: Option<&str>,
+    editions: &[String],
     options: Option<&PyVortexWriteOptions>,
 ) -> PyVortexResult<()> {
-    let session = write_session(edition)?;
+    let session = write_session(editions)?;
     let resolved = resolve_store(path, store.map(|x| x.into_inner()))?;
     let input = WriteInput::validate(iter)?;
     let write_options = match options {
@@ -575,15 +593,21 @@ fn write_inner<'py>(
     Ok(())
 }
 
-/// Validated write input whose stream ownership is deferred until the output writer is open.
+/// Write input whose dtype is known before the writer opens.
 enum WriteInput<'py> {
     PyIter(Bound<'py, PyArrayIterator>),
     Array(ArrayRef),
-    Arrow(Bound<'py, PyAny>, DType),
+    /// Its schema gives the dtype, so the reader need not be consumed yet.
+    DeferredArrow {
+        object: Bound<'py, PyAny>,
+        dtype: DType,
+    },
+    /// Its dtype depends on ordered dictionary values that aren't in the schema.
+    ImportedArrow(Box<dyn ArrayIterator + Send>),
 }
 
 impl<'py> WriteInput<'py> {
-    fn validate(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+    fn validate(ob: &Bound<'py, PyAny>) -> PyVortexResult<Self> {
         if let Ok(py_iter) = ob.cast::<PyArrayIterator>() {
             py_iter.get().check_not_reentrant()?;
             return Ok(Self::PyIter(py_iter.clone()));
@@ -597,30 +621,41 @@ impl<'py> WriteInput<'py> {
         let pa_table = table_class(py)?;
         let pa_record_batch_reader = record_batch_reader_class(py)?;
         if ob.is_instance(pa_table)? || ob.is_instance(pa_record_batch_reader)? {
-            // Validate the Arrow schema without exporting or consuming the stream yet.
             let schema_obj = ob.getattr(intern!(py, "schema"))?;
             let schema = Schema::from_pyarrow(&schema_obj.as_borrowed())?;
+            if schema_has_ordered_dictionary(&schema) {
+                return Ok(Self::ImportedArrow(arrow_stream_to_iterator(
+                    &ob.as_borrowed(),
+                )?));
+            }
+
             let dtype = session()
                 .arrow()
                 .from_arrow_schema(&schema)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            return Ok(Self::Arrow(ob.clone(), dtype));
+
+            return Ok(Self::DeferredArrow {
+                object: ob.clone(),
+                dtype,
+            });
         }
 
         Err(PyTypeError::new_err(
             "Expected an object that can be converted to an ArrayIterator (PyArrayIterator, PyArray, or PyArrow object with streaming support)",
-        ))
+        )
+        .into())
     }
 
     fn dtype(&self) -> &DType {
         match self {
             Self::PyIter(py_iter) => py_iter.get().dtype(),
             Self::Array(array) => array.dtype(),
-            Self::Arrow(_, dtype) => dtype,
+            Self::DeferredArrow { dtype, .. } => dtype,
+            Self::ImportedArrow(iter) => iter.dtype(),
         }
     }
 
-    fn into_array_iter(self, py: Python<'py>) -> PyResult<Box<dyn ArrayIterator + Send>> {
+    fn into_array_iter(self, py: Python<'py>) -> PyVortexResult<Box<dyn ArrayIterator + Send>> {
         match self {
             Self::PyIter(py_iter) => {
                 let py_iter = py_iter.get();
@@ -634,32 +669,19 @@ impl<'py> WriteInput<'py> {
                 }))
             }
             Self::Array(array) => Ok(Box::new(array.to_array_iterator())),
-            Self::Arrow(ob, _) => arrow_stream_to_iterator(&ob.as_borrowed()),
+            Self::DeferredArrow { object, .. } => arrow_stream_to_iterator(&object.as_borrowed()),
+            Self::ImportedArrow(iter) => Ok(iter),
         }
     }
 }
 
-/// Convert a validated PyArrow table or reader to a Vortex ArrayIterator using Arrow FFI streams.
 fn arrow_stream_to_iterator(
     ob: &Borrowed<'_, '_, PyAny>,
-) -> PyResult<Box<dyn ArrayIterator + Send>> {
-    // Convert to Arrow stream using FFI
+) -> PyVortexResult<Box<dyn ArrayIterator + Send>> {
     let arrow_stream = RecordBatchStreamReader::from_pyarrow(ob)?;
-    let dtype = session()
-        .arrow()
-        .from_arrow_schema(arrow_stream.schema().as_ref())
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let chunks = import_record_batches(arrow_stream)?;
 
-    // Convert Arrow RecordBatch stream to Vortex ArrayIterator
-    let vortex_iter = arrow_stream
-        .into_iter()
-        .map(|batch_result| -> VortexResult<ArrayRef> {
-            let batch = batch_result.map_err(VortexError::from)?;
-            let schema = batch.schema();
-            session().arrow().from_arrow_record_batch(batch, &schema)
-        });
-
-    Ok(Box::new(ArrayIteratorAdapter::new(dtype, vortex_iter)))
+    Ok(Box::new(chunks.into_array_iterator()))
 }
 
 #[cfg(test)]

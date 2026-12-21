@@ -10,7 +10,6 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_session::VortexSession;
 
-use super::values_len;
 use crate::ArrayDeserialization;
 use crate::ArrayId;
 use crate::ArrayPlugin;
@@ -95,7 +94,7 @@ impl ArrayPlugin for FixedSizeBinary {
         };
         vortex_ensure_eq!(
             values.len(),
-            values_len(len, *byte_width)?,
+            FixedSizeBinaryArray::checked_values_len(len, *byte_width)?,
             "FixedSizeBinaryArray values must contain {byte_width} bytes per row",
         );
 

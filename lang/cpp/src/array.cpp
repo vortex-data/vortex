@@ -192,6 +192,22 @@ Array Array::bool_array(const BoolView &view, const Validity &validity) {
     return Access::adopt<Array>(out);
 }
 
+Array Array::fixed_size_binary(BinaryView values, uint32_t byte_width, size_t len, const Validity &validity) {
+    std::optional<Array> keep_alive;
+    vx_validity raw {};
+    raw.type = static_cast<vx_validity_type>(validity.type());
+    if (validity.type() == ValidityType::FromArray) {
+        keep_alive = validity.array();
+        raw.array = Access::c_ptr(*keep_alive);
+    }
+
+    vx_view bytes {reinterpret_cast<const char *>(values.data()), values.size()};
+    vx_error *error = nullptr;
+    const vx_array *out = vx_array_new_fixed_size_binary(bytes, byte_width, len, &raw, &error);
+    throw_on_error(error);
+    return Access::adopt<Array>(out);
+}
+
 Array Array::from_arrow(const Session &session, ArrowArray *array, ArrowSchema *schema, bool nullable) {
     vx_error *error = nullptr;
     const vx_array *out = vx_array_from_arrow(Access::c_ptr(session), array, schema, nullable, &error);
@@ -331,8 +347,8 @@ StringView Array::strings(const Session &session) const {
 BytesView Array::bytes(const Session &session) const {
     Array canonical = canonicalize(session);
     const vx_array *raw = Access::c_ptr(canonical);
-    if (!vx_array_has_dtype(raw, DTYPE_BINARY)) {
-        throw VortexException("bytes(): array is not a Binary array");
+    if (!vx_array_has_dtype(raw, DTYPE_BINARY) && !vx_array_has_dtype(raw, DTYPE_FIXED_SIZE_BINARY)) {
+        throw VortexException("bytes(): array is not Binary or FixedSizeBinary");
     }
     detail::ValidityBits validity(session, raw);
     const size_t len = vx_array_len(raw);

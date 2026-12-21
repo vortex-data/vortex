@@ -57,7 +57,7 @@ runs:
         NIGHTLY_TOOLCHAIN: ${{ inputs.toolchain }}
         FUZZ_TARGET: ${{ inputs.fuzz_target }}
         EXTRA_FEATURES: ${{ inputs.extra_features }}
-      run: .github/scripts/build-fuzzers.sh
+      run: .github/scripts/fuzz/build.sh
 
     - name: Cache compiled fuzzers
       if: steps.cache.outputs.cache-hit != 'true'

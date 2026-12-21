@@ -4,8 +4,9 @@ Vortex has two Java libraries:
 
 - `dev.vortex:vortex-jni` writes and scans Vortex files as
   [Apache Arrow](https://arrow.apache.org/docs/java/) record batches.
-- `dev.vortex:vortex-spark-3.5_2.12`, `dev.vortex:vortex-spark-3.5_2.13`, and
-  `dev.vortex:vortex-spark-4.0_2.13` read and write Vortex files from Spark.
+- `dev.vortex:vortex-spark-3.5_2.12`, `dev.vortex:vortex-spark-3.5_2.13`,
+  `dev.vortex:vortex-spark-4.0_2.13`, `dev.vortex:vortex-spark-4.1_2.13`, and
+  `dev.vortex:vortex-spark-4.2_2.13` read and write Vortex files from Spark.
 
 ## Install
 
@@ -112,6 +113,8 @@ estimate the file size.
 `VortexWriter.Builder` has these optional settings:
 
 - `putMetadata(key, bytes)` and `metadata(map)` store your own metadata in the file footer.
+- `editions("preview", "unstable")` enables both editions for this writer.
+  Other writers keep the session's selection.
 - `compact(true)` writes a smaller file that is slower to read. Readers need no special
   setting.
 - `options(map)` and `putOption(key, value)` set object store credentials. See
@@ -180,6 +183,9 @@ DataSource all = DataSource.open(session, "/data/events/*.vortex");
 DataSource some = DataSource.open(
         session, List.of("/data/events/a.vortex", "/data/events/b.vortex"), Map.of());
 ```
+
+`/data/events/*.vortex` matches only files directly under `/data/events/`. Use
+`/data/events/**/*.vortex` to include subdirectories.
 
 The data source opens the first match immediately and opens the other files when the scan
 reaches them.
@@ -310,8 +316,9 @@ which bundles its dependencies, to Spark:
 spark-shell --jars https://repo1.maven.org/maven2/dev/vortex/vortex-spark-4.0_2.13/0.93.0/vortex-spark-4.0_2.13-0.93.0-all.jar
 ```
 
-Use `vortex-spark-3.5_2.12` or `vortex-spark-3.5_2.13` for Spark 3.5, and `vortex-spark-4.0_2.13`
-for Spark 4.0 to 4.3. The connector registers the format name `vortex`:
+Use `vortex-spark-3.5_2.12` or `vortex-spark-3.5_2.13` for Spark 3.5, and
+`vortex-spark-4.0_2.13`, `vortex-spark-4.1_2.13`, or `vortex-spark-4.2_2.13` for Spark 4.x. The
+connector registers the format name `vortex`:
 
 ```java
 import org.apache.spark.sql.Dataset;

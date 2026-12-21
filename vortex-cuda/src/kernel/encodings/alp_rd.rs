@@ -36,6 +36,7 @@ use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::executor::execute_validity_cuda;
+use crate::kernel::bitpacked_codes_fit_dictionary;
 use crate::kernel::checked_grid_dim_x;
 use crate::kernel::patches::build_gpu_patches;
 use crate::kernel::patches::types::load_device_patches;
@@ -188,15 +189,19 @@ where
     drop(device_patches);
     drop(device_validity);
 
-    let invalid_code = ctx
-        .stream()
-        .clone_dtoh(&invalid_code)
-        .map_err(|e| vortex_err!("Failed to copy the ALP-RD invalid code flag to the host: {e}"))?;
-    // With every row null, no code can be invalid.
-    vortex_ensure!(
-        invalid_code[0] == 0 || matches!(validity, Validity::AllInvalid),
-        "ALP-RD left-parts code in a valid row is not in the {dictionary_len}-entry dictionary"
-    );
+    // ALP-RD exceptions replace decoded values, not the codes themselves. If the codes
+    // fit, skip the synchronizing readback even when the float array has exceptions.
+    if !matches!(validity, Validity::AllInvalid)
+        && !bitpacked_codes_fit_dictionary(array.left_parts(), dictionary_len)
+    {
+        let invalid_code = ctx.stream().clone_dtoh(&invalid_code).map_err(|e| {
+            vortex_err!("Failed to copy the ALP-RD invalid code flag to the host: {e}")
+        })?;
+        vortex_ensure!(
+            invalid_code[0] == 0,
+            "ALP-RD left-parts code in a valid row is not in the {dictionary_len}-entry dictionary"
+        );
+    }
 
     // The kernel writes the float bits, so the buffer is read back as floats of `float_ptype`.
     let output_buf = CudaDeviceBuffer::new(output_slice)?;

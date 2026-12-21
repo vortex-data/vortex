@@ -4,7 +4,7 @@ which instruments only vortex crates for fuzzing:
 
 ```sh
 NIGHTLY_TOOLCHAIN=<toolchain> FUZZ_TARGET=file_corruption \
-    bash .github/scripts/build-fuzzers.sh
+    bash .github/scripts/fuzz/build.sh
 ```
 
 File corruption fuzzer requires a corpus of vortex files which you can download

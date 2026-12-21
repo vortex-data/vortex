@@ -319,10 +319,11 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::sum::sum;
     use vortex_array::ArrayRef;
     use vortex_array::ExecutionCtx;
     use vortex_array::VortexSessionExecute;
-    use vortex_array::aggregate_fn::fns::sum::sum;
+    use vortex_array::arrays::Bool;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -614,7 +615,10 @@ mod tests {
             lhs.into_array()
                 .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
 
-        assert_eq!(true_count(&comparison, &mut ctx), 0);
+        // The kernel answers in one step. The generic path needs a step to decode the timestamp.
+        let result = comparison.execute::<ArrayRef>(&mut ctx)?;
+        assert!(result.is::<Bool>());
+        assert_arrays_eq!(result, BoolArray::from_iter([false]), &mut ctx);
         Ok(())
     }
 

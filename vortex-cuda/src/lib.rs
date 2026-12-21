@@ -8,17 +8,19 @@ use vortex_cuda_driver::CudaContext;
 
 pub mod arrow;
 mod canonical;
-mod cub;
 mod device_buffer;
 mod device_read_at;
 pub mod dynamic_dispatch;
 pub mod executor;
 mod file;
+mod filter;
 pub mod hybrid_dispatch;
 mod kernel;
 pub mod layout;
+mod onpair_offsets;
 mod pinned;
 mod pooled_read_at;
+mod prefix_scan;
 mod session;
 mod stream;
 mod stream_pool;
@@ -95,6 +97,7 @@ use vortex::encodings::fastlanes::FoR;
 use vortex::encodings::fsst::FSST;
 use vortex::encodings::runend::RunEnd;
 use vortex::encodings::sequence::Sequence;
+use vortex::encodings::sparse::Sparse;
 use vortex::encodings::zigzag::ZigZag;
 use vortex::encodings::zstd::Zstd;
 use vortex::encodings::zstd::ZstdBuffers;
@@ -106,6 +109,7 @@ use vortex_onpair::OnPair;
 
 use crate::kernel::SequenceExecutor;
 use crate::kernel::SliceExecutor;
+use crate::kernel::SparseExecutor;
 
 /// Checks if a CUDA driver and at least one CUDA device are available.
 pub fn cuda_available() -> bool {
@@ -131,6 +135,7 @@ pub fn initialize_cuda(session: &CudaSession) {
     session.register_kernel(OnPair.id(), &OnPairExecutor);
     session.register_kernel(RunEnd.id(), &RunEndExecutor);
     session.register_kernel(Sequence.id(), &SequenceExecutor);
+    session.register_kernel(Sparse.id(), &SparseExecutor);
     session.register_kernel(Widen.id(), &WidenExecutor);
     session.register_kernel(ZigZag.id(), &ZigZagExecutor);
     session.register_kernel(Zstd.id(), &ZstdExecutor);
@@ -160,4 +165,57 @@ pub fn cuda_session() -> vortex::session::VortexSession {
     let session = vortex::session::VortexSession::empty().with::<CudaSession>();
     vortex::file::register_default_encodings(&session);
     session
+}
+
+/// Stable packed-mask filtering for CUDA benchmark fixtures.
+#[cfg(feature = "_test-harness")]
+#[doc(hidden)]
+pub mod filter_test_harness {
+    pub use crate::filter::FilterElement;
+    pub use crate::filter::FilterPlan;
+    pub use crate::filter::FilterScratch;
+}
+
+/// Standalone offset primitives for CUDA test and benchmark fixtures.
+#[cfg(feature = "_test-harness")]
+#[doc(hidden)]
+pub mod offsets_test_harness {
+    use vortex::array::buffer::BufferHandle;
+    use vortex::error::VortexResult;
+    use vortex::error::vortex_ensure;
+    use vortex_cuda_driver::CudaSlice;
+
+    use crate::CudaExecutionCtx;
+    pub use crate::prefix_scan::exclusive_sum_i32;
+
+    /// Return the decoded byte offset of each 128-token batch, followed by the total byte count.
+    ///
+    /// The fixture supplies the full nonempty code buffer at its native width (one or two bytes).
+    /// Initialize `status[0]` to zero for a fresh scan, or pass a prior status to preserve it.
+    /// Valid codes leave it unchanged. An invalid code contributes no bytes and raises the status
+    /// to at least one.
+    pub fn onpair_batch_offsets(
+        codes: &BufferHandle,
+        code_width: u32,
+        lens: &BufferHandle,
+        status: &mut CudaSlice<u32>,
+        ctx: &mut CudaExecutionCtx,
+    ) -> VortexResult<CudaSlice<u64>> {
+        let width = code_width as usize;
+        let byte_len = codes.len();
+        vortex_ensure!(
+            width != 0 && byte_len.is_multiple_of(width),
+            "code buffer does not match code width"
+        );
+        let num_tokens = byte_len / width;
+        crate::onpair_offsets::onpair_batch_offsets(
+            codes,
+            code_width,
+            lens,
+            u32::try_from(lens.len())?,
+            num_tokens,
+            status,
+            ctx,
+        )
+    }
 }

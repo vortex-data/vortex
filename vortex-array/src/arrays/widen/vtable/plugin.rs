@@ -74,6 +74,26 @@ impl ArrayPlugin for WidenPlugin {
         vec![ArrayVTable::id(&Decimal), self.id()]
     }
 
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let widen = array.as_opt::<Widen>().ok_or_else(|| {
+            vortex_err!(
+                "Widen serialization requires a Widen array, got {}",
+                array.encoding_id()
+            )
+        })?;
+
+        let values = widen.values();
+        if values.is::<Decimal>() {
+            return session.array_serialized_id(values);
+        }
+
+        Ok(Some(self.id()))
+    }
+
     fn serialize(
         &self,
         array: &ArrayRef,

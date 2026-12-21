@@ -72,12 +72,6 @@ impl Default for vx_data_source_options {
     }
 }
 
-#[cfg(vortex_asan)]
-unsafe extern "C" {
-    pub fn __lsan_disable();
-    pub fn __lsan_enable();
-}
-
 /// Parse `glob` as an object-store URL. A parse failure, a `file` scheme, or a
 /// single-character scheme (a Windows drive path) is a local path.
 fn object_store_url(glob: &str) -> Option<Url> {
@@ -126,19 +120,7 @@ unsafe fn data_source_new(
         };
     }
 
-    let data_source = RUNTIME.block_on(async {
-        // TODO(myrrc): see https://github.com/vortex-data/vortex/issues/7324
-        #[cfg(vortex_asan)]
-        unsafe {
-            __lsan_disable();
-        }
-        let data_source = data_source.build().await;
-        #[cfg(vortex_asan)]
-        unsafe {
-            __lsan_enable();
-        }
-        data_source
-    })?;
+    let data_source = RUNTIME.block_on(data_source.build())?;
     Ok(vx_data_source::new(data_source))
 }
 

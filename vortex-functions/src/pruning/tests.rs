@@ -16,12 +16,13 @@ use hegel::PrintableGenerator;
 use hegel::TestCase;
 use hegel::generators as gs;
 use rstest::rstest;
+use vortex_aggregates as fns;
+use vortex_aggregates::stat_aggregate_fn;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::aggregate_fn::fns;
 use vortex_array::arrays;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::builders::builder_with_capacity_in;
@@ -34,7 +35,6 @@ use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDTypeRef;
-use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -44,6 +44,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::builtin::operators::FloatOrder;
 use vortex_array::stats::Stat;
+use vortex_array::test_harness::ordered_extension_dtype;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -62,7 +63,6 @@ use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_session::VortexSession;
-use vortex_session::registry::CachedId;
 use vortex_temporal::datetime::Date;
 use vortex_temporal::datetime::TimeUnit;
 
@@ -76,23 +76,23 @@ use crate::list_contains::InList;
 use crate::list_contains::ListContains;
 use crate::list_contains::PreparedSet;
 use crate::list_contains::PreparedSetData;
+use crate::pruning::set_disjoint::SetDisjoint;
+use crate::pruning::set_disjoint::SortedValues;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     session
 });
-static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
-static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
 
 fn prim(pt: PType, n: Nullability) -> DType {
     DType::Primitive(pt, n)
 }
 
 fn f64_ext(n: Nullability) -> ExtDTypeRef {
-    ForeignExtDType::from_parts(*F64_EXT_ID, vec![], prim(PType::F64, n))
-        .vortex_expect("valid f64 ext dtype")
+    ordered_extension_dtype(prim(PType::F64, n))
 }
 
 fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -769,8 +769,7 @@ fn test_zone_pruning_soundness(tc: TestCase) {
 }
 
 fn nested_f64_ext(n: Nullability) -> ExtDTypeRef {
-    ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
-        .vortex_expect("valid nested f64 ext dtype")
+    ordered_extension_dtype(DType::Extension(f64_ext(n)))
 }
 
 fn nested_ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -865,7 +864,7 @@ fn structural_scope() -> DType {
 }
 
 fn stat_expr_for(e: Expression, s: Stat) -> Expression {
-    vortex_expr::stats::stat(e, s.aggregate_fn().expect("stat agg"))
+    vortex_expr::stats::stat(e, stat_aggregate_fn(s).expect("stat agg"))
 }
 
 /// Chained f32 -> f64 -> f64? cast guards NaN on [1.0, NaN] and prunes [1.0, 2.0].
@@ -1000,17 +999,18 @@ fn test_rewrites_list_contains_and_between_shapes() -> VortexResult<()> {
             .bind(&scope)?
             .falsify(&SESSION)?,
         Some(
-            vortex_expr::or(
-                vortex_expr::lt(
-                    stat_expr_for(col("a"), Stat::Max),
-                    lit(Scalar::from(Some(0i32))),
-                ),
-                vortex_expr::gt(
-                    stat_expr_for(col("a"), Stat::Min),
-                    lit(Scalar::from(Some(19i32))),
-                ),
-            )
-            .bind(&scope)?
+            SetDisjoint
+                .new_expr(
+                    SortedValues::new(
+                        prim(PType::I32, Nullable),
+                        (0..20).map(|v| Scalar::from(Some(v))).collect(),
+                    ),
+                    [
+                        stat_expr_for(col("a"), Stat::Min),
+                        stat_expr_for(col("a"), Stat::Max),
+                    ],
+                )
+                .bind(&scope)?
         )
     );
     let small_list = Scalar::list(

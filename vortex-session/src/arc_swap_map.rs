@@ -34,7 +34,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 /// others. Session variables rely on this so that encodings registered after a
 /// session is built remain visible to clones of that session.
 pub struct ArcSwapMap<K, V, S = DefaultHashBuilder> {
-    inner: Arc<ArcSwap<HashMap<K, V, S>>>,
+    pub(crate) inner: Arc<ArcSwap<HashMap<K, V, S>>>,
 }
 
 impl<K, V, S: Default> Default for ArcSwapMap<K, V, S> {
@@ -129,6 +129,28 @@ impl<K: Eq + Hash, V, S: BuildHasher> ArcSwapMap<K, V, S> {
     {
         self.modify(|map| {
             map.insert(key.clone(), value.clone());
+        });
+    }
+
+    /// Insert all entries in a single update. The last value for each key wins.
+    pub fn insert_many(&self, entries: &[(K, V)])
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        self.modify(|map| map.extend(entries.iter().cloned()));
+    }
+
+    /// Retain only the entries specified by the predicate.
+    pub fn retain(&self, f: impl Fn(&K, &V) -> bool)
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        self.modify(|map| {
+            map.retain(|k, v| f(k, v));
         });
     }
 

@@ -6,12 +6,12 @@ use std::fmt::Formatter;
 
 use smallvec::smallvec;
 use vortex_buffer::Alignment;
-use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -24,6 +24,7 @@ use crate::array_slots;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::fixed_width;
 use crate::buffer::BufferHandle;
+use crate::builders::FixedSizeBinaryBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::patches::Patches;
@@ -146,6 +147,19 @@ pub trait FixedSizeBinaryArrayExt: TypedArrayRef<FixedSizeBinary> {
 impl<T: TypedArrayRef<FixedSizeBinary>> FixedSizeBinaryArrayExt for T {}
 
 impl Array<FixedSizeBinary> {
+    /// Returns the byte count for `len` rows, including the payload of null rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the byte count does not fit in `usize`.
+    pub(crate) fn checked_values_len(len: usize, byte_width: u32) -> VortexResult<usize> {
+        len.checked_mul(byte_width as usize).ok_or_else(|| {
+            vortex_err!(
+                "fixed-size binary byte count must fit in usize, got {len} rows of {byte_width} bytes"
+            )
+        })
+    }
+
     /// Returns the required buffer alignment for values of `byte_width` bytes.
     ///
     /// Power-of-two widths require `byte_width`-byte alignment, capped at
@@ -248,7 +262,7 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Safety
     ///
-    /// The buffer must hold exactly `len * byte_width` bytes and be aligned to
+    /// The buffer must hold exactly `len * byte_width` bytes, its declared alignment must satisfy
     /// [`Self::required_alignment`], and an array-backed validity must contain one non-nullable
     /// boolean per row.
     pub unsafe fn new_unchecked_handle(
@@ -266,71 +280,52 @@ impl Array<FixedSizeBinary> {
     ///
     /// # Panics
     ///
-    /// Panics if any value does not have exactly `byte_width` bytes or the iterator's minimum
-    /// byte count overflows.
+    /// Panics if any value does not have exactly `byte_width` bytes, or the row count or byte
+    /// count cannot fit in a buffer.
     #[expect(
         clippy::same_name_method,
         reason = "intentionally named from_iter like Iterator::from_iter"
     )]
     pub fn from_iter<V: AsRef<[u8]>, I: IntoIterator<Item = V>>(iter: I, byte_width: u32) -> Self {
-        let nullable = Self::from_option_iter(iter.into_iter().map(Some), byte_width);
-        let len = nullable.len();
-        let FixedSizeBinaryDataParts { values, .. } = nullable.into_data_parts();
+        let iter = iter.into_iter();
+        let mut builder = FixedSizeBinaryBuilder::with_capacity_in(
+            iter.size_hint().0,
+            byte_width,
+            Nullability::NonNullable,
+            BufferAllocatorRef::static_ref(),
+        );
 
-        Self::try_new_handle(values, byte_width, Validity::NonNullable, len)
-            .vortex_expect("from_option_iter returns `byte_width` bytes per row")
+        for value in iter {
+            builder.append_value(value);
+        }
+
+        builder.finish_into_fixed_size_binary()
     }
 
     /// Collects optional values of `byte_width` bytes each into a nullable array. Null rows
-    /// contain zero bytes.
+    /// have a zero-filled payload.
     ///
     /// # Panics
     ///
-    /// Panics if any present value does not have exactly `byte_width` bytes or the iterator's
-    /// minimum byte count overflows.
+    /// Panics if any present value does not have exactly `byte_width` bytes, or the row count
+    /// or byte count cannot fit in a buffer.
     pub fn from_option_iter<V: AsRef<[u8]>, I: IntoIterator<Item = Option<V>>>(
         iter: I,
         byte_width: u32,
     ) -> Self {
-        let width = byte_width as usize;
         let iter = iter.into_iter();
-        let (min_rows, _) = iter.size_hint();
-        let min_bytes = min_rows
-            .checked_mul(width)
-            .vortex_expect("fixed-size binary iterator byte count overflows usize");
-
-        let mut values = Self::allocate_values(
-            min_bytes,
+        let mut builder = FixedSizeBinaryBuilder::with_capacity_in(
+            iter.size_hint().0,
             byte_width,
-            BufferAllocatorRef::statically_allocated(),
+            Nullability::Nullable,
+            BufferAllocatorRef::static_ref(),
         );
-        let mut validity = BitBufferMut::with_capacity(min_rows);
 
         for value in iter {
-            validity.append(value.is_some());
-            match value {
-                Some(value) => {
-                    let value = value.as_ref();
-                    assert_eq!(
-                        value.len(),
-                        width,
-                        "fixed-size binary values must have {width} bytes, got {}",
-                        value.len()
-                    );
-                    values.extend_from_slice(value);
-                }
-                None => values.push_n(0, width),
-            }
+            builder.append_option(value);
         }
 
-        let len = validity.len();
-        Self::try_new(
-            values.freeze(),
-            byte_width,
-            Validity::from(validity.freeze()),
-            len,
-        )
-        .vortex_expect("each row appends `byte_width` bytes and one validity bit")
+        builder.finish_into_fixed_size_binary()
     }
 
     /// Replaces the values and validity at the patch indices.

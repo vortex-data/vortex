@@ -153,14 +153,16 @@ impl LazyBitBufferBuilder {
 
     /// Ensures the builder can hold `additional` extra values.
     pub fn reserve_exact(&mut self, additional: usize) {
-        if self.inner.is_none() {
-            self.capacity += additional;
-        } else {
-            self.inner
-                .as_mut()
-                .vortex_expect("buffer just materialized")
-                .reserve(additional);
+        if let Some(bits) = &mut self.inner {
+            bits.reserve(additional);
+            return;
         }
+
+        let required_capacity = self
+            .len
+            .checked_add(additional)
+            .vortex_expect("validity buffer capacity overflow");
+        self.capacity = self.capacity.max(required_capacity);
     }
 
     fn materialize_if_needed(&mut self) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CC-BY-4.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "vortex.h"
+#include <inttypes.h>
 #include <stdio.h>
 
 const char *usage = "Print dtype of files\n"
@@ -99,6 +100,9 @@ void print_dtype(const vx_dtype *dtype) {
         break;
     case DTYPE_BINARY:
         printf("binary");
+        break;
+    case DTYPE_FIXED_SIZE_BINARY:
+        printf("fixed_size_binary(%" PRIu32 ")", vx_dtype_fixed_size_binary_width(dtype));
         break;
     case DTYPE_EXTENSION:
         printf("extension");

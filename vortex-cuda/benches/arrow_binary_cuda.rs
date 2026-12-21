@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! CUDA kernel-time benchmark for Arrow Device export of binary view arrays as Arrow Binary.
+//! CUDA benchmark for Arrow Device export of binary view arrays as Arrow Binary.
 
 #![expect(clippy::cast_possible_truncation)]
 
 mod bench_config;
+mod operation_timing;
 mod timed_launch_strategy;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
@@ -37,7 +37,8 @@ use vortex_cuda::arrow::DeviceArrayExt;
 use vortex_cuda_macros::cuda_available;
 use vortex_cuda_macros::cuda_not_available;
 
-use crate::timed_launch_strategy::TimedLaunchStrategy;
+use crate::operation_timing::Clock;
+use crate::operation_timing::OperationTimer;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -78,7 +79,8 @@ unsafe fn release_arrow_device_array(array: &mut ArrowDeviceArray) {
 }
 
 fn benchmark_arrow_binary_export(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda");
+    let clock = Clock::from_env();
+    let mut group = c.benchmark_group(clock.group("cuda"));
 
     for &(len, len_label) in BINARY_BENCH_SIZES {
         // Kernels read views and value bytes and write offsets plus gathered values.
@@ -90,26 +92,25 @@ fn benchmark_arrow_binary_export(c: &mut Criterion) {
             &len,
             |b, &len| {
                 b.iter_custom(|iters| {
-                    let timed = TimedLaunchStrategy::default();
-                    let timer = timed.timer();
-
                     let mut cuda_ctx =
                         CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
-                            .vortex_expect("failed to create execution context")
-                            .with_launch_strategy(Arc::new(timed));
+                            .vortex_expect("failed to create execution context");
                     let array = block_on(out_of_line_binary(len, &mut cuda_ctx))
                         .vortex_expect("failed to create binary fixture");
                     mark_optimized(&array, &vortex_cuda::cuda_session())
                         .vortex_expect("optimize the benchmark input");
 
+                    let (timer, mut cuda_ctx) = OperationTimer::new(clock, cuda_ctx);
+                    let mut total = Duration::ZERO;
                     for _ in 0..iters {
-                        let mut exported =
-                            block_on(array.clone().export_device_array(&mut cuda_ctx))
-                                .vortex_expect("failed to export device array");
+                        let (duration, mut exported) = timer.measure(&mut cuda_ctx, |ctx| {
+                            block_on(array.clone().export_device_array(ctx))
+                                .vortex_expect("failed to export device array")
+                        });
+                        total += duration;
                         unsafe { release_arrow_device_array(&mut exported) };
                     }
-
-                    Duration::from_nanos(timer.load(Ordering::Relaxed))
+                    total
                 });
             },
         );
