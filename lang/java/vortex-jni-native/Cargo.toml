@@ -36,6 +36,7 @@ vortex-arrow = { workspace = true }
 vortex-cloud = { workspace = true, features = ["hf", "opendal", "registry"] }
 vortex-parquet-variant = { workspace = true }
 vortex-spatial = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 jni = { workspace = true, features = ["invocation"] }

@@ -25,6 +25,7 @@ use vortex::file::encryption::FileEncryption;
 use vortex::file::encryption::KeyConfig;
 use vortex::file::encryption::KeyRetriever;
 use vortex::io::runtime::Handle;
+use zeroize::Zeroizing;
 
 use crate::envelope::NativeEnvelope;
 use crate::errors::JNIError;
@@ -53,11 +54,9 @@ pub(crate) fn extract_key_config(env: &mut Env, obj: &JObject) -> Result<KeyConf
     if obj.is_null() {
         throw_runtime!("null KeyConfig");
     }
-    let mut key_bytes = extract_optional_bytes(env, obj, jni::jni_str!("rawKey"))?
+    let key_bytes = extract_optional_bytes(env, obj, jni::jni_str!("rawKey"))?
         .ok_or_else(|| vortex_err!("null key in KeyConfig"))?;
-    let key = EncryptionKey::try_from_slice(&key_bytes);
-    key_bytes.fill(0);
-    let key = key?;
+    let key = EncryptionKey::try_from_slice(&Zeroizing::new(key_bytes))?;
     let metadata =
         extract_optional_bytes(env, obj, jni::jni_str!("rawKeyMetadata"))?.unwrap_or_default();
     Ok(KeyConfig::new(key, metadata))
@@ -172,10 +171,8 @@ pub(crate) fn extract_file_decryption(
         return Ok(None);
     }
     let keys: Arc<dyn KeyRetriever> =
-        if let Some(mut key_bytes) = extract_optional_bytes(env, obj, jni::jni_str!("rawKey"))? {
-            let key = EncryptionKey::try_from_slice(&key_bytes);
-            key_bytes.fill(0);
-            Arc::new(key?)
+        if let Some(key_bytes) = extract_optional_bytes(env, obj, jni::jni_str!("rawKey"))? {
+            Arc::new(EncryptionKey::try_from_slice(&Zeroizing::new(key_bytes))?)
         } else {
             let retriever_obj = env
                 .call_method(
@@ -285,11 +282,9 @@ impl KeyRetriever for JavaKeyRetriever {
                         throw_runtime!("KeyRetriever.retrieveKey returned null");
                     }
                     let key_arr = env.cast_local::<JByteArray>(key_obj)?;
-                    let mut key_bytes = env.convert_byte_array(&key_arr)?;
+                    let key_bytes = Zeroizing::new(env.convert_byte_array(&key_arr)?);
                     env.delete_local_ref(key_arr);
-                    let key = EncryptionKey::try_from_slice(&key_bytes);
-                    key_bytes.fill(0);
-                    Ok(key?)
+                    Ok(EncryptionKey::try_from_slice(&key_bytes)?)
                 })
                 .map_err(|e| e.with_context("KeyRetriever.retrieveKey upcall failed"))
             })

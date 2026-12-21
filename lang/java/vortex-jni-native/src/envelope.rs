@@ -34,6 +34,7 @@ use vortex::file::encryption::envelope::KmsClient;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Handle;
 use vortex::io::session::RuntimeSessionExt;
+use zeroize::Zeroizing;
 
 use crate::RUNTIME;
 use crate::errors::is_invalid_handle;
@@ -71,12 +72,11 @@ impl KmsClient for JavaKmsClient {
     async fn wrap_key(&self, key: &[u8], master_key_id: &str) -> VortexResult<Vec<u8>> {
         let vm = self.vm.clone();
         let kms = Arc::clone(&self.kms);
-        let key_vec = key.to_vec();
+        let key_vec = Zeroizing::new(key.to_vec());
         let master_id = master_key_id.to_string();
         self.handle
             .spawn_blocking(move || {
-                let mut key_vec = key_vec;
-                let res = with_jvm(&vm, |env| {
+                with_jvm(&vm, |env| {
                     let key_arr = env.byte_array_from_slice(&key_vec)?;
                     let id_str = env.new_string(&master_id)?;
                     let wrapped_obj = env
@@ -100,9 +100,7 @@ impl KmsClient for JavaKmsClient {
                     env.delete_local_ref(wrapped_arr);
                     Ok(bytes)
                 })
-                .map_err(|e| e.with_context("KmsClient.wrapKey upcall failed"));
-                key_vec.fill(0);
-                res
+                .map_err(|e| e.with_context("KmsClient.wrapKey upcall failed"))
             })
             .await
     }
