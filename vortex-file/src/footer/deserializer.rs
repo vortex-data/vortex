@@ -344,7 +344,11 @@ impl FooterDeserializer {
             })
             .collect::<VortexResult<Vec<_>>>()?;
 
-        let binding = postscript.binding();
+        let binding = if postscript.footer.encryption.is_encrypted() {
+            postscript.binding()
+        } else {
+            Vec::new()
+        };
         let footer_bytes = segments.read(&postscript.footer, SegmentRole::Footer(&binding))?;
         let layout_bytes = segments.read(&postscript.layout, SegmentRole::Layout)?;
         let footer = Footer::from_flatbuffer(
