@@ -75,7 +75,15 @@ vortex = { path = ".", features = ["tokio"] }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 
 [features]
-default = ["files", "moka", "multi", "parquet-variant", "smol", "wasm-bindgen", "zstd"]
+default = [
+    "files",
+    "moka",
+    "multi",
+    "parquet-variant",
+    "smol",
+    "wasm-bindgen",
+    "zstd",
+]
 custom-labels = ["vortex-io/custom-labels"]
 files = ["dep:vortex-file"]
 moka = ["vortex-layout/moka"]
