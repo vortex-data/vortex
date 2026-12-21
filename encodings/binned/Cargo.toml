@@ -17,11 +17,16 @@ workspace = true
 
 [dependencies]
 binned = { workspace = true }
+prost = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
+vortex-mask = { workspace = true }
 vortex-pivco = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
+hegeltest = { workspace = true }
+rand = { workspace = true }
 vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-hegel = { workspace = true }
