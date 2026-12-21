@@ -226,7 +226,16 @@ mod tests {
             &[ByteBuffer::copy_from(b"data")],
             Alignment::none(),
         )?;
-        let options = FileDecryption::new(Arc::new(key));
+        let mut builder = FlatBufferBuilder::new();
+        let offset = writer.spec().write_flatbuffer(&mut builder);
+        builder.finish_minimal(offset);
+        let wire = flatbuffers::root::<fb::EncryptionSpec>(builder.finished_data())?;
+        let decoded = EncryptionSpec::read_flatbuffer(&wire)?;
+        assert_eq!(&decoded, writer.spec());
+        let options = FileDecryption::new(Arc::new(move |metadata: &[u8]| {
+            assert_eq!(metadata, b"key");
+            Ok(key.clone())
+        }));
         assert!(
             config
                 .file_cipher(EncryptionAlgorithm::AesGcm, Some(b""))
@@ -244,7 +253,7 @@ mod tests {
                 .is_err()
         );
         let reader = CipherResolver::new(Some(options.with_aad_prefix(b"file".as_slice())));
-        let cipher = reader.cipher(writer.spec()).await?.vortex_expect("cipher");
+        let cipher = reader.cipher(&decoded).await?.vortex_expect("cipher");
         let actual = cipher.decrypt(SegmentRole::Data(0), bytes, Alignment::none())?;
         assert_eq!(actual.as_slice(), b"data");
         let unbound = config.file_cipher(EncryptionAlgorithm::AesGcm, None)?;
