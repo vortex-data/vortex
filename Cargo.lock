@@ -11621,6 +11621,7 @@ dependencies = [
  "datafusion-physical-expr-common 56.0.0",
  "datafusion-physical-plan 56.0.0",
  "datafusion-pruning 56.0.0",
+ "datafusion-session 56.0.0",
  "futures",
  "hegeltest",
  "insta",
