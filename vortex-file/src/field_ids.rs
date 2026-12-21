@@ -402,7 +402,12 @@ impl FieldIds {
     }
 
     fn validate_slot_count(dtype: &DType, actual: usize) -> VortexResult<()> {
-        let expected = count_dtype_slots(dtype);
+        let Some(remaining) = remaining_slots(dtype, actual) else {
+            vortex_bail!(
+                "FieldIds slot count ({actual}) does not match dtype slot count (more than {actual})"
+            );
+        };
+        let expected = actual - remaining;
         vortex_ensure_eq!(
             actual,
             expected,
@@ -571,20 +576,28 @@ impl FieldIds {
 
 /// Counts the number of container slots in `dtype` under the canonical pre-order walk.
 pub(crate) fn count_dtype_slots(dtype: &DType) -> usize {
+    // Callers here are indexing a previously validated schema.
+    usize::MAX - remaining_slots(dtype, usize::MAX).unwrap_or_default()
+}
+
+/// Spend one slot per occurrence, even when fields share a child dtype.
+/// Stop at the first slot without an ID instead of expanding the remaining tree.
+fn remaining_slots(dtype: &DType, budget: usize) -> Option<usize> {
     match dtype {
-        DType::Struct(sf, _) => sf
-            .fields()
-            .map(|field_dtype| 1 + count_dtype_slots(&field_dtype))
-            .sum(),
-        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => 1 + count_dtype_slots(elem),
-        DType::Map(map, _) => {
-            2 + count_dtype_slots(&map.key_dtype()) + count_dtype_slots(&map.value_dtype())
+        DType::Struct(sf, _) => sf.fields().try_fold(budget, |left, child| {
+            remaining_slots(&child, left.checked_sub(1)?)
+        }),
+        DType::List(elem, _) | DType::FixedSizeList(elem, ..) => {
+            remaining_slots(elem, budget.checked_sub(1)?)
         }
-        DType::Union(variants, _) => variants
-            .variants()
-            .map(|variant_dtype| 1 + count_dtype_slots(&variant_dtype))
-            .sum(),
-        DType::Extension(ext) => count_dtype_slots(ext.storage_dtype()),
+        DType::Map(map, _) => {
+            let left = remaining_slots(&map.key_dtype(), budget.checked_sub(2)?)?;
+            remaining_slots(&map.value_dtype(), left)
+        }
+        DType::Union(variants, _) => variants.variants().try_fold(budget, |left, child| {
+            remaining_slots(&child, left.checked_sub(1)?)
+        }),
+        DType::Extension(ext) => remaining_slots(ext.storage_dtype(), budget),
         DType::Null
         | DType::Bool(_)
         | DType::Primitive(..)
@@ -592,7 +605,7 @@ pub(crate) fn count_dtype_slots(dtype: &DType) -> usize {
         | DType::Utf8(_)
         | DType::Binary(_)
         | DType::FixedSizeBinary(..)
-        | DType::Variant(_) => 0,
+        | DType::Variant(_) => Some(budget),
     }
 }
 
@@ -891,6 +904,24 @@ mod tests {
     use vortex_error::VortexResult;
 
     use super::*;
+
+    #[test]
+    fn shared_subtrees_stop_at_the_supplied_slot_count() {
+        let mut dtype = DType::Null;
+        for depth in 0..30 {
+            let list = DType::List(Arc::new(dtype), Nullability::Nullable);
+            dtype = DType::Struct(
+                StructFields::from_iter([("a", list.clone()), ("b", list)]),
+                Nullability::NonNullable,
+            );
+            if depth == 0 {
+                assert_eq!(remaining_slots(&dtype, 4), Some(0));
+                assert_eq!(remaining_slots(&dtype, 3), None);
+            }
+        }
+        assert!(FieldIds::from_raw_parts(&dtype, &[], None).is_err());
+        assert!(FieldIds::from_raw_parts(&dtype, &[1, 2], None).is_err());
+    }
 
     fn sample_nested_dtype() -> VortexResult<DType> {
         let inner = DType::Struct(
