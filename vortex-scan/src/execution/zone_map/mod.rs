@@ -121,7 +121,7 @@ impl ZoneMap {
     /// `true` means the zone cannot contain matching rows and can be skipped.
     ///
     /// Row-count placeholders are resolved during lowering against a per-zone column that
-    /// [`pruning_scope`] materializes, so the lowered predicate is directly evaluable.
+    /// `pruning_scope` materializes, so the lowered predicate is directly evaluable.
     ///
     /// [`BoundExpressionPruneExt::falsify`]: vortex_expr::stats::rewrite::BoundExpressionPruneExt::falsify
     pub fn prune(

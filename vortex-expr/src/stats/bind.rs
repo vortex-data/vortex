@@ -135,7 +135,9 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
         if expr.is::<RowCount>() {
             return match self.binder.bind_row_count()? {
                 Some(bound) => Ok(Transformed::yes(bound)),
-                None => Ok(Transformed::yes(self.binder.missing_stat(expr.dtype().clone())?)),
+                None => Ok(Transformed::yes(
+                    self.binder.missing_stat(expr.dtype().clone())?,
+                )),
             };
         }
         if !expr.is::<StatFn>() {
