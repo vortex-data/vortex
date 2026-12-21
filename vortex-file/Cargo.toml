@@ -74,7 +74,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-io = { workspace = true, features = ["tokio"] }
-vortex-layout = { workspace = true, features = ["_test-harness"] }
+vortex-layout = { workspace = true, features = ["_test-harness", "moka"] }
 vortex-scan = { workspace = true }
 vortex-temporal = { workspace = true }
 
