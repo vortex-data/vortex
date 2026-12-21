@@ -2218,9 +2218,10 @@ mod test {
         impl Drop for Element {
             fn drop(&mut self) {
                 let previous = self.drops[self.index].fetch_add(1, Ordering::Relaxed);
-                if previous == 0 && self.index == self.panic_at {
-                    panic!("discarded element");
-                }
+                assert!(
+                    previous != 0 || self.index != self.panic_at,
+                    "discarded element"
+                );
             }
         }
 

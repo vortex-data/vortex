@@ -1712,7 +1712,8 @@ mod tests {
         drops.set(0);
         assert_panics_with(
             || {
-                let iter = (0..5).filter(|_| true).map(|i| {
+                // The exact lower bound reserves the direct-write path guarded by ExtendGuard.
+                let iter = (0..5).map(|i| {
                     assert!(i < 3, "extend_iter boom");
                     make(i)
                 });
