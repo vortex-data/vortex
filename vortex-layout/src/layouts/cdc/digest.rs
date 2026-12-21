@@ -235,7 +235,14 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
                         .tag_to_child_index(tag)
                         .and_then(|child| children.get(child))
                     {
-                        Some(child) => (mix64(seed ^ child[row].hash), 1 + child[row].width),
+                        Some(child) => {
+                            let mut digest = RowDigest {
+                                hash: seed,
+                                width: 1,
+                            };
+                            digest.fold(child[row]);
+                            (digest.hash, digest.width)
+                        }
                         None => (seed, 1),
                     }
                 },
@@ -404,7 +411,11 @@ impl Hasher for DigestHasher {
 mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::UnionArray;
+    use vortex_array::dtype::DecimalDType;
+    use vortex_array::dtype::UnionVariants;
     use vortex_buffer::buffer;
 
     use super::*;
@@ -423,6 +434,40 @@ mod tests {
         }
         assert_eq!(actual, expected);
         assert!(actual.iter().all(|row| row.width == 8));
+        Ok(())
+    }
+
+    #[test]
+    fn union_tag_and_matching_value_do_not_cancel() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let left = PrimitiveArray::from_iter([5i32, 0]).into_array();
+        let right = PrimitiveArray::from_iter([0i64, 9]).into_array();
+        let variants = UnionVariants::try_new(
+            ["left", "right"].into(),
+            vec![left.dtype().clone(), right.dtype().clone()],
+            vec![5, 9],
+        )?;
+        let array = UnionArray::try_new(
+            PrimitiveArray::from_iter([5u8, 9]).into_array(),
+            variants,
+            [left, right],
+        )?;
+        let rows = row_digests(&Canonical::Union(array), &mut ctx)?;
+        assert_ne!(rows[0].hash, rows[1].hash);
+        assert!(rows.iter().all(|row| row.hash != mix64(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_width_follows_precision_across_input_buffers() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(8, 2);
+        let narrow = DecimalArray::new(buffer![-7i32, 8], dtype, Validity::NonNullable, &mut ctx);
+        let wide = DecimalArray::new(buffer![-7i128, 8], dtype, Validity::NonNullable, &mut ctx);
+        assert_eq!(
+            row_digests(&Canonical::Decimal(narrow), &mut ctx)?,
+            row_digests(&Canonical::Decimal(wide), &mut ctx)?
+        );
         Ok(())
     }
 
