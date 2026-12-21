@@ -23,11 +23,12 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::bounded_min::BoundedMin;
-use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
 use crate::min_max::min_max;
 use crate::min_max::nan_scalar;
 use crate::min_max::scalar_is_nan;
+use crate::min_max::supports_min_max;
+use crate::min_max::supports_min_max_state;
 
 /// Compute the minimum non-null value of an array.
 ///
@@ -100,10 +101,8 @@ impl AggregateFnVTable for Min {
         NumericalAggregateOpts::deserialize(metadata)
     }
 
-    fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        MinMax
-            .return_dtype(options, input_dtype)
-            .map(|_| input_dtype.as_nullable())
+    fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max(input_dtype).then(|| input_dtype.as_nullable())
     }
 
     fn can_satisfy(
@@ -124,10 +123,8 @@ impl AggregateFnVTable for Min {
         }
     }
 
-    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        MinMax
-            .partial_dtype(options, input_dtype)
-            .map(|_| input_dtype.as_nullable())
+    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max_state(input_dtype).then(|| input_dtype.as_nullable())
     }
 
     fn empty_partial(

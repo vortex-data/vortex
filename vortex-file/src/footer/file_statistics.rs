@@ -34,7 +34,6 @@ use vortex_layout::layouts::file_stats::AggregateStat;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::file_stats::postorder_stats_layout;
 use vortex_layout::layouts::file_stats::try_postorder_stats_layout;
-use vortex_layout::layouts::zoned::lacks_min_max_kernel;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -396,12 +395,13 @@ fn aggregate_stats_from_partials(
         let Some(aggregate_fn) = &aggregate_fns[usize::from(spec)] else {
             continue;
         };
-        if lacks_min_max_kernel(aggregate_fn, dtype) {
-            continue;
-        }
         let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
             vortex_err!("aggregate {aggregate_fn} does not support field dtype {dtype}")
         })?;
+        // Old list bounds have a state dtype for zone pruning but cannot be finalized.
+        if aggregate_fn.return_dtype(dtype).is_none() {
+            continue;
+        }
         let partial = ScalarValue::from_proto_bytes(bytes, &partial_dtype, session)?;
         let partial = Scalar::try_new(partial_dtype, partial)?;
         aggregates.push(AggregateStat::try_from_partial(

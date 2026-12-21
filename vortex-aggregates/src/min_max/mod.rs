@@ -324,7 +324,7 @@ fn minmax_value_dtype(dtype: &DType) -> DType {
     dtype.try_as_nonnullable().unwrap_or_else(|| dtype.clone())
 }
 
-fn supports_min_max_binding(dtype: &DType) -> bool {
+pub(crate) fn supports_min_max_state(dtype: &DType) -> bool {
     match dtype {
         DType::Bool(_)
         | DType::Primitive(..)
@@ -335,7 +335,7 @@ fn supports_min_max_binding(dtype: &DType) -> bool {
         | DType::Extension(..) => true,
         // Pruning can use list bounds even when the canonical list has no kernel.
         DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            supports_min_max_binding(element)
+            supports_min_max_state(element)
         }
         _ => false,
     }
@@ -349,7 +349,7 @@ pub fn supports_min_max(dtype: &DType) -> bool {
         // TODO(connor)[FSB]: Remove the UUID shim once UUID is backed by `FixedSizeBinary`.
         DType::Extension(ext) => is_list_backed_uuid(ext) || supports_min_max(ext.storage_dtype()),
         DType::List(..) | DType::FixedSizeList(..) => false,
-        _ => supports_min_max_binding(dtype),
+        _ => supports_min_max_state(dtype),
     }
 }
 
@@ -380,7 +380,7 @@ impl AggregateFnVTable for MinMax {
     }
 
     fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supports_min_max_binding(input_dtype).then(|| make_minmax_dtype(input_dtype))
+        supports_min_max_state(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -1302,7 +1302,9 @@ mod tests {
         let array = ConstantArray::new(scalar.clone(), 1).into_array();
         let value = scalar.into_value().expect("non-null list");
         for stat in [Stat::Min, Stat::Max] {
-            array.statistics().set(stat, Precision::Exact(value.clone()));
+            array
+                .statistics()
+                .set(stat, Precision::Exact(value.clone()));
             let aggregate = stat_aggregate_fn(stat).expect("min and max are aggregates");
             assert!(aggregate.aggregate(&array, &mut ctx).is_err());
         }
