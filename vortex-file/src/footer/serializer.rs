@@ -158,7 +158,7 @@ impl FooterSerializer {
             } else if !stats_encryption.omitted.is_empty() {
                 let dtype = self.footer.dtype().clone();
                 self.footer.statistics = self.footer.statistics.take().map(|statistics| {
-                    statistics.with_field_stats(&stats_encryption.omitted, None, &dtype)
+                    Arc::new(statistics.with_field_stats(&stats_encryption.omitted, None, &dtype))
                 });
             }
             self.footer = self

@@ -56,7 +56,7 @@ public final class EncryptionTest {
     }
 
     /** The edition that contains the {@code vortex.encrypted} layout, which encrypted writes need. */
-    private static final String UNSTABLE_EDITION = "unstable2026.10.0";
+    private static final String UNSTABLE_EDITION = "unstable";
 
     private static Session encryptingSession() {
         Session session = Session.create();
@@ -216,6 +216,7 @@ public final class EncryptionTest {
         assertEquals(2, stats.size());
 
         long[] splits = NativeFiles.splits(session, readable, List.of("id"), decryption);
+        assertArrayEquals(splits, NativeFiles.splitsWithDecryption(session, readable, decryption));
         assertEquals(0L, splits[0]);
         assertEquals(3L, splits[splits.length - 1]);
         assertEquals(0, readable.resetReads());
@@ -227,6 +228,11 @@ public final class EncryptionTest {
 
         // Re-verify keyless open still fails on the same session after decrypted reads.
         assertThrows(RuntimeException.class, () -> DataSource.open(session, readable));
+
+        // A different key of the same length must miss the warm cache even with the correct AAD.
+        FileDecryption wrongKey =
+                FileDecryption.builder(makeKey(keyLen, 0x42)).aadPrefix(aad).build();
+        assertThrows(RuntimeException.class, () -> DataSource.open(session, readable, wrongKey));
 
         // Wrong AAD or missing AAD fails decryption.
         FileDecryption wrongAad =

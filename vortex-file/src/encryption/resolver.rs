@@ -227,6 +227,13 @@ mod tests {
             Alignment::none(),
         )?;
         let options = FileDecryption::new(Arc::new(key));
+        assert!(
+            config
+                .file_cipher(EncryptionAlgorithm::AesGcm, Some(b""))
+                .is_err()
+        );
+        let empty = CipherResolver::new(Some(options.clone().with_aad_prefix(b"".as_slice())));
+        assert!(empty.cipher(writer.spec()).await.is_err());
         let missing = CipherResolver::new(Some(options.clone()));
         assert!(missing.cipher(writer.spec()).await.is_err());
         let wrong = CipherResolver::new(Some(options.clone().with_aad_prefix(b"other".as_slice())));
