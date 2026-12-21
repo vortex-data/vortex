@@ -462,8 +462,8 @@ mod tests {
     fn decimal_width_follows_precision_across_input_buffers() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let dtype = DecimalDType::new(8, 2);
-        let narrow = DecimalArray::new(buffer![-7i32, 8], dtype, Validity::NonNullable, &mut ctx);
-        let wide = DecimalArray::new(buffer![-7i128, 8], dtype, Validity::NonNullable, &mut ctx);
+        let narrow = DecimalArray::from_iter([-7i32, 8], dtype);
+        let wide = DecimalArray::from_iter([-7i128, 8], dtype);
         assert_eq!(
             row_digests(&Canonical::Decimal(narrow), &mut ctx)?,
             row_digests(&Canonical::Decimal(wide), &mut ctx)?
