@@ -405,13 +405,20 @@ fn collect_indices<P: Copy + TryInto<usize>>(values: &[P]) -> VortexResult<Vec<u
 
 /// Apply the row budget rules to a Variant payload independently of its Rust
 /// hash representation. Dynamic values carry a one-byte kind tag. Variable
-/// lengths use four bytes, and nullable values carry a validity byte.
+/// lengths use four bytes. Only the outer Variant has a schema-level validity
+/// marker. Shredding can change the nullability of its payload's storage.
 fn scalar_width(scalar: &Scalar) -> u64 {
-    let marker = u64::from(scalar.dtype().is_nullable());
     if scalar.is_null() {
-        return marker;
+        return 1;
     }
-    let payload = match scalar.dtype() {
+    u64::from(scalar.dtype().is_nullable()) + payload_width(scalar)
+}
+
+fn payload_width(scalar: &Scalar) -> u64 {
+    if scalar.is_null() {
+        return 1;
+    }
+    match scalar.dtype() {
         DType::Null => 0,
         DType::Bool(_) => 1,
         DType::Primitive(ptype, _) => ptype.byte_width() as u64,
@@ -424,14 +431,14 @@ fn scalar_width(scalar: &Scalar) -> u64 {
                 .elements()
                 .into_iter()
                 .flatten()
-                .map(|item| scalar_width(&item))
+                .map(|item| payload_width(&item))
                 .sum::<u64>()
         }
         DType::Map(..) => {
             4 + scalar
                 .as_map()
                 .entries()
-                .map(|(k, v)| scalar_width(&k) + scalar_width(&v))
+                .map(|(k, v)| payload_width(&k) + payload_width(&v))
                 .sum::<u64>()
         }
         DType::Struct(..) => scalar
@@ -439,14 +446,12 @@ fn scalar_width(scalar: &Scalar) -> u64 {
             .fields_iter()
             .into_iter()
             .flatten()
-            .map(|field| scalar_width(&field))
+            .map(|field| payload_width(&field))
             .sum(),
-        DType::Union(..) => 1 + scalar.as_union().child().as_ref().map_or(0, scalar_width),
-        DType::Variant(_) => 1 + scalar.as_variant().value().map_or(0, scalar_width),
-        // Storage already carries the extension's nullability.
-        DType::Extension(_) => return scalar_width(&scalar.as_extension().to_storage_scalar()),
-    };
-    marker + payload
+        DType::Union(..) => 1 + scalar.as_union().child().as_ref().map_or(0, payload_width),
+        DType::Variant(_) => 1 + scalar.as_variant().value().map_or(0, payload_width),
+        DType::Extension(_) => payload_width(&scalar.as_extension().to_storage_scalar()),
+    }
 }
 
 /// A [`Hasher`] that folds written bytes into a whitened digest, so values with no flat buffer
@@ -600,7 +605,7 @@ mod tests {
         assert_eq!(scalar_width(&Scalar::variant(number)), 1 + 4);
         assert_eq!(scalar_width(&Scalar::variant(list)), 1 + 4 + 8);
         let text = Scalar::utf8("abc", Nullability::Nullable);
-        assert_eq!(scalar_width(&Scalar::variant(text)), 1 + 1 + 4 + 3);
+        assert_eq!(scalar_width(&Scalar::variant(text)), 1 + 4 + 3);
         assert_eq!(
             scalar_width(&Scalar::null(DType::Variant(Nullability::Nullable))),
             1
