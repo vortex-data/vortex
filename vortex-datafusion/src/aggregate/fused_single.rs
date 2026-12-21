@@ -24,6 +24,8 @@
     reason = "integer dictionary code dispatch and hash-table indexing truncate across 64-bit targets"
 )]
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64;
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -2718,7 +2720,7 @@ impl ShardSingleAggMap {
             let idx = (h as usize) & self.mask;
             // SAFETY: `idx` is masked to `0..self.slots.len()`; prefetch is a non-faulting hint.
             unsafe {
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                x86_64::_mm_prefetch::<{ x86_64::_MM_HINT_T0 }>(
                     self.slots.as_ptr().add(idx).cast::<i8>(),
                 );
             }
