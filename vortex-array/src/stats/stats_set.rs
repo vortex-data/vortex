@@ -134,17 +134,19 @@ impl StatsSet {
 
     /// Get the value for a boolean stat, such as [`Stat::IsSorted`], without building a
     /// [`Scalar`].
+    #[inline]
     pub(super) fn get_bool(&self, stat: Stat) -> VortexResult<Precision<bool>> {
-        self.get_ref(stat)
-            .map(|v| match v {
-                ScalarValue::Bool(b) => Ok(*b),
-                _ => Err(vortex_err!(
-                    "Failed to get stat {} as bool, found {}",
-                    stat,
-                    v
-                )),
-            })
-            .transpose()
+        #[cold]
+        fn invalid_bool(stat: Stat, value: &ScalarValue) -> VortexError {
+            vortex_err!("Failed to get stat {} as bool, found {}", stat, value)
+        }
+
+        match self.get_ref(stat) {
+            Precision::Exact(ScalarValue::Bool(value)) => Ok(Precision::Exact(*value)),
+            Precision::Inexact(ScalarValue::Bool(value)) => Ok(Precision::Inexact(*value)),
+            Precision::Absent => Ok(Precision::Absent),
+            Precision::Exact(value) | Precision::Inexact(value) => Err(invalid_bool(stat, value)),
+        }
     }
 
     /// Length of the stats set

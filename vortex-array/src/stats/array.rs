@@ -327,6 +327,7 @@ impl StatsSetRef<'_> {
         self.compute_bool(Stat::IsStrictSorted, ctx)
     }
 
+    #[inline]
     pub fn compute_is_constant(&self, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         self.compute_bool(Stat::IsConstant, ctx)
     }
@@ -343,6 +344,7 @@ impl StatsSetRef<'_> {
     }
 
     /// Like [`Self::compute_as`], but reads a cached exact value without building a [`Scalar`].
+    #[inline]
     fn compute_bool(&self, stat: Stat, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
         // Bind the cached value first, so the read lock is released before any computation.
         let cached = self.array_stats.read(|stats| stats.get_bool(stat))?;
