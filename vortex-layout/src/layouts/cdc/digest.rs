@@ -110,10 +110,7 @@ pub(super) fn row_digests(
     Ok(rows)
 }
 
-fn content_digests(
-    canonical: &Canonical,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Vec<RowDigest>> {
+fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResult<Vec<RowDigest>> {
     let len = canonical.len();
     match canonical {
         // A null column has no content to distinguish its rows, so every row digests alike and
