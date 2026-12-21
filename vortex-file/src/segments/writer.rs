@@ -258,6 +258,11 @@ mod tests {
         // Written out of order, the segments still get ids and file positions in sequence order.
         let third = sink.write_sealed(third, vec![ByteBuffer::zeroed(8)], Arc::clone(&seal));
         let second = sink.write(second, vec![ByteBuffer::zeroed(8)]);
+        let mut third = pin!(third);
+        let mut second = pin!(second);
+        assert!(poll!(third.as_mut()).is_pending());
+        assert!(poll!(second.as_mut()).is_pending());
+        assert!(recv.is_empty());
         let first = sink.write_sealed(first, vec![ByteBuffer::zeroed(8)], seal);
         let (first, second, third) = futures::try_join!(first, second, third)?;
         assert_eq!((*first, *second, *third), (0, 1, 2));
