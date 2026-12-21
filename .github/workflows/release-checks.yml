@@ -129,9 +129,8 @@ jobs:
         username: ${{ github.repository_owner }}
         password: ${{ secrets.GITHUB_TOKEN }}
     env:
-      # -crt-static makes build-script binaries dynamically linked so bindgen
-      # (custom-labels, a transitive dep of vortex-io) can dlopen libclang; a
-      # fully static musl build script panics with "Dynamic loading not supported".
+      # vortex-cuda-ffi -> vortex-cuda -> bindgen which dlopen's libclang.
+      # Without -crt-static this fails with "Dynamic loading not supported"
       RUSTFLAGS: "-A warnings -C target-feature=-crt-static"
     steps:
       # Exclusions:

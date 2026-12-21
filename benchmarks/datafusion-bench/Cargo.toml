@@ -32,7 +32,6 @@ datafusion = { workspace = true, features = [
 ] }
 datafusion-common = { workspace = true }
 datafusion-physical-plan = { workspace = true }
-futures.workspace = true
 itertools.workspace = true
 mimalloc = { workspace = true }
 object_store = { workspace = true, features = ["aws", "gcp"] }
@@ -42,17 +41,10 @@ opentelemetry_sdk.workspace = true
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 url = { workspace = true }
-vortex = { workspace = true, features = ["custom-labels", "object_store", "files", "tokio"] }
+vortex = { workspace = true, features = ["object_store", "files", "tokio"] }
 vortex-arrow = { workspace = true }
 vortex-bench = { workspace = true }
 vortex-datafusion = { workspace = true }
-vortex-metrics = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-custom-labels = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.build-dependencies]
-custom-labels = { workspace = true }
 
 [lints]
 workspace = true
