@@ -265,32 +265,43 @@ pub(crate) fn visit_different_dictionaries(
     let parent = parent.resolved_views();
     // Repeated list elements commonly have the same pair of dictionaries.
     // Keep this cache bounded even for a column of unique dictionaries.
-    let mut previous = None;
-    let same = |a: &[u8], b: &[u8]| std::ptr::eq(a, b) || a == b;
+    let mut previous: Option<(&[u8], &[u8], bool)> = None;
     for (row, present) in valid.iter().enumerate() {
         if !present {
             continue;
         }
-        let pair = (views.bytes(row), parent.bytes(row));
-        if same(pair.0, pair.1) {
+        let source_bytes = views.bytes(row);
+        let target_bytes = parent.bytes(row);
+        // Check both view identities before touching the dictionary contents.
+        // Equal dictionaries may reside in different allocations.
+        if let Some((source, target, different)) = previous
+            && std::ptr::eq::<[u8]>(source_bytes, source)
+            && std::ptr::eq::<[u8]>(target_bytes, target)
+        {
+            if different {
+                visit(
+                    row,
+                    &child,
+                    &VariantMetadata::try_new(source_bytes)?,
+                    &VariantMetadata::try_new(target_bytes)?,
+                )?;
+            }
             continue;
         }
-        let source = VariantMetadata::try_new(pair.0)?;
-        let target = VariantMetadata::try_new(pair.1)?;
-        let different = match previous {
-            Some(((a, b), different)) if same(a, pair.0) && same(b, pair.1) => different,
-            _ => {
-                let mut different = false;
-                for (id, name) in source.iter_try().enumerate() {
-                    if id >= target.len() || target.get(id)? != name? {
-                        different = true;
-                        break;
-                    }
-                }
-                previous = Some((pair, different));
-                different
+        if std::ptr::eq(source_bytes, target_bytes) || source_bytes == target_bytes {
+            previous = Some((source_bytes, target_bytes, false));
+            continue;
+        }
+        let source = VariantMetadata::try_new(source_bytes)?;
+        let target = VariantMetadata::try_new(target_bytes)?;
+        let mut different = false;
+        for (id, name) in source.iter_try().enumerate() {
+            if id >= target.len() || target.get(id)? != name? {
+                different = true;
+                break;
             }
-        };
+        }
+        previous = Some((source_bytes, target_bytes, different));
         if different {
             visit(row, &child, &source, &target)?;
         }
