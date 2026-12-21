@@ -253,6 +253,67 @@ fn child_refs<T: Node>(node: &T) -> VortexResult<Children<&T>> {
     Ok(children)
 }
 
+/// Rewrite below the root with an explicit stack shared by all its subtrees.
+fn rewrite_subtree<T: Node, R: NodeRewriter<NodeTy = T>>(
+    node: T,
+    rewriter: &mut R,
+    stack: &mut Vec<RewriteFrame<T>>,
+) -> VortexResult<Transformed<T>> {
+    debug_assert!(stack.is_empty());
+    let mut pending = Some(node);
+    // The result of the subtree finished last, waiting for its parent frame.
+    let mut finished: Option<Transformed<T>> = None;
+
+    loop {
+        if let Some(node) = pending.take() {
+            let down = rewriter.visit_down(node)?;
+            match down.order {
+                TraversalOrder::Stop => finished = Some(down),
+                TraversalOrder::Skip => {
+                    let mut up = rewriter.visit_up(down.value)?;
+                    up.changed |= down.changed;
+                    finished = Some(up);
+                }
+                TraversalOrder::Continue if down.value.children_count() == 0 => {
+                    // Leaf rewrites have no sibling state to save.
+                    let mut up = rewriter.visit_up(down.value)?;
+                    up.changed |= down.changed;
+                    finished = Some(up);
+                }
+                TraversalOrder::Continue => stack.push(RewriteFrame::new(down)),
+            }
+        }
+
+        if let Some(result) = finished.take() {
+            let Some(frame) = stack.last_mut() else {
+                return Ok(result);
+            };
+            frame.absorb(result);
+        }
+
+        let frame = stack
+            .last_mut()
+            .vortex_expect("a frame is on the stack until its subtree is finished");
+        if let Some(child) = frame.next_child() {
+            pending = Some(child);
+            continue;
+        }
+
+        let frame = stack
+            .pop()
+            .vortex_expect("a frame is on the stack until its subtree is finished");
+        let transformed = frame.finish()?;
+        finished = Some(match transformed.order {
+            TraversalOrder::Stop | TraversalOrder::Skip => transformed,
+            TraversalOrder::Continue => {
+                let mut up = rewriter.visit_up(transformed.value)?;
+                up.changed |= transformed.changed;
+                up
+            }
+        });
+    }
+}
+
 pub trait NodeExt: Node {
     /// Walk the tree in pre-order (top-down) way, rewriting it as it goes.
     ///
@@ -266,59 +327,27 @@ pub trait NodeExt: Node {
         self,
         rewriter: &mut R,
     ) -> VortexResult<Transformed<Self>> {
-        let mut stack: Vec<RewriteFrame<Self>> = Vec::new();
-        let mut pending = Some(self);
-        // The result of the subtree finished last, waiting for its parent frame.
-        let mut finished: Option<Transformed<Self>> = None;
-
-        loop {
-            if let Some(node) = pending.take() {
-                let down = rewriter.visit_down(node)?;
-                match down.order {
-                    TraversalOrder::Stop => finished = Some(down),
-                    TraversalOrder::Skip => {
-                        let mut up = rewriter.visit_up(down.value)?;
-                        up.changed |= down.changed;
-                        finished = Some(up);
-                    }
-                    TraversalOrder::Continue if down.value.children_count() == 0 => {
-                        // Leaf rewrites have no sibling state to save.
-                        let mut up = rewriter.visit_up(down.value)?;
-                        up.changed |= down.changed;
-                        finished = Some(up);
-                    }
-                    TraversalOrder::Continue => stack.push(RewriteFrame::new(down)),
+        // Map the root directly. Shallow predicates whose children rewrite to
+        // literals need neither a frame allocation nor a second pass over the children.
+        let down = rewriter.visit_down(self)?;
+        let transformed = match down.order {
+            TraversalOrder::Stop => return Ok(down),
+            TraversalOrder::Skip => down,
+            TraversalOrder::Continue => {
+                let mut stack = Vec::new();
+                let mut mapped = down
+                    .value
+                    .map_children(|child| rewrite_subtree(child, rewriter, &mut stack))?;
+                mapped.changed |= down.changed;
+                if mapped.order != TraversalOrder::Continue {
+                    return Ok(mapped);
                 }
+                mapped
             }
-
-            if let Some(result) = finished.take() {
-                let Some(frame) = stack.last_mut() else {
-                    return Ok(result);
-                };
-                frame.absorb(result);
-            }
-
-            let frame = stack
-                .last_mut()
-                .vortex_expect("a frame is on the stack until its subtree is finished");
-            if let Some(child) = frame.next_child() {
-                pending = Some(child);
-                continue;
-            }
-
-            let frame = stack
-                .pop()
-                .vortex_expect("a frame is on the stack until its subtree is finished");
-            let transformed = frame.finish()?;
-            finished = Some(match transformed.order {
-                TraversalOrder::Stop | TraversalOrder::Skip => transformed,
-                TraversalOrder::Continue => {
-                    let mut up = rewriter.visit_up(transformed.value)?;
-                    up.changed |= transformed.changed;
-                    up
-                }
-            });
-        }
+        };
+        let mut up = rewriter.visit_up(transformed.value)?;
+        up.changed |= transformed.changed;
+        Ok(up)
     }
 
     /// A pre-order (top-down) traversal.
