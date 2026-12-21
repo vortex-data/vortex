@@ -195,6 +195,13 @@ impl<T: Node> RewriteFrame<T> {
         let Self {
             down, rewritten, ..
         } = self;
+        // Replaying unchanged children would clone them all a second time.
+        if rewritten
+            .iter()
+            .all(|child| !child.changed && child.order == TraversalOrder::Continue)
+        {
+            return Ok(down);
+        }
         let mut rewritten = rewritten.into_iter();
         let mut transformed = down.value.map_children(|_child| {
             Ok(rewritten
@@ -274,6 +281,12 @@ pub trait NodeExt: Node {
                         up.changed |= down.changed;
                         finished = Some(up);
                     }
+                    TraversalOrder::Continue if down.value.children_count() == 0 => {
+                        // Leaf rewrites have no sibling state to save.
+                        let mut up = rewriter.visit_up(down.value)?;
+                        up.changed |= down.changed;
+                        finished = Some(up);
+                    }
                     TraversalOrder::Continue => stack.push(RewriteFrame::new(down)),
                 }
             }
@@ -328,7 +341,9 @@ pub trait NodeExt: Node {
             orders: Children<TraversalOrder>,
         }
 
-        let mut stack: Vec<Frame<'a, Self>> = Vec::new();
+        // These frames contain only references and traversal orders, regardless
+        // of the size of the node or a visitor's result.
+        let mut stack: SmallVec<[Frame<'a, Self>; 4]> = SmallVec::new();
         let mut pending = Some(self);
         let mut finished: Option<TraversalOrder> = None;
 
@@ -337,6 +352,9 @@ pub trait NodeExt: Node {
                 match visitor.visit_down(node)? {
                     TraversalOrder::Stop => finished = Some(TraversalOrder::Stop),
                     TraversalOrder::Skip => finished = Some(visitor.visit_up(node)?),
+                    TraversalOrder::Continue if node.children_count() == 0 => {
+                        finished = Some(visitor.visit_up(node)?);
+                    }
                     TraversalOrder::Continue => stack.push(Frame {
                         node,
                         children: child_refs(node)?,
