@@ -110,15 +110,6 @@ pub(super) fn probe_dictionary(
         return Ok(DictProbe::reject(uncompressed_bytes, uncompressed_bytes));
     }
 
-    // Stage 1: fast-reject high-cardinality columns using 256 stratified rows.
-    if canonical_array.len() > HEAD_ROWS
-        && let Some(estimated_bytes) = head_reject_estimate(&canonical, uncompressed_bytes, ctx)?
-    {
-        return Ok(DictProbe::reject(uncompressed_bytes, estimated_bytes));
-    }
-
-    // Stage 2: bounded frequency-counting pass, aborted as soon as distinct values exceed half
-    // the valid rows or the configured dictionary constraints.
     let validity = canonical_array.validity()?;
     let mask = validity.execute_mask(canonical_array.len(), ctx)?;
     let valid_count = mask.true_count();
@@ -127,6 +118,25 @@ pub(super) fn probe_dictionary(
     }
 
     let has_nulls = valid_count < canonical_array.len();
+    // Plain values need a validity bitmap. Dictionary codes already represent nulls.
+    let validity_bytes = if has_nulls {
+        (canonical_array.len() as u64).div_ceil(8)
+    } else {
+        0
+    };
+
+    // Stage 1: fast-reject high-cardinality columns using 256 stratified rows.
+    if canonical_array.len() > HEAD_ROWS
+        && let Some(estimated_bytes) = head_reject_estimate(&canonical, uncompressed_bytes, &mask)
+    {
+        return Ok(DictProbe::reject(
+            uncompressed_bytes,
+            estimated_bytes.saturating_add(validity_bytes),
+        ));
+    }
+
+    // Stage 2: bounded frequency-counting pass, aborted as soon as distinct values exceed half
+    // the valid rows or the configured dictionary constraints.
     let max_non_null_distinct = valid_count / 2;
     if max_non_null_distinct < 2 {
         // Too few rows to justify a dictionary. They may all be distinct, so
@@ -145,18 +155,16 @@ pub(super) fn probe_dictionary(
         dict_encode_by_frequency_with_constraints(&canonical_array, &probe_constraints, ctx)?
     else {
         let fallback_est = estimate_overflow_plain(&canonical, &mask, uncompressed_bytes);
-        return Ok(DictProbe::reject(uncompressed_bytes, fallback_est));
+        return Ok(DictProbe::reject(
+            uncompressed_bytes,
+            fallback_est.saturating_add(validity_bytes),
+        ));
     };
 
     let entries = dict.values().len();
     let non_null_distinct = entries.saturating_sub(usize::from(has_nulls));
     if non_null_distinct <= 1 {
         // Retain one valid value plus the validity bitmap for sparse samples.
-        let validity_bytes = if has_nulls {
-            (canonical_array.len() as u64).div_ceil(8)
-        } else {
-            0
-        };
         let est = uncompressed_bytes
             .div_ceil(valid_count as u64)
             .saturating_add(validity_bytes);
@@ -180,6 +188,7 @@ pub(super) fn probe_dictionary(
         ctx,
     )?;
 
+    let plain_estimated = plain_estimated.saturating_add(validity_bytes);
     if dict_estimated < plain_estimated {
         Ok(DictProbe {
             uncompressed_bytes,
@@ -205,48 +214,26 @@ fn head_slice_starts(len: usize) -> impl Iterator<Item = usize> {
 fn head_reject_estimate(
     canonical: &Canonical,
     uncompressed_bytes: u64,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<u64>> {
+    mask: &Mask,
+) -> Option<u64> {
     match canonical {
         Canonical::Primitive(prim) if prim.ptype().is_int() => {
-            let mask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-            if mask.all_false() {
-                return Ok(Some(0));
-            }
             match_each_integer_ptype!(prim.ptype(), |T| {
-                Ok(head_reject_int(prim.as_slice::<T>(), &mask))
+                head_reject_int(prim.as_slice::<T>(), mask)
             })
         }
         Canonical::Primitive(prim) if prim.ptype().is_float() => {
-            let mask = prim.validity()?.execute_mask(prim.len(), ctx)?;
-            if mask.all_false() {
-                return Ok(Some(0));
-            }
             match_each_float_ptype!(prim.ptype(), |T| {
-                Ok(head_reject_distinct(prim.as_slice::<T>(), &mask).then_some(uncompressed_bytes))
+                head_reject_distinct(prim.as_slice::<T>(), mask).then_some(uncompressed_bytes)
             })
         }
         Canonical::Decimal(dec) => {
-            let mask = dec.validity()?.execute_mask(dec.len(), ctx)?;
-            if mask.all_false() {
-                return Ok(Some(0));
-            }
             match_each_decimal_value_type!(dec.values_type(), |T| {
-                Ok(head_reject_decimal(
-                    dec.buffer::<T>().as_slice(),
-                    &mask,
-                    uncompressed_bytes,
-                ))
+                head_reject_decimal(dec.buffer::<T>().as_slice(), mask, uncompressed_bytes)
             })
         }
-        Canonical::VarBinView(vbv) => {
-            let mask = vbv.validity()?.execute_mask(vbv.len(), ctx)?;
-            if mask.all_false() {
-                return Ok(Some(0));
-            }
-            Ok(head_reject_bytes(vbv, &mask, uncompressed_bytes))
-        }
-        _ => Ok(None),
+        Canonical::VarBinView(vbv) => head_reject_bytes(vbv, mask, uncompressed_bytes),
+        _ => None,
     }
 }
 
@@ -659,6 +646,9 @@ fn bit_width_u128(max_value: u128) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // The probe has separate numeric, decimal, text and binary cost models. The
+    // fixtures cover each model's accept and reject paths as well as constraints
+    // and retained bytes, which require more than twenty cases in total.
     use std::sync::LazyLock;
 
     use rstest::rstest;
@@ -688,13 +678,19 @@ mod tests {
     }
 
     #[test]
-    fn sparse_constant_retains_value_and_validity() -> VortexResult<()> {
+    fn sparse_samples_retain_value_and_validity() -> VortexResult<()> {
         let value = "x".repeat(8192);
         let sample = VarBinViewArray::from_iter_nullable_str(
             (0..4096).map(|i| (i < 4).then_some(value.as_str())),
         )
         .into_array();
         assert!(probe(sample)?.estimated_bytes >= 8192 + 512);
+
+        let sample = PrimitiveArray::from_option_iter((0..4096).map(|i| (i < 4).then_some(i % 2)))
+            .into_array();
+        let result = probe(sample)?;
+        assert!(result.accepted.is_none());
+        assert_eq!(result.estimated_bytes, 4 * 4 + 512);
         Ok(())
     }
 
