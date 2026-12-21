@@ -117,7 +117,7 @@ impl CompareOptions {
 
 impl From<CompareOperator> for CompareOptions {
     fn from(operator: CompareOperator) -> Self {
-        Self::new(operator, CompareMode::UNSPECIFIED)
+        Self::new(operator, CompareMode::TOTAL_ORDER)
     }
 }
 

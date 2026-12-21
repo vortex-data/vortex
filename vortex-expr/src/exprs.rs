@@ -140,10 +140,11 @@ pub fn var(name: impl Into<FieldName>) -> Expression {
 
 // ---- Binary operators ----
 
-/// Creates a comparison whose operand dtype must contain no floats.
-/// Use [`compare_with_mode`] to specify a float order.
+/// Creates a comparison with the given operator.
 pub fn compare(operator: CompareOperator, lhs: Expression, rhs: Expression) -> Expression {
-    compare_with_mode(operator, CompareMode::UNSPECIFIED, lhs, rhs)
+    Compare
+        .try_new_expr(operator.into(), [lhs, rhs])
+        .vortex_expect("Failed to create compare expression")
 }
 
 /// Creates a bound comparison with the given operator.
@@ -204,7 +205,7 @@ pub fn bound_numeric(
 /// assert_eq!(expr.to_string(), "(($.x + 1i32) > 10i32)");
 /// ```
 pub fn binary(operator: impl Into<BinaryOperator>, lhs: Expression, rhs: Expression) -> Expression {
-    binary_with_mode(operator, CompareMode::UNSPECIFIED, lhs, rhs)
+    binary_with_mode(operator, CompareMode::TOTAL_ORDER, lhs, rhs)
 }
 
 /// Creates a binary expression with a float order for comparison operators.

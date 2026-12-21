@@ -562,6 +562,32 @@ mod tests {
     }
 
     #[test]
+    fn binding_dynamic_comparisons_checks_float_order() -> VortexResult<()> {
+        let bind = |dtype: DType, mode| {
+            dynamic_with_mode(
+                CompareOperator::Gt,
+                mode,
+                || None,
+                dtype.clone(),
+                true,
+                root(),
+            )
+            .bind(&dtype)
+        };
+        bind(PType::I32.into(), CompareMode::UNSPECIFIED)?;
+        let float = DType::Primitive(PType::F64, Nullability::Nullable);
+        let error = bind(float.clone(), CompareMode::UNSPECIFIED).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit float order")
+        );
+        bind(float.clone(), CompareMode::TOTAL_ORDER)?;
+        bind(float, CompareMode::new(FloatOrder::Canonical))?;
+        Ok(())
+    }
+
+    #[test]
     fn fmt_sql_omits_unspecified_and_total_order_modes() {
         let int_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
         let unspecified = dynamic_with_mode(
