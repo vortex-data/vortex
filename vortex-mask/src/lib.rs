@@ -304,24 +304,13 @@ impl Mask {
     ) -> Self {
         #[cfg(debug_assertions)]
         {
-            Self::check_slices(buffer.len(), &slices);
-            for &(start, end) in &slices {
-                assert_eq!(
-                    buffer.count_range(start, end),
-                    end - start,
-                    "Slice ({start}, {end}) is not fully set in the buffer"
-                );
-            }
+            Self::from_buffer_with_slices(buffer, slices)
         }
-
-        let true_count: usize = slices.iter().map(|(start, end)| end - start).sum();
-        debug_assert_eq!(
-            true_count,
-            buffer.true_count(),
-            "Slices must cover every set bit of the buffer"
-        );
-
-        Self::build_from_buffer_and_slices(buffer, slices, true_count)
+        #[cfg(not(debug_assertions))]
+        {
+            let true_count = slices.iter().map(|(start, end)| end - start).sum();
+            Self::build_from_buffer_and_slices(buffer, slices, true_count)
+        }
     }
 
     fn build_from_buffer_and_slices(
