@@ -5,10 +5,15 @@ name: DuckDB R2 mirror
 # page and upload it to R2.
 # If it's a commit, build Duckdb from source and upload it to R2.
 on:
-  workflow_call: { }
+  workflow_call:
+    inputs:
+      sanitizers:
+        description: "Enabled sanitizers"
+        type: string
+        default: ""
 
 concurrency:
-  group: duckdb-r2-${{ github.event.pull_request.number || github.ref }}
+  group: duckdb-r2-${{ inputs.sanitizers }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -34,7 +39,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: Resolve version and check R2
         id: resolve
-        run: sh scripts/duckdb-r2-resolve.sh
+        env:
+          SANITIZERS: ${{ inputs.sanitizers }}
+        run: sh .github/scripts/duckdb-r2-resolve.sh
 
   mirror:
     name: "Mirror DuckDB ${{ matrix.archive }} to R2"
@@ -53,10 +60,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: Install build dependencies (Linux)
-        if: needs.check.outputs.release != 'true' && runner.os == 'Linux'
+        if: (needs.check.outputs.release != 'true' || matrix.sanitizer) && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libcurl4-openssl-dev zip unzip
+
+      - name: Install clang
+        if: matrix.sanitizer && runner.os == 'Linux'
+        run: sudo apt-get install -y clang
 
       # MacOS already has ninja and p7zip
 
@@ -66,7 +77,8 @@ jobs:
           REF_DIR: ${{ needs.check.outputs.ref_dir }}
           RELEASE: ${{ needs.check.outputs.release }}
           PLATFORM_OS: ${{ matrix.os }}
-        run: sh scripts/duckdb-r2-prepare.sh
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: sh .github/scripts/duckdb-r2-prepare.sh
 
       - name: Upload to R2
         env:

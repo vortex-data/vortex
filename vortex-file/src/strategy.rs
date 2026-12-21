@@ -132,7 +132,7 @@ pub struct WriteStrategyBuilder {
     variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
-    dict_max_bytes: usize,
+    dict_constraints: DictLayoutConstraints,
     column_buffer_bytes: u64,
     field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
@@ -154,7 +154,7 @@ impl WriteStrategyBuilder {
             )),
             row_block_size: 8192,
             data_block_target_bytes: Some(ONE_MEG),
-            dict_max_bytes: DictLayoutConstraints::default().max_bytes,
+            dict_constraints: DictLayoutConstraints::default(),
             column_buffer_bytes: 2 * ONE_MEG,
             field_writers: HashMap::new(),
             flat_strategy: None,
@@ -253,7 +253,17 @@ impl WriteStrategyBuilder {
     /// contiguous runs, at the cost of a read of a few rows fetching and decoding a larger
     /// dictionary.
     pub fn with_dict_max_bytes(mut self, max_bytes: usize) -> Self {
-        self.dict_max_bytes = max_bytes;
+        self.dict_constraints.max_bytes = max_bytes;
+        self
+    }
+
+    /// Limit the number of distinct values in each shared dictionary (default 65,535).
+    ///
+    /// The writer chooses the code width up front. A limit above 65,536 opts into
+    /// `u32` codes unless the column's value domain fits in a narrower type.
+    /// The [byte budget](Self::with_dict_max_bytes) still applies independently.
+    pub fn with_dict_max_len(mut self, max_len: u32) -> Self {
+        self.dict_constraints.max_len = max_len;
         self
     }
 
@@ -361,10 +371,7 @@ impl WriteStrategyBuilder {
             compress_then_flat.clone(),
             fallback,
             DictLayoutOptions {
-                constraints: DictLayoutConstraints {
-                    max_bytes: self.dict_max_bytes,
-                    ..Default::default()
-                },
+                constraints: self.dict_constraints,
                 probe_len: self.row_block_size,
             },
             probe_compressor,

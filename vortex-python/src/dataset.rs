@@ -17,7 +17,6 @@ use futures::future;
 use futures::ready;
 use futures::stream;
 use futures::stream::BoxStream;
-use glob::MatchOptions;
 use glob::Pattern;
 use moka::sync::Cache;
 use object_store::ObjectStore;
@@ -1052,13 +1051,6 @@ fn has_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?', '['])
 }
 
-fn glob_match_options() -> MatchOptions {
-    MatchOptions {
-        require_literal_separator: true,
-        ..MatchOptions::new()
-    }
-}
-
 /// Resolve `source` to `(FileSystemRef, FileListing)` pairs in sorted path order.
 ///
 /// When `expand` is true, existing literal files are taken literally before globbing, directories
@@ -1139,13 +1131,7 @@ async fn discover_source(
         // S3 403 on prefix-scoped roles or Windows invalid-name on `*`) so globbing runs.
         return Ok(vec![(fs, listing)]);
     } else {
-        let compiled = Pattern::new(&glob_key)
-            .map_err(|e| vortex_err!("invalid glob pattern {source:?}: {e}"))?;
-        let options = glob_match_options();
-        let raw: Vec<FileListing> = fs.glob(&glob_key)?.try_collect().await?;
-        raw.into_iter()
-            .filter(|listing| compiled.matches_with(&listing.path, options))
-            .collect()
+        fs.glob(&glob_key)?.try_collect().await?
     };
 
     listings.sort_by(|a, b| a.path.cmp(&b.path));

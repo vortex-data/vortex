@@ -285,15 +285,18 @@ type SelectInWord = unsafe fn(u64, usize) -> usize;
 /// Position of the `nth` set bit inside a u64 (0-indexed, little-endian bit order).
 #[inline]
 fn select_in_word(word: u64, nth: usize) -> usize {
-    static KERNEL: CpuKernel<SelectInWord> = CpuKernel::new(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") {
-                return select_in_word_bmi2;
+    // SAFETY: `SelectInWord` is a thin `unsafe fn` pointer.
+    static KERNEL: CpuKernel<SelectInWord> = unsafe {
+        CpuKernel::new(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") {
+                    return select_in_word_bmi2;
+                }
             }
-        }
-        select_in_word_scalar
-    });
+            select_in_word_scalar
+        })
+    };
     // SAFETY: the selector only returns kernels that are safe or whose required CPU
     // features were probed before selection.
     unsafe { KERNEL.get()(word, nth) }

@@ -1,7 +1,7 @@
 name: Triage sync
 
-# Keeps the on-call triage channel in Slack up to date with external issues, external PRs, external
-# comments on team items, and non-fuzzer bug issues that the team or a bot filed. The code and its
+# Skips draft PRs. Keeps the on-call triage channel up to date with external issues, external PRs,
+# external comments on team items, and non-fuzzer bugs that the team or a bot filed. The code and its
 # design notes are in .github/scripts/triage.
 #
 # The repository and its Actions logs are public, so the scripts print counts only. Claude runs
@@ -17,10 +17,11 @@ name: Triage sync
 #   with ANTHROPIC_ORGANIZATION_ID and ANTHROPIC_SERVICE_ACCOUNT_ID
 
 on:
-  schedule:
-    # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
-    # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
-    - cron: "2-59/5 7-23 * * 1-5"
+  # Uncomment the schedule to resume triage after the two-week break.
+  # schedule:
+  # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
+  # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
+  #   - cron: "2-59/5 7-23 * * 1-5"
   workflow_dispatch:
     inputs:
       pings:
