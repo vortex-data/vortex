@@ -2207,6 +2207,47 @@ mod test {
     }
 
     #[test]
+    #[cfg(panic = "unwind")]
+    fn sliced_transfer_drops_all_elements_on_unwind() {
+        struct Element {
+            index: usize,
+            panic_at: usize,
+            drops: Arc<[AtomicUsize; 6]>,
+        }
+
+        impl Drop for Element {
+            fn drop(&mut self) {
+                let previous = self.drops[self.index].fetch_add(1, Ordering::Relaxed);
+                if previous == 0 && self.index == self.panic_at {
+                    panic!("discarded element");
+                }
+            }
+        }
+
+        // Discard two elements on each side. Panic in the first element
+        // of either range so that slice cleanup must also drop its sibling.
+        for panic_at in [0, 4] {
+            let drops = Arc::new(std::array::from_fn::<_, 6, _>(|_| AtomicUsize::new(0)));
+            let result = std::panic::catch_unwind(|| {
+                let buffer = Buffer::from_iter((0..6).map(|index| Element {
+                    index,
+                    panic_at,
+                    drops: Arc::clone(&drops),
+                }));
+                let slice = buffer.slice(2..4);
+                drop(buffer);
+                let result = slice.try_into_mut();
+                assert!(result.is_ok());
+            });
+            let panic = result.expect_err("discarded element should panic");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"discarded element"));
+            for count in drops.iter() {
+                assert_eq!(count.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
     fn drop_counter_tracks_from_iter_slice_clone_and_try_into_mut() {
         assert_eq!(size_of::<Buffer<u64>>(), size_of::<Buffer<DropCounter>>());
 
