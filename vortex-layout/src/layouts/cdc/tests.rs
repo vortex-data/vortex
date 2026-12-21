@@ -308,10 +308,37 @@ fn strategy_emits_content_defined_blocks(#[case] batch_size: usize) -> VortexRes
         .chunks(batch_size)
         .map(|batch| Ok(PrimitiveArray::from_iter(batch.iter().copied()).into_array()))
         .collect::<Vec<VortexResult<ArrayRef>>>();
+    assert_blocks(expected, batches, test_options(), expected_cuts)
+}
+
+#[test]
+fn forced_cuts_keep_nulls_and_flush_the_short_tail() -> VortexResult<()> {
+    // A valid i64 costs nine bytes with its marker and a null costs one.
+    let expected =
+        PrimitiveArray::from_option_iter([Some(1i64), None, Some(2), None, Some(3)]).into_array();
+    let batches = vec![
+        expected.slice(0..1),
+        expected.slice(1..3),
+        expected.slice(3..5),
+    ];
+    let options = ContentDefinedChunkingOptions {
+        min_chunk_bytes: 9,
+        max_chunk_bytes: 10,
+        boundary_mask_bits: 63,
+    };
+    assert_blocks(expected, batches, options, vec![2, 4, 5])
+}
+
+fn assert_blocks(
+    expected: ArrayRef,
+    batches: Vec<VortexResult<ArrayRef>>,
+    options: ContentDefinedChunkingOptions,
+    expected_cuts: Vec<usize>,
+) -> VortexResult<()> {
     let (ptr, eof) = SequenceId::root().split();
     let input = ArrayStreamAdapter::new(expected.dtype().clone(), stream::iter(batches));
     let child = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
-    let strategy = CdcRepartitionStrategy::new(child, test_options());
+    let strategy = CdcRepartitionStrategy::new(child, options);
 
     block_on(|handle| async move {
         let session = new_session().with_handle(handle);
@@ -365,7 +392,7 @@ fn sample_rows(kind: &str, ctx: &mut ExecutionCtx) -> VortexResult<Canonical> {
             4,
         )?),
         "varbinview" => {
-            Canonical::VarBinView(VarBinViewArray::from_iter_str(["a", "bb", "ccc", "dddd"]))
+            Canonical::VarBinView(VarBinViewArray::from_iter_str(["a", "b", "ccc", "dddd"]))
         }
         // Offsets need not ascend and views may overlap, so the sample exercises both.
         "list" => Canonical::List(ListViewArray::new(
@@ -428,13 +455,13 @@ fn sample_rows(kind: &str, ctx: &mut ExecutionCtx) -> VortexResult<Canonical> {
         )),
         "variant" => {
             let core_storage = ChunkedArray::try_new(
-                [1i32, 2, 3, 4].map(|value| {
-                    ConstantArray::new(
-                        Scalar::variant(Scalar::primitive(value, Nullability::NonNullable)),
-                        1,
-                    )
-                    .into_array()
-                }),
+                [
+                    Scalar::from(1i32),
+                    Scalar::utf8("x", Nullability::NonNullable),
+                    Scalar::from(3i64),
+                    Scalar::utf8("long", Nullability::NonNullable),
+                ]
+                .map(|value| ConstantArray::new(Scalar::variant(value), 1).into_array()),
                 DType::Variant(Nullability::NonNullable),
             )?;
             Canonical::Variant(VariantArray::try_new(core_storage.into_array(), None)?)
@@ -482,7 +509,14 @@ fn digests_distinguish_rows_of_every_value_type(
     match kind {
         "list" => assert_ne!(digests[0].hash, digests[3].hash),
         "map" | "union" => assert_ne!(digests[0].hash, digests[2].hash),
-        "struct" | "fixed_size_list" => assert_ne!(digests[0].hash, digests[1].hash),
+        "variant" => {
+            // One type tag, plus the primitive width or length-prefixed string.
+            assert_eq!(
+                digests.iter().map(|row| row.width).collect::<Vec<_>>(),
+                [5, 6, 9, 9]
+            );
+        }
+        "varbinview" | "struct" | "fixed_size_list" => assert_ne!(digests[0].hash, digests[1].hash),
         _ => {}
     }
 
@@ -500,7 +534,7 @@ fn digests_distinguish_rows_of_every_value_type(
 }
 
 #[rstest]
-fn sliced_rows_keep_digests(#[values("list", "union")] kind: &str) -> VortexResult<()> {
+fn sliced_rows_keep_digests(#[values("list", "union", "variant")] kind: &str) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let array = sample_rows(kind, &mut ctx)?;
     let expected = row_digests(&array, &mut ctx)?;
