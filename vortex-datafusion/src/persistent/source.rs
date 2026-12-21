@@ -661,8 +661,7 @@ impl FileSource for VortexSource {
         let file_groups = if repartition_file_min_size > 0
             && output_ordering.is_none()
             && !config.preserve_order
-            && let Some(whole_groups) =
-                try_assign_whole_files(input_groups, target_partitions)
+            && let Some(whole_groups) = try_assign_whole_files(input_groups, target_partitions)
         {
             whole_groups
         } else {
@@ -841,7 +840,7 @@ fn try_assign_whole_files(
     }
 
     // LPT greedy bin packing: sort largest first and place each file in the lightest group.
-    files.sort_by(|a, b| b.object_meta.size.cmp(&a.object_meta.size));
+    files.sort_by_key(|file| std::cmp::Reverse(file.object_meta.size));
     let mut bins: Vec<(u64, Vec<PartitionedFile>)> =
         (0..target_partitions).map(|_| (0, Vec::new())).collect();
     for f in files {
