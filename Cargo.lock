@@ -11837,7 +11837,6 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "mimalloc",
- "moka",
  "object_store 0.14.3",
  "parking_lot 0.12.5",
  "pin-project-lite",

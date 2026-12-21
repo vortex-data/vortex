@@ -12,9 +12,7 @@ race:oneshot-*/src/lib.rs
 # which TSan does not fully model. Its process-global collector frees a retired
 # bag/node on one thread while another thread pops from the same GC queue, both
 # inside `Global::collect`; the epoch protocol makes this safe but TSan reports a
-# benign race. Surfaced through moka's cache (the vortex-file MultiFileSession
-# footer cache) when one session's cache is dropped while another session's cache
-# is queried on a parallel thread.
+# benign race.
 race:crossbeam_epoch*collect
 
 # Taken from crossbeam's CI - https://github.com/crossbeam-rs/crossbeam/blob/05f9478b333ead58c0bf8e5a37d9ef9bd3b5bf17/ci/tsan#L1

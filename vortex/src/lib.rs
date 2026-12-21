@@ -461,17 +461,7 @@ impl VortexSessionDefault for VortexSession {
         editions::enable_default_editions(&session);
 
         #[cfg(feature = "files")]
-        let session = {
-            // `MultiFileSession` holds a `moka` cache whose clock reads `std::time::Instant::now()`
-            // when constructed. `Instant` is unsupported on `wasm32` and panics with "time not
-            // implemented on this platform". Multi-file scanning is not available on wasm anyway, so
-            // only register this session variable on non-wasm targets.
-            #[cfg(all(not(target_arch = "wasm32"), feature = "multi"))]
-            let session = session.with::<file::multi::MultiFileSession>();
-            // Default encodings are registered everywhere (if the `files` feature is enabled).
-            file::register_default_encodings(&session);
-            session
-        };
+        file::register_default_encodings(&session);
 
         session
     }

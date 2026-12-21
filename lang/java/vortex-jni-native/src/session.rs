@@ -3,6 +3,9 @@
 
 //! JNI bindings for [`vortex::session::VortexSession`].
 
+use std::any::Any;
+use std::sync::Arc;
+
 use jni::Env;
 use jni::EnvUnowned;
 use jni::objects::JClass;
@@ -15,18 +18,49 @@ use vortex::editions::EditionSessionExt;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
+use vortex::file::multi::FooterCache;
+use vortex::file::multi::InMemoryFooterCache;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::session::SessionExt;
+use vortex::session::SessionVar;
 use vortex::session::VortexSession;
 
 use crate::RUNTIME;
 use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 
+/// Host-owned per-session footer cache (100 MiB) shared across JNI file and scan entry points.
+#[derive(Clone, Debug)]
+struct JniFooterCache(InMemoryFooterCache);
+
+impl Default for JniFooterCache {
+    fn default() -> Self {
+        Self(InMemoryFooterCache::new(100 * 1024 * 1024))
+    }
+}
+
+impl SessionVar for JniFooterCache {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// Returns the host-owned footer cache bound to `session`.
+pub(crate) fn footer_cache(session: &VortexSession) -> Arc<dyn FooterCache> {
+    Arc::new(session.get::<JniFooterCache>().0.clone())
+}
+
 /// Constructs a fresh [`VortexSession`] bound to the JNI-shared tokio runtime and returns
 /// an opaque pointer that Java must pass to [`Java_dev_vortex_jni_NativeSession_free`].
 pub(crate) fn new_session() -> Box<VortexSession> {
-    let session = VortexSession::default().with_handle(RUNTIME.handle());
+    let session = VortexSession::default()
+        .with_handle(RUNTIME.handle())
+        .with::<JniFooterCache>();
     session
         .enable_edition(CORE_2026_08_3)
         .vortex_expect("JNI-supported draft core edition is registered");
