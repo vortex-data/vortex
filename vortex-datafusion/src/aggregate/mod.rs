@@ -20,6 +20,8 @@
     reason = "integer dictionary code dispatch and hash-table indexing truncate/expand across ptypes"
 )]
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Formatter;
@@ -740,10 +742,26 @@ fn accumulate_counts_direct(
                                 let blk = &slice[base..base + 64];
                                 let mut w = word;
                                 for j in (0..64).step_by(4) {
-                                    let b0 = if (w & 1) != 0 { (blk[j] as usize) & 63 } else { 64 };
-                                    let b1 = if (w & 2) != 0 { (blk[j + 1] as usize) & 63 } else { 64 };
-                                    let b2 = if (w & 4) != 0 { (blk[j + 2] as usize) & 63 } else { 64 };
-                                    let b3 = if (w & 8) != 0 { (blk[j + 3] as usize) & 63 } else { 64 };
+                                    let b0 = if (w & 1) != 0 {
+                                        (blk[j] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b1 = if (w & 2) != 0 {
+                                        (blk[j + 1] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b2 = if (w & 4) != 0 {
+                                        (blk[j + 2] as usize) & 63
+                                    } else {
+                                        64
+                                    };
+                                    let b3 = if (w & 8) != 0 {
+                                        (blk[j + 3] as usize) & 63
+                                    } else {
+                                        64
+                                    };
                                     c0[b0] += 1;
                                     c1[b1] += 1;
                                     c2[b2] += 1;
@@ -1748,8 +1766,13 @@ fn count_dict_with_const(
 ) -> DFResult<()> {
     // The final bucket holds null codes. A null dictionary entry joins it below.
     let mut counts = vec![0; dict.values.len() + 1];
-    accumulate_counts_direct(dict.codes.clone(), dict.extra_mask.clone(), &mut counts, ctx)
-        .map_err(|e| exec_datafusion_err!("{e}"))?;
+    accumulate_counts_direct(
+        dict.codes.clone(),
+        dict.extra_mask.clone(),
+        &mut counts,
+        ctx,
+    )
+    .map_err(|e| exec_datafusion_err!("{e}"))?;
     let values = execute_arrow_dt(dict.values.clone(), &DataType::Utf8View, ctx)?;
     for (idx, count) in counts.into_iter().enumerate() {
         if count == 0 {
@@ -3275,7 +3298,7 @@ impl DistinctByteSet {
             let idx = (h as usize) & self.mask;
             // SAFETY: `idx` is in bounds of `self.slots`; prefetch is a non-faulting hint.
             unsafe {
-                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                x86_64::_mm_prefetch::<{ x86_64::_MM_HINT_T0 }>(
                     self.slots.as_ptr().add(idx).cast::<i8>(),
                 );
             }
@@ -3298,7 +3321,7 @@ impl DistinctByteSet {
                     if off < self.arena.len() {
                         // SAFETY: `off < self.arena.len()`; prefetch is a non-faulting hint.
                         unsafe {
-                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                            x86_64::_mm_prefetch::<{ x86_64::_MM_HINT_T0 }>(
                                 self.arena.as_ptr().add(off).cast::<i8>(),
                             );
                         }

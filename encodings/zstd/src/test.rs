@@ -33,6 +33,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::trace::TraceOptions;
 use vortex_array::test_harness::trace::TraceResolution;
 use vortex_array::test_harness::trace::trace_op_with;
@@ -805,6 +806,14 @@ fn test_zstd_deserialize_rejects_dictionary_without_buffers() {
         &SESSION,
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn test_zstd_deserialize_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+    let values = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), None]);
+    let zstd =
+        Zstd::from_primitive(&values, 3, 0, &mut SESSION.create_execution_ctx())?.into_array();
+    assert_decode_rejects_non_nullable(&zstd, &SESSION)
 }
 
 #[test]

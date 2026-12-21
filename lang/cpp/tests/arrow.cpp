@@ -137,7 +137,7 @@ TEST_CASE("Scan partition to ArrowArrayStream", "[arrow]") {
 TEST_CASE("Fixed-size binary round trips through the Arrow C Data Interface", "[arrow]") {
     const uint32_t width = GENERATE(0, 3);
     Session session;
-    session.enable_edition("unstable2026.10.0");
+    session.enable_edition(VX_EDITION_PREVIEW);
     const std::byte packed[] = {
         std::byte {0xff},
         std::byte {0},

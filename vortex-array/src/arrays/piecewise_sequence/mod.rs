@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Index encoding for concatenated sequential ranges.
+//! Concatenated arithmetic sequences for indices and signed integer data.
 //!
-//! A `PiecewiseSequenceArray` represents the expanded index sequence
+//! A `PiecewiseSequenceArray` represents the expanded sequence
 //! `starts[i] + j * multipliers[i]` for `j` in `0..lengths[i]` for each piece `i`. It is
-//! intended for take operations that can gather regular runs without materializing one index per
-//! element.
+//! used for unsigned take indices and for compressed i64 values. Signed pieces use wrapping
+//! arithmetic, while index arithmetic is checked.
 
 use itertools::Itertools;
 use num_traits::AsPrimitive;
@@ -34,6 +34,7 @@ use crate::validity::Validity;
 
 pub mod array;
 pub(crate) mod block;
+mod plugin;
 mod probe;
 mod vtable;
 
@@ -68,7 +69,7 @@ pub(crate) fn maybe_contiguous_slices(
     array: ArrayView<'_, PiecewiseSequence>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<(PrimitiveArray, Columnar)>> {
-    if !is_constant_one(array.multipliers()) {
+    if !array.starts().dtype().is_unsigned_int() || !is_constant_one(array.multipliers()) {
         return Ok(None);
     }
 

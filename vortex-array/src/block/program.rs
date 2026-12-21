@@ -107,7 +107,6 @@ impl BlockProgram {
         );
         let BlockType::Primitive(ptype) = self.block_type();
         trace_op!(record_block_drive(self.ops.len(), self.len));
-        let mut changed = OutputValidity::new();
         let in_place = (0..self.ops.len()).all(|i| self.in_place(i));
         if in_place && let Some(mut values) = self.source.take_buffer() {
             vortex_ensure_eq!(
@@ -115,6 +114,7 @@ impl BlockProgram {
                 self.len * self.types[0].byte_width(),
                 "an owned source buffer holds the program's rows"
             );
+            let mut changed = OutputValidity::new();
             self.run_blocks(Target::Leaf(&mut values), &validity, &mut changed)?;
             return Ok(PrimitiveArray::from_byte_buffer(
                 values.freeze(),
@@ -123,7 +123,7 @@ impl BlockProgram {
             ));
         }
         match_each_native_ptype!(ptype, |T| {
-            self.run_into_buffer::<T>(&validity, nullability, ctx)
+            self.run_into_buffer::<T>(&validity, nullability, in_place, ctx)
         })
     }
 
@@ -131,75 +131,14 @@ impl BlockProgram {
         mut self,
         validity: &Mask,
         nullability: Nullability,
+        in_place: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<PrimitiveArray> {
         let len = self.len;
         let mut output = BufferMut::<T>::with_capacity_in(len, ctx.allocator().clone());
         let mut changed = OutputValidity::new();
         let dst = cast::uninit_bytes_mut(&mut output.spare_capacity_mut()[..len]);
-        let offset = self.source.block_offset() % BLOCK_LEN;
-        // The source writes its own type into the output's bytes, and a lone op overwrites them
-        // with the output type, which has the same width.
-        let source_type = self.types[0];
-        let direct = match self.ops.len() {
-            0 => true,
-            1 => self.in_place(0),
-            _ => false,
-        };
-        if direct
-            && source_type.byte_width() == size_of::<T>()
-            && let Some(source) = self.source.output_source()
-        {
-            let mut start = 0;
-            while start < len {
-                let rows = block_rows(start, len, offset);
-                let n = rows.len();
-                let bytes = &mut dst[start * size_of::<T>()..rows.end * size_of::<T>()];
-                let address = bytes.as_ptr().cast::<u8>();
-                let out = BlockOut {
-                    bytes,
-                    len: n,
-                    ty: source_type,
-                    filled: 0,
-                };
-                let mut window = None;
-                let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
-                let written = source.fill_output(rows.clone(), out, &mut block_validity)?;
-                vortex_ensure!(
-                    written.bytes.as_ptr() == address
-                        && written.bytes.len() == n * size_of::<T>()
-                        && written.ty == source_type,
-                    "source must initialize the supplied output block"
-                );
-                if let [op] = self.ops.as_mut_slice() {
-                    if start == 0 {
-                        trace_op!(record_block_op(
-                            0,
-                            "in_place",
-                            "output",
-                            "output",
-                            source_type,
-                            T::BLOCK_TYPE
-                        ));
-                    }
-                    let span = BlockInOut {
-                        bytes: written.bytes,
-                        len: n,
-                        in_type: source_type,
-                        out_type: T::BLOCK_TYPE,
-                    };
-                    let patched = op.process(Block {
-                        values: Values::InPlace(span),
-                        validity: block_validity,
-                        start,
-                    })?;
-                    vortex_ensure_eq!(patched.len, n);
-                    vortex_ensure_eq!(patched.ty, T::BLOCK_TYPE);
-                }
-                changed.push(validity, start, n, &window);
-                start = rows.end;
-            }
-        } else {
+        if !in_place || !self.try_run_direct(dst, validity, &mut changed)? {
             self.run_blocks(Target::Output(dst), validity, &mut changed)?;
         }
         // SAFETY: both schedules initialize every row in the supplied output on success.
@@ -208,6 +147,90 @@ impl BlockProgram {
             output.freeze(),
             output_validity(changed.finish(validity), nullability)?,
         ))
+    }
+
+    /// When every op preserves width, the source can decode into the final buffer.
+    /// Return false before writing anything if the source needs scratch space.
+    fn try_run_direct(
+        &mut self,
+        dst: &mut [MaybeUninit<u8>],
+        validity: &Mask,
+        changed: &mut OutputValidity,
+    ) -> VortexResult<bool> {
+        let chunk_len = self.source.output_block_len();
+        let offset = self.source.block_offset();
+        let Some(source) = self.source.output_source() else {
+            return Ok(false);
+        };
+        vortex_ensure!(
+            chunk_len >= BLOCK_LEN && chunk_len.is_multiple_of(BLOCK_LEN),
+            "BlockSource::output_block_len ({chunk_len}) must be a positive multiple of {BLOCK_LEN}"
+        );
+
+        let source_type = self.types[0];
+        let width = source_type.byte_width();
+        vortex_ensure_eq!(dst.len(), self.len * width);
+        let mut start = 0;
+        let mut first_offset = offset % chunk_len;
+        while start < self.len {
+            let n = (chunk_len - first_offset).min(self.len - start);
+            first_offset = 0;
+            let end = start + n;
+            let bytes = &mut dst[start * width..end * width];
+            let address = bytes.as_ptr().cast::<u8>();
+            let out = BlockOut {
+                bytes,
+                len: n,
+                ty: source_type,
+                filled: 0,
+            };
+            let mut window = None;
+            let mut block_validity = BlockValidity::new(validity, start, n, &mut window);
+            let written = source.fill_output(start..end, out, &mut block_validity)?;
+            vortex_ensure!(
+                written.bytes.as_ptr() == address
+                    && written.bytes.len() == n * width
+                    && written.ty == source_type,
+                "source must initialize the supplied output block"
+            );
+
+            if self.ops.is_empty() {
+                changed.push(validity, start, n, &window);
+                start = end;
+                continue;
+            }
+
+            // Only a single-block fill can edit the initial window. Each subsequent
+            // block starts with the source mask for its own rows.
+            for bytes in written.bytes.chunks_mut(BLOCK_LEN * width) {
+                let len = (end - start).min(BLOCK_LEN);
+                for (i, op) in self.ops.iter_mut().enumerate() {
+                    let (in_type, out_type) = (self.types[i], self.types[i + 1]);
+                    if start == 0 {
+                        trace_op!(record_block_op(
+                            i, "in_place", "output", "output", in_type, out_type
+                        ));
+                    }
+                    let span = BlockInOut {
+                        bytes,
+                        len,
+                        in_type,
+                        out_type,
+                    };
+                    let patched = op.process(Block {
+                        values: Values::InPlace(span),
+                        validity: BlockValidity::new(validity, start, len, &mut window),
+                        start,
+                    })?;
+                    vortex_ensure_eq!(patched.len, len);
+                    vortex_ensure_eq!(patched.ty, out_type);
+                }
+                changed.push(validity, start, len, &window);
+                window = None;
+                start += len;
+            }
+        }
+        Ok(true)
     }
 
     /// Whether `ops[i]` may overwrite its input: it supports it and keeps the width.

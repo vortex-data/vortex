@@ -16,10 +16,12 @@ use super::slices::take_slices_constant_length;
 use super::take_values;
 use crate::ArrayRef;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
+use crate::arrays::DictArray;
 use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
@@ -37,13 +39,14 @@ fn allocator() -> BufferAllocatorRef {
 #[test]
 fn take_four_byte_records() {
     let values = [[1u8, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
-    let taken = take_values(&values, &[2u32, 0], &allocator());
+    let taken = take_values(&values, &[2u32, 0], &allocator()).expect("indices are in bounds");
     assert_eq!(taken.as_slice(), &[[9, 10, 11, 12], [1, 2, 3, 4]]);
 }
 
 #[test]
 fn take_eight_byte_values() {
-    let taken = take_values(&[10i64, 20, 30], &[1u16, 2, 0], &allocator());
+    let taken =
+        take_values(&[10i64, 20, 30], &[1u16, 2, 0], &allocator()).expect("indices are in bounds");
     assert_eq!(taken.as_slice(), &[20, 30, 10]);
 }
 
@@ -59,20 +62,17 @@ fn take_small_byte_table(#[case] len: usize) {
         .iter()
         .map(|index| values[usize::from(*index)])
         .collect::<Vec<_>>();
-    assert_eq!(
-        take_values(&values, &indices, &allocator()).as_slice(),
-        expected.as_slice()
-    );
+    let taken = take_values(&values, &indices, &allocator()).expect("indices are in bounds");
+    assert_eq!(taken.as_slice(), expected.as_slice());
 }
 
 #[rstest]
 #[case::vector(64)]
 #[case::tail(128)]
-#[should_panic]
 fn take_small_byte_table_rejects_out_of_bounds_index(#[case] offset: usize) {
     let mut indices = vec![0u8; 129];
     indices[offset] = 4;
-    drop(take_values(&[10u8, 20, 30, 40], &indices, &allocator()));
+    assert!(take_values(&[10u8, 20, 30, 40], &indices, &allocator()).is_none());
 }
 
 #[rstest]
@@ -103,10 +103,16 @@ fn take_runtime_width_records(#[case] byte_width: usize) -> VortexResult<()> {
 }
 
 #[test]
-#[should_panic(expected = "take index 3 out of bounds for length 3")]
 fn fallback_take_rejects_out_of_bounds_index() {
     let values = Buffer::from_iter((0u8..).take(9)).into_byte_buffer();
-    drop(take_byte_records(&values, 3, 3, &[3u32], &allocator()));
+    let error = take_byte_records(&values, 3, 3, &[3u32], &allocator())
+        .expect_err("index 3 is out of bounds for length 3");
+    assert!(
+        error
+            .to_string()
+            .contains("take index 3 out of bounds for length 3"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -135,6 +141,25 @@ fn take_constant_length_slices() -> VortexResult<()> {
     let values = buffer![10u8, 11, 12, 13, 14].into_byte_buffer();
     let taken = take_slices_constant_length(&values, 1, 5, &[0u32, 3], 2, 4, &allocator())?;
     assert_eq!(taken.as_slice(), &[10, 11, 13, 14]);
+    Ok(())
+}
+
+#[test]
+fn dictionary_code_out_of_bounds_is_an_error() -> VortexResult<()> {
+    let codes = buffer![1i32, 2];
+    let values = buffer![10i16, 20];
+    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+
+    let error = dict
+        .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
+        .map(|_| ())
+        .expect_err("code 2 is out of bounds for 2 values");
+    assert!(
+        error
+            .to_string()
+            .contains("take index 2 out of bounds for length 2"),
+        "{error}"
+    );
     Ok(())
 }
 
