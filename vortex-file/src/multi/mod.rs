@@ -88,6 +88,9 @@ impl MultiFileDataSource {
 
     /// Add a path glob for file discovery.
     ///
+    /// `data/*.vortex` matches files directly under `data/`. Use `data/**/*.vortex` to include
+    /// files in subdirectories.
+    ///
     /// The glob path should be relative to the filesystem's base URL. Pass `None` for the
     /// filesystem to use the local filesystem (auto-created in [`Self::build`]).
     ///
