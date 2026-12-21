@@ -1,20 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Bind abstract `vortex.stat` expressions to a concrete stats representation.
-//!
-//! Stats rewrite rules describe pruning in terms of `vortex.stat(input, aggregate_fn)` placeholders
-//! so the rewrite is independent of where statistics are stored. These stat placeholders are
-//! abstract because they name the statistic needed for a proof, but not how that statistic is
-//! represented by a specific layout or reader.
-//!
-//! Binding is the later pass that replaces each abstract placeholder with the representation used
-//! by a caller: zone-map field references, file-level stat literals, or typed nulls for missing
-//! stats. This lets all callers share the same falsification rules while keeping layout-specific
-//! stat storage behind [`StatBinder`].
-//!
-//! Binding also resolves [`RowCount`] placeholders and collapses duplicate boolean operands
-//! (`a or a`, `a and a`) produced when independent rewrite rules lower to the same expression.
+//! Bind pruning proofs to the statistics available in a file or zone map.
+//! Resolve aggregate requests before descending into their inputs, then
+//! resolve scope placeholders in the resulting expressions on the way up.
 
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
@@ -56,6 +45,21 @@ pub trait StatBinder {
     /// Returns `Ok(None)` if unknown. The returned expression must not contain [`RowCount`].
     fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>>;
 
+    /// Resolve a scope-dependent placeholder after binding its children.
+    ///
+    /// This also visits expressions introduced by [`Self::bind_aggregate`].
+    /// Return `None` to keep the expression. Replacements must be fully bound.
+    fn bind_placeholder(&self, expr: &BoundExpression) -> VortexResult<Option<BoundExpression>> {
+        if expr.is::<RowCount>() {
+            match self.bind_row_count()? {
+                Some(bound) => Ok(Some(bound)),
+                None => self.missing_stat(expr.dtype().clone()).map(Some),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Expression to use when a stat is unavailable.
     ///
     /// The default is a nullable null literal, which preserves three-valued
@@ -65,11 +69,7 @@ pub trait StatBinder {
     }
 }
 
-/// Bind all `vortex.stat` and `vortex.row_count` expressions in `predicate`.
-///
-/// The predicate is usually the output of a stats rewrite rule. Rewrite rules
-/// are responsible for expressing stat semantics; binding maps aggregate-backed
-/// stat requests to the concrete stats representation supported by the binder.
+/// Bind aggregate requests and scope placeholders in a pruning proof.
 pub fn bind_stats<B: StatBinder + ?Sized>(
     predicate: BoundExpression,
     binder: &B,
@@ -147,15 +147,8 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
     }
 
     fn visit_up(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
-        // A statistic can expand to a row count or to an expression containing
-        // one. The upward visit sees both the replacement root and its children.
-        if expr.is::<RowCount>() {
-            return match self.binder.bind_row_count()? {
-                Some(bound) => Ok(Transformed::yes(bound)),
-                None => Ok(Transformed::yes(
-                    self.binder.missing_stat(expr.dtype().clone())?,
-                )),
-            };
+        if let Some(bound) = self.binder.bind_placeholder(&expr)? {
+            return Ok(Transformed::yes(bound));
         }
 
         // `a or a` and `a and a` are idempotent under Kleene three-valued logic.
@@ -282,6 +275,43 @@ mod tests {
         fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
             lit(10u64).bind(&self.stats_scope).map(Some)
         }
+    }
+
+    #[test]
+    fn binder_can_resolve_a_custom_placeholder_in_a_replacement() -> VortexResult<()> {
+        struct ConstantSlot(TestBinder);
+        impl StatBinder for ConstantSlot {
+            fn bind_aggregate(
+                &self,
+                input: &BoundExpression,
+                aggregate: &AggregateFnRef,
+                dtype: &DType,
+            ) -> VortexResult<Option<BoundExpression>> {
+                self.0.bind_aggregate(input, aggregate, dtype)
+            }
+
+            fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
+                self.0.bind_row_count()
+            }
+
+            fn bind_placeholder(
+                &self,
+                expr: &BoundExpression,
+            ) -> VortexResult<Option<BoundExpression>> {
+                if *expr == col("f_nan_count").bind(&self.0.stats_scope)? {
+                    return lit(3u64).bind(&self.0.stats_scope).map(Some);
+                }
+                self.0.bind_placeholder(expr)
+            }
+        }
+
+        let binder = ConstantSlot(TestBinder::new(true));
+        let proof = all_nan(col("f")).bind(&binder.0.input_scope)?;
+        assert_eq!(
+            bind_stats(proof, &binder)?,
+            eq(lit(3u64), lit(10u64)).bind(&binder.0.stats_scope)?
+        );
+        Ok(())
     }
 
     #[test]
