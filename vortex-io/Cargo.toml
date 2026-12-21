@@ -18,11 +18,11 @@ all-features = true
 [dependencies]
 async-channel = { workspace = true }
 async-executor = { workspace = true }
-async-fs = { workspace = true }
+async-fs = { workspace = true, optional = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
-crossbeam-channel = { workspace = true }
+crossbeam-channel = { workspace = true, optional = true }
 futures = { workspace = true, features = ["std", "executor"] }
 glob = { workspace = true }
 object_store = { workspace = true, optional = true, features = ["fs"] }
@@ -41,12 +41,19 @@ vortex-metrics = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(any(all(target_os = "linux", target_pointer_width = "64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+libc = { workspace = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-custom-labels = { workspace = true }
+custom-labels = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Smol is our default impl, so we don't want it to be optional, but it cannot be part of wasm
-smol = { workspace = true }
+# Smol is enabled by default on native targets; disable default features and enable `tokio`
+# (or supply a custom `Executor`) to omit it.
+smol = { workspace = true, optional = true }
 
 # target_os = "unknown" matches wasm32-unknown-unknown (browser), excluding WASI targets
 # where wasm-bindgen's JS interop is not available.
@@ -61,7 +68,10 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
 [features]
+default = ["smol"]
+custom-labels = ["dep:custom-labels"]
 object_store = ["dep:object_store", "vortex-error/object_store"]
+smol = ["dep:smol", "dep:async-fs", "dep:crossbeam-channel"]
 tokio = ["tokio/fs", "tokio/rt-multi-thread"]
 wasm-bindgen = ["dep:wasm-bindgen-futures"]
 

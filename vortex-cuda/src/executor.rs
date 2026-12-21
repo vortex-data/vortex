@@ -277,9 +277,8 @@ impl CudaExecutionCtx {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. Later work on this stream and tracked reads
-    /// on other streams are ordered after the upload, even if it is still in flight. The driver
-    /// may wait for the copy as a fallback.
+    /// Nonempty uploads wait for earlier work on this stream and the copy itself, so callers
+    /// can reuse or free `data` on return. Tracked reads on other streams follow the upload.
     pub fn copy_to_device<T>(&self, data: &[T]) -> VortexResult<BufferHandle>
     where
         T: DeviceRepr + ValidAsZeroBits + Debug + Send + Sync + 'static,
@@ -357,9 +356,8 @@ impl CudaExecutionCtx {
 ///
 /// ## Borrowed vs. pooled host memory
 ///
-/// Borrowed host slices can be reused as soon as [`CudaExecutionCtx::copy_to_device`] returns,
-/// even if the stream is still busy. The driver waits for the transfer if needed to ensure CUDA
-/// no longer reads the source.
+/// [`CudaExecutionCtx::copy_to_device`] waits for the transfer before returning so callers can
+/// immediately reuse borrowed host slices.
 ///
 /// Copies from pooled pinned buffers can overlap with CPU work. The pool keeps the page-locked
 /// allocation alive until the DMA transfer completes.
