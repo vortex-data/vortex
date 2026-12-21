@@ -264,7 +264,9 @@ fn try_short_circuit_boolean(
         Some(v) => Validity::from(v.freeze()),
         None => Validity::NonNullable,
     };
-    Ok(Some(BoolArray::new(out_bits.freeze(), validity).into_array()))
+    Ok(Some(
+        BoolArray::new(out_bits.freeze(), validity).into_array(),
+    ))
 }
 
 /// Handles boolean operations where at least one operand is a constant array.
