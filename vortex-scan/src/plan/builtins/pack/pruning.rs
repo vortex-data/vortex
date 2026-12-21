@@ -246,7 +246,10 @@ mod tests {
         compare_max(CompareOperator::Lte, root())
     )]
     #[case::widening_strengthens_proof(compare_max(CompareOperator::Gt, masked_input()), unknown())]
-    #[case::negated_clause_dropped(not(compare_max(CompareOperator::Lte, masked_input())), unknown())]
+    #[case::negated_clause_dropped(
+        not(compare_max(CompareOperator::Lte, masked_input())),
+        unknown()
+    )]
     #[case::zero_nan_count(
         eq(stats::nan_count(masked_input()), lit(0u64)),
         stats::all_non_nan(root())

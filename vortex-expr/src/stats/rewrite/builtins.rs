@@ -419,12 +419,14 @@ fn compare_satisfy(
         CompareOperator::Eq => min(lhs, session)
             .zip(max(rhs, session))
             .zip(max(lhs, session).zip(min(rhs, session)))
-            .map(|((min_lhs, max_rhs), (max_lhs, min_rhs))| -> VortexResult<_> {
-                Ok(and(
-                    cmp(CompareOperator::Eq, min_lhs, max_rhs)?,
-                    cmp(CompareOperator::Eq, max_lhs, min_rhs)?,
-                ))
-            })
+            .map(
+                |((min_lhs, max_rhs), (max_lhs, min_rhs))| -> VortexResult<_> {
+                    Ok(and(
+                        cmp(CompareOperator::Eq, min_lhs, max_rhs)?,
+                        cmp(CompareOperator::Eq, max_lhs, min_rhs)?,
+                    ))
+                },
+            )
             .transpose()?,
         CompareOperator::NotEq => {
             let left = min(lhs, session)
@@ -909,7 +911,12 @@ mod tests {
     #[test]
     fn test_rewrites_boolean_and_literal_shapes() -> VortexResult<()> {
         let nested_eq = || {
-            compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("n"), col("n"))
+            compare_with_mode(
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+                col("n"),
+                col("n"),
+            )
         };
         assert_eq!(
             falsify(&and(gt(col("a"), lit(10)), lt(col("a"), lit(50))))?,
@@ -935,10 +942,7 @@ mod tests {
                 ),
             )))?
         );
-        assert_eq!(
-            falsify(&or(gt(col("a"), lit(10)), nested_eq()))?,
-            None
-        );
+        assert_eq!(falsify(&or(gt(col("a"), lit(10)), nested_eq()))?, None);
 
         let sat_gt10 = cmp_satisfier(
             stat(col("a"), Stat::NullCount),
@@ -968,10 +972,7 @@ mod tests {
             bind_opt(Some(and(sat_gt10.clone(), sat_eq20.clone())))?
         );
         // A conjunction is proven only when both sides are; a disjunction keeps the provable side.
-        assert_eq!(
-            satisfy(&and(gt(col("a"), lit(10)), nested_eq()))?,
-            None
-        );
+        assert_eq!(satisfy(&and(gt(col("a"), lit(10)), nested_eq()))?, None);
         assert_eq!(
             satisfy(&or(gt(col("a"), lit(10)), eq(col("a"), lit(20))))?,
             bind_opt(Some(or(sat_gt10.clone(), sat_eq20)))?
@@ -1193,7 +1194,10 @@ mod tests {
             None
         );
         let nested_2 = nested_f64(2.0, NonNullable);
-        assert_eq!(falsify(&total_gt(col("e_nested"), lit(nested_2.clone())))?, None);
+        assert_eq!(
+            falsify(&total_gt(col("e_nested"), lit(nested_2.clone())))?,
+            None
+        );
         assert_eq!(satisfy(&total_gt(col("e_nested"), lit(nested_2)))?, None);
 
         // NaN literals decline Min/Max cleanly.
@@ -1209,7 +1213,10 @@ mod tests {
         let int_ext_lit = Scalar::try_extension_ref(i32_ext(NonNullable), Scalar::from(10i32))?;
         assert_eq!(
             falsify(&total_gt(col("e_d"), lit(int_ext_lit.clone())))?,
-            bind_opt(Some(total_lte(stat(col("e_d"), Stat::Max), lit(int_ext_lit))))?
+            bind_opt(Some(total_lte(
+                stat(col("e_d"), Stat::Max),
+                lit(int_ext_lit)
+            )))?
         );
         // Casting an integer to float has a float target dtype, but its source cannot contain NaN.
         let int_expr = total_gt(cast(col("a"), f64_dtype.clone()), lit(5.0f64));

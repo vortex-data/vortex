@@ -41,6 +41,7 @@ mod tests {
     use vortex_expr::Expression;
     use vortex_expr::col;
     use vortex_expr::compare;
+    use vortex_expr::compare_with_mode;
     use vortex_expr::eq;
     use vortex_expr::lt;
     use vortex_expr::root;
@@ -115,7 +116,13 @@ mod tests {
 
     #[test]
     fn test_vector_equality_binds_without_ordered_pruning() -> VortexResult<()> {
-        let result = eq(root(), root()).bind(&vector_dtype()?)?;
+        let result = compare_with_mode(
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+            root(),
+            root(),
+        )
+        .bind(&vector_dtype()?)?;
         assert_eq!(result.dtype(), &DType::Bool(NonNullable));
         assert!(result.falsify(&SESSION)?.is_none());
 
