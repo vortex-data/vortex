@@ -3,6 +3,8 @@
 
 //! Complete object dictionaries before passing them to Arrow's read-only unshredder.
 
+use std::collections::BTreeSet;
+
 use parquet_variant::VARIANT_SPEC_VERSION;
 use parquet_variant::VariantMetadata;
 use vortex_array::ArrayRef;
@@ -25,6 +27,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
@@ -149,6 +152,39 @@ fn append_names(dict: &VariantMetadata<'_>, missing: &[&str]) -> VortexResult<Ve
     Ok(bytes)
 }
 
+#[derive(Clone)]
+enum Contribution {
+    Field(FieldName),
+    Dictionary(ByteBuffer),
+}
+
+// List elements may all share the same large dictionary. Carry only zero-copy
+// views up through list offsets, then expand each dictionary once per owner.
+fn owner_names(contributions: Vec<Contribution>) -> VortexResult<Vec<FieldName>> {
+    let mut seen = BTreeSet::<ByteBuffer>::new();
+    let mut names = Vec::new();
+    for contribution in contributions {
+        match contribution {
+            Contribution::Field(name) => names.push(name),
+            Contribution::Dictionary(bytes) => {
+                if seen.len() == 1
+                    && seen
+                        .first()
+                        .is_some_and(|key| std::ptr::eq(key.as_slice(), bytes.as_slice()))
+                {
+                    continue;
+                }
+                if seen.insert(bytes.clone()) {
+                    for name in VariantMetadata::try_new(&bytes)?.iter_try() {
+                        names.push(FieldName::from(name?));
+                    }
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// A nested Variant's wrapper stores bytes but no dictionary. Reserve names in
 /// the owning row before any sibling folds its own chunks into residual bytes.
 pub(crate) fn nested_metadata(
@@ -176,6 +212,10 @@ pub(crate) fn nested_metadata(
     if rows.iter().all(Vec::is_empty) {
         return Ok(owner);
     }
+    let rows = rows
+        .into_iter()
+        .map(owner_names)
+        .collect::<VortexResult<Vec<_>>>()?;
     mask(extend_metadata(
         core.metadata(),
         &valid,
@@ -199,7 +239,12 @@ pub(crate) fn visit_different_dictionaries(
     storage: ArrayView<'_, ParquetVariant>,
     owner: &ArrayRef,
     ctx: &mut ExecutionCtx,
-    mut visit: impl FnMut(usize, &VariantMetadata<'_>, &VariantMetadata<'_>) -> VortexResult<()>,
+    mut visit: impl FnMut(
+        usize,
+        &VarBinViewArray,
+        &VariantMetadata<'_>,
+        &VariantMetadata<'_>,
+    ) -> VortexResult<()>,
 ) -> VortexResult<()> {
     if ArrayRef::ptr_eq(storage.metadata(), owner) {
         return Ok(());
@@ -216,19 +261,38 @@ pub(crate) fn visit_different_dictionaries(
     }
     let child = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
     let parent = owner.clone().execute::<VarBinViewArray>(ctx)?;
-    let child = child.resolved_views();
+    let views = child.resolved_views();
     let parent = parent.resolved_views();
+    // Repeated list elements commonly have the same pair of dictionaries.
+    // Keep this cache bounded even for a column of unique dictionaries.
+    let mut previous = None;
+    let same = |a: &[u8], b: &[u8]| std::ptr::eq(a, b) || a == b;
     for (row, present) in valid.iter().enumerate() {
-        if !present || child.bytes(row) == parent.bytes(row) {
+        if !present {
             continue;
         }
-        let source = VariantMetadata::try_new(child.bytes(row))?;
-        let target = VariantMetadata::try_new(parent.bytes(row))?;
-        for (id, name) in source.iter_try().enumerate() {
-            if id >= target.len() || target.get(id)? != name? {
-                visit(row, &source, &target)?;
-                break;
+        let pair = (views.bytes(row), parent.bytes(row));
+        if same(pair.0, pair.1) {
+            continue;
+        }
+        let source = VariantMetadata::try_new(pair.0)?;
+        let target = VariantMetadata::try_new(pair.1)?;
+        let different = match previous {
+            Some(((a, b), different)) if same(a, pair.0) && same(b, pair.1) => different,
+            _ => {
+                let mut different = false;
+                for (id, name) in source.iter_try().enumerate() {
+                    if id >= target.len() || target.get(id)? != name? {
+                        different = true;
+                        break;
+                    }
+                }
+                previous = Some((pair, different));
+                different
             }
+        };
+        if different {
+            visit(row, &child, &source, &target)?;
         }
     }
     Ok(())
@@ -239,7 +303,7 @@ pub(crate) fn visit_different_dictionaries(
 fn collect_nested(
     array: &ArrayRef,
     owner: &ArrayRef,
-    rows: &mut [Vec<FieldName>],
+    rows: &mut [Vec<Contribution>],
     may_fold: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
@@ -288,11 +352,9 @@ fn collect_nested(
                 // A packed child can come from a different Parquet file. Reserve
                 // its names before any sibling starts encoding against the owner.
                 let mut independent = false;
-                visit_different_dictionaries(storage, owner, ctx, |row, child, _| {
+                visit_different_dictionaries(storage, owner, ctx, |row, child, _, _| {
                     independent = true;
-                    for name in child.iter_try() {
-                        rows[row].push(FieldName::from(name?));
-                    }
+                    rows[row].push(Contribution::Dictionary(child.bytes_at(row)));
                     Ok(())
                 })?;
                 if (may_fold || independent)
@@ -346,10 +408,10 @@ fn collect_nested(
     Ok(())
 }
 
-fn record_present(rows: &mut [Vec<FieldName>], name: &FieldName, present: &Mask) {
+fn record_present(rows: &mut [Vec<Contribution>], name: &FieldName, present: &Mask) {
     for (row, valid) in rows.iter_mut().zip(present.iter()) {
         if valid {
-            row.push(name.clone());
+            row.push(Contribution::Field(name.clone()));
         }
     }
 }
@@ -425,9 +487,29 @@ fn collect_list_fields(
 #[cfg(test)]
 mod tests {
     use parquet_variant::VariantMetadata;
+    use vortex_array::dtype::FieldName;
+    use vortex_buffer::ByteBuffer;
     use vortex_error::VortexResult;
 
+    use super::Contribution;
     use super::append_names;
+    use super::owner_names;
+
+    #[test]
+    fn expand_shared_dictionary_once_per_owner() -> VortexResult<()> {
+        let dict = ByteBuffer::copy_from([1, 2, 0, 1, 2, b'x', b'y']);
+        let other = ByteBuffer::copy_from([1, 1, 0, 1, b'z']);
+        let mut elements = vec![Contribution::Dictionary(dict.clone()); 1024];
+        elements.push(Contribution::Dictionary(other));
+        elements.push(Contribution::Dictionary(ByteBuffer::copy_from(&dict)));
+        let names = owner_names(elements)?;
+        assert_eq!(
+            names.iter().map(FieldName::as_ref).collect::<Vec<&str>>(),
+            ["x", "y", "z"]
+        );
+        assert_eq!(owner_names(vec![Contribution::Dictionary(dict)])?.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn extending_duplicate_names_widens_offsets() -> VortexResult<()> {
