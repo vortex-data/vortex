@@ -165,9 +165,18 @@ pub(super) fn probe_dictionary(
     let non_null_distinct = entries.saturating_sub(usize::from(has_nulls));
     if non_null_distinct <= 1 {
         // Retain one valid value plus the validity bitmap for sparse samples.
-        let est = uncompressed_bytes
-            .div_ceil(valid_count as u64)
-            .saturating_add(validity_bytes);
+        let payload = match &canonical {
+            Canonical::Primitive(array) => array.ptype().byte_width() as u64,
+            Canonical::Decimal(array) => array.values_type().byte_width() as u64,
+            Canonical::VarBinView(array) => {
+                let first = mask
+                    .first()
+                    .vortex_expect("the sample contains a valid row");
+                u64::from(array.views()[first].len())
+            }
+            _ => uncompressed_bytes,
+        };
+        let est = payload.saturating_add(validity_bytes);
         return Ok(DictProbe::reject(uncompressed_bytes, est));
     }
 
@@ -254,11 +263,6 @@ where
     let mut min_val: Option<i128> = None;
     let mut max_val: Option<i128> = None;
 
-    // Track whether all non-null sampled positions follow `base + idx * step`.
-    let mut seq_first: Option<(usize, i128)> = None;
-    let mut seq_step: Option<i128> = None;
-    let mut is_sequence = mask.all_true();
-
     for start in head_slice_starts(values.len()) {
         for (offset, &val) in values[start..start + HEAD_SLICE_LEN].iter().enumerate() {
             let idx = start + offset;
@@ -273,31 +277,6 @@ where
             let wide = to_i128(val).vortex_expect("integer fits in i128");
             min_val = Some(min_val.map_or(wide, |m| m.min(wide)));
             max_val = Some(max_val.map_or(wide, |m| m.max(wide)));
-
-            if is_sequence {
-                match (seq_first, seq_step) {
-                    (None, _) => seq_first = Some((idx, wide)),
-                    (Some((first_idx, first_val)), None) => {
-                        let di = (idx - first_idx) as i128;
-                        let dv = wide - first_val;
-                        if dv % di == 0 {
-                            seq_step = Some(dv / di);
-                        } else {
-                            is_sequence = false;
-                        }
-                    }
-                    (Some((first_idx, first_val)), Some(step)) => {
-                        let expected = first_val.checked_add(
-                            ((idx - first_idx) as i128)
-                                .checked_mul(step)
-                                .unwrap_or(i128::MAX),
-                        );
-                        if expected != Some(wide) {
-                            is_sequence = false;
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -305,8 +284,17 @@ where
         return None;
     }
 
-    if is_sequence {
-        return Some(0);
+    // Sampled slices establish distinctness only within the sample. Confirm
+    // every gap before assigning the zero-payload sequence estimate.
+    if mask.all_true() {
+        let wide = |value| to_i128(value).vortex_expect("integer fits in i128");
+        let step = wide(values[1]) - wide(values[0]);
+        if values
+            .windows(2)
+            .all(|pair| wide(pair[1]) - wide(pair[0]) == step)
+        {
+            return Some(0);
+        }
     }
 
     let (Some(min_v), Some(max_v)) = (min_val, max_val) else {
@@ -684,7 +672,11 @@ mod tests {
             (0..4096).map(|i| (i < 4).then_some(value.as_str())),
         )
         .into_array();
-        assert!(probe(sample)?.estimated_bytes >= 8192 + 512);
+        assert_eq!(probe(sample)?.estimated_bytes, 8192 + 512);
+        let constant =
+            PrimitiveArray::from_option_iter((0..4096).map(|i| (i >= 4092).then_some(7i32)))
+                .into_array();
+        assert_eq!(probe(constant)?.estimated_bytes, 4 + 512);
 
         let sample = PrimitiveArray::from_option_iter((0..4096).map(|i| (i < 4).then_some(i % 2)))
             .into_array();
@@ -801,6 +793,16 @@ mod tests {
         )
         .into_array();
         assert!(probe(high_card)?.accepted.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_estimate_checks_unsampled_rows() -> VortexResult<()> {
+        let mut values = (0i64..4096).collect::<Vec<_>>();
+        values[super::HEAD_SLICE_LEN] = i64::MAX;
+        let result = probe(PrimitiveArray::from_iter(values).into_array())?;
+        assert!(result.accepted.is_none());
+        assert!(result.estimated_bytes > 0);
         Ok(())
     }
 
