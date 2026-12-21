@@ -71,7 +71,10 @@ impl PartialEq for BoundExpression {
         let mut pending = Vec::new();
         while let Some(pair) = next.take().or_else(|| pending.pop()) {
             match (&pair.0.node, &pair.1.node) {
-                (BoundExpressionNode::Root { dtype: lhs }, BoundExpressionNode::Root { dtype: rhs }) => {
+                (
+                    BoundExpressionNode::Root { dtype: lhs },
+                    BoundExpressionNode::Root { dtype: rhs },
+                ) => {
                     let known = equal_roots.is_some_and(|(known_lhs, known_rhs)| {
                         known_lhs.is_shared_with(lhs) && known_rhs.is_shared_with(rhs)
                     });
