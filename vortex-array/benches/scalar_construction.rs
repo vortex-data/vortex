@@ -169,7 +169,7 @@ fn stats_compute_is_constant_cached(bencher: Bencher) {
                 black_box(&array)
                     .statistics()
                     .compute_is_constant(&mut ctx)
-                    .ok(),
+                    .unwrap(),
             );
         }
     });
