@@ -16,6 +16,18 @@ use crate::scalar::Scalar;
 impl OperationsVTable<Widen> for Widen {
     type ProbeState = ();
 
+    fn probe_is_valid(
+        state: &mut ProbeState<'_, Widen>,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let slot = WidenSlots::VALUES;
+        state
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("Widen slot {slot} is missing"))?
+            .execute_is_valid(index, ctx)
+    }
+
     fn probe_scalar(
         state: &mut ProbeState<'_, Widen>,
         index: usize,
