@@ -19,6 +19,8 @@
 use std::borrow::Cow;
 use std::fs;
 use std::ops::Range;
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gearhash::Hasher;
@@ -243,6 +245,10 @@ async fn main() -> anyhow::Result<()> {
         "writer", "scenario", "v1", "v2", "new bytes", "deduped"
     );
 
+    let dump_dir = std::env::var_os("XET_CDC_DUMP").map(PathBuf::from);
+    if let Some(dir) = &dump_dir {
+        fs::create_dir_all(dir)?;
+    }
     for cdc in [false, true] {
         let writer_name = if cdc { "cdc" } else { "baseline" };
         let started = Instant::now();
@@ -263,6 +269,10 @@ async fn main() -> anyhow::Result<()> {
             v1.len() as f64 / (1 << 20) as f64,
         );
 
+        if let Some(dir) = &dump_dir {
+            fs::write(dir.join(format!("{writer_name}_v1.vortex")), &v1)?;
+        }
+
         for (name, edit) in scenarios {
             let mut rows = Cow::Borrowed(base.as_slice());
             if let Some(edit) = edit {
@@ -270,11 +280,9 @@ async fn main() -> anyhow::Result<()> {
             }
             let (v2, _) = write_file(&session, cdc, &rows).await?;
             drop(rows);
-            if let Ok(dir) = std::env::var("XET_CDC_DUMP") {
-                fs::create_dir_all(&dir)?;
+            if let Some(dir) = &dump_dir {
                 let tag = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-                fs::write(format!("{dir}/{writer_name}_v1.vortex"), &v1)?;
-                fs::write(format!("{dir}/{writer_name}_v2_{tag}.vortex"), &v2)?;
+                fs::write(dir.join(format!("{writer_name}_v2_{tag}.vortex")), &v2)?;
             }
 
             let v2_ranges = xet_chunks(&v2);
@@ -313,6 +321,12 @@ async fn main() -> anyhow::Result<()> {
 
     let out_path =
         std::env::var("XET_CDC_OUT").unwrap_or_else(|_| "target/xet_cdc_dedupe.json".to_string());
+    if let Some(parent) = Path::new(&out_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(&out_path, serde_json::to_vec_pretty(&report)?)?;
     println!("\nwrote chunk-level report to {out_path}");
     Ok(())
