@@ -79,7 +79,10 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_ipc_array_buffers, &m)?)?;
     m.add_function(wrap_pyfunction!(decode_ipc_array, &m)?)?;
     m.add_function(wrap_pyfunction!(decode_ipc_array_buffers, &m)?)?;
-    m.add_function(wrap_pyfunction!(decode_ipc_array_buffers_with_metadata, &m)?)?;
+    m.add_function(wrap_pyfunction!(
+        decode_ipc_array_buffers_with_metadata,
+        &m
+    )?)?;
 
     Ok(())
 }
@@ -105,7 +108,10 @@ fn encode_ipc_array_buffers(
             .map(|buffer| buffer.to_vec())
             .collect();
         let dtype_buffers = encoder
-            .encode_with_metadata(EncoderMessage::DType(array.dtype()), stream_metadata.as_ref())?
+            .encode_with_metadata(
+                EncoderMessage::DType(array.dtype()),
+                stream_metadata.as_ref(),
+            )?
             .iter()
             .map(|buffer| buffer.to_vec())
             .collect();
@@ -137,7 +143,7 @@ fn decode_ipc_array(
     dtype_bytes: Vec<u8>,
 ) -> PyVortexResult<PyArrayRef> {
     let session = session();
-    let (array, _, _) =
+    let (array, ..) =
         py.detach(move || decode_ipc_array_from_bytes(array_bytes, dtype_bytes, session))?;
     Ok(PyArrayRef::from(array))
 }

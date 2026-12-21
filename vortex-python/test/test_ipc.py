@@ -5,13 +5,13 @@ import io
 
 import pyarrow as pa
 import pytest
-
-import vortex as vx
 from vortex.serde import (
     decode_ipc_array_buffers,
     decode_ipc_array_buffers_with_metadata,
     encode_ipc_array_buffers,
 )
+
+import vortex as vx
 
 
 def test_ipc_buffer_metadata() -> None:

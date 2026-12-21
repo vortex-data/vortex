@@ -83,9 +83,9 @@ impl<R: AsyncRead> Stream for AsyncIPCReader<R> {
         let this = self.project();
 
         let message = ready!(this.reader.poll_next(cx));
-        Poll::Ready(message.map(|result| {
-            result.and_then(|msg| msg.decode_array(this.dtype, this.session))
-        }))
+        Poll::Ready(
+            message.map(|result| result.and_then(|msg| msg.decode_array(this.dtype, this.session))),
+        )
     }
 }
 
@@ -186,9 +186,9 @@ impl Stream for ArrayStreamIPCBytes {
             if let Some(buffer) = this.buffers.next() {
                 return Poll::Ready(Some(Ok(buffer)));
             }
-            let buffers = match this.state {
+            let buffers = match &this.state {
                 StreamState::Done => return Poll::Ready(None),
-                StreamState::Init(ref metadata) => {
+                StreamState::Init(metadata) => {
                     let result = this.encoder.encode_with_metadata(
                         EncoderMessage::DType(this.stream.dtype()),
                         metadata.as_ref(),
@@ -269,7 +269,11 @@ mod test {
         assert_eq!(reader.stream_metadata(), Some(&stream_metadata));
         assert_eq!(reader.array_metadata(), None);
         let mut ctx = SESSION.create_execution_ctx();
-        let expected_chunks = [(&empty, Some(control)), (&array, None), (&array, Some(vec![]))];
+        let expected_chunks = [
+            (&empty, Some(control)),
+            (&array, None),
+            (&array, Some(vec![])),
+        ];
         for (expected, metadata) in expected_chunks {
             let actual = reader.next().vortex_expect("expected a chunk")?;
             assert_arrays_eq!(actual, expected, &mut ctx);
