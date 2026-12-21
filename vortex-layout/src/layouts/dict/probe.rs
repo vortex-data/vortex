@@ -217,11 +217,16 @@ pub(super) fn probe_dictionary(
 fn head_slice_starts(len: usize) -> impl Iterator<Item = usize> {
     let stride = len / HEAD_SLICES;
     let remainder = len % HEAD_SLICES;
+    // Fixed-seed xorshift64 keeps sampling reproducible without locking
+    // alternate strata to distinct phases of a periodic column.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
     (0..HEAD_SLICES).map(move |slice| {
         let start = slice * stride + slice.min(remainder);
         let slack = stride + usize::from(slice < remainder) - HEAD_SLICE_LEN;
-        let phase = (slice * slice + 3 * slice) % HEAD_SLICES;
-        start + (slack as u128 * phase as u128 / HEAD_SLICES as u128) as usize
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        start + (state % (slack as u64 + 1)) as usize
     })
 }
 
@@ -805,16 +810,20 @@ mod tests {
 
     #[test]
     fn periodic_integers_reach_frequency_probe() -> VortexResult<()> {
-        let sample = PrimitiveArray::from_iter((0..4096i32).map(|i| (i % 256) * 1_000_000));
-        let result = probe(sample.into_array())?;
-        assert!(result.accepted.is_some());
+        for period in [256, 512] {
+            let sample = PrimitiveArray::from_iter((0..4096i32).map(|i| (i % period) * 1_000_000));
+            let result = probe(sample.into_array())?;
+            assert!(result.accepted.is_some(), "period {period}");
+        }
         Ok(())
     }
 
     #[test]
     fn sequence_estimate_checks_unsampled_rows() -> VortexResult<()> {
         let mut values = (0i64..4096).collect::<Vec<_>>();
-        values[super::HEAD_SLICE_LEN] = i64::MAX;
+        let first = super::head_slice_starts(values.len()).next().unwrap();
+        let unsampled = if first == 0 { super::HEAD_SLICE_LEN } else { 0 };
+        values[unsampled] = i64::MAX;
         let result = probe(PrimitiveArray::from_iter(values).into_array())?;
         assert!(result.accepted.is_none());
         assert!(result.estimated_bytes > 0);
