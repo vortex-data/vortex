@@ -38,7 +38,6 @@ use vortex_error::vortex_err;
 use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
-pub(crate) use self::resolver::*;
 use crate::flatbuffers::footer as fb;
 
 /// The supported AES key lengths in bytes: AES-128, AES-192, and AES-256.
