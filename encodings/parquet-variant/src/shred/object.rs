@@ -44,37 +44,45 @@ pub(crate) fn try_promote_shadowed_fields(
     let object = typed.clone().execute::<StructArray>(ctx)?;
     let dictionaries = metadata.resolved_views();
     let values = residual.resolved_views();
-    let mut touched = vec![false; object.names().len()];
-    for &row in rows {
+    // Keep positions relative to the compact conflict batch. An unsupported
+    // overlap disqualifies only the rows containing that field.
+    let mut touched = vec![Vec::new(); object.names().len()];
+    let mut eligible = vec![true; rows.len()];
+    for (position, &row) in rows.iter().enumerate() {
         let PqVariant::Object(rest) =
             PqVariant::try_new(dictionaries.bytes(row), values.bytes(row))?
         else {
-            return Ok(None);
+            eligible[position] = false;
+            continue;
         };
         for entry in rest.iter_try() {
             let (name, _) = entry?;
             if let Some(i) = object.struct_fields().find(name) {
-                touched[i] = true;
+                touched[i].push(position);
             }
         }
     }
 
     let mut fields = Vec::new();
-    for (i, hit) in touched.into_iter().enumerate() {
-        if !hit {
+    for (i, positions) in touched.into_iter().enumerate() {
+        if positions.is_empty() {
             continue;
         }
         let column = object.unmasked_field(i);
-        let Some(leaf) = complete_leaf(column, ctx)? else {
-            return Ok(None);
-        };
-        let Ok(dtype) = shredding_type(leaf.dtype()) else {
-            return Ok(None);
-        };
-        if !column.all_valid(ctx)? {
-            return Ok(None);
+        if let Some(leaf) = complete_leaf(column, ctx)?
+            && let Ok(dtype) = shredding_type(leaf.dtype())
+            && column.all_valid(ctx)?
+        {
+            fields.push(Field::new(object.names()[i].as_ref(), dtype, true));
+        } else {
+            for position in positions {
+                eligible[position] = false;
+            }
         }
-        fields.push(Field::new(object.names()[i].as_ref(), dtype, true));
+    }
+    let mut compatible = Mask::from_iter(eligible);
+    if fields.is_empty() || compatible.all_false() {
+        return Ok(None);
     }
     let input = ParquetVariant::try_new(
         Validity::NonNullable,
@@ -92,7 +100,6 @@ pub(crate) fn try_promote_shadowed_fields(
 
     // A row can stay typed only if all its overlapping values fit the target.
     // Keep the original compact positions even when skipping a row in the middle.
-    let mut compatible = Mask::new_true(rows.len());
     let mut patches = Vec::with_capacity(promoted.names().len());
     for (name, field) in promoted.names().iter().zip(promoted.iter_unmasked_fields()) {
         let Some(wrapper) = field.as_opt::<Struct>() else {
