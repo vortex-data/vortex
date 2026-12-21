@@ -303,33 +303,61 @@ mod tests {
         assert!(error.is_null() && !sink.is_null());
         // SAFETY: all scoped producers join before the handle is released.
         let shared = unsafe { &*sink };
+        let barrier = std::sync::Barrier::new(5);
+        let push = |value: i32| {
+            let mut error = std::ptr::null_mut();
+            let array = vx_array::new(buffer![value].into_array());
+            unsafe {
+                vx_array_sink_push(std::ptr::from_ref(shared).cast_mut(), array, &raw mut error);
+                vx_array_free(array);
+                if !error.is_null() {
+                    vx_error_free(error);
+                    return false;
+                }
+            }
+            true
+        };
+        // Ensure the file has a row even if finish wins the race.
+        assert!(push(0));
+        let mut accepted = vec![0];
         std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(move || {
-                    let mut error = std::ptr::null_mut();
-                    let array = vx_array::new(buffer![7i32].into_array());
-                    unsafe {
-                        vx_array_sink_push(
-                            std::ptr::from_ref(shared).cast_mut(),
-                            array,
-                            &raw mut error,
-                        );
-                        vx_array_free(array);
-                    }
-                    assert!(error.is_null());
-                });
+            let handles: Vec<_> = (1..=4)
+                .map(|value| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        push(value).then_some(value)
+                    })
+                })
+                .collect();
+            barrier.wait();
+            unsafe { vx_array_sink_finish(sink, &raw mut error) };
+            assert!(error.is_null());
+            for handle in handles {
+                if let Some(value) = handle.join().unwrap() {
+                    accepted.push(value);
+                }
             }
         });
+        assert!(!push(5));
         unsafe {
             vx_array_sink_finish(sink, &raw mut error);
-            assert!(error.is_null());
-            let late = vx_array::new(buffer![8i32].into_array());
-            vx_array_sink_push(sink, late, &raw mut error);
             assert!(!error.is_null());
             vx_error_free(error);
-            vx_array_free(late);
             vx_array_sink_free(sink);
-            assert_written(session, path, buffer![7i32, 7, 7, 7].into_array());
+        }
+
+        let reader = vx_session::as_ref(session);
+        let bytes = ByteBuffer::from(std::fs::read(temp_file.path())?);
+        let file = reader.open_options().open_buffer(bytes)?;
+        let data = RUNTIME.block_on(file.scan()?.into_array_stream()?.read_all())?;
+        let mut actual = data
+            .execute::<PrimitiveArray>(&mut reader.create_execution_ctx())?
+            .as_slice::<i32>()
+            .to_vec();
+        actual.sort_unstable();
+        assert_eq!(actual, accepted);
+        unsafe {
             vx_dtype_free(dtype);
             vx_session_free(session);
         }
