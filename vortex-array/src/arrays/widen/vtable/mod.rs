@@ -11,7 +11,6 @@ mod operations;
 mod plugin;
 pub use plugin::WidenPlugin;
 
-mod validity;
 
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -30,7 +29,7 @@ use crate::array::ArrayId;
 use crate::array::ArrayParts;
 use crate::array::ArrayView;
 use crate::array::VTable;
-use crate::array::ValidityVTableFromChild;
+use crate::array::ValidityFromSlot;
 use crate::array::with_empty_buffers;
 use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
@@ -57,7 +56,7 @@ impl VTable for Widen {
     type TypedArrayData = EmptyArrayData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ WidenSlots::VALUES }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.widen");

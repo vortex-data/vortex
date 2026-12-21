@@ -21,18 +21,6 @@ use crate::match_each_alp_float_ptype;
 impl OperationsVTable<ALP> for ALP {
     type ProbeState = PatchesProbeState;
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, ALP>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = ALPSlots::ENCODED;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("ALP slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
-
     fn probe_scalar(
         state: &mut ProbeState<'_, ALP>,
         index: usize,

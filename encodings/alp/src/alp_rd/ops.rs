@@ -10,29 +10,15 @@ use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
 
 use crate::ALPRD;
 use crate::ALPRDArrayExt;
 use crate::ALPRDArraySlotsExt;
-use crate::alp_rd::array::ALPRDSlots;
 use crate::alp_rd::array::LP_PATCH_SLOTS;
 use crate::alp_rd::code_not_in_dictionary;
 
 impl OperationsVTable<ALPRD> for ALPRD {
     type ProbeState = PatchesProbeState;
-
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, ALPRD>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = ALPRDSlots::LEFT_PARTS;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("ALPRD slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
 
     fn probe_scalar(
         state: &mut ProbeState<'_, ALPRD>,

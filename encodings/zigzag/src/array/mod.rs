@@ -35,8 +35,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::OperationsVTable;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -58,7 +57,7 @@ impl VTable for ZigZag {
     type TypedArrayData = ZigZagData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ ZigZagSlots::ENCODED }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.zigzag");
@@ -242,18 +241,6 @@ impl Default for ZigZagData {
 impl OperationsVTable<ZigZag> for ZigZag {
     type ProbeState = ();
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, ZigZag>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = ZigZagSlots::ENCODED;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("ZigZag slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
-
     fn probe_scalar(
         state: &mut ProbeState<'_, ZigZag>,
         index: usize,
@@ -287,12 +274,6 @@ impl OperationsVTable<ZigZag> for ZigZag {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
-    }
-}
-
-impl ValidityChild<ZigZag> for ZigZag {
-    fn validity_child(array: ArrayView<'_, ZigZag>) -> ArrayRef {
-        array.encoded().clone()
     }
 }
 

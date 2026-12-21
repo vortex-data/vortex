@@ -21,18 +21,6 @@ use crate::timestamp::TimestampParts;
 impl OperationsVTable<DateTimeParts> for DateTimeParts {
     type ProbeState = ();
 
-    fn probe_is_valid(
-        state: &mut ProbeState<'_, DateTimeParts>,
-        index: usize,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<bool> {
-        let slot = DateTimePartsSlots::DAYS;
-        state
-            .slot(slot)?
-            .ok_or_else(|| vortex_err!("DateTimeParts slot {slot} is missing"))?
-            .execute_is_valid(index, ctx)
-    }
-
     fn probe_scalar(
         state: &mut ProbeState<'_, DateTimeParts>,
         index: usize,
