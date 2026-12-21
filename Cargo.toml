@@ -15,6 +15,7 @@ members = [
     "vortex-cloud",
     "vortex-array",
     "vortex-functions",
+    "vortex-aggregates",
     "vortex-expr",
     "vortex-extensions/vortex-temporal",
     "vortex-arrow",
@@ -32,7 +33,6 @@ members = [
     "vortex-datafusion",
     "vortex-duckdb",
     "vortex-cuda",
-    "vortex-cuda/cub",
     "vortex-cuda/driver",
     "vortex-cuda/ffi",
     "vortex-cuda/gpu-scan-cli",
@@ -55,9 +55,11 @@ members = [
     "encodings/decimal-byte-parts",
     "encodings/sequence",
     "encodings/alp",
+    "encodings/binned",
     "encodings/datetime-parts",
     "encodings/fsst",
     "encodings/pco",
+    "encodings/pivco",
     "encodings/sparse",
     "encodings/zigzag",
     "encodings/zstd",
@@ -129,6 +131,7 @@ base16ct = "1.0.0"
 base64 = "0.23.1"
 bigdecimal = "0.4.8"
 bindgen = "0.72.0"
+binned = { version = "=0.1.0-unstable.3", features = ["std"] }
 bit-vec = "0.10.1"
 bitvec = "1.0.1"
 bytes = "1.11.1"
@@ -168,7 +171,7 @@ env_logger = "0.11"
 fastlanes = { version = "0.8.3", features = ["runtime"] }
 fearless_simd = "1.2.0"
 fearless_simd_macros = "0.1.0"
-flatbuffers = "25.2.10"
+flatbuffers = "26.12.11"
 fsst-rs = "0.7.0"
 futures = { version = "0.3.31", default-features = false }
 fuzzy-matcher = "0.3"
@@ -197,6 +200,7 @@ itertools = "0.14.0"
 jiff = "1.0.0"
 jni = { version = "0.22.0" }
 lasso = { version = "0.7", features = ["multi-threaded", "inline-more"] }
+libc = "0.2"
 libfuzzer-sys = "0.4"
 libloading = "0.8"
 liblzma = "0.4"
@@ -226,6 +230,7 @@ paste = "1.0.15"
 pco = "1.1.0"
 percent-encoding = "2.3.2"
 pin-project-lite = "0.2.15"
+pivco = { version = "=0.1.0-unstable.8", features = ["std"] }
 primitive-types = { version = "0.14.0" }
 proc-macro2 = "1.0.95"
 prost = "0.14"
@@ -254,7 +259,7 @@ rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 rustc-hash = "2.1.1"
 rustix = { version = "1.1", features = ["fs"] }
-serde = "1.0.221"
+serde = "1.0.228"
 serde_json = "1.0.138"
 serde_test = "1.0.176"
 sha2 = "0.11.0"
@@ -264,7 +269,6 @@ smallvec = "1.15.2"
 smol = "2.0.2"
 spatialbench = "0.2"
 static_assertions = "1.1"
-strum = "0.28"
 syn = { version = "3.0.4", features = ["full"] }
 sysinfo = "0.38.0"
 tabled = { version = "0.21.0", default-features = false }
@@ -304,10 +308,12 @@ zstd = { version = "0.14.3", default-features = false, features = [
 
 # BEGIN crates published by this project
 vortex = { version = "0.1.0", path = "./vortex" }
+vortex-aggregates = { version = "0.1.0", path = "./vortex-aggregates", default-features = false }
 vortex-alp = { version = "0.1.0", path = "./encodings/alp", default-features = false }
 vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = false }
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
 vortex-arrow = { version = "0.1.0", path = "./vortex-arrow", default-features = false }
+vortex-binned = { version = "0.1.0", path = "./encodings/binned", default-features = false }
 vortex-btrblocks = { version = "0.1.0", path = "./vortex-btrblocks", default-features = false }
 vortex-buffer = { version = "0.1.0", path = "./vortex-buffer", default-features = false }
 vortex-bytebool = { version = "0.1.0", path = "./encodings/bytebool", default-features = false }
@@ -337,6 +343,7 @@ vortex-metrics = { version = "0.1.0", path = "./vortex-metrics", default-feature
 vortex-onpair = { version = "0.1.0", path = "./encodings/onpair", default-features = false }
 vortex-parquet-variant = { version = "0.1.0", path = "./encodings/parquet-variant" }
 vortex-pco = { version = "0.1.0", path = "./encodings/pco", default-features = false }
+vortex-pivco = { version = "0.1.0", path = "./encodings/pivco", default-features = false }
 vortex-row = { version = "0.1.0", path = "./vortex-row", default-features = false }
 vortex-scan = { version = "0.1.0", path = "./vortex-scan", default-features = false }
 vortex-sequence = { version = "0.1.0", path = "encodings/sequence", default-features = false }

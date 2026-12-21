@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+query I
+COPY (
+    SELECT
+        id,
+        arrow_cast(key_bytes, 'FixedSizeBinary(2)') AS key,
+        arrow_cast(empty_bytes, 'FixedSizeBinary(0)') AS empty_key
+    FROM (VALUES
+        (1, X'7FFF', X''),
+        (2, X'8000', NULL),
+        (3, X'FF00', X''),
+        (4, NULL, NULL)
+    ) AS t(id, key_bytes, empty_bytes)
+) TO '${WORK_DIR}/fixed_size_binary.vortex';
+----
+4
+
+query TT
+SELECT arrow_typeof(key), arrow_typeof(empty_key)
+FROM '${WORK_DIR}/fixed_size_binary.vortex'
+LIMIT 1;
+----
+FixedSizeBinary(2) FixedSizeBinary(0)
+
+query I
+SELECT id FROM '${WORK_DIR}/fixed_size_binary.vortex'
+WHERE key >= arrow_cast(X'8000', 'FixedSizeBinary(2)')
+ORDER BY id;
+----
+2
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/fixed_size_binary.vortex'
+WHERE key IN (arrow_cast(X'7FFF', 'FixedSizeBinary(2)'), arrow_cast(X'FF00', 'FixedSizeBinary(2)'))
+ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/fixed_size_binary.vortex'
+WHERE empty_key = arrow_cast(X'', 'FixedSizeBinary(0)')
+ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM '${WORK_DIR}/fixed_size_binary.vortex'
+WHERE empty_key IS NULL
+ORDER BY id;
+----
+2
+4
+
+query I
+SELECT COUNT(*) FROM '${WORK_DIR}/fixed_size_binary.vortex'
+WHERE key < arrow_cast(X'7FFF', 'FixedSizeBinary(2)');
+----
+0

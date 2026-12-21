@@ -23,6 +23,7 @@ regex = { workspace = true }
 regex-syntax = { workspace = true }
 rustc-hash = { workspace = true }
 tracing = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true, features = ["unstable_row_fns"] }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
@@ -48,7 +49,10 @@ vortex-array = { workspace = true, features = [
     "table-display",
 ] }
 vortex-hegel = { workspace = true }
+vortex-json = { workspace = true }
 vortex-temporal = { workspace = true }
+vortex-tensor = { workspace = true }
+vortex-uuid = { workspace = true }
 
 [[bench]]
 name = "bool_zip"

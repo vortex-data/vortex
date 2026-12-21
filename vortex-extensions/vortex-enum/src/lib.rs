@@ -9,14 +9,10 @@
 //! Values order by their position in the list, not by their text, so the codes compare exactly
 //! like the values they encode.
 //!
-//! An enum may have no variants, in which case every value is null. A non-nullable enum with no
-//! variants has no values at all, so materializing a null struct or fixed-size list that holds
-//! one panics, since [`Scalar::default_value`] has no code to fill the masked rows with.
+//! An enum may have no variants only if it is nullable, in which case every value is null.
 //!
 //! Call [`initialize`] to enable enum support in a session. Use [`enum_to_utf8()`] to read the
 //! variants as text and [`utf8_to_enum()`] to look text up in a variant list.
-//!
-//! [`Scalar::default_value`]: vortex_array::scalar::Scalar::default_value
 
 mod metadata;
 pub use metadata::EnumMetadata;
@@ -32,7 +28,6 @@ mod vtable;
 #[cfg(test)]
 use std::sync::LazyLock;
 
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
@@ -49,7 +44,7 @@ pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Enum);
     session.register_scalar_fn(EnumToUtf8);
     session.register_scalar_fn(Utf8ToEnum);
-    session.aggregate_fns().register_storage_ordered(Enum);
+    vortex_aggregates::register_storage_ordered(session, Enum);
 }
 
 /// A session with enum support registered for tests.
@@ -64,15 +59,15 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
+    use vortex_aggregates::is_sorted::IsSorted;
+    use vortex_aggregates::is_sorted::IsSortedOptions;
+    use vortex_aggregates::min_max::min_max;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::aggregate_fn::ExtensionStoragePushdown;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
-    use vortex_array::aggregate_fn::fns::is_sorted::IsSortedOptions;
-    use vortex_array::aggregate_fn::fns::min_max::min_max;
     use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
     use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::PrimitiveArray;

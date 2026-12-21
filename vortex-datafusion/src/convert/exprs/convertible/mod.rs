@@ -13,6 +13,7 @@ use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::exec_datafusion_err;
 use datafusion_expr::ScalarUDFImpl;
 use datafusion_physical_expr::PhysicalExpr;
@@ -113,7 +114,7 @@ impl<'a> ConvertibleCtx<'a> {
         }
     }
 
-    /// Resolve an Arrow field through the session registry; unknown types are unsupported.
+    /// Resolve an Arrow field through the session registry for native pushdown.
     pub fn arrow_dtype(&self, field: &Field) -> DFResult<Option<DType>> {
         Ok(self.session.arrow().from_arrow_field(field).ok())
     }
@@ -175,6 +176,8 @@ impl<'a> ConvertibleCtx<'a> {
     /// A literal that the plugins reject stays in DataFusion, including when a plugin accepts the
     /// field but rejects the value.
     ///
+    /// Negative fixed-size binary widths and payloads that do not match the width return errors.
+    ///
     /// Check that literals with extension metadata or a nested importer export back to the same
     /// Arrow value. An importer can map several Arrow values to one Vortex value, such as every
     /// non-zero `arrow.bool8` to true. DataFusion still distinguishes the original values.
@@ -198,7 +201,9 @@ impl<'a> ConvertibleCtx<'a> {
             }
         }
         let field = field.as_ref();
+        validate_fixed_size_binary_literal(literal.value())?;
         let array = literal.value().to_array()?;
+
         if array.len() != 1 {
             return Err(exec_datafusion_err!(
                 "Literal must contain exactly one value, got {}",
@@ -238,6 +243,35 @@ impl<'a> ConvertibleCtx<'a> {
                 ))
             })
     }
+}
+
+fn validate_fixed_size_binary_literal(mut value: &ScalarValue) -> DFResult<()> {
+    // These scalar wrappers materialize their boxed value through DataFusion's array conversion.
+    while let ScalarValue::Dictionary(_, inner)
+    | ScalarValue::RunEndEncoded(_, _, inner)
+    | ScalarValue::Union(Some((_, inner)), ..) = value
+    {
+        value = inner;
+    }
+
+    let ScalarValue::FixedSizeBinary(width, bytes) = value else {
+        return Ok(());
+    };
+    let size = usize::try_from(*width).map_err(|_| {
+        exec_datafusion_err!("Expected a non-negative fixed-size binary width, got {width}")
+    })?;
+
+    // DataFusion's fixed-size binary scalar materialization assumes the width and payload agree.
+    if let Some(bytes) = bytes
+        && bytes.len() != size
+    {
+        return Err(exec_datafusion_err!(
+            "Expected a fixed-size binary payload of {size} bytes, got {}",
+            bytes.len()
+        ));
+    }
+
+    Ok(())
 }
 
 /// The inputs and construction state of a recognized expression.

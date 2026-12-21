@@ -257,14 +257,16 @@ async fn statistics_follow_filter_and_fetch() -> anyhow::Result<()> {
 }
 
 #[rstest]
-#[case(Operator::And, vec![30, 20], vec![30], vec![20])]
-#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20])]
+#[case(Operator::And, vec![30, 20], vec![30], vec![20], 10, vec![30])]
+#[case(Operator::Or, vec![30, 10, 20], vec![30, 20], vec![30, 20], 0, vec![30, 20])]
 #[tokio::test]
 async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
     #[case] operator: Operator,
     #[case] unrestricted: Vec<i32>,
     #[case] above_bound: Vec<i32>,
     #[case] equal_bound: Vec<i32>,
+    #[case] remainder: i32,
+    #[case] with_residual: Vec<i32>,
 ) -> anyhow::Result<()> {
     let source = vortex_source()
         .await?
@@ -304,18 +306,19 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
         })
     })?;
     assert!(visited);
-    // An unsupported dynamic predicate must not erase the static AND restriction.
+    // The scan evaluates a dynamic predicate that Vortex cannot convert with DataFusion, beside the
+    // static restriction. Each case's result changes if the scan drops either of them.
     let unsupported = Arc::new(df_expr::BinaryExpr::new(
         Arc::new(df_expr::BinaryExpr::new(
             Arc::clone(&column),
             Operator::Modulo,
-            df_expr::lit(2_i32),
+            df_expr::lit(20_i32),
         )),
         Operator::Eq,
-        df_expr::lit(1_i32),
+        df_expr::lit(remainder),
     ));
     for (predicate, expected) in [
-        (df_expr::lit(true), unrestricted.clone()),
+        (df_expr::lit(true), unrestricted),
         (above(25_i32), above_bound),
         (
             Arc::new(df_expr::BinaryExpr::new(
@@ -325,7 +328,7 @@ async fn dynamic_filters_refresh_projected_bounds_and_keep_residuals(
             )) as Arc<dyn PhysicalExpr>,
             equal_bound,
         ),
-        (unsupported as Arc<dyn PhysicalExpr>, unrestricted),
+        (unsupported as Arc<dyn PhysicalExpr>, with_residual),
     ] {
         let stream = source.open(0, SessionContext::new().task_ctx())?;
         let schema = stream.schema();
@@ -595,11 +598,12 @@ async fn scan_ids(plan: Arc<dyn ExecutionPlan>) -> anyhow::Result<Vec<i32>> {
 }
 
 #[rstest]
-#[case::uuid(ExtensionFilterType::Uuid)]
-#[case::json(ExtensionFilterType::Json)]
+#[case::uuid(ExtensionFilterType::Uuid, PushedDown::Yes)]
+#[case::json(ExtensionFilterType::Json, PushedDown::No)]
 #[tokio::test]
-async fn test_extension_comparison_literals_are_pushed_down(
+async fn test_extension_comparison_literal_pushdown(
     #[case] extension_type: ExtensionFilterType,
+    #[case] expected: PushedDown,
     #[values(false, true)] reverse_operands: bool,
 ) -> anyhow::Result<()> {
     let fixture = ExtensionFilterFixture::new(extension_type)?;
@@ -614,6 +618,12 @@ async fn test_extension_comparison_literals_are_pushed_down(
         .source()
         .await?
         .try_pushdown_filters(vec![filter], &ConfigOptions::new())?;
+    if matches!(expected, PushedDown::No) {
+        assert!(matches!(pushed.filters.as_slice(), [PushedDown::No]));
+        assert!(pushed.updated_node.is_none());
+        return Ok(());
+    }
+
     assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
     let source = pushed
         .updated_node
@@ -625,17 +635,24 @@ async fn test_extension_comparison_literals_are_pushed_down(
 }
 
 #[rstest]
-#[case::uuid(ExtensionFilterType::Uuid)]
-#[case::json(ExtensionFilterType::Json)]
+#[case::uuid(ExtensionFilterType::Uuid, PushedDown::Yes)]
+#[case::json(ExtensionFilterType::Json, PushedDown::No)]
 #[tokio::test]
-async fn test_extension_membership_literals_are_pushed_down(
+async fn test_extension_membership_literal_pushdown(
     #[case] extension_type: ExtensionFilterType,
+    #[case] expected: PushedDown,
 ) -> anyhow::Result<()> {
     let fixture = ExtensionFilterFixture::new(extension_type)?;
     let pushed = fixture
         .source()
         .await?
         .try_pushdown_filters(vec![fixture.membership()?], &ConfigOptions::new())?;
+    if matches!(expected, PushedDown::No) {
+        assert!(matches!(pushed.filters.as_slice(), [PushedDown::No]));
+        assert!(pushed.updated_node.is_none());
+        return Ok(());
+    }
+
     assert!(matches!(pushed.filters.as_slice(), [PushedDown::Yes]));
     let source = pushed
         .updated_node
@@ -678,11 +695,7 @@ async fn test_dynamic_extension_literals_refresh_and_keep_residuals(
         (fixture.comparison(2), vec![3], vec![3]),                //
         (fixture.comparison(3), vec![], vec![]),                  //
         (fixture.membership()?, vec![2], vec![2]),                //
-        (
-            unsupported as Arc<dyn PhysicalExpr>,
-            vec![1, 2, 3, 4],
-            vec![2],
-        ), //
+        (unsupported as Arc<dyn PhysicalExpr>, vec![2], vec![2]), //
     ] {
         bound.update(predicate)?;
         let scan = Arc::new(DataSourceExec::new(Arc::clone(&source))) as Arc<dyn ExecutionPlan>;
@@ -922,8 +935,8 @@ async fn test_build_rejects_map_values_missing_from_source(
     Ok(())
 }
 
-/// A comparison on an extension field of a plain struct pushes down like one on a column. Through
-/// extension storage, the plugin that exports the field keeps the comparison in DataFusion.
+/// Equality needs a claim even on a nested field. A plugin that exports the parent also
+/// keeps the comparison in DataFusion.
 #[rstest]
 #[case::plain(Parent::Plain, true)]
 #[case::extension(Parent::Extension, false)]
@@ -934,6 +947,7 @@ async fn test_nested_extension_comparison_pushdown(
     #[values(ExtensionFilterType::Uuid, ExtensionFilterType::Json)]
     extension_type: ExtensionFilterType,
 ) -> anyhow::Result<()> {
+    let pushed_down = pushed_down && matches!(extension_type, ExtensionFilterType::Uuid);
     let fixture = ExtensionFilterFixture::new(extension_type)?;
     let batch = fixture.nested_batch(parent)?;
     let predicate: Arc<dyn PhysicalExpr> = Arc::new(df_expr::BinaryExpr::new(

@@ -159,11 +159,23 @@ aggregations on the bucket columns can skip the shuffle. Spark's session catalog
 `years`, `months`, `days`, and `hours` transforms for every file format. To partition by time,
 derive the column and partition by it, for example `withColumn("year", year(col("ts")))`.
 
-| Option                    | Default | Description                                                              |
-|---------------------------|---------|--------------------------------------------------------------------------|
-| `batch.size`              | `2048`  | Rows buffered per write batch; range 1–65536.                            |
-| `vortex.write.batch.size` | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
-| `vortex.write.compact`    | `false` | Write with the compact strategy: smaller files, slower reads.            |
+| Option                     | Default | Description                                                              |
+|----------------------------|---------|--------------------------------------------------------------------------|
+| `batch.size`               | `2048`  | Rows buffered per write batch; range 1–65536.                            |
+| `vortex.write.batch.size`  | —       | Rows buffered per write batch for Vortex alone, overriding `batch.size`. |
+| `vortex.write.batch.bytes` | —       | Also flush a write batch once its Arrow buffers reach this many bytes.   |
+| `vortex.write.compact`     | `false` | Write with the compact strategy: smaller files, slower reads.            |
+
+The byte limit counts the capacity Arrow has allocated, including nested buffers. It is checked
+after each complete row, so one large row can exceed it, and null values are only allocated when
+the batch is written. It bounds the open batch, not the process: native code may still hold
+earlier batches and compression buffers.
+
+The writer keeps each column's buffer sizes from one batch to the next, so steady data does not
+regrow them every batch. When a batch uses less than a quarter of a buffer of a string or binary
+field, or of the buffers holding a list or map's elements, that field starts the next batch small
+again, so one batch of outlier values does not inflate every later one. After a batch that reaches
+`vortex.write.batch.bytes`, every column starts the next batch small.
 
 ## Spark SQL
 
@@ -230,6 +242,7 @@ own storage clients are not used by the Spark connector.
 | `vortex.session.provider`       | —          | Fully-qualified name of a `VortexSessionProvider` supplying a custom session on the driver and on every executor. |
 | `vortex.aggregatePushdown`      | `true`     | Answer `COUNT(*)` from file footers. |
 | `vortex.splitFiles`             | `true`     | Let Spark split a large file across tasks, as it does Parquet files. |
+| `vortex.read.ordered`           | `false`    | Preserve the file's stored row order within each Spark file split. Use `ORDER BY` to order query results across splits and files. |
 | `vortex.mergeSchema`            | `true`     | Merge every file's footer schema, rather than reading one footer. |
 | `vortex.stats.rowCount`         | `true`     | Read footer row counts for Spark statistics. |
 | `vortex.footerParallelism`      | `8`        | Maximum concurrent footer reads, for schema merging and statistics. |

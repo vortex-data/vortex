@@ -14,6 +14,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_utils::debug_with::DebugWith;
 
+use crate::ArrayRef;
+use crate::ExecutionCtx;
 use crate::aggregate_fn::AccumulatorRef;
 use crate::aggregate_fn::AggregateFnId;
 use crate::aggregate_fn::AggregateFnSatisfaction;
@@ -23,6 +25,7 @@ use crate::aggregate_fn::options::AggregateFnOptions;
 use crate::aggregate_fn::typed::AggregateFnInner;
 use crate::aggregate_fn::typed::DynAggregateFn;
 use crate::dtype::DType;
+use crate::scalar::Scalar;
 
 /// A type-erased aggregate function, pairing a vtable with bound options behind a trait object.
 ///
@@ -96,7 +99,12 @@ impl AggregateFnRef {
 
     /// Create an accumulator for streaming aggregation.
     pub fn accumulator(&self, input_dtype: &DType) -> VortexResult<AccumulatorRef> {
-        self.0.accumulator(input_dtype)
+        self.0.accumulator(self, input_dtype)
+    }
+
+    /// Compute the aggregate over a single array without boxing an accumulator.
+    pub fn aggregate(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
+        self.0.aggregate(self, array, ctx)
     }
 
     /// Create a grouped accumulator for grouped streaming aggregation.

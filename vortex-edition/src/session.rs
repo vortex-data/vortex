@@ -11,6 +11,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_session::ArcSwapMap;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
@@ -50,11 +51,39 @@ struct Inner {
 }
 
 impl Inner {
+    fn find_edition(&self, id: &EditionId) -> Option<Edition> {
+        // An invalid undated ID can contain the entire name of a dated edition as its family.
+        self.editions
+            .get(&id.to_string())
+            .filter(|edition| edition.id == *id)
+            .copied()
+    }
+
     fn check_edition(&self, edition: Edition) -> VortexResult<String> {
-        let key = edition.id.to_string();
+        let id = edition.id;
+        let key = id.to_string();
         if self.editions.contains_key(&key) {
             vortex_bail!("duplicate edition {key}");
         }
+        if id.date.is_none() && edition.immutable {
+            vortex_bail!("undated edition {id} must be mutable");
+        }
+        if !edition.immutable && !edition.is_draft() {
+            vortex_bail!(
+                "edition {id} never freezes, so it cannot record a min_library_version; \
+                 promote members into a new edition"
+            );
+        }
+
+        if let Some(existing) = self.editions.values().find(|other| {
+            other.id.family == id.family && (id.date.is_none() || other.id.date.is_none())
+        }) {
+            vortex_bail!(
+                "an undated edition must be the only edition in its family, got {} and {id}",
+                existing.id,
+            );
+        }
+
         Ok(key)
     }
 
@@ -66,14 +95,7 @@ impl Inner {
             .and_then(|history| {
                 history
                     .iter()
-                    .filter(|existing| existing.since.family == inclusion.since.family)
-                    .max_by_key(|existing| {
-                        (
-                            existing.since.year,
-                            existing.since.month,
-                            existing.since.version,
-                        )
-                    })
+                    .find(|existing| existing.since.family == inclusion.since.family)
             });
 
         if let Some(previous) = previous {
@@ -96,14 +118,7 @@ impl Inner {
             .entry(inclusion.component_id)
             .or_default();
         history.push(inclusion);
-        history.sort_by_key(|entry| {
-            (
-                entry.since.family,
-                entry.since.year,
-                entry.since.month,
-                entry.since.version,
-            )
-        });
+        history.sort_by_key(|entry| entry.since);
     }
 }
 
@@ -200,7 +215,8 @@ impl EditionSession {
         self.inner.read().families.get(name).copied()
     }
 
-    /// Declare an edition. Errors if an edition with the same id is already declared.
+    /// Declare an edition. IDs must be unique. An undated edition must be a mutable
+    /// draft and the only edition in its family.
     pub fn declare_edition(&self, edition: Edition) -> VortexResult<()> {
         let mut inner = self.inner.write();
         let key = inner.check_edition(edition)?;
@@ -218,18 +234,16 @@ impl EditionSession {
         Ok(())
     }
 
-    /// All declared editions, sorted by family and then chronologically. The newest frozen
-    /// edition of each family is that family's `current` edition; unversioned editions are
-    /// drafts.
+    /// All declared editions, sorted by family and then chronologically within dated families.
     pub fn editions(&self) -> Vec<Edition> {
         let mut editions: Vec<Edition> = self.inner.read().editions.values().copied().collect();
-        editions.sort_by_key(|e| (e.id.family, e.id.year, e.id.month, e.id.version));
+        editions.sort_by_key(|edition| edition.id);
         editions
     }
 
     /// Find a declared edition by id.
     pub fn find(&self, id: &EditionId) -> Option<Edition> {
-        self.inner.read().editions.get(&id.to_string()).copied()
+        self.inner.read().find_edition(id)
     }
 
     /// Find a declared edition by its name, for example `core2025.10.0`.
@@ -257,23 +271,16 @@ impl EditionSession {
             .filter_map(|history| {
                 history
                     .iter()
-                    .filter(|inclusion| inclusion.since.is_at_or_before(edition))
-                    .max_by_key(|inclusion| {
-                        (
-                            inclusion.since.year,
-                            inclusion.since.month,
-                            inclusion.since.version,
-                        )
-                    })
+                    .find(|inclusion| inclusion.since.is_at_or_before(edition))
                     .copied()
             })
             .collect()
     }
 
     /// Validate all registered declarations. Errors on editions in undeclared families,
-    /// inclusions referencing undeclared editions, editions out of chronological order within
-    /// a family (unversioned drafts must be newest), malformed version strings, and members
-    /// requiring a release newer than their edition declares.
+    /// inclusions referencing undeclared editions, frozen editions following drafts,
+    /// malformed version strings, and members requiring a release newer than their
+    /// edition declares.
     pub fn validate(&self) -> VortexResult<()> {
         let editions = self.editions();
 
@@ -291,13 +298,6 @@ impl EditionSession {
                     edition.id.family,
                 );
             }
-            if !edition.immutable && !edition.is_draft() {
-                vortex_bail!(
-                    "edition {} never freezes, so it cannot record a min_library_version; \
-                     promote members into a new edition",
-                    edition.id
-                );
-            }
             if let Some(version) = edition.min_library_version
                 && parse_release(version).is_none()
             {
@@ -308,11 +308,13 @@ impl EditionSession {
             }
         }
 
-        // Within each family, frozen editions must precede drafts: a frozen edition after
-        // an unversioned one would imply the draft was skipped.
         for pair in editions.windows(2) {
             let (prev, next) = (&pair[0], &pair[1]);
-            if prev.id.family == next.id.family && prev.is_draft() && !next.is_draft() {
+            if prev.id.family != next.id.family {
+                continue;
+            }
+
+            if prev.is_draft() && !next.is_draft() {
                 vortex_bail!(
                     "frozen edition {} follows draft {}; drafts must be newest in a family",
                     next.id,
@@ -330,7 +332,7 @@ impl EditionSession {
         {
             inclusion.validate()?;
 
-            let Some(edition) = inner.editions.get(&inclusion.since.to_string()) else {
+            let Some(edition) = inner.find_edition(&inclusion.since) else {
                 vortex_bail!(
                     "{} {} is included in undeclared edition {}",
                     inclusion.kind,
@@ -408,6 +410,22 @@ pub trait EditionSessionExt: SessionExt {
             vortex_bail!("cannot enable unregistered edition {edition}");
         }
         self.enabled_editions().enable(edition);
+        Ok(())
+    }
+
+    /// Enable registered editions by name in one update. The last name in each family wins.
+    /// An unknown name leaves the entire selection unchanged.
+    fn enable_editions_by_name(&self, names: &[impl AsRef<str>]) -> VortexResult<()> {
+        let registry = self.editions();
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let name = name.as_ref();
+            let edition = registry
+                .find_by_name(name)
+                .ok_or_else(|| vortex_err!("Unknown Vortex edition: {name}"))?;
+            entries.push((Id::from(edition.id.family), edition.id));
+        }
+        self.enabled_editions().inner.insert_many(&entries);
         Ok(())
     }
 

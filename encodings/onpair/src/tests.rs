@@ -36,6 +36,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferMut;
@@ -53,6 +54,7 @@ use crate::compress::onpair_compress;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     crate::initialize(&session);
+    vortex_aggregates::initialize(&session);
     session
 });
 
@@ -903,4 +905,22 @@ fn test_onpair_decode_rejects_missing_children() -> vortex_error::VortexResult<(
         "unexpected error: {err}"
     );
     Ok(())
+}
+
+#[test]
+fn test_onpair_decode_rejects_validity_child_on_non_nullable_dtype()
+-> vortex_error::VortexResult<()> {
+    let input = VarBinArray::from_iter(
+        [
+            Some("https://www.example.com/page"),
+            None,
+            Some("https://www.test.org/page"),
+            None,
+            Some("https://www.example.com/page"),
+        ],
+        DType::Utf8(Nullability::Nullable),
+    );
+    let encoded =
+        compress_onpair(input.as_ref(), &mut SESSION.create_execution_ctx())?.into_array();
+    assert_decode_rejects_non_nullable(&encoded, &SESSION)
 }

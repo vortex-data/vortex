@@ -63,6 +63,10 @@ public final class VortexWriteOptionValidationTest {
         return Stream.of(
                 Arguments.of("batch.size", "lots"),
                 Arguments.of("vortex.write.batch.size", "lots"),
+                Arguments.of("vortex.write.batch.bytes", "lots"),
+                Arguments.of("vortex.write.batch.bytes", "0"),
+                Arguments.of("vortex.write.batch.bytes", "-1"),
+                Arguments.of("vortex.write.batch.bytes", "9223372036854775808"),
                 Arguments.of("vortex.write.compact", "maybe"),
                 Arguments.of("vortex.session.provider", String.class.getName()),
                 Arguments.of("vortex.workerThreads", "-1"));

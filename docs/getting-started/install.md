@@ -21,7 +21,7 @@ pip install vortex-data
 3. uvx runs the CLI without installing. Requires [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uvx --from vortex-data vx --help
+uvx vortex-data --help
 ```
 
 4. Cargo builds from source, which can be slow due to the large dependency tree:
@@ -30,11 +30,13 @@ uvx --from vortex-data vx --help
 cargo install vortex-tui
 ```
 
-Verify the installation:
+Display the help to verify a local installation.
 
 ```bash
 vx --help
 ```
+
+To run the other quickstart commands with uvx, replace `vx` with `uvx vortex-data`.
 
 ## Using Vortex as a library
 

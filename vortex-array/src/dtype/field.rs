@@ -130,13 +130,9 @@ impl FieldPath {
         self
     }
 
-    /// Whether the path starts with the given field name
-    /// TODO(joe): handle asserts better.
+    /// Whether the path starts with the given field name.
     pub fn starts_with_field(&self, field: &Field) -> bool {
-        assert!(matches!(field, Field::Name(_)));
-        let first = self.0.first();
-        assert!(matches!(first, Some(Field::Name(_))));
-        first.is_some_and(|f| f == field)
+        matches!(field, Field::Name(_)) && matches!(self.0.first(), Some(first) if first == field)
     }
 
     /// Steps into the next field in the path
@@ -506,5 +502,17 @@ mod tests {
             paths.into_iter().collect::<HashSet<_>>(),
             HashSet::from_iter([field_path!(a), field_path!(x)])
         );
+    }
+
+    #[test]
+    fn starts_with_field_is_total() {
+        let a = Field::from("a");
+        let b = Field::from("b");
+
+        assert!(field_path!(a.b).starts_with_field(&a));
+        assert!(!field_path!(a.b).starts_with_field(&b));
+        assert!(!FieldPath::root().starts_with_field(&a));
+        assert!(!FieldPath::from_iter([Field::ElementType]).starts_with_field(&a));
+        assert!(!field_path!(a).starts_with_field(&Field::ElementType));
     }
 }

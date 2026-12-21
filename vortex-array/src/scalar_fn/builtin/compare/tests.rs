@@ -14,14 +14,14 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
+use crate::EmptyMetadata;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
-use crate::aggregate_fn::fns::is_constant::is_constant;
-use crate::aggregate_fn::fns::is_constant::supports_is_constant;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::DictArray;
+use crate::arrays::Extension;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::FixedSizeListArray;
@@ -43,6 +43,10 @@ use crate::dtype::FieldName;
 use crate::dtype::FieldNames;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+use crate::extension::tests::ClaimsEq;
+use crate::extension::tests::DivisibleInt;
+use crate::extension::tests::Divisor;
+use crate::extension::tests::Opaque;
 use crate::extension::tests::extension_dtype;
 use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
@@ -52,15 +56,130 @@ use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::compare::Compare;
+use crate::scalar_fn::builtin::compare::CompareKernel;
 use crate::scalar_fn::builtin::compare::CompareOptions;
 use crate::scalar_fn::builtin::compare::comparable;
 use crate::scalar_fn::builtin::compare::scalar_cmp;
+use crate::scalar_fn::builtin::fill_null::FillNull;
 use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::builtin::operators::FloatOrder;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+fn opaque_array(values: impl IntoIterator<Item = i64>) -> VortexResult<ExtensionArray> {
+    let storage = PrimitiveArray::from_iter(values).into_array();
+    ExtensionArray::try_from_storage::<Opaque>(EmptyMetadata, storage)
+}
+
+fn opaque_constant(storage: Scalar) -> ArrayRef {
+    let value = Scalar::extension::<Opaque>(EmptyMetadata, storage);
+    ConstantArray::new(value, 2).into_array()
+}
+
+fn equality_only_array(values: [i64; 2]) -> VortexResult<ExtensionArray> {
+    let storage = PrimitiveArray::from_iter(values).into_array();
+    ExtensionArray::try_from_storage::<ClaimsEq>(EmptyMetadata, storage)
+}
+
+#[rstest]
+#[case::missing_eq(opaque_array([1, 2])?, CompareOperator::Eq)]
+#[case::missing_ord(equality_only_array([1, 2])?, CompareOperator::Lt)]
+fn test_extension_kernel_declines_missing_claim(
+    #[case] lhs: ExtensionArray,
+    #[case] operator: CompareOperator,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let rhs = lhs.clone().into_array();
+    let dtypes = [lhs.dtype().clone(), rhs.dtype().clone()];
+
+    assert!(!Compare.supports(&|_, _| false, &operator.into(), &dtypes));
+    let result = <Extension as CompareKernel>::compare(lhs.as_view(), &rhs, operator, &mut ctx)?;
+    assert!(result.is_none());
+
+    Ok(())
+}
+
+#[rstest]
+#[case::array(opaque_array([1, 2])?.into_array())]
+#[case::constant(opaque_constant(1i64.into()))]
+#[case::null_constant(opaque_constant(None::<i64>.into()))]
+#[case::empty(opaque_array([])?.into_array())]
+#[case::nested(
+    StructArray::from_fields(&[("field", opaque_array([1, 2])?.into_array())])?.into_array()
+)]
+fn test_execute_compare_rejects_opaque_before_dispatch(
+    #[case] array: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let error = super::execute_compare(
+        &array,
+        &array,
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        &mut ctx,
+    )
+    .expect_err("comparison requires Eq before checking the values");
+    let expected = format!(
+        "= requires the Eq claim, but {} does not hold it",
+        array.dtype()
+    );
+
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+    Ok(())
+}
+
+#[test]
+fn test_scalar_cmp_rejects_opaque() {
+    let scalar = Scalar::extension::<Opaque>(EmptyMetadata, 1i64.into());
+    let error = scalar_cmp(&scalar, &scalar, CompareOperator::Lt)
+        .expect_err("scalar comparison requires Ord");
+    let expected = format!(
+        "< requires the Ord claim, but {} does not hold it",
+        scalar.dtype()
+    );
+    assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+}
+
+#[test]
+fn test_extension_kernel_accepts_equality_without_ordering() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = equality_only_array([1, 2])?;
+    let rhs = equality_only_array([1, 3])?.into_array();
+
+    let result =
+        <Extension as CompareKernel>::compare(lhs.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?
+            .expect("Eq is sufficient for equality");
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false]), &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn test_execute_compare_accepts_ordered_extension() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lhs = ExtensionArray::try_from_storage::<DivisibleInt>(
+        Divisor(3),
+        buffer![3u64, 9].into_array(),
+    )?;
+    let rhs = ExtensionArray::try_from_storage::<DivisibleInt>(
+        Divisor(3),
+        buffer![6u64, 9].into_array(),
+    )?;
+
+    let result = super::execute_compare(
+        &lhs.into_array(),
+        &rhs.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+        &mut ctx,
+    )?;
+    assert_arrays_eq!(result, BoolArray::from_iter([true, false]), &mut ctx);
+
+    Ok(())
+}
 
 #[test]
 fn test_bool_basic_comparisons() {
@@ -740,6 +859,33 @@ fn test_extension_comparison_checks_dtypes_before_fast_paths(
         .is_err()
     );
 
+    Ok(())
+}
+
+/// An operand that is null once executed decides the comparison, so the other operand, which
+/// fails here, is not executed. The expression optimizer folds the same comparison to null.
+#[test]
+fn compare_with_lazy_null_operand_is_null() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BoolArray::from_iter([None::<bool>]).into_array();
+    // A fill that is not a constant fails when it executes.
+    let failing = FillNull::try_new(values.clone(), values)?.into_array();
+    let null = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+    let lazy_null = Compare::try_new(
+        ConstantArray::new(false, 1).into_array(),
+        null.into_array(),
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    let result = Compare::try_new(
+        failing,
+        lazy_null.into_array(),
+        CompareOperator::Gte,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    assert_arrays_eq!(result, BoolArray::from_iter([None::<bool>]), &mut ctx);
     Ok(())
 }
 
@@ -1733,11 +1879,6 @@ fn fixed_size_binary_compare_nested() -> VortexResult<()> {
         &mut ctx
     );
 
-    // Fixed-size list of fixed-size binary values exercises nested compare and `is_constant`.
-    let elements = FixedSizeBinaryArray::from_iter([b"aa", b"bb", b"aa", b"bb"], 2).into_array();
-    let fsl = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 2)?.into_array();
-    assert!(is_constant(&fsl, &mut ctx)?);
-
     Ok(())
 }
 
@@ -1761,9 +1902,6 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     assert!(comparable(&fsl_fsb));
     assert!(comparable(&struct_fsb));
     assert!(comparable(&map_fsb));
-    assert!(supports_is_constant(&fsl_fsb));
-    assert!(supports_is_constant(&list_fsb));
-    assert!(supports_is_constant(&map_fsb));
 
     let opts = CompareOptions::from(CompareOperator::Lt);
     assert!(Compare.supports(&|_, _| false, &opts, &[fsb.clone(), fsb.as_nullable()]));

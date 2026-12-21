@@ -12,6 +12,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 use crate::LayoutRef;
 use crate::layouts::flat::Flat;
 use crate::layouts::flat::FlatLayout;
+use crate::layouts::variant::Variant;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 
@@ -59,6 +60,8 @@ fn collect_segments_to_fetch(
         if flat_layout.array_tree().is_none() {
             segment_ids.push(flat_layout.segment_id());
         }
+    } else if layout.is::<Variant>() {
+        // VariantLayout's segment holds a FlatBuffer DType, not a SerializedArray.
     } else {
         // For other layouts, add all segment IDs
         segment_ids.extend(layout.segment_ids());

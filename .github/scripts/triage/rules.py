@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from .github import COMMENT, READY, REVIEW, Event, Item
+from .github import COMMENT, READY, REVIEW, Item
 from .hours import working_seconds
 
 FUZZER_LABEL = "fuzzer"
@@ -107,6 +107,8 @@ def ago(moment: datetime, now: datetime) -> str:
 
 def categorize(item: Item) -> Category | None:
     """Return the item's category, or None when the bot does not track it."""
+    if item.kind == "pr" and item.draft:
+        return None
     if item.kind == "issue" and FUZZER_LABEL in item.labels:
         return None
     if item.kind == "issue" and BUG_LABEL in item.labels and (item.author_team or item.author_bot):
@@ -134,21 +136,13 @@ def owner_logins(item: Item, category: Category) -> tuple[str, ...]:
     return ()
 
 
-def _relevant(item: Item) -> list[Event]:
-    # Opening a draft or pushing to it is work in progress, not a request for review, so only the
-    # contributor's comments can make Vortex owe the next move on a draft.
-    if item.kind == "pr" and item.draft:
-        return [e for e in item.events if e.team or e.kind in (COMMENT, REVIEW)]
-    return list(item.events)
-
-
 def _owes(item: Item, category: Category, now: datetime) -> tuple[Owes, str, datetime | None]:
     if category is Category.INTERNAL_BUG:
         # Nobody outside the team takes the next step on a bug that the team or a bot filed.
         return Owes.VORTEX, "open bug", parse_time(item.created_at)
-    events = _relevant(item)
+    events = item.events
     # Events are compared by position, not by time, because two events can share a timestamp.
-    if item.kind == "pr" and not item.draft:
+    if item.kind == "pr":
         decisive = [
             i
             for i, e in enumerate(events)
@@ -168,9 +162,6 @@ def _owes(item: Item, category: Category, now: datetime) -> tuple[Owes, str, dat
                     f"changes requested {ago(parse_time(review.at), now)} ago",
                     None,
                 )
-    if not events:
-        # Only a draft can get here, because every other item has its opening event.
-        return Owes.CONTRIBUTOR, "draft in progress", None
     last = events[-1]
     if last.team:
         return Owes.CONTRIBUTOR, f"{last.actor} replied {ago(parse_time(last.at), now)} ago", None
@@ -195,9 +186,6 @@ def _tier(
     created = parse_time(item.created_at)
     is_new = (now - created).days < NEW_DAYS and not any(e.team for e in item.events)
     if category is Category.EXTERNAL_PR:
-        if item.draft:
-            # A draft is not ready for review, so it never reaches High.
-            return Tier.NORMAL, f"draft PR, contributor active {when}"
         if is_new:
             return Tier.HIGH, "new PR, no team reply yet"
         return Tier.HIGH, f"ready PR, contributor active {when}"

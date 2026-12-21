@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::any::Any;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use futures::future::BoxFuture;
 use rstest::rstest;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -23,7 +20,7 @@ use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
-use crate::buffer::DeviceBuffer;
+use crate::builtins::ArrayBuiltins;
 use crate::compute::conformance::filter::test_filter_conformance;
 use crate::compute::conformance::mask::test_mask_conformance;
 use crate::compute::conformance::take::test_take_conformance;
@@ -31,6 +28,7 @@ use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::patches::Patches;
 use crate::scalar::Scalar;
+use crate::test_harness::DeviceBytes;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -118,6 +116,26 @@ fn try_new_aligns_misaligned_host_buffer() -> VortexResult<()> {
 }
 
 #[test]
+fn with_buffers_rejects_underdeclared_alignment() -> VortexResult<()> {
+    let alignment = Alignment::new(4);
+    let values = ByteBuffer::copy_from_aligned(b"abcdefgh", alignment);
+    let array =
+        FixedSizeBinaryArray::try_new(values.clone(), 4, Validity::NonNullable, 2)?.into_array();
+    let replacement = BufferHandle::new_host(values.aligned(Alignment::none()));
+
+    // SAFETY: The replacement uses the same bytes and changes only the declared alignment.
+    let result = unsafe { array.with_buffers([replacement]) };
+
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("is not aligned to 4 for byte width 4, got 1"),
+        "{error}"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
     let non_pow2 = FixedSizeBinaryArray::try_new(
         ByteBuffer::copy_from(b"abcdef"),
@@ -130,21 +148,6 @@ fn non_power_of_two_and_zero_accept_byte_alignment() -> VortexResult<()> {
     let zero_width =
         FixedSizeBinaryArray::try_new(ByteBuffer::empty(), 0, Validity::NonNullable, 3)?;
     assert_eq!(zero_width.len(), 3);
-    Ok(())
-}
-
-#[test]
-fn slice_relaxes_overaligned_buffer() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let values = ByteBuffer::copy_from_aligned(b"aaaabbbbcccc", Alignment::DEFAULT_ALIGNMENT);
-    let array = FixedSizeBinaryArray::try_new(values, 4, Validity::NonNullable, 3)?;
-
-    let sliced = array
-        .into_array()
-        .slice(1..3)?
-        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
-    let expected = FixedSizeBinaryArray::from_iter([b"bbbb", b"cccc"], 4);
-    assert_arrays_eq!(sliced, expected, &mut ctx);
     Ok(())
 }
 
@@ -308,7 +311,10 @@ fn structural_conformance(#[case] array: ArrayRef) {
 #[test]
 fn scalar_at_on_device() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let values = BufferHandle::new_device(Arc::new(DeviceBytes(ByteBuffer::copy_from(b"abcdef"))));
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: false,
+    }));
     let array = FixedSizeBinaryArray::try_new_handle(values, 3, Validity::NonNullable, 2)?;
 
     assert_eq!(
@@ -318,39 +324,45 @@ fn scalar_at_on_device() -> VortexResult<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct DeviceBytes(ByteBuffer);
+#[test]
+fn test_fixed_size_binary_fill_null_device_copy_error() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::copy_from(b"abcdef"),
+        fail_copy: true,
+    }));
+    let array =
+        FixedSizeBinaryArray::try_new_handle(values, 3, Validity::from_iter([true, false]), 2)?
+            .into_array();
+    let fill = Scalar::fixed_size_binary(ByteBuffer::copy_from(b"ghi"), Nullability::NonNullable);
 
-impl DeviceBuffer for DeviceBytes {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
+    let fill_error = array
+        .fill_null(fill)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)
+        .unwrap_err();
 
-    fn len(&self) -> usize {
-        self.0.len()
-    }
+    assert!(fill_error.to_string().contains("device copy failed"));
+    Ok(())
+}
 
-    fn alignment(&self) -> Alignment {
-        self.0.alignment()
-    }
+#[test]
+fn test_fill_null_zero_width_keeps_device_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = BufferHandle::new_device(Arc::new(DeviceBytes {
+        bytes: ByteBuffer::empty(),
+        fail_copy: true,
+    }));
+    let array =
+        FixedSizeBinaryArray::try_new_handle(values, 0, Validity::from_iter([true, false]), 2)?;
+    let fill = Scalar::fixed_size_binary(ByteBuffer::empty(), Nullability::NonNullable);
 
-    fn copy_to_host_sync(&self, alignment: Alignment) -> VortexResult<ByteBuffer> {
-        Ok(self.0.clone().aligned(alignment))
-    }
+    let filled = array
+        .into_array()
+        .fill_null(fill)?
+        .execute::<FixedSizeBinaryArray>(&mut ctx)?;
 
-    fn copy_to_host(
-        &self,
-        alignment: Alignment,
-    ) -> VortexResult<BoxFuture<'static, VortexResult<ByteBuffer>>> {
-        let bytes = self.copy_to_host_sync(alignment)?;
-        Ok(Box::pin(async { Ok(bytes) }))
-    }
-
-    fn slice(&self, range: Range<usize>) -> Arc<dyn DeviceBuffer> {
-        Arc::new(Self(self.0.slice(range)))
-    }
-
-    fn aligned(self: Arc<Self>, alignment: Alignment) -> VortexResult<Arc<dyn DeviceBuffer>> {
-        Ok(Arc::new(Self(self.copy_to_host_sync(alignment)?)))
-    }
+    assert!(!filled.buffer_handle().is_on_host());
+    assert_eq!(filled.len(), 2);
+    assert!(matches!(filled.validity()?, Validity::NonNullable));
+    Ok(())
 }

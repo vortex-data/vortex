@@ -64,6 +64,7 @@ use vortex_temporal::datetime::TimeUnit;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
     vortex_temporal::initialize(&session);
     session
 });

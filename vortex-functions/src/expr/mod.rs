@@ -62,6 +62,8 @@ use crate::variant_get::VariantGetOptions;
 use crate::variant_get::VariantPath;
 use crate::variant_pack::VariantPack;
 use crate::variant_pack::VariantPackOptions;
+use crate::variant_shred::VariantShred;
+use crate::variant_shred::VariantShredOptions;
 use crate::zip::Zip;
 
 /// Creates a CASE WHEN expression with one WHEN/THEN pair and an ELSE value.
@@ -709,21 +711,13 @@ pub fn bound_variant_get(
 /// `complete` says whether every shredded path is absent from `core`; see
 /// [`VariantPackOptions::complete`].
 pub fn variant_pack(core: Expression, shredded: Expression, complete: bool) -> Expression {
-    VariantPack.new_expr(VariantPackOptions::new(complete), vec![core, shredded])
+    VariantPack.new_expr(VariantPackOptions::new(complete), [core, shredded])
 }
 
-/// Creates a Variant expression from core storage, a non-nullable shredded struct, and the
-/// struct's validity.
-pub fn variant_pack_with_validity(
-    core: Expression,
-    shredded: Expression,
-    validity: Expression,
-    complete: bool,
-) -> Expression {
-    VariantPack.new_expr(
-        VariantPackOptions::with_shredded_validity(complete),
-        vec![core, shredded, validity],
-    )
+/// Creates an expression that shreds the unshredded Variant `child` by `schema`, keeping the
+/// values it holds.
+pub fn variant_shred(child: Expression, schema: DType) -> Expression {
+    VariantShred.new_expr(VariantShredOptions::new(schema), vec![child])
 }
 
 // ---- Like ----

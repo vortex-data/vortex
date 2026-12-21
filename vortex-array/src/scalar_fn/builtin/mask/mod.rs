@@ -18,6 +18,7 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::masked::mask_validity_canonical;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::builtins::ArrayBuiltins;
 use crate::child_to_validity;
 use crate::dtype::DType;
@@ -107,6 +108,18 @@ impl ScalarFnVTable for Mask {
         matches!(args, [_, DType::Bool(Nullability::NonNullable)])
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if bool::try_from(args.get(1)?)? {
+            args.branch(0)
+        } else {
+            Ok(Scalar::null(args.dtype().clone()))
+        }
+    }
+
     fn execute(
         &self,
         _options: &Self::Options,
@@ -123,11 +136,7 @@ impl ScalarFnVTable for Mask {
         execute_canonical(input, mask_array, ctx)
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        _options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
+    fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let mask = node.child(1);
         let Some(mask_constant) = mask.as_constant() else {
             return Ok(None);
@@ -214,4 +223,80 @@ fn execute_canonical(
     let validity = child_to_validity(Some(&mask_array), Nullability::Nullable);
     let canonical = input.execute::<Canonical>(ctx)?;
     Ok(mask_validity_canonical(canonical, validity, ctx)?.into_array())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::LazyLock;
+
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_session::VortexSession;
+
+    use crate::IntoArray;
+    use crate::VortexSessionExecute;
+    use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::assert_arrays_eq;
+    use crate::builtins::ArrayBuiltins;
+    use crate::dtype::DType;
+    use crate::dtype::Nullability;
+    use crate::dtype::PType;
+    use crate::scalar::NumericOperator;
+    use crate::scalar::Scalar;
+    use crate::scalar_fn::builtin::fill_null::FillNull;
+    use crate::scalar_fn::builtin::operators::CompareMode;
+    use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::validity::Validity;
+
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn null_input_skips_fallible_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let zero = buffer![0u32, 0].into_array();
+        let mask = zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
+            zero,
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        let input = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
+        let masked = input.clone().mask(mask)?;
+        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
+        assert!(
+            masked
+                .repeated_probe()
+                .execute_scalar(1, &mut ctx)?
+                .is_null()
+        );
+        assert_arrays_eq!(masked, input, &mut ctx);
+        Ok(())
+    }
+
+    /// A comparison with an all-false mask is null without evaluating its other operand, here a
+    /// cast that fails, as it is after the expression optimizer folds the mask.
+    #[test]
+    fn compare_with_all_false_mask_skips_other_operand() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let input = PrimitiveArray::new(buffer![0i32], validity).into_array();
+        let failing_cast = input.cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let all_false = ConstantArray::new(false, 1).into_array();
+        let masked = input.mask(FillNull::try_new(all_false.clone(), all_false)?.into_array())?;
+
+        let result =
+            failing_cast.compare(masked, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?;
+
+        let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1);
+        assert!(result.execute_scalar(0, &mut ctx)?.is_null());
+        assert!(
+            result
+                .repeated_probe()
+                .execute_scalar(0, &mut ctx)?
+                .is_null()
+        );
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
 }

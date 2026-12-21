@@ -5,18 +5,29 @@
 
 use std::sync::Arc;
 
+use vortex_aggregates::bounded_max::BoundedMax;
+use vortex_aggregates::bounded_min::BoundedMin;
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::supports_min_max;
+use vortex_aggregates::null_count::NullCount;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::aggregate_fn::AggregateFnId;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::dtype::StructFields;
 use vortex_array::proto::expr as pb;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+pub(crate) use vortex_scan::execution::zone_map::aggregate_state_dtype;
 use vortex_session::VortexSession;
+
+use crate::layouts::variant::contains_variant;
 
 /// Resolve a stored aggregate spec, returning `Ok(None)` for an unknown aggregate ID when the
 /// session allows unknown plugins.
+///
+/// The built-in aggregates resolve even when the session does not register them.
 ///
 /// A `None` result means the zone map cannot be reconstructed for this aggregate, so callers
 /// should disable zoned pruning rather than fail the read.
@@ -26,7 +37,7 @@ fn aggregate_fn_from_spec(
 ) -> VortexResult<Option<AggregateFnRef>> {
     #[expect(clippy::disallowed_methods, reason = "interning a dynamic id")]
     let id = AggregateFnId::new(spec.id.as_str());
-    let aggregate_fn = AggregateFnRef::from_parts(id, spec.metadata(), session)?;
+    let aggregate_fn = vortex_aggregates::resolve_aggregate_fn(id, spec.metadata(), session)?;
     if aggregate_fn.is_none() && !session.allows_unknown() {
         vortex_bail!("unknown aggregate function id: {}", spec.id);
     }
@@ -41,20 +52,6 @@ pub(crate) fn unknown_aggregate_spec(id: &str) -> pb::AggregateFn {
         id: id.to_string(),
         metadata: None,
     }
-}
-
-/// Return the auxiliary stats-table schema for a zoned layout.
-pub(crate) fn aggregate_stats_table_dtype(
-    column_dtype: &DType,
-    aggregate_fns: &[AggregateFnRef],
-) -> DType {
-    DType::Struct(
-        StructFields::from_iter(aggregate_fns.iter().filter_map(|aggregate_fn| {
-            aggregate_state_dtype(column_dtype, aggregate_fn)
-                .map(|dtype| (aggregate_fn.to_string(), dtype.as_nullable()))
-        })),
-        Nullability::NonNullable,
-    )
 }
 
 /// Serializes each live [`AggregateFnRef`] into a [`pb::AggregateFn`] for storage in zoned
@@ -94,17 +91,37 @@ pub(crate) fn try_aggregate_fns_from_specs(
         .map(|aggregate_fns| aggregate_fns.map(Arc::from))
 }
 
-pub(crate) fn aggregate_state_dtype(
+/// Whether `aggregate` needs extrema that cannot be computed for `dtype`.
+pub(crate) fn lacks_min_max_kernel(aggregate: &AggregateFnRef, dtype: &DType) -> bool {
+    let needs_extrema = aggregate.is::<Min>()
+        || aggregate.is::<Max>()
+        || aggregate.is::<MinMax>()
+        || aggregate.is::<BoundedMin>()
+        || aggregate.is::<BoundedMax>();
+
+    needs_extrema && !supports_min_max(dtype)
+}
+
+/// The dtype of the state that a zone map of a `column_dtype` column stores for `aggregate_fn`,
+/// or `None` if it cannot store one.
+pub(crate) fn zone_map_state_dtype(
     column_dtype: &DType,
     aggregate_fn: &AggregateFnRef,
 ) -> Option<DType> {
-    aggregate_fn.state_dtype(column_dtype).or_else(|| {
-        if let DType::Extension(ext) = column_dtype {
-            aggregate_fn.state_dtype(ext.storage_dtype())
-        } else {
-            None
-        }
-    })
+    if lacks_min_max_kernel(aggregate_fn, column_dtype) {
+        return None;
+    }
+
+    // A Variant leaf, including a field of a struct, can store a binary key filter.
+    // The enclosing container can only summarize its own null count.
+    if !aggregate_fn.is::<NullCount>()
+        && !(column_dtype.is_variant() && aggregate_fn.is::<VariantKeys>())
+        && contains_variant(column_dtype)
+    {
+        return None;
+    }
+    aggregate_state_dtype(column_dtype, aggregate_fn)
+        .filter(|state_dtype| !contains_variant(state_dtype))
 }
 
 pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
@@ -116,14 +133,11 @@ pub(crate) fn default_bounded_stat_max_bytes() -> std::num::NonZeroUsize {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::sum::Sum;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::max::Max;
-    use vortex_array::aggregate_fn::fns::min::Min;
-    use vortex_array::aggregate_fn::fns::sum::Sum;
-    use vortex_array::dtype::DType;
-    use vortex_array::dtype::Nullability;
-    use vortex_array::dtype::PType;
 
     use super::*;
 
@@ -140,6 +154,21 @@ mod tests {
     }
 
     #[test]
+    fn builtin_aggregates_resolve_without_registration() -> VortexResult<()> {
+        // The empty session registers no built-in aggregates, as for a hand-built session.
+        let aggregate_fns = [
+            Min.bind(NumericalAggregateOpts::skip_nans()),
+            Max.bind(NumericalAggregateOpts::skip_nans()),
+            Sum.bind(NumericalAggregateOpts::skip_nans()),
+        ];
+        let specs = aggregate_specs_from_fns(&aggregate_fns)?;
+
+        let resolved = try_aggregate_fns_from_specs(&specs, &SESSION)?;
+        assert_eq!(resolved.as_deref(), Some(aggregate_fns.as_slice()));
+        Ok(())
+    }
+
+    #[test]
     fn unknown_aggregate_is_none_with_allow_unknown() -> VortexResult<()> {
         let session = VortexSession::empty();
         vortex_temporal::initialize(&session);
@@ -147,26 +176,5 @@ mod tests {
         let specs = [unknown_aggregate_spec("vortex.test.unknown")];
         assert!(try_aggregate_fns_from_specs(&specs, &session)?.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn aggregate_stats_table_dtype_uses_display_names() {
-        let dtype = aggregate_stats_table_dtype(
-            &DType::Primitive(PType::I32, Nullability::NonNullable),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()),
-                Min.bind(NumericalAggregateOpts::skip_nans()),
-                Sum.bind(NumericalAggregateOpts::skip_nans()),
-            ],
-        );
-
-        assert_eq!(
-            dtype.as_struct_fields().names().as_ref(),
-            &[
-                Max.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Min.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-                Sum.bind(NumericalAggregateOpts::skip_nans()).to_string(),
-            ]
-        );
     }
 }
