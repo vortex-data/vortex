@@ -10,7 +10,9 @@
 //!
 //! Keeping field IDs out of [`DType`] preserves structural type equality, FlatBuffers DAG
 //! deduplication, and zero-overhead non-table-format files while giving all engines a single,
-//! schema-validated wire representation with no extra I/O beyond the initial tail read.
+//! schema-validated wire representation. Unless a mapping is supplied, open reuses the initial
+//! tail read when it covers the field ID segment and otherwise requests that segment separately.
+//! Unrelated user metadata is fetched only on request.
 //!
 //! # Canonical Slot Order
 //!
@@ -271,6 +273,7 @@ impl FieldIds {
         validity: Option<&[u8]>,
     ) -> VortexResult<Self> {
         let slot_count = ids.len();
+        Self::validate_slot_count(dtype, slot_count)?;
         if let Some(bitmap) = validity {
             let expected_len = slot_count.div_ceil(8);
             vortex_ensure_eq!(
@@ -391,12 +394,15 @@ impl FieldIds {
 
     /// Validates that this mapping's slot count matches `dtype`.
     pub fn validate_for_dtype(&self, dtype: &DType) -> VortexResult<()> {
+        Self::validate_slot_count(dtype, self.slots.len())
+    }
+
+    fn validate_slot_count(dtype: &DType, actual: usize) -> VortexResult<()> {
         let expected = count_dtype_slots(dtype);
         vortex_ensure_eq!(
-            self.slots.len(),
+            actual,
             expected,
-            "FieldIds slot count ({}) does not match dtype slot count ({expected})",
-            self.slots.len()
+            "FieldIds slot count ({actual}) does not match dtype slot count ({expected})"
         );
         Ok(())
     }
@@ -451,7 +457,9 @@ impl FieldIds {
                 let dense = fb_field_ids
                     .encoding_as_dense_field_ids()
                     .ok_or_else(|| vortex_err!("FieldIds DenseFieldIds table is missing"))?;
-                let ids: Vec<i32> = dense.ids().map(|v| v.iter().collect()).unwrap_or_default();
+                let ids = dense.ids();
+                Self::validate_slot_count(dtype, ids.as_ref().map_or(0, |v| v.len()))?;
+                let ids: Vec<i32> = ids.map(|v| v.iter().collect()).unwrap_or_default();
                 let validity = dense.validity().map(|v| v.bytes());
                 Self::from_raw_parts(dtype, &ids, validity)
             }
