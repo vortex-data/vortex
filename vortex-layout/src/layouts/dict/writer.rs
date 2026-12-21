@@ -282,27 +282,15 @@ impl LayoutStrategy for DictStrategy {
                             stream,
                         )
                     } else {
-                        let stream = SequentialStreamAdapter::new(
-                            dtype.clone(),
-                            iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
-                        )
-                        .sendable();
+                        let stream = peeked.into_stream(dtype.clone());
                         (Some(codes_probe), Some(encoder), None, stream)
                     }
                 } else {
-                    let stream = SequentialStreamAdapter::new(
-                        dtype.clone(),
-                        iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
-                    )
-                    .sendable();
+                    let stream = peeked.into_stream(dtype.clone());
                     (Some(codes_probe), None, None, stream)
                 }
             } else {
-                let stream = SequentialStreamAdapter::new(
-                    dtype.clone(),
-                    iter(peeked.peeked.into_iter().map(Ok)).chain(peeked.rest),
-                )
-                .sendable();
+                let stream = peeked.into_stream(dtype.clone());
                 (None, None, None, stream)
             }
         };
@@ -810,6 +798,16 @@ struct PeekedProbe {
     rest: BoxStream<'static, SequencedChunk>,
     /// True when `peeked` holds a single chunk whose entire length is `sample`.
     sample_is_single_chunk: bool,
+}
+
+impl PeekedProbe {
+    fn into_stream(self, dtype: DType) -> SendableSequentialStream {
+        SequentialStreamAdapter::new(
+            dtype,
+            iter(self.peeked.into_iter().map(Ok)).chain(self.rest),
+        )
+        .sendable()
+    }
 }
 
 /// Peeks chunks until they hold `probe_len` rows, returning the leading `probe_len` rows along

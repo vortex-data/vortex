@@ -174,13 +174,14 @@ impl Backpressure {
     /// write. Until a compressed chunk is available, use input column probes
     /// for batches that are still queued, falling back to one without a probe.
     ///
-    /// The constant bytes are included only after the first compressed sample. Thus a write that
+    /// Constant bytes count after the first measured or probed sample. Thus a write that
     /// starts with constant columns does not estimate its other data at zero bytes.
     pub fn compression_ratio(&self) -> f64 {
+        let constant = self.write.constant.load(Ordering::Relaxed);
         self.write
             .overall
-            .measured(self.write.constant.load(Ordering::Relaxed))
-            .or_else(|| self.write.input_probes.measured(0))
+            .measured(constant)
+            .or_else(|| self.write.input_probes.measured(constant))
             .unwrap_or(DEFAULT_COMPRESSION_RATIO)
     }
 
@@ -361,6 +362,15 @@ mod tests {
         assert_eq!(root.estimated_pending_bytes(), 250);
         column.record_ratio(100, 30);
         assert_eq!(root.estimated_pending_bytes(), 300);
+    }
+
+    #[test]
+    fn queued_batches_include_constant_columns_before_first_block() {
+        let root = Backpressure::new();
+        let _queued = root.reserve_pending(1000);
+        root.record_constant(900);
+        root.child().record_input_probe(100, 100);
+        assert_eq!(root.estimated_pending_bytes(), 100);
     }
 
     #[test]
