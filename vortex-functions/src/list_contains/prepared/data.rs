@@ -13,7 +13,9 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListViewArray;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
@@ -24,6 +26,7 @@ use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_error::SharedVortexResult;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -56,6 +59,8 @@ struct SharedSet {
     /// The elements, and the haystack of the non-null ones, built on the first lookup. There is
     /// one set per [`FloatNormalization`], numbered by [`FloatNormalization::index`].
     sets: [OnceLock<SharedVortexResult<ElementSet>>; FloatNormalization::COUNT],
+    /// The set that [`PreparedSetData::storage_set`] gives, built on its first call.
+    storage: OnceLock<Option<PreparedSetData>>,
 }
 
 /// The elements of the list, and their haystack.
@@ -124,6 +129,7 @@ impl PreparedSetData {
             has_null_element,
             is_empty,
             sets: Default::default(),
+            storage: OnceLock::new(),
         })))
     }
 
@@ -171,6 +177,35 @@ impl PreparedSetData {
             .map_err(|err| Arc::clone(err).into())
     }
 
+    /// The set of the storage values of extension elements, shared by every call.
+    ///
+    /// Extension values that hold [`Claim::Eq`] are equal exactly when their storage values are, so
+    /// a lookup in this set answers for them. Returns `None` for all other elements.
+    pub(crate) fn storage_set(&self) -> Option<&PreparedSetData> {
+        self.0
+            .storage
+            .get_or_init(|| {
+                let element_dtype = self.element_dtype();
+                let DType::Extension(ext_dtype) = element_dtype else {
+                    return None;
+                };
+                if !element_dtype.holds(Claim::Eq) {
+                    return None;
+                }
+
+                // The value of an extension scalar is its storage value, so only the dtype changes.
+                let list_dtype = DType::List(
+                    Arc::new(ext_dtype.storage_dtype().clone()),
+                    self.list_dtype().nullability(),
+                );
+                let set = Scalar::try_new(list_dtype, self.list().value().cloned())
+                    .and_then(Self::try_new)
+                    .vortex_expect("The storage of a non-null list is a non-null list");
+                Some(set)
+            })
+            .as_ref()
+    }
+
     /// Looks up `needles` in the set, with the float equality of `options`.
     fn lookup(
         &self,
@@ -178,6 +213,11 @@ impl PreparedSetData {
         options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<(BitBuffer, Validity)> {
+        if let Some(storage_set) = self.storage_set() {
+            let needles = needles.clone().execute::<ExtensionArray>(ctx)?;
+            return storage_set.lookup(needles.storage_array(), options, ctx);
+        }
+
         let normalization =
             FloatNormalization::try_new(options.compare_mode, self.element_dtype())?;
         let needles = normalization.apply(needles, Side::Needle, ctx)?;
@@ -192,7 +232,7 @@ impl PreparedSetData {
     }
 
     /// The dtype of the list's elements.
-    fn element_dtype(&self) -> &DType {
+    pub(crate) fn element_dtype(&self) -> &DType {
         let DType::List(element_dtype, _) = self.list_dtype() else {
             vortex_panic!("A prepared set always holds a list");
         };
