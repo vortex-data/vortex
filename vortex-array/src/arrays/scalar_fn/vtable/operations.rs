@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -54,18 +55,36 @@ impl ScalarFnProbe<'_, '_> {
 
     pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
         let array = self.state.array();
+        let strict = array.scalar_fn().signature().is_strict();
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
-            let value = self.get(slot)?;
-            if value.is_null()
-                && slot + 1 < array.child_count()
-                && array.scalar_fn().signature().is_strict()
-            {
+            let value = match self.get(slot) {
+                Ok(value) => value,
+                Err(error) if strict => return self.null_after_error(slot + 1, error),
+                Err(error) => return Err(error),
+            };
+            if value.is_null() && slot + 1 < array.child_count() && strict {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
             inputs.push(value);
         }
         self.execute_inputs(inputs)
+    }
+
+    /// Resolve a failed input read of a strict function. A null input at or after `first_slot`
+    /// decides the result, so the failed input is not needed, and batch execution can skip it.
+    fn null_after_error(&mut self, first_slot: usize, error: VortexError) -> VortexResult<Scalar> {
+        for slot in first_slot..self.state.array().child_count() {
+            let is_null = self
+                .state
+                .slot(slot)?
+                .vortex_expect("ScalarFnArray child slot is present")
+                .execute_is_invalid(self.index, self.ctx);
+            if matches!(is_null, Ok(true)) {
+                return Ok(Scalar::null(self.dtype().clone()));
+            }
+        }
+        Err(error)
     }
 
     /// Execute function over inputs already read for this row, one per child slot.

@@ -839,6 +839,36 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     Ok(())
 }
 
+/// The struct on the left is columnar, but its field fails to cast nulls to a non-nullable type.
+/// Batch execution never reads that field, because the `CASE` on the right is null.
+#[test]
+fn scalar_reads_of_strict_parent_skip_failing_lhs_beside_null_case() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let all_null = Validity::Array(BoolArray::from_iter([false, false]).into_array());
+    let failing_cast = PrimitiveArray::new(buffer![0i64, 0], all_null)
+        .into_array()
+        .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?;
+    let lhs = StructArray::try_from_iter([("a", failing_cast)])?.into_array();
+    let null_case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2).into_array(),
+            StructArray::try_from_iter([("a", buffer![1i64, 2].into_array())])?.into_array(),
+        ],
+    )?
+    .into_array();
+    let compare = lhs.compare(null_case, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+
+    let null = Scalar::null(DType::Bool(Nullability::Nullable));
+    assert_arrays_eq!(compare, ConstantArray::new(null.clone(), 2), &mut ctx);
+    assert_eq!(compare.execute_scalar(0, &mut ctx)?, null);
+    assert_eq!(compare.repeated_probe().execute_scalar(1, &mut ctx)?, null);
+    Ok(())
+}
+
 #[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]
