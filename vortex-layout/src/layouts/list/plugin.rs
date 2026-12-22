@@ -200,6 +200,7 @@ mod tests {
     use vortex_array::test_harness::check_metadata;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_expr::root;
     use vortex_io::session::RuntimeSessionExt;
@@ -438,6 +439,36 @@ mod tests {
             &LayoutPlugin::serialize(&List, layout.as_ref(), &SESSION)?.metadata,
         );
         Ok(())
+    }
+
+    /// The constructor rejects the children that reading a layout rejects.
+    #[rstest]
+    #[case::no_offsets(0, None, 0, "one more row than the list")]
+    #[case::short_validity(4, Some(2), 3, "validity row count")]
+    #[case::long_validity(4, Some(4), 3, "validity row count")]
+    fn test_try_new_rejects_inconsistent_children(
+        #[case] offsets_rows: u64,
+        #[case] validity_rows: Option<u64>,
+        #[case] indexed_lists: u64,
+        #[case] message: &str,
+    ) {
+        let nullability = if validity_rows.is_some() {
+            Nullability::Nullable
+        } else {
+            Nullability::NonNullable
+        };
+        let result = ListLayout::try_new(
+            list_dtype(nullability),
+            flat(5, DType::Primitive(PType::I32, Nullability::NonNullable)),
+            flat(
+                offsets_rows,
+                DType::Primitive(PType::U64, Nullability::NonNullable),
+            ),
+            validity_rows.map(|rows| flat(rows, DType::Bool(Nullability::NonNullable))),
+            ListElementIndex::trivial(indexed_lists, 5),
+        );
+        let err = result.err().vortex_expect("the children are inconsistent");
+        assert!(err.to_string().contains(message), "{err}");
     }
 
     /// An element index comes back as it was written.

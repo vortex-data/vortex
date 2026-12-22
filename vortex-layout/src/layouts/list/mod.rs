@@ -172,7 +172,18 @@ impl Layout<List> {
         validity: Option<LayoutRef>,
         index: ListElementIndex,
     ) -> VortexResult<Self> {
-        let row_count = offsets.row_count().saturating_sub(1);
+        // A list of no rows still holds the offset that its first list would start at.
+        let row_count = offsets
+            .row_count()
+            .checked_sub(1)
+            .ok_or_else(|| vortex_err!("List offsets must have one more row than the list"))?;
+        if let Some(validity) = &validity {
+            vortex_ensure_eq!(
+                validity.row_count(),
+                row_count,
+                "List validity row count does not match parent"
+            );
+        }
         Self::validate_index(&index, row_count, elements.row_count())?;
         let offsets_ptype = offsets.dtype().as_ptype();
         let mut children = vec![elements, offsets];

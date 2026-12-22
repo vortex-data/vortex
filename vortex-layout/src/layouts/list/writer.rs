@@ -411,6 +411,7 @@ impl Matcher for AnyList {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::num::NonZeroU32;
     use std::sync::LazyLock;
 
@@ -431,6 +432,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
@@ -439,6 +441,7 @@ mod tests {
     use super::*;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::list::List;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
@@ -856,6 +859,72 @@ mod tests {
             ├── elements: vortex.flat, dtype: i32, segment: 2
             └── offsets: vortex.flat, dtype: u64, segment: 3
         ");
+        Ok(())
+    }
+
+    /// The offsets of each chunk start at zero. The index of a column written from several chunks
+    /// maps each list it holds an entry for to the element row the list starts at in the whole
+    /// column.
+    #[tokio::test]
+    async fn index_of_chunked_input_holds_whole_column_offsets() -> VortexResult<()> {
+        const LISTS: u32 = 30;
+        const LISTS_PER_CHUNK: usize = 7;
+        let mut ctx = SESSION.create_execution_ctx();
+        // Lists of zero to four elements.
+        let lengths: Vec<u32> = (0..LISTS).map(|list| list % 5).collect();
+        let chunks = lengths
+            .chunks(LISTS_PER_CHUNK)
+            .map(|lengths| {
+                let mut end = 0u32;
+                let offsets: Buffer<u32> = iter::once(0)
+                    .chain(lengths.iter().map(|length| {
+                        end += length;
+                        end
+                    }))
+                    .collect();
+                let elements: Buffer<i32> = (0..i32::try_from(end)?).collect();
+                Ok(ListArray::try_new(
+                    elements.into_array(),
+                    offsets.into_array(),
+                    Validity::NonNullable,
+                    &mut ctx,
+                )?
+                .into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let array = ChunkedArray::try_new(chunks, i32_list_dtype(false))?.into_array();
+
+        // An entry about every two elements, so entries fall inside every chunk.
+        let chunked: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+        let strategy = flat_list_strategy()
+            .with_elements(Arc::clone(&chunked))
+            .with_offsets(chunked)
+            .with_element_index_spacing(8);
+        let layout = write(&strategy, array).await?;
+        let index = layout.as_::<List>().element_index().clone();
+
+        let mut end = 0u64;
+        let starts: Vec<u64> = iter::once(0)
+            .chain(lengths.iter().map(|&length| {
+                end += u64::from(length);
+                end
+            }))
+            .collect();
+        assert_eq!(index.list_rows().first(), Some(&0));
+        assert_eq!(index.list_rows().last(), Some(&u64::from(LISTS)));
+        // Every chunk but the last holds seven lists, and more than seven lists have an entry.
+        assert!(
+            index.list_rows().len() > 2 * LISTS_PER_CHUNK,
+            "{index:?} has too few entries to fall inside every chunk"
+        );
+        for (&list, &element) in index.list_rows().iter().zip(index.element_rows()) {
+            assert_eq!(
+                element,
+                starts[usize::try_from(list)?],
+                "the entry of list {list} in {index:?}"
+            );
+        }
         Ok(())
     }
 
