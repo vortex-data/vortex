@@ -196,6 +196,7 @@ pub mod compressor {
     pub use vortex_btrblocks::CompressionSession;
     pub use vortex_btrblocks::CompressionSessionExt;
     pub use vortex_btrblocks::Scheme;
+    pub use vortex_btrblocks::SchemeExt;
     pub use vortex_btrblocks::SchemeId;
 }
 
@@ -747,6 +748,42 @@ mod test {
         assert_eq!(fsb.len(), 2);
         assert_eq!(fsb.value(0), b"0123456789abcdef");
         assert_eq!(fsb.value(1), b"fedcba9876543210");
+        Ok(())
+    }
+
+    #[test]
+    fn compressor_facade_excludes_scheme_by_id() -> VortexResult<()> {
+        use vortex::array::arrays::Dict;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::compressor::BtrBlocksCompressorBuilder as FacadeBuilder;
+        use vortex::compressor::CompressionSessionExt;
+        use vortex::compressor::SchemeExt;
+
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let strings = VarBinViewArray::from_iter_str(
+            (0..1024).map(|i| if i % 2 == 0 { "alpha" } else { "beta" }),
+        )
+        .into_array();
+
+        let default_compressed = FacadeBuilder::from_session(&session)
+            .build()
+            .compress(&strings, &mut ctx)?;
+        assert!(default_compressed.is::<Dict>());
+
+        let dict_id = session
+            .compression()
+            .schemes()
+            .into_iter()
+            .find(|scheme| scheme.scheme_name() == "vortex.string.dict")
+            .map(SchemeExt::id)
+            .expect("vortex.string.dict must be registered");
+        let without_dict = FacadeBuilder::from_session(&session)
+            .exclude_schemes([dict_id])
+            .build()
+            .compress(&strings, &mut ctx)?;
+        assert!(!without_dict.is::<Dict>());
+        assert_arrays_eq!(without_dict, strings, &mut ctx);
         Ok(())
     }
 }
