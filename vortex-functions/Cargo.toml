@@ -50,6 +50,7 @@ vortex-array = { path = "../vortex-array", default-features = false, features = 
 ] }
 vortex-hegel = { path = "../vortex-hegel" }
 vortex-json = { path = "../vortex-extensions/vortex-json", default-features = false }
+vortex-sequence = { path = "../encodings/sequence", default-features = false }
 vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
 vortex-tensor = { path = "../vortex-extensions/vortex-tensor", default-features = false }
 vortex-uuid = { path = "../vortex-extensions/vortex-uuid", default-features = false }

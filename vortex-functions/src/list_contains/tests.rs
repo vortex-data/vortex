@@ -68,6 +68,7 @@ use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
+use vortex_sequence::Sequence;
 use vortex_session::VortexSession;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
@@ -77,6 +78,7 @@ use super::ListContains;
 use super::MembershipOptions;
 use super::PreparedSet;
 use super::PreparedSetData;
+use super::fold;
 use super::process_matches;
 use crate::expr::in_list;
 use crate::expr::in_list_with_mode;
@@ -90,6 +92,7 @@ use crate::tests::slice_with_padding;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_array::initialize(&session);
+    vortex_sequence::initialize(&session);
     crate::initialize(&session);
     session
 });
@@ -1637,5 +1640,323 @@ fn test_constant_needle_ignores_null_value_bits(
         BoolArray::from_iter([null_element_result, Some(true), Some(false), Some(false)]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn test_any_bit_set_and_swar_fold_word_boundaries() {
+    // Exhaustively check every single bit position for SWAR helpers.
+    for bit in 0..64 {
+        let word = 1u64 << bit;
+        assert_eq!(fold::fold_u64_stride_2(word), 1u32 << (bit / 2));
+        assert_eq!(fold::fold_u64_stride_4(word), 1u16 << (bit / 4));
+        assert_eq!(fold::fold_u64_stride_8(word), 1u8 << (bit / 8));
+    }
+    assert_eq!(fold::fold_u64_stride_2(0), 0);
+    assert_eq!(fold::fold_u64_stride_4(0), 0);
+    assert_eq!(fold::fold_u64_stride_8(0), 0);
+    assert_eq!(fold::fold_u64_stride_2(u64::MAX), u32::MAX);
+    assert_eq!(fold::fold_u64_stride_4(u64::MAX), u16::MAX);
+    assert_eq!(fold::fold_u64_stride_8(u64::MAX), u8::MAX);
+    // Check all 256 byte-nonempty patterns for stride 8.
+    for pattern in 0u8..=u8::MAX {
+        let mut word = 0u64;
+        for byte_idx in 0..8 {
+            if (pattern >> byte_idx) & 1 != 0 {
+                word |= (1u64 << ((byte_idx * 3) % 8)) << (byte_idx * 8);
+            }
+        }
+        assert_eq!(fold::fold_u64_stride_8(word), pattern);
+    }
+
+    // Check `any_bit_set` across bit offsets 0..8, short buffers (< 8 bytes), and long ranges (> 64 bits).
+    let allocator = SESSION.create_execution_ctx().allocator().clone();
+    let total_bits = 200;
+    let raw = BitBuffer::collect_bool(total_bits, |idx| idx % 17 == 5 || idx == 199);
+    for bit_offset in 0..8 {
+        let sliced = raw.slice(bit_offset..total_bits);
+        let view = sliced.as_view();
+        assert_eq!(view.offset(), bit_offset);
+        let len = view.len();
+        for start in [0, 1, 5, 7, 8, 15, 63, 64, 120, len - 4, len] {
+            for end in [
+                start,
+                (start + 1).min(len),
+                (start + 7).min(len),
+                (start + 64).min(len),
+                (start + 130).min(len),
+                len,
+            ] {
+                let expected = (start..end).any(|idx| view.value(idx));
+                assert_eq!(
+                    fold::any_bit_set(view.inner(), view.offset(), start, end),
+                    expected,
+                    "bit_offset={bit_offset}, range={start}..{end}"
+                );
+            }
+        }
+
+        // Check `fold_constant_stride` for all strides and non-zero bit offsets.
+        for stride in [0usize, 1, 2, 3, 4, 5, 8, 9, 65] {
+            let list_len = len.checked_div(stride).unwrap_or(19);
+            let folded = fold::fold_constant_stride(&sliced, list_len, stride, allocator.clone());
+            let expected = BitBuffer::collect_bool(list_len, |idx| {
+                (idx * stride..(idx + 1) * stride).any(|pos| view.value(pos))
+            });
+            assert_eq!(folded, expected, "bit_offset={bit_offset}, stride={stride}");
+        }
+    }
+}
+
+#[rstest]
+#[case::stride_0(0, 0, 10)]
+#[case::stride_0_nonzero_base(3, 0, 10)]
+#[case::stride_1(0, 1, 70)]
+#[case::stride_2(0, 2, 65)]
+#[case::stride_4(0, 4, 33)]
+#[case::stride_8(0, 8, 17)]
+#[case::stride_3_nonzero_base(5, 3, 25)]
+#[case::stride_5_nonzero_base(2, 5, 19)]
+fn test_list_array_sequence_offsets(
+    #[case] base: u32,
+    #[case] stride: u32,
+    #[case] num_lists: usize,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let base_usize = base as usize;
+    let stride_usize = stride as usize;
+    let total_elems = base_usize + num_lists * stride_usize + 3;
+    let needle = 7i32;
+
+    // Place matching values at varied positions within lists, plus trailing/leading unused elements.
+    let raw_elems: Vec<Option<i32>> = (0..total_elems)
+        .map(|idx| {
+            if idx < base_usize || idx >= base_usize + num_lists * stride_usize {
+                // Unused leading/trailing elements match needle to verify slicing ignores them.
+                Some(needle)
+            } else if (idx - base_usize).is_multiple_of(11) {
+                None
+            } else if (idx - base_usize) % 7 == 3 {
+                Some(needle)
+            } else {
+                Some(i32::try_from(idx % 5).vortex_expect("mod 5 fits i32"))
+            }
+        })
+        .collect();
+
+    let elements = PrimitiveArray::from_option_iter(raw_elems.iter().copied()).into_array();
+    let offsets = Sequence::try_new_typed(base, stride, Nullability::NonNullable, num_lists + 1)?
+        .into_array();
+    let validity = Validity::from_iter((0..num_lists).map(|idx| idx % 6 != 4));
+    let list = ListArray::try_new(elements, offsets, validity, &mut ctx)?.into_array();
+
+    for options in [DEFAULT, SQL] {
+        // Test regular needle, all-missing needle, and null needle.
+        for needle_scalar in [
+            Scalar::primitive(needle, Nullability::NonNullable),
+            Scalar::primitive(999i32, Nullability::NonNullable),
+            Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+        ] {
+            let expected: Vec<Option<bool>> = (0..num_lists)
+                .map(|row| {
+                    if row % 6 == 4 {
+                        return None;
+                    }
+                    let slice = &raw_elems
+                        [base_usize + row * stride_usize..base_usize + (row + 1) * stride_usize];
+                    if needle_scalar.is_null() {
+                        return (slice.is_empty() && !options.sql_null_semantics).then_some(false);
+                    }
+                    let target = needle_scalar
+                        .as_primitive()
+                        .as_::<i32>()
+                        .vortex_expect("non-null i32 needle");
+                    let has_match = slice.contains(&Some(target));
+                    let has_null = slice.iter().any(Option::is_none);
+                    if has_match {
+                        Some(true)
+                    } else if options.sql_null_semantics && has_null {
+                        None
+                    } else {
+                        Some(false)
+                    }
+                })
+                .collect();
+
+            let expr = membership_expr(root(), lit(needle_scalar), options);
+            let actual = list.clone().apply(&expr)?;
+            assert_arrays_eq!(actual, BoolArray::from_iter(expected.clone()), &mut ctx);
+
+            // Also verify slicing a ListArray whose offsets are a Sequence.
+            let sliced = list.slice(1..num_lists - 1)?;
+            let sliced_actual = sliced.apply(&expr)?;
+            assert_arrays_eq!(
+                sliced_actual,
+                BoolArray::from_iter(expected[1..num_lists - 1].iter().copied()),
+                &mut ctx
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_list_array_sequence_constant_comparison_outcomes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let num_lists = 8usize;
+    let validity = Validity::from_iter((0..num_lists).map(|idx| idx % 3 != 1));
+
+    for stride in [0u32, 4] {
+        let offsets =
+            Sequence::try_new_typed(0u32, stride, Nullability::NonNullable, num_lists + 1)?
+                .into_array();
+        let total = num_lists * stride as usize;
+
+        // All elements match (Constant(Some(true)))
+        let all_match = ListArray::try_new(
+            ConstantArray::new(42i32, total).into_array(),
+            offsets.clone(),
+            validity.clone(),
+            &mut ctx,
+        )?
+        .into_array();
+        let expected_match: Vec<Option<bool>> = (0..num_lists)
+            .map(|idx| (idx % 3 != 1).then_some(stride > 0))
+            .collect();
+        assert_arrays_eq!(
+            all_match.apply(&list_contains(root(), lit(42i32)))?,
+            BoolArray::from_iter(expected_match),
+            &mut ctx
+        );
+
+        // All elements null (Constant(None))
+        let all_null = ListArray::try_new(
+            ConstantArray::new(
+                Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
+                total,
+            )
+            .into_array(),
+            offsets,
+            validity.clone(),
+            &mut ctx,
+        )?
+        .into_array();
+        let expected_default: Vec<Option<bool>> = (0..num_lists)
+            .map(|idx| (idx % 3 != 1).then_some(false))
+            .collect();
+        let expected_sql: Vec<Option<bool>> = (0..num_lists)
+            .map(|idx| (idx % 3 != 1 && stride == 0).then_some(false))
+            .collect();
+        assert_arrays_eq!(
+            all_null.clone().apply(&list_contains(root(), lit(42i32)))?,
+            BoolArray::from_iter(expected_default),
+            &mut ctx
+        );
+        assert_arrays_eq!(
+            all_null.apply(&in_list(lit(42i32), root()))?,
+            BoolArray::from_iter(expected_sql),
+            &mut ctx
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_list_array_sliced_variable_and_bool_bit_offset() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Variable-length ListArray with empty lists, null lists, null elements, and slicing.
+    let elements = PrimitiveArray::from_option_iter([
+        Some(9i32), // unused after slice
+        Some(1),
+        None,
+        Some(9), // list 1: [1, None, 9]
+        Some(2),
+        None, // list 2: [2, None]
+        // list 3: []
+        Some(9), // list 4 (null): [9]
+        Some(3),
+        Some(4), // list 5: [3, 4]
+        Some(9), // unused after slice
+    ])
+    .into_array();
+    let offsets = buffer![0u32, 1, 4, 6, 6, 7, 9, 10].into_array();
+    let validity = Validity::from_iter([true, true, true, true, false, true, true]);
+    let list = ListArray::try_new(elements, offsets, validity, &mut ctx)?.into_array();
+    let sliced = list.slice(1..6)?;
+
+    assert_arrays_eq!(
+        sliced.clone().apply(&list_contains(root(), lit(9i32)))?,
+        BoolArray::from_iter([Some(true), Some(false), Some(false), None, Some(false)]),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        sliced.clone().apply(&in_list(lit(9i32), root()))?,
+        BoolArray::from_iter([Some(true), None, Some(false), None, Some(false)]),
+        &mut ctx
+    );
+    // Null needle: empty list -> false for ListContains, null for InList.
+    let null_i32 = Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable));
+    assert_arrays_eq!(
+        sliced
+            .clone()
+            .apply(&list_contains(root(), lit(null_i32.clone())))?,
+        BoolArray::from_iter([None, None, Some(false), None, None]),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        sliced.apply(&in_list(lit(null_i32), root()))?,
+        BoolArray::from_iter([None::<bool>, None, None, None, None]),
+        &mut ctx
+    );
+
+    // Sliced BoolArray elements exercise non-zero BitBufferView offset in both ListArray and Sequence paths.
+    let raw_bools = BoolArray::from_iter([
+        true, true, true, // leading unused (offset 3!)
+        false, false, false, true, // list 0 (stride 4): true
+        false, false, false, false, // list 1: false
+        true, false, false, false, // list 2: true
+    ])
+    .into_array();
+    let seq_offsets =
+        Sequence::try_new_typed(3u32, 4u32, Nullability::NonNullable, 4)?.into_array();
+    let bool_list =
+        ListArray::try_new(raw_bools, seq_offsets, Validity::NonNullable, &mut ctx)?.into_array();
+    assert_arrays_eq!(
+        bool_list.apply(&list_contains(root(), lit(true)))?,
+        BoolArray::from_iter([true, false, true]),
+        &mut ctx
+    );
+
+    // Out-of-order and overlapping ListViewArray must still produce exact results.
+    let lv_elems =
+        PrimitiveArray::from_option_iter([Some(10i32), None, Some(20), Some(30), Some(10)])
+            .into_array();
+    let lv = ListViewArray::try_new(
+        lv_elems,
+        buffer![2u32, 0, 1, 3, 0].into_array(),
+        buffer![3u32, 2, 2, 0, 5].into_array(),
+        Validity::from_iter([true, true, true, true, false]),
+        &mut ctx,
+    )?
+    .into_array();
+    // Row 0: [20, 30, 10] -> true
+    // Row 1: [10, None] -> true
+    // Row 2: [None, 20] -> false (default) / None (SQL)
+    // Row 3: [] -> false
+    // Row 4: null -> None
+    assert_arrays_eq!(
+        lv.clone().apply(&list_contains(root(), lit(10i32)))?,
+        BoolArray::from_iter([Some(true), Some(true), Some(false), Some(false), None]),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        lv.apply(&in_list(lit(10i32), root()))?,
+        BoolArray::from_iter([Some(true), Some(true), None, Some(false), None]),
+        &mut ctx
+    );
+
     Ok(())
 }
