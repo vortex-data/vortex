@@ -32,6 +32,11 @@ vortex-utils = { workspace = true }
 object_store = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-vortex = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-io = { workspace = true, features = ["object_store", "tokio"] }
+vortex = { path = "../vortex" }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-io = { path = "../vortex-io", default-features = false, features = [
+    "object_store",
+    "tokio",
+] }
