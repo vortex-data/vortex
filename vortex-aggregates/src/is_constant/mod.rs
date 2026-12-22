@@ -33,8 +33,6 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::CompareMode;
-use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
@@ -42,7 +40,6 @@ use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -58,37 +55,6 @@ use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
 use crate::min_max::has_nan_values;
-
-/// Check if two arrays of the same length have equal values at every position (null-safe).
-///
-/// Two positions are considered equal if they are both null, or both non-null with the same value.
-// TODO(ngates): move this function out when we have any/all aggregate functions.
-fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    debug_assert_eq!(a.len(), b.len());
-    if a.is_empty() {
-        return Ok(true);
-    }
-
-    // Check validity masks match (null positions must be identical).
-    let a_mask = a.validity()?.execute_mask(a.len(), ctx)?;
-    let b_mask = b.validity()?.execute_mask(b.len(), ctx)?;
-    if a_mask != b_mask {
-        return Ok(false);
-    }
-
-    let valid_count = a_mask.true_count();
-    if valid_count == 0 {
-        // Both all-null → equal.
-        return Ok(true);
-    }
-
-    // Compare values element-wise. Result is null where both inputs are null,
-    // true/false where both are valid.
-    let eq_result = a.compare(b.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-    let eq_result = eq_result.fill_null(false)?.execute::<Mask>(ctx)?;
-
-    Ok(eq_result.true_count() == valid_count)
-}
 
 /// Compute whether an array has constant values.
 ///
@@ -520,6 +486,8 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::DeserializeMetadata;
+    use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray as _;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::Accumulator;
@@ -534,6 +502,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
@@ -543,13 +512,18 @@ mod tests {
     use vortex_array::arrays::runend::RunEnd;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::MapBuilder;
+    use vortex_array::dtype::Claim;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtDType;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ExtVTable;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar::ScalarValue;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
     use vortex_array::stats::StatsProviderExt;
@@ -558,6 +532,7 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_session::registry::CachedId;
 
     use crate::is_constant::IsConstant;
     use crate::is_constant::IsConstantPartial;
@@ -1085,6 +1060,78 @@ mod tests {
             array.statistics().get_as::<bool>(Stat::IsConstant),
             Precision::Absent
         );
+        Ok(())
+    }
+
+    /// An `i64` extension that holds no claims, so `compare` rejects it.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    struct Opaque;
+
+    impl ExtVTable for Opaque {
+        type Metadata = EmptyMetadata;
+        type StoredMetadata = Self::Metadata;
+        type NativeValue<'a> = i64;
+
+        fn id(&self) -> ExtId {
+            static ID: CachedId = CachedId::new("vortex.test.is_constant_opaque");
+            *ID
+        }
+
+        fn serialize_metadata(&self, _metadata: &Self::Metadata) -> VortexResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn deserialize_metadata(&self, bytes: &[u8]) -> VortexResult<Self::StoredMetadata> {
+            EmptyMetadata::deserialize(bytes)
+        }
+
+        fn metadata_from_storage(
+            &self,
+            stored_metadata: Self::StoredMetadata,
+            _storage_dtype: &DType,
+        ) -> VortexResult<Self::Metadata> {
+            Ok(stored_metadata)
+        }
+
+        fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+            DType::Primitive(PType::I64, Nullability::NonNullable)
+        }
+
+        fn unpack_native<'a>(
+            _ext_dtype: &'a ExtDType<Self>,
+            storage_value: &'a ScalarValue,
+        ) -> VortexResult<Self::NativeValue<'a>> {
+            storage_value.as_primitive().cast::<i64>()
+        }
+    }
+
+    /// Lists compare their elements the way the rest of `is_constant` compares values, so the
+    /// verdict does not depend on whether the element dtype holds the `Eq` claim.
+    #[rstest]
+    #[case::constant(buffer![1i64, 2, 1, 2, 1, 2], true)]
+    #[case::last_list_differs(buffer![1i64, 2, 1, 2, 1, 3], false)]
+    fn lists_of_claimless_extension(
+        #[case] values: Buffer<i64>,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements =
+            ExtensionArray::try_new_from_vtable(Opaque, EmptyMetadata, values.into_array())?
+                .into_array();
+        assert!(!elements.dtype().holds(Claim::Eq));
+
+        let fixed = FixedSizeListArray::try_new(elements.clone(), 2, Validity::NonNullable, 3)?
+            .into_array();
+        let list = ListArray::try_new(
+            elements,
+            buffer![0u32, 2, 4, 6].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+
+        assert_eq!(is_constant(&fixed, &mut ctx)?, expected);
+        assert_eq!(is_constant(&list, &mut ctx)?, expected);
         Ok(())
     }
 }
