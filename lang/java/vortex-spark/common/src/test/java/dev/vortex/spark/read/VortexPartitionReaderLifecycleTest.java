@@ -32,11 +32,14 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.IntStream;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.spark.paths.SparkPath;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.execution.datasources.PartitionedFile;
 import org.apache.spark.sql.sources.Filter;
+import org.apache.spark.sql.sources.In;
+import org.apache.spark.sql.sources.LessThan;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.vectorized.ColumnVector;
@@ -97,6 +100,17 @@ final class VortexPartitionReaderLifecycleTest {
         assertNull(field(reader, "scan"));
         assertNull(field(reader, "currentReader"));
         assertNull(field(reader, "currentBatch"));
+    }
+
+    @Test
+    void theScanOutlivesTheClosedFilter() throws Exception {
+        Object[] values = IntStream.range(11, 100).boxed().toArray();
+        try (VortexPartitionReader reader = open(new In("value", values), new LessThan("value", 12))) {
+            assertTrue(reader.next());
+            assertEquals(1, reader.get().numRows());
+            assertEquals(11, reader.get().column(0).getInt(0));
+            assertFalse(reader.next());
+        }
     }
 
     @Test
@@ -197,7 +211,7 @@ final class VortexPartitionReaderLifecycleTest {
         }
     }
 
-    private VortexPartitionReader open() throws IOException {
+    private VortexPartitionReader open(Filter... filters) throws IOException {
         long length = Files.size(file);
         PartitionedFile split = new PartitionedFile(
                 InternalRow.empty(),
@@ -215,7 +229,7 @@ final class VortexPartitionReaderLifecycleTest {
                 new StructType(),
                 VortexIo.create(OPTIONS, new Configuration()),
                 OPTIONS,
-                new Filter[0],
+                filters,
                 true);
     }
 

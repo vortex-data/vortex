@@ -18,7 +18,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import org.apache.spark.sql.sources.AlwaysFalse;
 import org.apache.spark.sql.sources.AlwaysTrue;
@@ -66,11 +68,33 @@ public final class SparkFilterToVortexExpression {
 
     /** Returns whether the complete filter can be evaluated by Vortex for {@code dataSchema}. */
     public static boolean isPushable(Filter filter, StructType dataSchema) {
-        return convert(filter, dataSchema).isPresent();
+        try (Owned owned = new Owned()) {
+            return convert(filter, dataSchema, owned).isPresent();
+        }
     }
 
-    /** Converts a filter, returning empty when its operator, column, or literal is unsupported. */
-    public static Optional<Expression> convert(Filter filter, StructType dataSchema) {
+    /**
+     * Converts the conjunction of {@code filters}, leaving out each one whose operator, column, or literal is
+     * unsupported, or returns empty when all are. The caller closes the expression.
+     */
+    static Optional<Expression> convert(Filter[] filters, StructType dataSchema) {
+        try (Owned owned = new Owned()) {
+            List<Expression> converted = new ArrayList<>(filters.length);
+            for (Filter filter : filters) {
+                convert(filter, dataSchema, owned).ifPresent(converted::add);
+            }
+            return converted.isEmpty()
+                    ? Optional.empty()
+                    : Optional.of(Expression.and(converted.toArray(new Expression[0])));
+        }
+    }
+
+    private static Optional<Expression> convert(Filter filter, StructType dataSchema, Owned owned) {
+        return convertNode(filter, dataSchema, owned).map(owned::add);
+    }
+
+    /** Converts {@code filter}. {@code owned} holds all it creates but the result, which the caller adds. */
+    private static Optional<Expression> convertNode(Filter filter, StructType dataSchema, Owned owned) {
         if (filter instanceof AlwaysTrue) {
             return Optional.of(Expression.literal(true));
         }
@@ -78,59 +102,60 @@ public final class SparkFilterToVortexExpression {
             return Optional.of(Expression.literal(false));
         }
         if (filter instanceof And and) {
-            return combine(and.left(), and.right(), dataSchema, true);
+            return combine(and.left(), and.right(), dataSchema, true, owned);
         }
         if (filter instanceof Or or) {
-            return combine(or.left(), or.right(), dataSchema, false);
+            return combine(or.left(), or.right(), dataSchema, false, owned);
         }
         if (filter instanceof Not not) {
-            return convert(not.child(), dataSchema).map(Expression::not);
+            return convert(not.child(), dataSchema, owned).map(Expression::not);
         }
         if (filter instanceof IsNull isNull) {
-            return column(isNull, isNull.attribute(), dataSchema).map(Expression::isNull);
+            return column(isNull, isNull.attribute(), dataSchema, owned).map(Expression::isNull);
         }
         if (filter instanceof IsNotNull isNotNull) {
-            return column(isNotNull, isNotNull.attribute(), dataSchema).map(Expression::isNotNull);
+            return column(isNotNull, isNotNull.attribute(), dataSchema, owned).map(Expression::isNotNull);
         }
         if (filter instanceof EqualTo equal) {
-            return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, false);
+            return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, false, owned);
         }
         if (filter instanceof EqualNullSafe equal) {
             if (equal.value() == null) {
-                return column(equal, equal.attribute(), dataSchema).map(Expression::isNull);
+                return column(equal, equal.attribute(), dataSchema, owned).map(Expression::isNull);
             }
-            return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, true);
+            return comparison(equal, equal.attribute(), equal.value(), dataSchema, BinaryOp.EQ, true, owned);
         }
         if (filter instanceof GreaterThan greater) {
-            return comparison(greater, greater.attribute(), greater.value(), dataSchema, BinaryOp.GT, false);
+            return comparison(greater, greater.attribute(), greater.value(), dataSchema, BinaryOp.GT, false, owned);
         }
         if (filter instanceof GreaterThanOrEqual greater) {
-            return comparison(greater, greater.attribute(), greater.value(), dataSchema, BinaryOp.GTE, false);
+            return comparison(greater, greater.attribute(), greater.value(), dataSchema, BinaryOp.GTE, false, owned);
         }
         if (filter instanceof LessThan less) {
-            return comparison(less, less.attribute(), less.value(), dataSchema, BinaryOp.LT, false);
+            return comparison(less, less.attribute(), less.value(), dataSchema, BinaryOp.LT, false, owned);
         }
         if (filter instanceof LessThanOrEqual less) {
-            return comparison(less, less.attribute(), less.value(), dataSchema, BinaryOp.LTE, false);
+            return comparison(less, less.attribute(), less.value(), dataSchema, BinaryOp.LTE, false, owned);
         }
         if (filter instanceof In in) {
-            return convertIn(in, dataSchema);
+            return convertIn(in, dataSchema, owned);
         }
         if (filter instanceof StringStartsWith startsWith) {
-            return stringMatch(startsWith, startsWith.attribute(), startsWith.value(), dataSchema, false, true);
+            return stringMatch(startsWith, startsWith.attribute(), startsWith.value(), dataSchema, false, true, owned);
         }
         if (filter instanceof StringEndsWith endsWith) {
-            return stringMatch(endsWith, endsWith.attribute(), endsWith.value(), dataSchema, true, false);
+            return stringMatch(endsWith, endsWith.attribute(), endsWith.value(), dataSchema, true, false, owned);
         }
         if (filter instanceof StringContains contains) {
-            return stringMatch(contains, contains.attribute(), contains.value(), dataSchema, true, true);
+            return stringMatch(contains, contains.attribute(), contains.value(), dataSchema, true, true, owned);
         }
         return Optional.empty();
     }
 
-    private static Optional<Expression> combine(Filter left, Filter right, StructType dataSchema, boolean conjunction) {
-        Optional<Expression> convertedLeft = convert(left, dataSchema);
-        Optional<Expression> convertedRight = convert(right, dataSchema);
+    private static Optional<Expression> combine(
+            Filter left, Filter right, StructType dataSchema, boolean conjunction, Owned owned) {
+        Optional<Expression> convertedLeft = convert(left, dataSchema, owned);
+        Optional<Expression> convertedRight = convert(right, dataSchema, owned);
         if (convertedLeft.isEmpty() || convertedRight.isEmpty()) {
             return Optional.empty();
         }
@@ -141,60 +166,78 @@ public final class SparkFilterToVortexExpression {
     }
 
     private static Optional<Expression> comparison(
-            Filter filter, String attribute, Object value, StructType dataSchema, BinaryOp op, boolean nullSafe) {
-        Optional<ResolvedColumn> column = resolveColumn(filter, attribute, dataSchema);
+            Filter filter,
+            String attribute,
+            Object value,
+            StructType dataSchema,
+            BinaryOp op,
+            boolean nullSafe,
+            Owned owned) {
+        Optional<ResolvedColumn> column = resolveColumn(filter, attribute, dataSchema, owned);
         if (column.isEmpty() || (value == null && !nullSafe)) {
             return Optional.empty();
         }
-        Optional<Expression> literal = literal(value, column.get().dataType());
+        Optional<Expression> literal = literal(value, column.get().dataType(), owned);
         return literal.map(expression -> {
             Expression field = column.get().expression();
             Expression comparison = compare(op, column.get().dataType(), field, expression);
             // Null-safe equality must return false for a null field, including beneath NOT.
-            return nullSafe ? Expression.and(Expression.isNotNull(field), comparison) : comparison;
+            return nullSafe
+                    ? Expression.and(owned.add(Expression.isNotNull(field)), owned.add(comparison))
+                    : comparison;
         });
     }
 
-    private static Optional<Expression> convertIn(In in, StructType dataSchema) {
-        Optional<ResolvedColumn> column = resolveColumn(in, in.attribute(), dataSchema);
+    private static Optional<Expression> convertIn(In in, StructType dataSchema, Owned owned) {
+        Optional<ResolvedColumn> column = resolveColumn(in, in.attribute(), dataSchema, owned);
         if (column.isEmpty()) {
             return Optional.empty();
         }
         DataType dataType = column.get().dataType();
         Expression field = column.get().expression();
+        Object[] values = Arrays.stream(in.values()).filter(Objects::nonNull).toArray();
+        boolean holdsNull = values.length < in.values().length;
 
-        List<Expression> elements = new ArrayList<>(in.values().length);
-        boolean holdsNull = false;
-        for (Object value : in.values()) {
-            if (value == null) {
-                holdsNull = true;
-                continue;
-            }
-            Optional<Expression> literal = literal(value, dataType);
-            if (literal.isEmpty()) {
-                return Optional.empty();
-            }
-            elements.add(literal.get());
-        }
-
-        if (elements.size() == 1 && !holdsNull) {
-            return Optional.of(compare(BinaryOp.EQ, dataType, field, elements.get(0)));
+        if (values.length == 1 && !holdsNull) {
+            return literal(values[0], dataType, owned).map(literal -> compare(BinaryOp.EQ, dataType, field, literal));
         }
 
         // A null element keeps SQL's three-valued IN, so a non-match beneath NOT stays null rather than true. The
         // native set answers a list of any length in one pass, where an OR of equalities grows with the list. Float
         // elements compare with Spark semantics; see compare(...).
-        Optional<Expression> elementType = literal(null, dataType);
+        return listLiteral(values, holdsNull, dataType, owned)
+                .map(list -> Expression.in(field, owned.add(list), SPARK_FLOAT_ORDER));
+    }
+
+    /** A list of {@code values}, none of them null, and of a null if {@code withNull}. */
+    private static Optional<Expression> listLiteral(Object[] values, boolean withNull, DataType dataType, Owned owned) {
+        Optional<Expression> elementType = literal(null, dataType, owned);
         if (elementType.isEmpty()) {
             return Optional.empty();
         }
-        if (holdsNull) {
+        if (dataType instanceof StringType) {
+            // One native call, rather than one and an expression for each value.
+            String[] strings = new String[values.length];
+            for (int i = 0; i < values.length; i++) {
+                if (!isString(values[i])) {
+                    return Optional.empty();
+                }
+                strings[i] = values[i].toString();
+            }
+            return Optional.of(Expression.literalStringList(elementType.get(), withNull, strings));
+        }
+        List<Expression> elements = new ArrayList<>(values.length + 1);
+        for (Object value : values) {
+            Optional<Expression> literal = literal(value, dataType, owned);
+            if (literal.isEmpty()) {
+                return Optional.empty();
+            }
+            elements.add(literal.get());
+        }
+        if (withNull) {
             elements.add(elementType.get());
         }
-        return Optional.of(Expression.in(
-                field,
-                Expression.literalList(elementType.get(), holdsNull, elements.toArray(new Expression[0])),
-                SPARK_FLOAT_ORDER));
+        return Optional.of(Expression.literalList(elementType.get(), withNull, elements.toArray(new Expression[0])));
     }
 
     /**
@@ -218,16 +261,14 @@ public final class SparkFilterToVortexExpression {
             String value,
             StructType dataSchema,
             boolean leadingWildcard,
-            boolean trailingWildcard) {
-        Optional<ResolvedColumn> column = resolveColumn(filter, attribute, dataSchema);
+            boolean trailingWildcard,
+            Owned owned) {
+        Optional<ResolvedColumn> column = resolveColumn(filter, attribute, dataSchema, owned);
         if (column.isEmpty() || !(column.get().dataType() instanceof StringType)) {
             return Optional.empty();
         }
-        return Optional.of(Expression.like(
-                column.get().expression(),
-                Expression.literal(likePattern(value, leadingWildcard, trailingWildcard)),
-                false,
-                false));
+        Expression pattern = owned.add(Expression.literal(likePattern(value, leadingWildcard, trailingWildcard)));
+        return Optional.of(Expression.like(column.get().expression(), pattern, false, false));
     }
 
     private static String likePattern(String value, boolean leadingWildcard, boolean trailingWildcard) {
@@ -248,11 +289,12 @@ public final class SparkFilterToVortexExpression {
         return pattern.toString();
     }
 
-    private static Optional<Expression> column(Filter filter, String attribute, StructType schema) {
-        return resolveColumn(filter, attribute, schema).map(ResolvedColumn::expression);
+    private static Optional<Expression> column(Filter filter, String attribute, StructType schema, Owned owned) {
+        return resolveColumn(filter, attribute, schema, owned).map(ResolvedColumn::expression);
     }
 
-    private static Optional<ResolvedColumn> resolveColumn(Filter filter, String attribute, StructType schema) {
+    private static Optional<ResolvedColumn> resolveColumn(
+            Filter filter, String attribute, StructType schema, Owned owned) {
         String[][] references = filter.v2references();
         if (references.length != 1 || references[0].length == 0) {
             return Optional.empty();
@@ -269,7 +311,7 @@ public final class SparkFilterToVortexExpression {
             }
             current = field.dataType();
         }
-        return Optional.of(new ResolvedColumn(Expression.column(parts), current));
+        return Optional.of(new ResolvedColumn(owned.add(Expression.column(parts)), current));
     }
 
     private static StructField findField(StructType schema, String name) {
@@ -279,6 +321,10 @@ public final class SparkFilterToVortexExpression {
             }
         }
         return null;
+    }
+
+    private static Optional<Expression> literal(Object value, DataType dataType, Owned owned) {
+        return literal(value, dataType).map(owned::add);
     }
 
     private static Optional<Expression> literal(Object value, DataType dataType) {
@@ -312,7 +358,7 @@ public final class SparkFilterToVortexExpression {
             if (value == null) {
                 return Optional.of(Expression.nullLiteral(Expression.DType.UTF8));
             }
-            if (value instanceof CharSequence || value instanceof UTF8String) {
+            if (isString(value)) {
                 return Optional.of(Expression.literal(value.toString()));
             }
             return Optional.empty();
@@ -366,6 +412,10 @@ public final class SparkFilterToVortexExpression {
         return Optional.empty();
     }
 
+    private static boolean isString(Object value) {
+        return value instanceof CharSequence || value instanceof UTF8String;
+    }
+
     private static Optional<Expression> numericLiteral(
             Object value, Expression.DType nullType, NumericExpression factory) {
         if (value == null) {
@@ -415,6 +465,24 @@ public final class SparkFilterToVortexExpression {
                     Math.multiplyExact(instant.getEpochSecond(), 1_000_000L), instant.getNano() / 1_000L));
         } catch (ArithmeticException ignored) {
             return Optional.empty();
+        }
+    }
+
+    /**
+     * The expressions one conversion creates. Each holds a reference to the native expressions it was built from, so
+     * closing the converted filter frees a long list only once all of them are closed.
+     */
+    private static final class Owned implements AutoCloseable {
+        private final List<Expression> expressions = new ArrayList<>();
+
+        private Expression add(Expression expression) {
+            expressions.add(expression);
+            return expression;
+        }
+
+        @Override
+        public void close() {
+            expressions.forEach(Expression::close);
         }
     }
 
