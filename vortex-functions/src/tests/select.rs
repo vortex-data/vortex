@@ -20,10 +20,12 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
+use vortex_array::dtype::PType::U8;
 use vortex_array::dtype::StructFields;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
@@ -367,4 +369,29 @@ fn get_item_select_rejects_removed_field(#[case] selected: Expression) {
             .apply(&get_item("a", selected))
             .is_err()
     );
+}
+
+/// Rows read one at a time agree with batch execution, which never evaluates a dropped field.
+#[rstest]
+#[case::include(FieldSelection::Include(FieldNames::from(["b"])))]
+#[case::exclude(FieldSelection::Exclude(FieldNames::from(["a"])))]
+fn select_scalar_skips_dropped_fields(#[case] selection: FieldSelection) -> VortexResult<()> {
+    // Casting 300 to u8 fails whenever its values are computed.
+    let failing = ScalarFnArray::try_new(
+        Cast.bind(DType::Primitive(U8, Nullability::NonNullable)),
+        [buffer![300i32].into_array()],
+    )?
+    .into_array();
+    let array = StructArray::from_fields(&[("a", failing), ("b", buffer![7i32].into_array())])?;
+    let selected =
+        ScalarFnArray::try_new(Select.bind(selection), [array.into_array()])?.into_array();
+    let expected = StructArray::from_fields(&[("b", buffer![7i32].into_array())])?.into_array();
+
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_eq!(
+        selected.execute_scalar(0, &mut ctx)?,
+        expected.execute_scalar(0, &mut ctx)?
+    );
+    assert_arrays_eq!(selected, expected, &mut ctx);
+    Ok(())
 }
