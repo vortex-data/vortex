@@ -201,11 +201,7 @@ fn open_memory_mapped(
         // while mapped gives wrong data or SIGBUS, as with any memory-mapped reader.
         let mmap = unsafe { Mmap::map(&file)? };
 
-        let mut options = session().open_options();
-        if let Some(footer) = footer {
-            options = options.with_footer(footer);
-        }
-        options.open_buffer(ByteBuffer::from(mmap))
+        memory_map_open_options(footer).open_buffer(ByteBuffer::from(mmap))
     };
 
     let vxf = if has_footer {
@@ -284,10 +280,23 @@ pub fn open_readable(
     })
 }
 
-/// Open options with the segment cache that the caller asked for.
+/// Open options for a memory-mapped local file.
+///
+/// The page cache serves segments directly, while layout reader caching avoids rebuilding the
+/// reader tree and re-reading zone maps or dictionary values across scans.
+fn memory_map_open_options(footer: Option<Footer>) -> VortexOpenOptions {
+    let mut options = session().open_options().with_layout_reader_cache();
+    if let Some(footer) = footer {
+        options = options.with_footer(footer);
+    }
+    options
+}
+
+/// Open options with the caching behavior that the caller asked for.
 ///
 /// A shared `segment_cache` needs a `cache_key`. Without one, each file gets a private cache,
-/// unless `without_segment_cache` is set.
+/// unless `without_segment_cache` is set. Layout reader caching is enabled alongside the segment
+/// cache and skipped when `without_segment_cache` is set to honor the memory-constrained contract.
 fn open_options(
     without_segment_cache: bool,
     segment_cache: Option<&PySegmentCache>,
@@ -299,9 +308,9 @@ fn open_options(
         (Some(_), _) if without_segment_cache => Err(PyValueError::new_err(
             "segment_cache cannot be combined with without_segment_cache=True",
         )),
-        (Some(cache), Some(key)) => {
-            Ok(options.with_segment_cache(Arc::new(cache.cache.for_file(key))))
-        }
+        (Some(cache), Some(key)) => Ok(options
+            .with_layout_reader_cache()
+            .with_segment_cache(Arc::new(cache.cache.for_file(key)))),
         (Some(_), None) => Err(PyValueError::new_err(
             "segment_cache requires a cache_key that identifies the file's contents",
         )),
@@ -309,9 +318,11 @@ fn open_options(
         (None, None) if without_segment_cache => Ok(options),
         // A private cache holds only this file, so any key will do. It serves re-reads of this
         // one file, where TinyLFU keeps a stable hot set that LRU would evict on every pass.
-        (None, None) => Ok(options.with_segment_cache(Arc::new(
-            MokaSegmentCache::new(256 << 20, SegmentEviction::TinyLfu).for_file(""),
-        ))),
+        (None, None) => Ok(options
+            .with_layout_reader_cache()
+            .with_segment_cache(Arc::new(
+                MokaSegmentCache::new(256 << 20, SegmentEviction::TinyLfu).for_file(""),
+            ))),
     }
 }
 
@@ -738,5 +749,89 @@ impl<'py> FromPyObject<'_, 'py> for PyIntoProjection {
         Err(PyTypeError::new_err(
             "projection must be a list of strings or a vortex.Expr",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex::array::IntoArray;
+    use vortex::array::VortexSessionExecute;
+    use vortex::array::assert_arrays_eq;
+    use vortex::array::iter::ArrayIteratorExt;
+    use vortex::buffer::Buffer;
+    use vortex::buffer::ByteBuffer;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::error::VortexResult;
+    use vortex::error::vortex_bail;
+    use vortex::file::WriteOptionsSessionExt;
+    use vortex::io::runtime::BlockingRuntime;
+
+    use super::PySegmentCache;
+    use super::memory_map_open_options;
+    use super::open_options;
+    use crate::current_runtime;
+    use crate::session::session;
+
+    fn sample_vortex_bytes() -> VortexResult<ByteBuffer> {
+        let array = Buffer::from(vec![10i64, 20, 30, 40]).into_array();
+        let mut buf = ByteBufferMut::empty();
+        current_runtime().block_on(async {
+            session()
+                .write_options()
+                .write(&mut buf, array.to_array_stream())
+                .await
+        })?;
+        Ok(buf.freeze())
+    }
+
+    #[test]
+    fn test_layout_reader_cache_enabled_by_default_and_for_shared_and_mmap() -> VortexResult<()> {
+        let bytes = sample_vortex_bytes()?;
+        let expected = Buffer::from(vec![10i64, 20, 30, 40]).into_array();
+
+        let Ok(default_opts) = open_options(false, None, None) else {
+            vortex_bail!("default open_options unexpectedly failed");
+        };
+        let default_file = current_runtime().block_on(default_opts.open_read(bytes.clone()))?;
+        assert!(Arc::ptr_eq(
+            &default_file.layout_reader()?,
+            &default_file.layout_reader()?,
+        ));
+        for _ in 0..2 {
+            let scanned = default_file
+                .scan()?
+                .into_array_iter(&current_runtime())?
+                .read_all()?;
+            assert_arrays_eq!(scanned, expected, &mut session().create_execution_ctx());
+        }
+
+        let shared_cache = PySegmentCache::new(1 << 20);
+        let Ok(shared_opts) = open_options(false, Some(&shared_cache), Some("k")) else {
+            vortex_bail!("shared-cache open_options unexpectedly failed");
+        };
+        let shared_file = current_runtime().block_on(shared_opts.open_read(bytes.clone()))?;
+        assert!(Arc::ptr_eq(
+            &shared_file.layout_reader()?,
+            &shared_file.layout_reader()?,
+        ));
+
+        let mmap_file = memory_map_open_options(None).open_buffer(bytes.clone())?;
+        assert!(Arc::ptr_eq(
+            &mmap_file.layout_reader()?,
+            &mmap_file.layout_reader()?,
+        ));
+
+        let Ok(uncached_opts) = open_options(true, None, None) else {
+            vortex_bail!("without_segment_cache open_options unexpectedly failed");
+        };
+        let uncached_file = current_runtime().block_on(uncached_opts.open_read(bytes))?;
+        assert!(!Arc::ptr_eq(
+            &uncached_file.layout_reader()?,
+            &uncached_file.layout_reader()?,
+        ));
+
+        Ok(())
     }
 }
