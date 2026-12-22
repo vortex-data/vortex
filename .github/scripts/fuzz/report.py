@@ -31,8 +31,8 @@ PANIC = re.compile(
 )
 SANITIZER = re.compile(r"ERROR: ()(\w+: [^\n]+)")
 STACKS = [
-    re.compile(r"^stack backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
     re.compile(r"^Backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
+    re.compile(r"^stack backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
     re.compile(r"((?:^[ \t]*#\d+ 0x[^\n]+\n?)+)", re.M),
 ]
 HARNESS = re.compile(r"^Running: [^\n]*\n(.*?)^(?:thread |=+$|==\d+==)", re.M | re.S)

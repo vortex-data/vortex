@@ -42,6 +42,7 @@ use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::array::arbitrary_array;
+use vortex_fuzz::init_tracing;
 
 /// Upper bound on rows executed from decoded IPC arrays to avoid slow or large canonicalization in
 /// fuzzing. `ArrayParts::decode` intentionally runs before this check so lazy deserializers still
@@ -241,7 +242,9 @@ fn fuzz_scalar_value_proto_bytes(bytes: &[u8], dtype: &DType) {
     drop(ScalarValue::from_proto_bytes(bytes, dtype, &SESSION));
 }
 
-fuzz_target!(|input: FuzzWireSafety| -> Corpus {
+fuzz_target!(
+    init: init_tracing(),
+    |input: FuzzWireSafety| -> Corpus {
     run_wire_safety(input);
     Corpus::Keep
 });

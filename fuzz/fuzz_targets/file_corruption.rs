@@ -12,6 +12,7 @@ use vortex_file::OpenOptionsSessionExt;
 use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::corruption::run_prepared_corruption;
+use vortex_fuzz::init_tracing;
 
 fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     let iter = SESSION
@@ -25,4 +26,6 @@ fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     Ok(())
 }
 
-fuzz_target!(|data: &[u8]| -> Corpus { run_prepared_corruption(data, read_corrupted) });
+fuzz_target!(
+    init: init_tracing(),
+    |data: &[u8]| -> Corpus { run_prepared_corruption(data, read_corrupted) });

@@ -55,6 +55,7 @@ use vortex_arrow::test_harness::check_containers;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_fuzz::init_tracing;
 use vortex_fuzz::variant::encode;
 use vortex_fuzz::variant::unshredded;
 use vortex_json::Json;
@@ -552,4 +553,6 @@ fn arbitrary_array(
     Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
 }
 
-fuzz_target!(|case: ArrowRoundTrip| case.check());
+fuzz_target!(
+    init: init_tracing(),
+    |case: ArrowRoundTrip| case.check());
