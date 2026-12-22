@@ -10,6 +10,7 @@ use std::sync::Arc;
 use bit_vec::BitVec;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::future::Either;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
 use vortex_array::expr::BoundExpression;
@@ -29,35 +30,58 @@ pub(crate) type SplitFuture = BoxFuture<'static, VortexResult<Option<ArrayRef>>>
 
 /// The caller must exclude empty masks before task construction.
 pub(crate) fn split_exec(ctx: &Arc<TaskContext>, read_mask: RowMask) -> VortexResult<SplitFuture> {
+    prepare_split(ctx, read_mask, false)
+}
+
+/// A stream builds all its splits together. If the footer supplied the zone tables, register
+/// the surviving projections together too, before any filter starts reading data.
+pub(super) fn stream_split(
+    ctx: &Arc<TaskContext>,
+    read_mask: RowMask,
+) -> VortexResult<SplitFuture> {
+    let eager = ctx.filter.as_ref().is_some_and(|filter| {
+        (0..filter.conjuncts().len()).all(|i| filter.dynamic_updates(i).is_none())
+    });
+    prepare_split(ctx, read_mask, eager)
+}
+
+fn prepare_split(
+    ctx: &Arc<TaskContext>,
+    read_mask: RowMask,
+    eager: bool,
+) -> VortexResult<SplitFuture> {
     if ctx.recorder.is_some() {
-        split_exec_inner::<true>(ctx, read_mask)
+        split_exec_inner::<true>(ctx, read_mask, eager)
     } else {
-        split_exec_inner::<false>(ctx, read_mask)
+        split_exec_inner::<false>(ctx, read_mask, eager)
     }
 }
 
 fn split_exec_inner<const TRACK_COUNTERS: bool>(
     ctx: &Arc<TaskContext>,
     read_mask: RowMask,
+    eager: bool,
 ) -> VortexResult<SplitFuture> {
     let row_range = read_mask.row_range();
     let row_mask = read_mask.mask().clone();
     if ctx.filter.is_none() {
         return split_projection::<TRACK_COUNTERS>(ctx, &row_range, row_mask);
     }
-    let filter_mask = build_filter_mask::<TRACK_COUNTERS>(ctx, &row_range, row_mask);
+    let prepare = prepare_filtered::<TRACK_COUNTERS>(Arc::clone(ctx), row_range, row_mask);
+    if !eager {
+        return Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
+            prepare.await?.await
+        }));
+    }
 
-    // Construct the projection before the filter has run so the reader can prefetch its I/O.
-    let projection =
-        ctx.reader
-            .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
-    let session = ctx.session.clone();
-    Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
-        if filter_mask.await?.all_false() {
-            return Ok(None);
-        }
-        projection.await?.optimize_ctx(&session).map(Some)
-    }))
+    // Resume pending pruning in the split task. Never wait for I/O during construction.
+    let mut prepare = Box::pin(prepare);
+    match prepare.as_mut().now_or_never() {
+        Some(task) => Ok(attempted::<TRACK_COUNTERS>(ctx, task?)),
+        None => Ok(attempted::<TRACK_COUNTERS>(ctx, async move {
+            prepare.await?.await
+        })),
+    }
 }
 
 /// Project the rows selected by an already-evaluated `mask`.
@@ -95,39 +119,62 @@ fn attempted<const TRACK_COUNTERS: bool>(
     .boxed()
 }
 
+async fn prepare_filtered<const TRACK_COUNTERS: bool>(
+    ctx: Arc<TaskContext>,
+    row_range: Range<u64>,
+    mut mask: Mask,
+) -> VortexResult<impl Future<Output = VortexResult<Option<ArrayRef>>> + Send + 'static> {
+    let filter = ctx.filter.as_ref().vortex_expect("filter exists");
+    let mut dynamic_versions = vec![None; filter.conjuncts().len()];
+    for (idx, version) in dynamic_versions.iter_mut().enumerate() {
+        // Recheck dynamic conjuncts that change between pruning and evaluation.
+        *version = filter.dynamic_updates(idx).map(|du| du.version());
+        match prune_conjunct::<TRACK_COUNTERS>(
+            &ctx,
+            filter,
+            idx,
+            version.is_some(),
+            &row_range,
+            mask,
+        )
+        .await?
+        {
+            Pruning::Keep(kept) => mask = kept,
+            Pruning::Reject(reason) => {
+                // Count a rejection only when the task runs, even if pruning was ready.
+                return Ok(Either::Left(async move {
+                    ctx.count::<TRACK_COUNTERS>(reason);
+                    Ok(None)
+                }));
+            }
+        }
+    }
+
+    // Even unpolled projections can widen a nearby read. Register them only for splits
+    // that survived pruning, but before polling the filter so their data can coalesce.
+    let filter_mask = build_filter_mask::<TRACK_COUNTERS>(&ctx, &row_range, mask, dynamic_versions);
+    let projection =
+        ctx.reader
+            .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
+    Ok(Either::Right(async move {
+        if filter_mask.await?.all_false() {
+            return Ok(None);
+        }
+        projection.await?.optimize_ctx(&ctx.session).map(Some)
+    }))
+}
+
 fn build_filter_mask<const TRACK_COUNTERS: bool>(
     ctx: &Arc<TaskContext>,
     row_range: &Range<u64>,
-    row_mask: Mask,
+    mut mask: Mask,
+    mut dynamic_versions: Vec<Option<u64>>,
 ) -> MaskFuture {
     let ctx = Arc::clone(ctx);
     let row_range = row_range.clone();
-    MaskFuture::new(row_mask.len(), async move {
+    MaskFuture::new(mask.len(), async move {
         let reader = &ctx.reader;
         let filter = ctx.filter.as_ref().vortex_expect("filter exists");
-        let mut mask = row_mask;
-        let mut dynamic_versions = vec![None; filter.conjuncts().len()];
-
-        // TODO(ngates): we could use FuturedUnordered to intersect the masks in parallel.
-        for (idx, version) in dynamic_versions.iter_mut().enumerate() {
-            // Store the latest version of the dynamic expression prior to pruning.
-            // We will re-run the pruning later if the version has changed in the meantime.
-            *version = filter.dynamic_updates(idx).map(|du| du.version());
-
-            mask = prune_conjunct::<TRACK_COUNTERS>(
-                &ctx,
-                filter,
-                idx,
-                version.is_some(),
-                &row_range,
-                mask,
-            )
-            .await?;
-            if mask.all_false() {
-                return Ok(mask);
-            }
-        }
-
         // Now we loop through the conjuncts in the preferred order and evaluate them.
         let mut remaining = BitVec::from_elem(filter.conjuncts().len(), true);
         while let Some(idx) = filter.next_conjunct(&remaining) {
@@ -142,10 +189,15 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
             {
                 // The dynamic expression has been updated, re-run the pruning.
                 dynamic_versions[idx] = Some(dv);
-                mask = prune_conjunct::<TRACK_COUNTERS>(&ctx, filter, idx, true, &row_range, mask)
-                    .await?;
-                if mask.all_false() {
-                    return Ok(mask);
+                let len = mask.len();
+                match prune_conjunct::<TRACK_COUNTERS>(&ctx, filter, idx, true, &row_range, mask)
+                    .await?
+                {
+                    Pruning::Keep(kept) => mask = kept,
+                    Pruning::Reject(reason) => {
+                        ctx.count::<TRACK_COUNTERS>(reason);
+                        return Ok(Mask::new_false(len));
+                    }
                 }
             }
 
@@ -170,6 +222,11 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
     })
 }
 
+enum Pruning {
+    Keep(Mask),
+    Reject(fn(&ScanRecorder)),
+}
+
 /// Applies whole-file statistics for a dynamic conjunct, then split statistics.
 async fn prune_conjunct<const TRACK_COUNTERS: bool>(
     ctx: &TaskContext,
@@ -178,14 +235,13 @@ async fn prune_conjunct<const TRACK_COUNTERS: bool>(
     dynamic: bool,
     row_range: &Range<u64>,
     mask: Mask,
-) -> VortexResult<Mask> {
+) -> VortexResult<Pruning> {
     let conjunct = &filter.conjuncts()[idx];
 
     // Static conjuncts are checked against whole-file statistics once per execution.
     // The reader caches the proof for each dynamic version.
     if dynamic && ctx.reader.can_prune_file(conjunct)? {
-        ctx.count::<TRACK_COUNTERS>(ScanRecorder::prune_file);
-        return Ok(Mask::new_false(mask.len()));
+        return Ok(Pruning::Reject(ScanRecorder::prune_file));
     }
 
     let conjunct_mask = ctx
@@ -193,14 +249,13 @@ async fn prune_conjunct<const TRACK_COUNTERS: bool>(
         .split_pruning_evaluation(row_range, conjunct, mask.clone())?
         .await?;
     let mask = mask.bitand(&conjunct_mask);
-    if TRACK_COUNTERS && mask.all_false() {
-        if ctx.reader.split_pruning_is_statistics(conjunct)? {
-            ctx.count::<TRACK_COUNTERS>(ScanRecorder::prune_split);
-        } else {
-            ctx.count::<TRACK_COUNTERS>(ScanRecorder::empty_split_after_predicate);
-        }
+    if !mask.all_false() {
+        return Ok(Pruning::Keep(mask));
     }
-    Ok(mask)
+    if TRACK_COUNTERS && !ctx.reader.split_pruning_is_statistics(conjunct)? {
+        return Ok(Pruning::Reject(ScanRecorder::empty_split_after_predicate));
+    }
+    Ok(Pruning::Reject(ScanRecorder::prune_split))
 }
 
 fn conditional_selectivity(input_true_count: usize, output_true_count: usize) -> f64 {

@@ -401,6 +401,7 @@ mod test {
     use crate::plan::physical::Zoned as ZonedPlanEncoding;
     use crate::scan::metrics::ScanUsage;
     use crate::scan::scan_builder::ScanBuilder;
+    use crate::segments::CountingSegmentSource;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -719,6 +720,8 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
     ) -> VortexResult<()> {
         let usage = Arc::new(ScanUsage::default());
+        let counting = CountingSegmentSource::new(segments);
+        let segments = Arc::new(counting.clone());
 
         block_on(|handle| async {
             let session = session_with_handle(handle);
@@ -728,7 +731,16 @@ mod test {
             let mut stream = ScanBuilder::new(session.clone(), reader)
                 .with_filter(filter)
                 .with_usage(Arc::clone(&usage))
-                .into_stream()?;
+                .prepare()?
+                .execute_stream(None)?;
+
+            // The zone table is in memory. The last chunk's projection should already
+            // be registered for coalescing, but the filter has not polled it yet.
+            let registered = counting.requested_segments();
+            let polled = counting.polled_segments();
+            assert_eq!(polled.len(), 1);
+            assert_eq!(registered.len(), 2);
+            assert_eq!(usage.snapshot().splits_attempted, 0);
 
             let mut ctx = session.create_execution_ctx();
             let mut values = Vec::new();
@@ -738,6 +750,14 @@ mod test {
             }
 
             assert_eq!(values, vec![7, 8, 9]);
+            // Unpolled requests can widen a physical read, so check registrations too.
+            let polled = counting.polled_segments();
+            assert!(
+                counting
+                    .requested_segments()
+                    .iter()
+                    .all(|id| polled.contains(id))
+            );
             let snapshot = usage.snapshot();
             assert_eq!(snapshot.splits_pruned, 2);
             assert_eq!(snapshot.splits_empty_after_predicate, 0);
