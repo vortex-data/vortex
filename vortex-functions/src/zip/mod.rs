@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -261,6 +263,23 @@ impl ScalarFnVTable for Zip {
         }
 
         Ok(None)
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch it selects is valid, so the validity zips each branch's
+        // validity and never computes branch values.
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[
+                is_not_null_node(&node.child(0))?,
+                is_not_null_node(&node.child(1))?,
+                node.child(2),
+            ],
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -569,6 +588,36 @@ mod tests {
             .execute_scalar(2, &mut ctx)
             .expect_err("selected division by zero");
         assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn is_not_null_reads_selected_branch_validity_without_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Every row of the division fails, but its validity needs no value.
+        let division = PrimitiveArray::from_option_iter([Some(1u32), None, Some(3), None])
+            .into_array()
+            .numeric(buffer![0u32, 0, 0, 0].into_array(), NumericOperator::Div)?;
+        let mask = BoolArray::from_iter([Some(true), Some(true), Some(false), None]).into_array();
+        let if_false = PrimitiveArray::from_option_iter([Some(5u32), Some(6), None, Some(8)]);
+        let zipped = mask.zip(division, if_false.into_array())?;
+
+        let expected = [true, false, false, true];
+        // The first two rows select `if_true` everywhere, and the whole array mixes branches.
+        for (zipped, expected) in [
+            (zipped.slice(0..2)?, &expected[..2]),
+            (zipped, &expected[..]),
+        ] {
+            let is_valid = zipped.is_not_null()?;
+            assert_arrays_eq!(
+                is_valid,
+                BoolArray::from_iter(expected.iter().copied()).into_array(),
+                &mut ctx
+            );
+            for (row, &valid) in expected.iter().enumerate() {
+                assert_eq!(is_valid.execute_scalar(row, &mut ctx)?, Scalar::from(valid));
+            }
+        }
         Ok(())
     }
 

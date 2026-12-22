@@ -840,6 +840,47 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
 }
 
 #[rstest]
+#[case::without_else(false, [true, false, false, false])]
+#[case::with_else(true, [true, false, true, true])]
+fn is_not_null_reads_selected_branch_validity_without_values(
+    #[case] has_else: bool,
+    #[case] expected: [bool; 4],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Every row of the division fails, but its validity needs no value.
+    let division = PrimitiveArray::from_option_iter([Some(1i32), None, Some(3), Some(4)])
+        .into_array()
+        .numeric(buffer![0i32, 0, 0, 0].into_array(), NumericOperator::Div)?;
+    let condition = BoolArray::from_iter([Some(true), Some(true), Some(false), None]).into_array();
+    let mut children = vec![condition, division];
+    if has_else {
+        children.push(ConstantArray::new(7i32, 4).into_array());
+    }
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else,
+        }),
+        children,
+    )?
+    .into_array();
+
+    // The first two rows select THEN everywhere, and the whole array mixes branches.
+    for (case, expected) in [(case.slice(0..2)?, &expected[..2]), (case, &expected[..])] {
+        let is_valid = IsNotNull::new(case).into_array();
+        assert_arrays_eq!(
+            is_valid,
+            BoolArray::from_iter(expected.iter().copied()).into_array(),
+            &mut ctx
+        );
+        for (row, &valid) in expected.iter().enumerate() {
+            assert_eq!(is_valid.execute_scalar(row, &mut ctx)?, Scalar::from(valid));
+        }
+    }
+    Ok(())
+}
+
+#[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]
 fn fallible_branch_over_dictionary_runs_only_on_selected_rows(
