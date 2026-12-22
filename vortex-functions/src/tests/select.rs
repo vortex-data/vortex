@@ -22,6 +22,7 @@ use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -344,6 +345,39 @@ fn get_item_reduces_through_select(
     assert_eq!(item.encoding_id(), expected.encoding_id());
     assert_eq!(item.dtype(), expected.dtype());
     assert_arrays_eq!(item, expected, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// Reading one row of a selection reads only the selected fields, as executing the selection does.
+#[rstest]
+#[case::include(FieldSelection::Include(FieldNames::from(["a"])))]
+#[case::exclude(FieldSelection::Exclude(FieldNames::from(["b"])))]
+fn scalar_skips_removed_fields(
+    #[case] selection: FieldSelection,
+    #[values(Validity::NonNullable, Validity::from_iter([true, false]))] validity: Validity,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let fails = buffer![1u32, 1]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+    let array = StructArray::try_new(
+        FieldNames::from(["a", "b"]),
+        vec![buffer![1i32, 2].into_array(), fails],
+        2,
+        validity,
+    )?;
+    let selected =
+        ScalarFnArray::try_new(Select.bind(selection), [array.into_array()])?.into_array();
+    let expected = selected
+        .clone()
+        .execute::<StructArray>(&mut ctx)?
+        .into_array();
+    for index in 0..2 {
+        assert_eq!(
+            selected.execute_scalar(index, &mut ctx)?,
+            expected.execute_scalar(index, &mut ctx)?
+        );
+    }
     Ok(())
 }
 
