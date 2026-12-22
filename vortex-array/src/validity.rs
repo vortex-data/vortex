@@ -441,18 +441,21 @@ impl Validity {
     ///
     /// Return values:
     /// - `Ok(Some(NonNullable))` — the cast is provably safe.
-    /// - `Ok(None)` — We need to perform compute to determine whether cast is valid. Callers should fall back to [`Self::into_non_nullable`], typically by
-    ///   returning `Ok(None)` from a `CastReduce` rule so the corresponding `CastKernel` runs.
-    /// - `Err(_)` — we know the cast must fail (e.g. [`Validity::AllInvalid`]).
+    /// - `Ok(None)` — the cast needs compute to validate, or it fails. Callers should fall back to
+    ///   [`Self::into_non_nullable`], typically by returning `Ok(None)` from a `CastReduce` rule
+    ///   so the corresponding `CastKernel` runs.
+    ///
+    /// A known failure such as [`Validity::AllInvalid`] also returns `Ok(None)` rather than an
+    /// error, because the optimizer runs reduce rules on arrays that execution may never evaluate,
+    /// such as unselected `CASE WHEN` branches. Execution reports the error when it evaluates the
+    /// cast.
     #[inline]
     pub fn trivial_into_non_nullable(self, len: usize) -> VortexResult<Option<Validity>> {
-        match self {
-            _ if len == 0 => Ok(Some(Validity::NonNullable)),
-            Self::NonNullable => Ok(Some(Self::NonNullable)),
-            Self::AllValid => Ok(Some(Self::NonNullable)),
-            Self::AllInvalid => Err(vortex_err!("Cannot cast AllInvalid to NonNullable")),
-            Self::Array(_) => Ok(None),
-        }
+        Ok(match self {
+            _ if len == 0 => Some(Validity::NonNullable),
+            Self::NonNullable | Self::AllValid => Some(Self::NonNullable),
+            Self::AllInvalid | Self::Array(_) => None,
+        })
     }
 
     /// Convert into a variant compatible with the given nullability.
@@ -487,9 +490,9 @@ impl Validity {
     ///
     /// Return values:
     /// - `Ok(Some(_))` — the cast is provably safe and the new [`Validity`] is returned.
-    /// - `Ok(None)` — the cast cannot be reduced cheaply (the `CastKernel` should be tried via
-    ///   [`Self::cast_nullability`]).
-    /// - `Err(_)` — the cast is provably impossible.
+    /// - `Ok(None)` — the cast cannot be reduced cheaply, or it fails (the `CastKernel` should be
+    ///   tried via [`Self::cast_nullability`], which reports the failure). See
+    ///   [`Self::trivial_into_non_nullable`] for why a known failure is not an error here.
     ///
     /// Typical usage inside a `CastReduce`:
     ///

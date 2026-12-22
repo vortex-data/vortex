@@ -778,6 +778,39 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
 }
 
 #[test]
+fn optimizing_skips_cast_errors_of_unselected_branches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let failing_cast = PrimitiveArray::new(buffer![1i32, 2, 3], Validity::AllInvalid)
+        .into_array()
+        .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+    assert!(
+        failing_cast
+            .optimize_ctx(&*SESSION)
+            .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+            .is_err()
+    );
+
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        vec![
+            BoolArray::from_iter([false, false, false]).into_array(),
+            failing_cast,
+            ConstantArray::new(7i32, 3).into_array(),
+        ],
+    )?
+    .into_array();
+    assert_arrays_eq!(
+        case.optimize_ctx(&*SESSION)?,
+        buffer![7i32, 7, 7].into_array(),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
 fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
