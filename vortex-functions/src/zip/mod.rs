@@ -455,6 +455,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::FixedSizeBinaryArray;
@@ -888,6 +889,38 @@ mod tests {
                 zipped.execute_scalar(i, &mut ctx)?,
                 Scalar::variant(Scalar::primitive(expected, Nullability::NonNullable)),
             );
+        }
+        Ok(())
+    }
+
+    /// Zipping a non-nullable Variant with a nullable one widens the non-nullable branch, for both
+    /// a trivial and a mixed mask.
+    #[test]
+    fn test_zip_variant_unions_nullability() -> VortexResult<()> {
+        let nullable = DType::Variant(Nullability::Nullable);
+        let one = Scalar::variant(Scalar::primitive(1i32, Nullability::NonNullable));
+        let chunk = ConstantArray::new(one.clone(), 2).into_array();
+        let core_storage = ChunkedArray::try_new(vec![chunk.clone(), chunk], one.dtype().clone())?;
+        let if_true = VariantArray::try_new(core_storage.into_array(), None)?.into_array();
+        let null_storage = ConstantArray::new(Scalar::null(nullable.clone()), 4).into_array();
+        let if_false = VariantArray::try_new(null_storage, None)?.into_array();
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let one = one.cast(&nullable)?;
+        let null = Scalar::null(nullable.clone());
+        for (mask, expected) in [
+            ([true; 4], [&one, &one, &one, &one]),
+            ([true, false, true, false], [&one, &null, &one, &null]),
+        ] {
+            let zipped = Mask::from_iter(mask)
+                .into_array()
+                .zip(if_true.clone(), if_false.clone())?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array();
+            assert_eq!(zipped.dtype(), &nullable);
+            for (i, expected) in expected.into_iter().enumerate() {
+                assert_eq!(&zipped.execute_scalar(i, &mut ctx)?, expected);
+            }
         }
         Ok(())
     }

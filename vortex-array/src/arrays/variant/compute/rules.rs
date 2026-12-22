@@ -12,6 +12,9 @@ use crate::arrays::dict::TakeReduceAdaptor;
 use crate::arrays::filter::FilterReduceAdaptor;
 use crate::arrays::slice::SliceReduceAdaptor;
 use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::CastExecuteAdaptor;
 
 pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
@@ -19,4 +22,5 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     kernels.register_reduce_parent_rule(Filter, Variant, const { &FilterReduceAdaptor(Variant) });
     kernels.register_reduce_parent_rule(Dict, Variant, const { &TakeReduceAdaptor(Variant) });
     kernels.register_execute_parent_kernel(Dict.id(), Variant, TakeReduceAdaptor(Variant));
+    kernels.register_execute_parent_kernel(Cast.id(), Variant, CastExecuteAdaptor(Variant));
 }
