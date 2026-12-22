@@ -31,13 +31,13 @@ use vortex_file::POSTSCRIPT_LEN_BYTES;
 use vortex_file::VERSION_BYTES;
 use vortex_file::flatbuffers::footer as fb;
 
-use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::RUNTIME;
 use crate::SESSION;
 use crate::array::arbitrary_array;
 use crate::file::WriteSettings;
 use crate::file::has_duplicate_field_names;
 
+const ARRAY_MAX_LEN: usize = 16_384;
 const MAX_CORRUPTIONS: usize = 8;
 const CORRUPTION_SETS: usize = 1024;
 const SET_ENTROPY_BYTES: usize = 64;
@@ -146,7 +146,7 @@ impl fmt::Debug for FuzzFileCorruption {
 
 impl<'a> Arbitrary<'a> for FuzzFileCorruption {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+        let array = arbitrary_array(u, 0..=ARRAY_MAX_LEN)?;
         Ok(Self {
             array,
             seed: u.arbitrary()?,

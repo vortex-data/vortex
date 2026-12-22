@@ -20,9 +20,10 @@ use vortex_parquet_variant::InferredShredding;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
 
-use crate::FUZZ_FILE_ARRAY_MAX_LEN;
 use crate::SESSION;
 use crate::array::arbitrary_array;
+
+const ARRAY_MAX_LEN: usize = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {
@@ -109,14 +110,14 @@ impl WriteSettings {
 }
 
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
-    let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
+    let array = arbitrary_array(u, 0..=ARRAY_MAX_LEN)?;
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
     Ok((array, write_settings))
 }
 
-pub fn has_duplicate_field_names(dtype: &DType) -> bool {
+pub(crate) fn has_duplicate_field_names(dtype: &DType) -> bool {
     match dtype {
         DType::Struct(struct_dtype, _) => struct_has_duplicate_names(struct_dtype),
         DType::List(elem, _) | DType::FixedSizeList(elem, ..) => has_duplicate_field_names(elem),

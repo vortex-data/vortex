@@ -51,12 +51,12 @@ use vortex_cuda::CanonicalCudaExt;
 use vortex_cuda::CudaSession;
 use vortex_cuda::executor::CudaArrayExt;
 use vortex_error::VortexExpect;
-use vortex_error::vortex_err;
+use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
-use vortex_fuzz::error::Backtrace;
-use vortex_fuzz::error::VortexFuzzError;
-use vortex_fuzz::error::VortexFuzzResult;
+use vortex_fuzz::array::array_eq;
+use vortex_fuzz::init_tracing;
 
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| Builder::new_current_thread().enable_all().build().unwrap());
@@ -134,18 +134,17 @@ impl<'a> Arbitrary<'a> for GpuEncodingKind {
     }
 }
 
-/// Input for the GPU decompression fuzzer.
 #[derive(Debug)]
-struct FuzzCompressGpu {
+struct Input {
     array: ArrayRef,
 }
 
-impl<'a> Arbitrary<'a> for FuzzCompressGpu {
+impl<'a> Arbitrary<'a> for Input {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
         let kind: GpuEncodingKind = u.arbitrary()?;
         let array = generate_gpu_array(u, kind)?;
         let array = maybe_slice(u, array)?;
-        Ok(FuzzCompressGpu { array })
+        Ok(Input { array })
     }
 }
 
@@ -527,97 +526,29 @@ fn arbitrary_gpu_primitive_dtype(u: &mut Unstructured<'_>) -> Result<DType> {
     Ok(DType::Primitive(ptype, nullability))
 }
 
-#[allow(clippy::result_large_err)]
-async fn run_compress_gpu(fuzz: FuzzCompressGpu) -> VortexFuzzResult<bool> {
-    if !vortex_cuda::cuda_available() {
-        return Err(VortexFuzzError::VortexError(
-            vortex_err!("no cuda device to run the fuzzer on"),
-            Backtrace::capture(),
-        ));
-    }
-
-    let FuzzCompressGpu { array } = fuzz;
+async fn fuzz(fuzz: Input) -> VortexResult<bool> {
+    vortex_ensure!(vortex_cuda::cuda_available());
+    let Input { array } = fuzz;
     let mut ctx = SESSION.create_execution_ctx();
 
-    let original_len = array.len();
-
-    let cpu_canonical = match array.clone().execute::<Canonical>(&mut ctx) {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(VortexFuzzError::VortexError(e, Backtrace::capture()));
-        }
-    };
-
+    let cpu_canonical = array.clone().execute::<Canonical>(&mut ctx)?;
     let mut cuda_ctx =
         CudaSession::create_execution_ctx(&SESSION).vortex_expect("cannot create session");
-
-    let gpu_canonical = match array.clone().execute_cuda(&mut cuda_ctx).await {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(VortexFuzzError::VortexError(e, Backtrace::capture()));
-        }
-    };
-
-    let gpu_host_canonical = match gpu_canonical.into_host(&mut ctx).await {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(VortexFuzzError::VortexError(e, Backtrace::capture()));
-        }
-    };
+    let gpu_canonical = array.clone().execute_cuda(&mut cuda_ctx).await?;
+    let gpu_host_canonical = gpu_canonical.into_host(&mut ctx).await?;
 
     let cpu_array = cpu_canonical.into_array();
     let gpu_array = gpu_host_canonical.into_array();
-
-    if cpu_array.dtype() != gpu_array.dtype() {
-        return Err(VortexFuzzError::DTypeMismatch(
-            cpu_array,
-            gpu_array,
-            0,
-            Backtrace::capture(),
-        ));
-    }
-
-    if original_len != gpu_array.len() {
-        return Err(VortexFuzzError::LengthMismatch(
-            original_len,
-            gpu_array.len(),
-            array,
-            gpu_array,
-            0,
-            Backtrace::capture(),
-        ));
-    }
-
-    for i in 0..original_len {
-        let cpu_scalar = cpu_array
-            .execute_scalar(i, &mut ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-        let gpu_scalar = gpu_array
-            .execute_scalar(i, &mut ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-
-        if cpu_scalar != gpu_scalar {
-            return Err(VortexFuzzError::ArrayNotEqual(
-                cpu_scalar,
-                gpu_scalar,
-                i,
-                cpu_array,
-                gpu_array,
-                0,
-                Backtrace::capture(),
-            ));
-        }
-    }
-
+    array_eq(&cpu_array, &gpu_array, 0, &mut ctx)?;
     Ok(true)
 }
 
-fuzz_target!(|fuzz: FuzzCompressGpu| -> Corpus {
-    match RUNTIME.block_on(run_compress_gpu(fuzz)) {
+fuzz_target!(
+    init: init_tracing(),
+    |input: Input| -> Corpus {
+    match RUNTIME.block_on(fuzz(input)) {
         Ok(true) => Corpus::Keep,
         Ok(false) => Corpus::Reject,
-        Err(e) => {
-            vortex_panic!("{e}");
-        }
+        Err(e) => vortex_panic!(e),
     }
 });

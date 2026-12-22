@@ -38,7 +38,6 @@ zstd = ["vortex/zstd", "vortex-btrblocks/zstd", "vortex-btrblocks/pco"]
 cuda = ["vortex-cuda", "tokio"]
 
 [dependencies]
-# Always needed - arbitrary is used for input generation
 arbitrary = { workspace = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
@@ -48,7 +47,7 @@ parquet-variant = { workspace = true, optional = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
 
-# Vortex core - no default features for WASM compatibility (files feature pulls in tokio)
+# no default features for WASM
 vortex = { path = "../vortex", default-features = false }
 vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true, features = ["arbitrary", "_test-harness"] }
@@ -65,7 +64,7 @@ vortex-row = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true }
 
-# Native-only: libfuzzer harness and file IO (won't compile to WASM)
+# Native-only
 libfuzzer-sys = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 vortex-file = { workspace = true, optional = true }
@@ -77,7 +76,7 @@ vortex-spatial = { workspace = true, optional = true }
 vortex-tensor = { workspace = true, optional = true }
 vortex-uuid = { workspace = true, optional = true }
 
-# GPU support dependencies (optional, only for CUDA fuzzing)
+# GPU
 tokio = { workspace = true, features = ["rt", "macros"], optional = true }
 vortex-cuda = { workspace = true, optional = true }
 
