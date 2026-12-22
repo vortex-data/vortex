@@ -185,7 +185,7 @@ geozero = { version = "0.14", default-features = false, features = [
     "with-wkb",
 ] }
 get_dir = "0.5.0"
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 glob = "0.3.2"
 goldenfile = "1"
 half = { version = "2.7.1", features = ["std", "num-traits"] }
