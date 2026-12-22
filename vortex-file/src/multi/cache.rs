@@ -7,7 +7,6 @@ use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -15,7 +14,7 @@ use vortex_io::VortexReadAt;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::cache::EvictionPolicy;
-use vortex_utils::cache::WeightedCache;
+use vortex_utils::cache::ShardedWeightedCache;
 
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
@@ -74,39 +73,38 @@ pub trait FooterCache: Send + Sync {
 /// the same key.
 #[derive(Clone)]
 pub struct InMemoryFooterCache {
-    inner: Arc<Mutex<WeightedCache<String, CachedFile>>>,
+    inner: Arc<ShardedWeightedCache<String, CachedFile>>,
 }
 
 impl InMemoryFooterCache {
     /// Construct an in-memory footer cache capped at `max_capacity_bytes`.
     pub fn new(max_capacity_bytes: u64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(WeightedCache::new(
+            inner: Arc::new(ShardedWeightedCache::new(
                 max_capacity_bytes,
                 EvictionPolicy::Lru,
-            ))),
+            )),
         }
     }
 
     /// Retrieve only the cached [`Footer`] for `key`, if present.
     pub fn get_footer(&self, key: &str) -> Option<Footer> {
-        self.inner.lock().get(key).map(|file| file.footer.clone())
+        self.inner.get_with(key, |file| file.footer.clone())
     }
 }
 
 impl Debug for InMemoryFooterCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cache = self.inner.lock();
         f.debug_struct("InMemoryFooterCache")
-            .field("entry_count", &cache.len())
-            .field("weighted_size", &cache.weighted_size())
+            .field("entry_count", &self.inner.len())
+            .field("weighted_size", &self.inner.weighted_size())
             .finish()
     }
 }
 
 impl FooterCache for InMemoryFooterCache {
     fn get(&self, key: &str) -> Option<CachedFile> {
-        self.inner.lock().get(key).cloned()
+        self.inner.get_cloned(key)
     }
 
     fn put(&self, key: &str, mut file: CachedFile) {
@@ -114,18 +112,20 @@ impl FooterCache for InMemoryFooterCache {
             file.metadata = None;
         }
 
-        let displaced = {
-            let mut cache = self.inner.lock();
-            if file.metadata.is_none()
-                && let Some(existing) = cache.get(key)
-                && existing.metadata.is_some()
-            {
-                file.metadata = existing.metadata.clone();
-            }
-            let weight = file.approx_byte_size() as u64;
-            cache.insert(key.to_owned(), file, weight)
-        };
-        drop(displaced);
+        self.inner.upsert_with(
+            key,
+            || key.to_owned(),
+            |existing| {
+                if file.metadata.is_none()
+                    && let Some(existing) = existing
+                    && let Some(metadata) = &existing.metadata
+                {
+                    file.metadata = Some(Arc::clone(metadata));
+                }
+                let weight = file.approx_byte_size() as u64;
+                (file, weight)
+            },
+        );
     }
 }
 
