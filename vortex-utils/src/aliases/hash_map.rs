@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+/// Equivalence trait for zero-allocation borrowed hash-table lookups.
+pub use hashbrown::Equivalent;
+
 /// The default hash builder for HashMap.
 pub type DefaultHashBuilder = hashbrown::DefaultHashBuilder;
 /// Random state for HashMap (alias for DefaultHashBuilder).

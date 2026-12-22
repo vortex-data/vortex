@@ -12554,6 +12554,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.2",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]

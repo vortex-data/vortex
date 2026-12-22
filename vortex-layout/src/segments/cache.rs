@@ -7,7 +7,6 @@ use std::task::Poll;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::future::poll_fn;
-use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -16,8 +15,9 @@ use vortex_metrics::Counter;
 use vortex_metrics::Label;
 use vortex_metrics::MetricBuilder;
 use vortex_metrics::MetricsRegistry;
+use vortex_utils::aliases::hash_map::Equivalent;
 use vortex_utils::cache::EvictionPolicy;
-use vortex_utils::cache::WeightedCache;
+use vortex_utils::cache::ShardedWeightedCache;
 
 use crate::segments::SegmentFuture;
 use crate::segments::SegmentId;
@@ -120,6 +120,17 @@ impl From<Arc<str>> for SegmentSourceId {
     }
 }
 
+/// Borrowed lookup key matching `(SegmentSourceId, SegmentId)` without cloning `Arc<str>`.
+#[derive(Hash)]
+struct SegmentKeyRef<'a>(&'a str, SegmentId);
+
+impl Equivalent<(SegmentSourceId, SegmentId)> for SegmentKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &(SegmentSourceId, SegmentId)) -> bool {
+        self.1 == key.1 && self.0 == key.0.0.as_ref()
+    }
+}
+
 /// An in-memory cache of segments, capped by total buffer bytes, that any number of files can
 /// share.
 ///
@@ -128,7 +139,7 @@ impl From<Arc<str>> for SegmentSourceId {
 /// same file again with the same ID reuses the segments an earlier open read.
 #[derive(Clone)]
 pub struct InMemorySegmentCache(
-    Arc<Mutex<WeightedCache<(SegmentSourceId, SegmentId), ByteBuffer>>>,
+    Arc<ShardedWeightedCache<(SegmentSourceId, SegmentId), ByteBuffer>>,
 );
 
 impl InMemorySegmentCache {
@@ -138,10 +149,10 @@ impl InMemorySegmentCache {
             SegmentEviction::Lru => EvictionPolicy::Lru,
             SegmentEviction::TinyLfu => EvictionPolicy::TinyLfu,
         };
-        Self(Arc::new(Mutex::new(WeightedCache::new(
+        Self(Arc::new(ShardedWeightedCache::new(
             max_capacity_bytes,
             policy,
-        ))))
+        )))
     }
 
     /// The view of this cache for the file identified by `source_id`.
@@ -154,18 +165,17 @@ impl InMemorySegmentCache {
 
     /// The total backing bytes retained by the cached segments.
     pub fn weighted_size(&self) -> u64 {
-        self.0.lock().weighted_size()
+        self.0.weighted_size()
     }
 
     /// The number of cached segments.
     pub fn entry_count(&self) -> u64 {
-        self.0.lock().len() as u64
+        self.0.len() as u64
     }
 
     /// Remove every cached segment.
     pub fn invalidate_all(&self) {
-        let drained = self.0.lock().clear();
-        drop(drained);
+        self.0.clear();
     }
 }
 
@@ -179,19 +189,17 @@ pub struct FileSegmentCache {
 #[async_trait]
 impl SegmentCache for FileSegmentCache {
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
-        let key = (self.source_id.clone(), id);
-        Ok(self.cache.0.lock().get(&key).cloned())
+        let key = SegmentKeyRef(self.source_id.0.as_ref(), id);
+        Ok(self.cache.0.get_cloned(&key))
     }
 
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         let buffer = detach_if_oversized(buffer);
         let weight = buffer.backing_capacity() as u64;
-        let displaced = self
-            .cache
+        let key = SegmentKeyRef(self.source_id.0.as_ref(), id);
+        self.cache
             .0
-            .lock()
-            .insert((self.source_id.clone(), id), buffer, weight);
-        drop(displaced);
+            .upsert_with(&key, || (self.source_id.clone(), id), |_| (buffer, weight));
         Ok(())
     }
 }
@@ -329,6 +337,21 @@ mod tests {
     use vortex_error::VortexExpect;
 
     use super::*;
+
+    #[test]
+    fn segment_key_ref_matches_owned_key_hash() {
+        use std::hash::BuildHasher;
+        use vortex_utils::aliases::hash_map::DefaultHashBuilder;
+
+        let hasher = DefaultHashBuilder::default();
+        let owned = (
+            SegmentSourceId::new("s3://bucket/file.vortex"),
+            SegmentId::from(42),
+        );
+        let borrowed = SegmentKeyRef(owned.0.0.as_ref(), owned.1);
+        assert!(borrowed.equivalent(&owned));
+        assert_eq!(hasher.hash_one(&owned), hasher.hash_one(&borrowed));
+    }
 
     #[rstest]
     #[case::lru(SegmentEviction::Lru)]
