@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -263,6 +265,20 @@ impl ScalarFnVTable for Zip {
         Ok(None)
     }
 
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch it selects is, so a null check never reads branch values.
+        let if_true = is_not_null_node(&node.child(0))?;
+        let if_false = is_not_null_node(&node.child(1))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[if_true, if_false, node.child(2)],
+        )?))
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         // A null in an unselected branch does not force a null output.
         false
@@ -448,6 +464,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_aggregates::is_constant::is_constant;
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::Columnar;
@@ -569,6 +586,28 @@ mod tests {
             .execute_scalar(2, &mut ctx)
             .expect_err("selected division by zero");
         assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn null_check_reads_only_branch_validity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Every row is valid, but reading its value divides by zero.
+        let division = buffer![1u32, 2]
+            .into_array()
+            .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+        let mask = BoolArray::from_iter([false, false]).into_array();
+        let nullable = PrimitiveArray::from_option_iter([Some(1u32), None]).into_array();
+        let is_null = mask.zip(nullable, division)?.is_null()?;
+
+        let expected = BoolArray::from_iter([false, false]).into_array();
+        assert_arrays_eq!(is_null, expected, &mut ctx);
+        assert_eq!(is_null.execute_scalar(0, &mut ctx)?, Scalar::from(false));
+        assert_eq!(
+            is_null.repeated_probe().execute_scalar(1, &mut ctx)?,
+            Scalar::from(false)
+        );
+        assert!(is_constant(&is_null, &mut ctx)?);
         Ok(())
     }
 
