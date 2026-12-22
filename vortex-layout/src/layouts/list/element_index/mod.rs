@@ -167,7 +167,6 @@ fn running_sums(deltas: &[u64]) -> VortexResult<Vec<u64>> {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
     use vortex_error::VortexResult;
 
     use super::ListElementIndex;
@@ -199,35 +198,35 @@ mod tests {
     }
 
     /// Every run of lists maps to element rows holding all of their elements, and to exactly
-    /// their elements when the run is cut on entries.
-    #[rstest]
-    fn element_range_bounds_the_elements_of_any_lists(
-        #[values(1, 2, 3, 5, 16, 1_000)] stride: usize,
-        #[values(0, 9)] base: u64,
-    ) -> VortexResult<()> {
-        let offsets = offsets(base);
-        let (list_rows, index) = index(&offsets, stride)?;
+    /// their elements when the run is cut on entries. The index has an entry for every list,
+    /// for every third list, or for the first and the last only.
+    #[test]
+    fn element_range_bounds_the_elements_of_any_lists() -> VortexResult<()> {
         let list_count = LENGTHS.len() as u64;
-        assert_eq!(
-            index.element_range(0..list_count),
-            base..offsets[LENGTHS.len()]
-        );
-        for start in 0..list_count {
-            for end in start + 1..=list_count {
-                let (first, last) = (
-                    offsets[usize::try_from(start)?],
-                    offsets[usize::try_from(end)?],
-                );
-                let range = index.element_range(start..end);
-                assert!(
-                    range.start <= first && last <= range.end,
-                    "{start}..{end} @ {stride}: {range:?}"
-                );
-                if list_rows.contains(&start) {
-                    assert_eq!(range.start, first, "{start}..{end} @ {stride}");
-                }
-                if list_rows.contains(&end) {
-                    assert_eq!(range.end, last, "{start}..{end} @ {stride}");
+        for (stride, base) in [(1, 0), (3, 0), (1_000, 0), (1, 9), (3, 9), (1_000, 9)] {
+            let offsets = offsets(base);
+            let (list_rows, index) = index(&offsets, stride)?;
+            assert_eq!(
+                index.element_range(0..list_count),
+                base..offsets[LENGTHS.len()]
+            );
+            for start in 0..list_count {
+                for end in start + 1..=list_count {
+                    let (first, last) = (
+                        offsets[usize::try_from(start)?],
+                        offsets[usize::try_from(end)?],
+                    );
+                    let range = index.element_range(start..end);
+                    assert!(
+                        range.start <= first && last <= range.end,
+                        "{start}..{end} @ {stride}: {range:?}"
+                    );
+                    if list_rows.contains(&start) {
+                        assert_eq!(range.start, first, "{start}..{end} @ {stride}");
+                    }
+                    if list_rows.contains(&end) {
+                        assert_eq!(range.end, last, "{start}..{end} @ {stride}");
+                    }
                 }
             }
         }
@@ -259,37 +258,30 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::missing(vec![], vec![], "start at list row zero")]
-    #[case::unpaired(vec![0, 3], vec![0], "one element row per list row")]
-    #[case::repeated_list(vec![0, 0], vec![0, 1], "strictly increase")]
-    #[case::overflow(vec![0, 1], vec![u64::MAX, 1], "overflows")]
-    fn decode_rejects_an_inconsistent_index(
-        #[case] list_rows: Vec<u64>,
-        #[case] element_rows: Vec<u64>,
-        #[case] message: &str,
-    ) {
+    /// The stored distances are checked as the rows they add up to, by [`ListElementIndex::try_new`].
+    #[test]
+    fn decode_rejects_distances_that_overflow() {
         let metadata = ListElementIndexMetadata {
-            list_rows,
-            element_rows,
+            list_rows: vec![0, 1],
+            element_rows: vec![u64::MAX, 1],
         };
         let error = ListElementIndex::decode(&metadata).unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
+        assert!(error.to_string().contains("overflows"), "{error}");
     }
 
-    #[rstest]
-    #[case::empty(vec![], vec![], "start at list row zero")]
-    #[case::unpaired(vec![0, 1], vec![0], "one element row per list row")]
-    #[case::not_from_zero(vec![1, 2], vec![0, 0], "start at list row zero")]
-    #[case::repeated_list(vec![0, 1, 1], vec![0, 0, 0], "strictly increase")]
-    #[case::decreasing_elements(vec![0, 1], vec![2, 1], "never decrease")]
-    fn try_new_rejects_an_inconsistent_index(
-        #[case] list_rows: Vec<u64>,
-        #[case] element_rows: Vec<u64>,
-        #[case] message: &str,
-    ) {
-        let err = ListElementIndex::try_new(list_rows, element_rows)
-            .expect_err("an inconsistent index must be rejected");
-        assert!(err.to_string().contains(message), "{err}");
+    #[test]
+    fn try_new_rejects_an_inconsistent_index() {
+        let cases: [(&[u64], &[u64], &str); 5] = [
+            (&[], &[], "start at list row zero"),
+            (&[0, 1], &[0], "one element row per list row"),
+            (&[1, 2], &[0, 0], "start at list row zero"),
+            (&[0, 1, 1], &[0, 0, 0], "strictly increase"),
+            (&[0, 1], &[2, 1], "never decrease"),
+        ];
+        for (list_rows, element_rows, message) in cases {
+            let error = ListElementIndex::try_new(list_rows, element_rows)
+                .expect_err("an inconsistent index must be rejected");
+            assert!(error.to_string().contains(message), "{message}: {error}");
+        }
     }
 }

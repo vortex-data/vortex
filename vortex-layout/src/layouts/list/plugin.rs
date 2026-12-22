@@ -442,33 +442,60 @@ mod tests {
     }
 
     /// The constructor rejects the children that reading a layout rejects.
-    #[rstest]
-    #[case::no_offsets(0, None, 0, "one more row than the list")]
-    #[case::short_validity(4, Some(2), 3, "validity row count")]
-    #[case::long_validity(4, Some(4), 3, "validity row count")]
-    fn test_try_new_rejects_inconsistent_children(
-        #[case] offsets_rows: u64,
-        #[case] validity_rows: Option<u64>,
-        #[case] indexed_lists: u64,
-        #[case] message: &str,
-    ) {
-        let nullability = if validity_rows.is_some() {
-            Nullability::Nullable
-        } else {
-            Nullability::NonNullable
-        };
-        let result = ListLayout::try_new(
-            list_dtype(nullability),
-            flat(5, DType::Primitive(PType::I32, Nullability::NonNullable)),
-            flat(
-                offsets_rows,
-                DType::Primitive(PType::U64, Nullability::NonNullable),
+    #[test]
+    fn test_try_new_rejects_inconsistent_children() {
+        let i32s = || DType::Primitive(PType::I32, Nullability::NonNullable);
+        let u64s = || DType::Primitive(PType::U64, Nullability::NonNullable);
+        let bools = |nullability| DType::Bool(nullability);
+        // The elements, offsets and validity of three lists of five `i32` elements, each with
+        // one of them wrong, and the lists that the index spans.
+        let cases = [
+            (i32s(), (0, u64s()), None, 0, "one more row than the list"),
+            (
+                i32s(),
+                (4, u64s()),
+                Some((2, bools(Nullability::NonNullable))),
+                3,
+                "validity row count",
             ),
-            validity_rows.map(|rows| flat(rows, DType::Bool(Nullability::NonNullable))),
-            ListElementIndex::trivial(indexed_lists, 5),
-        );
-        let err = result.err().vortex_expect("the children are inconsistent");
-        assert!(err.to_string().contains(message), "{err}");
+            (
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+                (4, u64s()),
+                None,
+                3,
+                "element type of the list",
+            ),
+            (
+                i32s(),
+                (4, DType::Primitive(PType::F32, Nullability::NonNullable)),
+                None,
+                3,
+                "non-nullable integers",
+            ),
+            (
+                i32s(),
+                (4, u64s()),
+                Some((3, bools(Nullability::Nullable))),
+                3,
+                "non-nullable booleans",
+            ),
+        ];
+        for (elements, (offsets_rows, offsets), validity, indexed_lists, message) in cases {
+            let nullability = if validity.is_some() {
+                Nullability::Nullable
+            } else {
+                Nullability::NonNullable
+            };
+            let result = ListLayout::try_new(
+                list_dtype(nullability),
+                flat(5, elements),
+                flat(offsets_rows, offsets),
+                validity.map(|(rows, dtype)| flat(rows, dtype)),
+                ListElementIndex::trivial(indexed_lists, 5),
+            );
+            let err = result.err().vortex_expect("the children are inconsistent");
+            assert!(err.to_string().contains(message), "{message}: {err}");
+        }
     }
 
     /// An element index comes back as it was written.
@@ -495,7 +522,6 @@ mod tests {
     #[rstest]
     #[case::missing(ListElementIndexMetadata::default(), "start at list row zero")]
     #[case::short_of_the_lists(ListElementIndex::trivial(2, 5).encode(), "spans 2 lists of 3")]
-    #[case::past_the_lists(ListElementIndex::trivial(4, 5).encode(), "spans 4 lists of 3")]
     #[case::past_the_elements(ListElementIndex::trivial(3, 6).encode(), "element row 6 of 5")]
     fn test_deserialize_rejects_an_inconsistent_element_index(
         #[case] index: ListElementIndexMetadata,

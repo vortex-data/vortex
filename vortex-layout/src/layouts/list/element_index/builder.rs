@@ -293,15 +293,15 @@ mod tests {
 
     /// No multiple of the spacing lies past the last byte a u64 can count, so the entries end
     /// there.
-    #[rstest]
-    fn entries_end_at_the_last_byte_a_u64_counts(
-        #[values(1, 2, u64::MAX)] spacing: u64,
-    ) -> VortexResult<()> {
-        let mut builder = ListElementIndexBuilder::new(spacing);
-        builder.append(&[0, 1], u64::MAX)?;
-        let index = builder.finish()?;
-        assert_eq!(index.list_rows(), &[0, 1]);
-        assert_eq!(index.element_rows(), &[0, 1]);
+    #[test]
+    fn entries_end_at_the_last_byte_a_u64_counts() -> VortexResult<()> {
+        for spacing in [1, 2, u64::MAX] {
+            let mut builder = ListElementIndexBuilder::new(spacing);
+            builder.append(&[0, 1], u64::MAX)?;
+            let index = builder.finish()?;
+            assert_eq!(index.list_rows(), &[0, 1], "spacing {spacing}");
+            assert_eq!(index.element_rows(), &[0, 1], "spacing {spacing}");
+        }
         Ok(())
     }
 

@@ -172,6 +172,29 @@ impl Layout<List> {
         validity: Option<LayoutRef>,
         index: ListElementIndex,
     ) -> VortexResult<Self> {
+        let element_dtype = dtype
+            .as_list_element_opt()
+            .ok_or_else(|| vortex_err!("ListLayout requires a List dtype, got {dtype}"))?;
+        vortex_ensure_eq!(
+            elements.dtype(),
+            element_dtype.as_ref(),
+            "List elements must have the element type of the list"
+        );
+        vortex_ensure!(
+            matches!(
+                offsets.dtype(),
+                DType::Primitive(ptype, Nullability::NonNullable) if ptype.is_int()
+            ),
+            "List offsets must be non-nullable integers, got {}",
+            offsets.dtype()
+        );
+        if let Some(validity) = &validity {
+            vortex_ensure_eq!(
+                validity.dtype(),
+                &DType::Bool(Nullability::NonNullable),
+                "List validity must be non-nullable booleans"
+            );
+        }
         // A list of no rows still holds the offset that its first list would start at.
         let row_count = offsets
             .row_count()
