@@ -61,6 +61,7 @@ use vortex_expr::root;
 use vortex_session::VortexSession;
 
 use super::*;
+use crate::builtins::ArrayFunctions;
 use crate::expr::case_when;
 use crate::expr::case_when_no_else;
 use crate::expr::is_null;
@@ -836,6 +837,28 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     );
     assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
     assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
+    Ok(())
+}
+
+#[test]
+fn null_check_reads_selected_branch_validity_only() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let division = buffer![1i32, 2]
+        .into_array()
+        .numeric(buffer![0i32, 0].into_array(), NumericOperator::Div)?;
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![BoolArray::from_iter([true, true]).into_array(), division],
+    )?
+    .into_array();
+    let is_null = case.is_null()?;
+
+    let expected = BoolArray::from_iter([false, false]).into_array();
+    assert_arrays_eq!(is_null, expected, &mut ctx);
+    assert_eq!(is_null.execute_scalar(0, &mut ctx)?, Scalar::from(false));
     Ok(())
 }
 
