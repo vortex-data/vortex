@@ -13,9 +13,11 @@ use vortex_session::registry::CachedId;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
+use crate::scalar::Scalar;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::EmptyOptions;
@@ -179,6 +181,14 @@ impl ScalarFnVTable for IsNotNull {
         args: &[DType],
     ) -> bool {
         matches!(args, [_])
+    }
+
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        Ok(Scalar::bool(args.is_valid(0)?, Nullability::NonNullable))
     }
 
     fn execute(
