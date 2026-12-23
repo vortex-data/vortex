@@ -11138,7 +11138,6 @@ dependencies = [
  "pin-project-lite",
  "primitive-types",
  "prost 0.14.6",
- "prost-types",
  "rand 0.10.5",
  "rand_distr 0.6.0",
  "rstest",

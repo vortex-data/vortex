@@ -9,7 +9,12 @@ option java_package = "dev.vortex.proto";
 option java_outer_classname = "ScalarProtos";
 
 import "dtype.proto";
-import "google/protobuf/struct.proto";
+
+// The only value of `ScalarValue.null_value`. It has the same encoding as
+// `google.protobuf.NullValue`, and is defined here so the bindings need no well-known types.
+enum NullValue {
+  NULL_VALUE = 0;
+}
 
 message Scalar {
   vortex.dtype.DType dtype = 1;
@@ -18,7 +23,7 @@ message Scalar {
 
 message ScalarValue {
   oneof kind {
-    google.protobuf.NullValue null_value = 1;
+    NullValue null_value = 1;
     bool bool_value = 2;
     sint64 int64_value = 3;
     uint64 uint64_value = 4;

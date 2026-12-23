@@ -23,7 +23,7 @@ pub struct ScalarValue {
 pub mod scalar_value {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Kind {
-        #[prost(enumeration = "::prost_types::NullValue", tag = "1")]
+        #[prost(enumeration = "super::NullValue", tag = "1")]
         NullValue(i32),
         #[prost(bool, tag = "2")]
         BoolValue(bool),
@@ -63,4 +63,29 @@ pub struct UnionValue {
     pub type_id: u32,
     #[prost(message, optional, boxed, tag = "2")]
     pub value: ::core::option::Option<::prost::alloc::boxed::Box<ScalarValue>>,
+}
+/// The only value of `ScalarValue.null_value`. It has the same encoding as
+/// `google.protobuf.NullValue`, and is defined here so the bindings need no well-known types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NullValue {
+    NullValue = 0,
+}
+impl NullValue {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::NullValue => "NULL_VALUE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NULL_VALUE" => Some(Self::NullValue),
+            _ => None,
+        }
+    }
 }
