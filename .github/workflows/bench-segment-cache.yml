@@ -76,7 +76,7 @@ jobs:
           set -Eeuo pipefail
           out=target/release_debug
           build() {
-            cargo build "${@:2}" --bin data-gen --bin datafusion-bench --bin duckdb-bench --profile release_debug
+            cargo build --bin data-gen --bin datafusion-bench --bin duckdb-bench --profile release_debug
             mkdir -p "$out/$1"
             cp "$out"/{data-gen,datafusion-bench,duckdb-bench} "$out/$1/"
             grep -A2 -E '^name = "(pivco|binned)"$' Cargo.lock | tee "$out/$1/versions"
@@ -84,7 +84,8 @@ jobs:
           # This version is not on crates.io yet, so build it from its release commit.
           git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/binned"
           git -C "$RUNNER_TEMP/binned" checkout -q "$BINNED_SHA"
-          build head --config "patch.crates-io.binned.path='$RUNNER_TEMP/binned'"
+          sed -i "s|^binned = {|binned = { path = \"$RUNNER_TEMP/binned\",|" Cargo.toml
+          build head
           git fetch --depth=1 origin "$BASE_SHA"
           git checkout "$BASE_SHA" -- Cargo.toml Cargo.lock encodings
           build base

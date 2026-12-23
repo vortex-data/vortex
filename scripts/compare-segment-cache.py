@@ -110,7 +110,7 @@ def main() -> None:
     )
     outliers.sort(key=lambda o: abs(math.log(o[0])), reverse=True)
     print(
-        f"\n<details><summary>{len(outliers)} queries where both new runs differ from both old runs by over 5%</summary>\n"
+        f"\n<details><summary>{len(outliers)} queries where both new runs differ from both old by over 5%</summary>\n"
     )
     print("| Suite | Target | Query | Old ms | New ms | New ÷ old |\n|---|---|--:|--:|--:|--:|")
     for ratio, name, target, query, old, new in outliers[:60]:
