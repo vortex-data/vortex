@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::OwnedMutexGuard;
@@ -18,6 +19,7 @@ use tokio::time::sleep_until;
 use crate::Config;
 use crate::Mode;
 use crate::config::Table;
+use crate::model::Profile;
 use crate::model::draw;
 
 #[derive(Debug)]
@@ -25,6 +27,7 @@ pub(crate) struct Pacing {
     pub(crate) config: Config,
     table: Table,
     pub(crate) seed: u64,
+    profile: Option<Profile>,
     ordinals: Mutex<BTreeMap<u64, u64>>,
     link: Option<(u32, Arc<AsyncMutex<Instant>>)>,
     shards: Vec<(u32, Arc<AsyncMutex<Instant>>)>,
@@ -45,7 +48,10 @@ pub(crate) struct Schedule {
     start: Instant,
     pub header: Instant,
     first: Instant,
+    first_chunk_bytes: u64,
     transfer: Duration,
+    cap: Option<u32>,
+    pub load_band: Option<usize>,
 }
 
 fn transfer_time(bytes: u64, mib_s: u32) -> Duration {
@@ -57,7 +63,7 @@ fn pick<T: Copy>(values: &[T], hash: u64) -> T {
 }
 
 impl Pacing {
-    pub fn new(config: Config) -> anyhow::Result<Self> {
+    pub fn new(mut config: Config) -> anyhow::Result<Self> {
         if config.mode == Mode::Local {
             anyhow::ensure!(
                 config.latency_ms.is_none()
@@ -70,7 +76,23 @@ impl Pacing {
             );
         }
         let table = Table::load(&config)?;
-        let seed = config.seed.unwrap_or(20261027);
+        let mut profile = if config.mode == Mode::Empirical {
+            Some(Profile::load(config.profile.as_deref())?)
+        } else {
+            None
+        };
+        let seed = config
+            .seed
+            .or_else(|| profile.as_ref().map(|p| p.seed))
+            .unwrap_or(20261027);
+        if let Some(profile) = &mut profile {
+            profile.seed = seed;
+            // Preserve explicit overrides, including zero for a warm pool.
+            config.network.connection_setup_ms = config
+                .network
+                .connection_setup_ms
+                .or(profile.connection_setup_ms);
+        }
         let link = config
             .total_mib_s
             .map(|rate| (rate.get(), Arc::new(AsyncMutex::new(Instant::now()))));
@@ -84,6 +106,7 @@ impl Pacing {
             config,
             table,
             seed,
+            profile,
             ordinals: Mutex::default(),
             link,
             shards,
@@ -97,6 +120,16 @@ impl Pacing {
         let ordinal = *count;
         *count = count.wrapping_add(1);
         ordinal
+    }
+
+    pub fn load_window(&self) -> Duration {
+        if self.profile.as_ref().is_some_and(|p| p.steady_state)
+            && self.config.latency_ms != Some(0)
+        {
+            Duration::from_millis(1)
+        } else {
+            Duration::ZERO
+        }
     }
 
     pub fn metadata(&self, key: &str, list: bool) -> Duration {
@@ -116,6 +149,16 @@ impl Pacing {
         }
         let operation = if list { "LIST" } else { "HEAD" };
         let hash = draw(self.seed, key, operation, self.ordinal(key, operation));
+        if let Some(profile) = &self.profile {
+            let samples = if list {
+                &profile.list_us
+            } else {
+                &profile.head_us
+            };
+            if !samples.is_empty() {
+                return Duration::from_micros(pick(samples, hash));
+            }
+        }
         let samples = if list {
             &self.table.list_ms
         } else {
@@ -124,13 +167,45 @@ impl Pacing {
         Duration::from_secs_f64(pick(samples, hash) / 1000.0)
     }
 
-    pub fn get(&self, start: Instant, key: &str, range: &Range<u64>) -> anyhow::Result<Schedule> {
+    pub fn get(
+        &self,
+        start: Instant,
+        key: &str,
+        range: &Range<u64>,
+        active: u64,
+    ) -> anyhow::Result<Schedule> {
         let bytes = range.end - range.start;
         let cap = self.config.connection_mib_s.map(|v| v.get());
         let latency = self
             .config
             .latency_ms
             .map(|ms| Duration::from_millis(ms.into()));
+        if let Some(profile) = &self.profile {
+            let range_key = format!("{}..{}", range.start, range.end);
+            let timing = profile.timing(
+                key,
+                &range_key,
+                bytes,
+                active,
+                self.ordinal(key, &range_key),
+            )?;
+            let header = start + latency.unwrap_or_else(|| Duration::from_micros(timing.header_us));
+            let first = header + Duration::from_micros(timing.gap_us);
+            let transfer = Duration::from_micros(timing.transfer_us);
+            first
+                .checked_add(transfer)
+                .context("Invalid phase deadline")?;
+            return Ok(Schedule {
+                cursor: None,
+                start,
+                header,
+                first,
+                first_chunk_bytes: timing.first_chunk_bytes,
+                transfer,
+                load_band: Some(timing.load_band),
+                cap,
+            });
+        }
         let (delay, rate) = match self.config.mode {
             Mode::Distribution => {
                 let tag = format!("{}..{}", range.start, range.end);
@@ -154,7 +229,10 @@ impl Pacing {
             start,
             header,
             first: header,
+            first_chunk_bytes: 0,
             transfer,
+            load_band: None,
+            cap: None,
         })
     }
 
@@ -169,6 +247,14 @@ impl Pacing {
         length: u64,
     ) {
         let mut deadline = schedule.deadline(end, length);
+        if let Some(rate) = schedule.cap {
+            // Empirical time-to-first-byte includes the first chunk. Count
+            // every byte against the whole request and only the rest after it.
+            deadline = deadline.max(schedule.start + transfer_time(end, rate)).max(
+                schedule.first
+                    + transfer_time(end.saturating_sub(schedule.first_chunk_bytes), rate),
+            );
+        }
         let budget = Duration::from_millis(self.config.network.burst_ms.unwrap_or(5).into());
         // Track service on this stream independently of the shared link.
         // Contention must not bank credit for a later uncapped burst.
@@ -184,7 +270,14 @@ impl Pacing {
             // the stream cannot pin either lock past delivery. Dropping it
             // aborts the in-flight frame and returns its unused bandwidth.
             let limits = [self.shards.get(shard).cloned(), self.link.clone()];
-            let earliest = schedule.first;
+            // A learned first-byte delay already includes receiving the first
+            // chunk. Allow its reservation to overlap that delay, subject to
+            // the same bounded catch-up budget as every other frame.
+            let earliest = if schedule.load_band.is_some() && offset == 0 {
+                schedule.start
+            } else {
+                schedule.first
+            };
             let mut frame = JoinSet::new();
             frame.spawn(async move {
                 let mut reservations = [None, None];
@@ -226,7 +319,30 @@ pub(super) async fn wait_until(deadline: Instant) {
 pub(super) const FRAME_BYTES: usize = 8 * 1024;
 
 impl Schedule {
+    // Never coalesce an observed first chunk with later bytes.
+    pub fn frame_size(&self, offset: u64, length: u64) -> usize {
+        let boundary = if offset < self.first_chunk_bytes {
+            self.first_chunk_bytes.min(length)
+        } else {
+            length
+        };
+        usize::try_from(boundary - offset)
+            .unwrap_or(usize::MAX)
+            .min(FRAME_BYTES)
+    }
+
     fn deadline(&self, end: u64, length: u64) -> Instant {
-        self.first + self.transfer.mul_f64(end as f64 / length as f64)
+        // The SDK's first chunk may cover several simulator frames. Only
+        // subsequent bytes incur the observed remaining transfer cost.
+        if end == length {
+            return self.first + self.transfer;
+        }
+        if end <= self.first_chunk_bytes {
+            return self.first;
+        }
+        self.first
+            + self.transfer.mul_f64(
+                (end - self.first_chunk_bytes) as f64 / (length - self.first_chunk_bytes) as f64,
+            )
     }
 }

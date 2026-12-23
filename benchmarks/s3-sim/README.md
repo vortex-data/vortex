@@ -52,6 +52,9 @@ The example writes a key, so use a scratch directory when trying it on disk.
 
 ## Timing models
 
+- `Mode::Empirical` is the default. It samples measured GET timings by request
+  size and concurrency using a bundled us-east-1 profile. Set `Config::profile`
+  to a JSON file to use your own measurements.
 - `Mode::Fixed` applies constant request delays and per-stream bandwidth.
 - `Mode::Distribution` samples the bundled S3 Standard latency table or a custom table.
 - `Mode::Local` bypasses simulated delays.
@@ -59,5 +62,13 @@ The example writes a key, so use a scratch directory when trying it on disk.
 Set `Config::total_mib_s` to cap shared throughput. Use `Config::network`
 for shard limits, jitter and connection setup costs. See `NOTICE` for the
 source of the bundled latency table.
+
+Empirical profiles can supply a measured setup delay for each new connection.
+Set `network.connection_setup_ms` to override it, including zero to simulate a
+warm pool. Profiles without this field retain zero setup cost.
+
+Keep `profiles/` with the Rust source when copying the crate. Cargo embeds
+both JSON files at compile time. The default model needs no runtime data
+files, Python scripts or credentials.
 
 Run `cargo test` inside `s3-sim/` to check the crate and this example.
