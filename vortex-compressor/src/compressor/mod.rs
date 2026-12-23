@@ -9,6 +9,7 @@ mod encoded;
 mod sample;
 mod select;
 mod structural;
+mod visibility;
 
 use std::sync::Arc;
 
