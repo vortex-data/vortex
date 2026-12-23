@@ -267,7 +267,9 @@ fn search_sorted_by(
             };
             match idx_search {
                 SearchResult::NotFound(i) => Ok(SearchResult::Found(i)),
-                _ => unreachable!("searching amongst equal values should never return Found result"),
+                _ => {
+                    unreachable!("searching amongst equal values should never return Found result")
+                }
             }
         }
         s => Ok(s),
