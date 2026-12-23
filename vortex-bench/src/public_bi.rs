@@ -17,8 +17,6 @@ use async_trait::async_trait;
 use clap::ValueEnum;
 use futures::future::join_all;
 use futures::future::try_join_all;
-use humansize::DECIMAL;
-use humansize::format_size;
 use regex::Regex;
 use tokio::fs::File;
 use tokio::process::Command as TokioCommand;
@@ -35,6 +33,7 @@ use vortex::file::OpenOptionsSessionExt;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::scan::ScanRequest;
 use vortex::utils::aliases::hash_map::HashMap;
+use vortex::utils::human_size::HumanSize;
 
 use crate::Benchmark;
 use crate::BenchmarkDataset;
@@ -345,7 +344,7 @@ impl PBIData {
                 let pq_size = parquet_file.metadata().unwrap().len();
                 info!(
                     "Parquet size: {}, {}B",
-                    format_size(pq_size, DECIMAL),
+                    HumanSize(pq_size),
                     pq_size
                 );
                 Ok::<_, anyhow::Error>(())
@@ -382,7 +381,7 @@ impl PBIData {
 
                 trace!(
                     "Vortex size: {}, {}B",
-                    format_size(vx_size, DECIMAL),
+                    HumanSize(vx_size),
                     vx_size
                 );
 

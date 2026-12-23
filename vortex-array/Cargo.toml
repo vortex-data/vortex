@@ -36,7 +36,6 @@ futures = { workspace = true, features = ["alloc", "async-await", "std"] }
 goldenfile = { workspace = true, optional = true }
 half = { workspace = true, features = ["num-traits"] }
 hegeltest = { workspace = true, optional = true }
-humansize = { workspace = true }
 inventory = { workspace = true }
 itertools = { workspace = true }
 num-traits = { workspace = true }

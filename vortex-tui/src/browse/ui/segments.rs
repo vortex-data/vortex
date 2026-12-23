@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use humansize::DECIMAL;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::prelude::Alignment;
@@ -30,6 +29,7 @@ use vortex::dtype::FieldName;
 use vortex::error::VortexExpect;
 use vortex::error::vortex_err;
 use vortex::utils::aliases::hash_map::HashMap;
+use vortex::utils::human_size::HumanSize;
 
 use crate::browse::app::AppState;
 use crate::segment_tree::SegmentTree;
@@ -364,7 +364,7 @@ fn to_display_segment_tree(
                                 "Bytes: {}..{} ({})",
                                 segment.spec.offset,
                                 segment.spec.offset + segment.spec.length as u64,
-                                humansize::format_size(segment.spec.length, DECIMAL),
+                                HumanSize(u64::from(segment.spec.length)),
                             )),
                             Line::raw(format!("Align: {}", segment.spec.alignment)),
                             Line::raw(format!(

@@ -3,8 +3,7 @@
 
 use std::fmt;
 
-use humansize::DECIMAL;
-use humansize::format_size;
+use vortex_utils::human_size::HumanSize;
 
 use crate::ArrayRef;
 use crate::display::extractor::TreeContext;
@@ -27,11 +26,6 @@ impl TreeExtractor<ArrayRef, TreeContext> for NbytesExtractor {
         } else {
             100_f64 * nbytes as f64 / total_size as f64
         };
-        write!(
-            f,
-            " nbytes={} ({:.2}%)",
-            format_size(nbytes, DECIMAL),
-            percent
-        )
+        write!(f, " nbytes={} ({:.2}%)", HumanSize(nbytes), percent)
     }
 }

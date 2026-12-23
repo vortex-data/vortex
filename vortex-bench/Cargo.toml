@@ -48,7 +48,6 @@ geoarrow-cast = { workspace = true }
 geozero = { workspace = true }
 get_dir = { workspace = true }
 glob = { workspace = true }
-humansize = { workspace = true }
 indicatif = { workspace = true, features = ["futures"] }
 itertools = { workspace = true }
 libmimalloc-sys = { workspace = true }

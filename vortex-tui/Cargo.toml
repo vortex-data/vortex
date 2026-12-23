@@ -44,7 +44,6 @@ anyhow = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true }
 fuzzy-matcher = { workspace = true }
-humansize = { workspace = true }
 itertools = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

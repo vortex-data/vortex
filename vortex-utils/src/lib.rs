@@ -9,6 +9,7 @@ pub mod aliases;
 pub mod debug_with;
 #[cfg(feature = "dyn-traits")]
 pub mod dyn_traits;
+pub mod human_size;
 pub mod iter;
 pub mod parallelism;
 pub mod tree;

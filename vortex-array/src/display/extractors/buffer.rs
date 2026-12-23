@@ -3,8 +3,7 @@
 
 use std::fmt;
 
-use humansize::DECIMAL;
-use humansize::format_size;
+use vortex_utils::human_size::HumanSize;
 
 use crate::ArrayRef;
 use crate::display::extractor::IndentedFormatter;
@@ -50,7 +49,7 @@ impl TreeExtractor<ArrayRef, TreeContext> for BufferExtractor {
                     f,
                     "{indent}buffer: {} {loc} {} (align={}) ({:.2}%)",
                     name,
-                    format_size(buffer.len(), DECIMAL),
+                    HumanSize(buffer.len() as u64),
                     align,
                     buffer_percent,
                 )?;
@@ -59,7 +58,7 @@ impl TreeExtractor<ArrayRef, TreeContext> for BufferExtractor {
                     f,
                     "{indent}buffer: {} {loc} {} (align={})",
                     name,
-                    format_size(buffer.len(), DECIMAL),
+                    HumanSize(buffer.len() as u64),
                     align,
                 )?;
             }

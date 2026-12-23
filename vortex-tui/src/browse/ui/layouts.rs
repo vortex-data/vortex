@@ -3,8 +3,6 @@
 
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use humansize::DECIMAL;
-use humansize::make_format;
 use itertools::Itertools;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Constraint;
@@ -37,6 +35,7 @@ use vortex::layout::layouts::flat::Flat;
 use vortex::layout::layouts::zoned::LegacyStats;
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::session::LayoutSessionExt;
+use vortex::utils::human_size::HumanSize;
 
 use crate::browse::app::AppState;
 
@@ -69,8 +68,7 @@ fn render_layout_header(app: &AppState, area: Rect, buf: &mut Buffer) {
         .layout_serialize(cursor.layout().as_ref())
         .map_or_else(|_| cursor.layout().encoding_id(), |s| s.serialized_id);
     let row_count = cursor.layout().row_count();
-    let size_formatter = make_format(DECIMAL);
-    let size = size_formatter(cursor.total_size());
+    let size = HumanSize(cursor.total_size() as u64);
 
     let mut rows = vec![
         Text::from(format!("Kind: {layout_id}")).bold(),
@@ -86,7 +84,7 @@ fn render_layout_header(app: &AppState, area: Rect, buf: &mut Buffer) {
         if let Some(fb_size) = app.cached_flatbuffer_size {
             rows.push(Text::from(format!(
                 "FlatBuffer Size: {}",
-                size_formatter(fb_size)
+                HumanSize(fb_size as u64)
             )));
         }
 
