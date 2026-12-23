@@ -205,8 +205,18 @@ pub fn bound_numeric(
 /// assert_eq!(expr.to_string(), "(($.x + 1i32) > 10i32)");
 /// ```
 pub fn binary(operator: impl Into<BinaryOperator>, lhs: Expression, rhs: Expression) -> Expression {
+    binary_with_mode(operator, CompareMode::TOTAL_ORDER, lhs, rhs)
+}
+
+/// Creates a binary expression with a float order for comparison operators.
+pub fn binary_with_mode(
+    operator: impl Into<BinaryOperator>,
+    mode: CompareMode,
+    lhs: Expression,
+    rhs: Expression,
+) -> Expression {
     match operator.into() {
-        BinaryOperator::Compare(operator) => compare(operator, lhs, rhs),
+        BinaryOperator::Compare(operator) => compare_with_mode(operator, mode, lhs, rhs),
         BinaryOperator::Boolean(operator) => boolean(operator, lhs, rhs),
         BinaryOperator::Numeric(operator) => numeric(operator, lhs, rhs),
     }

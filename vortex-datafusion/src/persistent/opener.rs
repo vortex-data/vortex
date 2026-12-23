@@ -1081,6 +1081,7 @@ mod tests {
     use vortex::editions::UNSTABLE;
     use vortex::encodings::parquet_variant::ParquetVariant;
     use vortex::expr::byte_length;
+    use vortex::expr::compare_with_mode;
     use vortex::expr::eq;
     use vortex::expr::fill_null;
     use vortex::expr::get_item;
@@ -1099,6 +1100,7 @@ mod tests {
     use vortex::metrics::MetricValue;
     use vortex::scalar::Scalar;
     use vortex::scalar_fn::ScalarFnVTable;
+    use vortex::scalar_fn::builtin::operators::CompareMode;
     use vortex::scan::selection::Selection;
     use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
     use vortex::session::VortexSession;
@@ -3054,8 +3056,16 @@ mod tests {
     #[case::not_an_equality(byte_length(lowered()), gt(byte_length(lowered()), vx_lit(1u64)))]
     // Reading a column is cheap.
     #[case::plain_column(get_item("s", root()), eq(get_item("s", root()), vx_lit("a")))]
-    // `0.0 = -0.0`, so an equal float is not necessarily the same value.
-    #[case::float(get_item("f", root()), eq(get_item("f", root()), vx_lit(0.0f64)))]
+    // Folding is restricted to integer primitives even when total order distinguishes signed zeros.
+    #[case::float(
+        get_item("f", root()),
+        compare_with_mode(
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+            get_item("f", root()),
+            vx_lit(0.0f64)
+        )
+    )]
     fn keeps_other_expressions(#[case] expr: Expression, #[case] filter: Expression) {
         let folded = fold_filter_equalities(projection(expr.clone()), &[filter], &scope());
 

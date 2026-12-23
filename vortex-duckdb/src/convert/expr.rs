@@ -33,6 +33,7 @@ use vortex::expr::and_collect;
 use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::col;
+use vortex::expr::compare_with_mode;
 use vortex::expr::convert_time_zone;
 use vortex::expr::get_item;
 use vortex::expr::in_list_of_with_mode;
@@ -54,9 +55,10 @@ use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::EmptyOptions as ScalarEmptyOptions;
-use vortex::scalar_fn::builtin::compare::Compare;
 use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::operators::CompareMode;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
+use vortex::scalar_fn::builtin::operators::FloatOrder;
 use vortex_spatial::extension::LineString;
 use vortex_spatial::extension::MultiLineString;
 use vortex_spatial::extension::MultiPoint;
@@ -268,9 +270,13 @@ fn try_from_spatial_function(
                 return Ok(None);
             };
             let spatial_distance = SpatialDistance.new_expr(ScalarEmptyOptions, operands);
-            Compare.new_expr(
-                CompareOperator::Lte.into(),
-                [spatial_distance, lit(distance)],
+            // ST_DWithin uses native double <= internally. A NaN radius never matches,
+            // even though DuckDB's SQL comparison orders NaN above finite values.
+            compare_with_mode(
+                CompareOperator::Lte,
+                CompareMode::new(FloatOrder::Ieee754),
+                spatial_distance,
+                lit(distance),
             )
         }
         "st_distance" => {
