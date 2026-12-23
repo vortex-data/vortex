@@ -27,6 +27,7 @@ internals/scan-planning
 internals/scan-execution
 internals/scan-operators
 internals/stats-pruning
+internals/spatial-coordinate-systems
 internals/io
 internals/serialization
 internals/cuda
