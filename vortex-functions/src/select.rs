@@ -12,6 +12,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -20,6 +21,7 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::proto::expr::FieldNames as ProtoFieldNames;
 use vortex_array::proto::expr::SelectOpts;
 use vortex_array::proto::expr::select_opts::Opts;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
@@ -162,6 +164,15 @@ impl ScalarFnVTable for Select {
                 .is_ok(),
             _ => false,
         }
+    }
+
+    fn probe_scalar(
+        &self,
+        _selection: &FieldSelection,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        // Reading the whole input row would evaluate the fields that the selection drops.
+        args.execute_row()
     }
 
     fn execute(

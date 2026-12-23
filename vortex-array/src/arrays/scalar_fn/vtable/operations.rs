@@ -70,13 +70,32 @@ impl ScalarFnProbe<'_, '_> {
 
     /// Execute function over inputs already read for this row, one per child slot.
     pub fn execute_inputs(&mut self, inputs: Vec<Scalar>) -> VortexResult<Scalar> {
-        let array = self.state.array();
         let inputs = inputs
             .into_iter()
             .map(|value| ConstantArray::new(value, 1).into_array())
             .collect();
+        self.execute_arrays(inputs)
+    }
+
+    /// Execute the function over this row of its inputs, which stay lazy.
+    ///
+    /// Unlike [`Self::get`], this reads only the parts of a row that batch execution reads, such
+    /// as the struct fields that the function keeps.
+    pub fn execute_row(&mut self) -> VortexResult<Scalar> {
+        let row = self.index..self.index + 1;
+        let inputs = self
+            .state
+            .array()
+            .iter_children()
+            .map(|child| child.slice(row.clone()))
+            .collect::<VortexResult<Vec<_>>>()?;
+        self.execute_arrays(inputs)
+    }
+
+    /// Execute the function over one-row inputs and read the resulting row.
+    fn execute_arrays(&mut self, inputs: Vec<ArrayRef>) -> VortexResult<Scalar> {
         let args = VecExecutionArgs::new(inputs, 1);
-        let result = array.scalar_fn().execute(&args, self.ctx)?;
+        let result = self.state.array().scalar_fn().execute(&args, self.ctx)?;
         match result.execute::<Columnar>(self.ctx)? {
             Columnar::Canonical(arr) => arr.into_array().execute_scalar(0, self.ctx),
             Columnar::Constant(constant) => Ok(constant.scalar().clone()),

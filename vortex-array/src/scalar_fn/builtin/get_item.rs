@@ -17,6 +17,7 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::StructArray;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -215,6 +216,15 @@ impl ScalarFnVTable for GetItem {
 
     fn supports(&self, _supports: SupportsFn<'_>, field_name: &FieldName, args: &[DType]) -> bool {
         matches!(args, [DType::Struct(fields, _)] if fields.find(field_name).is_some())
+    }
+
+    fn probe_scalar(
+        &self,
+        _field_name: &FieldName,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        // Reading the whole input row would evaluate the other fields.
+        args.execute_row()
     }
 
     fn execute(
