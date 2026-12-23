@@ -14,6 +14,16 @@ const MAX_RANGE_SIZE: u64 = IDEAL_SPLIT_SIZE / 25;
 /// The minimum gap between ranges. This is somewhat arbitrarily chosen.
 const MIN_GAP_BETWEEN_RANGES: u64 = IDEAL_SPLIT_SIZE / 2;
 
+/// Target number of selected output rows per coalesced sparse split.
+pub(crate) const TARGET_SPARSE_SPLIT_ROWS: u64 = 4_096;
+
+/// Maximum input row span of a coalesced sparse split, capping the size of its selection mask
+/// (1 Mi rows = 128 KiB bit buffer) and the number of skipped chunks walked during projection.
+pub(crate) const MAX_COALESCED_INPUT_ROWS: u64 = 1 << 20;
+
+/// Maximum number of underlying splits spanned by a single coalesced sparse split.
+pub(crate) const MAX_COALESCED_SPLITS: usize = 128;
+
 /// The way in which we compute splits for a file.
 pub enum Splits {
     /// Natural splits computed by the layout reader (e.g., computing splits across different-sized
@@ -100,7 +110,106 @@ fn sparse_ranges(mut indices: impl Iterator<Item = u64>) -> Option<Vec<Range<u64
     Some(ranges)
 }
 
+/// Coalesces sparse index or roaring split ranges by selected output row count.
+///
+/// Empty ranges (those containing no selected rows) are dropped. Remaining ranges are merged in
+/// ascending order as long as the combined range stays within [`TARGET_SPARSE_SPLIT_ROWS`]
+/// selected rows, [`MAX_COALESCED_INPUT_ROWS`] total input rows, and [`MAX_COALESCED_SPLITS`]
+/// spanned underlying splits.
+pub(crate) fn coalesce_sparse_ranges(
+    ranges: Vec<Range<u64>>,
+    selection: &Selection,
+) -> Vec<Range<u64>> {
+    coalesce_sparse_ranges_with(
+        ranges,
+        selection,
+        TARGET_SPARSE_SPLIT_ROWS,
+        MAX_COALESCED_INPUT_ROWS,
+        MAX_COALESCED_SPLITS,
+    )
+}
+
+fn coalesce_sparse_ranges_with(
+    ranges: Vec<Range<u64>>,
+    selection: &Selection,
+    target_selected_rows: u64,
+    max_input_rows: u64,
+    max_splits: usize,
+) -> Vec<Range<u64>> {
+    debug_assert!(
+        ranges.windows(2).all(|w| w[0].end <= w[1].start),
+        "split ranges must be sorted and non-overlapping"
+    );
+
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+
+    let mut coalesced = Vec::with_capacity(ranges.len());
+    let mut current: Option<(Range<u64>, u64, usize)> = None;
+
+    // Advance a slice cursor for `IncludeByIndex` so empty gaps short-circuit in O(1).
+    let mut index_cursor = match selection {
+        Selection::IncludeByIndex(buf) => Some(buf.as_slice()),
+        _ => None,
+    };
+
+    for (idx, range) in ranges.into_iter().enumerate() {
+        if range.is_empty() {
+            continue;
+        }
+        let selected = match &mut index_cursor {
+            Some(remaining) => count_in_sorted_range(remaining, &range),
+            None => selection.row_count_in_range(&range),
+        };
+        if selected == 0 {
+            continue;
+        }
+
+        if let Some((curr_range, curr_selected, first_idx)) = &mut current {
+            let merged_span = range.end.saturating_sub(curr_range.start);
+            let merged_selected = curr_selected.saturating_add(selected);
+            let spanned_splits = idx - *first_idx + 1;
+            if merged_selected <= target_selected_rows
+                && merged_span <= max_input_rows
+                && spanned_splits <= max_splits
+            {
+                curr_range.end = range.end;
+                *curr_selected = merged_selected;
+                continue;
+            }
+            coalesced.push(curr_range.clone());
+        }
+
+        current = Some((range, selected, idx));
+    }
+
+    if let Some((curr_range, ..)) = current {
+        coalesced.push(curr_range);
+    }
+
+    coalesced
+}
+
+/// Counts indices in `remaining` that fall within `range` and advances `remaining` past them.
+///
+/// Callers must pass sorted, non-overlapping ranges in ascending order.
+fn count_in_sorted_range(remaining: &mut &[u64], range: &Range<u64>) -> u64 {
+    if remaining.first().is_none_or(|&first| first >= range.end) {
+        return 0;
+    }
+    let start = remaining.partition_point(|&idx| idx < range.start);
+    *remaining = &remaining[start..];
+    let end = remaining.partition_point(|&idx| idx < range.end);
+    *remaining = &remaining[end..];
+    end as u64
+}
+
 #[cfg(test)]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "tests construct single-element lists of row ranges"
+)]
 mod tests {
     use vortex_buffer::Buffer;
     use vortex_error::VortexExpect;
@@ -162,6 +271,89 @@ mod tests {
         assert_eq!(
             ranges[0],
             MAX_RANGE_SIZE + MIN_GAP_BETWEEN_RANGES..MAX_RANGE_SIZE + MIN_GAP_BETWEEN_RANGES + 1
+        );
+    }
+
+    #[test]
+    fn coalesce_sparse_ranges_merges_by_selected_rows() {
+        let chunks: Vec<Range<u64>> = (0..62).map(|i| i * 16_384..(i + 1) * 16_384).collect();
+
+        // 40 selected rows per chunk (2,480 total <= TARGET_SPARSE_SPLIT_ROWS) collapses into 1 split.
+        let sparse_indices: Vec<u64> = (0..62)
+            .flat_map(|chunk| (0..40).map(move |offset| chunk * 16_384 + offset * 400))
+            .collect();
+        let sparse_roaring = Selection::IncludeRoaring(sparse_indices.iter().copied().collect());
+        let sparse_by_idx = include(sparse_indices);
+
+        for selection in [&sparse_by_idx, &sparse_roaring] {
+            let coalesced = coalesce_sparse_ranges(chunks.clone(), selection);
+            assert_eq!(coalesced, [0..62 * 16_384]);
+        }
+
+        // 200 selected rows per chunk (12,400 total) groups into 20-chunk splits (4,000 rows each).
+        let medium_indices: Vec<u64> = (0..62)
+            .flat_map(|chunk| (0..200).map(move |offset| chunk * 16_384 + offset * 80))
+            .collect();
+        let medium_roaring = Selection::IncludeRoaring(medium_indices.iter().copied().collect());
+        let medium_by_idx = include(medium_indices);
+
+        for selection in [&medium_by_idx, &medium_roaring] {
+            let coalesced = coalesce_sparse_ranges(chunks.clone(), selection);
+            assert_eq!(
+                coalesced,
+                vec![
+                    0..20 * 16_384,
+                    20 * 16_384..40 * 16_384,
+                    40 * 16_384..60 * 16_384,
+                    60 * 16_384..62 * 16_384,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn coalesce_sparse_ranges_respects_caps_and_drops_empty() {
+        // Leading, interior, and trailing empty ranges are dropped, while hits within caps merge.
+        let ranges = vec![0..10, 10..20, 20..30, 30..40, 40..50];
+        let selection = include([12, 35]);
+        let roaring = Selection::IncludeRoaring([12, 35].into_iter().collect());
+        for sel in [&selection, &roaring] {
+            assert_eq!(
+                coalesce_sparse_ranges_with(ranges.clone(), sel, 10, 100, 10),
+                [10..40]
+            );
+            // Input row span cap prevents merging across wide gaps.
+            assert_eq!(
+                coalesce_sparse_ranges_with(ranges.clone(), sel, 10, 25, 10),
+                [10..20, 30..40]
+            );
+            // Spanned-splits cap counts skipped empty splits between hits.
+            assert_eq!(
+                coalesce_sparse_ranges_with(ranges.clone(), sel, 10, 100, 2),
+                [10..20, 30..40]
+            );
+        }
+
+        // A dense split exceeding the target stays separate from adjacent sparse splits.
+        let dense = include([2].into_iter().chain(10..20).chain([25]));
+        assert_eq!(
+            coalesce_sparse_ranges_with(vec![0..10, 10..20, 20..30], &dense, 5, 100, 10),
+            [0..10, 10..20, 20..30]
+        );
+
+        // Edge cases: empty, single range, and near u64::MAX.
+        assert_eq!(coalesce_sparse_ranges(Vec::new(), &selection), Vec::new());
+        assert_eq!(
+            coalesce_sparse_ranges(Vec::from([10..20]), &selection),
+            [10..20]
+        );
+        let near_max = include([u64::MAX - 5, u64::MAX - 1]);
+        assert_eq!(
+            coalesce_sparse_ranges(
+                vec![u64::MAX - 6..u64::MAX - 3, u64::MAX - 3..u64::MAX],
+                &near_max,
+            ),
+            [u64::MAX - 6..u64::MAX]
         );
     }
 }

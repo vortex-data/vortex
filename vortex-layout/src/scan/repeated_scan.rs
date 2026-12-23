@@ -47,6 +47,7 @@ use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanRecorder;
 use crate::scan::metrics::ScanUsage;
 use crate::scan::splits::Splits;
+use crate::scan::splits::coalesce_sparse_ranges;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
 use crate::scan::tasks::split_exec;
@@ -67,6 +68,8 @@ pub struct RepeatedScan<A> {
     selection: Selection,
     /// The natural splits of the file.
     splits: Splits,
+    /// Whether to coalesce sparse index/roaring splits by selected output row count.
+    coalesce_sparse_splits: bool,
     /// How many splits to make progress on at once.
     concurrency: SplitConcurrency,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
@@ -161,6 +164,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         row_range: Option<Range<u64>>,
         selection: Selection,
         splits: Splits,
+        coalesce_sparse_splits: bool,
         concurrency: SplitConcurrency,
         map_fn: MapFn<A>,
         usage: Option<Arc<ScanUsage>>,
@@ -177,6 +181,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             row_range,
             selection,
             splits,
+            coalesce_sparse_splits,
             concurrency,
             map_fn,
             usage,
@@ -213,7 +218,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
         let row_range = intersect_ranges(row_range.as_ref(), selection_range);
 
-        match &self.splits {
+        let ranges = match &self.splits {
             Splits::Natural(vec) => {
                 debug_assert!(vec.is_sorted());
                 let splits_iter = match row_range {
@@ -253,6 +258,12 @@ impl<A: 'static + Send> RepeatedScan<A> {
                         .collect()
                 }
             },
+        };
+
+        if self.coalesce_sparse_splits {
+            coalesce_sparse_ranges(ranges, &self.selection)
+        } else {
+            ranges
         }
     }
 
