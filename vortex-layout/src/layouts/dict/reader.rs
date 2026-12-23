@@ -21,6 +21,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
+use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -34,6 +35,7 @@ use vortex_expr::root;
 use vortex_expr::transform::partition_bound_annotations;
 use vortex_expr::traversal::TraversalOrder;
 use vortex_expr::traversal::pre_order_visit_down;
+use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::is_negative_cost;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -50,6 +52,8 @@ use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
 use crate::segments::SegmentSource;
 
+type SharedMaskFuture = futures::future::Shared<BoxFuture<'static, SharedVortexResult<Mask>>>;
+
 pub struct DictReader {
     layout: DictLayout,
     name: Arc<str>,
@@ -59,8 +63,8 @@ pub struct DictReader {
     values_len: usize,
     /// Cached dict values array
     values_array: SharedFutureSlot<ArrayRef>,
-    /// Cache of expression evaluation results on the values array by expression
-    values_evals: WeakExprCache<SharedArrayFuture>,
+    /// Dictionary entries matching each predicate, shared by pruning and filtering.
+    values_evals: WeakExprCache<SharedMaskFuture>,
 
     values: LayoutReaderRef,
     codes: LayoutReaderRef,
@@ -150,19 +154,27 @@ impl DictReader {
         })
     }
 
-    fn values_eval(&self, expr: &BoundExpression) -> SharedArrayFuture {
+    fn values_eval(&self, expr: &BoundExpression) -> SharedMaskFuture {
         self.values_evals
             .get_or_insert_valid_with(expr, is_shared_future_usable, || {
                 let expr = expr.detach_identity();
+                let session = self.session.clone();
                 self.values_array_uncanonical()
                     .map(move |array| {
-                        let array = array?.apply_bound(&expr)?;
-                        Ok(Shared::new(array).into_array())
+                        array?
+                            .apply_bound(&expr)?
+                            .fill_null(false)?
+                            .execute::<Mask>(&mut session.create_execution_ctx())
+                            .map_err(Arc::new)
                     })
                     .boxed()
                     .shared()
             })
     }
+}
+
+fn dictionary_miss(matches: &SharedMaskFuture) -> bool {
+    matches!(matches.peek(), Some(Ok(mask)) if mask.all_false())
 }
 
 /// Returns whether evaluating the function at `node` on every dictionary value gives the same rows
@@ -196,8 +208,11 @@ fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
 
 fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
     let mut can_push = true;
+    let mut references_root = false;
     pre_order_visit_down(expr, |node: &BoundExpression| {
-        can_push &= is_safe_on_values(node, nullable_codes);
+        references_root |= node.is_root();
+        // A dynamic comparison can change between splits that share the cached result.
+        can_push &= !node.is::<DynamicComparison>() && is_safe_on_values(node, nullable_codes);
         Ok(if can_push {
             TraversalOrder::Continue
         } else {
@@ -205,7 +220,7 @@ fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bo
         })
     })
     .vortex_expect("bound expression traversal cannot fail");
-    can_push
+    can_push && references_root
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -286,14 +301,24 @@ impl LayoutReader for DictReader {
     fn pruning_evaluation(
         &self,
         _row_range: &Range<u64>,
-        _expr: &BoundExpression,
+        expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        // NOTE: we can get the values here, convert expression to the codes domain, and push down
-        // to the codes child. We don't do that here because:
-        // - Reading values only for an approx filter is expensive
-        // - In practice, all stats based pruning evaluation should be already done upstream of this dict reader
+        // Only use completed filters. Waiting here would serialize values and codes I/O.
+        if self
+            .values_evals
+            .get_cloned(expr)
+            .as_ref()
+            .is_some_and(dictionary_miss)
+        {
+            return Ok(MaskFuture::ready(Mask::new_false(mask.len())));
+        }
         Ok(MaskFuture::ready(mask))
+    }
+
+    fn split_pruning_is_statistics(&self, _expr: &BoundExpression) -> VortexResult<bool> {
+        // Rejection comes from evaluating the predicate on the dictionary.
+        Ok(false)
     }
 
     fn filter_evaluation(
@@ -302,9 +327,15 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        // We register interest on the entire codes row_range for now, there
-        // is no straightforward shift into the codes domain we can do to the expression
-        // without reading values.
+        // A parent may filter without pruning. Check before registering codes for read-ahead.
+        let matches = can_eval_filter_on_values(expr, self.codes.dtype().is_nullable())
+            .then(|| self.values_eval(expr));
+        if matches.as_ref().is_some_and(dictionary_miss) {
+            return Ok(MaskFuture::new(mask.len(), async move {
+                Ok(Mask::new_false(mask.await?.len()))
+            }));
+        }
+
         let root = root().bind(self.codes.dtype())?;
         let codes_eval =
             self.codes
@@ -312,7 +343,7 @@ impl LayoutReader for DictReader {
 
         let session = self.session.clone();
 
-        if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
+        let Some(matches) = matches else {
             // TODO(connor): Split an unsafe predicate as `split_expression_for_pushdown` splits a
             // projection, so that its safe subexpressions still run once per value instead of once
             // per row. This path evaluates the whole predicate on the rows today, so the next step
@@ -352,20 +383,24 @@ impl LayoutReader for DictReader {
 
                 Ok(mask.intersect_by_rank(&dict_mask))
             }));
-        }
-
-        let values_eval = self.values_eval(expr);
+        };
 
         Ok(MaskFuture::new(mask.len(), async move {
-            // Join on the I/O futures first, before the mask.
-            let (codes, values) = try_join!(codes_eval, values_eval.map_err(VortexError::from))?;
+            // Another split may have finished between registration and the first poll.
+            if dictionary_miss(&matches) {
+                return Ok(Mask::new_false(mask.await?.len()));
+            }
+            let (codes, matches) = try_join!(codes_eval, matches.map_err(VortexError::from))?;
             let mask = mask.await?;
+            if matches.all_false() {
+                return Ok(Mask::new_false(mask.len()));
+            }
 
-            let mut ctx = session.create_execution_ctx();
-            let dict_mask = values
+            let dict_mask = matches
+                .into_array()
                 .take(codes)?
                 .fill_null(false)?
-                .execute::<Mask>(&mut ctx)?;
+                .execute::<Mask>(&mut session.create_execution_ctx())?;
 
             Ok(mask.bitand(&dict_mask))
         }))
@@ -391,10 +426,7 @@ impl LayoutReader for DictReader {
             // pack inner with this name as well
             let inner = bound_pack([(PUSHDOWN_ANNOTATION, inner)], Nullability::NonNullable);
 
-            // We can't use values_eval as it uses values_array_uncanonical
-            // which in turn gets populated from self.values. If
-            // self.values_array() is called first, it will populate
-            // self.values with uncompressed data. Supply uncached data
+            // Apply the inner expression to the encoded values before canonicalization.
             let values_len = self.values_len;
             let values_root = root().bind(self.values.dtype())?;
             self.values
@@ -443,13 +475,16 @@ impl LayoutReader for DictReader {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicI32;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use futures::FutureExt;
+    use futures::TryStreamExt;
     use futures::future;
     use futures::join;
     use rstest::rstest;
@@ -477,6 +512,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::NumericOperator;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -499,8 +535,11 @@ mod tests {
     use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
+    use vortex_functions::expr::dynamic;
+    use vortex_functions::expr::in_list;
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::like;
+    use vortex_functions::expr::list_contains;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
     use vortex_io::segments::SegmentFuture;
@@ -515,6 +554,7 @@ mod tests {
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::arrays::shared::Shared;
+    use crate::layouts::chunked::ChunkedLayout;
     use crate::layouts::dict::DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
     use crate::layouts::dict::reader::can_eval_filter_on_values;
@@ -522,6 +562,8 @@ mod tests {
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::scan::scan_builder::ScanBuilder;
+    use crate::segments::CountingSegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
@@ -1154,6 +1196,144 @@ mod tests {
             .await
     }
 
+    async fn counting_dict_reader(
+        session: &VortexSession,
+    ) -> VortexResult<(
+        crate::LayoutReaderRef,
+        CountingSegmentSource,
+        [SegmentId; 3],
+    )> {
+        let segments = Arc::new(TestSegments::default());
+        let values = write_flat_layout(buffer![10i32, 20].into_array(), &segments, session).await?;
+        let first = write_flat_layout(buffer![0u8, 1].into_array(), &segments, session).await?;
+        let second = write_flat_layout(buffer![0u8].into_array(), &segments, session).await?;
+        let ids = [
+            values.segment_ids()[0],
+            first.segment_ids()[0],
+            second.segment_ids()[0],
+        ];
+        let codes = ChunkedLayout::from_chunks(first.dtype().clone(), vec![first, second]);
+        let layout = DictLayout::new(values, codes).into_layout();
+        let source = CountingSegmentSource::new(segments);
+        let reader = layout.new_reader(
+            "dict".into(),
+            Arc::new(source.clone()),
+            session,
+            &Default::default(),
+        )?;
+        Ok((reader, source, ids))
+    }
+
+    #[rstest]
+    #[case::list_contains(list_contains(lit(vec![15i32, 18]), root()))]
+    #[case::sql_in(in_list(root(), lit(vec![15i32, 18])))]
+    fn dictionary_miss_skips_later_chunks(#[case] filter: Expression) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, source, [values, first, second]) = counting_dict_reader(&session).await?;
+            let filter = filter.bind(reader.dtype())?;
+            let mut stream = ScanBuilder::new(session, reader)
+                .with_filter(filter)
+                .with_natural_splits(Arc::from([0, 2, 3]))
+                .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+                .into_stream()?;
+            assert!(stream.try_next().await?.is_none());
+            let polled = source.polled_segments();
+            assert!(polled.contains(&values));
+            assert!(polled.contains(&first));
+            assert!(!polled.contains(&second));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dictionary_miss_prunes_only_after_filtering() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, source, [_, _, second]) = counting_dict_reader(&session).await?;
+            let filter = eq(root(), lit(15i32)).bind(reader.dtype())?;
+
+            let cold = reader
+                .pruning_evaluation(&(0..2), &filter, Mask::new_true(2))?
+                .await?;
+            assert!(cold.all_true());
+            assert!(source.requested_segments().is_empty());
+            let first = reader
+                .filter_evaluation(&(0..2), &filter, MaskFuture::ready(cold))?
+                .await?;
+            assert!(first.all_false());
+
+            let pruned = reader
+                .pruning_evaluation(&(2..3), &filter, Mask::new_true(1))?
+                .await?;
+            assert!(pruned.all_false());
+            let direct = reader
+                .filter_evaluation(&(2..3), &filter, MaskFuture::new_true(1))?
+                .await?;
+            assert!(direct.all_false());
+            assert!(!source.requested_segments().contains(&second));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dictionary_miss_does_not_prune_an_updated_dynamic_filter() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, _, _) = counting_dict_reader(&session).await?;
+            let bound = Arc::new(AtomicI32::new(15));
+            let value = Arc::clone(&bound);
+            let filter = dynamic(
+                CompareOperator::Eq,
+                move || Some(value.load(Ordering::Relaxed).into()),
+                reader.dtype().clone(),
+                true,
+                root(),
+            )
+            .bind(reader.dtype())?;
+            let first = reader
+                .filter_evaluation(&(0..2), &filter, MaskFuture::new_true(2))?
+                .await?;
+            assert!(first.all_false());
+
+            bound.store(10, Ordering::Relaxed);
+            let pruned = reader
+                .pruning_evaluation(&(2..3), &filter, Mask::new_true(1))?
+                .await?;
+            let second = reader
+                .filter_evaluation(&(2..3), &filter, MaskFuture::ready(pruned))?
+                .await?;
+            assert_eq!(second, Mask::new_true(1));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dictionary_hit_preserves_selection_and_reuses_values() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (reader, source, [values, ..]) = counting_dict_reader(&session).await?;
+            let filter = eq(root(), lit(10i32)).bind(reader.dtype())?;
+            let first = reader
+                .filter_evaluation(&(0..2), &filter, MaskFuture::new_true(2))?
+                .await?;
+            assert_eq!(first, Mask::from_iter([true, false]));
+
+            let mask = Mask::from_iter([false, true, true]);
+            let pruned = reader
+                .pruning_evaluation(&(0..3), &filter, mask.clone())?
+                .await?;
+            assert_eq!(pruned, mask);
+            let result = reader
+                .filter_evaluation(&(0..3), &filter, MaskFuture::ready(pruned))?
+                .await?;
+            assert_eq!(result, Mask::from_iter([false, false, true]));
+            let reads = source.polled_segments();
+            assert_eq!(reads.iter().filter(|&&id| id == values).count(), 1);
+            Ok(())
+        })
+    }
+
     #[test]
     fn projection_rejects_non_integer_codes_layout() -> VortexResult<()> {
         block_on(|handle| async move {
@@ -1264,8 +1444,11 @@ mod tests {
                 .bind(reader.dtype())?;
 
             // Range 1..4 only references values 1 and 2, so the unused 0 must not trigger div-by-0.
+            let pruned = reader
+                .pruning_evaluation(&(1..4), &predicate, Mask::new_true(3))?
+                .await?;
             let range_mask = reader
-                .filter_evaluation(&(1..4), &predicate, MaskFuture::new_true(3))?
+                .filter_evaluation(&(1..4), &predicate, MaskFuture::ready(pruned))?
                 .await?;
             assert_eq!(range_mask, Mask::new_true(3));
 
@@ -1397,8 +1580,11 @@ mod tests {
                 layout.new_reader("dict".into(), segments, &session, &Default::default())?;
 
             let predicate = is_null(root()).bind(reader.dtype())?;
+            let pruned = reader
+                .pruning_evaluation(&(0..2), &predicate, Mask::new_true(2))?
+                .await?;
             let result = reader
-                .filter_evaluation(&(0..2), &predicate, MaskFuture::new_true(2))?
+                .filter_evaluation(&(0..2), &predicate, MaskFuture::ready(pruned))?
                 .await?;
             assert_eq!(result, Mask::from_iter([true, false]));
             Ok(())
