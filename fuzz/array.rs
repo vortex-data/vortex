@@ -40,28 +40,28 @@ use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_err;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
 use crate::SESSION;
-use crate::error::Backtrace;
-use crate::error::VortexFuzzError;
-use crate::error::VortexFuzzResult;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
 use crate::tree::grow;
 #[cfg(feature = "native")]
 use crate::variant::has_variant;
 
-pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
+const ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
 const MAX_STEPS: usize = 4;
 const MAX_TAKE_INDICES: usize = 64;
-const MAX_SCALAR_ROWS: usize = 5;
+/// CHECKED_ROWS random rows are checked in every fuzz input. execute_scalar
+/// results for these rows must match among lazy and in-memory evaluation.
+const CHECKED_ROWS: usize = 5;
 
 #[derive(Debug)]
-pub struct FuzzArrayAction {
+pub struct Input {
     array: ArrayRef,
     expression: BoundExpression,
     strategy: CompressorStrategy,
@@ -121,10 +121,10 @@ pub fn arbitrary_array(
     Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
 }
 
-impl<'a> Arbitrary<'a> for FuzzArrayAction {
+impl<'a> Arbitrary<'a> for Input {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let seed: u32 = u.arbitrary()?;
-        let array = arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)?;
+        let array = arbitrary_array(u, 0..=ARRAY_MAX_LEN)?;
         let mut entropy = [0u8; ACTION_ENTROPY_BYTES];
         Xoshiro256PlusPlus::seed_from_u64(seed.into()).fill(&mut entropy);
         let u = &mut Unstructured::new(&entropy);
@@ -134,15 +134,19 @@ impl<'a> Arbitrary<'a> for FuzzArrayAction {
 
         let strategy = CompressorStrategy::arbitrary(u)?;
         let mut len = array.len();
+
         let mut steps = Vec::new();
         for _ in 0..u.int_in_range(1..=MAX_STEPS)? {
             let (step, next) = step(u, len)?;
             steps.push(step);
             len = next;
         }
-        let count = u.int_in_range(0..=MAX_SCALAR_ROWS.min(len))?;
-        let scalar_rows = (0..count).map(|_| u.int_in_range(0..=len - 1));
-        let scalar_rows = scalar_rows.collect::<arbitrary::Result<_>>()?;
+        let scalar_rows = if len == 0 {
+            vec![]
+        } else {
+            let rows = (0..CHECKED_ROWS).map(|_| u.int_in_range(0..=len - 1));
+            rows.collect::<arbitrary::Result<_>>()?
+        };
         Ok(Self {
             array,
             expression,
@@ -201,7 +205,7 @@ pub fn compress_array(
 }
 
 #[cfg(not(feature = "zstd"))]
-pub fn compress_array(
+pub(crate) fn compress_array(
     array: &ArrayRef,
     _strategy: CompressorStrategy,
     ctx: &mut ExecutionCtx,
@@ -211,21 +215,14 @@ pub fn compress_array(
         .vortex_expect("BtrBlocksCompressor compress should succeed in fuzz test")
 }
 
-/// Run a fuzz action and return whether to keep it in the corpus.
-///
-/// Returns:
-/// - `Ok(true)` - keep in corpus
-/// - `Ok(false)` - reject from corpus
-/// - `Err(_)` - a bug was found
-#[expect(clippy::result_large_err)]
-pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
-    let FuzzArrayAction {
+pub fn fuzz(input: Input) -> VortexResult<bool> {
+    let Input {
         array,
         expression,
         strategy,
         steps,
         scalar_rows,
-    } = fuzz_action;
+    } = input;
     let mut ctx = SESSION.create_execution_ctx();
 
     debug!(
@@ -249,8 +246,8 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         let number = index + 2;
         let next = advance(&input, step, &mut ctx)?;
         let expected = select_canonical(&reference, step, &mut ctx)?;
-        assert_array_eq(&expected, &next, number, &mut ctx)?;
-        aggregates(&expected, &next, number, &mut ctx)?;
+        array_eq(&expected, &next, number, &mut ctx)?;
+        check_aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
             if expected.dtype() == array.dtype() {
                 let expected = evaluate(&expected, &expression, &mut ctx);
@@ -263,7 +260,7 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         } else if let Some(result) = plain {
             let result = select_canonical(&result, step, &mut ctx)?;
             if !matches!(step, Step::Compress(_)) {
-                let lazy = must(input.clone().apply_bound(&expression))?;
+                let lazy = input.clone().apply_bound(&expression)?;
                 let pushed = select(&lazy, step, &mut ctx)?;
                 let pushed = pushed
                     .execute::<RecursiveCanonical>(&mut ctx)
@@ -290,32 +287,29 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
         return Ok(true);
     };
     let step = steps.len() + 2;
-    let lazy = must(input.apply_bound(&expression))?;
-    aggregates(&plain, &lazy, step, &mut ctx)?;
+    let lazy = input.apply_bound(&expression)?;
+    check_aggregates(&plain, &lazy, step, &mut ctx)?;
     for row in scalar_rows {
-        let expected = must(plain.execute_scalar(row, &mut ctx))?;
-        let actual = must(lazy.execute_scalar(row, &mut ctx))?;
+        let expected = plain.execute_scalar(row, &mut ctx)?;
+        let actual = lazy.execute_scalar(row, &mut ctx)?;
         let same_dtype = expected.dtype().eq_ignore_nullability(actual.dtype());
         // variant_scalars_equal is != for non-Variants
-        if !same_dtype || !variant_scalars_equal(&expected, &actual) {
-            return Err(VortexFuzzError::ScalarMismatch(
-                expected,
-                actual,
-                step,
-                Backtrace::capture(),
-            ));
-        }
+        vortex_ensure!(
+            same_dtype && variant_scalars_equal(&expected, &actual),
+            "scalar mismatch at step {step} index {row}
+             expected {expected}
+             actual {actual}"
+        );
     }
     Ok(true)
 }
 
-#[expect(clippy::result_large_err)]
-fn aggregates(
+fn check_aggregates(
     expected: &ArrayRef,
     actual: &ArrayRef,
     step: usize,
     ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<()> {
+) -> VortexResult<()> {
     #[cfg(feature = "native")]
     if has_variant(expected.dtype()) {
         return Ok(());
@@ -351,43 +345,33 @@ fn aggregates(
     same(last(expected, ctx), last(actual, ctx), "last", step)
 }
 
-#[expect(clippy::result_large_err)]
 fn same<T: PartialEq + Debug>(
     expected: VortexResult<T>,
     actual: VortexResult<T>,
     name: &str,
     step: usize,
-) -> VortexFuzzResult<()> {
-    let error = match (expected, actual) {
-        (Err(_), Err(_)) => return Ok(()),
-        (Ok(expected), Ok(actual)) if expected == actual => return Ok(()),
+) -> VortexResult<()> {
+    match (expected, actual) {
+        (Err(_), Err(_)) => Ok(()),
+        (Ok(expected), Ok(actual)) if expected == actual => Ok(()),
         (Ok(expected), Ok(actual)) => {
-            vortex_err!("{name} mismatch in step {step}: {expected:?} != {actual:?}")
+            vortex_bail!("{name} mismatch in step {step}: {expected:?} != {actual:?}")
         }
-        (Ok(_), Err(error)) => vortex_err!("{name} failed only on actual: {error}"),
-        (Err(error), Ok(_)) => vortex_err!("{name} failed only on expected: {error}"),
-    };
-    Err(VortexFuzzError::VortexError(error, Backtrace::capture()))
+        (Ok(_), Err(error)) => vortex_bail!("{name} failed only on actual: {error}"),
+        (Err(error), Ok(_)) => vortex_bail!("{name} failed only on expected: {error}"),
+    }
 }
 
-#[expect(clippy::result_large_err)]
-fn must<T>(result: VortexResult<T>) -> VortexFuzzResult<T> {
-    result.map_err(|error| VortexFuzzError::VortexError(error, Backtrace::capture()))
-}
-
-#[expect(clippy::result_large_err)]
-fn advance(input: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
+fn advance(input: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let Step::Compress(strategy) = step else {
         return select(input, step, ctx);
     };
     Ok(compress_array(&canonicalize(input, ctx)?, *strategy, ctx))
 }
 
-#[expect(clippy::result_large_err)]
-fn canonicalize(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
-    Ok(must(array.clone().execute::<RecursiveCanonical>(ctx))?
-        .0
-        .into_array())
+fn canonicalize(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let array = array.clone().execute::<RecursiveCanonical>(ctx)?;
+    Ok(array.0.into_array())
 }
 
 fn evaluate(
@@ -407,113 +391,96 @@ fn take_indices(indices: &[Option<u64>]) -> ArrayRef {
     }
 }
 
-#[expect(clippy::result_large_err)]
 fn select_canonical(
     array: &ArrayRef,
     step: &Step,
     ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<ArrayRef> {
+) -> VortexResult<ArrayRef> {
     let selected = match step {
         Step::Slice(range) => array.slice(range.clone()),
         Step::Take(indices) => array.take(take_indices(indices)),
         Step::Filter(mask) => array.filter(mask.clone()),
         Step::Compress(_) => return Ok(array.clone()),
     };
-    canonicalize(&must(selected)?, ctx)
+    canonicalize(&selected?, ctx)
 }
 
-#[expect(clippy::result_large_err)]
-fn select(array: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexFuzzResult<ArrayRef> {
+fn select(array: &ArrayRef, step: &Step, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let selected = match step {
         Step::Slice(range) => array.slice(range.clone()),
         Step::Take(indices) => {
             let indices = take_indices(indices);
             let compressor = BtrBlocksCompressor::from_session(&SESSION);
-            array.take(must(compressor.compress(&indices, ctx))?)
+            array.take(compressor.compress(&indices, ctx)?)
         }
         Step::Filter(mask) => array.filter(mask.clone()),
         Step::Compress(_) => Ok(array.clone()),
     };
-    must(selected.and_then(|selected| selected.optimize_ctx(&*ctx)))
+    selected.and_then(|selected| selected.optimize_ctx(&*ctx))
 }
 
-#[expect(clippy::result_large_err)]
 fn agree(
     expected: &VortexResult<ArrayRef>,
     actual: VortexResult<ArrayRef>,
     name: &str,
     step: usize,
     ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<()> {
-    let error = match (expected, actual) {
-        (Err(_), Err(_)) => return Ok(()),
-        (Ok(expected), Ok(actual)) => return assert_array_eq(expected, &actual, step, ctx),
-        (Ok(_), Err(error)) => vortex_err!("only {name} failed: {error}"),
-        (Err(error), Ok(_)) => vortex_err!("only {name} succeeded, plain failed with: {error}"),
-    };
-    Err(VortexFuzzError::VortexError(error, Backtrace::capture()))
+) -> VortexResult<()> {
+    match (expected, actual) {
+        (Err(_), Err(_)) => Ok(()),
+        (Ok(expected), Ok(actual)) => array_eq(expected, &actual, step, ctx),
+        (Ok(_), Err(error)) => vortex_bail!("only {name} failed: {error}"),
+        (Err(error), Ok(_)) => vortex_bail!("only {name} succeeded, plain failed with: {error}"),
+    }
 }
 
-/// Assert two arrays are equal.
-#[expect(clippy::result_large_err)]
-pub fn assert_array_eq(
-    lhs: &ArrayRef,
-    rhs: &ArrayRef,
+pub fn array_eq(
+    expected: &ArrayRef,
+    actual: &ArrayRef,
     step: usize,
     ctx: &mut ExecutionCtx,
-) -> VortexFuzzResult<()> {
-    if lhs.dtype() != rhs.dtype() {
-        return Err(VortexFuzzError::DTypeMismatch(
-            lhs.clone(),
-            rhs.clone(),
-            step,
-            Backtrace::capture(),
-        ));
-    }
+) -> VortexResult<()> {
+    debug!("actual={}", actual.display_values(ctx));
+    debug!("expected={}", expected.display_values(ctx));
 
-    if lhs.len() != rhs.len() {
-        return Err(VortexFuzzError::LengthMismatch(
-            lhs.len(),
-            rhs.len(),
-            lhs.clone(),
-            rhs.clone(),
-            step,
-            Backtrace::capture(),
-        ));
-    }
+    vortex_ensure!(
+        expected.dtype() == actual.dtype(),
+        "dtype mismatch at step {step}
+        expected {}
+        actual {}",
+        expected.dtype(),
+        actual.dtype()
+    );
 
-    if lhs.array_eq(rhs, EqMode::Value) {
+    vortex_ensure!(
+        expected.len() == actual.len(),
+        "length mismatch at step {step}
+        expected {}
+        actual {}",
+        expected.len(),
+        actual.len()
+    );
+
+    if expected.array_eq(actual, EqMode::Value) {
         return Ok(());
     }
 
     // Fast path: buffer-level comparison.
-    let identical = all_non_distinct(lhs, rhs, ctx)
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
+    let identical = all_non_distinct(expected, actual, ctx)?;
     if identical {
         return Ok(());
     }
 
-    // Slow path: find the first differing element for a detailed error message.
-    for idx in 0..lhs.len() {
-        let l = lhs
-            .execute_scalar(idx, ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-        let r = rhs
-            .execute_scalar(idx, ctx)
-            .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-
+    for idx in 0..expected.len() {
+        let expected = expected.execute_scalar(idx, ctx)?;
+        let actual = actual.execute_scalar(idx, ctx)?;
         // variant_scalars_equal is != for non-Variants
-        if !variant_scalars_equal(&l, &r) {
-            return Err(VortexFuzzError::ArrayNotEqual(
-                l,
-                r,
-                idx,
-                lhs.clone(),
-                rhs.clone(),
-                step,
-                Backtrace::capture(),
-            ));
-        }
+        vortex_ensure!(
+            variant_scalars_equal(&expected, &actual),
+            "scalar mismatch at step {step} index {idx}
+             expected {expected}
+             actual {actual}"
+        );
     }
     Ok(())
 }

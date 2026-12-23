@@ -15,6 +15,7 @@ use vortex_fuzz::RUNTIME;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::corruption::FuzzFileCorruption;
 use vortex_fuzz::corruption::run_file_corruption;
+use vortex_fuzz::init_tracing;
 use vortex_io::runtime::BlockingRuntime;
 
 fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
@@ -27,4 +28,6 @@ fn read_corrupted(ctx: &mut ExecutionCtx, file: Vec<u8>) -> VortexResult<()> {
     Ok(())
 }
 
-fuzz_target!(|input: FuzzFileCorruption| -> Corpus { run_file_corruption(input, read_corrupted) });
+fuzz_target!(
+    init: init_tracing(),
+    |input: FuzzFileCorruption| -> Corpus { run_file_corruption(input, read_corrupted) });

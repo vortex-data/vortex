@@ -28,15 +28,15 @@ use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::CompressionSessionExt;
 use vortex_btrblocks::SchemeExt;
 use vortex_buffer::BitBuffer;
+use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
-use vortex_fuzz::array::FUZZ_ARRAY_MAX_LEN;
 use vortex_fuzz::array::arbitrary_array;
-use vortex_fuzz::array::assert_array_eq;
-use vortex_fuzz::error::Backtrace;
-use vortex_fuzz::error::VortexFuzzError;
-use vortex_fuzz::error::VortexFuzzResult;
+use vortex_fuzz::array::array_eq;
+use vortex_fuzz::init_tracing;
 use vortex_mask::Mask;
+
+const ARRAY_MAX_LEN: usize = 2048;
 
 /// Maximum number of take indices drawn per compress round-trip case.
 const MAX_TAKE_INDICES: usize = 64;
@@ -86,14 +86,14 @@ impl CompressTarget {
 
 /// Input for the compressed encoding canonicalization and BtrBlocks round-trip fuzzer.
 #[derive(Debug)]
-struct FuzzCompressRoundtrip {
+struct Input {
     target: CompressTarget,
     slice_range: Range<usize>,
     take_indices: Vec<u32>,
     filter_mask: Mask,
 }
 
-impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
+impl<'a> Arbitrary<'a> for Input {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let kind: EncodingKind = u.arbitrary()?;
 
@@ -141,7 +141,7 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
             Mask::from_buffer(bits)
         };
 
-        Ok(FuzzCompressRoundtrip {
+        Ok(Input {
             target,
             slice_range,
             take_indices,
@@ -151,12 +151,11 @@ impl<'a> Arbitrary<'a> for FuzzCompressRoundtrip {
 }
 
 fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<ArrayRef> {
-    arbitrary_array(u, 0..=FUZZ_ARRAY_MAX_LEN)
+    arbitrary_array(u, 0..=ARRAY_MAX_LEN)
 }
 
-#[expect(clippy::result_large_err)]
-fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool> {
-    let FuzzCompressRoundtrip {
+fn fuzz(fuzz: Input) -> VortexResult<bool> {
+    let Input {
         target,
         slice_range,
         take_indices,
@@ -167,53 +166,13 @@ fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool>
 
     let (array, reference) = match target {
         CompressTarget::Encoded(array) => {
-            // Encoded point lookups use a different path from batch canonicalization.
-            let expected_scalars = (0..array.len())
-                .map(|idx| array.execute_scalar(idx, &mut ctx))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-
             let canonical = array
                 .clone()
-                .execute::<RecursiveCanonical>(&mut ctx)
-                .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+                .execute::<RecursiveCanonical>(&mut ctx)?
                 .0
                 .into_array();
 
-            if array.dtype() != canonical.dtype() {
-                return Err(VortexFuzzError::DTypeMismatch(
-                    array,
-                    canonical,
-                    0,
-                    Backtrace::capture(),
-                ));
-            }
-            if array.len() != canonical.len() {
-                return Err(VortexFuzzError::LengthMismatch(
-                    array.len(),
-                    canonical.len(),
-                    array,
-                    canonical,
-                    0,
-                    Backtrace::capture(),
-                ));
-            }
-            for (idx, expected_scalar) in expected_scalars.into_iter().enumerate() {
-                let actual_scalar = canonical
-                    .execute_scalar(idx, &mut ctx)
-                    .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
-                if expected_scalar != actual_scalar {
-                    return Err(VortexFuzzError::ArrayNotEqual(
-                        expected_scalar,
-                        actual_scalar,
-                        idx,
-                        array,
-                        canonical,
-                        0,
-                        Backtrace::capture(),
-                    ));
-                }
-            }
+            array_eq(&canonical, &array, 0, &mut ctx)?;
             (array, canonical)
         }
         CompressTarget::BtrBlocks {
@@ -237,22 +196,18 @@ fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool>
                 builder = builder.exclude_schemes(excluded);
             }
             let compressor = builder.build();
-            let compressed = compressor
-                .compress(&source, &mut ctx)
-                .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
+            let compressed = compressor.compress(&source, &mut ctx)?;
 
             let reference = source
-                .execute::<RecursiveCanonical>(&mut ctx)
-                .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+                .execute::<RecursiveCanonical>(&mut ctx)?
                 .0
                 .into_array();
             let canonical = compressed
                 .clone()
-                .execute::<RecursiveCanonical>(&mut ctx)
-                .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+                .execute::<RecursiveCanonical>(&mut ctx)?
                 .0
                 .into_array();
-            assert_array_eq(&reference, &canonical, 0, &mut ctx)?;
+            array_eq(&reference, &canonical, 0, &mut ctx)?;
             (compressed, reference)
         }
     };
@@ -260,58 +215,51 @@ fn run_compress_roundtrip(fuzz: FuzzCompressRoundtrip) -> VortexFuzzResult<bool>
     // Step 1: slice equivalence.
     let expected_slice = reference
         .slice(slice_range.clone())
-        .and_then(|sliced| sliced.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|sliced| sliced.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
     let actual_slice = array
         .slice(slice_range)
-        .and_then(|sliced| sliced.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|sliced| sliced.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    assert_array_eq(&expected_slice, &actual_slice, 1, &mut ctx)?;
+    array_eq(&expected_slice, &actual_slice, 1, &mut ctx)?;
 
     // Step 2: take equivalence.
     let indices = PrimitiveArray::from_iter(take_indices).into_array();
     let expected_take = reference
         .take(indices.clone())
-        .and_then(|taken| taken.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|taken| taken.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
     let actual_take = array
         .take(indices)
-        .and_then(|taken| taken.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|taken| taken.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    assert_array_eq(&expected_take, &actual_take, 2, &mut ctx)?;
+    array_eq(&expected_take, &actual_take, 2, &mut ctx)?;
 
     // Step 3: filter equivalence.
     let expected_filter = reference
         .filter(filter_mask.clone())
-        .and_then(|filtered| filtered.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|filtered| filtered.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
     let actual_filter = array
         .filter(filter_mask)
-        .and_then(|filtered| filtered.execute::<RecursiveCanonical>(&mut ctx))
-        .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?
+        .and_then(|filtered| filtered.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    assert_array_eq(&expected_filter, &actual_filter, 3, &mut ctx)?;
-
+    array_eq(&expected_filter, &actual_filter, 3, &mut ctx)?;
     Ok(true)
 }
 
-fuzz_target!(|fuzz: FuzzCompressRoundtrip| -> Corpus {
-    match run_compress_roundtrip(fuzz) {
+fuzz_target!(
+    init: init_tracing(),
+    |input: Input| -> Corpus {
+    match fuzz(input) {
         Ok(true) => Corpus::Keep,
         Ok(false) => Corpus::Reject,
-        Err(e) => {
-            vortex_panic!("{e}");
-        }
+        Err(e) => vortex_panic!(e),
     }
 });
