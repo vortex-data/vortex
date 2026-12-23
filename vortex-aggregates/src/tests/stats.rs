@@ -5,7 +5,6 @@
 
 use std::sync::LazyLock;
 
-use enum_iterator::all;
 use itertools::Itertools;
 use rstest::rstest;
 use vortex_array::ArrayRef;
@@ -65,7 +64,7 @@ fn test_uncompressed_size_in_bytes() -> VortexResult<()> {
 fn merge_unordered() {
     let array =
         PrimitiveArray::from_option_iter([Some(1), None, Some(2), Some(42), Some(10000), None]);
-    let all_stats = all::<Stat>()
+    let all_stats = Stat::all()
         .filter(|s| !matches!(s, Stat::Sum))
         .filter(|s| !matches!(s, Stat::NaNCount))
         .collect_vec();
@@ -161,15 +160,13 @@ fn test_canonicalize_propagates_stats() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let scalar = Scalar::bool(true, Nullability::NonNullable);
     let const_array = ConstantArray::new(scalar, 4).into_array();
-    let stats = const_array
-        .statistics()
-        .compute_all(&all::<Stat>().collect_vec(), &mut ctx)?;
+    let stats = const_array.statistics().compute_all(&Stat::ALL, &mut ctx)?;
     let canonical = const_array.execute::<Canonical>(&mut ctx)?.into_array();
     let canonical_stats = canonical.statistics();
 
     let stats_ref = stats.as_typed_ref(canonical.dtype());
 
-    for stat in all::<Stat>() {
+    for stat in Stat::all() {
         if stat.dtype(canonical.dtype()).is_none() {
             continue;
         }

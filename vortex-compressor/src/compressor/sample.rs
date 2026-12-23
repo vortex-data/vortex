@@ -5,9 +5,6 @@
 
 use std::sync::Arc;
 
-use rand::RngExt;
-use rand::SeedableRng;
-use rand::prelude::StdRng;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -38,7 +35,45 @@ pub const SAMPLE_SIZE: u32 = 64;
 pub const SAMPLE_COUNT: u32 = 16;
 
 /// Fixed seed for the sampling RNG, ensuring deterministic compression output.
-const SAMPLE_SEED: u64 = 1234567890;
+const SAMPLE_SEED: u64 = 0;
+
+/// Small deterministic SplitMix64 PRNG for compressor stratification sampling.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    /// Create a generator seeded with `seed`.
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Return the next pseudo-random `u64` value.
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// Pick a uniform index in `start..stop` without modulo bias.
+    fn gen_range(&mut self, start: usize, stop: usize) -> usize {
+        debug_assert!(start < stop);
+        let span = (stop - start) as u64;
+        if span <= 1 {
+            return start;
+        }
+        // Reject values below `2^64 mod span` so the remaining range divides evenly by `span`.
+        let zone = span.wrapping_neg() % span;
+        loop {
+            let value = self.next_u64();
+            if value >= zone {
+                let offset =
+                    usize::try_from(value % span).vortex_expect("sample offset fits in usize");
+                return start + offset;
+            }
+        }
+    }
+}
 
 /// Samples approximately 1% of the input array for compression ratio estimation.
 pub(crate) fn sample(input: &ArrayRef, sample_size: u32, sample_count: u32) -> ArrayRef {
@@ -108,12 +143,12 @@ pub fn aligned_chunk_slices(
         return None;
     }
 
-    let mut rng = StdRng::seed_from_u64(SAMPLE_SEED);
+    let mut rng = SplitMix64::new(SAMPLE_SEED);
     Some(
         partition_indices(full_chunks, chunk_count)
             .into_iter()
             .map(|(start, stop)| {
-                let chunk = rng.random_range(start..stop);
+                let chunk = rng.gen_range(start, stop);
                 (chunk * chunk_len, (chunk + 1) * chunk_len)
             })
             .collect(),
@@ -130,7 +165,7 @@ pub(crate) fn sample_slices(
         length,
         sample_size,
         sample_count,
-        &mut StdRng::seed_from_u64(SAMPLE_SEED),
+        &mut SplitMix64::new(SAMPLE_SEED),
     )
 }
 
@@ -163,7 +198,7 @@ fn stratified_slices(
     length: usize,
     sample_size: u32,
     sample_count: u32,
-    rng: &mut StdRng,
+    rng: &mut SplitMix64,
 ) -> Vec<(usize, usize)> {
     let total_num_samples: usize = (sample_count as usize) * (sample_size as usize);
     if total_num_samples >= length {
@@ -184,7 +219,7 @@ fn stratified_slices(
                 stop - start >= size,
                 "Slices must be bigger than their sampled size"
             );
-            let random_start = rng.random_range(start..=(stop - size));
+            let random_start = rng.gen_range(start, stop - size + 1);
             (random_start, random_start + size)
         })
         .collect()
