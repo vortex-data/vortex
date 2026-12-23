@@ -52,6 +52,33 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 });
 
 #[divan::bench]
+fn sum_u8(bencher: Bencher) {
+    let mut rng = StdRng::seed_from_u64(9);
+    let values: Buffer<u8> = (0..N).map(|_| rng.random()).collect();
+    bencher
+        .with_inputs(|| {
+            let array = PrimitiveArray::new(values.clone(), Validity::NonNullable).into_array();
+            mark_optimized(&array, &SESSION).unwrap();
+            (array, SESSION.create_execution_ctx())
+        })
+        .bench_refs(|(array, ctx)| sum(array, ctx));
+}
+
+#[divan::bench]
+fn sum_u8_nulls_scattered(bencher: Bencher) {
+    let mut rng = StdRng::seed_from_u64(10);
+    let values: Buffer<u8> = (0..N).map(|_| rng.random()).collect();
+    let validity = Validity::from_iter((0..N).map(|_| rng.random_bool(0.5)));
+    bencher
+        .with_inputs(|| {
+            let array = PrimitiveArray::new(values.clone(), validity.clone()).into_array();
+            mark_optimized(&array, &SESSION).unwrap();
+            (array, SESSION.create_execution_ctx())
+        })
+        .bench_refs(|(array, ctx)| sum(array, ctx));
+}
+
+#[divan::bench]
 fn sum_i32(bencher: Bencher) {
     let mut rng = StdRng::seed_from_u64(1);
     let data: Vec<i32> = (0..N).map(|_| rng.random_range(-1000..1000)).collect();
