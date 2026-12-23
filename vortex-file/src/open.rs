@@ -552,7 +552,7 @@ mod tests {
     use vortex_io::segments::SegmentLocation;
     use vortex_io::session::RuntimeSession;
     #[cfg(feature = "object_store")]
-    use vortex_layout::segments::MokaSegmentCache;
+    use vortex_layout::segments::InMemorySegmentCache;
     #[cfg(feature = "object_store")]
     use vortex_layout::segments::SegmentEviction;
     use vortex_layout::session::LayoutSession;
@@ -970,7 +970,7 @@ mod tests {
             TokioRuntime::current(),
             req_metrics.clone(),
         ));
-        let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let cache = InMemorySegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
         let source = SegmentCacheSourceAdapter::new(Arc::new(cache.clone()), file_source);
 
         let fut0 = source.request(SegmentId::from(0));
