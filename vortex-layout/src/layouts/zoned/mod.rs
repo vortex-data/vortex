@@ -282,7 +282,7 @@ impl ZonedLayout {
     ///
     /// Errors if a zone-map child does not have the dtype of its zone map's table, or one row for
     /// each zone.
-    pub(crate) fn try_new_with_zone_maps(
+    pub fn try_new_with_zone_maps(
         data: LayoutRef,
         zone_maps: impl IntoIterator<Item = (LayoutRef, NonZeroUsize, Arc<[AggregateFnRef]>)>,
     ) -> VortexResult<Self> {

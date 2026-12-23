@@ -60,11 +60,14 @@ use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::JoinOutcome;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::LayoutContext;
+use vortex_layout::LayoutRef;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
 use vortex_layout::layouts::file_stats::FileStatsSelection;
 use vortex_layout::layouts::file_stats::accumulate_stats;
+use vortex_layout::segments::SegmentSinkRef;
 use vortex_layout::sequence::SequenceId;
+use vortex_layout::sequence::SequencePointer;
 use vortex_layout::sequence::SequentialChunk;
 use vortex_layout::sequence::SequentialStreamAdapter;
 use vortex_layout::sequence::SequentialStreamExt;
@@ -356,6 +359,115 @@ impl VortexWriteOptions {
             .await
     }
 
+    /// Write a Vortex file produced by a custom layout builder that writes directly to a
+    /// [`SegmentSinkRef`].
+    ///
+    /// This enables zero-copy raw segment passthrough alongside newly encoded segments while
+    /// reusing Vortex file framing, segment alignment, backpressure, and footer serialization.
+    ///
+    /// When `initial_array_ctx` is provided, its encoding IDs are placed first in exact index
+    /// order before appending any remaining eligible session encodings, so raw flat segments
+    /// encoded against `initial_array_ctx` remain valid without re-indexing. Newly serialized
+    /// arrays still have to satisfy the destination's edition restrictions.
+    pub async fn write_custom<W, F, Fut>(
+        self,
+        write: W,
+        initial_array_ctx: Option<ReadContext>,
+        build: F,
+    ) -> VortexResult<WriteSummary>
+    where
+        W: VortexWrite + Unpin,
+        F: FnOnce(LayoutWriterContext, SegmentSinkRef, SequencePointer) -> Fut + Send + 'static,
+        Fut: Future<Output = VortexResult<(LayoutRef, Option<FileStatistics>)>> + Send + 'static,
+    {
+        validate_metadata_segments(&self.metadata)?;
+
+        if let Some(prefix) = &initial_array_ctx {
+            let ids = prefix.ids();
+            vortex_ensure!(
+                ids.iter().unique().count() == ids.len(),
+                "duplicate encoding IDs would change passthrough segment indices"
+            );
+        }
+        let enforce_editions = !self.disable_editions;
+        let array_ctx = new_array_context_with_prefix(
+            &self.session,
+            enforce_editions,
+            initial_array_ctx.as_ref(),
+        );
+        let ctx = LayoutWriterContext::with_backpressure(array_ctx, self.backpressure.clone());
+        let ctx = if enforce_editions {
+            ctx.with_allowed_aggregates(edition_filter(&self.session, ComponentKind::Aggregate))
+                .with_allowed_layouts(edition_filter(&self.session, ComponentKind::Layout))
+        } else {
+            ctx
+        };
+
+        let ptr = SequenceId::root();
+
+        let mut write = Cursor::new(self.backpressure.track_output(write));
+        write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
+
+        let (send, recv_stream) = bounded(1);
+        let segments = Arc::new(BufferedSegmentSink::new(
+            send,
+            write.position(),
+            self.backpressure.clone(),
+        ));
+
+        let ctx2 = ctx.clone();
+        let layout_fut = self.session.handle().spawn_nested(move |_| async move {
+            let (layout, statistics) =
+                build(ctx2, Arc::<BufferedSegmentSink>::clone(&segments), ptr).await?;
+            Ok::<_, VortexError>((layout, statistics, segments.segment_specs()))
+        });
+
+        pin_mut!(recv_stream);
+        while let Some(segment_buffer) = recv_stream.next().await {
+            let (buffer, reservation) = segment_buffer.into_parts();
+            if !buffer.is_empty() {
+                write.write_all(buffer).await?;
+            }
+            drop(reservation);
+        }
+
+        let (layout, statistics, segment_specs) = layout_fut.await?;
+
+        let mut metadata = self.metadata;
+        metadata.extend(self.deferred_metadata.take());
+        validate_metadata_segments(&metadata)?;
+
+        let mut footer = Footer::new(
+            Arc::clone(&layout),
+            segment_specs,
+            statistics,
+            ReadContext::new(ctx.array_ctx().to_ids()),
+        );
+
+        let (footer_buffers, metadata, approx_byte_size) = footer
+            .clone()
+            .into_serializer(&self.session)
+            .with_layout_context(new_layout_context(&self.session, enforce_editions))
+            .with_metadata_segments(metadata)
+            .with_offset(write.position())
+            .with_exclude_dtype(self.exclude_dtype)
+            .serialize_with_metadata()?;
+        footer = footer
+            .with_metadata_segments(metadata)
+            .with_approx_byte_size(approx_byte_size);
+
+        for buffer in footer_buffers {
+            write.write_all(buffer).await?;
+        }
+
+        write.flush().await?;
+
+        Ok(WriteSummary {
+            footer,
+            size: write.position(),
+        })
+    }
+
     async fn write_internal<W: VortexWrite + Unpin>(
         self,
         write: W,
@@ -577,6 +689,14 @@ impl VortexWriteOptions {
 }
 
 fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayContext {
+    new_array_context_with_prefix(session, enforce_editions, None)
+}
+
+fn new_array_context_with_prefix(
+    session: &VortexSession,
+    enforce_editions: bool,
+    prefix: Option<&ReadContext>,
+) -> ArrayContext {
     // NOTE(os): Set up an array context with all eligible serialized IDs pre-populated.
     // This is preferred for now over having an empty context here, because only the
     // serialised array order is deterministic. The serialisation of arrays are done
@@ -602,9 +722,26 @@ fn new_array_context(session: &VortexSession, enforce_editions: bool) -> ArrayCo
     } else {
         registered.into_iter().collect()
     };
-    let array_ctx = ArrayContext::new(serialized_ids.iter().copied().sorted().collect());
+
+    let mut ordered_ids: Vec<ArrayId> = Vec::new();
+    let mut seen: HashSet<ArrayId> = HashSet::new();
+    if let Some(prefix) = prefix {
+        for &id in prefix.ids().iter() {
+            if seen.insert(id) {
+                ordered_ids.push(id);
+            }
+        }
+    }
+    for id in serialized_ids.iter().copied().sorted() {
+        if seen.insert(id) {
+            ordered_ids.push(id);
+        }
+    }
+
+    let array_ctx = ArrayContext::new(ordered_ids);
     if enforce_editions {
-        // Only permit serialized IDs in the enabled editions.
+        // The prefix preserves indices for copied bytes. It grants no permissions for
+        // serializing new arrays, even when an excluded ID already has an index.
         array_ctx.with_allowed_ids(serialized_ids.into_iter().collect())
     } else {
         array_ctx
@@ -1097,6 +1234,12 @@ mod tests {
         let ctx = new_array_context(&session, true);
         assert_eq!(ctx.to_ids(), [Primitive.id()]);
         assert!(ctx.intern(&Bool.id()).is_none());
+
+        let prefix = ReadContext::new(vec![Bool.id()]);
+        let ctx = new_array_context_with_prefix(&session, true, Some(&prefix));
+        assert_eq!(ctx.to_ids(), [Bool.id(), Primitive.id()]);
+        assert_eq!(ctx.intern(&Bool.id()), None);
+        assert_eq!(ctx.intern(&Primitive.id()), Some(1));
         Ok(())
     }
 
