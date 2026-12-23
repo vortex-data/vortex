@@ -4,6 +4,7 @@
 use std::fmt::Formatter;
 use std::hash::Hasher;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use rstest::rstest;
@@ -38,6 +39,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
+use crate::builtins::ArrayBuiltins;
 use crate::kernel::ExecuteParentKernel;
 use crate::memory::BufferAllocatorRef;
 use crate::memory::MemorySession;
@@ -45,10 +47,14 @@ use crate::memory::MemorySessionExt;
 use crate::optimizer::kernels::ExecuteParentFn;
 use crate::optimizer::kernels::KernelSession;
 use crate::optimizer::kernels::execute_parent_key;
+use crate::scalar::NumericOperator;
 use crate::session::ArraySession;
 use crate::stats::Precision;
 use crate::stats::Stat;
 use crate::stats::StatsProviderExt;
+use crate::test_harness::trace::TraceOptions;
+use crate::test_harness::trace::TraceResolution;
+use crate::test_harness::trace::trace_op_with;
 use crate::validity::Validity;
 
 assert_impl_all!(ExecutionCtx: Send, Sync);
@@ -763,5 +769,147 @@ fn executor_rejects_mismatched_dtype_and_len_from_execute_parent() -> VortexResu
         );
         assert!(parent.execute::<ArrayRef>(&mut ctx).is_err());
     }
+    Ok(())
+}
+
+/// Filters a [`TestChild`] by filtering the values it holds, and counts how often it runs.
+#[derive(Debug)]
+struct CountingFilterKernel {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ExecuteParentKernel<TestChild> for CountingFilterKernel {
+    type Parent = Filter;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, TestChild>,
+        parent: <Self::Parent as Matcher>::Match<'_>,
+        _child_idx: usize,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let values = array.data().values.clone().into_array();
+        Ok(Some(values.filter(parent.filter_mask().clone())?))
+    }
+}
+
+/// A session whose kernel filters a [`TestChild`], with the count of that kernel's runs.
+fn counting_filter_session() -> (VortexSession, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session = VortexSession::empty().with::<ArraySession>();
+    session.kernels().register_execute_parent_kernel(
+        Filter.id(),
+        TestChild,
+        CountingFilterKernel {
+            calls: Arc::clone(&calls),
+        },
+    );
+    (session, calls)
+}
+
+/// `values + values`, where both operands are the same array.
+fn doubled(values: &ArrayRef) -> VortexResult<ArrayRef> {
+    values.numeric(values.clone(), NumericOperator::Add)
+}
+
+/// A filter pushed below an expression gives each reference to an array a filter of its own, by
+/// the same mask. The kernel rewrites the first of them, and the other reuses its result.
+#[test]
+fn filter_pushed_below_two_references_runs_its_kernel_once() -> VortexResult<()> {
+    let (session, calls) = counting_filter_session();
+    let mut ctx = session.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0i32..16);
+    let child = test_child(values.clone())?;
+    let mask = Mask::from_iter((0..16).map(|row| row % 2 == 0));
+
+    let output = doubled(&child)?
+        .filter(mask.clone())?
+        .execute::<PrimitiveArray>(&mut ctx)?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let expected = doubled(&values.into_array())?.filter(mask)?;
+    assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+/// One filter that two references hold is a child that takes more than one step: the kernel
+/// rewrites it, and the rewritten array then executes. The second reference reuses the result.
+#[test]
+fn filter_held_by_two_references_runs_its_kernel_once() -> VortexResult<()> {
+    let (session, calls) = counting_filter_session();
+    let mut ctx = session.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0i32..16);
+    let child = test_child(values.clone())?;
+    let mask = Mask::from_iter((0..16).map(|row| row % 2 == 0));
+
+    let output = doubled(&child.filter(mask.clone())?)?.execute::<PrimitiveArray>(&mut ctx)?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let expected = doubled(&values.into_array().filter(mask)?)?;
+    assert_arrays_eq!(output, expected, &mut ctx);
+    Ok(())
+}
+
+/// Without a kernel, a filter that two references hold executes the array it filters before it
+/// filters it. That array is executed for the first reference only.
+#[test]
+fn filter_held_by_two_references_executes_its_child_once() -> VortexResult<()> {
+    let session = VortexSession::empty().with::<ArraySession>();
+    let mut ctx = session.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0i32..16);
+    let child = test_child(values.clone())?;
+    let mask = Mask::from_iter((0..16).map(|row| row % 2 == 0));
+
+    let traced = trace_op_with(
+        TraceOptions {
+            resolution: TraceResolution::Attempts,
+        },
+        || doubled(&child.filter(mask.clone())?)?.execute::<PrimitiveArray>(&mut ctx),
+    )?;
+
+    let trace = traced.trace.to_string();
+    let child_executions = trace
+        .lines()
+        .filter(|line| {
+            line.trim_start()
+                .starts_with("execute encoding=vortex.test.executor-test-child")
+        })
+        .count();
+    assert_eq!(child_executions, 1, "{trace}");
+    let expected = doubled(&values.into_array().filter(mask)?)?;
+    assert_arrays_eq!(traced.output, expected, &mut ctx);
+    Ok(())
+}
+
+/// Filters of one array are the same filter only when they share their mask, so the kernel runs
+/// once for each mask.
+#[rstest]
+#[case::same_mask(true, 1)]
+#[case::different_masks(false, 2)]
+fn filter_kernel_runs_once_for_each_mask_of_an_array(
+    #[case] same_mask: bool,
+    #[case] expected_calls: usize,
+) -> VortexResult<()> {
+    let (session, calls) = counting_filter_session();
+    let mut ctx = session.create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0i32..16);
+    let child = test_child(values.clone())?;
+    let first = Mask::from_iter((0..16).map(|row| row % 2 == 0));
+    let second = if same_mask {
+        first.clone()
+    } else {
+        Mask::from_iter((0..16).map(|row| row % 2 == 1))
+    };
+    let sum_of_filters = |values: &ArrayRef| -> VortexResult<ArrayRef> {
+        let left = values.filter(first.clone())?;
+        left.numeric(values.filter(second.clone())?, NumericOperator::Add)
+    };
+
+    let output = sum_of_filters(&child)?.execute::<PrimitiveArray>(&mut ctx)?;
+
+    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+    let expected = sum_of_filters(&values.into_array())?;
+    assert_arrays_eq!(output, expected, &mut ctx);
     Ok(())
 }

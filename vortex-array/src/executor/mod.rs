@@ -16,6 +16,8 @@ use std::any::Any;
 use std::any::TypeId;
 use std::fmt;
 use std::fmt::Display;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::sync::OnceLock;
 #[cfg(debug_assertions)]
@@ -27,6 +29,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
+use vortex_mask::Mask;
+use vortex_mask::MaskValuesRef;
 use vortex_session::SessionExt;
 use vortex_session::SessionVar;
 use vortex_session::VortexSession;
@@ -204,6 +208,10 @@ impl ArrayRef {
     /// probe the registry once for each of its children. Step 2a probes only one pair, so a
     /// marker check there cannot remove a probe.
     ///
+    /// A child focused by `ExecuteSlot` that another parent of the tree also holds is executed for
+    /// the first of them only: its result is kept when it is put back, however many steps and
+    /// rewrites that took, and each later parent starts from that result.
+    ///
     /// Step 2a is skipped while a builder is active on either `current_array` or `stack.top`, and
     /// Step 2b is skipped while `current_builder` is active. `AppendChild` partially consumes an
     /// array: some slots already live in the builder, so a parent rewrite would observe
@@ -288,8 +296,12 @@ impl ArrayRef {
                         trace_op!(record_execute_until_return(&current_array));
                         return Ok(current_array);
                     }
-                    Some(frame) => {
+                    Some(mut frame) => {
                         let _slot_idx = frame.slot_idx;
+                        // Another parent of the tree will ask for the child this frame waited for.
+                        if let Some(child) = frame.shared_child.take() {
+                            shared_results.insert(child, current_array.clone());
+                        }
                         (current_array, current_builder) = pop_frame(frame, current_array)?;
                         child_rewritten = false;
                         trace_op!(record_execute_until_pop_frame(_slot_idx, &current_array));
@@ -464,7 +476,12 @@ impl ArrayRef {
                     child_rewritten = true;
                     continue;
                 }
-                if shared_results.other_parents(&stack, &current_array) > 0 {
+                // A frame that keeps the result of this array has already counted its parents.
+                let kept_by_frame = frame
+                    .shared_child
+                    .as_ref()
+                    .is_some_and(|child| ArrayRef::ptr_eq(child, &current_array));
+                if kept_by_frame || shared_results.other_parents(&stack, &current_array) > 0 {
                     keep_result_of = Some(current_array.clone());
                 }
             }
@@ -502,6 +519,10 @@ impl ArrayRef {
                         false,
                     )?;
                     child_rewritten = false;
+                    if let Some(result) = shared_results.reuse_or_keep(&mut stack, &current_array) {
+                        current_array = result;
+                        child_rewritten = true;
+                    }
                 }
                 ExecutionStep::ExecuteSpine(i, done) => {
                     vortex_ensure_eq!(
@@ -532,6 +553,10 @@ impl ArrayRef {
                         true,
                     )?;
                     child_rewritten = false;
+                    if let Some(result) = shared_results.reuse_or_keep(&mut stack, &current_array) {
+                        current_array = result;
+                        child_rewritten = true;
+                    }
                 }
                 ExecutionStep::AppendChild(i) => {
                     if current_builder.is_none() {
@@ -736,6 +761,7 @@ fn push_frame(
         op: None,
         original_dtype: child.dtype().clone(),
         original_len: child.len(),
+        shared_child: None,
     });
     Ok((optimizer.optimize_array(&child)?, None))
 }
@@ -743,9 +769,9 @@ fn push_frame(
 /// The results of executing arrays that several parents of one execution's tree hold.
 #[derive(Default)]
 struct SharedResults {
-    /// The results, keyed by the executed array, which the key keeps alive so that no other
-    /// array can take its address.
-    executed: HashMap<ArrayByPtr, ArrayRef>,
+    /// The results, keyed by what identifies the executed array. The key keeps that alive, so
+    /// that no other array can take its address.
+    executed: HashMap<SharedKey, ArrayRef>,
     /// For each array of the tree, by address, the parents that have not yet reached it.
     ///
     /// Counted once, when execution first meets a shared array. Addresses hold no reference, so
@@ -762,18 +788,72 @@ impl SharedResults {
     /// array that another parent also holds. Checking every parent would cost each execution of
     /// an array that its caller keeps, where every array is shared.
     fn applies(&self, parent: &ArrayRef, array: &ArrayRef) -> bool {
-        (parent.is::<ScalarFn>() || parent.is::<Filter>()) && array.is_shared()
+        (parent.is::<ScalarFn>() || parent.is::<Filter>())
+            && (array.is_shared() || is_repeated_filter(array))
+    }
+
+    /// Starts on `child`, which was just detached from the parent on top of `stack`.
+    ///
+    /// Returns the result of executing the same array for an earlier parent, if it was kept.
+    /// Otherwise, if another parent of the tree will ask for the array, marks the frame so that
+    /// the result is kept when the child is put back. A child takes more than one step when it
+    /// executes its own children first, or when a kernel rewrites it, and neither is a step whose
+    /// result [`Self::insert`] sees on its own.
+    fn reuse_or_keep(&mut self, stack: &mut [StackFrame], child: &ArrayRef) -> Option<ArrayRef> {
+        let frame = stack.last()?;
+        // A child that needs no execution has nothing to reuse, and counting the parents of the
+        // tree for it would cost every expression over canonical arrays.
+        if (frame.done)(child) || AnyCanonical::matches(child) {
+            return None;
+        }
+        if !self.applies(&frame.parent_array, child) {
+            return None;
+        }
+        if let Some(result) = self.get(child) {
+            trace_op!(record_execute_slot_cached(
+                frame.slot_idx,
+                &frame.parent_array,
+                &result
+            ));
+            return Some(result);
+        }
+        if self.asked_again(stack, child) {
+            stack.last_mut()?.shared_child = Some(child.clone());
+        }
+        None
+    }
+
+    /// Whether a parent of the tree, other than the one on top of `stack` that `array` was
+    /// detached from, will ask for `array`.
+    fn asked_again(&mut self, stack: &[StackFrame], array: &ArrayRef) -> bool {
+        if array.is_shared() && self.other_parents(stack, array) > 0 {
+            return true;
+        }
+        // The other filters of the same array by the same mask are arrays of their own, so they
+        // show as other parents of the array they filter. One of those parents is `array`.
+        if !is_repeated_filter(array) {
+            return false;
+        }
+        let Some((filtered, _)) = filter_parts(array) else {
+            return false;
+        };
+        let remaining = self.remaining_parents.get_or_insert_with(|| {
+            count_parents(stack.iter().map(|frame| &frame.parent_array).chain([array]))
+        });
+        remaining
+            .get(&filtered.addr())
+            .is_some_and(|&parents| parents > 1)
     }
 
     fn get(&self, array: &ArrayRef) -> Option<ArrayRef> {
         if self.executed.is_empty() {
             return None;
         }
-        self.executed.get(&ArrayByPtr(array.clone())).cloned()
+        self.executed.get(&SharedKey::of(array)).cloned()
     }
 
     fn insert(&mut self, executed: ArrayRef, result: ArrayRef) {
-        self.executed.insert(ArrayByPtr(executed), result);
+        self.executed.insert(SharedKey::of(&executed), result);
     }
 
     /// The parents of the tree that still hold `array`, other than the suspended parent on top of
@@ -798,6 +878,68 @@ impl SharedResults {
             *count
         })
     }
+}
+
+/// What identifies an array whose result several parents of a tree can share.
+///
+/// An array is identified by its address. A filter is identified by the array it filters and by
+/// its mask's values, both by address: a filter pushed below an expression becomes one filter for
+/// each reference the expression makes to an array, and those are separate arrays that compute
+/// the same result.
+enum SharedKey {
+    Array(ArrayByPtr),
+    Filter(ArrayByPtr, MaskValuesRef),
+}
+
+impl SharedKey {
+    fn of(array: &ArrayRef) -> Self {
+        match filter_parts(array) {
+            Some((filtered, mask)) => Self::Filter(ArrayByPtr(filtered.clone()), Arc::clone(mask)),
+            None => Self::Array(ArrayByPtr(array.clone())),
+        }
+    }
+}
+
+impl PartialEq for SharedKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Array(array), Self::Array(other)) => array == other,
+            (Self::Filter(filtered, mask), Self::Filter(other, other_mask)) => {
+                filtered == other && Arc::ptr_eq(mask, other_mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SharedKey {}
+
+impl Hash for SharedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Array(array) => array.hash(state),
+            Self::Filter(filtered, mask) => {
+                filtered.hash(state);
+                Arc::as_ptr(mask).hash(state);
+            }
+        }
+    }
+}
+
+/// The array that `filter` filters and the values of its mask, if `filter` is a filter whose
+/// mask selects some rows and not all of them.
+fn filter_parts(filter: &ArrayRef) -> Option<(&ArrayRef, &MaskValuesRef)> {
+    let Mask::Values(mask) = filter.as_opt::<Filter>()?.data().filter_mask() else {
+        return None;
+    };
+    Some((filter.slots().first()?.as_ref()?, mask))
+}
+
+/// Whether `array` is a filter that may be one of several filters of one array by one mask: both
+/// the array it filters and its mask's values have another owner.
+fn is_repeated_filter(array: &ArrayRef) -> bool {
+    filter_parts(array)
+        .is_some_and(|(filtered, mask)| filtered.is_shared() && Arc::strong_count(mask) > 1)
 }
 
 /// How many slots of the trees below `roots` hold each array, by address. Each array's own slots
@@ -830,6 +972,9 @@ struct StackFrame {
     op: Option<Box<dyn BlockOp>>,
     original_dtype: DType,
     original_len: usize,
+    /// The child this frame waits for, as it was when the frame was pushed, if another parent of
+    /// the tree will ask for it too. Its result is kept when it is put back.
+    shared_child: Option<ArrayRef>,
 }
 
 /// The kernels an [`ExecutionCtx`] snapshotted from its session when it was created.
