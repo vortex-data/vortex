@@ -59,6 +59,6 @@ pub use source::Repeat;
 /// results and only the codegen/tiling changes. Vary it to tune performance.
 ///
 /// It does **not** apply to the masked or bit-packed kernels: those consume one
-/// u64 validity word per chunk from [`for_each_mask_word`] and pack per-lane fail bits
-/// with `<< bit_idx` into a `u64`, so their chunk length is locked to 64.
+/// u64 validity word per chunk from [`for_each_mask_word`] and pack one bit per lane,
+/// so their chunk length is locked to 64.
 pub(crate) const CHUNK_LEN: usize = 64;
