@@ -4,8 +4,9 @@
 //! Re-exports of third-party crates we use in macros exported from vortex-array.
 
 pub mod paste {
-    //! Re-export of [`paste`](https://docs.rs/paste/latest/paste/).
-    pub use paste::paste;
+    //! Re-export of [`paste!`](https://docs.rs/pastey/latest/pastey/) from `pastey`, a maintained
+    //! fork of `paste`.
+    pub use pastey::paste;
 }
 
 pub mod vortex_error {
