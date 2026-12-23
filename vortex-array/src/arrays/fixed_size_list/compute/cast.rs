@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -9,9 +10,10 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::FixedSizeList;
 use crate::arrays::FixedSizeListArray;
+use crate::arrays::filter::compute_mask_for_fsl_elements;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
-use crate::builtins::ArrayBuiltins;
+use crate::arrays::nested_cast::cast_valid_rows;
 use crate::dtype::DType;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
@@ -24,21 +26,19 @@ fn build_with_validity(
     elements: ArrayRef,
     validity: Validity,
 ) -> ArrayRef {
-    // SAFETY: The only requirements for safety here are related to lengths, and no lengths have
-    // changed here. So as long as the original array is valid, this is also valid.
+    // SAFETY: The cast preserves `len * list_size` elements and one validity bit per list.
     unsafe { FixedSizeListArray::new_unchecked(elements, array.list_size(), validity, array.len()) }
         .into_array()
 }
 
-/// Cast implementation for [`FixedSizeListArray`].
-///
-/// Recursively casts the inner elements array to the target element type while preserving the list
-/// structure.
 impl CastReduce for FixedSizeList {
     fn cast(array: ArrayView<'_, FixedSizeList>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        let Some(target_element_type) = dtype.as_fixed_size_list_element_opt() else {
+        let DType::FixedSizeList(target, size, _) = dtype else {
             return Ok(None);
         };
+        if *size != array.list_size() || array.elements().dtype() != target.as_ref() {
+            return Ok(None);
+        }
 
         let Some(validity) = array
             .validity()?
@@ -46,9 +46,11 @@ impl CastReduce for FixedSizeList {
         else {
             return Ok(None);
         };
-        let elements = array.elements().cast((**target_element_type).clone())?;
-
-        Ok(Some(build_with_validity(array, elements, validity)))
+        Ok(Some(build_with_validity(
+            array,
+            array.elements().clone(),
+            validity,
+        )))
     }
 }
 
@@ -68,14 +70,23 @@ impl CastKernel for FixedSizeList {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some(target_element_type) = dtype.as_fixed_size_list_element_opt() else {
+        let DType::FixedSizeList(target, size, _) = dtype else {
             return Ok(None);
         };
+        if *size != array.list_size() {
+            return Ok(None);
+        }
 
         let validity = array
             .validity()?
             .cast_nullability(dtype.nullability(), array.len(), ctx)?;
-        let elements = array.elements().cast((**target_element_type).clone())?;
+        let len = array.elements().len();
+        let visible = match validity.execute_mask(array.len(), ctx)? {
+            Mask::AllTrue(_) => Mask::AllTrue(len),
+            Mask::AllFalse(_) => Mask::AllFalse(len),
+            Mask::Values(rows) => compute_mask_for_fsl_elements(&rows, *size as usize),
+        };
+        let elements = cast_valid_rows(array.elements(), target, &visible, ctx)?;
 
         Ok(Some(build_with_validity(array, elements, validity)))
     }
@@ -105,10 +116,23 @@ mod tests {
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
     #[test]
+    fn required_elements_skip_null_lists() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = PrimitiveArray::from_option_iter([None, Some(1000i32), Some(1), Some(2)]);
+        let validity = Validity::from_iter([false, true]);
+        let lists = FixedSizeListArray::try_new(elements.into_array(), 2, validity.clone(), 2)?;
+        let expected =
+            FixedSizeListArray::try_new(buffer![0i8, 0, 1, 2].into_array(), 2, validity, 2)?;
+        let cast = lists.into_array().cast(expected.dtype().clone())?;
+        assert_arrays_eq!(cast, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
     fn test_cast_fsl_element_dtype() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
 
-        // Non-nullable outer + non-nullable elements: hits CastReduce.
+        // Non-nullable outer and non-nullable elements.
         let fsl = FixedSizeListArray::new(
             buffer![1i32, 2, 3, 4, 5, 6].into_array(),
             3,
@@ -150,7 +174,9 @@ mod tests {
             2,
         );
         assert_arrays_eq!(
-            nullable_fsl.cast(target_non_null_outer)?,
+            nullable_fsl
+                .cast(target_non_null_outer)?
+                .assert_not_null()?,
             expected_non_null_outer,
             &mut ctx
         );

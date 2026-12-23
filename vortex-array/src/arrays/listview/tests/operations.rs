@@ -421,6 +421,29 @@ fn test_cast_numeric_types(#[case] from_ptype: PType, #[case] to_ptype: PType) {
 }
 
 #[test]
+fn cast_skips_gaps_and_null_views() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let validity = Validity::from_iter([true, false, true]);
+    let views = ListViewArray::try_new(
+        buffer![1000i32, 1, 1000, 1000, 2].into_array(),
+        buffer![4u32, 2, 1].into_array(),
+        buffer![1u32, 1, 1].into_array(),
+        validity.clone(),
+        &mut ctx,
+    )?;
+    let expected = ListViewArray::try_new(
+        buffer![2i8, 1].into_array(),
+        buffer![0u32, 1, 1].into_array(),
+        buffer![1u32, 0, 1].into_array(),
+        validity,
+        &mut ctx,
+    )?;
+    let cast = views.into_array().cast(expected.dtype().clone())?;
+    assert_arrays_eq!(cast, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn test_cast_with_nulls() {
     let mut ctx = SESSION.create_execution_ctx();
     // Logical lists: [[10,20], null]

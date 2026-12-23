@@ -20,6 +20,23 @@ use crate::scalar::ScalarValue;
 use crate::scalar::StructCastMode;
 use crate::scalar::check_struct_cast_dtypes;
 
+/// Whether the source's key order proves the target's sortedness assertion.
+///
+/// A successful integer-to-integer cast preserves the mathematical value of each key.
+/// For composite keys even a field projection can change the lexicographic order.
+pub(crate) fn map_cast_preserves_sortedness(source: &MapDType, target: &MapDType) -> bool {
+    if !target.keys_sorted() {
+        return true;
+    }
+    if !source.keys_sorted() {
+        return false;
+    }
+
+    let from = source.key_dtype();
+    let to = target.key_dtype();
+    from == to || (from.is_int() && to.is_int())
+}
+
 /// A scalar value representing an ordered sequence of map key/value entries.
 ///
 /// Map keys are non-null and each entry has exactly one key and one value. Duplicate keys are
@@ -143,7 +160,7 @@ impl<'a> MapScalar<'a> {
     /// # Errors
     ///
     /// Returns an error when `dtype` is not a map, its key/value dtypes cannot be cast, or the
-    /// target claims sorted keys when this scalar's dtype does not make that assertion. Also
+    /// target claims sorted keys without proof that the cast preserves their order. Also
     /// returns an error for direct null-map casts; callers should use [`Scalar::cast`] so null
     /// handling and sortedness checks stay centralized.
     pub(crate) fn cast_with_mode(
@@ -155,9 +172,9 @@ impl<'a> MapScalar<'a> {
             .as_map_opt()
             .ok_or_else(|| vortex_err!("Cannot cast map to {dtype}: target must be a map"))?;
 
-        if target.keys_sorted() && !self.map_dtype().keys_sorted() {
+        if !map_cast_preserves_sortedness(self.map_dtype(), target) {
             vortex_bail!(
-                "Cannot cast {} to {dtype}: source does not assert sorted map keys",
+                "Cannot cast {} to {dtype}: cannot guarantee sorted map keys",
                 self.dtype
             );
         }

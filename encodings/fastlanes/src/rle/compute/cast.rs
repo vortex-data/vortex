@@ -7,25 +7,13 @@ use vortex_array::IntoArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
 use vortex_array::scalar_fn::builtin::cast::CastReduce;
+use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_error::VortexResult;
 
 use crate::rle::RLE;
 use crate::rle::RLEArrayExt;
 use crate::rle::RLEArraySlotsExt;
-
-/// Returns `true` if `Primitive` cast from `src` to `dst` can never fail for any value.
-fn is_infallible_primitive_cast(src: PType, dst: PType) -> bool {
-    if src == dst || dst.is_float() {
-        return true;
-    }
-    match (src, dst) {
-        (s, d) if s.is_unsigned_int() && d.is_int() => d.byte_width() > s.byte_width(),
-        (s, d) if s.is_signed_int() && d.is_signed_int() => d.byte_width() > s.byte_width(),
-        _ => false,
-    }
-}
 
 impl CastReduce for RLE {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
@@ -43,7 +31,7 @@ impl CastReduce for RLE {
         // Fallible integer casts cannot be pushed down to `values`: `values` may contain
         // unreferenced entries (from slicing, chunk padding, nulls, or direct construction)
         // that would trigger spurious overflow or sign errors.
-        if !is_infallible_primitive_cast(array.dtype().as_ptype(), target_ptype) {
+        if !cast_is_infallible_for_values(array.dtype(), dtype) {
             return Ok(None);
         }
 

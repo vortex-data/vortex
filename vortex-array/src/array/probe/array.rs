@@ -15,6 +15,8 @@ use crate::array::probe::RepeatedArrayProbe;
 use crate::array::probe::RepeatedState;
 use crate::array::probe::repeated::child_probe;
 use crate::arrays::Primitive;
+use crate::arrays::ScalarFn;
+use crate::arrays::scalar_fn::contains_fallible_scalar_fn;
 use crate::scalar::Scalar;
 use crate::vtable::OperationsVTable;
 
@@ -97,6 +99,9 @@ fn execute_is_valid_once(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<bool> {
     check_bounds(array, index)?;
+    if array.is::<ScalarFn>() && contains_fallible_scalar_fn(array) {
+        return Ok(!execute_scalar_once(array, index, ctx)?.is_null());
+    }
     is_valid_once(array, index, ctx)
 }
 
