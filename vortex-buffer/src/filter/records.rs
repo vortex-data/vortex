@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Filtering of records whose byte width is known only at run time. See [`filter_records`].
+//! Filtering of records whose byte width is known only at run time. See [`filter_records`] and
+//! [`append_filtered_records`].
+
+use std::mem::MaybeUninit;
 
 use super::IN_PLACE_MIN_DENSITY;
 use super::Repr;
 use super::Selection;
+use super::append_filtered_into_spare;
+use super::append_slack;
 use super::bits::MaskBits;
 use super::bits::for_each_set_mask_word;
 use super::filter_buffer;
@@ -72,14 +77,84 @@ fn filter_runtime_width(
         values
     };
 
-    let mut filtered =
-        ByteBufferMut::with_capacity_in(selection.true_count() * width, allocator.clone());
-    for_each_run(selection, |start, len| {
-        filtered.extend_from_slice(&values[start * width..(start + len) * width]);
-    });
+    let mut filtered = ByteBufferMut::with_capacity_in(0, allocator.clone());
+    append_filtered_records(values.as_slice(), width, selection, &mut filtered);
 
     debug_assert_eq!(filtered.len(), selection.true_count() * width);
     filtered.freeze()
+}
+
+/// Appends the records of `width` bytes in `values` that `selection` keeps to the end of `out`.
+///
+/// Power-of-two widths up to 128 bytes use the fixed-width out-of-place strategies of
+/// [`append_filtered`](super::append_filtered). Other widths copy each run of selected records
+/// with one copy.
+///
+/// # Panics
+///
+/// Panics if `values` does not hold one record of `width` bytes for each position of `selection`.
+pub fn append_filtered_records(
+    values: &[u8],
+    width: usize,
+    selection: Selection<'_>,
+    out: &mut ByteBufferMut,
+) {
+    assert_eq!(
+        Some(values.len()),
+        selection.len().checked_mul(width),
+        "Selection length must equal the number of records"
+    );
+
+    let true_count = selection.true_count();
+    if width == 0 || true_count == 0 {
+        return;
+    }
+
+    match_each_power_of_two_width!(
+        width,
+        widths = [1, 2, 4, 8, 16, 32, 64, 128],
+        |W| { append_fixed_width_records::<W>(values, selection, out) },
+        _ => {
+            out.reserve(true_count * width);
+            for_each_run(selection, |start, len| {
+                out.extend_from_slice(&values[start * width..(start + len) * width]);
+            });
+        }
+    );
+}
+
+fn append_fixed_width_records<const W: usize>(
+    values: &[u8],
+    selection: Selection<'_>,
+    out: &mut ByteBufferMut,
+) {
+    let (records, remainder) = values.as_chunks::<W>();
+    debug_assert!(remainder.is_empty());
+
+    let true_count = selection.true_count();
+    let start = out.len();
+    let needed_bytes = true_count * W;
+    if out.capacity() - start < needed_bytes {
+        out.reserve((true_count + append_slack::<[u8; W]>(selection)) * W);
+    }
+    let spare = out.spare_capacity_mut();
+    let spare_records = spare.len() / W;
+    // SAFETY: `MaybeUninit<[u8; W]>` has size `W` and alignment 1, and `spare` has at
+    // least `spare_records * W` bytes.
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(
+            spare.as_mut_ptr().cast::<MaybeUninit<[u8; W]>>(),
+            spare_records,
+        )
+    };
+
+    // SAFETY: `records.len() == selection.len()`, and `dst` holds at least `true_count`
+    // records.
+    let written = unsafe { append_filtered_into_spare(records, selection, dst) };
+    assert_eq!(written, true_count);
+    // SAFETY: `append_filtered_into_spare` initialized `true_count` records
+    // (`needed_bytes` bytes) after `start`.
+    unsafe { out.set_len(start + needed_bytes) };
 }
 
 /// Compacts the records of `width` bytes that `selection` keeps to the front of `values`, and
@@ -224,5 +299,81 @@ mod tests {
             BufferAllocatorRef::static_ref(),
         );
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn append_filtered_records_matches_expected() {
+        const LEN: usize = 151;
+        let widths = [0, 1, 2, 3, 4, 8, 16, 24, 32, 48, 64, 128];
+        let patterns: [fn(usize) -> bool; 4] = [
+            |_| false,
+            |i| i.is_multiple_of(3),
+            |i| !i.is_multiple_of(16),
+            |i| (i / 70).is_multiple_of(2),
+        ];
+
+        for width in widths {
+            let values = records(LEN, width);
+            let prefix: Vec<u8> = (0..width.max(3)).map(|i| (0xA0 + i % 17) as u8).collect();
+
+            for offset in [0, 5] {
+                for pattern in patterns {
+                    let bits = make_bits(LEN, offset, pattern);
+                    let slices = bits.set_slices().collect::<Vec<_>>();
+                    let indices = bits.set_indices().collect::<Vec<_>>();
+                    let expected = if width == 0 {
+                        Vec::new()
+                    } else {
+                        expected(&values, width, &bits)
+                    };
+
+                    // SAFETY: all three representations come from `bits`.
+                    let selections = unsafe {
+                        [
+                            Selection::from_bitmap_unchecked(&bits, bits.true_count()),
+                            Selection::from_slices_unchecked(LEN, &slices, bits.true_count()),
+                            Selection::from_indices_unchecked(LEN, &indices),
+                        ]
+                    };
+
+                    for selection in selections {
+                        let mut out = ByteBufferMut::copy_from(prefix.as_slice());
+                        append_filtered_records(&values, width, selection, &mut out);
+                        assert_eq!(
+                            &out.as_slice()[..prefix.len()],
+                            prefix.as_slice(),
+                            "prefix corrupted for width {width}, offset {offset}"
+                        );
+                        assert_eq!(
+                            &out.as_slice()[prefix.len()..],
+                            expected.as_slice(),
+                            "values mismatch for width {width}, offset {offset}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_filtered_records_exact_capacity_does_not_reallocate() {
+        const LEN: usize = 128;
+        let bits = make_bits(LEN, 3, |i| i % 4 != 0);
+        // SAFETY: the true count comes from `bits`.
+        let selection = unsafe { Selection::from_bitmap_unchecked(&bits, bits.true_count()) };
+
+        for width in [4, 24, 64, 128] {
+            let values = records(LEN, width);
+            let expected = expected(&values, width, &bits);
+            let mut out = ByteBufferMut::with_capacity(expected.len() * 2);
+            let initial_ptr = out.as_ptr();
+
+            append_filtered_records(&values, width, selection, &mut out);
+            append_filtered_records(&values, width, selection, &mut out);
+
+            assert_eq!(out.as_ptr(), initial_ptr, "reallocated for width {width}");
+            assert_eq!(&out.as_slice()[..expected.len()], expected.as_slice());
+            assert_eq!(&out.as_slice()[expected.len()..], expected.as_slice());
+        }
     }
 }

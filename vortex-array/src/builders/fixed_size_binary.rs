@@ -9,6 +9,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -16,6 +18,7 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::FixedSizeBinary;
 use crate::arrays::FixedSizeBinaryArray;
+use crate::arrays::filter::append_filtered_records;
 use crate::arrays::fixed_size_binary::FixedSizeBinaryArrayExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::DEFAULT_BUILDER_CAPACITY;
@@ -112,6 +115,21 @@ impl FixedSizeBinaryBuilder {
             Some(value) => self.append_value(value),
             None => self.append_null(),
         }
+    }
+
+    pub(crate) fn append_filtered(
+        &mut self,
+        values: &[u8],
+        selection: &MaskValues,
+        validity: &Mask,
+    ) {
+        debug_assert_eq!(selection.true_count(), validity.len());
+        let new_len = self
+            .checked_new_len(selection.true_count())
+            .vortex_expect("append is too large");
+        append_filtered_records(values, self.byte_width, selection, &mut self.values);
+        self.len = new_len;
+        self.nulls.append_validity_mask(validity);
     }
 
     pub(crate) fn append_fixed_size_binary_array(

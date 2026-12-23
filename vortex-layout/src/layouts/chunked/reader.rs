@@ -2,15 +2,22 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::future;
+use std::future::Future;
 use std::iter::once;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::task::Context;
+use std::task::Poll;
+use std::task::ready;
 
 use futures::FutureExt;
+use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
+use futures::stream::FuturesUnordered;
 use once_cell::sync::OnceCell;
 use tracing::trace;
 use vortex_array::ArrayRef;
@@ -417,26 +424,120 @@ impl LayoutReader for ChunkedReader {
             .boxed());
         }
 
-        Ok(async move {
-            // Split the mask over each chunk.
-            let chunks: Vec<_> = FuturesOrdered::from_iter(chunk_evals).try_collect().await?;
-
-            vortex_ensure!(!chunks.is_empty(), "Empty chunks were checked earlier");
-
-            // If there is only one chunk, we can return it directly.
-            if chunks.len() == 1 {
-                return Ok(chunks.into_iter().next().vortex_expect("one chunk"));
-            }
-
-            let return_dtype = chunks[0].dtype().clone();
-            // Combine the arrays.
-            Ok(ChunkedArray::try_new(chunks, return_dtype)?.into_array())
+        if chunk_evals.len() == 1 {
+            return Ok(chunk_evals.pop().vortex_expect("one chunk"));
         }
-        .boxed())
+
+        Ok(ChunkedProjectionFuture::Init(chunk_evals).boxed())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+fn assemble_chunks(chunks: Vec<ArrayRef>) -> VortexResult<ArrayRef> {
+    vortex_ensure!(!chunks.is_empty(), "Empty chunks were checked earlier");
+
+    if chunks.len() == 1 {
+        return Ok(chunks.into_iter().next().vortex_expect("one chunk"));
+    }
+
+    let return_dtype = chunks[0].dtype().clone();
+    Ok(ChunkedArray::try_new(chunks, return_dtype)?.into_array())
+}
+
+struct IndexedArrayFuture {
+    idx: usize,
+    fut: BoxFuture<'static, VortexResult<ArrayRef>>,
+}
+
+impl Future for IndexedArrayFuture {
+    type Output = VortexResult<(usize, ArrayRef)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let array = ready!(self.fut.as_mut().poll(cx))?;
+        Poll::Ready(Ok((self.idx, array)))
+    }
+}
+
+/// Evaluates chunk projection futures by probing each chunk once before allocating a
+/// [`FuturesUnordered`] stream, so already-ready chunks (e.g. from cache or memory) assemble
+/// synchronously on the first poll without async stream overhead.
+enum ChunkedProjectionFuture {
+    Init(Vec<BoxFuture<'static, VortexResult<ArrayRef>>>),
+    Pending {
+        resolved: Vec<Option<ArrayRef>>,
+        in_flight: FuturesUnordered<IndexedArrayFuture>,
+    },
+}
+
+impl Future for ChunkedProjectionFuture {
+    type Output = VortexResult<ArrayRef>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            match this {
+                Self::Init(chunk_evals) => {
+                    let evals = std::mem::take(chunk_evals);
+                    let mut ready = Vec::with_capacity(evals.len());
+                    let mut pending = Vec::new();
+                    let mut iter = evals.into_iter().enumerate();
+
+                    for (idx, mut chunk_eval) in &mut iter {
+                        match chunk_eval.as_mut().poll(cx) {
+                            Poll::Ready(Ok(array)) => ready.push(array),
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Pending => {
+                                pending.push((idx, chunk_eval));
+                                break;
+                            }
+                        }
+                    }
+
+                    if pending.is_empty() {
+                        return Poll::Ready(assemble_chunks(ready));
+                    }
+
+                    let total = ready.len() + 1 + iter.len();
+                    let mut resolved = Vec::with_capacity(total);
+                    resolved.extend(ready.into_iter().map(Some));
+                    resolved.resize(total, None);
+
+                    for (idx, mut chunk_eval) in iter {
+                        match chunk_eval.as_mut().poll(cx) {
+                            Poll::Ready(Ok(array)) => resolved[idx] = Some(array),
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Pending => pending.push((idx, chunk_eval)),
+                        }
+                    }
+
+                    let in_flight: FuturesUnordered<_> = pending
+                        .into_iter()
+                        .map(|(idx, fut)| IndexedArrayFuture { idx, fut })
+                        .collect();
+                    *this = Self::Pending {
+                        resolved,
+                        in_flight,
+                    };
+                }
+                Self::Pending {
+                    resolved,
+                    in_flight,
+                } => {
+                    while let Some(res) = ready!(in_flight.poll_next_unpin(cx)) {
+                        let (idx, array) = res?;
+                        resolved[idx] = Some(array);
+                    }
+                    let chunks = std::mem::take(resolved)
+                        .into_iter()
+                        .map(|chunk| chunk.vortex_expect("all pending chunks resolved"))
+                        .collect();
+                    return Poll::Ready(assemble_chunks(chunks));
+                }
+            }
+        }
     }
 }
 
@@ -445,7 +546,10 @@ mod test {
     use std::ops::Range;
     use std::sync::Arc;
 
+    use futures::FutureExt;
+    use futures::channel::oneshot;
     use futures::stream;
+    use parking_lot::Mutex;
     use rstest::fixture;
     use rstest::rstest;
     use vortex_array::ArrayContext;
@@ -462,11 +566,13 @@ mod test {
     use vortex_array::dtype::PType;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_expr::root;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::registry::ReadContext;
+    use vortex_utils::aliases::hash_map::HashMap;
 
     use crate::LayoutRef;
     use crate::LayoutStrategy;
@@ -476,6 +582,7 @@ mod test {
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::scan::split_by::SplitBy;
+    use crate::segments::SegmentFuture;
     use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
@@ -706,6 +813,97 @@ mod test {
                 .await?;
             assert!(array.is_empty());
             assert_eq!(array.dtype(), &DType::FixedSizeBinary(16, NonNullable));
+            Ok(())
+        })
+    }
+
+    #[rstest]
+    fn test_all_ready_chunks_resolve_synchronously(
+        #[from(chunked_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = root().bind(reader.dtype())?;
+        let future = reader.projection_evaluation(
+            &(0..layout.row_count()),
+            &expr,
+            MaskFuture::new_true(usize::try_from(layout.row_count())?),
+        )?;
+
+        let result = future
+            .now_or_never()
+            .expect("all-ready chunks should resolve on the first poll")?;
+        assert_arrays_eq!(
+            result,
+            buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    struct GatedSegments {
+        inner: Arc<dyn SegmentSource>,
+        gates: Mutex<HashMap<SegmentId, oneshot::Receiver<()>>>,
+    }
+
+    impl SegmentSource for GatedSegments {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            let fut = self.inner.request(id);
+            if let Some(rx) = self.gates.lock().remove(&id) {
+                async move {
+                    rx.await.map_err(|_| vortex_err!("gate dropped"))?;
+                    fut.await
+                }
+                .boxed()
+            } else {
+                fut
+            }
+        }
+    }
+
+    #[rstest]
+    fn test_mixed_ready_and_out_of_order_pending_chunks_preserve_order(
+        #[from(chunked_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        // Chunk 0 is ready immediately; chunks 1 and 2 are gated and released out of order (2 then 1).
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let mut gates = HashMap::new();
+        gates.insert(SegmentId::from(1), rx1);
+        gates.insert(SegmentId::from(2), rx2);
+
+        let gated: Arc<dyn SegmentSource> = Arc::new(GatedSegments {
+            inner: segments,
+            gates: Mutex::new(gates),
+        });
+
+        block_on(|_h| async move {
+            let mut ctx = SESSION.create_execution_ctx();
+            let reader = layout.new_reader("".into(), gated, &SESSION, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let mut future = reader.projection_evaluation(
+                &(0..layout.row_count()),
+                &expr,
+                MaskFuture::new_true(usize::try_from(layout.row_count())?),
+            )?;
+
+            // Poll once before releasing gates: chunk 0 resolves, chunks 1 and 2 stay pending.
+            let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(future.as_mut().poll(&mut noop_cx).is_pending());
+
+            // Release chunk 2 first, then chunk 1.
+            tx2.send(()).unwrap();
+            assert!(future.as_mut().poll(&mut noop_cx).is_pending());
+
+            tx1.send(()).unwrap();
+            let result = future.await?;
+            let chunked = result.as_opt::<Chunked>().unwrap();
+            assert_eq!(chunked.nchunks(), 3);
+            assert_arrays_eq!(
+                result,
+                buffer![1i32, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
+                &mut ctx
+            );
             Ok(())
         })
     }
