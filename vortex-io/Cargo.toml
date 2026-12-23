@@ -47,9 +47,6 @@ rustix = { workspace = true }
 [target.'cfg(any(all(target_os = "linux", target_pointer_width = "64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 libc = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-custom-labels = { workspace = true, optional = true }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Smol is enabled by default on native targets; disable default features and enable `tokio`
 # (or supply a custom `Executor`) to omit it.
@@ -69,7 +66,6 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 default = ["smol"]
-custom-labels = ["dep:custom-labels"]
 object_store = ["dep:object_store", "vortex-error/object_store"]
 smol = ["dep:smol", "dep:async-fs", "dep:crossbeam-channel"]
 tokio = ["tokio/fs", "tokio/rt-multi-thread"]

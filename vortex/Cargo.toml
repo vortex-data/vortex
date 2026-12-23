@@ -86,7 +86,6 @@ default = [
     "wasm-bindgen",
     "zstd",
 ]
-custom-labels = ["vortex-io/custom-labels"]
 files = ["dep:vortex-file"]
 moka = ["vortex-layout/moka"]
 multi = ["vortex-file?/multi"]

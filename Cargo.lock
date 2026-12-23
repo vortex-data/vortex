@@ -2491,18 +2491,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
 
 [[package]]
-name = "custom-labels"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4121f4f539659ad975da5bc6702b7d7d6de59ff1bbaec328dfe7dd5058052ef2"
-dependencies = [
- "bindgen",
- "cc",
- "libc",
- "pin-project-lite",
-]
-
-[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,11 +2666,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "custom-labels",
  "datafusion 56.0.0",
  "datafusion-common 56.0.0",
  "datafusion-physical-plan 56.0.0",
- "futures",
  "itertools 0.14.0",
  "mimalloc",
  "object_store 0.14.3",
@@ -2696,7 +2682,6 @@ dependencies = [
  "vortex-arrow",
  "vortex-bench",
  "vortex-datafusion",
- "vortex-metrics",
 ]
 
 [[package]]
@@ -11610,7 +11595,6 @@ dependencies = [
  "cbindgen",
  "cc",
  "codspeed-divan-compat",
- "custom-labels",
  "futures",
  "geo-types",
  "itertools 0.14.0",
@@ -11957,7 +11941,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "crossbeam-channel",
- "custom-labels",
  "futures",
  "glob",
  "itertools 0.14.0",

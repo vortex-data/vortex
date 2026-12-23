@@ -22,9 +22,6 @@ name = "vortex_duckdb"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
-custom-labels = { workspace = true }
-
 [dependencies]
 async-fs = { workspace = true }
 async-lock = { workspace = true }
@@ -41,7 +38,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 vortex = { workspace = true, features = [
-    "custom-labels",
     "files",
     "hf",
     "tokio",
