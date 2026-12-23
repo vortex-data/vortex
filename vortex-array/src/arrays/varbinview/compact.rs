@@ -221,12 +221,17 @@ impl BufferUtilization {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_buffer::Alignment;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::BufferAllocatorRef;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::MAX_RETAINED_DATA_BUFFERS;
@@ -237,11 +242,45 @@ mod tests {
     use crate::arrays::VarBinViewArray;
     use crate::arrays::varbinview::BinaryView;
     use crate::assert_arrays_eq;
+    use crate::builders::VarBinViewBuilder;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    /// Values may start at any byte, so slicing a sparsely used buffer down to its referenced
+    /// range must not require the buffer's own alignment.
+    #[test]
+    fn compaction_slices_over_aligned_buffer_at_odd_offset() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let value = b"a long value at an odd offset";
+        let mut data = vec![0u8; 64];
+        data[1..1 + value.len()].copy_from_slice(value);
+        let buffer = ByteBuffer::copy_from_aligned(&data, Alignment::new(2));
+        let dtype = DType::Binary(Nullability::NonNullable);
+        let original = VarBinViewArray::try_new(
+            Buffer::from_iter([BinaryView::make_view(value, 0, 1)]),
+            Arc::from([buffer.clone()]),
+            dtype.clone(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        let expected = VarBinViewArray::from_iter_bin([value]);
+
+        let compacted = original.compact_with_threshold(0.8, &mut ctx)?;
+        assert_arrays_eq!(compacted, expected, &mut ctx);
+
+        let mut builder = VarBinViewBuilder::with_compaction_in(
+            dtype,
+            1,
+            0.8,
+            BufferAllocatorRef::statically_allocated(),
+        );
+        builder.append_views_gathered([buffer], original.views(), &Mask::new_true(1), |row| row);
+        assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
+        Ok(())
+    }
     #[test]
     fn test_optimize_compacts_buffers() {
         let mut ctx = SESSION.create_execution_ctx();

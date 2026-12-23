@@ -74,7 +74,7 @@ pub fn build_views_from_offsets<P: NativePType + AsPrimitive<usize>>(
     assert!(!offsets.is_empty(), "offsets must hold at least one entry");
     let first: usize = offsets[0].as_();
     let last: usize = offsets[offsets.len() - 1].as_();
-    let bytes = bytes.slice(first..last);
+    let bytes = bytes.slice_unaligned(first..last);
 
     let count = offsets.len() - 1;
     let mut views = BufferMut::with_capacity(count);
@@ -202,7 +202,7 @@ fn extend_views_rolling(
 
         if offset + len > max_buffer_len {
             // Roll the buffer every 2GiB, to avoid overflowing VarBinView offset field
-            buffers.push(bytes.slice(segment_start..segment_start + offset));
+            buffers.push(bytes.slice_unaligned(segment_start..segment_start + offset));
             buf_index += 1;
             segment_start += offset;
             offset = 0;
@@ -219,7 +219,7 @@ fn extend_views_rolling(
     );
 
     if segment_start < data.len() {
-        buffers.push(bytes.slice(segment_start..data.len()));
+        buffers.push(bytes.slice_unaligned(segment_start..data.len()));
     }
 
     buffers
