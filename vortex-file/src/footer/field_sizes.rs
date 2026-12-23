@@ -23,8 +23,8 @@ use crate::footer::SegmentSpec;
 /// validity, or auxiliary segments such as zone maps and dictionaries written above the field
 /// split).
 ///
-/// Fields nested inside non-struct types (e.g. structs within lists) are not split into separate
-/// layout subtrees by the writer, so their bytes are attributed to the enclosing field.
+/// Each field child in the layout tree extends the reported path. A decomposed extension can
+/// therefore report `point.x` even though [`FieldPath::resolve`] cannot step into the extension.
 ///
 /// File-level metadata, alignment padding, and the footer are not part of any segment and are
 /// never attributed.

@@ -22,6 +22,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -32,6 +33,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::dtype::extension::ForeignExtDType;
 use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
@@ -41,6 +43,7 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_expr::and;
 use vortex_expr::eq;
@@ -53,6 +56,7 @@ use vortex_expr::lt;
 use vortex_expr::mask;
 use vortex_expr::pack;
 use vortex_expr::root;
+use vortex_functions::expr::ext_storage;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::select;
 use vortex_io::session::RuntimeSessionExt;
@@ -65,6 +69,7 @@ use vortex_scan::planning::planner::Planner;
 use vortex_scan::planning::planner::WorkScope;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use super::ChunkPlanner;
@@ -871,6 +876,34 @@ enum Executor {
     V2,
 }
 
+impl Executor {
+    async fn read(
+        self,
+        session: &VortexSession,
+        source: Arc<dyn SegmentSource>,
+        layout: &LayoutRef,
+        projection: BoundExpression,
+        filter: Option<BoundExpression>,
+    ) -> VortexResult<ArrayRef> {
+        let dtype = projection.dtype().clone();
+        match self {
+            Self::V1 => {
+                let reader = layout.new_reader("".into(), source, session, &Default::default())?;
+                let scan = V1ScanBuilder::new(session.clone(), reader)
+                    .with_projection(projection)
+                    .with_some_filter(filter);
+                collect(dtype, scan.into_stream()?).await
+            }
+            Self::V2 => {
+                let scan = builder(session, &source, layout)?
+                    .with_projection(projection)
+                    .with_some_filter(filter);
+                collect_scan(dtype, scan).await
+            }
+        }
+    }
+}
+
 #[rstest]
 #[case::leaf(
     get_item("label", inner()),
@@ -931,7 +964,14 @@ async fn nested_struct_projection_reads_only_used_fields(
         .chain(validity_paths.iter().map(String::as_str))
         .collect();
 
-    assert_projection_reads(input, projection, executor, expected_paths).await
+    assert_projection_reads(
+        table().as_ref(),
+        input,
+        projection,
+        executor,
+        expected_paths,
+    )
+    .await
 }
 
 #[rstest]
@@ -942,6 +982,7 @@ async fn non_nullable_nested_projection_reads_only_leaf(
     let input = nested_struct_table(false, false)?;
     let projection = get_item("label", inner());
     assert_projection_reads(
+        table().as_ref(),
         input,
         projection,
         executor,
@@ -950,43 +991,130 @@ async fn non_nullable_nested_projection_reads_only_leaf(
     .await
 }
 
+static POINT_ID: CachedId = CachedId::new("test.point");
+
+fn point_table(point_validity: Validity) -> VortexResult<ArrayRef> {
+    let storage = StructArray::try_from_iter_with_validity(
+        [
+            ("x", buffer![1i32, 2, 30, 40].into_array()),
+            ("y", buffer![10i32, 20, 300, 400].into_array()),
+        ],
+        point_validity,
+    )?;
+    let dtype = ForeignExtDType::from_parts(*POINT_ID, vec![1, 2], storage.dtype().clone())?;
+    let points = ExtensionArray::try_new(dtype, storage.into_array())?;
+    let parent = StructArray::try_from_iter_with_validity(
+        [("point", points.into_array())],
+        Validity::from_iter([true, true, false, true]),
+    )?;
+    Ok(StructArray::try_from_iter([("s", parent.into_array())])?.into_array())
+}
+
+fn point() -> Expression {
+    get_item("point", s())
+}
+
+#[rstest]
+#[case::field(
+    get_item("x", ext_storage(point())),
+    &["s.validity", "s.point.storage.validity", "s.point.storage.x"],
+)]
+#[case::nulls(is_null(point()), &["s.validity", "s.point.storage.validity"])]
+#[case::whole(
+    point(),
+    &["s.validity", "s.point.storage.validity", "s.point.storage.x", "s.point.storage.y"],
+)]
+#[tokio::test]
+async fn extension_projection_beneath_nullable_struct(
+    #[case] projection: Expression,
+    #[case] paths: &[&str],
+    #[values(Executor::V1, Executor::V2)] executor: Executor,
+) -> VortexResult<()> {
+    let strategy =
+        TableStrategy::new(chunked_flat(), chunked_flat()).with_extension_layout([*POINT_ID]);
+    assert_projection_reads(
+        &strategy,
+        point_table(Validity::from_iter([true, false, true, true]))?,
+        projection,
+        executor,
+        paths.iter().copied().collect(),
+    )
+    .await
+}
+
+#[rstest]
+#[tokio::test]
+async fn extension_filter_beneath_nullable_struct_prunes_first_chunk(
+    #[values(Executor::V1, Executor::V2)] executor: Executor,
+) -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let zoned = ZonedStrategy::new(
+        ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions::with_one_default_zone(NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN)),
+    );
+    let strategy =
+        TableStrategy::new(chunked_flat(), Arc::new(zoned)).with_extension_layout([*POINT_ID]);
+    let input = point_table(Validity::NonNullable)?;
+    let chunks = vec![input.slice(0..2)?, input.slice(2..4)?];
+    let (segments, layout) = write_chunks(&session, &strategy, chunks).await?;
+    let source = Arc::new(CountingSegmentSource::new(segments));
+    let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
+    let x = get_item("x", ext_storage(point()));
+    let projection = x.bind(layout.dtype())?;
+    let filter = gt(x, lit(20i32)).bind(layout.dtype())?;
+    let actual = executor
+        .read(&session, scan_source, &layout, projection, Some(filter))
+        .await?;
+    // The parent hides x = 30 even though the point itself is valid.
+    let expected = PrimitiveArray::from_option_iter([Some(40i32)]);
+    assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+
+    // A classic scan can request the projection before the filter rules out a split.
+    let mut paths = HashMap::default();
+    segment_paths(&layout, "", &mut paths)?;
+    let polled: BTreeSet<_> = source
+        .polled_segments()
+        .iter()
+        .map(|id| paths[id].as_str())
+        .collect();
+    assert_eq!(
+        polled,
+        BTreeSet::from([
+            "s.validity.[1]",
+            "s.point.storage.x.zones_0",
+            "s.point.storage.x.data.[1]",
+        ])
+    );
+    Ok(())
+}
+
 async fn assert_projection_reads(
+    strategy: &dyn LayoutStrategy,
     input: ArrayRef,
     projection: Expression,
     executor: Executor,
     expected_paths: BTreeSet<&str>,
 ) -> VortexResult<()> {
     let session = new_session().with_tokio();
-    let (segments, layout) = write_chunks(&session, table().as_ref(), vec![input.clone()]).await?;
+    let (segments, layout) = write_chunks(&session, strategy, vec![input.clone()]).await?;
     let source = Arc::new(CountingSegmentSource::new(segments));
     let scan_source: Arc<dyn SegmentSource> = Arc::<CountingSegmentSource>::clone(&source);
 
     let projection = projection.bind(layout.dtype())?;
-    let dtype = projection.dtype().clone();
     let scan_projection = projection.optimize_recursive()?;
     let expected = input.apply_bound(&projection)?;
-    let actual = match executor {
-        Executor::V1 => {
-            let reader =
-                layout.new_reader("".into(), scan_source, &session, &Default::default())?;
-            let scan = V1ScanBuilder::new(session.clone(), reader).with_projection(scan_projection);
-            collect(dtype, scan.into_stream()?).await?
-        }
-        Executor::V2 => {
-            let scan = builder(&session, &scan_source, &layout)?.with_projection(scan_projection);
-            collect_scan(dtype, scan).await?
-        }
-    };
+    let actual = executor
+        .read(&session, scan_source, &layout, scan_projection, None)
+        .await?;
     assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
 
     let mut paths = HashMap::default();
     segment_paths(&layout, "", &mut paths)?;
-    let read_paths: BTreeSet<&str> = source
-        .requested_segments()
-        .iter()
-        .map(|id| paths[id].as_str())
-        .collect();
-    assert_eq!(read_paths, expected_paths);
+    for ids in [source.requested_segments(), source.polled_segments()] {
+        let read_paths: BTreeSet<_> = ids.iter().map(|id| paths[id].as_str()).collect();
+        assert_eq!(read_paths, expected_paths);
+    }
 
     Ok(())
 }
