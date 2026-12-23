@@ -33,6 +33,7 @@ use vortex_layout::LayoutReaderRef;
 use vortex_layout::LayoutRef;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::list::ListElementIndex;
 use vortex_layout::layouts::list::ListLayout;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::TestSegments;
@@ -105,8 +106,11 @@ impl ListFixture {
                 Arc::new(elements_layout.dtype().clone()),
                 Nullability::NonNullable,
             );
+            let index = ListElementIndex::trivial(row_count as u64, elements_layout.row_count());
             let layout =
-                ListLayout::new(list_dtype, elements_layout, offsets_layout, None).into_layout();
+                ListLayout::try_new(list_dtype, elements_layout, offsets_layout, None, index)
+                    .unwrap()
+                    .into_layout();
             let reader = layout
                 .new_reader(
                     "list".into(),
