@@ -21,7 +21,7 @@ use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::display::ExprDisplay;
-use crate::validity::Validity;
+use crate::validity::is_definitely_all_null;
 
 /// Returns the name of an operand of a two-operand function.
 pub(super) fn binary_child_name(child_idx: usize) -> ChildName {
@@ -47,9 +47,9 @@ pub(super) fn fmt_infix(
 
 /// Executes a strict two-operand function when its operands are ready.
 ///
-/// The operands are ready when both are columnar. An all-null operand, such as a null constant or
-/// a columnar array whose validity is all invalid, also makes them ready, because it decides the
-/// result, such as `x < null`, so `execute` does not need the other operand executed.
+/// The operands are ready when both are columnar. An operand that is statically all-null without
+/// failing also makes them ready, because it decides the result, such as `x < null`, so `execute`
+/// does not need the other operand executed.
 pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     vtable: &V,
     options: &V::Options,
@@ -57,16 +57,10 @@ pub(super) fn execute_strict_step<V: ScalarFnVTable>(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ScalarFnExecutionResult> {
     let columnar = |idx| args.input_matches(idx, AnyColumnar::matches);
-    let null = |idx| {
-        args.input_matches(idx, |array| {
-            array.as_constant().is_some_and(|scalar| scalar.is_null())
-                || (AnyColumnar::matches(array)
-                    && matches!(array.validity(), Ok(Validity::AllInvalid)))
-        })
-    };
-
-    let ready = (columnar(0)? && columnar(1)?) || null(0)? || null(1)?;
-    if !ready {
+    if !(columnar(0)? && columnar(1)?)
+        && !is_definitely_all_null(&args.get(0)?)?
+        && !is_definitely_all_null(&args.get(1)?)?
+    {
         require_input!(args, 0 => AnyColumnar);
         require_input!(args, 1 => AnyColumnar);
     }

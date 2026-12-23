@@ -69,6 +69,7 @@ use crate::scalar_fn::builtin::operators::CompareMode;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::validity::Validity;
+use crate::validity::is_definitely_all_null;
 
 mod boolean;
 mod bytes;
@@ -355,10 +356,11 @@ where
             ));
         }
 
-        // Null constant on either side → all-null bool result
-        if other.as_constant().is_some_and(|s| s.is_null()) {
+        // Definitely all-null operand on either side → all-null bool result
+        if is_definitely_all_null(array.array())? || is_definitely_all_null(other)? {
             return Ok(Some(
-                ConstantArray::new(Scalar::null(DType::Bool(nullable.into())), len).into_array(),
+                ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), len)
+                    .into_array(),
             ));
         }
 
@@ -409,11 +411,10 @@ pub(crate) fn execute_compare(
         return Ok(Canonical::empty(&DType::Bool(nullable.into())).into_array());
     }
 
-    let left_constant_null = lhs.as_constant().map(|l| l.is_null()).unwrap_or(false);
-    let right_constant_null = rhs.as_constant().map(|r| r.is_null()).unwrap_or(false);
-    if left_constant_null || right_constant_null {
+    if is_definitely_all_null(lhs)? || is_definitely_all_null(rhs)? {
         return Ok(
-            ConstantArray::new(Scalar::null(DType::Bool(nullable.into())), lhs.len()).into_array(),
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), lhs.len())
+                .into_array(),
         );
     }
 

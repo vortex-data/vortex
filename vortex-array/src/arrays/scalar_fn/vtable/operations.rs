@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -21,6 +22,7 @@ use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::Scalar;
 use crate::scalar_fn::VecExecutionArgs;
+use crate::validity::is_definitely_all_null;
 
 /// Access to one row of a scalar function. Each input is read through its own child probe.
 pub struct ScalarFnProbe<'p, 'a> {
@@ -54,18 +56,46 @@ impl ScalarFnProbe<'_, '_> {
 
     pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
         let array = self.state.array();
+        let strict = array.dtype().is_nullable() && array.scalar_fn().signature().is_strict();
         let mut inputs = Vec::with_capacity(array.child_count());
         for slot in 0..array.child_count() {
-            let value = self.get(slot)?;
-            if value.is_null()
-                && slot + 1 < array.child_count()
-                && array.scalar_fn().signature().is_strict()
-            {
+            let value = match self.get(slot) {
+                Ok(value) => value,
+                Err(error) if strict => return self.null_after_error(slot + 1, error),
+                Err(error) => return Err(error),
+            };
+            if value.is_null() && slot + 1 < array.child_count() && strict {
                 return Ok(Scalar::null(array.dtype().clone()));
             }
             inputs.push(value);
         }
         self.execute_inputs(inputs)
+    }
+
+    /// Resolve a failed input read of a strict function. A null input at or after `first_slot`
+    /// decides the result, so the failed input is not needed, and batch execution can skip it.
+    pub(crate) fn null_after_error(
+        &mut self,
+        first_slot: usize,
+        error: VortexError,
+    ) -> VortexResult<Scalar> {
+        if !self.dtype().is_nullable() {
+            return Err(error);
+        }
+        for slot in first_slot..self.state.array().child_count() {
+            if !self.state.array().child_at(slot).dtype().is_nullable() {
+                continue;
+            }
+            let is_null = self
+                .state
+                .slot(slot)?
+                .vortex_expect("ScalarFnArray child slot is present")
+                .execute_is_invalid(self.index, self.ctx);
+            if matches!(is_null, Ok(true)) {
+                return Ok(Scalar::null(self.dtype().clone()));
+            }
+        }
+        Err(error)
     }
 
     /// Execute function over inputs already read for this row, one per child slot.
@@ -91,9 +121,35 @@ pub enum ScalarFnProbeState {
     #[default]
     Unprepared,
     /// The function still uses its original child slots.
-    Direct,
+    Direct {
+        /// Whether an operand of a strict function is statically null in every row without failing.
+        all_null_operand: bool,
+    },
     /// A rewrite can change the slots, so retain the rewritten tree's own probe.
     Rewritten(RepeatedArrayProbe),
+}
+
+/// Whether a null columnar operand can decide this function's result before a fallible sibling
+/// runs.
+fn null_operand_decides(array: ArrayView<'_, ScalarFn>) -> bool {
+    array.dtype().is_nullable()
+        && array.child_count() > 1
+        && array.scalar_fn().signature().is_strict()
+        && array.iter_children().any(|c| !AnyColumnar::matches(c))
+}
+
+/// Whether any operand of a strict function is statically null in every row without failing, which
+/// decides the result for every row without probing sibling operands.
+fn has_all_null_operand(array: ArrayView<'_, ScalarFn>) -> VortexResult<bool> {
+    if !array.dtype().is_nullable() || !array.scalar_fn().signature().is_strict() {
+        return Ok(false);
+    }
+    for child in array.iter_children() {
+        if is_definitely_all_null(child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl OperationsVTable<ScalarFn> for ScalarFn {
@@ -105,9 +161,9 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         let array = state.array();
-        match state.retained() {
+        let all_null_operand = match state.retained() {
             Some(ScalarFnProbeState::Rewritten(probe)) => return probe.execute_scalar(index, ctx),
-            Some(ScalarFnProbeState::Direct) => {}
+            Some(ScalarFnProbeState::Direct { all_null_operand }) => *all_null_operand,
             retained => {
                 let optimized = array.array().optimize_ctx(ctx)?;
                 if !ArrayRef::ptr_eq(&optimized, array.array()) {
@@ -119,25 +175,30 @@ impl OperationsVTable<ScalarFn> for ScalarFn {
                     *retained = ScalarFnProbeState::Rewritten(probe);
                     return result;
                 }
+                let all_null_operand = has_all_null_operand(array)?;
                 if let Some(retained) = retained {
-                    *retained = ScalarFnProbeState::Direct;
+                    *retained = ScalarFnProbeState::Direct { all_null_operand };
                 }
+                all_null_operand
             }
+        };
+        if all_null_operand {
+            return Ok(Scalar::null(array.dtype().clone()));
         }
 
-        // A null columnar operand can decide a strict result before a fallible sibling runs.
-        if array.dtype().is_nullable()
-            && array.child_count() > 1
-            && array.scalar_fn().signature().is_strict()
-            && array.iter_children().any(|c| !AnyColumnar::matches(c))
-        {
+        // A null columnar operand, cheap to read at this row, can decide a strict result before a
+        // fallible sibling runs.
+        if null_operand_decides(array) {
             for (slot, child) in array.iter_children().enumerate() {
                 if child.dtype().is_nullable()
                     && AnyColumnar::matches(child)
-                    && state
-                        .slot(slot)?
-                        .vortex_expect("ScalarFnArray child slot is present")
-                        .execute_is_invalid(index, ctx)?
+                    && matches!(
+                        state
+                            .slot(slot)?
+                            .vortex_expect("ScalarFnArray child slot is present")
+                            .execute_is_invalid(index, ctx),
+                        Ok(true)
+                    )
                 {
                     return Ok(Scalar::null(array.dtype().clone()));
                 }

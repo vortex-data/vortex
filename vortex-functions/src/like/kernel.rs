@@ -4,13 +4,19 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::optimizer::rules::ArrayParentReduceRule;
+use vortex_array::scalar::Scalar;
+use vortex_array::validity::is_definitely_all_null;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
@@ -72,6 +78,17 @@ where
             .as_opt::<ScalarFn>()
             .vortex_expect("ExactScalarFn matcher confirmed ScalarFnArray");
         let pattern = scalar_fn_array.get_child(1);
+        if !array.is_empty()
+            && (is_definitely_all_null(array.array())? || is_definitely_all_null(pattern)?)
+        {
+            return Ok(Some(
+                ConstantArray::new(
+                    Scalar::null(DType::Bool(Nullability::Nullable)),
+                    array.len(),
+                )
+                .into_array(),
+            ));
+        }
         let options = *parent.options;
         <V as LikeReduce>::like(array, pattern, options)
     }
@@ -101,6 +118,17 @@ where
             .as_opt::<ScalarFn>()
             .vortex_expect("ExactScalarFn matcher confirmed ScalarFnArray");
         let pattern = scalar_fn_array.get_child(1);
+        if !array.is_empty()
+            && (is_definitely_all_null(array.array())? || is_definitely_all_null(pattern)?)
+        {
+            return Ok(Some(
+                ConstantArray::new(
+                    Scalar::null(DType::Bool(Nullability::Nullable)),
+                    array.len(),
+                )
+                .into_array(),
+            ));
+        }
         let options = *parent.options;
         <V as LikeKernel>::like(array, pattern, options, ctx)
     }

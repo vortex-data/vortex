@@ -52,8 +52,12 @@ pub(super) fn probe_numeric_primitive<T: CheckedArithmetic + Into<PValue>>(
     args: &mut ScalarFnProbe<'_, '_>,
     op: NumericOperator,
 ) -> VortexResult<Scalar> {
-    let Some(lhs) = args.get(0)?.as_primitive().typed_value::<T>() else {
-        return Ok(Scalar::null(args.dtype().clone()));
+    let lhs = match args.get(0) {
+        Ok(value) => match value.as_primitive().typed_value::<T>() {
+            Some(lhs) => lhs,
+            None => return Ok(Scalar::null(args.dtype().clone())),
+        },
+        Err(error) => return args.null_after_error(1, error),
     };
 
     let Some(rhs) = args.get(1)?.as_primitive().typed_value::<T>() else {
