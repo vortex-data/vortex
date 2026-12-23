@@ -19,6 +19,7 @@ use crate::arrays::BoolArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::Dict;
 use crate::arrays::DictArray;
+use crate::arrays::ExtensionArray;
 use crate::arrays::Filter;
 use crate::arrays::FilterArray;
 use crate::arrays::FixedSizeListArray;
@@ -26,19 +27,25 @@ use crate::arrays::ListArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::decimal::DecimalArrayExt;
 use crate::arrays::dict::TakeExecuteAdaptor;
 use crate::assert_arrays_eq;
 use crate::buffer::BufferHandle;
 use crate::dtype::BigCast;
+use crate::dtype::DType;
 use crate::dtype::DecimalDType;
 use crate::dtype::DecimalType;
 use crate::dtype::FieldNames;
 use crate::dtype::NativeDecimalType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
+use crate::dtype::UnionVariants;
 use crate::dtype::half::f16;
 use crate::dtype::i256;
 use crate::executor::ExecutionCtx;
+use crate::extension::tests::extension_dtype;
 use crate::kernel::ExecuteParentKernel;
 use crate::match_each_decimal_value_type;
 use crate::validity::Validity;
@@ -382,6 +389,125 @@ fn test_take_execute_kernel_handles_nullable_primitive_filter_child() -> VortexR
         PrimitiveArray::from_option_iter([Some(40i32), Some(10), None]).into_array(),
         &mut ctx
     );
+    Ok(())
+}
+
+/// Nullable codes without nulls over a filtered non-nullable union (and an extension wrapping one)
+/// widen nullability via `Union`'s cast support on the slice and filter fast paths.
+#[rstest]
+#[case::union_contiguous(
+    false,
+    Mask::from_slices(4, vec![(1, 3)]),
+    [9u8, 5],
+    [0i32, 30],
+    [true, false],
+)]
+#[case::union_sequential(
+    false,
+    Mask::from_iter([true, false, true, true]),
+    [5u8, 5],
+    [10i32, 30],
+    [false, false],
+)]
+#[case::extension_union_contiguous(
+    true,
+    Mask::from_slices(4, vec![(1, 3)]),
+    [9u8, 5],
+    [0i32, 30],
+    [true, false],
+)]
+#[case::extension_union_sequential(
+    true,
+    Mask::from_iter([true, false, true, true]),
+    [5u8, 5],
+    [10i32, 30],
+    [false, false],
+)]
+fn test_take_execute_kernel_widens_nullability_of_union_child(
+    #[case] wrap_in_extension: bool,
+    #[case] filter_mask: Mask,
+    #[case] expected_type_ids: [u8; 2],
+    #[case] expected_numbers: [i32; 2],
+    #[case] expected_flags: [bool; 2],
+) -> VortexResult<()> {
+    let variants = UnionVariants::try_new(
+        ["number", "flag"].into(),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Bool(Nullability::NonNullable),
+        ],
+        vec![5, 9],
+    )?;
+    let union = UnionArray::try_new(
+        buffer![5u8, 9, 5, 9].into_array(),
+        variants.clone(),
+        vec![
+            buffer![10i32, 0, 30, 0].into_array(),
+            BoolArray::from_iter([false, true, false, false]).into_array(),
+        ],
+    )?
+    .into_array();
+    let expected_union = UnionArray::try_new(
+        PrimitiveArray::new(Buffer::from_iter(expected_type_ids), Validity::AllValid).into_array(),
+        variants.clone(),
+        vec![
+            Buffer::from_iter(expected_numbers).into_array(),
+            BoolArray::from_iter(expected_flags).into_array(),
+        ],
+    )?
+    .into_array();
+
+    let (child, expected) = if wrap_in_extension {
+        let non_null_ext = extension_dtype(
+            vec![],
+            DType::Union(variants.clone(), Nullability::NonNullable),
+        )?;
+        let nullable_ext = extension_dtype(vec![], DType::Union(variants, Nullability::Nullable))?;
+        (
+            ExtensionArray::new(non_null_ext, union).into_array(),
+            ExtensionArray::new(nullable_ext, expected_union).into_array(),
+        )
+    } else {
+        (union, expected_union)
+    };
+
+    let filter = FilterArray::new(child, filter_mask).into_array();
+    let codes = PrimitiveArray::new(buffer![0u64, 1], Validity::AllValid).into_array();
+    let taken = DictArray::try_new(codes, filter.clone())?.into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let via_kernel = execute_parent(&filter, &taken, 1, &mut ctx)?
+        .expect("filter child should execute its take parent");
+    assert_arrays_eq!(via_kernel, expected, &mut ctx);
+    assert_arrays_eq!(taken, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_take_execute_kernel_empty_filtered_union_oob_returns_error() -> VortexResult<()> {
+    let variants = UnionVariants::try_new(
+        ["number", "flag"].into(),
+        vec![
+            DType::Primitive(PType::I32, Nullability::NonNullable),
+            DType::Bool(Nullability::NonNullable),
+        ],
+        vec![5, 9],
+    )?;
+    let union = UnionArray::try_new(
+        buffer![5u8, 9, 5, 9].into_array(),
+        variants,
+        vec![
+            buffer![10i32, 0, 30, 0].into_array(),
+            BoolArray::from_iter([false, true, false, false]).into_array(),
+        ],
+    )?
+    .into_array();
+    let filter = FilterArray::new(union, Mask::AllFalse(4)).into_array();
+    let codes = PrimitiveArray::new(buffer![0u64, 1], Validity::AllValid).into_array();
+    let taken = DictArray::try_new(codes, filter.clone())?.into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert!(execute_parent(&filter, &taken, 1, &mut ctx).is_err());
     Ok(())
 }
 

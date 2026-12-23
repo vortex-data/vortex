@@ -264,8 +264,7 @@ impl VariantBuilder {
         if let Some(scalar) = core_storage.as_constant() {
             return self.append_n_scalars(scalar, core_storage.len());
         }
-        // Variant arrays do not implement Cast; wrapping in an all-valid MaskedArray promotes
-        // NonNullable core storage to Nullable in O(1) while keeping `self.dtype()` stable.
+        // Widen core storage in O(1) while keeping the builder's dtype stable.
         let promoted =
             MaskedArray::try_new(core_storage.clone(), Validity::AllValid, ctx)?.into_array();
         promoted.append_to_builder(self, ctx)

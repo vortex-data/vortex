@@ -630,13 +630,12 @@ fn cast_can_drop_but_not_create_sortedness_assertion() -> VortexResult<()> {
         true,
         Nullability::Nullable,
     )?;
-    // The cast is rejected when it is optimized.
-    assert!(
-        unsorted_source
-            .cast(sorted_target)?
-            .optimize_ctx(&SESSION)
-            .is_err()
-    );
+    // Optimization leaves the failing cast in place so dead branches do not error; execution
+    // rejects it.
+    let optimized = unsorted_source
+        .cast(sorted_target)?
+        .optimize_ctx(&SESSION)?;
+    assert!(optimized.execute::<Canonical>(&mut ctx).is_err());
 
     Ok(())
 }
@@ -666,7 +665,8 @@ fn null_map_cast_cannot_create_sortedness_assertion() -> VortexResult<()> {
 
     let all_null =
         map_array_from_rows(unsorted_map_dtype, Nullability::Nullable, [None, None])?.into_array();
-    assert!(all_null.cast(sorted_dtype)?.optimize_ctx(&SESSION).is_err());
+    let optimized = all_null.cast(sorted_dtype)?.optimize_ctx(&SESSION)?;
+    assert!(optimized.execute::<Canonical>(&mut ctx).is_err());
 
     Ok(())
 }
