@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Detect columns whose values are all the same and write them as one constant chunk.
+//! Detects whole-column constants before repartitioning can split them across blocks.
 
 use std::sync::Arc;
 
@@ -9,12 +9,21 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::stream;
 use smallvec::SmallVec;
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::is_constant::is_constant;
 use vortex_aggregates::is_constant::supports_is_constant;
+use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
+use vortex_array::arrays::RepeatedArray;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -22,6 +31,7 @@ use vortex_session::VortexSession;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
 use crate::LayoutWriterContext;
+use crate::layouts::compressed::CompressorPlugin;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -30,16 +40,16 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A strategy that writes a column with one value in all rows as a single constant chunk.
+/// Writes a constant column as a single chunk.
 ///
-/// Downstream strategies split a stream into blocks by row count and by uncompressed size. For a
-/// constant column, each block compresses to the same constant, so these splits only add chunks,
-/// segments and zone maps that have no use.
+/// Splitting a constant column into blocks would store the same value and zone map in each block.
+/// For a wide list, even reading that value as a scalar can allocate thousands of child scalars.
 ///
-/// This strategy reads chunks while they all hold the same value. If the stream ends in this
-/// state, it writes one [`ConstantArray`] with the `constant` strategy. If a chunk holds a
-/// different value, it gives the stream to the `child` strategy. The rows read until then go first,
-/// as one [`ConstantArray`].
+/// The strategy keeps one non-null nested row in array form. If every chunk matches, it writes
+/// the row as the only value of a [`DictArray`]. On a mismatch, the child strategy gets the
+/// matching prefix as a [`RepeatedArray`], then the mismatched chunk and the rest of the stream.
+/// Flat values and nulls use a [`ConstantArray`] in both cases. If the required encoding is
+/// disallowed, the child strategy writes the column instead.
 ///
 /// While it reads, the strategy keeps only the sequence ID of the most recent chunk. It drops the
 /// earlier IDs, so that other columns can continue to write their segments.
@@ -47,6 +57,7 @@ use crate::sequence::SequentialStreamExt;
 pub struct ConstantStrategy {
     child: Arc<dyn LayoutStrategy>,
     constant: Arc<dyn LayoutStrategy>,
+    compressor: Option<Arc<dyn CompressorPlugin>>,
 }
 
 impl ConstantStrategy {
@@ -56,22 +67,90 @@ impl ConstantStrategy {
         Self {
             child: Arc::new(child),
             constant: Arc::new(constant),
+            compressor: None,
         }
+    }
+
+    /// Compresses the one non-null nested row before writing a constant column. By default the
+    /// strategy stores that row as is. The child strategy handles compression on a mismatch.
+    pub fn with_compressor(mut self, compressor: Arc<dyn CompressorPlugin>) -> Self {
+        self.compressor = Some(compressor);
+        self
+    }
+
+    fn allows_nested_dict(&self, ctx: &LayoutWriterContext) -> bool {
+        ctx.array_ctx().permits(&Dict.id())
+            && self
+                .compressor
+                .as_deref()
+                .is_none_or(CompressorPlugin::allows_nested_dict)
     }
 }
 
-/// The rows read so far, which all hold the same value.
+/// The constant prefix of the stream. Each chunk can have a different definedness mask even
+/// when the stored values match.
 struct ConstantRun {
     /// The sequence ID of the most recent chunk in the run.
     sequence_id: SequenceId,
-    scalar: Scalar,
+    value: RunValue,
     defined: SmallVec<[Definedness; 1]>,
+}
+
+enum RunValue {
+    Scalar(Scalar),
+    /// One non-null nested row, which may share buffers with its source chunk.
+    Row(ArrayRef),
+}
+
+impl RunValue {
+    fn from_chunk(
+        chunk: &ArrayRef,
+        allow_nested_dict: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Self>> {
+        if chunk.dtype().is_nested() {
+            if !allow_nested_dict {
+                return Ok(chunk
+                    .all_invalid(ctx)?
+                    .then(|| Self::Scalar(Scalar::null(chunk.dtype().clone()))));
+            }
+
+            let Some(row) = constant_row(chunk, ctx)? else {
+                return Ok(None);
+            };
+
+            if row.is_invalid(0, ctx)? {
+                return Ok(Some(Self::Scalar(Scalar::null(chunk.dtype().clone()))));
+            }
+
+            return Ok(Some(Self::Row(row)));
+        }
+
+        if !is_constant(chunk, ctx)? {
+            return Ok(None);
+        }
+
+        let value = match chunk.as_constant() {
+            Some(scalar) => scalar.clone(),
+            None => chunk.execute_scalar(0, ctx)?,
+        };
+        Ok(Some(Self::Scalar(value)))
+    }
+
+    fn matches(&self, other: &Self, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => Ok(a == b),
+            (Self::Row(a), Self::Row(b)) => all_non_distinct(a, b, ctx),
+            _ => Ok(false),
+        }
+    }
 }
 
 impl ConstantRun {
     fn extend(&mut self, sequence_id: SequenceId, defined: Definedness) {
         self.sequence_id = sequence_id;
-        // Adjacent fully defined chunks need only a row count.
+
+        // Coalesce fully defined chunks so a long run needs only one row count.
         match self.defined.last_mut() {
             Some(last) if last.all_true() && defined.all_true() => {
                 *last = Definedness::new_true(last.len() + defined.len());
@@ -80,12 +159,23 @@ impl ConstantRun {
         }
     }
 
-    fn into_item(self) -> VortexResult<SequentialChunk> {
+    fn replay(self) -> VortexResult<SequentialChunk> {
+        self.into_item(|row, len| Ok(RepeatedArray::try_new(row, len)?.into_array()))
+    }
+
+    fn into_item(
+        self,
+        repeat_row: impl FnOnce(ArrayRef, usize) -> VortexResult<ArrayRef>,
+    ) -> VortexResult<SequentialChunk> {
         let defined = match self.defined.as_slice() {
             [defined] => defined.clone(),
             _ => Definedness::concat(self.defined.iter())?,
         };
-        let array = ConstantArray::new(self.scalar, defined.len()).into_array();
+        let array = match self.value {
+            RunValue::Scalar(value) => ConstantArray::new(value, defined.len()).into_array(),
+            RunValue::Row(row) => repeat_row(row, defined.len())?,
+        };
+
         SequentialChunk::try_new(self.sequence_id, array, defined)
     }
 }
@@ -102,13 +192,14 @@ impl LayoutStrategy for ConstantStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
 
-        if !supports_is_constant(&dtype) {
+        if !supports_is_constant(&dtype) || !ctx.array_ctx().permits(&Constant.id()) {
             return self
                 .child
                 .write_stream(ctx, segment_sink, stream, eof, session)
                 .await;
         }
 
+        let allow_nested_dict = dtype.is_nested() && self.allows_nested_dict(&ctx);
         let mut exec_ctx = session.create_execution_ctx();
         let mut run: Option<ConstantRun> = None;
         let mut mismatch = None;
@@ -116,33 +207,25 @@ impl LayoutStrategy for ConstantStrategy {
         while let Some(item) = stream.next().await {
             let (sequence_id, chunk, defined) = item?.into_parts();
 
-            // An empty chunk adds no rows. Drop its sequence ID now.
             if chunk.is_empty() {
                 continue;
             }
 
-            if !is_constant(&chunk, &mut exec_ctx)? {
+            let Some(value) = RunValue::from_chunk(&chunk, allow_nested_dict, &mut exec_ctx)?
+            else {
                 mismatch = Some((sequence_id, chunk, defined));
                 break;
-            }
-
-            let scalar = match chunk.as_constant() {
-                Some(scalar) => scalar.clone(),
-                None => chunk.execute_scalar(0, &mut exec_ctx)?,
             };
 
             match run.as_mut() {
                 None => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
                     run = Some(ConstantRun {
                         sequence_id,
-                        scalar,
+                        value,
                         defined: SmallVec::from_buf([defined]),
                     });
                 }
-                Some(current) if current.scalar == scalar => {
-                    ctx.backpressure().record_constant(chunk.nbytes());
-                    // Replacing the sequence ID drops the earlier one.
+                Some(current) if current.value.matches(&value, &mut exec_ctx)? => {
                     current.extend(sequence_id, defined);
                 }
                 Some(_) => {
@@ -150,10 +233,11 @@ impl LayoutStrategy for ConstantStrategy {
                     break;
                 }
             }
+
+            ctx.backpressure().record_constant(chunk.nbytes());
         }
 
         let Some((sequence_id, chunk, defined)) = mismatch else {
-            // The stream ended, and all of its rows hold the same value.
             let Some(run) = run else {
                 return self
                     .child
@@ -161,8 +245,15 @@ impl LayoutStrategy for ConstantStrategy {
                     .await;
             };
 
+            let item = run.into_item(|row, len| {
+                let row = match &self.compressor {
+                    Some(compressor) => compressor.compress_chunk(&row, &mut exec_ctx)?,
+                    None => row,
+                };
+                Ok(DictArray::repeat(row, len)?.into_array())
+            })?;
             let constant_stream =
-                SequentialStreamAdapter::new(dtype, stream::iter([run.into_item()])).sendable();
+                SequentialStreamAdapter::new(dtype, stream::iter([Ok(item)])).sendable();
 
             return self
                 .constant
@@ -170,10 +261,9 @@ impl LayoutStrategy for ConstantStrategy {
                 .await;
         };
 
-        // The column is not constant. The child gets the rows read so far, then the rest of the
-        // stream.
+        // The loop consumed the mismatched chunk too. Put it back after the constant prefix.
         let prefix = run
-            .map(ConstantRun::into_item)
+            .map(ConstantRun::replay)
             .into_iter()
             .chain([SequentialChunk::try_new(sequence_id, chunk, defined)]);
         let replayed =
@@ -201,8 +291,12 @@ mod tests {
     use vortex_array::arrays::FixedSizeBinaryArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
+    use vortex_array::arrays::Primitive;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Repeated;
+    use vortex_array::arrays::Struct;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::repeated::RepeatedArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability::NonNullable;
@@ -211,6 +305,7 @@ mod tests {
     use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::root;
@@ -234,11 +329,32 @@ mod tests {
     const BLOCK_LEN: usize = 8192;
 
     #[test]
+    fn nested_prefix_replays_one_repeated_row() -> VortexResult<()> {
+        let mut sequence = SequenceId::root();
+        let row = FixedSizeListArray::try_new(repeated(42, 2), 2, Validity::NonNullable, 1)?;
+        let mut run = ConstantRun {
+            sequence_id: sequence.advance(),
+            value: RunValue::Row(row.into_array()),
+            defined: SmallVec::from_buf([Definedness::new_true(BLOCK_LEN)]),
+        };
+        run.extend(sequence.advance(), Definedness::new_true(2));
+
+        let (id, array, defined) = run.replay()?.into_parts();
+        let mut expected = SequenceId::root();
+        drop(expected.advance());
+        assert_eq!(id, expected.advance());
+        assert_eq!(defined, Definedness::new_true(BLOCK_LEN + 2));
+        assert_eq!(array.len(), BLOCK_LEN + 2);
+        assert_eq!(array.as_::<Repeated>().child().len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn constant_run_preserves_definedness_across_chunks() -> VortexResult<()> {
         let mut sequence = SequenceId::root();
         let mut run = ConstantRun {
             sequence_id: sequence.advance(),
-            scalar: Scalar::from(42i64),
+            value: RunValue::Scalar(Scalar::from(42i64)),
             defined: SmallVec::from_buf([Definedness::new_true(2)]),
         };
         run.extend(sequence.advance(), Definedness::new_true(1));
@@ -255,7 +371,7 @@ mod tests {
             Definedness::try_new(Mask::new_true(2), Mask::from_iter([true, false]))?,
         );
 
-        let (_, array, defined) = run.into_item()?.into_parts();
+        let (_, array, defined) = run.replay()?.into_parts();
         assert_eq!(array.len(), 8);
         assert_eq!(
             defined,
@@ -270,6 +386,15 @@ mod tests {
     /// Writes `chunks` with a [`ConstantStrategy`] in front of an 8K row repartition, reads the
     /// layout back, and checks that it holds the same rows.
     fn round_trip(chunks: Vec<ArrayRef>, dtype: DType) -> VortexResult<LayoutRef> {
+        round_trip_with(chunks, dtype, ArrayContext::empty(), None)
+    }
+
+    fn round_trip_with(
+        chunks: Vec<ArrayRef>,
+        dtype: DType,
+        array_ctx: ArrayContext,
+        compressor: Option<Arc<dyn CompressorPlugin>>,
+    ) -> VortexResult<LayoutRef> {
         let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
 
         let child = RepartitionStrategy::new(
@@ -281,7 +406,10 @@ mod tests {
                 canonicalize: false,
             },
         );
-        let strategy = ConstantStrategy::new(child, FlatLayoutStrategy::default());
+        let mut strategy = ConstantStrategy::new(child, FlatLayoutStrategy::default());
+        if let Some(compressor) = compressor {
+            strategy = strategy.with_compressor(compressor);
+        }
 
         block_on(|handle| async move {
             let session = new_session().with_handle(handle);
@@ -290,7 +418,7 @@ mod tests {
 
             let layout = strategy
                 .write_stream(
-                    ArrayContext::empty().into(),
+                    array_ctx.into(),
                     Arc::<TestSegments>::clone(&segments),
                     array.clone().to_array_stream().sequenced(ptr),
                     eof,
@@ -409,8 +537,26 @@ mod tests {
         Ok(())
     }
 
-    /// Struct fields are checked with [`is_constant`] on each field, which supports fixed-size
-    /// binary even though list elements of that type cannot be compared yet.
+    #[test]
+    fn nested_constants_respect_writer_and_compressor_restrictions() -> VortexResult<()> {
+        let chunk = StructArray::from_fields(&[("x", repeated(7, BLOCK_LEN))])?.into_array();
+        let chunks = vec![chunk.clone(), chunk.clone()];
+        let dtype = chunk.dtype().clone();
+        let allowed = [Constant.id(), Struct.id(), Primitive.id()];
+        let ctx = ArrayContext::empty().with_allowed_ids(allowed.into_iter().collect());
+
+        let layout = round_trip_with(chunks.clone(), dtype.clone(), ctx, None)?;
+        assert!(layout.is::<Chunked>());
+
+        let cuda = BtrBlocksCompressorBuilder::empty()
+            .only_cuda_compatible()
+            .build();
+        let layout = round_trip_with(chunks, dtype, ArrayContext::empty(), Some(Arc::new(cuda)))?;
+        assert!(layout.is::<Chunked>());
+
+        Ok(())
+    }
+
     #[test]
     fn constant_struct_of_fixed_size_binary_becomes_one_flat_layout() -> VortexResult<()> {
         let chunk = || -> VortexResult<ArrayRef> {
