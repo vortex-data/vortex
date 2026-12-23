@@ -495,7 +495,15 @@ mod tests {
         let start = Instant::now();
         store.get_range(&key, 0..128).await?;
         elapsed(start, 10);
-        assert_eq!(store.metrics().get_bands, [1, 2, 0, 0, 0, 0]);
+        assert_eq!(store.metrics().get_bands, [(1, 1), (4, 2)].into());
+        // The draw happens after the 1 ms load window and before the 10 ms header.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), store.get_range(&key, 0..128))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.metrics().get_bands, [(1, 2), (4, 2)].into());
+        assert_eq!(store.metrics().active, 0);
         Ok(())
     }
 
@@ -556,6 +564,15 @@ mod tests {
             );
             elapsed(start, ms);
         }
+        let mut delayed = store.get(&Path::from("a/one")).await?.into_stream();
+        assert!(delayed.try_next().await?.is_some());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let resumed = Instant::now();
+        for _ in 0..3 {
+            assert!(delayed.try_next().await?.is_some());
+        }
+        assert_eq!(resumed.elapsed(), Duration::ZERO);
+        assert_eq!(store.metrics().late_frames, 0);
         Ok(())
     }
 

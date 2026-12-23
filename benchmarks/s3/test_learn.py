@@ -19,6 +19,7 @@ class LearningTests(unittest.TestCase):
             "ci_run_attempt": "1",
             "sha": "abc",
             "region": "us-east-1",
+            "availability_zone": "us-east-1a",
             "cpus": 64,
             "total_memory": 128000000000,
             "instance_id": f"i-{run}",
@@ -77,6 +78,7 @@ class LearningTests(unittest.TestCase):
             root = Path(directory)
             model = learn.learn([self.write(root, "123"), self.write(root, "456")])
             self.assertEqual(model["training"]["real_gets"], 4)
+            self.assertEqual(model["training"]["availability_zone"], "us-east-1a")
             self.assertEqual(model["bands"][0]["concurrency"], [])
             self.assertEqual(model["profile_version"], 2)
             samples = model["bands"][0]["samples"]
@@ -141,6 +143,8 @@ class LearningTests(unittest.TestCase):
             for changes in (
                 {"cpus": 32},
                 {"region": "eu-west-1"},
+                {"availability_zone": "us-east-1b"},
+                {"availability_zone": None},
                 {"total_memory": 64000000000},
                 {"instance_type": "other"},
                 {"sha": "xyz"},

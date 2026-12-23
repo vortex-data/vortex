@@ -71,4 +71,11 @@ Keep `profiles/` with the Rust source when copying the crate. Cargo embeds
 both JSON files at compile time. The default model needs no runtime data
 files, Python scripts or credentials.
 
+## Observing a run
+
+Call `store.metrics()` for a snapshot of requests, bytes and queue time.
+To report a run once all store handles and responses have been dropped,
+set `Config::on_finish` to a function taking `&s3_sim::Metrics` before
+constructing the store. The caller chooses how to record the counters.
+
 Run `cargo test` inside `s3-sim/` to check the crate and this example.

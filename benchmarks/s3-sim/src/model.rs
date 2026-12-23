@@ -10,7 +10,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use serde::Serialize;
 
-const INFLIGHT: [u64; 5] = [1, 4, 16, 64, u64::MAX];
+const LEGACY_INFLIGHT: [u64; 5] = [1, 4, 16, 64, u64::MAX];
 
 /// A frozen empirical model of response headers, first bytes and remaining transfer cost.
 ///
@@ -60,7 +60,7 @@ struct Load {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Timing {
     pub header_us: u64,
-    pub load_band: usize,
+    pub load_band: u64,
     pub gap_us: u64,
     pub first_chunk_bytes: u64,
     pub transfer_us: u64,
@@ -115,10 +115,7 @@ impl Profile {
                 "Concurrency bands must increase"
             );
             for load in &band.concurrency {
-                anyhow::ensure!(
-                    INFLIGHT.contains(&load.max_inflight),
-                    "Unknown concurrency band"
-                );
+                anyhow::ensure!(load.max_inflight > 0, "Invalid concurrency band");
                 validate_samples(&load.samples, load.observations)?;
             }
         }
@@ -139,16 +136,29 @@ impl Profile {
             .find(|b| bytes <= b.max_bytes)
             .or_else(|| self.bands.last())
             .context("No size band")?;
-        let index = INFLIGHT
-            .iter()
-            .position(|upper| inflight <= *upper)
-            .context("Invalid in-flight count")?;
-        let load = band
-            .concurrency
-            .iter()
-            .rev()
-            .find(|load| load.max_inflight <= INFLIGHT[index])
-            .or_else(|| band.concurrency.first());
+        let loads = &band.concurrency;
+        let load = if self.profile_version == 1
+            && loads
+                .iter()
+                .all(|l| LEGACY_INFLIGHT.contains(&l.max_inflight))
+        {
+            // Sparse v1 profiles fell back to the last populated lower bucket.
+            let upper = LEGACY_INFLIGHT
+                .iter()
+                .find(|&&n| inflight <= n)
+                .context("Invalid in-flight count")?;
+            loads
+                .iter()
+                .rev()
+                .find(|l| l.max_inflight <= *upper)
+                .or_else(|| loads.first())
+        } else {
+            // The learner records inclusive upper bounds for each size band.
+            loads
+                .iter()
+                .find(|l| inflight <= l.max_inflight)
+                .or_else(|| loads.last())
+        };
         let samples = load.map_or(&band.samples, |load| &load.samples);
         let total = load.map_or(band.observations, |load| load.observations);
         let hash = draw(self.seed, path, range, ordinal);
@@ -176,9 +186,7 @@ impl Profile {
         };
         Ok(Timing {
             header_us: sample.0,
-            load_band: load
-                .and_then(|l| INFLIGHT.iter().position(|upper| *upper == l.max_inflight))
-                .unwrap_or(INFLIGHT.len()),
+            load_band: load.map_or(0, |l| l.max_inflight),
             gap_us: sample.1,
             first_chunk_bytes: sample.5.min(bytes),
             transfer_us: u64::try_from(transfer)
@@ -257,19 +265,57 @@ mod tests {
     #[test]
     fn sparse_profiles_reuse_the_highest_available_lower_band() -> anyhow::Result<()> {
         let mut profile = profile()?;
-        assert_eq!(
-            profile.timing("k", "r", 100, 1, 0)?.load_band,
-            INFLIGHT.len()
-        );
+        assert_eq!(profile.timing("k", "r", 100, 1, 0)?.load_band, 0);
         profile.bands[0].concurrency.push(Load {
             max_inflight: 64,
             observations: 1,
             samples: vec![Sample(500, 0, 0, 100, 1, 0)],
         });
-        for inflight in [1, 64, 65, 128] {
+        assert_eq!(profile.timing("k", "r", 100, 1, 0)?.load_band, 64);
+        profile.bands[0].concurrency.insert(
+            0,
+            Load {
+                max_inflight: 1,
+                observations: 1,
+                samples: vec![Sample(10, 0, 0, 100, 1, 0)],
+            },
+        );
+        assert_eq!(profile.timing("k", "r", 100, 4, 0)?.load_band, 1);
+        for inflight in [64, 65, 128] {
             let timing = profile.timing("k", "r", 100, inflight, 0)?;
             assert_eq!(timing.header_us, 500);
-            assert_eq!(timing.load_band, 3);
+            assert_eq!(timing.load_band, 64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moderate_load_does_not_draw_from_saturated_requests() -> anyhow::Result<()> {
+        let mut profile = profile()?;
+        profile.profile_version = 2;
+        profile.bands[0].concurrency = [1, 8, 16, 24, 32, 64]
+            .map(|upper| Load {
+                max_inflight: upper,
+                observations: 1,
+                samples: vec![Sample(upper, 0, 0, 100, 1, 0)],
+            })
+            .to_vec();
+        profile.validate()?;
+        for (load, expected) in [
+            (1, 1),
+            (4, 8),
+            (8, 8),
+            (9, 16),
+            (16, 16),
+            (17, 24),
+            (24, 24),
+            (25, 32),
+            (33, 64),
+            (128, 64),
+        ] {
+            let timing = profile.timing("k", "r", 100, load, 0)?;
+            assert_eq!(timing.header_us, expected);
+            assert_eq!(timing.load_band, expected);
         }
         Ok(())
     }
