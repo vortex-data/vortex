@@ -10,6 +10,9 @@ We ask that you read the guidelines below in order to make the process as stream
 > The Vortex project permits and embraces AI-assisted contributions. Contributors
 > should disclose usage of conversational or agentic AI tools in the PR description.
 >
+> **Fully AI-generated tracking issues and epics will be closed.**
+> Write the goal and proposed changes in your own words.
+>
 > For the full AI policy — including disclosure requirements, review standards for
 > AI-generated PRs, and rules for autonomous agents — see the
 > [contributing guide](https://docs.vortex.dev/project/contributing#ai-assistance).
@@ -27,9 +30,10 @@ The contribution process is outlined below:
      Reviewers can read the diff to see what changed. Summarize what changed only when the diff
      is large enough that reviewers need guidance on where to focus. With the title, the
      description becomes the commit message when the PR is squash-merged.
-   - Link relevant design documents and tracking issues. If the change is complex or only makes
-     sense in the context of other changes, create a tracking issue if none exists. Create any
-     supporting documentation the change needs, and link it from the PR.
+   - Link relevant design documents and tracking issues.
+     Complex changes and changes that need context from other work require a tracking issue.
+     If one is missing, write it in your own words.
+   - Create any supporting documentation the change needs, and link it from the PR.
    - Write the title in the imperative mood, in 72 characters or fewer, without a `feat:`-style
      prefix; the required `changelog/*` label categorizes the PR.
    - For significant new functionality, ensure that you write tests to cover that new functionality. Similarly,
