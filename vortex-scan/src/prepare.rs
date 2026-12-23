@@ -21,6 +21,7 @@ pub use crate::execution::PreparedScan;
 pub use crate::execution::PruneNext;
 pub use crate::execution::PrunePlanner;
 use crate::execution::ROW_BLOCK_SIZE;
+use crate::execution::RowLimit;
 pub use crate::execution::SegmentLocation;
 pub use crate::execution::cache::ScanCache;
 pub use crate::execution::cache::WeakScanCache;
@@ -34,7 +35,7 @@ use crate::strict_sorted_buffer::StrictSortedBuffer;
 /// Prepares a scan on the planner-driven executor.
 ///
 /// This builder plans a source without reading its payloads.
-/// Driving the plan is the engine's: see [`PreparedScan`]. Row limits are not supported.
+/// Driving the plan is the engine's: see [`PreparedScan`].
 pub struct ScanBuilder {
     session: VortexSession,
     file: ScanInput,
@@ -45,6 +46,7 @@ pub struct ScanBuilder {
     row_offset: u64,
     skip_unselective_dynamic: bool,
     prepare_io: Option<BoxFuture<'static, VortexResult<()>>>,
+    limit: Option<u64>,
 }
 
 impl ScanBuilder {
@@ -61,7 +63,19 @@ impl ScanBuilder {
             row_offset: 0,
             skip_unselective_dynamic: false,
             prepare_io: None,
+            limit: None,
         }
+    }
+
+    /// Returns at most `limit` of the rows the selection and the filter keep.
+    ///
+    /// Without a filter these are the first such rows of the scan. With a filter they are the
+    /// rows of whichever chunks finish filtering first, so the scan returns no particular
+    /// `limit` rows, even when the driver yields batches in row order: an engine that needs the
+    /// first rows of a filtered scan applies the limit itself.
+    pub fn with_limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
     }
 
     /// The output dtype after projection.
@@ -198,6 +212,7 @@ impl ScanBuilder {
             values,
             chunk_rows,
             skip_unselective_dynamic: self.skip_unselective_dynamic,
+            limit: self.limit.map(RowLimit::new),
         })
     }
 }

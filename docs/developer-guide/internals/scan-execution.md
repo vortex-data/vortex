@@ -408,23 +408,29 @@ From here, the built-in scan adds pruning ahead of the filter (`PrunePlanner`), 
 chunks so they can run in parallel (`ChunkPlanner` with `Spawn`), and shares plans and segments
 across scans (`PreparedScan`, `ScanCache`).
 
-## Adding a planner: a limit
+## How a limit fits
 
-The V2 `ScanBuilder` has no row limit yet. A limit fits naturally as a planner, because it decides
-which work to run and does not change how values are computed. A sketch:
+A limit decides which work to run and does not change how values are computed, so it lives in the
+planners. A parent planner never sees its children's output, because batches go to the driver, so
+`ScanBuilder::with_limit` gives the scan shared state: a budget of `n` rows.
 
-- **Without a filter**, the limit is a row range. Before planning, shrink the scan's rows to the
-  first `n` selected rows. No new planner is needed.
-- **With a filter**, wrap the chunk stage. A parent planner never sees its children's output,
-  because batches go to the driver, so the limit needs shared state: a budget of `n` rows held in
-  an `Arc<AtomicU64>`.
-  - A `LimitPlanner` emits chunk planners in row order, as children (`PlannerOutput::Planner`).
-    Before emitting each one it checks the budget, and returns `Done` once it is spent.
-  - Each chunk's projection planner takes rows from the budget for the rows its filter kept, and
-    slices its morsel's selection to what it took, so rows past the limit are never decoded.
-  - Chunks already in flight when the budget runs out produce nothing, so overshoot only costs
-    filter work.
-- To keep parallelism, the limit planner can `Spawn` a bounded number of chunks ahead instead.
-  Because spawned chunks can finish out of order, they must reserve budget in row order (for
-  example, chunk `i` waits until chunks before it have taken theirs) to keep the first `n` rows.
-  That is policy inside the planner; the plans and pipelines underneath stay the same.
+- **One reservation point.** A chunk takes rows from the budget where its surviving rows are
+  known, just before its projection planner is built, and narrows its selection to what it took.
+  Rows past the limit are never read or decoded.
+  - Without a filter, the `ChunkPlanner` reserves as it emits each chunk. It emits in row order,
+    so the scan returns its first `n` selected rows.
+  - With a filter, the chunk's `FilterPlanner` reserves once its last conjunct has run. Chunks
+    finish in any order, so the scan returns whichever `n` matching rows reserve first. An engine
+    that needs the first `n` rows of a filtered scan applies the limit itself.
+- **Stopping early.** The `ChunkPlanner` emits no chunk once the budget is spent. A
+  `FilterPlanner` checks the budget at every step and retires, which releases its reads. The
+  driver ends the stream when the `n`-th row is delivered, without waiting for the chunks still
+  running.
+- **Dynamic conjuncts.** A limited scan never skips an unselective dynamic conjunct: a row the
+  conjunct would reject must not take a row of the budget.
+- **No announced projection.** A `FilterPlanner` of a limited scan does not announce its
+  projection's segments, because few chunks are granted rows to project. A granted chunk reads
+  its projection after its filter, which costs a round trip where the two would have coalesced.
+
+Chunks already in flight when the budget runs out have run their filter for nothing. That
+overshoot only costs filter work: it is bounded by the chunks in flight.

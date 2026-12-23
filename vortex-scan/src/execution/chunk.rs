@@ -191,16 +191,31 @@ impl Planner for ChunkPlanner {
     }
 
     fn compute(&mut self) -> VortexResult<PlannerOutput> {
-        while let Some(chunk) = self.chunks.next() {
+        // The driver asks for a chunk when it has room to run one. Once the limit is spent, no
+        // later chunk can contribute a row.
+        while !self.scan.is_spent()
+            && let Some(chunk) = self.chunks.next()
+        {
             let scope = WorkScope {
                 file_ordinal: 0,
                 rows: chunk,
             };
             let kept = self.kept.as_ref().map(|kept| (kept, self.rows.start));
-            if let Some(selected) = select_chunk(scope, &self.selection, kept) {
-                let scope = selected.scope.clone();
-                return Ok(PlannerOutput::Spawn(scope, self.chunk_planner(selected)));
-            }
+            let Some(selected) = select_chunk(scope, &self.selection, kept) else {
+                continue;
+            };
+            // Without a filter every selected row is returned, so the chunk's surviving rows are
+            // known here: take them from the limit, in row order, before projecting them.
+            let selected = if self.scan.filter.is_none() {
+                match self.scan.grant(selected) {
+                    Some(selected) => selected,
+                    None => continue,
+                }
+            } else {
+                selected
+            };
+            let scope = selected.scope.clone();
+            return Ok(PlannerOutput::Spawn(scope, self.chunk_planner(selected)));
         }
         Ok(PlannerOutput::Done)
     }

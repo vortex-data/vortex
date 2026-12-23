@@ -143,6 +143,7 @@ impl ScanDriver {
         };
         let io = scan.io();
         let root = compose(&scan);
+        let limit = scan.limit.as_ref().map(|limit| limit.rows());
         let (chunk_handle, chunk_io, chunk_map) =
             (self.handle.clone(), Arc::clone(&io), Arc::clone(&map_fn));
         let slots = self
@@ -150,8 +151,8 @@ impl ScanDriver {
             .map(|budget| (Arc::new(Semaphore::new(1)), budget.slots));
         let batches = run_stream(self.handle, root, scope, io, map_fn, inline)
             .map_ok(move |yielded| match yielded {
-                Yielded::Batch(start, batch) => {
-                    stream::once(future::ready(Ok((start, batch)))).boxed()
+                Yielded::Batch(start, rows, batch) => {
+                    stream::once(future::ready(Ok((start, rows, batch)))).boxed()
                 }
                 Yielded::Spawn(scope, chunk) => {
                     let (handle, io, map_fn) = (
@@ -180,18 +181,45 @@ impl ScanDriver {
             let _ = &scan;
             Poll::Ready(None)
         }));
+        // The planners grant a limit's rows exactly, so the scan is over once they are delivered.
+        let batches = match limit {
+            Some(limit) => until_rows(batches.boxed(), limit),
+            None => batches.boxed(),
+        };
         if !self.ordered {
-            return batches.map_ok(|(_, batch)| batch).boxed();
+            return batches.map_ok(|(_, _, batch)| batch).boxed();
         }
         stream::once(async move {
-            let mut held: Vec<(u64, A)> = batches.try_collect().await?;
+            let mut held: Vec<(u64, usize, A)> = batches.try_collect().await?;
             // Morsels finish in whatever order their reads arrive.
-            held.sort_by_key(|(start, _)| *start);
-            VortexResult::Ok(stream::iter(held.into_iter().map(|(_, batch)| Ok(batch))))
+            held.sort_by_key(|(start, ..)| *start);
+            VortexResult::Ok(stream::iter(
+                held.into_iter().map(|(_, _, batch)| Ok(batch)),
+            ))
         })
         .try_flatten()
         .boxed()
     }
+}
+
+/// Ends `batches` once they have delivered `rows` rows, without waiting for the chunks still
+/// running: dropping the stream aborts them and drops the reads they have not started.
+fn until_rows<A: Send + 'static>(
+    batches: BoxStream<'static, VortexResult<(u64, usize, A)>>,
+    rows: u64,
+) -> BoxStream<'static, VortexResult<(u64, usize, A)>> {
+    stream::unfold((batches, rows), |(mut batches, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let batch = batches.next().await?;
+        let remaining = match &batch {
+            Ok((_, rows, _)) => remaining.saturating_sub(*rows as u64),
+            Err(_) => remaining,
+        };
+        Some((batch, (batches, remaining)))
+    })
+    .boxed()
 }
 
 /// Waits for a slot to run a chunk in: the driver's own slot or one from the shared budget,
@@ -231,13 +259,13 @@ type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
 /// What the root run's stream yields: a mapped batch with the row it starts at, or a chunk a
 /// planner of the run spawned.
 enum Yielded<A> {
-    Batch(u64, A),
+    Batch(u64, usize, A),
     Spawn(WorkScope, Box<dyn Planner>),
 }
 
 /// One CPU step of a run, taken on a `spawn_cpu` task with the run.
 enum Step<A> {
-    Batch(u64, A),
+    Batch(u64, usize, A),
     Spawn(WorkScope, Box<dyn Planner>),
     RootDone,
     Idle,
@@ -290,7 +318,8 @@ fn run_stream<A: Send + 'static>(
                     let step = run.advance().and_then(|progress| {
                         Ok(match progress {
                             Progress::Batch(batch) => {
-                                Step::Batch(batch.scope.rows.start, map_fn(batch.array)?)
+                                let rows = batch.array.len();
+                                Step::Batch(batch.scope.rows.start, rows, map_fn(batch.array)?)
                             }
                             Progress::Spawn(scope, child) => Step::Spawn(scope, child),
                             Progress::RootDone(_) => Step::RootDone,
@@ -303,8 +332,8 @@ fn run_stream<A: Send + 'static>(
                 .await;
             let run = state.run.insert(run);
             match step? {
-                Step::Batch(start, batch) => {
-                    return Ok(Some((Yielded::Batch(start, batch), state)));
+                Step::Batch(start, rows, batch) => {
+                    return Ok(Some((Yielded::Batch(start, rows, batch), state)));
                 }
                 Step::Spawn(scope, child) if state.inline => {
                     run.admit(child, scope, state.io.session());
@@ -330,7 +359,7 @@ fn chunk_stream<A: Send + 'static>(
     scope: WorkScope,
     io: Arc<dyn IoService>,
     map_fn: MapFn<A>,
-) -> BoxStream<'static, VortexResult<(u64, A)>> {
+) -> BoxStream<'static, VortexResult<(u64, usize, A)>> {
     let (mut send, recv) = mpsc::channel(1);
     let task = handle.spawn(async move {
         let mut run = Run::new();
@@ -339,9 +368,10 @@ fn chunk_stream<A: Send + 'static>(
             match run.advance()? {
                 Progress::Batch(batch) => {
                     let start = batch.scope.rows.start;
-                    let batch = map_fn(batch.array);
+                    let rows = batch.array.len();
+                    let batch = map_fn(batch.array).map(|batch| (start, rows, batch));
                     let failed = batch.is_err();
-                    if send.send(batch.map(|batch| (start, batch))).await.is_err() || failed {
+                    if send.send(batch).await.is_err() || failed {
                         return Ok(());
                     }
                 }

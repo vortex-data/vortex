@@ -308,7 +308,8 @@ fn reads_row_count(expression: &BoundExpression) -> bool {
 ///
 /// The first compute starts the reads of every conjunct's segments for the selected rows and
 /// announces the projection's, so the conjuncts run back to back and the projection's reads
-/// coalesce with them.
+/// coalesce with them. A scan with a limit does not announce: it reads a chunk's projection only
+/// once the chunk is granted rows.
 pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
@@ -365,7 +366,10 @@ impl FilterPlanner {
     /// Whether the scan skips the conjunct: a dynamic conjunct that is unselective at its
     /// current values, in a scan that may skip those.
     fn skips(&self, conjunct: usize) -> bool {
-        self.scan.skip_unselective_dynamic && self.filter.is_unselective(conjunct)
+        // A limit counts the rows that pass every conjunct, so a limited scan skips none.
+        self.scan.limit.is_none()
+            && self.scan.skip_unselective_dynamic
+            && self.filter.is_unselective(conjunct)
     }
 
     /// Starts evaluating the next conjunct in the shared order that the scan does not skip, or
@@ -483,6 +487,12 @@ impl Planner for FilterPlanner {
         let Some(selected) = &self.selected else {
             return Ok(PlannerOutput::Done);
         };
+        // Checked at every step: a chunk that can no longer contribute a row ends here, and
+        // retiring releases the reads it has outstanding.
+        if self.scan.is_spent() {
+            self.selected = None;
+            return Ok(PlannerOutput::Done);
+        }
         if !self.announced {
             self.announced = true;
             let session = &self.scan.session;
@@ -498,12 +508,6 @@ impl Planner for FilterPlanner {
                 rows.clone(),
                 &selected.mask,
             )?;
-            let projection = segments_read(
-                session,
-                std::iter::once(&self.scan.projection),
-                rows,
-                &selected.mask,
-            )?;
             let mut batch = Vec::new();
             let mut seen = FxHashSet::default();
             hint(
@@ -513,13 +517,23 @@ impl Planner for FilterPlanner {
                 &mut seen,
                 &mut batch,
             );
-            hint(
-                &mut self.next_hint,
-                IoIntent::Announce,
-                &projection,
-                &mut seen,
-                &mut batch,
-            );
+            // Few chunks of a limited scan are granted rows to project, and an announced read
+            // can ride along with any read near it, granted or not.
+            if self.scan.limit.is_none() {
+                let projection = segments_read(
+                    session,
+                    std::iter::once(&self.scan.projection),
+                    rows,
+                    &selected.mask,
+                )?;
+                hint(
+                    &mut self.next_hint,
+                    IoIntent::Announce,
+                    &projection,
+                    &mut seen,
+                    &mut batch,
+                );
+            }
             if !batch.is_empty() {
                 return Ok(PlannerOutput::NeedsIO(batch));
             }
@@ -561,6 +575,10 @@ impl Planner for FilterPlanner {
             return Ok(PlannerOutput::Continue);
         }
         let selected = self.selected.take().vortex_expect("selected rows exist");
+        // The chunk's surviving rows are known: take them from the limit before projecting them.
+        let Some(selected) = self.scan.grant(selected) else {
+            return Ok(PlannerOutput::Done);
+        };
         Ok(PlannerOutput::Planner(
             selected.scope.clone(),
             Box::new(ProjectionPlanner::new(Arc::clone(&self.scan), selected)),
