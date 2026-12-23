@@ -18,7 +18,7 @@ use crate::match_each_power_of_two_width;
 /// Filters the records of `width` bytes in `values` by `selection` and returns the selected
 /// records.
 ///
-/// Power-of-two widths up to 32 bytes use [`filter_buffer`]. Other widths copy each run of
+/// Power-of-two widths up to 128 bytes use [`filter_buffer`]. Other widths copy each run of
 /// selected records with one copy. A uniquely owned buffer with density of at least 0.50 is
 /// compacted in place, and other buffers are copied to a new allocation from `allocator`. The
 /// result keeps the alignment of `values`.
@@ -43,6 +43,7 @@ pub fn filter_records(
 
     match_each_power_of_two_width!(
         width,
+        widths = [1, 2, 4, 8, 16, 32, 64, 128],
         |W| {
             let records = Buffer::<[u8; W]>::from_byte_buffer(values);
             filter_buffer(records, selection, allocator)
@@ -160,17 +161,11 @@ mod tests {
             .collect()
     }
 
-    #[rstest]
-    fn filter_records_matches_expected(
-        #[values(3, 4, 12, 24, 48)] width: usize,
-        #[values(0, 5)] offset: usize,
-        #[values(
-            |i: usize| i.is_multiple_of(3),
-            |i: usize| !i.is_multiple_of(16),
-            |i: usize| (i / 70).is_multiple_of(2),
-        )]
+    fn assert_filter_records_matches_expected(
+        width: usize,
+        offset: usize,
         pattern: fn(usize) -> bool,
-        #[values(false, true)] shared: bool,
+        shared: bool,
     ) {
         const LEN: usize = 151;
 
@@ -198,17 +193,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn filter_records_in_place() {
-        let bits = make_bits(8, 0, |i| i % 4 != 0);
-        // SAFETY: the true count comes from `bits`.
-        let selection = unsafe { Selection::from_bitmap_unchecked(&bits, bits.true_count()) };
+    #[rstest]
+    fn filter_records_matches_expected(
+        #[values(3, 4, 12, 24, 48)] width: usize,
+        #[values(0, 5)] offset: usize,
+        #[values(
+            |i: usize| i.is_multiple_of(3),
+            |i: usize| !i.is_multiple_of(16),
+            |i: usize| (i / 70).is_multiple_of(2),
+        )]
+        pattern: fn(usize) -> bool,
+        #[values(false, true)] shared: bool,
+    ) {
+        assert_filter_records_matches_expected(width, offset, pattern, shared);
+    }
 
-        let values = ByteBuffer::copy_from(records(8, 3));
-        let original_ptr = values.as_ptr();
-        let filtered = filter_records(values, 3, selection, BufferAllocatorRef::static_ref());
-        assert_eq!(filtered.as_ptr(), original_ptr);
-        assert_eq!(filtered.as_slice(), expected(&records(8, 3), 3, &bits));
+    #[rstest]
+    #[case(64)]
+    #[case(128)]
+    fn filter_wide_power_of_two_records(#[case] width: usize) {
+        let patterns: [fn(usize) -> bool; 3] = [
+            |i| i.is_multiple_of(3),
+            |i| !i.is_multiple_of(16),
+            |i| (i / 70).is_multiple_of(2),
+        ];
+
+        for offset in [0, 5] {
+            for pattern in patterns {
+                for shared in [false, true] {
+                    assert_filter_records_matches_expected(width, offset, pattern, shared);
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case(3)]
+    #[case(64)]
+    #[case(128)]
+    fn filter_records_in_place(#[case] width: usize) {
+        let bits = make_bits(8, 0, |i| i % 4 != 0);
+        let slices = bits.set_slices().collect::<Vec<_>>();
+        let indices = bits.set_indices().collect::<Vec<_>>();
+        let data = records(8, width);
+        let expected = expected(&data, width, &bits);
+
+        // SAFETY: all three representations come from `bits`.
+        let selections = unsafe {
+            [
+                Selection::from_bitmap_unchecked(&bits, bits.true_count()),
+                Selection::from_slices_unchecked(8, &slices, bits.true_count()),
+                Selection::from_indices_unchecked(8, &indices),
+            ]
+        };
+
+        for selection in selections {
+            let values = ByteBuffer::copy_from(data.as_slice());
+            let original_ptr = values.as_ptr();
+            let filtered =
+                filter_records(values, width, selection, BufferAllocatorRef::static_ref());
+            assert_eq!(filtered.as_ptr(), original_ptr);
+            assert_eq!(filtered.as_slice(), expected.as_slice());
+        }
     }
 
     #[test]
