@@ -20,6 +20,10 @@ pub struct InitialReadSegmentCache {
 
 #[async_trait]
 impl SegmentCache for InitialReadSegmentCache {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.initial.contains_key(&id) || self.fallback.is_resident(id)
+    }
+
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
         if let Some(buffer) = self.initial.get(&id) {
             return Ok(Some(buffer.clone()));

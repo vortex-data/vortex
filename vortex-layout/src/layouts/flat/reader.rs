@@ -135,6 +135,10 @@ impl LayoutReader for FlatReader {
         Ok(())
     }
 
+    fn can_prune_without_io(&self, _rows: &Range<u64>, _expr: &BoundExpression) -> bool {
+        true
+    }
+
     fn pruning_evaluation(
         &self,
         _row_range: &Range<u64>,

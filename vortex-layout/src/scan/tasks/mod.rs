@@ -40,7 +40,10 @@ pub(super) fn stream_split(
     read_mask: RowMask,
 ) -> VortexResult<SplitFuture> {
     let eager = ctx.filter.as_ref().is_some_and(|filter| {
-        (0..filter.conjuncts().len()).all(|i| filter.dynamic_updates(i).is_none())
+        let rows = read_mask.row_range();
+        filter.conjuncts().iter().enumerate().all(|(i, expr)| {
+            filter.dynamic_updates(i).is_none() && ctx.reader.can_prune_without_io(&rows, expr)
+        })
     });
     prepare_split(ctx, read_mask, eager)
 }

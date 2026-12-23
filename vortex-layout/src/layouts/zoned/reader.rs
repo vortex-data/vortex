@@ -219,6 +219,15 @@ impl LayoutReader for ZonedReader {
             .register_splits(field_mask, split_range, splits)
     }
 
+    fn can_prune_without_io(&self, rows: &Range<u64>, expr: &BoundExpression) -> bool {
+        self.pruning
+            .iter()
+            .all(|state| state.can_prune_without_io(expr))
+            && self
+                .data_child()
+                .is_ok_and(|reader| reader.can_prune_without_io(rows, expr))
+    }
+
     fn pruning_evaluation(
         &self,
         row_range: &Range<u64>,

@@ -87,6 +87,10 @@ impl LayoutReader for FileStatsLayoutReader {
         )
     }
 
+    fn can_prune_without_io(&self, rows: &Range<u64>, expr: &BoundExpression) -> bool {
+        self.child.can_prune_without_io(rows, expr)
+    }
+
     fn split_pruning_evaluation(
         &self,
         row_range: &Range<u64>,

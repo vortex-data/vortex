@@ -148,6 +148,11 @@ impl LayoutChildren for OwnedLayoutChildren {
     fn child_is_indivisible(&self, idx: usize) -> bool {
         self.0[idx].dyn_is_indivisible()
     }
+
+    fn leaf_child_segment_ids(&self, idx: usize) -> Option<Vec<SegmentId>> {
+        let child = self.0.get(idx)?;
+        (child.nchildren() == 0).then(|| child.segment_ids())
+    }
 }
 
 #[derive(Clone)]

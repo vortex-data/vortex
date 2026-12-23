@@ -289,6 +289,12 @@ pub trait LayoutReader: 'static + Send + Sync {
         Ok(false)
     }
 
+    /// Whether split pruning can run without starting I/O. Stream construction may
+    /// prepare these splits before the executor admits them for evaluation.
+    fn can_prune_without_io(&self, _rows: &Range<u64>, _expr: &BoundExpression) -> bool {
+        false
+    }
+
     /// Returns a statistics mask for a split, without whole-file statistics.
     ///
     /// Readers with whole-file statistics must override this method to evaluate only split statistics.
@@ -462,6 +468,13 @@ impl LazyReaderChildren {
             ctx,
             cache,
         }
+    }
+
+    /// Only a leaf with resident segments can be read without inspecting its descendants.
+    pub(crate) fn leaf_is_resident(&self, idx: usize) -> bool {
+        self.children
+            .leaf_child_segment_ids(idx)
+            .is_some_and(|ids| ids.iter().all(|&id| self.segment_source.is_resident(id)))
     }
 
     /// Return the child reader at `idx`, constructing it on first access.
