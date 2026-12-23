@@ -53,6 +53,7 @@ use super::IndexSpec;
 use super::Indexed;
 use super::IndexedLayout;
 use super::IndexedStrategy;
+use super::RowLocator;
 use super::test_harness::check_roundtrip;
 use crate::LayoutChildType;
 use crate::LayoutPlugin;
@@ -1163,6 +1164,47 @@ async fn partition_len_must_align_with_the_data_block_len(
 
     assert!(write_with(&session, strategy).await.is_err());
     Ok(())
+}
+
+#[test]
+fn row_locator_runs_mask_and_count() -> VortexResult<()> {
+    let locator = RowLocator::Runs(Arc::from([(2, 5), (10, 20)]));
+    assert_eq!(locator.count(25), 13);
+
+    // Non-overlapping range returns AllFalse without materializing bits.
+    let before = locator.mask_for(&(0..2))?;
+    assert!(matches!(before, Mask::AllFalse(2)));
+
+    let gap = locator.mask_for(&(5..10))?;
+    assert!(matches!(gap, Mask::AllFalse(5)));
+
+    let after = locator.mask_for(&(20..25))?;
+    assert!(matches!(after, Mask::AllFalse(5)));
+
+    // Range completely inside a single run returns AllTrue.
+    let inside = locator.mask_for(&(12..18))?;
+    assert!(matches!(inside, Mask::AllTrue(6)));
+
+    // Partial overlap across runs clips accurately to the requested range.
+    let spanning = locator.mask_for(&(3..12))?;
+    assert_eq!(
+        spanning.to_bit_buffer().iter().collect::<Vec<_>>(),
+        vec![true, true, false, false, false, false, false, true, true]
+    );
+    Ok(())
+}
+
+#[test]
+fn row_locator_count_rows_and_blocks() {
+    let rows = RowLocator::Rows(RoaringBitmap::from_iter([1, 4, 9]));
+    assert_eq!(rows.count(10), 3);
+
+    let blocks = RowLocator::Blocks {
+        block_len: 4,
+        ids: RoaringBitmap::from_iter([0, 2]),
+    };
+    // Block 0 covers 0..4 (4 rows), block 2 covers 8..10 clipped to row_count=10 (2 rows).
+    assert_eq!(blocks.count(10), 6);
 }
 
 /// A test-only sorted value index, present to exercise the [`super::IndexExactness::Exact`] path

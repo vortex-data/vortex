@@ -558,6 +558,33 @@ impl Claim {
         let claim = Arc::clone(self);
         Ok(async move {
             let mut resolved = resolved;
+            // Fast path for single-partition probes: delegate directly to `RowLocator::mask_for`
+            // so `AllTrue`/`AllFalse` ranges avoid allocating a `BitBufferMut`.
+            let parts = match <[_; 1]>::try_from(parts) {
+                Ok([(local, selected, part)]) => {
+                    return match part {
+                        Part::Fill(true) => Ok(Mask::new_true(len)),
+                        Part::Fill(false) => Ok(Mask::new_false(len)),
+                        Part::Probe(probe) => {
+                            let locator = probe.await.map_err(VortexError::from)?;
+                            locator.mask_for(&local)
+                        }
+                        Part::Deferred(partition) => {
+                            let mask = match resolved.take() {
+                                Some(mask) => mask,
+                                None => selection.clone().await?,
+                            };
+                            if mask.slice(selected).all_false() {
+                                return Ok(Mask::new_false(len));
+                            }
+                            let locator =
+                                claim.probe(partition)?.await.map_err(VortexError::from)?;
+                            locator.mask_for(&local)
+                        }
+                    };
+                }
+                Err(parts) => parts,
+            };
             let mut bits = BitBufferMut::with_capacity(len);
             for (local, selected, part) in parts {
                 let probe = match part {
@@ -640,13 +667,25 @@ impl LayoutReader for IndexedReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        let Some(claims) = self.claims(expr)? else {
+            return self.data_child()?.pruning_evaluation(row_range, expr, mask);
+        };
+
+        // An exact index claim covering the entire `row_range` already determines the exact
+        // matching rows, so skip probing the data child's zone maps.
+        if let Some(exact) = &claims.exact
+            && exact.partitions.covers(row_range)
+        {
+            let exact_mask = exact.mask(row_range, MaskFuture::ready(mask.clone()))?;
+            let len = mask.len();
+            return Ok(MaskFuture::new(len, async move {
+                Ok(mask.bitand(&exact_mask.await?))
+            }));
+        }
+
         let data_eval = self
             .data_child()?
             .pruning_evaluation(row_range, expr, mask.clone())?;
-
-        let Some(claims) = self.claims(expr)? else {
-            return Ok(data_eval);
-        };
         let masks = claims
             .pruning
             .iter()
