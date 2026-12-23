@@ -15,7 +15,6 @@ use crate::dtype::DType;
 /// Storage values compare the way Vortex compute compares their dtype. Floats use a total order
 /// and bitwise equality, so `-0.0` sorts before `0.0` and NaNs with the same bits are equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(test, derive(enum_iterator::Sequence))]
 #[non_exhaustive]
 pub enum Claim {
     /// Two values are equal exactly when their storage values are equal, so hashing can use storage.
@@ -277,8 +276,13 @@ mod tests {
 
     #[test]
     fn all_lists_every_claim() {
-        for claim in enum_iterator::all::<Claim>() {
-            assert!(Claim::ALL.contains(&claim), "Claim::ALL is missing {claim}");
+        for claim in Claim::ALL {
+            // Exhaustive match so adding a `Claim` variant requires updating `Claim::ALL`.
+            match claim {
+                Claim::Eq | Claim::Ord => {}
+            }
         }
+        assert!(Claim::ALL.contains(&Claim::Eq));
+        assert!(Claim::ALL.contains(&Claim::Ord));
     }
 }
