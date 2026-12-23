@@ -521,6 +521,132 @@ impl ::core::fmt::Debug for DTypeMessage<'_> {
     }
 }
 
+pub enum KeyValueOffset {}
+
+/// Application data. Keys and values may contain arbitrary bytes.
+#[derive(Copy, Clone, PartialEq)]
+pub struct KeyValue<'a> {
+    pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for KeyValue<'a> {
+    type Inner = KeyValue<'a>;
+
+    #[inline]
+    unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+        Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+    }
+}
+
+impl<'a> KeyValue<'a> {
+    pub const VT_KEY: ::flatbuffers::VOffsetT = 4;
+    pub const VT_VALUE: ::flatbuffers::VOffsetT = 6;
+
+    #[inline]
+    pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+        KeyValue { _tab: table }
+    }
+
+    #[allow(unused_mut)]
+    pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+        _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+        args: &'args KeyValueArgs<'args>
+    ) -> ::flatbuffers::WIPOffset<KeyValue<'bldr>> {
+        let mut builder = KeyValueBuilder::new(_fbb);
+        if let Some(x) = args.value { builder.add_value(x); }
+        if let Some(x) = args.key { builder.add_key(x); }
+        builder.finish()
+    }
+
+
+    #[inline]
+    pub fn key(&self) -> ::flatbuffers::Vector<'a, u8> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(KeyValue::VT_KEY, None).unwrap()}
+    }
+
+    #[inline]
+    pub fn value(&self) -> ::flatbuffers::Vector<'a, u8> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(KeyValue::VT_VALUE, None).unwrap()}
+    }
+}
+
+impl ::flatbuffers::Verifiable for KeyValue<'_> {
+    #[inline]
+    fn run_verifier(
+        v: &mut ::flatbuffers::Verifier, pos: usize
+    ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+        v.visit_table(pos)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("key", Self::VT_KEY, true)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, u8>>>("value", Self::VT_VALUE, true)?
+            .finish();
+        Ok(())
+    }
+}
+
+pub struct KeyValueArgs<'a> {
+    pub key: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+    pub value: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, u8>>>,
+}
+
+impl<'a> Default for KeyValueArgs<'a> {
+    #[inline]
+    fn default() -> Self {
+        KeyValueArgs {
+            key: None, // required field
+            value: None, // required field
+        }
+    }
+}
+
+pub struct KeyValueBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+    fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+    start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> KeyValueBuilder<'a, 'b, A> {
+    #[inline]
+    pub fn add_key(&mut self, key: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(KeyValue::VT_KEY, key);
+    }
+
+    #[inline]
+    pub fn add_value(&mut self, value: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , u8>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(KeyValue::VT_VALUE, value);
+    }
+
+    #[inline]
+    pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> KeyValueBuilder<'a, 'b, A> {
+        let start = _fbb.start_table();
+        KeyValueBuilder {
+            fbb_: _fbb,
+            start_: start,
+        }
+    }
+
+    #[inline]
+    pub fn finish(self) -> ::flatbuffers::WIPOffset<KeyValue<'a>> {
+        let o = self.fbb_.end_table(self.start_);
+        self.fbb_.required(o, KeyValue::VT_KEY,"key");
+        self.fbb_.required(o, KeyValue::VT_VALUE,"value");
+        ::flatbuffers::WIPOffset::new(o.value())
+    }
+}
+
+impl ::core::fmt::Debug for KeyValue<'_> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut ds = f.debug_struct("KeyValue");
+        ds.field("key", &self.key());
+        ds.field("value", &self.value());
+        ds.finish()
+    }
+}
+
 pub enum MessageOffset {}
 
 #[derive(Copy, Clone, PartialEq)]
@@ -542,6 +668,7 @@ impl<'a> Message<'a> {
     pub const VT_HEADER_TYPE: ::flatbuffers::VOffsetT = 6;
     pub const VT_HEADER: ::flatbuffers::VOffsetT = 8;
     pub const VT_BODY_SIZE: ::flatbuffers::VOffsetT = 10;
+    pub const VT_CUSTOM_METADATA: ::flatbuffers::VOffsetT = 12;
 
     #[inline]
     pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -551,10 +678,11 @@ impl<'a> Message<'a> {
     #[allow(unused_mut)]
     pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
         _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
-        args: &'args MessageArgs
+        args: &'args MessageArgs<'args>
     ) -> ::flatbuffers::WIPOffset<Message<'bldr>> {
         let mut builder = MessageBuilder::new(_fbb);
         builder.add_body_size(args.body_size);
+        if let Some(x) = args.custom_metadata { builder.add_custom_metadata(x); }
         if let Some(x) = args.header { builder.add_header(x); }
         builder.add_header_type(args.header_type);
         builder.add_version(args.version);
@@ -592,6 +720,15 @@ impl<'a> Message<'a> {
         // Created from valid Table for this object
         // which contains a valid value in this slot
         unsafe { self._tab.get::<u64>(Message::VT_BODY_SIZE, Some(0)).unwrap()}
+    }
+
+    /// Applies to the whole stream on its initial DType message, otherwise to this message only.
+    #[inline]
+    pub fn custom_metadata(&self) -> Option<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<KeyValue<'a>>>> {
+        // Safety:
+        // Created from valid Table for this object
+        // which contains a valid value in this slot
+        unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<KeyValue>>>>(Message::VT_CUSTOM_METADATA, None)}
     }
 
     #[inline]
@@ -656,19 +793,21 @@ impl ::flatbuffers::Verifiable for Message<'_> {
                 }
             })?
             .visit_field::<u64>("body_size", Self::VT_BODY_SIZE, false)?
+            .visit_field::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'_, ::flatbuffers::ForwardsUOffset<KeyValue>>>>("custom_metadata", Self::VT_CUSTOM_METADATA, false)?
             .finish();
         Ok(())
     }
 }
 
-pub struct MessageArgs {
+pub struct MessageArgs<'a> {
     pub version: MessageVersion,
     pub header_type: MessageHeader,
     pub header: Option<::flatbuffers::WIPOffset<::flatbuffers::UnionWIPOffset>>,
     pub body_size: u64,
+    pub custom_metadata: Option<::flatbuffers::WIPOffset<::flatbuffers::Vector<'a, ::flatbuffers::ForwardsUOffset<KeyValue<'a>>>>>,
 }
 
-impl<'a> Default for MessageArgs {
+impl<'a> Default for MessageArgs<'a> {
     #[inline]
     fn default() -> Self {
         MessageArgs {
@@ -676,6 +815,7 @@ impl<'a> Default for MessageArgs {
             header_type: MessageHeader::NONE,
             header: None,
             body_size: 0,
+            custom_metadata: None,
         }
     }
 }
@@ -704,6 +844,11 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> MessageBuilder<'a, 'b, A> {
     #[inline]
     pub fn add_body_size(&mut self, body_size: u64) {
         self.fbb_.push_slot::<u64>(Message::VT_BODY_SIZE, body_size, 0);
+    }
+
+    #[inline]
+    pub fn add_custom_metadata(&mut self, custom_metadata: ::flatbuffers::WIPOffset<::flatbuffers::Vector<'b , ::flatbuffers::ForwardsUOffset<KeyValue<'b >>>>) {
+        self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(Message::VT_CUSTOM_METADATA, custom_metadata);
     }
 
     #[inline]
@@ -755,6 +900,7 @@ impl ::core::fmt::Debug for Message<'_> {
             },
         };
         ds.field("body_size", &self.body_size());
+        ds.field("custom_metadata", &self.custom_metadata());
         ds.finish()
     }
 }
