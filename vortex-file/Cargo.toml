@@ -16,6 +16,7 @@ all-features = true
 
 [dependencies]
 async-channel = { workspace = true }
+async-lock = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 flatbuffers = { workspace = true }

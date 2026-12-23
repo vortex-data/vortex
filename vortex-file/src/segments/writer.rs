@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use async_lock::Semaphore;
+use async_lock::SemaphoreGuardArc;
 use async_trait::async_trait;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::channel::mpsc::UnboundedSender;
@@ -16,6 +18,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::Backpressure;
 use vortex_io::BackpressureReservation;
+use vortex_io::VortexWrite;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSink;
 use vortex_layout::sequence::SequenceId;
@@ -30,16 +33,19 @@ use crate::footer::SegmentSpec;
 pub(crate) struct QueuedSegment {
     padding: Option<ByteBuffer>,
     buffers: Vec<ByteBuffer>,
-    reservation: BackpressureReservation,
+    _reservation: BackpressureReservation,
+    _slot: Option<SemaphoreGuardArc>,
 }
 
 impl QueuedSegment {
-    /// Returns the buffers to write in order and the reservation to drop once they are written.
-    pub(crate) fn into_parts(self) -> (impl Iterator<Item = ByteBuffer>, BackpressureReservation) {
-        (
-            self.padding.into_iter().chain(self.buffers),
-            self.reservation,
-        )
+    /// Hold the reservation and queue slot until the last buffer has been written.
+    pub(crate) async fn write_to(self, sink: &mut impl VortexWrite) -> VortexResult<()> {
+        for buffer in self.padding.into_iter().chain(self.buffers) {
+            if !buffer.is_empty() {
+                sink.write_all(buffer).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -50,12 +56,14 @@ pub(crate) struct BufferedSegmentSink {
     /// Counts the segments that the sink has not written yet, so that the writer's buffered bytes
     /// include them.
     backpressure: Backpressure,
+    slots: Option<Arc<Semaphore>>,
 }
 
 impl BufferedSegmentSink {
     pub(crate) fn new(
         byte_offset: u64,
         backpressure: Backpressure,
+        slots: Option<Arc<Semaphore>>,
     ) -> (Self, UnboundedReceiver<QueuedSegment>) {
         let (segments, receiver) = unbounded();
         (
@@ -64,6 +72,7 @@ impl BufferedSegmentSink {
                 byte_offset: AtomicU64::new(byte_offset),
                 segment_specs: Default::default(),
                 backpressure,
+                slots,
             },
             receiver,
         )
@@ -93,8 +102,12 @@ impl SegmentSink for BufferedSegmentSink {
         // FIFO output queue.
         sequence_id.collapse().await;
 
-        // From here the segment waits only on the output sink, so mark it in progress and enqueue
-        // it synchronously so `sequence_id` drops immediately and lets ready successors queue too.
+        // Take a slot only after collapse. Otherwise later segments could occupy every slot
+        // while waiting for an earlier one to enter the queue.
+        let slot = match &self.slots {
+            Some(slots) => Some(slots.acquire_arc().await),
+            None => None,
+        };
         let reservation = reservation.in_progress();
 
         let (segment_id, padding) = {
@@ -136,7 +149,8 @@ impl SegmentSink for BufferedSegmentSink {
         drop(self.segments.unbounded_send(QueuedSegment {
             padding,
             buffers,
-            reservation,
+            _reservation: reservation,
+            _slot: slot,
         }));
         drop(sequence_id);
 
@@ -147,7 +161,9 @@ impl SegmentSink for BufferedSegmentSink {
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
+    use std::sync::Arc;
 
+    use async_lock::Semaphore;
     use futures::StreamExt;
     use futures::poll;
     use vortex_buffer::ByteBuffer;
@@ -162,7 +178,7 @@ mod tests {
     #[tokio::test]
     async fn segments_count_in_progress_once_collapsed_until_written() -> VortexResult<()> {
         let tracker = Backpressure::new();
-        let (sink, mut recv) = BufferedSegmentSink::new(0, tracker.clone());
+        let (sink, mut recv) = BufferedSegmentSink::new(0, tracker.clone(), None);
 
         let mut pointer = SequenceId::root();
         let first = pointer.advance();
@@ -180,16 +196,34 @@ mod tests {
         assert_eq!(tracker.buffered_bytes(), 24);
         assert_eq!(tracker.in_progress_bytes(), 24);
 
-        let (buffers, reservation) = recv
-            .next()
+        let mut output = Vec::new();
+        recv.next()
             .await
             .ok_or_else(|| vortex_err!("The sink sent no segment"))?
-            .into_parts();
-        assert_eq!(buffers.map(|buf| buf.len()).sum::<usize>(), 24);
-        drop(reservation);
+            .write_to(&mut output)
+            .await?;
+        assert_eq!(output.len(), 24);
         assert_eq!(tracker.buffered_bytes(), 0);
         assert_eq!(tracker.in_progress_bytes(), 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_segments_cannot_exceed_available_slots() -> VortexResult<()> {
+        let slots = Arc::new(Semaphore::new(2));
+        let (sink, mut recv) = BufferedSegmentSink::new(0, Backpressure::new(), Some(slots));
+        let mut ptr = SequenceId::root();
+        let first = ptr.advance();
+        let second = ptr.advance();
+        let mut third = pin!(sink.write(ptr.advance(), vec![ByteBuffer::zeroed(3)]));
+        assert!(poll!(third.as_mut()).is_pending());
+        sink.write(first, vec![ByteBuffer::zeroed(1)]).await?;
+        sink.write(second, vec![ByteBuffer::zeroed(2)]).await?;
+        let writing = recv.next().await.expect("first segment");
+        assert!(poll!(third.as_mut()).is_pending());
+        drop(writing);
+        third.await?;
         Ok(())
     }
 }
