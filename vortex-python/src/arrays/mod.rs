@@ -12,10 +12,12 @@ mod range_to_sequence;
 use std::ffi::c_void;
 use std::ptr;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use arrow_array::Array as ArrowArray;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_schema::Field;
+use futures::future::try_join_all;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyIndexError;
 use pyo3::exceptions::PyNotImplementedError;
@@ -33,6 +35,7 @@ use pyo3::types::PyRangeMethods;
 use pyo3::types::PyTuple;
 use pyo3_bytes::PyBytes as PyBufferBytes;
 use vortex::array::ArrayRef;
+use vortex::array::ArrayView;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::VortexSessionExecute;
@@ -51,6 +54,7 @@ use vortex::dtype::Nullability;
 use vortex::error::VortexResult;
 use vortex::expr::ArrayExprExt;
 use vortex::flatbuffers::WriteFlatBufferExt;
+use vortex::io::runtime::BlockingRuntime;
 use vortex::ipc::messages::EncoderMessage;
 use vortex::ipc::messages::MessageEncoder;
 use vortex::scalar_fn::builtin::operators::CompareMode;
@@ -71,6 +75,7 @@ use crate::arrow::FromPyArrow;
 use crate::arrow::ToPyArrow;
 use crate::arrow::array_data_with_field_to_pyarrow;
 use crate::classes::chunked_array_fn;
+use crate::current_runtime;
 use crate::dtype::PyDType;
 use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
@@ -80,6 +85,7 @@ use crate::python_repr::PythonRepr;
 use crate::scalar::PyScalar;
 use crate::serde::context::PyArrayContext;
 use crate::session::session;
+use crate::with_pool;
 
 fn export_buffer<'py>(py: Python<'py>, handle: &BufferHandle) -> PyResult<Bound<'py, PyCapsule>> {
     let Some(byte_buffer) = handle.as_host_opt() else {
@@ -237,14 +243,7 @@ impl ArrowExport {
                     .default_arrow_export_field(chunked_array.dtype())?,
             };
 
-            let chunks = chunked_array
-                .iter_chunks()
-                .map(|chunk| {
-                    chunk
-                        .clone()
-                        .execute_arrow(Some(&arrow_field), &mut session().create_execution_ctx())
-                })
-                .collect::<VortexResult<Vec<ArrowArrayRef>>>()?;
+            let (chunks, arrow_field) = export_chunks(chunked_array, arrow_field)?;
 
             return Ok(Self::Chunked(chunks, arrow_field));
         }
@@ -298,6 +297,49 @@ impl ArrowExport {
             }
         }
     }
+}
+
+/// Export each chunk of a [`Chunked`] array to Arrow targeting `arrow_field`.
+///
+/// When there are multiple chunks and the background worker pool is active, chunks are converted
+/// concurrently across the runtime's CPU workers while preserving chunk order.
+fn export_chunks(
+    chunked_array: ArrayView<'_, Chunked>,
+    arrow_field: Field,
+) -> VortexResult<(Vec<ArrowArrayRef>, Field)> {
+    let nchunks = chunked_array.nchunks();
+    if nchunks == 0 {
+        return Ok((Vec::new(), arrow_field));
+    }
+
+    if nchunks == 1 || with_pool(|pool| pool.worker_count()) == 0 {
+        let mut ctx = session().create_execution_ctx();
+        let chunks = chunked_array
+            .iter_chunks()
+            .map(|chunk| chunk.clone().execute_arrow(Some(&arrow_field), &mut ctx))
+            .collect::<VortexResult<Vec<ArrowArrayRef>>>()?;
+        return Ok((chunks, arrow_field));
+    }
+
+    let arrow_field = Arc::new(arrow_field);
+    let runtime = current_runtime();
+    let handle = runtime.handle();
+    let tasks = chunked_array
+        .iter_chunks()
+        .map(|chunk| {
+            let chunk = chunk.clone();
+            let arrow_field = Arc::clone(&arrow_field);
+            handle.spawn_cpu(move || {
+                chunk.execute_arrow(
+                    Some(arrow_field.as_ref()),
+                    &mut session().create_execution_ctx(),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let chunks = runtime.block_on(try_join_all(tasks))?;
+    Ok((chunks, Arc::unwrap_or_clone(arrow_field)))
 }
 
 pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
@@ -1129,5 +1171,223 @@ impl PyArray {
 
         let args = (pickle_buffers, dtype_pickle_buffers).into_pyobject(py)?;
         Ok((unpickle_fn, args.into_any()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Array as _;
+    use arrow_array::Int64Array;
+    use arrow_array::StringArray;
+    use arrow_array::StructArray as ArrowStructArray;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use vortex::array::IntoArray;
+    use vortex::array::arrays::ChunkedArray;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::dtype::DType;
+    use vortex::dtype::FieldNames;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
+    use vortex::error::VortexResult;
+    use vortex_array::validity::Validity;
+
+    use crate::arrays::ArrowExport;
+
+    #[test]
+    fn arrow_export_chunked_empty() -> VortexResult<()> {
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let chunked = ChunkedArray::try_new(vec![], dtype)?;
+
+        let ArrowExport::Chunked(chunks, field) =
+            ArrowExport::execute(chunked.clone().into_array(), None, false)?
+        else {
+            panic!("expected chunked export");
+        };
+        assert!(chunks.is_empty());
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert!(field.is_nullable());
+
+        let ArrowExport::Single(arrow, _) = ArrowExport::execute(chunked.into_array(), None, true)?
+        else {
+            panic!("expected single export");
+        };
+        assert_eq!(arrow.len(), 0);
+        assert_eq!(arrow.data_type(), &DataType::Int64);
+
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_export_chunked_single_chunk() -> VortexResult<()> {
+        let chunk = PrimitiveArray::from_option_iter([Some(10i64), None, Some(30)]).into_array();
+        let dtype = chunk.dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![chunk], dtype)?;
+        let expected = Int64Array::from(vec![Some(10), None, Some(30)]);
+
+        let ArrowExport::Chunked(chunks, field) =
+            ArrowExport::execute(chunked.clone().into_array(), None, false)?
+        else {
+            panic!("expected chunked export");
+        };
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].to_data(), expected.to_data());
+
+        let ArrowExport::Single(arrow, _) = ArrowExport::execute(chunked.into_array(), None, true)?
+        else {
+            panic!("expected single export");
+        };
+        assert_eq!(arrow.to_data(), expected.to_data());
+
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_export_chunked_multi_chunk_preserves_order_and_values() -> VortexResult<()> {
+        let nchunks = 16usize;
+        let mut chunks = Vec::with_capacity(nchunks);
+        let mut expected_all_nums = Vec::new();
+        let mut expected_all_strs = Vec::new();
+
+        for i in 0..nchunks {
+            let nums: Vec<Option<i64>> = (0..=i)
+                .map(|j| {
+                    if (i + j).is_multiple_of(3) {
+                        None
+                    } else {
+                        Some((i * 100 + j) as i64)
+                    }
+                })
+                .collect();
+            let strs: Vec<String> = (0..=i).map(|j| format!("chunk-{i}-row-{j}")).collect();
+            expected_all_nums.extend(nums.iter().copied());
+            expected_all_strs.extend(strs.iter().cloned());
+
+            let num_arr = PrimitiveArray::from_option_iter(nums).into_array();
+            let str_arr = VarBinViewArray::from_iter_str(strs).into_array();
+            let struct_arr = StructArray::try_new(
+                FieldNames::from(["num", "text"]),
+                vec![num_arr, str_arr],
+                i + 1,
+                Validity::NonNullable,
+            )?;
+            chunks.push(struct_arr.into_array());
+        }
+
+        let dtype = chunks[0].dtype().clone();
+        let chunked = ChunkedArray::try_new(chunks, dtype)?;
+
+        let target_field = Field::new_struct(
+            "",
+            vec![
+                Field::new("num", DataType::Int64, true),
+                Field::new("text", DataType::Utf8, false),
+            ],
+            false,
+        );
+
+        let ArrowExport::Chunked(exported_chunks, field) = ArrowExport::execute(
+            chunked.clone().into_array(),
+            Some(target_field.clone()),
+            false,
+        )?
+        else {
+            panic!("expected chunked export");
+        };
+        assert_eq!(field, target_field);
+        assert_eq!(exported_chunks.len(), nchunks);
+
+        let mut offset = 0;
+        for (i, exported) in exported_chunks.iter().enumerate() {
+            let chunk_len = i + 1;
+            let arrow_struct = exported
+                .as_any()
+                .downcast_ref::<ArrowStructArray>()
+                .expect("expected StructArray");
+            assert_eq!(arrow_struct.len(), chunk_len);
+            let expected_nums =
+                Int64Array::from(expected_all_nums[offset..offset + chunk_len].to_vec());
+            let expected_strs = StringArray::from(
+                expected_all_strs[offset..offset + chunk_len]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(arrow_struct.column(0).to_data(), expected_nums.to_data());
+            assert_eq!(arrow_struct.column(1).to_data(), expected_strs.to_data());
+            offset += chunk_len;
+        }
+
+        let ArrowExport::Single(combined, field) =
+            ArrowExport::execute(chunked.into_array(), Some(target_field.clone()), true)?
+        else {
+            panic!("expected single export");
+        };
+        assert_eq!(field, Some(target_field));
+        let arrow_struct = combined
+            .as_any()
+            .downcast_ref::<ArrowStructArray>()
+            .expect("expected StructArray");
+        assert_eq!(arrow_struct.len(), expected_all_nums.len());
+        assert_eq!(
+            arrow_struct.column(0).to_data(),
+            Int64Array::from(expected_all_nums).to_data()
+        );
+        assert_eq!(
+            arrow_struct.column(1).to_data(),
+            StringArray::from(
+                expected_all_strs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+            )
+            .to_data()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn arrow_export_chunked_error_propagation() -> VortexResult<()> {
+        let nchunks = 16usize;
+        let failing_chunk = 11usize;
+        let mut chunks = Vec::with_capacity(nchunks);
+
+        for i in 0..nchunks {
+            let values = if i == failing_chunk {
+                vec![Some(i as i64), None]
+            } else {
+                vec![Some(i as i64), Some((i + 1) as i64)]
+            };
+            let xs = PrimitiveArray::from_option_iter(values).into_array();
+            let struct_arr =
+                StructArray::try_new(FieldNames::from(["xs"]), vec![xs], 2, Validity::NonNullable)?;
+            chunks.push(struct_arr.into_array());
+        }
+
+        let dtype = chunks[0].dtype().clone();
+        let chunked = ChunkedArray::try_new(chunks, dtype)?;
+        let non_nullable_target =
+            Field::new_struct("", vec![Field::new("xs", DataType::Int64, false)], false);
+
+        for combine_chunks in [false, true] {
+            let err = ArrowExport::execute(
+                chunked.clone().into_array(),
+                Some(non_nullable_target.clone()),
+                combine_chunks,
+            )
+            .err()
+            .expect("expected conversion error for null in non-nullable field");
+            assert!(
+                err.to_string()
+                    .contains("non-nullable Arrow field because it contains nulls"),
+                "unexpected error for combine_chunks={combine_chunks}: {err}",
+            );
+        }
+
+        Ok(())
     }
 }
