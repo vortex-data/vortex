@@ -6,144 +6,17 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::hash::BuildHasher;
 use std::hash::Hash;
-use std::iter;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering as AtomicOrdering;
 
 use parking_lot::RwLock;
 use vortex_error::VortexExpect;
-use vortex_utils::aliases::DefaultHashBuilder;
-use vortex_utils::aliases::hash_map::HashTable;
 use vortex_utils::aliases::hash_set::HashSet;
 
-const SHARDS: usize = 64;
-const FIRST_BUCKET_SHIFT: u32 = 5;
-const FIRST_BUCKET_LEN: usize = 1 << FIRST_BUCKET_SHIFT;
-// 28 doubling buckets hold 32 * (2^28 - 1) slots, covering every u32 index.
-const BUCKETS: usize = (u32::BITS - FIRST_BUCKET_SHIFT + 1) as usize;
-
-/// Align hot locks and counters to 128 bytes to avoid false sharing across cache-line pairs.
-#[repr(align(128))]
-struct CachePadded<T>(T);
-
-/// Append-only, lock-free table mapping dense 0-based indices to interned strings.
-struct StringTable {
-    buckets: [OnceLock<Box<[OnceLock<&'static str>]>>; BUCKETS],
-}
-
-impl StringTable {
-    const fn new() -> Self {
-        Self {
-            buckets: [const { OnceLock::new() }; BUCKETS],
-        }
-    }
-
-    #[inline]
-    fn locate(index: u32) -> (usize, usize) {
-        let shifted = u64::from(index) + FIRST_BUCKET_LEN as u64;
-        let bit = shifted.ilog2();
-        let bucket = (bit - FIRST_BUCKET_SHIFT) as usize;
-        let offset = usize::try_from(shifted - (1u64 << bit)).vortex_expect("offset fits in usize");
-        (bucket, offset)
-    }
-
-    fn set(&self, index: u32, value: &'static str) {
-        let (bucket, offset) = Self::locate(index);
-        let entries = self.buckets[bucket].get_or_init(|| {
-            iter::repeat_with(OnceLock::new)
-                .take(FIRST_BUCKET_LEN << bucket)
-                .collect()
-        });
-        entries[offset]
-            .set(value)
-            .ok()
-            .vortex_expect("unique interner slot");
-    }
-
-    #[inline]
-    fn get(&self, index: u32) -> &'static str {
-        let (bucket, offset) = Self::locate(index);
-        self.buckets[bucket]
-            .get()
-            .and_then(|entries| entries.get(offset))
-            .and_then(OnceLock::get)
-            .copied()
-            .vortex_expect("valid interned id")
-    }
-}
-
-type Shard = CachePadded<RwLock<HashTable<(&'static str, NonZeroU32)>>>;
-
-struct StringInterner {
-    shards: [Shard; SHARDS],
-    next_id: CachePadded<AtomicU32>,
-    hasher: OnceLock<DefaultHashBuilder>,
-    strings: StringTable,
-}
-
-impl StringInterner {
-    const fn new() -> Self {
-        Self {
-            shards: [const { CachePadded(RwLock::new(HashTable::new())) }; SHARDS],
-            next_id: CachePadded(AtomicU32::new(0)),
-            hasher: OnceLock::new(),
-            strings: StringTable::new(),
-        }
-    }
-
-    fn alloc_id(&self) -> (u32, NonZeroU32) {
-        let mut cur = self.next_id.0.load(AtomicOrdering::Relaxed);
-        loop {
-            let next = cur
-                .checked_add(1)
-                .and_then(NonZeroU32::new)
-                .vortex_expect("interner capacity exceeded");
-            match self.next_id.0.compare_exchange_weak(
-                cur,
-                next.get(),
-                AtomicOrdering::Relaxed,
-                AtomicOrdering::Relaxed,
-            ) {
-                Ok(_) => return (cur, next),
-                Err(observed) => cur = observed,
-            }
-        }
-    }
-
-    fn intern(&self, s: &str, to_static: impl FnOnce() -> &'static str) -> NonZeroU32 {
-        let hasher = self.hasher.get_or_init(DefaultHashBuilder::default);
-        let hash = hasher.hash_one(s);
-        // Use middle hash bits so hashbrown keeps independent low bits (bucket index) and
-        // top 7 bits (h2 control tag).
-        let shard_idx = ((hash >> 32) & (SHARDS as u64 - 1)) as usize;
-        let shard = &self.shards[shard_idx].0;
-
-        if let Some(&(_, id)) = shard.read().find(hash, |&(existing, _)| existing == s) {
-            return id;
-        }
-
-        let mut map = shard.write();
-        if let Some(&(_, id)) = map.find(hash, |&(existing, _)| existing == s) {
-            return id;
-        }
-
-        let value = to_static();
-        let (index, id) = self.alloc_id();
-        // Publish the string before inserting into the map so any reader observing `id`
-        // sees the populated slot in `as_str`.
-        self.strings.set(index, value);
-        map.insert_unique(hash, (value, id), |&(existing, _)| {
-            hasher.hash_one(existing)
-        });
-        id
-    }
-}
+use crate::string_interner::StringInterner;
 
 /// Global string interner for [`Id`] values.
 static INTERNER: StringInterner = StringInterner::new();
@@ -180,7 +53,7 @@ impl Id {
     /// Returns the interned string.
     #[inline]
     pub fn as_str(&self) -> &str {
-        INTERNER.strings.get(self.0.get() - 1)
+        INTERNER.resolve(self.0)
     }
 }
 
@@ -235,7 +108,7 @@ impl PartialEq<Id> for &Id {
 
 /// A lazily-initialized, cached [`Id`] for use as a `static`.
 ///
-/// Avoids repeated interner write-lock acquisition by storing the interned [`Id`]
+/// Avoids hashing and looking up the string repeatedly by storing the interned [`Id`]
 /// on first access and returning the cached copy on all subsequent calls.
 ///
 /// # Example
@@ -383,11 +256,9 @@ mod tests {
 
     use vortex_utils::aliases::hash_set::HashSet;
 
-    use super::BUCKETS;
     use super::CachedId;
     use super::Id;
     use super::Interner;
-    use super::StringTable;
 
     static VALID: CachedId = CachedId::new("vortex.test.valid");
     static INVALID: CachedId = CachedId::new("vortex.test.invalid");
@@ -424,18 +295,6 @@ mod tests {
             assert_eq!(*id, ids[0]);
         }
         assert_eq!(ids[0].as_str(), "vortex.test.intern.concurrent");
-    }
-
-    #[test]
-    fn string_table_locate_boundaries() {
-        assert_eq!(StringTable::locate(0), (0, 0));
-        assert_eq!(StringTable::locate(31), (0, 31));
-        assert_eq!(StringTable::locate(32), (1, 0));
-        assert_eq!(StringTable::locate(95), (1, 63));
-        assert_eq!(StringTable::locate(96), (2, 0));
-        let (last_bucket, last_offset) = StringTable::locate(u32::MAX - 1);
-        assert_eq!(last_bucket, BUCKETS - 1);
-        assert_eq!(last_offset, 30);
     }
 
     #[test]

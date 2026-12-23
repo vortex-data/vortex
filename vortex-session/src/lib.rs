@@ -4,6 +4,7 @@
 mod arc_swap_map;
 pub mod registry;
 mod session;
+mod string_interner;
 
 use std::any::Any;
 use std::fmt::Debug;
