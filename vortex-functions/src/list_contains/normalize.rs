@@ -78,7 +78,7 @@ impl FloatNormalization {
             return Ok(Self::Identity);
         }
 
-        Ok(match mode.float_order() {
+        Ok(match mode.float_order_for(dtype)? {
             FloatOrder::TotalOrder => Self::Identity,
             FloatOrder::ZerosEqual => Self::ZerosEqual,
             FloatOrder::Canonical => Self::Canonical,

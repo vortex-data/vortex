@@ -82,7 +82,7 @@ impl ScalarFnVTable for DynamicComparison {
     ) -> std::fmt::Result {
         Display::fmt(expr.display_child(0), f)?;
         write!(f, " {} dynamic(", dynamic.operator)?;
-        if !dynamic.compare_mode.is_total_order() {
+        if dynamic.compare_mode.float_order().is_some() && !dynamic.compare_mode.is_total_order() {
             write!(f, "mode=[{}], ", dynamic.compare_mode)?;
         }
         match dynamic.scalar() {
@@ -104,6 +104,7 @@ impl ScalarFnVTable for DynamicComparison {
             "Incompatible dtypes for dynamic comparison: expected {rhs} (ignore nullability) but got {lhs}"
         );
         lhs.require_claim(dynamic.operator.required_claim(), dynamic.operator)?;
+        dynamic.compare_mode.float_order_for(lhs)?;
 
         Ok(DType::Bool(lhs.nullability() | rhs.nullability()))
     }
@@ -389,14 +390,17 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::col;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use super::*;
     use crate::expr::dynamic;
+    use crate::expr::dynamic_with_mode;
     use crate::tests::opaque_scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -555,5 +559,69 @@ mod tests {
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
 
         Ok(())
+    }
+
+    #[test]
+    fn binding_dynamic_comparisons_checks_float_order() -> VortexResult<()> {
+        let bind = |dtype: DType, mode| {
+            dynamic_with_mode(
+                CompareOperator::Gt,
+                mode,
+                || None,
+                dtype.clone(),
+                true,
+                root(),
+            )
+            .bind(&dtype)
+        };
+        bind(PType::I32.into(), CompareMode::UNSPECIFIED)?;
+        let float = DType::Primitive(PType::F64, Nullability::Nullable);
+        let error = bind(float.clone(), CompareMode::UNSPECIFIED).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit float order")
+        );
+        bind(float.clone(), CompareMode::TOTAL_ORDER)?;
+        bind(float, CompareMode::new(FloatOrder::Canonical))?;
+        Ok(())
+    }
+
+    #[test]
+    fn fmt_sql_omits_unspecified_and_total_order_modes() {
+        let int_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let unspecified = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::UNSPECIFIED,
+            || Some(5i32.into()),
+            int_dtype,
+            true,
+            col("a"),
+        );
+        assert_eq!(unspecified.to_string(), "$.a > dynamic(scalar=5i32)");
+
+        let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let total = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::TOTAL_ORDER,
+            || None,
+            float_dtype.clone(),
+            true,
+            col("a"),
+        );
+        assert_eq!(total.to_string(), "$.a > dynamic(scalar=<none>)");
+
+        let canonical = dynamic_with_mode(
+            CompareOperator::Gt,
+            CompareMode::new(FloatOrder::Canonical),
+            || None,
+            float_dtype,
+            true,
+            col("a"),
+        );
+        assert_eq!(
+            canonical.to_string(),
+            "$.a > dynamic(mode=[floats=canonical], scalar=<none>)"
+        );
     }
 }

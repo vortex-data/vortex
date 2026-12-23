@@ -1563,6 +1563,7 @@ fn compare_mode_agrees_with_total_order(
 
 #[rstest]
 #[case::default(CompareOptions::from(CompareOperator::Eq))]
+#[case::unspecified(CompareOptions::new(CompareOperator::Lt, CompareMode::UNSPECIFIED))]
 #[case::total_order(CompareOptions::new(CompareOperator::Eq, CompareMode::TOTAL_ORDER))]
 #[case::datafusion(CompareOptions::new(CompareOperator::Lt, DATAFUSION))]
 #[case::pyarrow(CompareOptions::new(CompareOperator::NotEq, PYARROW))]
@@ -1572,11 +1573,26 @@ fn compare_options_round_trip(#[case] options: CompareOptions) -> VortexResult<(
         .serialize(&options)?
         .vortex_expect("compare options serialize");
 
-    assert_eq!(Compare.deserialize(&bytes, &SESSION)?, options);
+    let decoded = Compare.deserialize(&bytes, &SESSION)?;
+    assert_eq!(decoded, options);
+    if decoded.compare_mode() == CompareMode::UNSPECIFIED {
+        let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+        assert_eq!(
+            Compare.return_dtype(&decoded, &[int.clone(), int])?,
+            DType::Bool(Nullability::NonNullable)
+        );
+        assert!(
+            Compare
+                .return_dtype(&decoded, &[float.clone(), float])
+                .is_err()
+        );
+    }
     Ok(())
 }
 
-/// Options written before the mode existed have no mode. They compare in total order.
+/// Legacy options written before the `mode` field existed (`mode: None`) compare in total order,
+/// including over floats.
 #[test]
 fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     let bytes = pb::CompareOpts {
@@ -1585,24 +1601,63 @@ fn compare_options_without_mode_use_total_order() -> VortexResult<()> {
     }
     .encode_to_vec();
 
+    let options = Compare.deserialize(&bytes, &SESSION)?;
     assert_eq!(
-        Compare.deserialize(&bytes, &SESSION)?,
+        options,
         CompareOptions::new(CompareOperator::Lt, CompareMode::TOTAL_ORDER)
+    );
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    assert_eq!(
+        Compare.return_dtype(&options, &[float.clone(), float])?,
+        DType::Bool(Nullability::NonNullable)
+    );
+    Ok(())
+}
+
+/// An explicit empty `CompareMode` deserializes as [`CompareMode::UNSPECIFIED`], allowing
+/// non-float comparisons while rejecting float comparisons.
+#[test]
+fn compare_options_with_empty_mode_reject_float_comparisons() -> VortexResult<()> {
+    let bytes = pb::CompareOpts {
+        op: pb::compare_opts::CompareOp::Lt.into(),
+        mode: Some(pb::CompareMode { orders: vec![] }),
+    }
+    .encode_to_vec();
+
+    let options = Compare.deserialize(&bytes, &SESSION)?;
+    assert_eq!(
+        options,
+        CompareOptions::new(CompareOperator::Lt, CompareMode::UNSPECIFIED)
+    );
+
+    let int = DType::Primitive(PType::I64, Nullability::NonNullable);
+    assert_eq!(
+        Compare.return_dtype(&options, &[int.clone(), int])?,
+        DType::Bool(Nullability::NonNullable)
+    );
+
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let error = Compare
+        .return_dtype(&options, &[float.clone(), float])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires an explicit float order"),
+        "{error}"
     );
     Ok(())
 }
 
 /// A later version can write an order that this version does not know: a new float order, or the
 /// order of another type, which decodes as an entry without a value. The read must fail, because
-/// a comparison in another order gives wrong rows. A mode without a float order, or with two,
-/// is also not valid.
+/// a comparison in another order gives wrong rows. Duplicate orders are also invalid.
 #[rstest]
 #[case::unknown_float_order(vec![float_order(99)], "unknown float order code: 99")]
 #[case::unknown_type(
     vec![float_order(0), pb::compare_mode::TypeOrder { order: None }],
     "compare mode has the order of an unknown type"
 )]
-#[case::no_float_order(vec![], "compare mode has no float order")]
 #[case::two_float_orders(
     vec![float_order(0), float_order(2)],
     "compare mode has more than one float order"
@@ -1912,5 +1967,46 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     ));
     assert!(!comparable(&DType::Variant(Nullability::NonNullable)));
 
+    Ok(())
+}
+
+#[test]
+fn unspecified_order_rejects_empty_and_null_float_arrays() {
+    let dtype = DType::Primitive(PType::F64, Nullability::Nullable);
+    for len in [0, 1] {
+        let array = ConstantArray::new(Scalar::null(dtype.clone()), len).into_array();
+        let error = Compare::try_new(
+            array.clone(),
+            array,
+            CompareOperator::Eq,
+            CompareMode::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an explicit float order"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn float_order_is_required_inside_nested_types() -> VortexResult<()> {
+    let float = DType::Primitive(PType::F64, Nullability::NonNullable);
+    let integer = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let compare = |dtype: DType, mode| {
+        let array = ConstantArray::new(Scalar::null(dtype), 1).into_array();
+        Compare::try_new(array.clone(), array, CompareOperator::Eq, mode)
+    };
+    for dtype in [
+        DType::List(Arc::new(float.clone()), Nullability::Nullable),
+        DType::struct_([("value", float)], Nullability::Nullable),
+    ] {
+        assert!(compare(dtype.clone(), CompareMode::default()).is_err());
+        compare(dtype, CompareMode::TOTAL_ORDER)?;
+    }
+    let ints = DType::List(Arc::new(integer), Nullability::Nullable);
+    compare(ints, CompareMode::default())?;
     Ok(())
 }
