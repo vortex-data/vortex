@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import IO, TYPE_CHECKING, final
 
 import pyarrow as pa
@@ -212,6 +213,7 @@ class VortexFile:
         expr: Expr | None = None,
         limit: int | None = None,
         indices: Array | None = None,
+        row_range: tuple[int, int] | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> ArrayIterator:
@@ -227,6 +229,8 @@ class VortexFile:
             The maximum number of rows to read after filtering. If None, read all rows.
         indices : :class:`vortex.Array` | None
             The indices of the rows to read. Must be sorted and non-null.
+        row_range : tuple[int, int] | None
+            Half-open ``[start, stop)`` row range within the file to scan.
         batch_size : :class:`int` | None
             The number of rows to read per chunk.
         concurrency : :class:`int` | None
@@ -300,7 +304,13 @@ class VortexFile:
           ]
         """
         return self._file.scan(
-            projection, expr=expr, limit=limit, indices=indices, batch_size=batch_size, concurrency=concurrency
+            projection,
+            expr=expr,
+            limit=limit,
+            indices=indices,
+            row_range=row_range,
+            batch_size=batch_size,
+            concurrency=concurrency,
         )
 
     def to_repeated_scan(
@@ -314,6 +324,9 @@ class VortexFile:
         concurrency: int | None = None,
     ) -> RepeatedScan:
         """Prepare a scan of the Vortex file for repeated reads, returning a :class:`vortex.RepeatedScan`.
+
+        .. deprecated::
+            Use :meth:`VortexFile.scan` or :meth:`VortexFile.to_arrow` with ``row_range`` instead.
 
         Parameters
         ----------
@@ -329,6 +342,12 @@ class VortexFile:
             The maximum number of splits each execution fetches and decodes ahead of the consumer.
             By default, four per worker thread.
         """
+        warnings.warn(
+            "VortexFile.to_repeated_scan() is deprecated and will be removed in a future release. "
+            "Use VortexFile.scan(..., row_range=...) or VortexFile.to_arrow(..., row_range=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return RepeatedScan(
             self._file.prepare(
                 projection,
@@ -347,6 +366,7 @@ class VortexFile:
         limit: int | None = None,
         expr: Expr | None = None,
         indices: Array | None = None,
+        row_range: tuple[int, int] | None = None,
         batch_size: int | None = None,
         schema: pa.Schema | None = None,
         concurrency: int | None = None,
@@ -362,6 +382,8 @@ class VortexFile:
             The predicate used to filter rows. The filter columns need not appear in the projection.
         indices : :class:`vortex.Array` | None
             The indices of the rows to read. Must be strictly increasing and non-null.
+        row_range : tuple[int, int] | None
+            Half-open ``[start, stop)`` row range within the file to scan.
         batch_size : :class:`int` | None
             The number of rows to read per chunk.
         schema : :class:`pyarrow.Schema` | None
@@ -399,6 +421,7 @@ class VortexFile:
             expr=expr,
             limit=limit,
             indices=indices,
+            row_range=row_range,
             batch_size=batch_size,
             schema=schema,
             concurrency=concurrency,

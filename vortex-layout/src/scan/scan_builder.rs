@@ -39,13 +39,14 @@ use crate::LayoutReaderRef;
 use crate::analysis::referenced_field_paths;
 use crate::layouts::row_idx::RowIdx;
 use crate::layouts::row_idx::RowIdxLayoutReader;
+use crate::scan::execute::ScanPlan;
+pub use crate::scan::execute::ScanTasks;
+use crate::scan::execute::SplitConcurrency;
+use crate::scan::execute::check_row_range;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::metrics::ScanMetrics;
 use crate::scan::metrics::ScanUsage;
-use crate::scan::repeated_scan::RepeatedScan;
-use crate::scan::repeated_scan::ScanTasks;
-use crate::scan::repeated_scan::SplitConcurrency;
 use crate::scan::split_by::SplitBy;
 use crate::scan::splits::Splits;
 use crate::scan::splits::attempt_split_ranges;
@@ -74,8 +75,8 @@ pub struct ScanBuilder<A> {
     selection: Selection,
     /// How to split the file for concurrent processing.
     split_by: SplitBy,
-    /// Precomputed full-file natural split boundaries; when set, [`prepare`](Self::prepare)
-    /// uses them instead of walking the layout.
+    /// Precomputed full-file natural split boundaries; when set, execution uses them instead of
+    /// walking the layout.
     natural_splits: Option<Arc<[u64]>>,
     /// The number of splits to make progress on concurrently **per-thread**.
     concurrency: SplitConcurrency,
@@ -179,6 +180,12 @@ impl<A: 'static + Send> ScanBuilder<A> {
         self
     }
 
+    /// Restrict scanning to an optional contiguous row range.
+    pub fn with_some_row_range(mut self, row_range: Option<Range<u64>>) -> Self {
+        self.row_range = row_range;
+        self
+    }
+
     /// Apply a row selection to the selected row range.
     pub fn with_selection(mut self, selection: Selection) -> Self {
         self.selection = selection;
@@ -204,9 +211,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
     }
 
     /// Supply precomputed full-file natural split boundaries (see
-    /// [`full_file_splits`](Self::full_file_splits)) so [`prepare`](Self::prepare) reuses them
-    /// instead of walking the layout. Callers translating external partitions into row ranges
-    /// can compute the boundaries once per file and share them across partitions.
+    /// [`full_file_splits`](Self::full_file_splits)) so scan planning reuses them instead of
+    /// walking the layout. Callers translating external partitions into row ranges can compute
+    /// the boundaries once per file and share them across partitions.
     ///
     /// Takes precedence over [`with_split_by`](Self::with_split_by); boundaries outside the
     /// scan's row range are clamped during execution. Boundaries must be strictly increasing.
@@ -222,9 +229,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Compute the full-file natural split boundaries for the fields referenced by this scan's
     /// projection and filter, ignoring any configured row range.
     ///
-    /// These are the boundaries [`prepare`](Self::prepare) derives for a whole-file scan; hand
-    /// them back via [`with_natural_splits`](Self::with_natural_splits) to skip the layout walk
-    /// in `prepare`.
+    /// These are the boundaries derived for a whole-file scan; hand them back via
+    /// [`with_natural_splits`](Self::with_natural_splits) to skip the layout walk on subsequent
+    /// scans.
     pub fn full_file_splits(&self) -> VortexResult<Vec<u64>> {
         let field_mask = referenced_field_masks(&self.projection, self.filter.as_ref())?;
         self.split_by.splits(
@@ -267,7 +274,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Adds the resource usage of this scan to `usage`.
     ///
     /// The caller owns the scope. Share one value across scans to get the total of a partition or
-    /// a query. A prepared [`RepeatedScan`] adds every execution to the same value.
+    /// a query.
     pub fn with_usage(self, usage: Arc<ScanUsage>) -> Self {
         self.with_some_usage(Some(usage))
     }
@@ -303,16 +310,12 @@ impl<A: 'static + Send> ScanBuilder<A> {
     }
 
     /// Add or clear the maximum number of rows returned after filtering.
-    ///
-    /// A prepared [`RepeatedScan`] applies the limit to each of its executions independently.
     pub fn with_some_limit(mut self, limit: Option<u64>) -> Self {
         self.limit = limit.map(ScanLimit::PerExecution);
         self
     }
 
     /// Set the maximum number of rows returned after filtering.
-    ///
-    /// A prepared [`RepeatedScan`] applies the limit to each of its executions independently.
     pub fn with_limit(self, limit: u64) -> Self {
         self.with_some_limit(Some(limit))
     }
@@ -358,17 +361,16 @@ impl<A: 'static + Send> ScanBuilder<A> {
         }
     }
 
-    /// Rewrite range comparisons in the filter into betweens, compute split ranges, and return an
-    /// executable repeated scan.
-    pub fn prepare(self) -> VortexResult<RepeatedScan<A>> {
+    /// Rewrite range comparisons in the filter into betweens, compute split ranges, and return the
+    /// resolved execution plan.
+    fn into_plan(self) -> VortexResult<ScanPlan<A>> {
         // Validate split configuration before selecting the range strategy so empty row ranges,
         // sparse selections, and natural splits fail consistently with full scans.
         self.split_by.validate()?;
+        check_row_range(self.row_range.as_ref(), self.layout_reader.row_count())?;
 
-        let dtype = self.dtype()?;
-
-        // Spin up the root layout reader, and wrap it in a FilterLayoutReader to perform
-        // conjunction splitting if a filter is provided.
+        // Spin up the root layout reader, and wrap it in a RowIdxLayoutReader if the scan uses
+        // `#row_idx`.
         let mut layout_reader = self.layout_reader;
 
         // Enrich the layout reader to support RowIdx expressions if scan uses #row_idx.
@@ -413,22 +415,25 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 )
             };
 
-        Ok(RepeatedScan::new(
-            self.session.clone(),
+        Ok(ScanPlan {
+            session: self.session,
             layout_reader,
-            bound_projection,
-            bound_filter,
-            self.ordered,
-            self.row_range,
-            self.selection,
+            projection: bound_projection,
+            filter: bound_filter,
+            ordered: self.ordered,
+            row_range: self.row_range,
+            selection: self.selection,
             splits,
-            self.concurrency,
-            self.map_fn,
-            self.usage,
-            self.metrics,
-            self.limit,
-            dtype,
-        ))
+            concurrency: self.concurrency,
+            map_fn: self.map_fn,
+            usage: self.usage,
+            metrics: self.metrics,
+            limit: self.limit,
+        })
+    }
+
+    fn into_stream_inner(self) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
+        self.into_plan()?.into_stream()
     }
 
     /// Constructs a task per row split of the scan, returned as a vector of futures.
@@ -436,7 +441,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
     /// Scans with row limits must use [`Self::into_stream`] or [`Self::into_iter`] so the scan
     /// can coordinate the limit across splits.
     pub fn build(self) -> VortexResult<ScanTasks<A>> {
-        self.prepare()?.execute(None)
+        self.into_plan()?.build_tasks()
     }
 
     /// Returns a [`Stream`] with tasks spawned onto the session's runtime handle.
@@ -494,7 +499,7 @@ impl<A: 'static + Send> Stream for LazyScanStream<A> {
                     // task: poll_next must only wait for and poll an already-constructed stream.
                     // This also keeps construction errors on the Preparing -> Error path rather
                     // than running construction on the caller's executor.
-                    let task = handle.spawn_cpu(move || builder.prepare()?.execute_stream(None));
+                    let task = handle.spawn_cpu(move || builder.into_stream_inner());
                     self.state = LazyScanState::Preparing(task);
                 }
                 LazyScanState::Preparing(task) => match ready!(Pin::new(task).poll(cx)) {
@@ -961,12 +966,11 @@ mod test {
         let filter = is_not_null(root()).bind(reader.dtype())?;
         let builder = ScanBuilder::new(session, reader);
         let mut stream = if filtered {
-            // Drive the prepared stream directly so its first poll must construct a split.
+            // Drive the resolved stream directly so its first poll must construct a split.
             builder
                 .with_filter(filter)
                 .with_limit(1)
-                .prepare()?
-                .execute_stream(None)?
+                .into_stream_inner()?
         } else {
             builder.into_stream()?.boxed()
         };
@@ -1160,7 +1164,7 @@ mod test {
     }
 
     #[test]
-    fn prepared_scan_limits_filtered_results() -> VortexResult<()> {
+    fn scan_limits_filtered_results() -> VortexResult<()> {
         let runtime = SingleThreadRuntime::default();
         let session = session_with_handle(runtime.handle());
         let reader = Arc::new(
@@ -1170,11 +1174,12 @@ mod test {
         );
         let filter = root().bind(reader.dtype())?;
 
-        let scan = ScanBuilder::new(session, reader)
-            .with_filter(filter)
-            .with_limit(3)
-            .prepare()?;
-        let values = collect_scan_values(scan.execute_array_iter(None, &runtime)?)?;
+        let values = collect_scan_values(
+            ScanBuilder::new(session, reader)
+                .with_filter(filter)
+                .with_limit(3)
+                .into_array_iter(&runtime)?,
+        )?;
         drain_runtime(&runtime);
 
         assert_eq!(values, [1, 3, 5]);
@@ -1219,7 +1224,7 @@ mod test {
     }
 
     #[test]
-    fn prepared_scan_split_futures_can_be_polled_in_reverse() -> VortexResult<()> {
+    fn scan_split_futures_can_be_polled_in_reverse() -> VortexResult<()> {
         let runtime = SingleThreadRuntime::default();
         let session = session_with_handle(runtime.handle());
         let projection_masks = Arc::new(Mutex::new(Vec::new()));
@@ -1230,10 +1235,10 @@ mod test {
                 .with_projection_masks(Arc::clone(&projection_masks)),
         );
         let filter = root().bind(reader.dtype())?;
-        let scan = ScanBuilder::new(session, reader)
+        let tasks = ScanBuilder::new(session, reader)
             .with_filter(filter)
-            .prepare()?;
-        let tasks = scan.execute(Some(1..7))?;
+            .with_row_range(1..7)
+            .build()?;
         assert!(projection_masks.lock().is_empty());
 
         let mut arrays = Vec::new();
@@ -1249,7 +1254,7 @@ mod test {
     #[rstest]
     #[case(false)]
     #[case(true)]
-    fn prepared_scan_split_futures_reject_limits(#[case] shared: bool) -> VortexResult<()> {
+    fn scan_split_futures_reject_limits(#[case] shared: bool) -> VortexResult<()> {
         let reader = Arc::new(TestLayoutReader::new(8).with_split_size(2));
         let builder = ScanBuilder::new(SCAN_SESSION.clone(), reader);
         let builder = if shared {
@@ -1258,7 +1263,7 @@ mod test {
             builder.with_limit(1)
         };
 
-        assert!(builder.prepare()?.execute(None).is_err());
+        assert!(builder.build().is_err());
         Ok(())
     }
 
@@ -1409,7 +1414,7 @@ mod test {
     }
 
     #[test]
-    fn prepare_rejects_zero_split_size_for_empty_range_and_sparse_selection() -> VortexResult<()> {
+    fn build_rejects_zero_split_size_for_empty_range_and_sparse_selection() -> VortexResult<()> {
         let runtime = SingleThreadRuntime::default();
         let session = session_with_handle(runtime.handle());
         let sparse_indices = StrictSortedBuffer::try_new(Buffer::from_iter([0u64, 2u64]))?;
@@ -1424,7 +1429,7 @@ mod test {
             )
             .with_row_range(0..0)
             .with_split_by(split_by)
-            .prepare()
+            .build()
             .err()
             .expect("empty row range should reject zero split size");
             assert!(empty_err.to_string().contains("must be greater than zero"));
@@ -1435,7 +1440,7 @@ mod test {
             )
             .with_selection(Selection::IncludeByIndex(sparse_indices.clone()))
             .with_split_by(split_by)
-            .prepare()
+            .build()
             .err()
             .expect("sparse selection should reject zero split size");
             assert!(sparse_err.to_string().contains("must be greater than zero"));

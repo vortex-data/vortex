@@ -133,19 +133,20 @@ async fn test_scan_rejection_counters(
     assert!(!file.can_prune(&predicate)?);
 
     let registry = Arc::new(DefaultMetricsRegistry::default());
+    let metrics = ScanMetrics::new(registry.as_ref());
     let usage = Arc::new(ScanUsage::default());
-    let scan = file
-        .scan()?
-        .with_split_by(SplitBy::RowCount(2))
-        .with_filter(predicate.bind(file.dtype())?)
-        .with_some_limit(limit)
-        .with_metrics_registry(Arc::<DefaultMetricsRegistry>::clone(&registry))
-        .with_usage(Arc::clone(&usage))
-        .map(|_| -> VortexResult<()> { panic!("rejected splits must not reach the mapper") })
-        .prepare()?;
+    let filter = predicate.bind(file.dtype())?;
 
     for execution in 1..=2 {
-        let stream = scan.execute_stream(None)?;
+        let stream = file
+            .scan()?
+            .with_split_by(SplitBy::RowCount(2))
+            .with_filter(filter.clone())
+            .with_some_limit(limit)
+            .with_scan_metrics(metrics.clone())
+            .with_usage(Arc::clone(&usage))
+            .map(|_| -> VortexResult<()> { panic!("rejected splits must not reach the mapper") })
+            .into_stream()?;
         futures::pin_mut!(stream);
         assert!(stream.next().await.is_none());
 
@@ -202,18 +203,18 @@ async fn test_scan_whole_file_rejection() -> VortexResult<()> {
     assert!(file.can_prune(&predicate)?);
 
     let usage = Arc::new(ScanUsage::default());
-    let scan = file
-        .scan()?
-        .with_split_by(SplitBy::RowCount(2))
-        .with_filter(predicate.bind(file.dtype())?)
-        .with_usage(Arc::clone(&usage))
-        .prepare()?;
+    let filter = predicate.bind(file.dtype())?;
 
-    assert!(scan.execute(None)?.is_empty());
-    assert_usage(&usage, [0, 0, 0, 1, 1]);
-
-    assert!(scan.execute(None)?.is_empty());
-    assert_usage(&usage, [0, 0, 0, 2, 2]);
+    for execution in 1..=2 {
+        let tasks = file
+            .scan()?
+            .with_split_by(SplitBy::RowCount(2))
+            .with_filter(filter.clone())
+            .with_usage(Arc::clone(&usage))
+            .build()?;
+        assert!(tasks.is_empty());
+        assert_usage(&usage, [0, 0, 0, execution, execution]);
+    }
     Ok(())
 }
 
@@ -246,13 +247,13 @@ async fn test_scan_limit_counters(
 ) -> VortexResult<()> {
     let file = scan_file([[0, 1], [10, 11], [90, 91], [100, 101]]).await?;
     let usage = Arc::new(ScanUsage::default());
-    let mut stream = file
+    let stream = file
         .scan()?
         .with_split_by(SplitBy::RowCount(2))
         .with_limit(limit)
         .with_usage(Arc::clone(&usage))
-        .prepare()?
-        .execute_stream(None)?;
+        .into_stream()?;
+    futures::pin_mut!(stream);
 
     let mut actual_rows = 0;
     while let Some(array) = stream.next().await {
@@ -275,17 +276,18 @@ async fn test_scan_filtered_limit_counters(
 ) -> VortexResult<()> {
     let file = scan_file([[0, 1], [10, 11], [90, 91], [100, 101]]).await?;
     let usage = Arc::new(ScanUsage::default());
-    let scan = file
-        .scan()?
-        .with_split_by(SplitBy::RowCount(8))
-        .with_filter(gt_eq(col("value"), lit(0i32)).bind(file.dtype())?)
-        .with_limit(limit)
-        .with_usage(Arc::clone(&usage))
-        .map(|array| Ok(array.len()))
-        .prepare()?;
+    let filter = gt_eq(col("value"), lit(0i32)).bind(file.dtype())?;
 
     for execution in 1..=2 {
-        let mut stream = scan.execute_stream(None)?;
+        let stream = file
+            .scan()?
+            .with_split_by(SplitBy::RowCount(8))
+            .with_filter(filter.clone())
+            .with_limit(limit)
+            .with_usage(Arc::clone(&usage))
+            .map(|array| Ok(array.len()))
+            .into_stream()?;
+        futures::pin_mut!(stream);
         let mut rows = 0;
         while let Some(count) = stream.next().await {
             rows += count?;
@@ -359,15 +361,17 @@ async fn test_scan_dynamic_file_rejection() -> VortexResult<()> {
         true,
         col("value"),
     );
-    let scan = file
-        .scan()?
-        .with_split_by(SplitBy::RowCount(2))
-        .with_filter(and(predicate.clone(), predicate).bind(file.dtype())?)
-        .with_usage(Arc::clone(&usage))
-        .prepare()?;
+    let filter = and(predicate.clone(), predicate).bind(file.dtype())?;
+    let build = || {
+        file.scan()?
+            .with_split_by(SplitBy::RowCount(2))
+            .with_filter(filter.clone())
+            .with_usage(Arc::clone(&usage))
+            .build()
+    };
 
     // Four splits observe the file rejection, but it counts once for the execution.
-    let tasks = scan.execute(None)?;
+    let tasks = build()?;
     assert_eq!(tasks.len(), 4);
     bound.store(200, Ordering::Relaxed);
     for task in tasks {
@@ -375,12 +379,12 @@ async fn test_scan_dynamic_file_rejection() -> VortexResult<()> {
     }
     assert_usage(&usage, [4, 0, 0, 1, 1]);
 
-    assert!(scan.execute(None)?.is_empty());
+    assert!(build()?.is_empty());
     assert_usage(&usage, [4, 0, 0, 2, 2]);
 
     bound.store(50, Ordering::Relaxed);
     let mut rows = 0;
-    for task in scan.execute(None)? {
+    for task in build()? {
         if let Some(array) = task.await? {
             rows += array.len();
         }
@@ -396,13 +400,13 @@ async fn test_scan_registry_size_is_constant() -> VortexResult<()> {
     let registry = Arc::new(DefaultMetricsRegistry::default());
     let metrics = ScanMetrics::new(registry.as_ref());
     for _ in 0..100 {
-        let scan = file
+        let tasks = file
             .scan()?
             .with_split_by(SplitBy::RowCount(2))
             .with_filter(eq(col("value"), lit(50i32)).bind(file.dtype())?)
             .with_scan_metrics(metrics.clone())
-            .prepare()?;
-        for task in scan.execute(None)? {
+            .build()?;
+        for task in tasks {
             assert!(task.await?.is_none());
         }
         assert_eq!(registry.snapshot().len(), 5);
