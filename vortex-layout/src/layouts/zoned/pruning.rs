@@ -124,6 +124,14 @@ impl PruningState {
         self.spec.zone_len() as u64
     }
 
+    pub(super) fn can_prune_without_io(&self, expr: &BoundExpression) -> bool {
+        self.zone_map
+            .get()
+            .is_some_and(|table| matches!(table.peek(), Some(Ok(_))))
+            || self.lazy_children.leaf_is_resident(self.zones_child)
+            || self.pruning_predicate(expr).is_none()
+    }
+
     /// The futures the zone map prunes `expr` with, or `None` if `expr` has no pruning predicate
     /// that reads a statistic the zone map stores. A zone map cannot prune any other filter, so
     /// its table is not read for one.

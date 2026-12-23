@@ -28,6 +28,10 @@ impl UsageSegmentSource {
 }
 
 impl SegmentSource for UsageSegmentSource {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.inner.is_resident(id)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let usage = Arc::clone(&self.usage);
 

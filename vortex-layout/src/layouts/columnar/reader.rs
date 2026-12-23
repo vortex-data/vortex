@@ -663,6 +663,25 @@ impl LayoutReader for ColumnarReader {
         Ok(())
     }
 
+    fn can_prune_without_io(&self, rows: &Range<u64>, expr: &BoundExpression) -> bool {
+        let Ok(partitioned) = self.partition_expr(expr, PartitionMode::Pruning) else {
+            return false;
+        };
+        match &*partitioned {
+            Partitioned::Single(name, partition) => self
+                .field_reader(name)
+                .is_ok_and(|reader| reader.can_prune_without_io(rows, partition)),
+            // Only AND and OR recurse into multi-field predicates during pruning.
+            Partitioned::Multi(_) => match expr.as_opt::<Boolean>() {
+                Some(BooleanOperator::And | BooleanOperator::Or) => expr
+                    .children()
+                    .iter()
+                    .all(|child| self.can_prune_without_io(rows, child)),
+                _ => true,
+            },
+        }
+    }
+
     fn pruning_evaluation(
         &self,
         row_range: &Range<u64>,

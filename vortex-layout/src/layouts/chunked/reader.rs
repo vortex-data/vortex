@@ -292,6 +292,13 @@ impl LayoutReader for ChunkedReader {
         Ok(())
     }
 
+    fn can_prune_without_io(&self, rows: &Range<u64>, expr: &BoundExpression) -> bool {
+        self.ranges(rows).all(|(idx, _, range, _)| {
+            self.chunk_reader(idx)
+                .is_ok_and(|reader| reader.can_prune_without_io(&range, expr))
+        })
+    }
+
     fn pruning_evaluation(
         &self,
         row_range: &Range<u64>,
