@@ -17,6 +17,7 @@ use vortex::error::vortex_ensure;
 use vortex::expr::stats::Precision::Absent;
 use vortex::expr::stats::Precision::Exact;
 use vortex::expr::stats::Precision::Inexact;
+use vortex::file::FileFieldIds;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::io::compat::Compat;
@@ -32,11 +33,18 @@ use crate::RUNTIME;
 use crate::box_wrapper;
 use crate::dtype::vx_dtype;
 use crate::error::try_or;
+use crate::error::try_or_default;
 use crate::error::vx_error;
 use crate::scan::vx_estimate;
 use crate::scan::vx_estimate_type;
 use crate::session::vx_session;
 use crate::string::vx_view;
+
+#[derive(Clone)]
+pub(crate) struct DataSourceWithFieldIds {
+    pub(crate) inner: MultiLayoutDataSource,
+    pub(crate) field_ids: FileFieldIds,
+}
 
 // MultiLayoutDataSource's fields are Arc'd inside
 box_wrapper!(
@@ -47,7 +55,7 @@ box_wrapper!(
     /// may be requested from a single vx_data_source.
     ///
     /// Copying a vx_data_source via vx_data_source_clone is a cheap operation.
-    MultiLayoutDataSource,
+    DataSourceWithFieldIds,
     vx_data_source
 );
 
@@ -120,8 +128,11 @@ unsafe fn data_source_new(
         };
     }
 
-    let data_source = RUNTIME.block_on(data_source.build())?;
-    Ok(vx_data_source::new(data_source))
+    let (inner, field_ids) = RUNTIME.block_on(data_source.build_with_field_ids())?;
+    Ok(vx_data_source::new(DataSourceWithFieldIds {
+        inner,
+        field_ids,
+    }))
 }
 
 /// Create a data source.
@@ -161,6 +172,11 @@ pub unsafe extern "C" fn vx_data_source_new_buffer(
             unsafe { slice::from_raw_parts(buffer.cast::<u8>(), buffer_len) };
         let buffer = ByteBuffer::from(Bytes::from_static(bytes));
         let file = session.open_options().open_buffer(buffer)?;
+        let field_ids = match file.field_ids() {
+            Ok(Some(ids)) => FileFieldIds::Present(Arc::new(ids.clone())),
+            Ok(None) => FileFieldIds::Absent,
+            Err(err) => FileFieldIds::Unsupported(Arc::from(err.to_string())),
+        };
         let ds = MultiLayoutDataSource::new_with_first(
             file.layout_reader()?,
             Vec::new(),
@@ -168,7 +184,10 @@ pub unsafe extern "C" fn vx_data_source_new_buffer(
             session,
         );
 
-        Ok(vx_data_source::new(ds))
+        Ok(vx_data_source::new(DataSourceWithFieldIds {
+            inner: ds,
+            field_ids,
+        }))
     })
 }
 
@@ -187,7 +206,88 @@ pub unsafe extern "C" fn vx_data_source_dtype(ds: *const vx_data_source) -> *con
     let Ok(ds) = vx_data_source::try_as_ref(ds) else {
         return ptr::null();
     };
-    vx_dtype::new(ds.dtype().clone())
+    vx_dtype::new(ds.inner.dtype().clone())
+}
+
+/// Returns true if the data source's first file carries a standardized `vortex:field_ids` segment
+/// (including if its encoding is newer than this reader supports).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_data_source_has_field_ids(ds: *const vx_data_source) -> bool {
+    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        return false;
+    };
+    ds.field_ids.is_present()
+}
+
+/// Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
+///
+/// If the file carries a `vortex:field_ids` segment with an unsupported future encoding or invalid
+/// payload, returns 0 and sets `error_out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_data_source_field_ids_len(
+    ds: *const vx_data_source,
+    error_out: *mut *mut vx_error,
+) -> usize {
+    try_or_default(error_out, || {
+        let ds = vx_data_source::try_as_ref(ds)?;
+        Ok(ds.field_ids.as_result()?.map_or(0, |ids| ids.len()))
+    })
+}
+
+/// Copies the data source's pre-order field IDs into caller-provided buffers.
+///
+/// `len` must equal `vx_data_source_field_ids_len(ds, error_out)`. When `len > 0`, `ids_out` must
+/// point to a buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is
+/// non-NULL and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first
+/// validity bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
+///
+/// Returns `false` if `ds` has no field IDs (without setting `error_out`), or returns `false` and
+/// sets `error_out` if `ds` is NULL, `len` does not match, `ids_out` is NULL when `len > 0`, or
+/// the file's `vortex:field_ids` segment uses an unsupported future encoding.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_data_source_get_field_ids(
+    ds: *const vx_data_source,
+    ids_out: *mut i32,
+    validity_out: *mut u8,
+    len: usize,
+    error_out: *mut *mut vx_error,
+) -> bool {
+    try_or(error_out, false, || {
+        let ds = vx_data_source::try_as_ref(ds)?;
+        let Some(field_ids) = ds.field_ids.as_result()? else {
+            return Ok(false);
+        };
+        vortex_ensure!(
+            len == field_ids.len(),
+            "field_ids buffer length ({len}) does not match expected slot count ({})",
+            field_ids.len()
+        );
+        if len == 0 {
+            return Ok(true);
+        }
+        vortex_ensure!(!ids_out.is_null(), "null ids_out with non-zero length");
+
+        // The caller supplies writable storage, which need not be initialized yet.
+        for (byte, slots) in field_ids.slots().chunks(8).enumerate() {
+            let mut bits = 0u8;
+            for (bit, slot) in slots.iter().enumerate() {
+                let value = match slot {
+                    Some(id) => {
+                        bits |= 1 << bit;
+                        id.as_i32()
+                    }
+                    None => 0,
+                };
+                // SAFETY: The slot index is below the checked output length.
+                unsafe { ids_out.add(byte * 8 + bit).write(value) };
+            }
+            if !validity_out.is_null() {
+                // SAFETY: The caller provides one byte for every group of up to eight slots.
+                unsafe { validity_out.add(byte).write(bits) };
+            }
+        }
+        Ok(true)
+    })
 }
 
 /// Write data source's row count estimate into "row_count".
@@ -204,7 +304,7 @@ pub unsafe extern "C" fn vx_data_source_get_row_count(
         rc.r#type = vx_estimate_type::VX_ESTIMATE_UNKNOWN;
         return;
     };
-    match ds.row_count() {
+    match ds.inner.row_count() {
         Exact(rows) => {
             rc.r#type = vx_estimate_type::VX_ESTIMATE_EXACT;
             rc.estimate = rows;

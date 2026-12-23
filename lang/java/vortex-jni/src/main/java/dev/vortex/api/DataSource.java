@@ -151,12 +151,25 @@ public final class DataSource implements AutoCloseable {
         return new DataSource(session, pointer);
     }
 
-    /** Arrow schema of the data source (and of scans produced from it). */
-    public synchronized Schema arrowSchema(BufferAllocator allocator) {
+    /** Returns the Arrow schema, omitting field IDs if their encoding cannot be read. */
+    public Schema arrowSchema(BufferAllocator allocator) {
+        return arrowSchema(allocator, false);
+    }
+
+    /**
+     * Returns the Arrow schema inferred from the first discovered file. Set {@code strictFieldIds} to reject unreadable
+     * field ID metadata in that file. Missing IDs are valid in either mode. For a glob or list, later files open
+     * lazily. This method does not validate their mappings. To check every file, open each path separately and compare
+     * the returned schemas.
+     */
+    public synchronized Schema arrowSchema(BufferAllocator allocator, boolean strictFieldIds) {
         if (closed) {
             throw new IllegalStateException("data source is closed");
         }
         try (ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
+            if (strictFieldIds) {
+                NativeDataSource.validateFieldIds(pointer);
+            }
             NativeDataSource.arrowSchema(session.nativePointer(), pointer, schema.memoryAddress());
             return Data.importSchema(allocator, schema, null);
         } finally {

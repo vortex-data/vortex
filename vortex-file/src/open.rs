@@ -30,6 +30,9 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::DeserializeStep;
 use crate::EOF_SIZE;
+use crate::FIELD_IDS_METADATA_KEY;
+use crate::FieldIds;
+use crate::FileFieldIds;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
@@ -66,6 +69,8 @@ pub struct VortexOpenOptions {
     dtype: Option<DType>,
     /// An optional, externally provided, file layout.
     footer: Option<Footer>,
+    /// An optional, externally provided, [`FieldIds`] mapping.
+    field_ids: Option<FileFieldIds>,
     /// Whether to include user-defined metadata segments when opening the file.
     include_metadata: bool,
     /// A metrics registry for the file.
@@ -89,6 +94,7 @@ pub trait OpenOptionsSessionExt:
             file_size: None,
             dtype: None,
             footer: None,
+            field_ids: None,
             include_metadata: false,
             metrics_registry: None,
             labels: Vec::default(),
@@ -184,6 +190,24 @@ impl VortexOpenOptions {
         self
     }
 
+    /// Configure a known [`FieldIds`] mapping.
+    ///
+    /// When opening a file with a cached [`Footer`], supplying known field IDs avoids reading
+    /// the [`FIELD_IDS_METADATA_KEY`] segment again.
+    pub fn with_field_ids(mut self, field_ids: impl Into<Arc<FieldIds>>) -> Self {
+        self.field_ids = Some(FileFieldIds::Present(field_ids.into()));
+        self
+    }
+
+    pub(crate) fn has_supplied_field_ids(&self) -> bool {
+        self.field_ids.is_some()
+    }
+
+    pub(crate) fn with_cached_field_ids(mut self, field_ids: FileFieldIds) -> Self {
+        self.field_ids = Some(field_ids);
+        self
+    }
+
     /// Include user-defined metadata segments when opening the file.
     ///
     /// By default, opening a file reads only the metadata required to interpret the layout.
@@ -259,6 +283,7 @@ impl VortexOpenOptions {
 
         let cache_layout_reader = self.cache_layout_reader;
         let include_metadata = self.include_metadata;
+        let provided_field_ids = self.field_ids.clone();
         let mut opts = self.with_initial_read_size(0);
 
         let footer = match opts.footer.take() {
@@ -269,12 +294,15 @@ impl VortexOpenOptions {
 
         let segment_source: Arc<dyn SegmentSource> =
             Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
-        let metadata = if include_metadata {
-            block_on(resolve_metadata(&footer, Arc::clone(&segment_source)))?
-        } else {
-            Arc::new(HashMap::new())
-        };
-        let file = VortexFile::new(footer, segment_source, opts.session).with_metadata(metadata);
+        let (metadata, field_ids) = block_on(resolve_metadata_and_field_ids(
+            &footer,
+            Arc::clone(&segment_source),
+            include_metadata,
+            provided_field_ids,
+        ))?;
+        let file = VortexFile::new(footer, segment_source, opts.session)
+            .with_metadata(metadata)
+            .with_field_ids(field_ids);
         Ok(if cache_layout_reader {
             file.with_caching()
         } else {
@@ -346,13 +374,16 @@ impl VortexOpenOptions {
             segment_source,
         ));
 
-        let metadata = if self.include_metadata {
-            resolve_metadata(&footer, Arc::clone(&segment_source)).await?
-        } else {
-            Arc::new(HashMap::new())
-        };
-        let file =
-            VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        let (metadata, field_ids) = resolve_metadata_and_field_ids(
+            &footer,
+            Arc::clone(&segment_source),
+            self.include_metadata,
+            self.field_ids,
+        )
+        .await?;
+        let file = VortexFile::new(footer, segment_source, self.session.clone())
+            .with_metadata(metadata)
+            .with_field_ids(field_ids);
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -459,14 +490,65 @@ impl VortexOpenOptions {
     }
 }
 
+async fn resolve_metadata_and_field_ids(
+    footer: &Footer,
+    segment_source: Arc<dyn SegmentSource>,
+    include_metadata: bool,
+    provided_field_ids: Option<FileFieldIds>,
+) -> VortexResult<(Arc<HashMap<String, ByteBuffer>>, FileFieldIds)> {
+    if let Some(FileFieldIds::Present(ids)) = &provided_field_ids {
+        ids.validate_for_dtype(footer.dtype())?;
+    }
+
+    let decode_field_ids = |bytes: &[u8]| match FieldIds::from_bytes(bytes, footer.dtype()) {
+        Ok(ids) => FileFieldIds::Present(Arc::new(ids)),
+        Err(err) => FileFieldIds::Unsupported(Arc::from(err.to_string())),
+    };
+
+    if include_metadata {
+        let mut metadata =
+            resolve_metadata(footer, segment_source, provided_field_ids.is_some()).await?;
+        let field_ids = match (provided_field_ids, metadata.remove(FIELD_IDS_METADATA_KEY)) {
+            (Some(ids), _) => ids,
+            (None, Some(bytes)) => decode_field_ids(bytes.as_slice()),
+            (None, None) => FileFieldIds::Absent,
+        };
+        return Ok((Arc::new(metadata), field_ids));
+    }
+
+    if let Some(ids) = provided_field_ids {
+        return Ok((Arc::new(HashMap::new()), ids));
+    }
+
+    let first_metadata_id = footer.segment_map().len();
+    let Some((index, _)) = footer
+        .metadata_segments()
+        .enumerate()
+        .find(|(_, (key, _))| *key == FIELD_IDS_METADATA_KEY)
+    else {
+        return Ok((Arc::new(HashMap::new()), FileFieldIds::Absent));
+    };
+
+    let id = u32::try_from(first_metadata_id + index).map(SegmentId::from)?;
+    let handle = segment_source.request(id).await?;
+    let buffer = handle.try_into_host()?.await?;
+    Ok((
+        Arc::new(HashMap::new()),
+        decode_field_ids(buffer.as_slice()),
+    ))
+}
+
 async fn resolve_metadata(
     footer: &Footer,
     segment_source: Arc<dyn SegmentSource>,
-) -> VortexResult<Arc<HashMap<String, ByteBuffer>>> {
+    skip_field_ids: bool,
+) -> VortexResult<HashMap<String, ByteBuffer>> {
     let first_metadata_id = footer.segment_map().len();
     let requests = footer
         .metadata_segments()
         .enumerate()
+        // Enumerate first so skipping the cached segment never shifts the remaining IDs.
+        .filter(|(_, (key, _))| !skip_field_ids || *key != FIELD_IDS_METADATA_KEY)
         .map(|(index, (key, locator))| {
             let id = u32::try_from(first_metadata_id + index).map(SegmentId::from);
             let key = key.to_string();
@@ -486,7 +568,7 @@ async fn resolve_metadata(
         .into_iter()
         .collect::<HashMap<_, _>>();
 
-    Ok(Arc::new(metadata))
+    Ok(metadata)
 }
 
 #[cfg(feature = "object_store")]
@@ -536,6 +618,7 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::memory::BufferAllocatorRef;
     use vortex_array::memory::MemorySessionExt;
@@ -551,6 +634,7 @@ mod tests {
     #[cfg(feature = "object_store")]
     use vortex_io::segments::SegmentLocation;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::segments::CountingSegmentSource;
     #[cfg(feature = "object_store")]
     use vortex_layout::segments::MokaSegmentCache;
     #[cfg(feature = "object_store")]
@@ -560,6 +644,7 @@ mod tests {
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::FieldId;
     use crate::WriteOptionsSessionExt;
     use crate::footer::SegmentSpec;
 
@@ -696,15 +781,16 @@ mod tests {
         crate::register_default_encodings(&session);
         crate::enable_all_registered_array_encodings(&session);
 
+        let array = StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?
+            .into_array();
+        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(7))])?;
         let metadata = ByteBuffer::copy_from(vec![0x5a; INITIAL_READ_SIZE * 2]);
         let mut output = ByteBufferMut::empty();
         let summary = session
             .write_options()
             .with_metadata_segment("outside", metadata.clone())
-            .write(
-                &mut output,
-                Buffer::from(vec![1u32]).into_array().to_array_stream(),
-            )
+            .with_field_ids(ids.clone())
+            .write(&mut output, array.to_array_stream())
             .await?;
         let locator = *summary
             .footer()
@@ -722,6 +808,7 @@ mod tests {
             reads: Arc::clone(&default_reads),
         };
         let default_file = session.open_options().open_read(default_reader).await?;
+        assert_eq!(default_file.field_ids()?, Some(&ids));
         assert!(default_file.metadata_segment("outside").is_none());
         assert!(
             !default_reads
@@ -759,6 +846,34 @@ mod tests {
                 .contains(&(locator.offset, locator.length as usize))
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_field_ids_skip_only_the_reserved_segment() -> VortexResult<()> {
+        let session = test_session();
+        let array = StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?
+            .into_array();
+        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(7))])?;
+        let mut output = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_field_ids(ids.clone())
+            .with_metadata_segment("key", ByteBuffer::copy_from(b"value"))
+            .write(&mut output, array.to_array_stream())
+            .await?;
+        let file = session.open_options().open_buffer(output.freeze())?;
+        let source = CountingSegmentSource::new(file.segment_source());
+        let (metadata, cached) = resolve_metadata_and_field_ids(
+            file.footer(),
+            Arc::new(source.clone()),
+            true,
+            Some(FileFieldIds::Present(Arc::new(ids.clone()))),
+        )
+        .await?;
+        assert_eq!(source.requests(), 1);
+        assert_eq!(metadata["key"].as_slice(), b"value");
+        assert_eq!(cached.as_result()?, Some(&ids));
         Ok(())
     }
 

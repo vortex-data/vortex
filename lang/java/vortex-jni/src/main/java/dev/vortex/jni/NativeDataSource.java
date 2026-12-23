@@ -48,6 +48,8 @@ public final class NativeDataSource {
      */
     public static native void arrowSchema(long sessionPointer, long pointer, long schemaAddress);
 
+    public static native void validateFieldIds(long pointer);
+
     /**
      * Populate {@code out} with {@code [rows, cardinality]}. Cardinality is one of {@code 0=unknown},
      * {@code 1=estimate}, {@code 2=exact}.
