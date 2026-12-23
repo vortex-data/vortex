@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use arc_swap::ArcSwap;
+use arc_swap::Cache;
 use arc_swap::Guard;
 use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
@@ -68,6 +69,25 @@ type SessionVars = HashMap<TypeId, Arc<dyn VortexSessionVar>, IdHashBuilder>;
 
 /// The shared, copy-on-write store that publishes [`SessionVars`] snapshots.
 type SharedSessionVars = ArcSwapMap<TypeId, Arc<dyn VortexSessionVar>, IdHashBuilder>;
+
+/// A session snapshot revalidated on every read.
+///
+/// Retains the snapshot and its variables until the next read observes a replacement or this
+/// cache is dropped. Clones refresh independently from the same session.
+#[derive(Clone, Debug)]
+pub struct SessionCache(Cache<Arc<ArcSwap<SessionVars>>, Arc<SessionVars>>);
+
+impl SessionCache {
+    /// Read a variable from the current snapshot, returning `None` if it is absent.
+    pub fn read<V: VortexSessionVar, R>(&mut self, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.0.load().get(&TypeId::of::<V>()).map(|var| {
+            f(var
+                .as_any()
+                .downcast_ref::<V>()
+                .vortex_expect("Type mismatch - this is a bug"))
+        })
+    }
+}
 
 /// A reference to a session variable of type `V`, returned by [`SessionExt::get`] and
 /// [`SessionExt::get_opt`].
@@ -142,6 +162,11 @@ impl VortexSession {
     /// Create a new [`VortexSession`] with no session state.
     pub fn empty() -> Self {
         Self(SharedSessionVars::default())
+    }
+
+    /// Cache the session snapshot, revalidating it on each read.
+    pub fn cache(&self) -> SessionCache {
+        SessionCache(Cache::new(Arc::clone(&self.0.inner)))
     }
 
     /// Inserts a session variable of type `V`, unconditionally replacing any existing variable of
@@ -249,6 +274,7 @@ mod tests {
     use std::any::Any;
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
+    use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
 
@@ -290,6 +316,19 @@ mod tests {
     struct Other;
 
     impl SessionVar for Other {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct Retained(Arc<()>);
+
+    impl SessionVar for Retained {
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -382,6 +421,43 @@ mod tests {
 
         // Registration mutates the shared backing store.
         assert_eq!(clone.get::<Counter>().count, 7);
+    }
+
+    #[test]
+    fn cached_reads_observe_registration_and_reentrant_replacement() {
+        let session = VortexSession::empty();
+        let mut cache = session.cache();
+        assert_eq!(cache.read::<Counter, _>(|value| value.count), None);
+
+        session.register(Counter { count: 7 });
+        assert_eq!(cache.read::<Counter, _>(|value| value.count), Some(7));
+        let mut clone = cache.clone();
+        assert_eq!(
+            cache.read::<Counter, _>(|value| {
+                session.clone().register(Counter { count: 19 });
+                assert_eq!(session.get::<Counter>().count, 19);
+                value.count
+            }),
+            Some(7)
+        );
+        assert_eq!(cache.read::<Counter, _>(|value| value.count), Some(19));
+        assert_eq!(clone.read::<Counter, _>(|value| value.count), Some(19));
+    }
+
+    #[test]
+    fn cached_variables_are_released_on_refresh_or_drop() {
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let session = VortexSession::empty().with_some(Retained(token));
+        let mut cache = session.cache();
+        let clone = cache.clone();
+
+        session.register(Retained(Arc::new(())));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(cache.read::<Retained, _>(|value| *value.0), Some(()));
+        assert!(weak.upgrade().is_some());
+        drop(clone);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
