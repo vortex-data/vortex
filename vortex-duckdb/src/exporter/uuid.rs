@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex::array::Canonical;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::ExtensionArray;
+use vortex::array::arrays::FixedSizeBinaryArray;
 use vortex::array::arrays::extension::ExtensionArrayExt;
-use vortex::buffer::Buffer;
+use vortex::buffer::ByteBuffer;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure_eq;
 
@@ -17,8 +17,8 @@ use crate::exporter::validity;
 const UUID_BYTE_LEN: usize = 16;
 
 struct UuidExporter {
-    /// UUID_BYTE_LEN big-engian bytes
-    bytes: Buffer<u8>,
+    /// UUID_BYTE_LEN big-endian bytes.
+    bytes: ByteBuffer,
 }
 
 pub(crate) fn new_exporter(
@@ -29,18 +29,13 @@ pub(crate) fn new_exporter(
     let storage = ext
         .storage_array()
         .clone()
-        .execute::<Canonical>(ctx)?
-        .into_fixed_size_list();
+        .execute::<FixedSizeBinaryArray>(ctx)?;
     let parts = storage.into_data_parts();
 
     if parts.validity.definitely_all_null() {
         return Ok(all_invalid::new_exporter());
     }
-    let bytes = parts
-        .elements
-        .execute::<Canonical>(ctx)?
-        .into_primitive()
-        .to_buffer::<u8>();
+    let bytes = parts.values.try_into_host_sync()?;
     vortex_ensure_eq!(
         bytes.len(),
         len * UUID_BYTE_LEN,
@@ -79,8 +74,7 @@ mod tests {
     use vortex::array::IntoArray as _;
     use vortex::array::VortexSessionExecute as _;
     use vortex::array::arrays::ExtensionArray;
-    use vortex::array::arrays::FixedSizeListArray;
-    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::FixedSizeBinaryArray;
     use vortex::array::validity::Validity;
     use vortex::dtype::extension::ExtDType;
     use vortex::encodings::uuid::Uuid;
@@ -114,8 +108,8 @@ mod tests {
             ));
         }
         let validity = Validity::from_iter(uuids.iter().map(Option::is_some));
-        let storage = FixedSizeListArray::new(
-            PrimitiveArray::from_iter(bytes).into_array(),
+        let storage = FixedSizeBinaryArray::new(
+            ByteBuffer::from(bytes),
             UUID_BYTE_LEN as u32,
             validity,
             uuids.len(),

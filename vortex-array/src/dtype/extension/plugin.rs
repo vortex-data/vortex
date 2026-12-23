@@ -7,6 +7,7 @@ use std::sync::Arc;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::ArrayId;
 use crate::ArrayRef;
 use crate::dtype::DType;
 use crate::dtype::extension::ExtDType;
@@ -77,6 +78,24 @@ pub trait ExtPlugin: 'static + Send + Sync + Debug {
         session: &VortexSession,
     ) -> VortexResult<Option<ScalarValue>> {
         ScalarValue::from_proto(value, ext_dtype.storage_dtype(), session)
+    }
+
+    /// Returns a legacy extension dtype to serialize when `permits_array` forbids this extension's
+    /// current storage encoding, or `Ok(None)` when `ext_dtype` can be written as-is.
+    ///
+    /// Writers invoke this before serializing under older editions so that an extension type whose
+    /// in-memory storage migrated to a newer encoding can keep writing its legacy wire format
+    /// until the target edition permits the new encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if constructing the legacy extension dtype fails.
+    fn downgrade_dtype(
+        &self,
+        _ext_dtype: &ExtDTypeRef,
+        _permits_array: &dyn Fn(&ArrayId) -> bool,
+    ) -> VortexResult<Option<ExtDTypeRef>> {
+        Ok(None)
     }
 }
 

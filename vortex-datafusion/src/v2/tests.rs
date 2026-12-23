@@ -56,6 +56,8 @@ use datafusion_physical_plan::filter_pushdown::PushedDown;
 use futures::TryStreamExt;
 use rstest::rstest;
 use vortex::VortexSessionDefault;
+use vortex::array::ArrayVTable;
+use vortex::array::arrays::FixedSizeBinary;
 use vortex::buffer::ByteBufferMut;
 use vortex::dtype::Nullability;
 use vortex::dtype::session::DTypeSessionExt;
@@ -543,6 +545,13 @@ impl ExtensionFilterFixture {
             editions.declare_inclusion(EditionInclusion::new(
                 ComponentKind::DType,
                 &parent_dtype.id(),
+                edition,
+            ))?;
+            // AnyStorage embeds the exact child dtype in its own metadata. Its
+            // edition must permit the canonical storage of nested UUID values.
+            editions.declare_inclusion(EditionInclusion::new(
+                ComponentKind::Array,
+                &FixedSizeBinary.id(),
                 edition,
             ))?;
             self.session.enable_edition(edition)?;
