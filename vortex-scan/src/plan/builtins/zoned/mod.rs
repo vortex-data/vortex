@@ -400,7 +400,11 @@ fn pruned_zones(plan: &ZonedPlan) -> VortexResult<&Arc<PrunedZones>> {
 
 /// Builds the zone map from the zone table and proves the expression over it, one value per
 /// zone, keeping both on the plan.
-fn prune_zones(plan: &ZonedPlan, session: &VortexSession, table: ArrayRef) -> VortexResult<Mask> {
+pub fn prune_zones(
+    plan: &ZonedPlan,
+    session: &VortexSession,
+    table: ArrayRef,
+) -> VortexResult<Mask> {
     let table = table.execute::<StructArray>(&mut session.create_execution_ctx())?;
     let Some(column_dtype) = plan.pruning_column_dtype() else {
         vortex_bail!("Zone pruning needs a pruning plan");
@@ -490,11 +494,26 @@ impl PlanParentReduceRule<Zoned> for ExpressionZonedRule {
         _child_idx: usize,
         _session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
-        if child.is_pruning() || !is_zone_pruning(parent)? {
+        child.pruning_plan(parent, false)
+    }
+}
+
+impl ZonedPlan {
+    /// File pruning can consult single-zone tables only. Ordinary scans use all resolutions.
+    pub(crate) fn pruning_plan(
+        &self,
+        parent: &Plan<Eval>,
+        whole_column: bool,
+    ) -> VortexResult<Option<PlanRef>> {
+        if self.is_pruning() || !is_zone_pruning(parent)? {
             return Ok(None);
         }
-        let pruning = (0..child.zone_maps().len())
-            .filter_map(|idx| child.with_pruning(idx, parent.expression()).transpose())
+        let pruning = self
+            .zone_maps()
+            .iter()
+            .enumerate()
+            .filter(|(_, map)| !whole_column || map.zone_len() as u64 >= self.row_count())
+            .filter_map(|(idx, _)| self.with_pruning(idx, parent.expression()).transpose())
             .map(|pruning| pruning.map(Plan::into_plan))
             .collect::<VortexResult<_>>()?;
         any_of(pruning, parent.dtype(), parent.row_count()).map(Some)
@@ -554,7 +573,7 @@ fn inspect_stat_refs(expression: &BoundExpression) -> VortexResult<(bool, bool)>
 }
 
 /// Whether `expression` contains any unresolved [`StatFn`] node.
-pub(crate) fn contains_stat_fn(expression: &BoundExpression) -> VortexResult<bool> {
+pub fn contains_stat_fn(expression: &BoundExpression) -> VortexResult<bool> {
     Ok(inspect_stat_refs(expression)?.0)
 }
 

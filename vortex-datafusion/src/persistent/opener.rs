@@ -13,11 +13,13 @@ use arrow_array::RecordBatchOptions;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::SchemaRef;
+use datafusion_common::ColumnStatistics;
 use datafusion_common::DataFusionError;
 use datafusion_common::Result as DFResult;
 use datafusion_common::ScalarValue;
 use datafusion_common::arrow::array::RecordBatch;
 use datafusion_common::exec_datafusion_err;
+use datafusion_common::stats::Precision as DFPrecision;
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file_stream::FileOpenFuture;
@@ -34,6 +36,7 @@ use datafusion_physical_expr::utils::conjunction_opt;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
+use datafusion_physical_plan::expressions as df_expr;
 use datafusion_physical_plan::filter::batch_filter;
 use datafusion_physical_plan::limit::LimitStream;
 use datafusion_physical_plan::metrics::BaselineMetrics;
@@ -86,6 +89,7 @@ use crate::convert::exprs::ProcessedProjection;
 use crate::convert::exprs::ReadColumns;
 use crate::convert::exprs::raw_projection;
 use crate::convert::schema::calculate_physical_schema;
+use crate::convert::stats::aggregate_stats_to_df;
 use crate::convert::to_record_batch;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
@@ -118,7 +122,7 @@ pub(crate) struct VortexOpener {
     /// Filter expression used by DataFusion's FilePruner to eliminate files based on
     /// statistics and partition values without opening them.
     pub file_pruning_predicate: Option<PhysicalExprRef>,
-    pub file_pruning_cache: Arc<FilePruningCache>,
+    pub(super) file_pruning_cache: Arc<FilePruningCache>,
     pub expr_adapter_factory: Arc<dyn PhysicalExprAdapterFactory>,
     /// This is the table's schema without partition columns. It may contain fields which do
     /// not exist in the file, and are supplied by the `schema_adapter_factory`.
@@ -136,7 +140,7 @@ pub(crate) struct VortexOpener {
     /// To save on the overhead of reparsing FlatBuffers and rebuilding the layout tree, we cache
     /// a file reader the first time we read a file generation.
     pub layout_readers: Arc<FileCache<Weak<dyn LayoutReader>>>,
-    /// Shared V2 segment sources keyed by path with their object generation.
+    /// Shared segment sources keyed by path with their object generation.
     ///
     /// Partitions of one file read through one source, so a chunk straddling a partition
     /// boundary and the file's metadata segments are read once, as they are for V1 through the
@@ -304,42 +308,28 @@ impl FileOpener for VortexOpener {
                 .project_schema(self.table_schema.table_schema())?,
         );
         let session = self.session.clone();
-        let metrics_registry = Arc::clone(&self.metrics_registry);
+        let opener = self.clone();
         let scan_metrics = self.scan_metrics.clone();
-        let labels = vec![
-            Label::new(PATH_LABEL, file.path().to_string()),
-            Label::new(PARTITION_LABEL, self.partition.to_string()),
-        ];
 
         let mut projection = self.projection.clone();
         let (mut filter, dynamic_filters) = self.split_dynamic_filters();
         let read_columns = self.read_columns()?;
 
-        let reader = self.vortex_reader_factory.create_reader(&file, &session)?;
-
-        let reader =
-            InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
-
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
-        let reader_factory = Arc::clone(&self.vortex_reader_factory);
-        let file_metadata_cache = self
-            .file_metadata_cache
-            .as_ref()
-            .map(|cache| (Arc::clone(cache), self.cache_scope.clone()));
-
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
         let layout_readers = Arc::clone(&self.layout_readers);
-        let segment_sources = Arc::clone(&self.segment_sources);
         let scan_caches = Arc::clone(&self.scan_caches);
         let natural_splits = Arc::clone(&self.natural_splits);
-        let file_schemas = Arc::clone(&self.file_schemas);
         let has_output_ordering = self.has_output_ordering;
         let scan_concurrency = self.scan_concurrency;
         let chunk_budget = self.chunk_budget.clone();
         let scan_v2 = self.scan_v2;
-        let file_pruning_cache = (scan_v2 && self.table_schema.table_partition_cols().is_empty())
+        let file_pruning_cache = self
+            .table_schema
+            .table_partition_cols()
+            .is_empty()
             .then(|| Arc::clone(&self.file_pruning_cache));
 
         let expr_converter = Arc::clone(&self.expression_converter);
@@ -391,66 +381,7 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            let mut open_opts = session
-                .open_options()
-                .with_file_size(file.object_meta.size)
-                .with_metrics_registry(Arc::clone(&metrics_registry))
-                .with_labels(labels);
-
-            let (cached_footer, metadata_cache_target, cache_in_factory) = match reader_factory
-                .lookup_footer(&file)
-            {
-                FooterLookup::Hit(footer) => (Some(footer), None, false),
-                FooterLookup::Miss => (None, None, true),
-                FooterLookup::UseMetadataCache => {
-                    if let Some((cache, cache_scope)) = &file_metadata_cache {
-                        let (footer_scope, cache_key) = reader_factory
-                            .footer_source(&file)
-                            .map(|source| source.into_scope_and_key(file.path()))
-                            .unwrap_or_else(|| (cache_scope.clone(), Cow::Borrowed(file.path())));
-                        let cached_footer = cache
-                            .get(cache_key.as_ref())
-                            .filter(|entry| is_cached_metadata_valid(entry, &file.object_meta))
-                            .and_then(|entry| {
-                                entry
-                                    .file_metadata
-                                    .as_any()
-                                    .downcast_ref::<CachedVortexMetadata>()
-                                    .filter(|metadata| metadata.matches_scope(&footer_scope))
-                                    .map(|vortex_metadata| vortex_metadata.footer().clone())
-                            });
-                        let target = cached_footer.is_none().then_some((footer_scope, cache_key));
-                        (cached_footer, target, false)
-                    } else {
-                        (None, None, false)
-                    }
-                }
-            };
-
-            if let Some(footer) = cached_footer {
-                open_opts = open_opts.with_footer(footer);
-            }
-
-            let vxf = open_opts
-                .open_read(reader)
-                .await
-                .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
-
-            // On a miss, store the parsed footer in the factory's cache or DataFusion's
-            // `FileMetadataCache` so other partitions and later executions skip footer I/O.
-            if cache_in_factory {
-                reader_factory.cache_footer(&file, vxf.footer());
-            } else if let Some((footer_scope, cache_key)) = metadata_cache_target
-                && let Some((cache, _)) = &file_metadata_cache
-            {
-                cache.put(
-                    cache_key.as_ref(),
-                    CachedFileMetadataEntry::new(
-                        file.object_meta.clone(),
-                        Arc::new(CachedVortexMetadata::new(&vxf, footer_scope)),
-                    ),
-                );
-            }
+            let vxf = opener.open_vortex_file(&file).await?;
 
             // Check if there are rows in this file. If not, we can save
             // ourselves some work and return an empty stream.
@@ -458,42 +389,10 @@ impl FileOpener for VortexOpener {
                 return Ok(stream::empty().boxed());
             }
 
-            // Key the cache by the reads too: two reads can narrow the table to the same schema
-            // yet prune the file differently.
             let logical_file_schema = read_columns
                 .as_ref()
                 .map_or(&unified_file_schema, |read_columns| read_columns.schema());
-            let this_file_schema = if let Some(entry) = file_schemas.get(&file.object_meta.location)
-                && entry.value().0.matches_meta(&file.object_meta)
-                && entry.value().1.0 == read_columns
-            {
-                Arc::clone(&entry.value().1.1)
-            } else {
-                let read_dtype = read_columns
-                    .as_ref()
-                    .map(|read_columns| read_columns.prune_dtype(vxf.dtype()));
-                let schema = Arc::new(
-                    calculate_physical_schema(
-                        read_dtype.as_ref().unwrap_or_else(|| vxf.dtype()),
-                        logical_file_schema,
-                        &session.arrow(),
-                    )
-                    .map_err(|e| {
-                        exec_datafusion_err!(
-                            "Failed to compute the physical schema of {}: {e}",
-                            file.path()
-                        )
-                    })?,
-                );
-                file_schemas.insert(
-                    file.object_meta.location.clone(),
-                    (
-                        ObjectGeneration::from_meta(&file.object_meta),
-                        (read_columns.clone(), Arc::clone(&schema)),
-                    ),
-                );
-                schema
-            };
+            let this_file_schema = opener.file_physical_schema(&file, &vxf)?;
 
             let expr_adapter = expr_adapter_factory.create(
                 Arc::clone(logical_file_schema),
@@ -634,10 +533,14 @@ impl FileOpener for VortexOpener {
                 .filter(|_| scan_v2 && residual_filter.is_none())
                 .map(|limit| (limit, Arc::clone(&output_schema)));
             let map_batch = move |chunk| to_record_batch(chunk, &stream_target_field, &session);
+            if let Some(filter) = &native_filter
+                && vxf.can_prune_bound_async(filter).await.unwrap_or(false)
+            {
+                return Ok(stream::empty().boxed());
+            }
+
             let stream = if scan_v2 {
                 let mut scan_file = vxf.scan_file();
-                scan_file.segments =
-                    shared_segment_source(&segment_sources, &file.object_meta, scan_file.segments);
                 scan_file.cache = Some(shared_scan_cache(&scan_caches, &file.object_meta));
                 let mut builder = V2ScanBuilder::new(vxf.session().clone(), scan_file)
                     .with_projection(scan_projection)
@@ -777,6 +680,236 @@ impl FileOpener for VortexOpener {
         }
         .in_current_span()
         .boxed())
+    }
+}
+
+impl VortexOpener {
+    /// Opens `file` reusing the metadata cache and shared `SegmentSource` for this scan.
+    pub(crate) async fn open_vortex_file(&self, file: &PartitionedFile) -> DFResult<VortexFile> {
+        let labels = vec![
+            Label::new(PATH_LABEL, file.path().to_string()),
+            Label::new(PARTITION_LABEL, self.partition.to_string()),
+        ];
+        let reader = self
+            .vortex_reader_factory
+            .create_reader(file, &self.session)?;
+        let reader = InstrumentedReadAt::new_with_labels(
+            reader,
+            self.metrics_registry.as_ref(),
+            labels.clone(),
+        );
+
+        let session = &self.session;
+        let reader_factory = &self.vortex_reader_factory;
+        let mut open_opts = session
+            .open_options()
+            .with_file_size(file.object_meta.size)
+            .with_metrics_registry(Arc::clone(&self.metrics_registry))
+            .with_labels(labels);
+
+        let (cached_footer, metadata_cache_target, cache_in_factory) = match reader_factory
+            .lookup_footer(file)
+        {
+            FooterLookup::Hit(footer) => (Some(footer), None, false),
+            FooterLookup::Miss => (None, None, true),
+            FooterLookup::UseMetadataCache => {
+                if let Some(cache) = &self.file_metadata_cache {
+                    let (footer_scope, cache_key) = reader_factory
+                        .footer_source(file)
+                        .map(|source| source.into_scope_and_key(file.path()))
+                        .unwrap_or_else(|| (self.cache_scope.clone(), Cow::Borrowed(file.path())));
+                    let cached_footer = cache
+                        .get(cache_key.as_ref())
+                        .filter(|entry| is_cached_metadata_valid(entry, &file.object_meta))
+                        .and_then(|entry| {
+                            entry
+                                .file_metadata
+                                .as_any()
+                                .downcast_ref::<CachedVortexMetadata>()
+                                .filter(|metadata| metadata.matches_scope(&footer_scope))
+                                .map(|vortex_metadata| vortex_metadata.footer().clone())
+                        });
+                    let target = cached_footer.is_none().then_some((footer_scope, cache_key));
+                    (cached_footer, target, false)
+                } else {
+                    (None, None, false)
+                }
+            }
+        };
+
+        if let Some(footer) = cached_footer {
+            open_opts = open_opts.with_footer(footer);
+        }
+
+        let vxf = open_opts
+            .open_read(reader)
+            .await
+            .map_err(|e| exec_datafusion_err!("Failed to open Vortex file {e}"))?;
+
+        // On a miss, store the parsed footer in the factory's cache or DataFusion's
+        // `FileMetadataCache` so other partitions and later executions skip footer I/O.
+        if cache_in_factory {
+            reader_factory.cache_footer(file, vxf.footer());
+        } else if let Some((footer_scope, cache_key)) = metadata_cache_target
+            && let Some(cache) = &self.file_metadata_cache
+        {
+            cache.put(
+                cache_key.as_ref(),
+                CachedFileMetadataEntry::new(
+                    file.object_meta.clone(),
+                    Arc::new(CachedVortexMetadata::new(&vxf, footer_scope)),
+                ),
+            );
+        }
+
+        let segment_source = shared_segment_source(
+            &self.segment_sources,
+            &file.object_meta,
+            vxf.segment_source(),
+        );
+        Ok(vxf.with_segment_source(segment_source))
+    }
+
+    /// Returns the cached physical Arrow schema for `file`, computing and caching it on first use.
+    pub(crate) fn file_physical_schema(
+        &self,
+        file: &PartitionedFile,
+        vxf: &VortexFile,
+    ) -> DFResult<SchemaRef> {
+        // Two reads can narrow the table to the same schema yet prune the file differently.
+        let read_columns = self.read_columns()?;
+        if let Some(entry) = self.file_schemas.get(&file.object_meta.location)
+            && entry.value().0.matches_meta(&file.object_meta)
+            && entry.value().1.0 == read_columns
+        {
+            return Ok(Arc::clone(&entry.value().1.1));
+        }
+
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
+        let read_dtype = read_columns
+            .as_ref()
+            .map(|columns| columns.prune_dtype(vxf.dtype()));
+        let schema = Arc::new(
+            calculate_physical_schema(
+                read_dtype.as_ref().unwrap_or_else(|| vxf.dtype()),
+                logical_file_schema,
+                &self.session.arrow(),
+            )
+            .map_err(|e| {
+                exec_datafusion_err!(
+                    "Failed to compute the physical schema of {}: {e}",
+                    file.path()
+                )
+            })?,
+        );
+        self.file_schemas.insert(
+            file.object_meta.location.clone(),
+            (
+                ObjectGeneration::from_meta(&file.object_meta),
+                (read_columns, Arc::clone(&schema)),
+            ),
+        );
+        Ok(schema)
+    }
+
+    /// Resolves file-level `(row_count, ColumnStatistics)` for projected output column `col_idx`
+    /// of `file`, evaluating the adapted projection expression through [`VortexFile::expression_stats`].
+    ///
+    /// For partial V2 splits, return inexact bounds from just the overlapping zones.
+    pub(crate) async fn projected_column_stats(
+        &self,
+        file: &PartitionedFile,
+        col_idx: usize,
+    ) -> DFResult<Option<(u64, ColumnStatistics)>> {
+        // V1 aligns byte ranges to natural splits. V2's row-block split counts would
+        // be incorrect there. A separate access plan can also narrow either scan.
+        if self.limit.is_some()
+            || !self.table_schema.table_partition_cols().is_empty()
+            || (!self.scan_v2 && file.range.is_some())
+            || file.extensions.get::<VortexAccessPlan>().is_some()
+        {
+            return Ok(None);
+        }
+        let Some(proj_expr) = self.projection.as_ref().get(col_idx) else {
+            return Ok(None);
+        };
+        if !self.projection_pushdown && proj_expr.expr.downcast_ref::<df_expr::Column>().is_none() {
+            return Ok(None);
+        }
+
+        let vxf = self.open_vortex_file(file).await?;
+        let row_count = vxf.row_count();
+        if row_count == 0 {
+            return Ok(Some((
+                0,
+                ColumnStatistics {
+                    null_count: DFPrecision::Exact(0),
+                    ..ColumnStatistics::new_unknown()
+                },
+            )));
+        }
+
+        let row_range = match &file.range {
+            Some(range) => {
+                let byte_range = Range {
+                    start: u64::try_from(range.start)
+                        .map_err(|_| exec_datafusion_err!("Vortex file range start is negative"))?,
+                    end: u64::try_from(range.end)
+                        .map_err(|_| exec_datafusion_err!("Vortex file range end is negative"))?,
+                };
+                let rows = partition_row_range(byte_range, file.object_meta.size, row_count);
+                if rows.is_empty() {
+                    return Ok(Some((
+                        0,
+                        ColumnStatistics {
+                            null_count: DFPrecision::Exact(0),
+                            ..ColumnStatistics::new_unknown()
+                        },
+                    )));
+                }
+                rows
+            }
+            None => 0..row_count,
+        };
+        let split_rows = row_range.end - row_range.start;
+
+        let read_columns = self.read_columns()?;
+        let logical_file_schema = read_columns.as_ref().map_or_else(
+            || self.table_schema.file_schema(),
+            |columns| columns.schema(),
+        );
+        let this_file_schema = self.file_physical_schema(file, &vxf)?;
+
+        let expr_adapter = self.expr_adapter_factory.create(
+            Arc::clone(logical_file_schema),
+            Arc::clone(&this_file_schema),
+        )?;
+        let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+        let adapted = simplifier.simplify(expr_adapter.rewrite(Arc::clone(&proj_expr.expr))?)?;
+        let target_arrow_type = adapted.data_type(&this_file_schema)?;
+        let Ok(Some(vortex_expr)) = self
+            .expression_converter
+            .try_convert(&adapted, &this_file_schema)
+        else {
+            return Ok(None);
+        };
+
+        let Ok(bound_expr) = vortex_expr.bind(vxf.dtype()) else {
+            return Ok(None);
+        };
+        let Some(aggregates) = vxf
+            .expression_stats_for_range(&bound_expr, row_range)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let col_stats = aggregate_stats_to_df(&aggregates, bound_expr.dtype(), &target_arrow_type);
+        Ok(Some((split_rows, col_stats)))
     }
 }
 
@@ -3595,6 +3728,240 @@ mod tests {
             stats_b.column_statistics[0].min_value.get_value(),
             Some(&ScalarValue::Int32(Some(8)))
         );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_projected_column_stats_and_multi_zone_file_pruning(
+        #[values(false, true)] scan_v2: bool,
+    ) -> anyhow::Result<()> {
+        use arrow_array::Int64Array;
+        use datafusion::functions::core::expr_fn::get_field;
+        use datafusion::logical_expr::col;
+        use datafusion::logical_expr::lit;
+        use datafusion_common::stats::Precision;
+        use datafusion_datasource::FileRange;
+        use datafusion_physical_expr::projection::ProjectionExpr;
+        use vortex::array::IntoArray;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::array::arrays::StructArray;
+        use vortex::editions::EditionSessionExt;
+        use vortex::editions::UNSTABLE;
+        use vortex::file::WriteStrategyBuilder;
+
+        let session = SESSION.clone();
+        session.enable_edition(UNSTABLE)?;
+
+        let ids =
+            PrimitiveArray::from_option_iter([Some(10i64), None, Some(20), Some(30)]).into_array();
+        let ts = PrimitiveArray::from_option_iter([Some(100i64), Some(250), None, Some(900)])
+            .into_array();
+        let nested = StructArray::from_fields(&[("ts", ts)])?.into_array();
+        let array = StructArray::from_fields(&[("id", ids), ("nested", nested)])?.into_array();
+
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(2)
+            .with_file_stats_zone_maps()
+            .build();
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .exclude_legacy_statistics()
+            .write(&mut buf, array.to_array_stream())
+            .await?;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let file_path = Path::from("multi_zone_stats.vortex");
+        store.put(&file_path, buf.into()).await?;
+        let meta = store.head(&file_path).await?;
+        let file = PartitionedFile::from(meta.clone());
+
+        let nested_field = Field::new(
+            "nested",
+            DataType::Struct(vec![Field::new("ts", DataType::Int64, true)].into()),
+            false,
+        );
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            nested_field,
+            Field::new("extra", DataType::Int64, true),
+        ]));
+        let table_schema = TableSchema::from(Arc::clone(&file_schema));
+
+        // Verify `VortexFormat::infer_stats` resolves column stats from multi-zone layouts when
+        // legacy footer statistics are omitted.
+        let session_ctx = TestSessionContext::default().session;
+        let format = crate::VortexFormat::new(session.clone());
+        let table_stats = format
+            .infer_stats(
+                &session_ctx.state(),
+                &store,
+                Arc::clone(&file_schema),
+                &meta,
+            )
+            .await?;
+        assert_eq!(table_stats.num_rows, Precision::Exact(4));
+        assert_eq!(
+            table_stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(30)))
+        );
+        assert_eq!(
+            table_stats.column_statistics[0].null_count,
+            Precision::Exact(1)
+        );
+
+        let id_expr = logical2physical(&col("id"), &file_schema);
+        let ts_expr = logical2physical(&get_field(col("nested"), "ts"), &file_schema);
+        let extra_expr = logical2physical(&col("extra"), &file_schema);
+
+        let mut opener = make_opener(Arc::clone(&store), table_schema, None);
+        opener.session = session;
+        opener.scan_v2 = scan_v2;
+        opener.projection_pushdown = true;
+        opener.projection = ProjectionExprs::new(vec![
+            ProjectionExpr::new(id_expr, "id"),
+            ProjectionExpr::new(ts_expr, "ts"),
+            ProjectionExpr::new(extra_expr, "extra"),
+        ]);
+
+        // Col 0: top-level `id`.
+        let (rows0, stats0) = opener
+            .projected_column_stats(&file, 0)
+            .await?
+            .expect("top-level `id` stats should resolve from whole-column zone map");
+        assert_eq!(rows0, 4);
+        assert_eq!(
+            stats0.min_value,
+            Precision::Exact(ScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(
+            stats0.max_value,
+            Precision::Exact(ScalarValue::Int64(Some(30)))
+        );
+        assert_eq!(stats0.null_count, Precision::Exact(1));
+
+        // Col 1: nested `nested.ts`.
+        let (rows1, stats1) = opener
+            .projected_column_stats(&file, 1)
+            .await?
+            .expect("nested `nested.ts` stats should resolve from whole-column zone map");
+        assert_eq!(rows1, 4);
+        assert_eq!(
+            stats1.min_value,
+            Precision::Exact(ScalarValue::Int64(Some(100)))
+        );
+        assert_eq!(
+            stats1.max_value,
+            Precision::Exact(ScalarValue::Int64(Some(900)))
+        );
+        assert_eq!(stats1.null_count, Precision::Exact(1));
+
+        // Col 1 on an empty byte-range split (< ROW_BLOCK_SIZE rows): returns 0 rows.
+        let mut empty_split = file.clone();
+        empty_split.range = Some(FileRange {
+            start: 0,
+            end: i64::try_from(meta.size / 2)?,
+        });
+        if !scan_v2 {
+            assert!(
+                opener
+                    .projected_column_stats(&empty_split, 1)
+                    .await?
+                    .is_none()
+            );
+        } else {
+            let (empty_rows, empty_stats) = opener
+                .projected_column_stats(&empty_split, 1)
+                .await?
+                .expect("empty byte-range split should report 0 rows");
+            assert_eq!(empty_rows, 0);
+            assert_eq!(empty_stats.null_count, Precision::Exact(0));
+
+            // A split reads the bounds of its own zones, excluding the rest of the file.
+            let big_len = 16_384i64;
+            let big_ids = PrimitiveArray::from_iter(0..big_len).into_array();
+            let big_ts = PrimitiveArray::from_iter((0..big_len).map(|i| 100 + i * 10)).into_array();
+            let big_nested = StructArray::from_fields(&[("ts", big_ts)])?.into_array();
+            let big_array =
+                StructArray::from_fields(&[("id", big_ids), ("nested", big_nested)])?.into_array();
+            let big_strategy = WriteStrategyBuilder::from_session(&opener.session)
+                .with_row_block_size(8192)
+                .with_file_stats_zone_maps()
+                .build();
+            let mut big_buf = Vec::new();
+            opener
+                .session
+                .write_options()
+                .with_strategy(big_strategy)
+                .exclude_legacy_statistics()
+                .write(&mut big_buf, big_array.to_array_stream())
+                .await?;
+            let big_path = Path::from("multi_zone_stats_big.vortex");
+            store.put(&big_path, big_buf.into()).await?;
+            let big_meta = store.head(&big_path).await?;
+            let mut partial_big = PartitionedFile::from(big_meta.clone());
+            partial_big.range = Some(FileRange {
+                start: 0,
+                end: i64::try_from(big_meta.size.div_ceil(2))?,
+            });
+            let (partial_rows, partial_stats) = opener
+                .projected_column_stats(&partial_big, 1)
+                .await?
+                .expect("non-empty partial byte-range split should yield sound Inexact bounds");
+            assert_eq!(partial_rows, 8192);
+            assert_eq!(
+                partial_stats.min_value,
+                Precision::Inexact(ScalarValue::Int64(Some(100)))
+            );
+            assert_eq!(
+                partial_stats.max_value,
+                Precision::Inexact(ScalarValue::Int64(Some(100 + (8192 - 1) * 10)))
+            );
+
+            // Col 2: schema-evolved missing `extra` column (adapted to lit(null)).
+            let (rows2, stats2) = opener
+                .projected_column_stats(&file, 2)
+                .await?
+                .expect("missing column `extra` should resolve as all-null");
+            assert_eq!(rows2, 4);
+            assert_eq!(stats2.null_count, Precision::Exact(4));
+        }
+
+        // Whole-file pruning via `can_prune_bound_async` skips the file for out-of-range nested
+        // filter without legacy footer `FileStatistics`.
+        let pruned_filter = logical2physical(
+            &get_field(col("nested"), "ts").lt(lit(100i64)),
+            &file_schema,
+        );
+        opener.filter = Some(pruned_filter);
+        let batches = opener
+            .open(file.clone())?
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        // In-range filter reads back the matching row.
+        let matching_filter = logical2physical(
+            &get_field(col("nested"), "ts").eq(lit(250i64)),
+            &file_schema,
+        );
+        opener.filter = Some(matching_filter);
+        let batches = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let ts_col = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        assert_eq!(ts_col.value(0), 250);
 
         Ok(())
     }

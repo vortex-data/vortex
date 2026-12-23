@@ -141,6 +141,7 @@ pub struct WriteStrategyBuilder {
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
     use_list_layout: bool,
+    file_stats_zone_maps: bool,
 }
 
 impl WriteStrategyBuilder {
@@ -159,10 +160,19 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
+            file_stats_zone_maps: false,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
         }
+    }
+
+    /// Store file statistics alongside each column's pruning zones, in one
+    /// summary row per column or per `u32::MAX` rows for longer columns.
+    /// This requires an edition that permits `vortex.zoned.v2`.
+    pub fn with_file_stats_zone_maps(mut self) -> Self {
+        self.file_stats_zone_maps = true;
+        self
     }
 
     /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
@@ -379,7 +389,10 @@ impl WriteStrategyBuilder {
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
-        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
+        let mut zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
+        if self.file_stats_zone_maps {
+            zoned = zoned.with_file_stats();
+        }
 
         // 2. calculate stats for each row group
         let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
