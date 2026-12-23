@@ -91,7 +91,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 ///     The columns to read identified either by their index or name.
 /// row_filter : Expr | None
 ///     Keep only the rows for which this expression evaluates to true.
-/// indices : Array | None
+/// indices : Array | pyarrow.Array | numpy.ndarray | Sequence[int] | None
 ///     A list of rows to keep identified by the zero-based index within the file. NB: If row_range
 ///     is specified, these indices are within the row range, not the file!
 /// row_range : tuple[int, int] | None
@@ -144,7 +144,7 @@ pub fn read_url<'py>(
     store: Option<Bound<'py, PyAny>>,
     projection: Option<Vec<ProjectionColumn>>,
     row_filter: Option<&Bound<'py, PyExpr>>,
-    indices: Option<PyArrayRef>,
+    indices: Option<&Bound<'py, PyAny>>,
     row_range: Option<(u64, u64)>,
 ) -> PyVortexResult<PyArrayRef> {
     let store = store

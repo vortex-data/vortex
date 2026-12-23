@@ -42,7 +42,7 @@ use crate::error::PyVortexResult;
 use crate::session::session;
 
 /// Convert an Arrow object to a Vortex array.
-pub(super) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArrayRef> {
+pub(crate) fn from_arrow(obj: &Borrowed<'_, '_, PyAny>) -> PyVortexResult<PyArrayRef> {
     let py = obj.py();
 
     if obj.is_instance(array_class(py)?)? {

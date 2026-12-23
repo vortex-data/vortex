@@ -3,13 +3,16 @@
 
 mod python;
 
+use std::error::Error;
 use std::iter;
 use std::sync::Arc;
 use std::thread;
 use std::thread::ThreadId;
 
+use arrow_array::RecordBatch;
 use arrow_array::RecordBatchIterator;
 use arrow_array::RecordBatchReader;
+use arrow_schema::ArrowError;
 use arrow_schema::Field;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -18,8 +21,11 @@ use pyo3::PyResult;
 use pyo3::Python;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::exceptions::PyStopIteration;
+use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyIterator;
+use pyo3::types::PyList;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
@@ -36,7 +42,10 @@ use crate::arrays::ArrowExport;
 use crate::arrays::PyArrayRef;
 use crate::arrays::arrow_target_field;
 use crate::arrow::IntoPyArrow;
+use crate::arrow::ToPyArrow;
+use crate::classes::table_class;
 use crate::dtype::PyDType;
+use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
 use crate::install_module;
 use crate::iter::python::PythonArrayIterator;
@@ -224,6 +233,75 @@ impl PyArrayIterator {
             ));
 
         Ok(record_batch_reader.into_pyarrow(slf.py())?)
+    }
+
+    /// Read all chunks and return them as a :class:`pyarrow.Table`.
+    ///
+    /// Only struct-typed iterators can be converted to Arrow tables.
+    ///
+    /// Parameters
+    /// ----------
+    /// combine_chunks : :class:`bool`, optional
+    ///     If ``True``, chunks are concatenated natively during export so that every column of
+    ///     the resulting table has a single chunk. Defaults to ``False``.
+    ///
+    /// Returns
+    /// -------
+    /// :class:`pyarrow.Table`
+    #[pyo3(signature = (*, combine_chunks = false))]
+    fn to_arrow_table<'py>(
+        &self,
+        py: Python<'py>,
+        combine_chunks: bool,
+    ) -> PyVortexResult<Bound<'py, PyAny>> {
+        if !self.dtype.is_struct() {
+            return Err(PyValueError::new_err(format!(
+                "Only struct-typed arrays can be converted to Arrow tables, got {}",
+                self.dtype
+            ))
+            .into());
+        }
+
+        let schema = Arc::new(session().arrow().to_arrow_schema(&self.dtype)?);
+        let target = Field::new_struct("", schema.fields().clone(), false);
+
+        let batches = py
+            .detach(|| -> PyVortexResult<Vec<RecordBatch>> {
+                let mut ctx = session().create_execution_ctx();
+                if combine_chunks {
+                    let array = self.read_remaining()?;
+                    let batch = to_record_batch(array, &target, &mut ctx)?;
+                    Ok(vec![batch])
+                } else if let Some(iter) = self.take()? {
+                    let mut out = Vec::new();
+                    for chunk in iter {
+                        out.push(to_record_batch(chunk?, &target, &mut ctx)?);
+                    }
+                    Ok(out)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .map_err(|err| match &err {
+                PyVortexError::Vortex(vx) => {
+                    if let Some(ArrowError::InvalidArgumentError(msg)) =
+                        vx.source().and_then(|e| e.downcast_ref::<ArrowError>())
+                    {
+                        PyValueError::new_err(msg.clone()).into()
+                    } else {
+                        err
+                    }
+                }
+                PyVortexError::Py(_) => err,
+            })?;
+
+        let py_schema = schema.to_pyarrow(py)?;
+        let py_batches = batches
+            .iter()
+            .map(|batch| batch.to_pyarrow(py))
+            .collect::<PyResult<Vec<_>>>()?;
+        let py_batches = PyList::new(py, py_batches)?;
+        Ok(table_class(py)?.call_method1(intern!(py, "from_batches"), (py_batches, py_schema))?)
     }
 
     /// Create a :class:`vortex.ArrayIterator` from an iterator of :class:`vortex.Array`.

@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
-from typing import IO, TYPE_CHECKING, final
+from collections.abc import Sequence
+from typing import IO, TYPE_CHECKING, Any, final
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ._lib import file as _file
 from ._lib.arrays import Array
@@ -13,6 +15,7 @@ from ._lib.dtype import DType
 from ._lib.expr import Expr
 from ._lib.file import Footer, SegmentCache
 from ._lib.iter import ArrayIterator
+from .arrays import array
 from .dataset import VortexDataset
 from .io import ReadAt, ReadBytesAt
 from .scan import RepeatedScan
@@ -26,7 +29,7 @@ from .store import (
     MemoryStore,
     S3Store,
 )
-from .type_aliases import IntoProjection, RecordBatchReader
+from .type_aliases import IntoProjection, IntoRowIndices, RecordBatchReader, Table
 
 if TYPE_CHECKING:
     import polars
@@ -165,6 +168,10 @@ def open_readable(
     )
 
 
+def _is_strictly_increasing(indices: pa.Array[Any]) -> bool:
+    return len(indices) < 2 or bool(pc.all(pc.greater(indices[1:], indices[:-1])).as_py())  # ty: ignore[invalid-argument-type]
+
+
 @final
 class _NativeFileReader:
     """A :class:`vortex.io.ReadBytesAt` over a pyarrow file, whose ``read_at`` takes ``(nbytes, offset)``."""
@@ -211,7 +218,7 @@ class VortexFile:
         *,
         expr: Expr | None = None,
         limit: int | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> ArrayIterator:
@@ -225,8 +232,8 @@ class VortexFile:
             The predicate used to filter rows. The filter columns do not need to be in the projection.
         limit : :class:`int` | None
             The maximum number of rows to read after filtering. If None, read all rows.
-        indices : :class:`vortex.Array` | None
-            The indices of the rows to read. Must be sorted and non-null.
+        indices : :class:`vortex.Array` | :class:`pyarrow.Array` | :class:`numpy.ndarray` | Sequence[int] | None
+            The indices of the rows to read. Must be strictly increasing and non-null.
         batch_size : :class:`int` | None
             The number of rows to read per chunk.
         concurrency : :class:`int` | None
@@ -309,7 +316,7 @@ class VortexFile:
         *,
         expr: Expr | None = None,
         limit: int | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> RepeatedScan:
@@ -321,8 +328,8 @@ class VortexFile:
             The projection expression to read, or else read all columns.
         expr : :class:`vortex.Expr` | None
             The predicate used to filter rows. The filter columns do not need to be in the projection.
-        indices : :class:`vortex.Array` | None
-            The indices of the rows to read. Must be sorted and non-null.
+        indices : :class:`vortex.Array` | :class:`pyarrow.Array` | :class:`numpy.ndarray` | Sequence[int] | None
+            The indices of the rows to read. Must be strictly increasing and non-null.
         batch_size : :class:`int` | None
             The number of rows to read per chunk.
         concurrency : :class:`int` | None
@@ -346,7 +353,7 @@ class VortexFile:
         *,
         limit: int | None = None,
         expr: Expr | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         schema: pa.Schema | None = None,
         concurrency: int | None = None,
@@ -360,7 +367,7 @@ class VortexFile:
             from the file) or an explicit list of desired columns.
         expr : :class:`vortex.Expr` | None
             The predicate used to filter rows. The filter columns need not appear in the projection.
-        indices : :class:`vortex.Array` | None
+        indices : :class:`vortex.Array` | :class:`pyarrow.Array` | :class:`numpy.ndarray` | Sequence[int] | None
             The indices of the rows to read. Must be strictly increasing and non-null.
         batch_size : :class:`int` | None
             The number of rows to read per chunk.
@@ -403,6 +410,116 @@ class VortexFile:
             schema=schema,
             concurrency=concurrency,
         )
+
+    def take(
+        self,
+        indices: IntoRowIndices,
+        columns: IntoProjection = None,
+        *,
+        schema: pa.Schema | None = None,
+        concurrency: int | None = None,
+    ) -> Table:
+        """Read a subset of rows by their zero-based indices as a :class:`pyarrow.Table`.
+
+        Rows are returned in the order of ``indices``, which may be unordered or contain
+        duplicates. Strictly increasing indices are scanned directly; unsorted or duplicate
+        indices are deduplicated and sorted to scan each row once, then gathered into the
+        requested order.
+
+        Parameters
+        ----------
+        indices : :class:`vortex.Array` | :class:`pyarrow.Array` | :class:`numpy.ndarray` | Sequence[int]
+            Zero-based row indices to read. Must be non-null integers within ``[0, len(self))``.
+        columns : :class:`vortex.Expr` | list[str] | None
+            Columns or projection expression to read, or ``None`` for all columns.
+        schema : :class:`pyarrow.Schema` | None
+            The Arrow schema to return.
+        concurrency : :class:`int` | None
+            The maximum number of splits fetched and decoded ahead of the consumer.
+
+        Returns
+        -------
+        :class:`pyarrow.Table`
+        """
+        if isinstance(indices, (str, bytes, bytearray)):
+            raise TypeError("indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers")
+
+        row_count = len(self)
+
+        if isinstance(indices, range):
+            if len(indices) == 0:
+                return self.to_arrow(
+                    projection=columns, indices=indices, schema=schema, concurrency=concurrency
+                ).read_all()
+            if indices.step > 0:
+                if indices[0] < 0:
+                    raise IndexError(f"index {indices[0]} is out of bounds for file with {row_count} rows")
+                if indices[-1] >= row_count:
+                    raise IndexError(f"index {indices[-1]} is out of bounds for file with {row_count} rows")
+                return self.to_arrow(
+                    projection=columns, indices=indices, schema=schema, concurrency=concurrency
+                ).read_all()
+
+        direct_indices: IntoRowIndices
+        pa_indices: pa.Array[Any]
+        if isinstance(indices, Array):
+            pa_indices = indices.to_arrow_array(combine_chunks=True)
+            direct_indices = indices
+        elif isinstance(indices, pa.ChunkedArray):
+            pa_indices = indices.combine_chunks()
+            direct_indices = pa_indices
+        elif isinstance(indices, pa.Array):
+            pa_indices = indices
+            direct_indices = pa_indices
+        else:
+            if isinstance(indices, Sequence) and len(indices) == 0:
+                return self.to_arrow(projection=columns, indices=[], schema=schema, concurrency=concurrency).read_all()
+            try:
+                pa_indices = pa.array(indices)
+            except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
+                raise TypeError(
+                    "indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers"
+                ) from err
+            direct_indices = pa_indices
+
+        if pa_indices.null_count > 0:
+            raise ValueError("row indices must not contain null values")
+        if not pa.types.is_integer(pa_indices.type):
+            raise TypeError(f"row indices must be integers, got {pa_indices.type}")
+        if len(pa_indices) == 0:
+            return self.to_arrow(
+                projection=columns, indices=direct_indices, schema=schema, concurrency=concurrency
+            ).read_all()
+
+        if _is_strictly_increasing(pa_indices):
+            first = pa_indices[0].as_py()
+            last = pa_indices[-1].as_py()
+            if first < 0:
+                raise IndexError(f"index {first} is out of bounds for file with {row_count} rows")
+            if last >= row_count:
+                raise IndexError(f"index {last} is out of bounds for file with {row_count} rows")
+            return self.to_arrow(
+                projection=columns, indices=direct_indices, schema=schema, concurrency=concurrency
+            ).read_all()
+
+        distinct = pc.unique(pa_indices)
+        distinct = distinct.take(pc.sort_indices(distinct))
+        first = distinct[0].as_py()
+        last = distinct[-1].as_py()
+        if first < 0:
+            raise IndexError(f"index {first} is out of bounds for file with {row_count} rows")
+        if last >= row_count:
+            raise IndexError(f"index {last} is out of bounds for file with {row_count} rows")
+
+        table = self.to_arrow(projection=columns, indices=distinct, schema=schema, concurrency=concurrency).read_all()
+        positions = pc.index_in(pa_indices, value_set=distinct)
+        try:
+            return table.take(positions)
+        except pa.ArrowNotImplementedError:
+            # PyArrow's take kernel does not support all Vortex export types (notably string_view
+            # and binary_view); gather via Vortex and restore the table schema if needed.
+            taken = array(table).take(array(positions)).to_arrow_table()
+            return taken if taken.schema == table.schema else taken.cast(table.schema)
 
     def to_dataset(self, *, concurrency: int | None = None) -> VortexDataset:
         """Scan the Vortex file using the :class:`pyarrow.dataset.Dataset` API.

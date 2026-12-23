@@ -65,6 +65,12 @@ pub fn uuid_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     TYPE.import(py, "uuid", "UUID")
 }
 
+/// Returns the pyarrow.array function
+pub fn array_fn(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+    static FUNC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    FUNC.import(py, "pyarrow", "array")
+}
+
 /// Returns the pyarrow.chunked_array function
 pub fn chunked_array_fn(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static FUNC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
