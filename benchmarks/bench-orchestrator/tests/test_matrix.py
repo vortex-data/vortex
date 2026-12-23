@@ -198,6 +198,16 @@ def test_pr_runs_only_the_default_scans() -> None:
     assert _group_targets("pr")["tpch-nvme"] == DEFAULT_SCANS
 
 
+@pytest.mark.parametrize("preset", ["pr", "pr-full", "pr-all", "develop"])
+def test_polarsignals_shares_one_file_integration_job(preset: str) -> None:
+    entries = [entry for entry in resolve_matrix(preset) if entry["subcommand"] == "polarsignals"]
+    [entry] = entries
+
+    assert entry["id"] == "polarsignals"
+    assert entry["targets"] == [{"engine": "datafusion", "format": "vortex", "integration": "file", "scan": "v1"}]
+    assert entry["dataset_dir"] == "polarsignals"
+
+
 def test_develop_runs_every_scan_where_pr_scan_compares_against_it() -> None:
     groups = _group_targets("develop")
 

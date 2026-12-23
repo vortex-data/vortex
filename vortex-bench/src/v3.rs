@@ -281,6 +281,7 @@ fn canonical_tpc_scale_factor(scale_factor: &str) -> String {
 /// | `ClickBenchSorted`          | `clickbench-sorted` | `None`          | `None`                                              | New live-only suite; keep separate from unsorted ClickBench history. |
 /// | `StatPopGen { n_rows: _ }`  | `statpopgen`   | `None`              | `None`                                              | Migrate path carries no SF for this suite; live drops it for the same reason. |
 /// | `PolarSignals { n_rows: _ }`| `polarsignals` | `None`              | `None`                                              | Same as StatPopGen. |
+/// | `PolarSignalsExport { .. }` | `polarsignals-export` | `None` | `None` | Historical REE export results, before Q13 joined the SQL suite. |
 /// | `Fineweb`                   | `fineweb`      | `None`              | `None`                                              | |
 /// | `GhArchive`                 | `gharchive`    | `None`              | `None`                                              | |
 /// | `Appian`                    | `appian`       | `None`              | `None`                                              | Static dataset; no scale factor. |
@@ -335,6 +336,9 @@ pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, 
         ),
         BenchmarkDataset::StatPopGen { .. } => ("statpopgen".to_string(), None, None),
         BenchmarkDataset::PolarSignals { .. } => ("polarsignals".to_string(), None, None),
+        BenchmarkDataset::PolarSignalsExport { .. } => {
+            ("polarsignals-export".to_string(), None, None)
+        }
         BenchmarkDataset::Fineweb => ("fineweb".to_string(), None, None),
         BenchmarkDataset::GhArchive => ("gharchive".to_string(), None, None),
         BenchmarkDataset::Appian => ("appian".to_string(), None, None),
@@ -770,6 +774,10 @@ mod tests {
             (
                 BenchmarkDataset::PolarSignals { n_rows: 1_000_000 },
                 "polarsignals",
+            ),
+            (
+                BenchmarkDataset::PolarSignalsExport { n_rows: 1_000_000 },
+                "polarsignals-export",
             ),
             (
                 BenchmarkDataset::StatPopGen { n_rows: 100_000 },
