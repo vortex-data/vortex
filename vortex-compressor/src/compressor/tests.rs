@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use rstest::rstest;
+use vortex_aggregates::is_constant::constant_row;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
@@ -16,6 +17,7 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Bool;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Constant;
@@ -31,10 +33,13 @@ use vortex_array::arrays::ListArray;
 use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Map;
+use vortex_array::arrays::MapArray;
 use vortex_array::arrays::NullArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RepeatedArray;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::SliceArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::UnionArray;
 use vortex_array::arrays::VarBinView;
@@ -46,11 +51,15 @@ use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveSlots;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
 use vortex_array::builders::dict::dict_encode;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::MapDType;
@@ -62,6 +71,7 @@ use vortex_array::dtype::extension::ExtId;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::test_harness::FixedSizeListProbes;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
@@ -70,6 +80,7 @@ use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_session::SessionExt;
 use vortex_session::VortexSession;
 
 use super::CascadingCompressor;
@@ -105,6 +116,13 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 fn compressor() -> CascadingCompressor {
     CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
+}
+
+fn probe_session() -> VortexSession {
+    let session = VortexSession::empty();
+    vortex_aggregates::initialize(&session);
+
+    session
 }
 
 fn estimate_test_data() -> ArrayAndStats {
@@ -1384,6 +1402,41 @@ fn map_compression_preserves_mixed_rows() -> VortexResult<()> {
 }
 
 #[test]
+fn null_struct_hides_casts_in_map_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef, ctx: &mut ExecutionCtx| {
+        let keys = buffer![1i32, 2, 3].into_array();
+        let dtype = MapDType::try_new(keys.dtype().clone(), values.dtype().clone(), false)?;
+        let entries = StructArray::from_fields(&[("key", keys), ("value", values)])?;
+        let lists = ListViewArray::try_new(
+            entries.into_array(),
+            buffer![0u32, 1, 2].into_array(),
+            buffer![1u32, 1, 1].into_array(),
+            Validity::NonNullable,
+            ctx,
+        )?;
+        let maps = MapArray::try_new(dtype, lists)?;
+
+        StructArray::try_new(
+            ["map"].into(),
+            [maps.into_array()],
+            3,
+            Validity::from_iter([true, false, true]),
+        )
+    };
+
+    let values = buffer![7i32, -1, 9]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values, &mut ctx)?.into_array();
+    let expected = nested(buffer![7u8, 0, 9].into_array(), &mut ctx)?;
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn all_null_map_compression_preserves_values() -> VortexResult<()> {
     let array = map_array_from_rows(&[None, None, None], false)?;
     let mut exec_ctx = SESSION.create_execution_ctx();
@@ -1512,7 +1565,7 @@ fn scheme_must_beat_referenced_bytes_not_held_bytes() -> VortexResult<()> {
     Ok(())
 }
 
-/// An extension type over fixed-size lists, like UUIDs over 16 bytes.
+/// An extension type that stores each value as a list of 16 unsigned integers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct BytesExtension;
 
@@ -1549,6 +1602,10 @@ impl ExtVTable for BytesExtension {
             16,
             Nullability::NonNullable,
         )
+    }
+
+    fn claims(_metadata: &u8) -> Claims {
+        Claims::none().with(Claim::Eq)
     }
 
     fn unpack_native<'a>(
@@ -1693,16 +1750,264 @@ fn test_fsl_dense_elements_preserve_is_sample() -> VortexResult<()> {
     Ok(())
 }
 
-/// The constant check on a fixed-size list compares its elements with the compare function, which
-/// has no fixed-size binary kernel, so the compressor skips the check instead of failing.
 #[test]
-fn fsl_of_fixed_size_binary_skips_constant_check() -> VortexResult<()> {
-    let mut exec_ctx = SESSION.create_execution_ctx();
-    let elements = FixedSizeBinaryArray::from_iter([b"ab"; 6], 2).into_array();
-    let fsl = FixedSizeListArray::new(elements, 2, Validity::NonNullable, 3).into_array();
+fn wide_constant_fsl_uses_one_dictionary_row() -> VortexResult<()> {
+    let session = probe_session();
+    let probes = session.get::<FixedSizeListProbes>();
+    let mut ctx = session.create_execution_ctx();
 
-    let compressed = compressor().compress(&fsl, &mut exec_ctx)?;
-    assert_arrays_eq!(&compressed, &fsl, &mut exec_ctx);
+    let values = PrimitiveArray::from_iter((0..16_384u32).cycle().take(4 * 16_384));
+    let input = FixedSizeListArray::try_new(values.into_array(), 16_384, Validity::NonNullable, 4)?
+        .into_array();
+
+    let row = constant_row(&input, &mut ctx)?.expect("all four rows are identical");
+    assert_eq!(row.len(), 1);
+    assert_eq!(probes.count(), 0);
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    let dict = compressed.as_::<Dict>();
+    assert_eq!(dict.values().len(), 1);
+    assert_eq!(dict.codes().as_constant(), Some(&Scalar::from(0u64)));
+    assert!(compressed.nbytes() < input.nbytes());
+    assert_eq!(probes.count(), 0);
+
+    let decoded = compressed.clone().execute::<FixedSizeListArray>(&mut ctx)?;
+    assert_eq!(probes.count(), 0);
+
+    let rewritten = compressor().compress(&compressed, &mut ctx)?;
+    assert_eq!(probes.count(), 0);
+
+    assert_arrays_eq!(decoded, &input, &mut ctx);
+    assert_arrays_eq!(&rewritten, &input, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn zero_byte_fsl_keeps_its_dense_encoding() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = FixedSizeListArray::try_new(
+        NullArray::new(200_000).into_array(),
+        100_000,
+        Validity::NonNullable,
+        2,
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_eq!(compressed.nbytes(), 0);
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn constant_fsl_of_fixed_size_binary() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = FixedSizeBinaryArray::from_iter([[7u8; 16]; 24], 16).into_array();
+    let input = FixedSizeListArray::try_new(elements, 8, Validity::NonNullable, 3)?.into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn fsl_of_union_skips_constant_detection() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let child = buffer![1i32, 1].into_array();
+    let elements = UnionArray::try_new(
+        buffer![0u8, 0].into_array(),
+        UnionVariants::try_new(["a"].into(), vec![child.dtype().clone()], vec![0])?,
+        vec![child],
+    )?;
+    let input = FixedSizeListArray::try_new(elements.into_array(), 1, Validity::NonNullable, 2)?
+        .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<FixedSizeList>());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn repeated_lists_skip_casts_hidden_by_null_structs() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = buffer![7i32, -1, 7, -2, 7, -3]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let structs = StructArray::try_new(
+        ["a"].into(),
+        vec![values],
+        6,
+        Validity::from_iter([true, false, true, false, true, false]),
+    )?;
+    let elements = structs.into_array();
+    let lists = ListArray::try_new(
+        elements.clone(),
+        buffer![0u32, 2, 4, 6].into_array(),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+    assert!(constant_row(&lists.into_array(), &mut ctx)?.is_some());
+
+    let input = FixedSizeListArray::try_new(elements, 2, Validity::NonNullable, 3)?.into_array();
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert!(compressed.is::<Dict>());
+    Ok(())
+}
+
+#[rstest]
+#[case::packed(false)]
+#[case::views(true)]
+fn null_struct_hides_casts_in_list_elements(#[case] allow_list_view: bool) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef, ctx: &mut ExecutionCtx| {
+        let fixed = FixedSizeListArray::try_new(values.clone(), 2, Validity::NonNullable, 3)?;
+        let views = ListViewArray::try_new(
+            values,
+            buffer![0u32, 1, 4].into_array(),
+            buffer![2u32, 3, 2].into_array(),
+            Validity::NonNullable,
+            ctx,
+        )?;
+
+        StructArray::try_new(
+            ["fixed", "views"].into(),
+            [fixed.into_array(), views.into_array()],
+            3,
+            Validity::from_iter([true, false, true]),
+        )
+    };
+
+    // The hidden view shares its first element with a visible list. Only -1 and -2 are hidden.
+    let values = buffer![5i32, 6, -1, -2, 7, 8]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values, &mut ctx)?.into_array();
+    let expected = nested(buffer![5u8, 6, 0, 0, 7, 8].into_array(), &mut ctx)?;
+
+    let compressed = compressor()
+        .with_allow_list_view(allow_list_view)
+        .compress(&input, &mut ctx)?;
+    let fields = compressed.as_::<Struct>();
+    let views = fields.unmasked_field_by_name("views")?;
+    assert_eq!(views.is::<ListView>(), allow_list_view);
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn nested_struct_inherits_nulls_before_executing_a_cast() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let nested = |values: ArrayRef| {
+        let inner = StructArray::try_new(
+            ["value"].into(),
+            vec![values],
+            4,
+            Validity::from_iter([true, true, false, true]),
+        )?;
+        StructArray::try_new(
+            ["inner"].into(),
+            vec![inner.into_array()],
+            4,
+            Validity::from_iter([true, false, true, true]),
+        )
+    };
+    let values = buffer![7i32, -1, -2, 9]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let input = nested(values)?.into_array();
+    let expected = nested(buffer![7u8, 0, 0, 9].into_array())?;
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, expected, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn nullable_struct_preserves_encoded_union_fields() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let value = Scalar::from(7i32);
+    let variants = UnionVariants::try_new(["a"].into(), vec![value.dtype().clone()], vec![0])?;
+    let scalar = Scalar::union(variants, 0, value, Nullability::NonNullable)?;
+    let union = ConstantArray::new(scalar, 2).into_array();
+    let row = StructArray::try_new(
+        ["u"].into(),
+        vec![union.slice(0..1)?],
+        1,
+        Validity::NonNullable,
+    )?;
+    let repeated = RepeatedArray::try_new(row.into_array(), 2)?;
+    let input = StructArray::try_new(
+        ["direct", "nested"].into(),
+        vec![union, repeated.into_array()],
+        2,
+        Validity::from_iter([true, false]),
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
+    Ok(())
+}
+
+/// A bitmap that compression cannot shrink must still be stored in a serializable encoding.
+#[test]
+fn incompressible_repeated_validity_is_stored_as_bitmap() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let pair = StructArray::try_new(
+        ["value"].into(),
+        vec![buffer![1i32, 2].into_array()],
+        2,
+        Validity::from_iter([true, false]),
+    )?;
+    let nested = RepeatedArray::try_new(pair.into_array(), 4)?;
+    let input = StructArray::try_new(
+        ["nested"].into(),
+        vec![nested.into_array()],
+        4,
+        Validity::from_iter([true, true, true, false]),
+    )?
+    .into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+
+    let nested = compressed.as_::<Struct>().unmasked_field(0).clone();
+    let Validity::Array(bitmap) = nested.as_::<Struct>().struct_validity() else {
+        return Err(vortex_err!("expected the nested validity to stay a bitmap"));
+    };
+    assert!(bitmap.is::<Bool>(), "got {}", bitmap.encoding_id());
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn constant_extension_never_reads_a_nested_scalar() -> VortexResult<()> {
+    let session = probe_session();
+    let probes = session.get::<FixedSizeListProbes>();
+    let mut ctx = session.create_execution_ctx();
+
+    let values = PrimitiveArray::from_iter((0..16u64).cycle().take(64));
+    let storage = FixedSizeListArray::try_new(values.into_array(), 16, Validity::NonNullable, 4)?;
+    let dtype = ExtDType::<BytesExtension>::try_new(0, Nullability::NonNullable)?.erased();
+    let input = ExtensionArray::try_new(dtype, storage.into_array())?.into_array();
+
+    let compressed = compressor().compress(&input, &mut ctx)?;
+    assert_eq!(probes.count(), 0);
+    assert_eq!(compressed.as_::<Dict>().values().len(), 1);
+
+    // Reading an extension scalar must probe its fixed-size list storage.
+    input.execute_scalar(0, &mut ctx)?;
+    assert_eq!(probes.count(), 1);
+
+    assert_arrays_eq!(&compressed, &input, &mut ctx);
+
     Ok(())
 }
 

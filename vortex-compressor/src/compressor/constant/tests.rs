@@ -12,12 +12,16 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ExtensionArray;
+use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
@@ -170,7 +174,7 @@ fn detach_scalar_copies_bytes_nested_in_lists() -> VortexResult<()> {
 }
 
 #[test]
-fn constant_fixed_size_list_of_strings_compresses_to_constant() -> VortexResult<()> {
+fn repeated_fixed_size_list_compresses_its_strings_once() -> VortexResult<()> {
     let elements = VarBinViewArray::from_iter_str(std::iter::repeat_n(
         "a constant longer than twelve bytes",
         200,
@@ -180,7 +184,9 @@ fn constant_fixed_size_list_of_strings_compresses_to_constant() -> VortexResult<
     let mut ctx = SESSION.create_execution_ctx();
 
     let compressed = empty_compressor().compress(&array, &mut ctx)?;
-    assert!(compressed.is::<Constant>());
+    let row = compressed.as_::<Dict>().values().as_::<FixedSizeList>();
+    assert_eq!(row.len(), 1);
+    assert!(row.elements().is::<Constant>());
     assert_arrays_eq!(compressed, array, &mut ctx);
     Ok(())
 }

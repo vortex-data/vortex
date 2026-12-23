@@ -239,6 +239,7 @@ mod tests {
     use vortex_array::ArrayContext;
     use vortex_array::ArrayEq;
     use vortex_array::ArrayRef;
+    use vortex_array::ArrayVTable;
     use vortex_array::Canonical;
     use vortex_array::EqMode;
     use vortex_array::IntoArray;
@@ -246,10 +247,14 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::RepeatedArray;
     use vortex_array::arrays::StructArray as VxStruct;
+    use vortex_array::arrays::VarBinView;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::Variant;
     use vortex_array::arrays::VariantArray;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::assert_arrays_eq;
@@ -509,6 +514,42 @@ mod tests {
 
         let parts = SerializedArray::try_from(concat)?;
         parts.decode(&dtype, len, &ReadContext::new(ctx.to_ids()), &session)
+    }
+
+    /// Serializing a repeated row must finish when the context forbids `vortex.repeated`.
+    #[test]
+    fn repeated_row_serializes_without_repeated_encoding() -> VortexResult<()> {
+        // An empty dictionary and the short string "x".
+        let metadata = VarBinViewArray::from_iter_bin([b"\x01\x00\x00"]).into_array();
+        let value = VarBinViewArray::from_iter_bin([b"\x05x"]).into_array();
+        let row = ParquetVariant::try_new(Validity::NonNullable, metadata, Some(value), None)?
+            .into_array();
+        let repeated = RepeatedArray::try_new(row.clone(), 2)?.into_array();
+
+        let allowed = [
+            ArrayVTable::id(&ParquetVariant),
+            ArrayVTable::id(&Variant),
+            ArrayVTable::id(&VarBinView),
+            ArrayVTable::id(&Constant),
+        ];
+        let ctx = ArrayContext::empty().with_allowed_ids(allowed.into_iter().collect());
+        let mut blob = ByteBufferMut::empty();
+        for buffer in
+            repeated.serialize_with_fallback(&ctx, &SESSION, &SerializeOptions::default())?
+        {
+            blob.extend_from_slice(buffer.as_ref());
+        }
+
+        let decoded = SerializedArray::try_from(blob.freeze())?.decode(
+            repeated.dtype(),
+            repeated.len(),
+            &ReadContext::new(ctx.to_ids()),
+            &SESSION,
+        )?;
+
+        let copies = ChunkedArray::try_new(vec![row.clone(), row], repeated.dtype().clone())?;
+        assert_arrays_eq!(decoded, copies, &mut SESSION.create_execution_ctx());
+        Ok(())
     }
 
     #[test]

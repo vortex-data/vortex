@@ -32,7 +32,9 @@ use crate::arrays::ConstantArray;
 use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListViewArray;
+use crate::arrays::MapArray;
 use crate::arrays::StructArray;
+use crate::arrays::UnionArray;
 use crate::arrays::VariantArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
@@ -42,6 +44,8 @@ use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::repeated::RepeatedArraySlotsExt;
 use crate::arrays::repeated::RepeatedSlots;
 use crate::arrays::struct_::StructArrayExt;
+use crate::arrays::union::UnionArrayExt;
+use crate::arrays::union::UnionArraySlotsExt;
 use crate::arrays::variant::VariantArraySlotsExt;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
@@ -120,7 +124,7 @@ impl VTable for Repeated {
             return Ok(());
         }
         let child = array.child().clone().execute::<Canonical>(ctx)?;
-        // A nested child appends its children repeated, which a builder keeps as one chunk each.
+        // Repeating each child lets the builder append one chunk per child instead of one per copy.
         if let Some(repeated) = repeat_nested(child.clone(), array.len())? {
             return repeated.append_to_builder(builder, ctx);
         }
@@ -141,7 +145,12 @@ impl VTable for Repeated {
                 Canonical::empty(array.dtype()).into_array(),
             ));
         }
-        if array.child().len() == 1 {
+
+        // A single nested row can contain arbitrarily many elements. Keep its children as arrays.
+        // Variant core storage executes to a Variant over itself, so repeating it as a child would
+        // never reach a leaf.
+        let keeps_children = array.dtype().is_nested() && !array.dtype().is_variant();
+        if array.child().len() == 1 && !keeps_children {
             let scalar = array.child().execute_scalar(0, ctx)?;
             return Ok(ExecutionResult::done(
                 ConstantArray::new(scalar, array.len()).into_array(),
@@ -186,12 +195,10 @@ impl VTable for Repeated {
     }
 }
 
-/// Repeats a nested canonical `child` to `len` rows by repeating its children, without copying
-/// any values.
+/// Repeats a nested array to `len` rows without copying its values.
 ///
-/// A canonical array is canonical at the top level only, so the result keeps its children as
-/// `Repeated` arrays. Returns `None` for a child whose values are its own buffers, which must be
-/// copied.
+/// Only the outer array needs to be canonical. Its children can remain lazy [`RepeatedArray`]s.
+/// Returns `None` for leaf arrays that store their values in buffers.
 fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>> {
     let repeat = |array: &ArrayRef| -> VortexResult<ArrayRef> {
         Ok(RepeatedArray::try_new(array.clone(), len)?.into_array())
@@ -220,19 +227,20 @@ fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>>
             )?
             .into_array()
         }
-        Canonical::List(array) => {
-            // SAFETY: every view of the result is a view of `array` over the same elements, so the
-            // offsets and sizes keep their types and stay within the elements.
-            unsafe {
-                ListViewArray::new_unchecked(
-                    array.elements().clone(),
-                    repeat(array.offsets())?,
-                    repeat(array.sizes())?,
-                    repeat_validity(array.listview_validity(), len)?,
-                )
-            }
-            .into_array()
+        Canonical::List(array) => repeat_views(array, len)?.into_array(),
+        Canonical::Map(array) => {
+            let parts = array.into_data_parts();
+            MapArray::try_new(parts.map_dtype, repeat_views(parts.entries, len)?)?.into_array()
         }
+        Canonical::Union(array) => UnionArray::try_new(
+            repeat(array.type_ids())?,
+            array.variants().clone(),
+            array
+                .iter_children()
+                .map(repeat)
+                .collect::<VortexResult<Vec<_>>>()?,
+        )?
+        .into_array(),
         Canonical::Extension(array) => {
             ExtensionArray::try_new(array.ext_dtype().clone(), repeat(array.storage_array())?)?
                 .into_array()
@@ -244,6 +252,25 @@ fn repeat_nested(child: Canonical, len: usize) -> VortexResult<Option<ArrayRef>>
         .into_array(),
         _ => return Ok(None),
     }))
+}
+
+fn repeat_views(array: ListViewArray, len: usize) -> VortexResult<ListViewArray> {
+    let offsets = RepeatedArray::try_new(array.offsets().clone(), len)?;
+    let sizes = RepeatedArray::try_new(array.sizes().clone(), len)?;
+    let validity = repeat_validity(array.listview_validity(), len)?;
+
+    // SAFETY: Repetition preserves the non-nullable integer types and their widths. The offsets,
+    // sizes, and any validity bitmap all repeat to `len` rows. Each pair comes from one source
+    // row, so `offset + size` still fits the index type and stays within the original elements,
+    // even for a null view.
+    Ok(unsafe {
+        ListViewArray::new_unchecked(
+            array.elements().clone(),
+            offsets.into_array(),
+            sizes.into_array(),
+            validity,
+        )
+    })
 }
 
 /// Repeats `validity` to `len` rows.

@@ -93,9 +93,14 @@ impl CascadingCompressor {
             (ChildDecision::Compress, ChildKind::Cascade { scheme, index }) => {
                 self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
             }
-            (ChildDecision::Compress, ChildKind::Validity) => Ok(self
-                .compress_bitmap(&child.array, exec_ctx)?
-                .unwrap_or(child.array)),
+            (ChildDecision::Compress, ChildKind::Validity) => {
+                if let Some(compressed) = self.compress_bitmap(&child.array, exec_ctx)? {
+                    return Ok(compressed);
+                }
+
+                // A lazy bitmap, such as a repeated one, may have no serialized form.
+                Ok(child.array.execute::<BoolArray>(exec_ctx)?.into_array())
+            }
         }
     }
 

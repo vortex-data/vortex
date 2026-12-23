@@ -17,10 +17,12 @@ use vortex_mask::AllOr;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
+use crate::IntoArray;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
 use crate::array_slots;
+use crate::arrays::ConstantArray;
 use crate::arrays::Dict;
 use crate::arrays::PrimitiveArray;
 use crate::dtype::DType;
@@ -308,6 +310,23 @@ impl DictOwnedExt for Array<Dict> {
 }
 
 impl Array<Dict> {
+    /// Repeats `row` in a dictionary without converting it to a scalar.
+    ///
+    /// # Errors
+    ///
+    /// `row` must contain exactly one row, even when `len` is zero.
+    pub fn repeat(row: ArrayRef, len: usize) -> VortexResult<Self> {
+        vortex_ensure!(
+            row.len() == 1,
+            "Expected exactly one dictionary value, got {}",
+            row.len()
+        );
+
+        // Older readers use the code type to index elements within a fixed-size list.
+        // A `u8` can store code zero but cannot index more than 256 elements.
+        Self::try_new(ConstantArray::new(0u64, len).into_array(), row)
+    }
+
     /// Build a new `DictArray` from its components, `codes` and `values`.
     pub fn new(codes: ArrayRef, values: ArrayRef) -> Self {
         Self::try_new(codes, values).vortex_expect("DictArray new")
@@ -369,7 +388,7 @@ impl Array<Dict> {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::sync::LazyLock;
 
     use prost::Message;
@@ -410,6 +429,17 @@ mod test {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn repeat_requires_one_row_even_for_empty_output() -> VortexResult<()> {
+        let values = buffer![1u32, 2].into_array();
+
+        assert!(DictArray::repeat(values.slice(0..0)?, 0).is_err());
+        assert!(DictArray::repeat(values.clone(), 0).is_err());
+        assert!(DictArray::repeat(values.slice(0..1)?, 0)?.is_empty());
+
+        Ok(())
+    }
 
     #[test]
     fn nullable_codes_validity() {

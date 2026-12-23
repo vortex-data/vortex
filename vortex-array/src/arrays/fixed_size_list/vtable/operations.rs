@@ -23,6 +23,9 @@ impl OperationsVTable<FixedSizeList> for FixedSizeList {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
+        #[cfg(feature = "_test-harness")]
+        crate::test_harness::FixedSizeListProbes::record(ctx);
+
         let array = state.array();
         if !state.is_valid(index, ctx)? {
             return Ok(Scalar::null(array.dtype().clone()));
