@@ -205,8 +205,8 @@ impl Display for FloatOrder {
 ///
 /// Integer, decimal, boolean, and byte comparisons give the same result in each mode.
 ///
-/// [`CompareMode::new`] takes the order of floats. [`CompareMode::UNSPECIFIED`] rejects operands
-/// containing floats. Expression shorthands such as `eq` still select [`CompareMode::TOTAL_ORDER`].
+/// [`CompareMode::new`] takes the order of floats. The expression builders that take no mode, such as
+/// `eq`, require operands whose dtype contains no floats.
 ///
 /// To add the order of another type, add a field and its part of [`CompareMode::for_dtype`] and
 /// [`CompareMode::agrees_with_total_order`].
@@ -267,12 +267,12 @@ impl CompareMode {
         self == Self::TOTAL_ORDER
     }
 
-    /// Normalize float-free literals to match the total-order comparison builders.
+    /// Keeps only orders that can affect a comparison of values of `dtype`.
     pub fn for_dtype(self, dtype: &DType) -> Self {
         if contains_float(dtype) {
             self
         } else {
-            Self::TOTAL_ORDER
+            Self::UNSPECIFIED
         }
     }
 

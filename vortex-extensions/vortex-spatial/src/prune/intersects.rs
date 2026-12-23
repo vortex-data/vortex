@@ -5,14 +5,15 @@
 
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexResult;
 use vortex_expr::BoundExpression;
 use vortex_expr::stats::rewrite::StatsRewriteRule;
 use vortex_session::VortexSession;
 
 use super::aabb_stat;
+use super::compare_bounds;
 use super::geometry_and_constant;
-use super::gt;
 use super::lit;
 use super::min_dist_sq;
 use super::query_aabb;
@@ -45,7 +46,11 @@ impl StatsRewriteRule for SpatialIntersectsPrune {
         };
         // Disjoint iff the minimum box-to-box distance is positive. Strictly (`gt`, not `gt_eq`):
         // boxes that merely touch must scan, since touching geometries do intersect.
-        Ok(Some(gt(min_dist_sq(&aabb_stat(geom), query), lit(0.0))))
+        Ok(Some(compare_bounds(
+            CompareOperator::Gt,
+            min_dist_sq(&aabb_stat(geom), query),
+            lit(0.0),
+        )))
     }
 }
 

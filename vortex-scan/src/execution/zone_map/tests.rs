@@ -53,12 +53,12 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_expr::cast;
+use vortex_expr::compare_with_mode;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
 use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
-use vortex_expr::not_eq;
 use vortex_expr::root;
 use vortex_expr::stats::all_nan;
 use vortex_expr::stats::all_non_nan;
@@ -344,7 +344,12 @@ fn float_min_max_stat_fn_requires_nan_count() {
     .unwrap();
     let ctx = &mut SESSION.create_execution_ctx();
 
-    let expr = gt(root(), lit(5.0f32));
+    let expr = compare_with_mode(
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+        root(),
+        lit(5.0f32),
+    );
     let pruning_expr = falsify(&expr, PType::F32.into());
     let mask = zone_map.prune(&pruning_expr, &SESSION).unwrap();
     assert_arrays_eq!(
@@ -880,7 +885,12 @@ fn float_cast_min_max_stat_fn_uses_source_nan_count() {
     .unwrap();
 
     let cast_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
-    let expr = not_eq(cast(root(), cast_dtype), lit(5.0f64));
+    let expr = compare_with_mode(
+        CompareOperator::NotEq,
+        CompareMode::TOTAL_ORDER,
+        cast(root(), cast_dtype),
+        lit(5.0f64),
+    );
     let pruning_expr = falsify(&expr, PType::F32.into());
 
     let mask = zone_map.prune(&pruning_expr, &SESSION).unwrap();

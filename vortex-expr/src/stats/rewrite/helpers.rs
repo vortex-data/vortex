@@ -100,7 +100,9 @@ impl NonNanProof for NanCountProof {
 
     fn check(expr: &BoundExpression, session: &VortexSession) -> VortexResult<NanCheck> {
         non_nan_check(expr, |expr| match nan_count(expr, session) {
-            Some(nan_count) => NanCheck::Check(eq(nan_count, lit(0u64))),
+            Some(nan_count) => {
+                NanCheck::Check(eq(nan_count, lit(0u64)).vortex_expect("NaN counts are u64"))
+            }
             None => NanCheck::Unavailable,
         })
     }

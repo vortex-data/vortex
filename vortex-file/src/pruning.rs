@@ -142,9 +142,12 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
     use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::stats::Precision;
     use vortex_error::VortexResult;
     use vortex_expr::cast;
+    use vortex_expr::compare_with_mode;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::lt;
@@ -224,7 +227,9 @@ mod tests {
         )?);
 
         // Control: infallible top-level cast still prunes via CastStatDerivation.
-        let widened = lt(
+        let widened = compare_with_mode(
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
             cast(
                 get_item("a", root()),
                 DType::Primitive(PType::F64, Nullability::NonNullable),
