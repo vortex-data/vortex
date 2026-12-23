@@ -1,147 +1,162 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Choosing the entries of a [`ListElementIndex`] as a list column is written.
+//! Building a [`ListElementIndex`] while a list column is written.
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 
 use crate::layouts::list::ListElementIndex;
 
-/// Builds the [`ListElementIndex`] of a list column from its offsets, a chunk at a time.
+/// Builds a [`ListElementIndex`] from the offsets of a list column, one chunk at a time.
 ///
-/// The index always holds the first and the last offset. Between them it gets an entry about
-/// every `spacing` uncompressed bytes of the elements: each time the bytes written pass a
-/// multiple of the spacing, two lists get an entry, the first to start at or after that point
-/// and the list before it when it holds the point.
+/// The index holds the first and last offset, and an entry about every `spacing` uncompressed
+/// bytes of elements in between.
 ///
-/// The builder is told the bytes of a chunk's elements as one number and takes them as spread
-/// evenly over the chunk's elements. Where they are, the elements the index gives for a run of
-/// lists start less than one spacing of bytes before the run's elements and end at most one
-/// after, however long any one list is. Where the elements of a chunk differ in size, the
-/// entries within it are further apart or closer together than the spacing, by no more than
-/// the bytes of that chunk.
+/// Byte positions are estimates: the bytes of a chunk are taken as spread evenly over its
+/// elements. Entries are therefore further apart than `spacing` next to elements that are
+/// larger than the rest of their chunk.
 #[derive(Clone, Debug)]
 pub struct ListElementIndexBuilder {
-    /// The uncompressed bytes of elements between entries. Zero adds no entries.
+    /// Uncompressed element bytes between entries. Zero adds no entries.
     spacing: u64,
+    /// The list row of each entry chosen so far, starting with list zero.
     list_rows: Vec<u64>,
+    /// The element row of each entry, in the order of `list_rows`.
     element_rows: Vec<u64>,
-    /// The offsets appended: one more than the lists, once there are any.
-    offsets: u64,
-    /// The first offset appended: where list zero starts.
-    first: u64,
-    /// The last offset appended: where the last list ends.
-    last: u64,
-    /// The uncompressed bytes of the elements appended.
+    /// The number of lists appended.
+    lists: u64,
+    /// The element row the last list appended ends at.
+    end: u64,
+    /// Uncompressed element bytes appended.
     bytes: u64,
 }
 
 impl ListElementIndexBuilder {
-    /// A builder that adds an entry about every `spacing` uncompressed bytes of the elements.
-    /// With a spacing of zero the index holds only its first and last entry.
+    /// A builder that adds an entry about every `spacing` uncompressed bytes of elements.
+    /// A spacing of zero gives an index of the first and last offset only.
     pub fn new(spacing: u64) -> Self {
         Self {
             spacing,
             list_rows: Vec::new(),
             element_rows: Vec::new(),
-            offsets: 0,
-            first: 0,
-            last: 0,
+            lists: 0,
+            end: 0,
             bytes: 0,
         }
     }
 
-    /// Appends the offsets of the next chunk of lists, as rows of the whole column's elements.
+    /// Appends the offsets of the next chunk of lists, as element rows of the whole column.
     ///
-    /// The first offset ever appended is where list zero starts. Every later chunk carries on
-    /// from the last offset appended and does not repeat it, so it has one offset for each of
-    /// its lists. `bytes` is the uncompressed size of the chunk's elements, which are the
-    /// elements from the offset before the chunk's lists to the chunk's last offset.
+    /// The first chunk starts with the offset of list zero. Later chunks leave out their
+    /// first offset, which is the last offset of the chunk before. `bytes` is the
+    /// uncompressed size of the chunk's elements.
     pub fn append(&mut self, offsets: &[u64], bytes: u64) -> VortexResult<()> {
-        let byte_base = self.bytes;
-        let Some(total) = byte_base.checked_add(bytes) else {
-            vortex_bail!("The elements of a list column hold more bytes than a u64 can count");
-        };
-        let Some(&last) = offsets.last() else {
-            self.bytes = total;
-            return Ok(());
-        };
-        // The list row of the first of the offsets, and the offset of the list before it.
-        let first_list = self.offsets;
-        let before = if first_list == 0 {
-            offsets[0]
-        } else {
-            self.last
+        let bytes_before = self.bytes;
+        let bytes_after = bytes_before
+            .checked_add(bytes)
+            .ok_or_else(|| vortex_err!("The elements of a list column overflow a u64 of bytes"))?;
+        // The offset of list zero is the first entry. Every other offset ends a list.
+        let (start, ends) = match (self.list_rows.is_empty(), offsets.split_first()) {
+            (true, Some((&first, ends))) => (first, ends),
+            _ => (self.end, offsets),
         };
         vortex_ensure!(
-            before <= offsets[0] && offsets.is_sorted(),
+            ends.first().is_none_or(|&end| start <= end) && ends.is_sorted(),
             "The offsets of a list column must never decrease"
         );
-        self.bytes = total;
-        if first_list == 0 {
-            self.first = offsets[0];
+        if self.list_rows.is_empty() && !offsets.is_empty() {
+            self.push(0, start);
         }
-        self.offsets += offsets.len() as u64;
-        self.last = last;
-
-        let elements = last - before;
-        if self.spacing == 0 || elements == 0 {
+        self.bytes = bytes_after;
+        let Some(&end) = ends.last() else {
+            self.end = start;
             return Ok(());
-        }
-        // The bytes of elements written before the one an offset stands at.
-        let position = |offset: u64| {
-            let within = u128::from(offset - before) * u128::from(bytes) / u128::from(elements);
-            byte_base + u64::try_from(within).vortex_expect("no more than the chunk's bytes")
         };
-        let last = position(last);
-        let mut from = 0;
-        // The first multiple of the spacing past a byte position, if a u64 holds it.
-        let spacing = self.spacing;
-        let next_point = |position: u64| (position / spacing).checked_add(1)?.checked_mul(spacing);
-        let mut next = next_point(position(before));
-        while let Some(point) = next.filter(|&point| point <= last) {
-            // The first list to start at or after the point.
-            let at = from + offsets[from..].partition_point(|&offset| position(offset) < point);
-            let (list, offset) = (first_list + at as u64, offsets[at]);
-            let start = position(offset);
-            if start > point && list > 0 {
-                let previous = if at == 0 { before } else { offsets[at - 1] };
-                self.push(list - 1, previous);
-            }
-            self.push(list, offset);
-            from = at;
-            next = next_point(start);
+
+        if self.spacing > 0 && end > start {
+            let chunk = ChunkBytes {
+                start,
+                elements: end - start,
+                bytes_before,
+                bytes,
+            };
+            self.add_entries(ends, &chunk);
         }
+        self.lists += ends.len() as u64;
+        self.end = end;
         Ok(())
     }
 
-    /// The index of the lists appended: the entries between an entry for the first offset and
-    /// one for the last.
-    pub fn finish(self) -> VortexResult<ListElementIndex> {
-        let list_count = self.offsets.saturating_sub(1);
-        let mut list_rows = vec![0];
-        let mut element_rows = vec![self.first];
-        for (list, element) in self.list_rows.into_iter().zip(self.element_rows) {
-            if 0 < list && list < list_count {
-                list_rows.push(list);
-                element_rows.push(element);
+    /// Adds entries at each multiple of the spacing that the bytes of a chunk reach.
+    ///
+    /// `ends[i]` is where list `self.lists + i` ends and the list after it starts.
+    fn add_entries(&mut self, ends: &[u64], chunk: &ChunkBytes) {
+        let chunk_end = chunk.byte_position(chunk.start + chunk.elements);
+        let mut searched = 0;
+        let mut target = self.next_multiple(chunk.bytes_before);
+        while let Some(byte) = target.filter(|&byte| byte <= chunk_end) {
+            // The first list that starts at or after the target byte.
+            let at =
+                searched + ends[searched..].partition_point(|&end| chunk.byte_position(end) < byte);
+            let list = self.lists + at as u64 + 1;
+            let list_start = chunk.byte_position(ends[at]);
+            // The list before it holds the target byte. Give it an entry too, so that a read
+            // of the lists on either side of a long list leaves the long list out.
+            if list_start > byte {
+                let previous = if at == 0 { chunk.start } else { ends[at - 1] };
+                self.push(list - 1, previous);
             }
+            self.push(list, ends[at]);
+            searched = at;
+            target = self.next_multiple(list_start);
         }
-        if list_count > 0 {
-            list_rows.push(list_count);
-            element_rows.push(self.last);
-        }
-        ListElementIndex::try_new(list_rows, element_rows)
     }
 
+    /// The first multiple of the spacing after `byte`, or `None` if a `u64` cannot hold it.
+    fn next_multiple(&self, byte: u64) -> Option<u64> {
+        (byte / self.spacing)
+            .checked_add(1)?
+            .checked_mul(self.spacing)
+    }
+
+    /// Adds an entry, unless the last entry is already for `list`.
     fn push(&mut self, list: u64, element: u64) {
         if self.list_rows.last() != Some(&list) {
             self.list_rows.push(list);
             self.element_rows.push(element);
         }
+    }
+
+    /// The index of the lists appended.
+    pub fn finish(mut self) -> VortexResult<ListElementIndex> {
+        // The last entry is for the list count, and is the only entry of a column of no lists.
+        self.push(self.lists, self.end);
+        ListElementIndex::try_new(self.list_rows, self.element_rows)
+    }
+}
+
+/// Where the elements of one chunk lie among the uncompressed bytes of the whole column.
+struct ChunkBytes {
+    /// The element row the chunk starts at.
+    start: u64,
+    /// The number of elements in the chunk. Never zero.
+    elements: u64,
+    /// The bytes of the elements before the chunk.
+    bytes_before: u64,
+    /// The bytes of the chunk's elements.
+    bytes: u64,
+}
+
+impl ChunkBytes {
+    /// The estimated bytes of the elements before element row `offset`, which lies in the chunk.
+    fn byte_position(&self, offset: u64) -> u64 {
+        let within =
+            u128::from(offset - self.start) * u128::from(self.bytes) / u128::from(self.elements);
+        let within = u64::try_from(within).vortex_expect("at most the bytes of the chunk");
+        self.bytes_before + within
     }
 }
 
