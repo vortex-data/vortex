@@ -327,6 +327,7 @@ impl SegmentSource for SegmentCacheSourceAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -335,14 +336,12 @@ mod tests {
     use rstest::rstest;
     use vortex_buffer::ByteBuffer;
     use vortex_error::VortexExpect;
+    use vortex_utils::aliases::hash_map::DefaultHashBuilder;
 
     use super::*;
 
     #[test]
     fn segment_key_ref_matches_owned_key_hash() {
-        use std::hash::BuildHasher;
-        use vortex_utils::aliases::hash_map::DefaultHashBuilder;
-
         let hasher = DefaultHashBuilder::default();
         let owned = (
             SegmentSourceId::new("s3://bucket/file.vortex"),
