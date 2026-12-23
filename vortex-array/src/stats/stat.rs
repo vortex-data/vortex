@@ -7,8 +7,8 @@ use std::fmt::Formatter;
 
 use enum_iterator::Sequence;
 use enum_iterator::all;
-use num_enum::IntoPrimitive;
-use num_enum::TryFromPrimitive;
+use vortex_error::VortexError;
+use vortex_error::vortex_bail;
 use vortex_session::registry::CachedId;
 
 use crate::aggregate_fn::AggregateFnId;
@@ -26,19 +26,7 @@ use crate::stats::Precision;
 use crate::stats::StatType;
 use crate::stats::UpperBound;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Sequence,
-    IntoPrimitive,
-    TryFromPrimitive,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Sequence)]
 #[repr(u8)]
 pub enum Stat {
     /// Whether all values are the same (nulls are not equal to other non-null values,
@@ -62,6 +50,31 @@ pub enum Stat {
     UncompressedSizeInBytes = 7,
     /// The number of NaN values in the array
     NaNCount = 8,
+}
+
+impl From<Stat> for u8 {
+    fn from(stat: Stat) -> Self {
+        stat as u8
+    }
+}
+
+impl TryFrom<u8> for Stat {
+    type Error = VortexError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Ok(match value {
+            0 => Stat::IsConstant,
+            1 => Stat::IsSorted,
+            2 => Stat::IsStrictSorted,
+            3 => Stat::Max,
+            4 => Stat::Min,
+            5 => Stat::Sum,
+            6 => Stat::NullCount,
+            7 => Stat::UncompressedSizeInBytes,
+            8 => Stat::NaNCount,
+            _ => vortex_bail!("invalid stat: {value}u8"),
+        })
+    }
 }
 
 /// These structs allow the extraction of the bound from the `Precision` value.
@@ -328,6 +341,14 @@ mod test {
     use enum_iterator::all;
 
     use crate::stats::Stat;
+
+    #[test]
+    fn u8_round_trip() {
+        for stat in all::<Stat>() {
+            assert_eq!(Stat::try_from(u8::from(stat)).ok(), Some(stat));
+        }
+        assert!(Stat::try_from(9u8).is_err());
+    }
 
     #[test]
     fn has_same_dtype_as_array() {

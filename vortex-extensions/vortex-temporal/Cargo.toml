@@ -15,7 +15,6 @@ version = { workspace = true }
 [dependencies]
 hegeltest = { workspace = true, optional = true }
 jiff = { workspace = true }
-num_enum = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive"] }
 vortex-aggregates = { workspace = true }
