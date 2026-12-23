@@ -91,7 +91,6 @@ use super::ConvertibleCtx;
 use super::ConvertibleFixedArity;
 use super::convert_children;
 use crate::convert::exprs::column_field;
-use crate::convert::exprs::is_infallible;
 use crate::row_index::RowIndex;
 
 type Ctx<'a> = ConvertibleCtx<'a>;
@@ -333,7 +332,7 @@ impl<'a> BuiltInConverter<'a> for ConvertBinary {
 
         // DataFusion may evaluate the RHS only on rows selected by the LHS.
         if matches!(operator, BinaryOperator::Boolean(_))
-            && !(is_infallible(&left) && is_infallible(&right))
+            && !(left.is_infallible() && right.is_infallible())
         {
             return Ok(None);
         }
@@ -808,7 +807,7 @@ impl<'a> BuiltInConverter<'a> for ConvertInList {
 
         let mut children = children.into_iter();
         let value = children.next().vortex_expect("checked length above");
-        if !is_infallible(&value) {
+        if !value.is_infallible() {
             return Ok(None);
         }
         let Some(value_dtype) = ctx.node_dtype(&value)? else {

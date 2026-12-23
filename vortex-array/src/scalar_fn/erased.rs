@@ -28,6 +28,8 @@ use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::cast_is_infallible;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::options::ScalarFnOptions;
 use crate::scalar_fn::signature::ScalarFnSignature;
@@ -48,6 +50,22 @@ impl ScalarFnRef {
     /// Returns the ID of this scalar function.
     pub fn id(&self) -> ScalarFnId {
         self.0.id()
+    }
+
+    /// Checks this call for value-dependent errors. The caller must check its children separately.
+    ///
+    /// Only a [`Cast`] needs the input dtype. Request it lazily because a function with no arguments
+    /// has no first child.
+    pub(crate) fn is_infallible_for<'a>(
+        &self,
+        first_child_dtype: impl FnOnce() -> &'a DType,
+    ) -> bool {
+        if self.signature().is_infallible() {
+            return true;
+        }
+
+        self.as_opt::<Cast>()
+            .is_some_and(|target| cast_is_infallible(first_child_dtype(), target))
     }
 
     /// Returns whether the scalar function is of the given vtable type.

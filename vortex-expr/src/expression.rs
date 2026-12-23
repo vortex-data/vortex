@@ -21,6 +21,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::traversal::TraversalOrder;
 use crate::traversal::pre_order_visit_down;
@@ -86,6 +87,39 @@ impl Expression {
             Self::Scalar { scalar_fn, .. } => Some(scalar_fn),
             Self::Root | Self::Variable(_) => None,
         }
+    }
+
+    /// Returns whether every scalar function in this expression declares itself infallible.
+    ///
+    /// An unbound expression lacks the input types needed to prove that a cast is safe. After
+    /// binding, [`crate::BoundExpression::is_infallible`] can use those types.
+    pub fn is_infallible(&self) -> bool {
+        if self.children().is_empty() {
+            return self
+                .as_scalar()
+                .is_none_or(|f| f.signature().is_infallible());
+        }
+
+        let mut stack = vec![self];
+        let mut visited = HashSet::new();
+
+        while let Some(expr) = stack.pop() {
+            let Some(scalar_fn) = expr.as_scalar() else {
+                continue;
+            };
+
+            if !scalar_fn.signature().is_infallible() {
+                return false;
+            }
+
+            // Different functions can share a child vector. Only the descent can be deduplicated.
+            let children = expr.children();
+            if !children.is_empty() && visited.insert(children.as_ptr()) {
+                stack.extend(children);
+            }
+        }
+
+        true
     }
 
     /// Whether this expression's scalar fn is of the given vtable type.
