@@ -29,8 +29,10 @@ use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
+use crate::arrays::ScalarFn;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::bool::bool_bounds;
+use crate::arrays::dict::contains_fallible_scalar_fn;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
@@ -38,6 +40,33 @@ use crate::patches::Patches;
 use crate::scalar::Scalar;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
+
+/// Returns whether `array` is known from metadata alone to be null in every row, without
+/// checking whether evaluating `array` itself can fail.
+///
+/// Use this only when the caller preserves `array` in the result (for example, dropping a
+/// redundant `Mask` wrapper around `array`). When discarding `array` and substituting a null
+/// constant, use [`is_definitely_all_null`] instead so errors in `array` are not suppressed.
+pub(crate) fn has_definitely_all_null_validity(array: &ArrayRef) -> VortexResult<bool> {
+    if array.as_constant().is_some_and(Scalar::is_null) || matches!(array.dtype(), DType::Null) {
+        return Ok(true);
+    }
+    if !array.dtype().is_nullable() || array.is::<ScalarFn>() {
+        return Ok(false);
+    }
+    Ok(array.validity()?.definitely_all_null())
+}
+
+/// Returns whether `array` is statically known to evaluate to null in every row without failing.
+///
+/// Unlike calling [`ArrayRef::validity`] directly, this skips [`ScalarFn`] arrays (whose
+/// `validity()` allocates a wrapper array and never returns [`Validity::AllInvalid`]) and rejects
+/// arrays whose subtree contains a fallible scalar function (such as a `Dict` with fallible codes
+/// over all-null values). Callers can therefore safely discard `array` or short-circuit a strict
+/// operation to a null constant without suppressing errors.
+pub fn is_definitely_all_null(array: &ArrayRef) -> VortexResult<bool> {
+    Ok(has_definitely_all_null_validity(array)? && !contains_fallible_scalar_fn(array))
+}
 
 /// Validity information for an array.
 #[derive(Clone)]
@@ -691,14 +720,20 @@ mod tests {
     use crate::VortexSessionExecute;
     use crate::arrays::Bool;
     use crate::arrays::ConstantArray;
+    use crate::arrays::DictArray;
     use crate::arrays::FixedSizeListArray;
+    use crate::arrays::NullArray;
     use crate::arrays::PrimitiveArray;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
+    use crate::dtype::PType;
+    use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
     use crate::validity::BoolArray;
     use crate::validity::Validity;
+    use crate::validity::has_definitely_all_null_validity;
+    use crate::validity::is_definitely_all_null;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -982,6 +1017,38 @@ mod tests {
             cast.execute::<Canonical>(&mut SESSION.create_execution_ctx())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn is_definitely_all_null_respects_fallibility_and_encoding() -> VortexResult<()> {
+        let null_const = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
+        assert!(is_definitely_all_null(&null_const)?);
+        assert!(is_definitely_all_null(&NullArray::new(2).into_array())?);
+
+        let all_invalid = PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array();
+        assert!(is_definitely_all_null(&all_invalid)?);
+        assert!(!is_definitely_all_null(
+            &PrimitiveArray::new(buffer![1i32, 2], Validity::AllValid).into_array()
+        )?);
+        assert!(!is_definitely_all_null(&buffer![1i32, 2].into_array())?);
+
+        let ok_dict =
+            DictArray::try_new(buffer![0u8, 1].into_array(), all_invalid.clone())?.into_array();
+        assert!(is_definitely_all_null(&ok_dict)?);
+
+        let fallible_codes = buffer![256u32, 0]
+            .into_array()
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+        let fallible_dict = DictArray::try_new(fallible_codes, all_invalid.clone())?.into_array();
+        assert!(has_definitely_all_null_validity(&fallible_dict)?);
+        assert!(!is_definitely_all_null(&fallible_dict)?);
+
+        let nullable_scalar_fn =
+            all_invalid.numeric(buffer![1i32, 2].into_array(), NumericOperator::Add)?;
+        assert!(!has_definitely_all_null_validity(&nullable_scalar_fn)?);
+        assert!(!is_definitely_all_null(&nullable_scalar_fn)?);
+
         Ok(())
     }
 }

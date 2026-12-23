@@ -32,6 +32,7 @@ use crate::ArrayRef;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::ConstantArray;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
@@ -52,6 +53,7 @@ use crate::scalar_fn::builtin::binary::binary_child_name;
 use crate::scalar_fn::builtin::binary::execute_strict_step;
 use crate::scalar_fn::builtin::binary::fmt_infix;
 use crate::scalar_fn::display::ExprDisplay;
+use crate::validity::is_definitely_all_null;
 
 /// An arithmetic operation over two operands with a [`NumericOperator`].
 ///
@@ -228,7 +230,12 @@ pub(crate) fn execute_numeric(
     );
 
     if lhs.is_empty() {
-        return build_empty_result(lhs, rhs, op);
+        return Ok(Canonical::empty(&numeric_result_dtype(lhs, rhs, op)?).into_array());
+    }
+
+    if is_definitely_all_null(lhs)? || is_definitely_all_null(rhs)? {
+        let result_dtype = numeric_result_dtype(lhs, rhs, op)?;
+        return Ok(ConstantArray::new(Scalar::null(result_dtype), lhs.len()).into_array());
     }
 
     match dtype {
@@ -238,22 +245,20 @@ pub(crate) fn execute_numeric(
     }
 }
 
-fn build_empty_result(
+fn numeric_result_dtype(
     lhs: &ArrayRef,
     rhs: &ArrayRef,
     op: NumericOperator,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<DType> {
     let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
-    let result_dtype = match lhs.dtype() {
-        DType::Primitive(..) => lhs.dtype().with_nullability(nullability),
-        DType::Decimal(decimal_dtype, _) => DType::Decimal(
+    match lhs.dtype() {
+        DType::Primitive(..) => Ok(lhs.dtype().with_nullability(nullability)),
+        DType::Decimal(decimal_dtype, _) => Ok(DType::Decimal(
             numeric_op_result_decimal_dtype(*decimal_dtype, op)?,
             nullability,
-        ),
+        )),
         _ => unreachable!("dtype is either Primitive or Decimal"),
-    };
-
-    Ok(Canonical::empty(&result_dtype).into_array())
+    }
 }
 
 #[cfg(test)]

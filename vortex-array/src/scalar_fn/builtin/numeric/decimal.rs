@@ -34,7 +34,6 @@ use crate::ArrayRef;
 use crate::Columnar;
 use crate::ExecutionCtx;
 use crate::IntoArray;
-use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
 use crate::arrays::decimal::DecimalArrayExt;
@@ -67,11 +66,6 @@ pub(super) fn execute_numeric_decimal(
         result_decimal_dtype,
         lhs.dtype().nullability() | rhs.dtype().nullability(),
     );
-
-    // Fast path for null constant arrays.
-    if is_null_constant(lhs) || is_null_constant(rhs) {
-        return Ok(null_result(&result_dtype, lhs.len()));
-    }
 
     let Some(lhs) = DecimalOperand::try_new(lhs, ctx)? else {
         return Ok(null_result(&result_dtype, lhs.len()));
@@ -110,12 +104,6 @@ pub(super) fn execute_numeric_decimal(
             NumericOperator::Div => execute_typed!(CheckedDecimalDiv),
         }
     })
-}
-
-fn is_null_constant(array: &ArrayRef) -> bool {
-    array
-        .as_opt::<Constant>()
-        .is_some_and(|constant| constant.scalar().is_null())
 }
 
 fn null_result(dtype: &DType, len: usize) -> ArrayRef {

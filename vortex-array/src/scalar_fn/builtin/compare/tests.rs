@@ -8,12 +8,14 @@ use std::sync::atomic::Ordering;
 use prost::Message;
 use rstest::rstest;
 use vortex_buffer::BitBuffer;
+use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::EmptyMetadata;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
@@ -33,6 +35,7 @@ use crate::arrays::StructArray;
 use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::WidenArray;
+use crate::arrays::varbinview::BinaryView;
 use crate::assert_arrays_eq;
 use crate::builders::ArrayBuilder;
 use crate::builders::MapBuilder;
@@ -52,6 +55,7 @@ use crate::memory::MemorySessionExt;
 use crate::memory::test_allocator::counting_allocator;
 use crate::proto::expr as pb;
 use crate::scalar::DecimalValue;
+use crate::scalar::NumericOperator;
 use crate::scalar::Scalar;
 use crate::scalar_fn::ScalarFnVTable;
 use crate::scalar_fn::ScalarFnVTableExt;
@@ -1912,5 +1916,94 @@ fn comparable_fixed_size_binary() -> VortexResult<()> {
     ));
     assert!(!comparable(&DType::Variant(Nullability::NonNullable)));
 
+    Ok(())
+}
+
+#[rstest]
+#[case::dict_all_invalid(
+    DictArray::try_new(
+        buffer![0u8, 1].into_array(),
+        PrimitiveArray::new(buffer![1u32, 2], Validity::AllInvalid).into_array(),
+    )?
+    .into_array(),
+    buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?,
+)]
+#[case::bool_all_invalid(
+    BoolArray::new(BitBuffer::from(vec![true, false]), Validity::AllInvalid).into_array(),
+    buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?
+        .compare(
+            buffer![0u32, 0].into_array(),
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?,
+)]
+#[case::decimal_all_invalid(
+    DecimalArray::new(
+        buffer![1i8, 2],
+        DecimalDType::new(2, 0),
+        Validity::AllInvalid,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array(),
+    ConstantArray::new(
+        Scalar::null(DType::Decimal(DecimalDType::new(2, 0), Nullability::Nullable)),
+        2,
+    )
+    .into_array()
+    .cast(DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable))?,
+)]
+#[case::varbinview_all_invalid(
+    VarBinViewArray::try_new(
+        Buffer::from_iter([BinaryView::empty_view(); 2]),
+        Arc::from([]),
+        DType::Utf8(Nullability::Nullable),
+        Validity::AllInvalid,
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array(),
+    VarBinViewArray::from_iter_nullable_str([Some("a"), None])
+        .into_array()
+        .cast(DType::Utf8(Nullability::NonNullable))?,
+)]
+fn compare_all_null_operand_skips_fallible_sibling(
+    #[case] all_null: ArrayRef,
+    #[case] fallible: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2);
+
+    for (lhs, rhs) in [(all_null.clone(), fallible.clone()), (fallible, all_null)] {
+        let cmp = lhs.compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
+        assert!(cmp.execute_scalar(0, &mut ctx)?.is_null());
+        let mut probe = cmp.repeated_probe();
+        for row in 0..cmp.len() {
+            assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+        }
+        assert_arrays_eq!(cmp, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn compare_fallible_codes_all_null_dict_errors_consistently() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let codes = buffer![256u32, 0]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let values = PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array();
+    let dict = DictArray::try_new(codes, values)?.into_array();
+    let cmp = dict.compare(
+        buffer![1i32, 2].into_array(),
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+    )?;
+
+    assert!(cmp.execute_scalar(0, &mut ctx).is_err());
+    assert!(cmp.repeated_probe().execute_scalar(0, &mut ctx).is_err());
+    assert!(cmp.execute::<Canonical>(&mut ctx).is_err());
     Ok(())
 }
