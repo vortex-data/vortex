@@ -80,6 +80,7 @@ members = [
     "benchmarks/datafusion-bench",
     "benchmarks/duckdb-bench",
     "benchmarks/random-access-bench",
+    "benchmarks/s3-sim",
     "benchmarks/string-bench",
 ]
 exclude = ["lang/java/testfiles", "wasm-test"]
@@ -259,6 +260,7 @@ rstest = "0.26.1"
 rstest_reuse = "0.7.0"
 rustc-hash = "2.1.1"
 rustix = { version = "1.1", features = ["fs"] }
+s3-sim = { path = "./benchmarks/s3-sim" }
 serde = "1.0.228"
 serde_json = "1.0.138"
 serde_test = "1.0.176"

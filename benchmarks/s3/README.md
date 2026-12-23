@@ -66,5 +66,44 @@ target/release/s3-measure --source "file://$PWD/fixtures/" --allow-local \
   --warmup-seconds 0 --timeout-seconds 60
 ```
 
-This is the first part of a stack: measurement, then learned RAM modelling, then opt-in SQL,
-random-access and compression/decompression benchmark integration. Real S3 remains the reference.
+## Local S3 simulation
+
+The [`s3-sim` crate](../s3-sim/) provides the local object store. The existing
+benchmark binaries share [one URL resolver](../../vortex-bench/src/utils/s3.rs).
+Keep the same DataFusion query and change only the remote directory.
+
+```text
+--opt remote-data-dir=s3://bucket/prefix/
+--opt remote-data-dir=sim-s3://local/prefix/
+```
+
+To use the Rust library in another project, export it from the repository root.
+
+```bash
+dest=$(mktemp -d)
+git archive HEAD:benchmarks/s3-sim | tar -x -C "$dest"
+cargo test --manifest-path "$dest/Cargo.toml"
+```
+
+Use a dedicated directory containing one bucket’s keys. Set
+`VORTEX_SIM_S3_ROOT=/path/to/bucket` and pass `--opt remote-data-dir=sim-s3://local/prefix/` as the
+benchmark data URL. A key such as `prefix/vortex/part.vortex` resolves relative
+to that directory. The URL host names the store in DataFusion. The default
+backing is disk. Set `VORTEX_SIM_S3_BACKING=memory` to load the **entire**
+directory into RAM before timing. No AWS credentials are needed.
+
+With a matching benchmark data layout, run the same binaries as for real S3.
+
+```bash
+export VORTEX_SIM_S3_ROOT="$PWD/vortex-bench/data"
+
+datafusion-bench tpch --formats vortex --opt scale-factor=1.0 \
+  --opt remote-data-dir=sim-s3://local/tpch/1.0/ --queries 1,6,14,19
+random-access-bench --datasets nested-lists --formats vortex,parquet \
+  --remote-data-dir sim-s3://local/
+```
+
+Prepare the random-access fixtures once with `random-access-bench --prepare-data
+--datasets nested-lists --formats vortex,parquet`. For `s3-measure`, use
+`--source sim-s3://local/prefix/` with the usual sweep options. Simulated
+traces are marked local and cannot train an S3 profile.

@@ -9377,6 +9377,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "s3-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "object_store 0.14.2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "safe_arch"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11255,6 +11266,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rstest",
+ "s3-sim",
  "serde",
  "serde_json",
  "spatialbench",
