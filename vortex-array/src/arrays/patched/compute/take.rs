@@ -17,6 +17,11 @@ impl TakeExecute for Patched {
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        // A dictionary can reference a short patched values table many times. Decode the
+        // table once and let the ordinary gather handle the larger output.
+        if indices.len() > array.len() {
+            return Ok(None);
+        }
         let base = array.inner().take(indices.clone())?;
         // The base take already supplies nulls for null indices.
         super::select_rows(
@@ -124,10 +129,10 @@ mod tests {
         let array = make_patched_array(&[0; 5], &[2], &[99], 0..5)?;
 
         // Take the same patched index multiple times
-        let indices = buffer![2u32, 2, 0, 2].into_array();
+        let indices = buffer![2u32, 2, 0, 2, 0, 2].into_array();
         let result = array.take(indices)?;
 
-        let expected = PrimitiveArray::from_iter([99u16, 99, 0, 99]).into_array();
+        let expected = PrimitiveArray::from_iter([99u16, 99, 0, 99, 0, 99]).into_array();
         assert_arrays_eq!(result, expected, &mut ctx);
 
         Ok(())
