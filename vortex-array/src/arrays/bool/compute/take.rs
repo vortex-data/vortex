@@ -18,9 +18,11 @@ use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PiecewiseSequence;
+use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::compute::try_take_bool_via_codes;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::dtype::UnsignedPType;
@@ -39,6 +41,24 @@ impl TakeExecute for Bool {
             && let Some(taken) = take_contiguous_ranges(array, piecewise_indices, indices, ctx)?
         {
             return Ok(Some(taken));
+        }
+
+        if indices.validity()?.definitely_all_null() {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
+
+        if !indices.is::<Primitive>()
+            && let Some(fast) = try_take_bool_via_codes(
+                array,
+                indices,
+                array.dtype().nullability() | indices.dtype().nullability(),
+                ctx,
+            )?
+        {
+            return Ok(Some(fast));
         }
 
         let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;

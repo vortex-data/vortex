@@ -26,6 +26,7 @@ use super::array::DictSlots;
 use super::array::DictSlotsView;
 use super::block::can_source;
 use crate::AnyCanonical;
+use crate::AnyColumnar;
 use crate::ArrayEq;
 use crate::ArrayHash;
 use crate::ArrayRef;
@@ -182,6 +183,22 @@ impl VTable for Dict {
             super::take::propagate_take_stats(array.values(), &result, array.codes())?;
             return Ok(ExecutionResult::done(result));
         }
+
+        // When the dictionary holds small, infallible boolean values (such as a comparison pushed
+        // down onto the values), evaluate the values before unpacking the codes so `Bool::take` or
+        // `Constant::take` can push a uniform or single-match lookup directly onto compressed codes.
+        let array = if matches!(array.values().dtype(), DType::Bool(_))
+            && !array.values().is_empty()
+            && array.values().len() <= array.codes().len()
+            && !array.codes().is::<Primitive>()
+            && !array.codes().validity()?.definitely_all_null()
+            && !super::compute::contains_fallible_scalar_fn(array.codes())
+            && !has_fallible_scalar_fn(array.values())
+        {
+            require_child!(array, array.values(), DictSlots::VALUES => AnyColumnar)
+        } else {
+            array
+        };
 
         let array = require_child!(array, array.codes(), DictSlots::CODES => Primitive);
 
