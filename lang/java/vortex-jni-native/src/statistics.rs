@@ -3,10 +3,8 @@
 
 //! Conversion of the per-column statistics stored in a Vortex file footer into
 //! `dev.vortex.api.VortexColumnStatistics` objects.
-//!
-//! A read resolves each statistic through the file's [`DataSource`]. It uses the stored
-//! aggregate partials first, and falls back to the finalized legacy statistics only for a
-//! statistic that has no partial.
+
+mod merge;
 
 use jni::Env;
 use jni::objects::JObject;
@@ -15,12 +13,12 @@ use jni::objects::JValue;
 use jni::sys::JNI_FALSE;
 use jni::sys::JNI_TRUE;
 use jni::sys::jlong;
-use vortex::aggregate_fn::AggregateFnRef;
+use vortex::aggregates::bounded_max::BoundedMax;
+use vortex::aggregates::bounded_min::BoundedMin;
 use vortex::aggregates::stat_aggregate_fn;
 use vortex::array::scalar::PValue;
 use vortex::array::scalar::Scalar;
 use vortex::array::scalar::ScalarValue;
-use vortex::array::stats::StatsSet;
 use vortex::dtype::DType;
 use vortex::dtype::FieldPath;
 use vortex::dtype::Nullability;
@@ -31,9 +29,10 @@ use vortex::expr::stats::Precision;
 use vortex::expr::stats::Stat;
 use vortex::file::Footer;
 use vortex::layout::layouts::file_stats::AggregateStats;
-use vortex::scan::DataSource;
 
 use crate::errors::JNIError;
+
+pub(crate) use merge::MergedFileStatistics;
 
 pub(crate) fn checked_jlong(value: u64, name: &str) -> VortexResult<jlong> {
     jlong::try_from(value).map_err(|_| vortex_err!("{name} exceeds Java long range: {value}"))
@@ -166,14 +165,33 @@ pub(crate) struct ColumnStatistics {
 }
 
 impl ColumnStatistics {
-    /// Reads the statistics from the aggregates that a writer recorded in a footer.
+    fn from_footer(footer: &Footer, path: &FieldPath) -> Self {
+        let aggregates = footer
+            .statistics()
+            .and_then(|statistics| statistics.get_by_path(path))
+            .map(|(aggregates, _)| aggregates);
+        Self::from_aggregates(aggregates)
+    }
+
     fn from_aggregates(aggregates: Option<&AggregateStats>) -> Self {
         let get = |stat: Stat| {
-            aggregates
-                .zip(stat_aggregate_fn(stat))
-                .map_or(Precision::Absent, |(aggregates, aggregate_fn)| {
-                    aggregates.get(&aggregate_fn)
-                })
+            let Some((aggregates, requested)) = aggregates.zip(stat_aggregate_fn(stat)) else {
+                return Precision::Absent;
+            };
+            for aggregate in aggregates.iter() {
+                let function = aggregate.aggregate_fn();
+                // An unrepresentable BoundedMax also returns null, but has a non-null partial.
+                let empty_bound = aggregate.partial().is_some_and(Scalar::is_null)
+                    && match stat {
+                        Stat::Min => function.is::<BoundedMin>(),
+                        Stat::Max => function.is::<BoundedMax>(),
+                        _ => false,
+                    };
+                if function == &requested || empty_bound {
+                    return aggregate.value().clone();
+                }
+            }
+            aggregates.get(&requested)
         };
 
         Self {
@@ -184,70 +202,38 @@ impl ColumnStatistics {
         }
     }
 
-    /// Reads the statistics of the field at `path` from `source`.
-    ///
-    /// Stored aggregate partials come first. The legacy statistics are read only when a
-    /// statistic has no partial, for example in a file written before partials were stored.
-    async fn from_source(
-        source: &dyn DataSource,
-        path: &FieldPath,
-        dtype: &DType,
-    ) -> VortexResult<Self> {
-        let mut legacy = None;
+    fn restore_empty_statistics(&mut self, dtype: &DType, rows: u64) -> VortexResult<()> {
+        if rows == 0 {
+            self.null_count = Precision::exact(0u64);
+            if dtype.is_float() {
+                self.nan_count = Precision::exact(0u64);
+            }
+        }
 
-        Ok(Self {
-            null_count: resolve_statistic(source, path, dtype, Stat::NullCount, &mut legacy)
-                .await?,
-            nan_count: resolve_statistic(source, path, dtype, Stat::NaNCount, &mut legacy).await?,
-            min: resolve_statistic(source, path, dtype, Stat::Min, &mut legacy).await?,
-            max: resolve_statistic(source, path, dtype, Stat::Max, &mut legacy).await?,
-        })
+        if !self.min.is_absent() && !self.max.is_absent() {
+            return Ok(());
+        }
+
+        // An exact null min or max means neither aggregate saw a non-null, non-NaN value.
+        let null_extremum = [&self.min, &self.max]
+            .into_iter()
+            .any(|bound| matches!(bound, Precision::Exact(value) if value.is_null()));
+        // Legacy footers omit null extrema, but counts can prove the same thing.
+        let exact_count = |count: &Precision<Scalar>| match count {
+            Precision::Exact(value) => u64::try_from(value),
+            _ => Ok(0),
+        };
+        let nulls = exact_count(&self.null_count)?;
+        let nans = exact_count(&self.nan_count)?;
+        if null_extremum || nulls.checked_add(nans) == Some(rows) {
+            for bound in [&mut self.min, &mut self.max] {
+                if bound.is_absent() {
+                    *bound = Precision::Exact(Scalar::null(dtype.as_nullable()));
+                }
+            }
+        }
+        Ok(())
     }
-}
-
-/// Resolves one statistic of the field at `path`, first from its stored aggregate partial and
-/// then from the legacy statistics.
-///
-/// `legacy` caches the legacy statistics of the field, so they are read at most once.
-async fn resolve_statistic(
-    source: &dyn DataSource,
-    path: &FieldPath,
-    dtype: &DType,
-    stat: Stat,
-    legacy: &mut Option<StatsSet>,
-) -> VortexResult<Precision<Scalar>> {
-    let aggregate_fn = stat_aggregate_fn(stat)
-        .ok_or_else(|| vortex_err!("statistic {stat} has no aggregate function"))?;
-
-    let partial = source.field_statistic(path, &aggregate_fn).await?;
-    if !partial.is_absent() {
-        return partial
-            .map(|partial| finalize_partial(&aggregate_fn, dtype, &partial))
-            .transpose();
-    }
-
-    if legacy.is_none() {
-        *legacy = Some(source.field_statistics(path).await?);
-    }
-
-    let Some(stat_dtype) = stat.dtype(dtype) else {
-        return Ok(Precision::Absent);
-    };
-
-    Ok(legacy.as_ref().map_or(Precision::Absent, |legacy| {
-        legacy.get(stat).into_scalar(stat_dtype)
-    }))
-}
-
-/// Computes the final value of `aggregate_fn` from a stored partial over a field of `dtype`.
-fn finalize_partial(
-    aggregate_fn: &AggregateFnRef,
-    dtype: &DType,
-    partial: &Scalar,
-) -> VortexResult<Scalar> {
-    let mut accumulator = aggregate_fn.accumulator(dtype)?;
-    accumulator.combine_partials(partial)?;
-    accumulator.final_scalar()
 }
 
 /// Returns the path and dtype of each top-level column in schema order.
@@ -265,32 +251,21 @@ fn columns(footer: &Footer) -> Vec<(FieldPath, DType)> {
     }
 }
 
-/// Reads the statistics of each top-level column from the aggregates in `footer`.
-///
-/// Use this for a footer that a writer just produced, which has no legacy statistics to fall
-/// back to.
+/// Returns the writer's column statistics in schema order.
 pub(crate) fn footer_column_statistics(footer: &Footer) -> Vec<ColumnStatistics> {
     columns(footer)
         .iter()
-        .map(|(path, _)| {
-            let aggregates = footer
-                .statistics()
-                .and_then(|statistics| statistics.get_by_path(path))
-                .map(|(aggregates, _)| aggregates);
-            ColumnStatistics::from_aggregates(aggregates)
-        })
+        .map(|(path, _)| ColumnStatistics::from_footer(footer, path))
         .collect()
 }
 
-/// Reads the statistics of each top-level column of the file that `footer` describes from
-/// `source`, the data source of that file.
-pub(crate) async fn source_column_statistics(
-    source: &dyn DataSource,
-    footer: &Footer,
-) -> VortexResult<Vec<ColumnStatistics>> {
+/// Restore empty columns before merging statistics from different files.
+pub(crate) fn read_column_statistics(footer: &Footer) -> VortexResult<Vec<ColumnStatistics>> {
     let mut statistics = Vec::new();
     for (path, dtype) in columns(footer) {
-        statistics.push(ColumnStatistics::from_source(source, &path, &dtype).await?);
+        let mut column = ColumnStatistics::from_footer(footer, &path);
+        column.restore_empty_statistics(&dtype, footer.row_count())?;
+        statistics.push(column);
     }
 
     Ok(statistics)
@@ -327,6 +302,16 @@ pub(crate) fn column_statistics_to_java<'local>(
     statistics: Vec<ColumnStatistics>,
 ) -> Result<JObjectArray<'local>, JNIError> {
     let column_sizes = compressed_column_sizes(footer)?;
+    statistics_to_java(env, footer.row_count(), column_sizes, statistics)
+}
+
+/// Converts single-file or merged statistics using their corresponding row count and sizes.
+fn statistics_to_java<'local>(
+    env: &mut Env<'local>,
+    row_count: u64,
+    column_sizes: Vec<u64>,
+    statistics: Vec<ColumnStatistics>,
+) -> Result<JObjectArray<'local>, JNIError> {
     if column_sizes.len() != statistics.len() {
         return Err(vortex_err!(
             "expected statistics for {} columns, got {}",
@@ -336,7 +321,7 @@ pub(crate) fn column_statistics_to_java<'local>(
         .into());
     }
 
-    let row_count = checked_jlong(footer.row_count(), "row count")?;
+    let row_count = checked_jlong(row_count, "row count")?;
     let columns = env.new_object_array(
         i32::try_from(column_sizes.len())
             .map_err(|_| vortex_err!("column count exceeds Java array range"))?,

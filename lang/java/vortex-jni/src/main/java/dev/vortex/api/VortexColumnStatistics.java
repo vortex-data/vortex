@@ -3,10 +3,12 @@
 
 package dev.vortex.api;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-/** Statistics and physical size of one top-level column of a Vortex file, as stored in the file footer. */
+/** Statistics and physical size of one top-level column, read from one or more Vortex file footers. */
 public final class VortexColumnStatistics {
     private final int columnIndex;
     private final long compressedSize;
@@ -40,7 +42,47 @@ public final class VortexColumnStatistics {
         this.upperBound = upperBound;
     }
 
-    /** Zero-based position of this column in the writer's Arrow schema. */
+    /**
+     * Assemble the statistics of a file group whose columns cover the same rows. Pass one physical column per
+     * logical column, in output order. The caller resolves column versions and row alignment using table metadata.
+     * This method checks the row counts and assigns logical column indices without adding the counts together.
+     *
+     * <p>For example, a base file holds (id, label) and two successive files replace label for the same rows:
+     * <pre>{@code
+     * var base = NativeFiles.readStatistics(session, baseUri, options);
+     * var labels = NativeFiles.readStatistics(session, List.of(part1, part2), options);
+     * var group = VortexColumnStatistics.forFileGroup(List.of(base.get(0), labels.get(0)));
+     * }</pre>
+     *
+     * <p>Columns from {@link VortexWriteSummary#columnStatistics()} can also be used without reopening their files.
+     *
+     * @throws IllegalArgumentException if the selected columns have different value counts
+     */
+    public static List<VortexColumnStatistics> forFileGroup(List<VortexColumnStatistics> columns) {
+        if (columns.isEmpty()) {
+            return List.of();
+        }
+        long rows = columns.get(0).valueCount;
+        List<VortexColumnStatistics> result = new ArrayList<>(columns.size());
+        for (VortexColumnStatistics column : columns) {
+            int index = result.size();
+            if (column.valueCount != rows) {
+                throw new IllegalArgumentException(
+                        "File group column " + index + " has " + column.valueCount + " rows, expected " + rows);
+            }
+            result.add(new VortexColumnStatistics(
+                    index,
+                    column.compressedSize,
+                    rows,
+                    column.nullValueCount,
+                    column.nanValueCount,
+                    column.lowerBound,
+                    column.upperBound));
+        }
+        return List.copyOf(result);
+    }
+
+    /** Zero-based position in the file schema or the logical column order of a file group. */
     public int columnIndex() {
         return columnIndex;
     }
@@ -60,7 +102,12 @@ public final class VortexColumnStatistics {
         return nullValueCount >= 0 ? OptionalLong.of(nullValueCount) : OptionalLong.empty();
     }
 
-    /** Exact NaN count, or empty for non-floating-point columns. */
+    /**
+     * Exact NaN count, or empty for non-floating-point columns and when the count is unknown.
+     *
+     * <p>Vortex excludes NaNs from both bounds. Readers that order NaN above or below numbers should use
+     * floating-point bounds for pruning only when this count is present and zero.
+     */
     public OptionalLong nanValueCount() {
         return nanValueCount >= 0 ? OptionalLong.of(nanValueCount) : OptionalLong.empty();
     }

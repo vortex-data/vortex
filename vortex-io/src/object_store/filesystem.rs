@@ -28,6 +28,7 @@ use crate::runtime::Handle;
 pub struct ObjectStoreFileSystem {
     store: Arc<dyn ObjectStore>,
     handle: Handle,
+    uri_prefix: Option<Arc<str>>,
 }
 
 impl Debug for ObjectStoreFileSystem {
@@ -41,7 +42,18 @@ impl Debug for ObjectStoreFileSystem {
 impl ObjectStoreFileSystem {
     /// Create a new filesystem backed by the given object store and runtime handle.
     pub fn new(store: Arc<dyn ObjectStore>, handle: Handle) -> Self {
-        Self { store, handle }
+        Self {
+            store,
+            handle,
+            uri_prefix: None,
+        }
+    }
+
+    /// Qualify reader URIs with a stable store prefix, including its trailing separator.
+    /// This distinguishes equal keys in different stores without changing storage paths.
+    pub fn with_uri_prefix(mut self, prefix: Arc<str>) -> Self {
+        self.uri_prefix = Some(prefix);
+        self
     }
 
     /// Create a new filesystem backed by a local file system object store and the given runtime
@@ -91,11 +103,15 @@ impl FileSystem for ObjectStoreFileSystem {
     }
 
     async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
-        Ok(Arc::new(ObjectStoreReadAt::new(
+        let mut reader = ObjectStoreReadAt::new(
             Arc::clone(&self.store),
             object_path_from_literal(path),
             self.handle.clone(),
-        )))
+        );
+        if let Some(prefix) = &self.uri_prefix {
+            reader.uri = format!("{prefix}{}", reader.uri).into();
+        }
+        Ok(Arc::new(reader))
     }
 
     async fn delete(&self, path: &str) -> VortexResult<()> {

@@ -40,8 +40,8 @@ use crate::segments::RequestMetrics;
 
 const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
-struct FooterRead {
-    footer: Footer,
+pub(crate) struct FooterRead {
+    pub(crate) footer: Footer,
     initial_segments: HashMap<SegmentId, ByteBuffer>,
 }
 
@@ -360,7 +360,7 @@ impl VortexOpenOptions {
         })
     }
 
-    async fn read_footer(&self, read: &dyn VortexReadAt) -> VortexResult<FooterRead> {
+    pub(crate) async fn read_footer(&self, read: &dyn VortexReadAt) -> VortexResult<FooterRead> {
         // Fetch the file size and perform the initial read.
         let file_size = match self.file_size {
             None => read.size().await?,

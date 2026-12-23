@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Weak;
 
 use object_store::ObjectStore;
 use object_store::path::Path;
@@ -27,12 +28,29 @@ pub(crate) fn object_store_fs(
     handle: Handle,
 ) -> VortexResult<(FileSystemRef, String)> {
     let (object_store, path) = make_object_store(url, properties)?;
+    let prefix = store_uri_prefix(&object_store);
     let object_store = Arc::new(Compat::new(object_store)) as Arc<dyn ObjectStore>;
 
     Ok((
-        Arc::new(ObjectStoreFileSystem::new(object_store, handle)),
+        Arc::new(ObjectStoreFileSystem::new(object_store, handle).with_uri_prefix(prefix)),
         path.to_string(),
     ))
+}
+
+/// The registry resolves each mount and configuration to a shared store. Give that store
+/// an opaque URI prefix so scans and footer reads share a key without logging credentials.
+fn store_uri_prefix(store: &Arc<dyn ObjectStore>) -> Arc<str> {
+    type StorePrefixes = HashMap<usize, (Weak<dyn ObjectStore>, Arc<str>)>;
+    static PREFIXES: LazyLock<Mutex<StorePrefixes>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    // Keep a weak reference so the allocation's address cannot be reused for another store.
+    let key = Arc::as_ptr(store).cast::<()>().addr();
+    let mut prefixes = PREFIXES.lock();
+    let id = prefixes.len();
+    let (_, prefix) = prefixes
+        .entry(key)
+        .or_insert_with(|| (Arc::downgrade(store), format!("vortex-store://{id}/").into()));
+    Arc::clone(prefix)
 }
 
 /// Registries keyed by the caller's properties: a store built with one caller's credentials
@@ -65,7 +83,8 @@ pub(crate) fn make_object_store(
         }
         let store = vortex_cloud::opendal::make_opendal_store(url, properties)
             .map_err(|e| VortexError::from(object_store::Error::from(e)))?;
-        OPENDAL_STORES.lock().insert(cache_key, Arc::clone(&store));
+        // Concurrent first opens of a mount must agree on its identity.
+        let store = Arc::clone(OPENDAL_STORES.lock().entry(cache_key).or_insert(store));
         return Ok((store, path));
     }
 
