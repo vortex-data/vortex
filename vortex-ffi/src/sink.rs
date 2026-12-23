@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::io;
 use std::sync::Arc;
 
-use futures::SinkExt;
-use futures::TryStreamExt;
-use futures::channel::mpsc;
-use futures::channel::mpsc::Sender;
-use vortex::array::ArrayRef;
-use vortex::array::stream::ArrayStreamAdapter;
-use vortex::dtype::DType;
+use futures::lock::Mutex;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure;
-use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteStrategyBuilder;
-use vortex::file::WriteSummary;
+use vortex::file::Writer;
+use vortex::io::IoBuf;
+use vortex::io::VortexWrite;
 use vortex::io::runtime::BlockingRuntime;
-use vortex::io::runtime::Task;
-use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutStrategy;
 
 use crate::RUNTIME;
@@ -36,18 +30,42 @@ use crate::string::vx_view;
 ///
 /// ## Thread Safety
 ///
-/// This struct is **not** thread-safe for concurrent operations. While the underlying
-/// `Sender` is thread-safe, the FFI wrapper should only be accessed from a single thread
-/// to avoid race conditions between `push` and `close` operations. The `close` operation
-/// consumes the sink, making any subsequent operations undefined behavior.
-///
-/// Multiple threads may safely hold pointers to the same sink, but only one thread should
-/// perform operations on it at a time, and coordination is required to ensure `close` is
-/// called exactly once after all `push` operations are complete.
+/// Concurrent pushes are serialized in unspecified order. Use separate error
+/// outputs for concurrent calls. `vx_array_sink_finish` stops accepting pushes
+/// without releasing the handle. Once all callers have returned, release it
+/// with `vx_array_sink_free`. Alternatively, after joining all producers, use
+/// `vx_array_sink_close` or `vx_array_sink_abort` to consume the handle directly.
 pub struct vx_array_sink {
-    sink: Sender<VortexResult<ArrayRef>>,
-    writer: Task<VortexResult<WriteSummary>>,
-    dtype: DType,
+    writer: Mutex<Option<Writer<LazyFile>>>,
+}
+
+/// Create the file on the first write so creation errors surface through the writer.
+struct LazyFile {
+    path: String,
+    file: Option<async_fs::File>,
+}
+
+impl LazyFile {
+    async fn file(&mut self) -> io::Result<&mut async_fs::File> {
+        match &mut self.file {
+            Some(file) => Ok(file),
+            slot @ None => Ok(slot.insert(async_fs::File::create(&self.path).await?)),
+        }
+    }
+}
+
+impl VortexWrite for LazyFile {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        self.file().await?.write_all(buffer).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.file().await?.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.file().await?.shutdown().await
+    }
 }
 
 /// Open a file sink with an explicit layout strategy.
@@ -68,7 +86,7 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     strategy: Arc<dyn LayoutStrategy>,
 ) -> VortexResult<*mut vx_array_sink> {
     vortex_ensure!(!session.is_null(), "null session");
-    let session = vx_session::as_ref(session).clone();
+    let session = vx_session::as_ref(session);
 
     if path.ptr.is_null() {
         vortex_bail!("null path");
@@ -76,25 +94,14 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     let path = unsafe { path.as_str() }?.to_string();
 
     vortex_ensure!(!dtype.is_null(), "null dtype");
-    let file_dtype = vx_dtype::as_ref(dtype);
-    let write_options = session.write_options().with_strategy(strategy);
-    // Creating the file truncates any existing one, so reject the schema first.
-    write_options.validate_dtype(file_dtype)?;
-
-    // The channel size 32 was chosen arbitrarily.
-    let (sink, rx) = mpsc::channel(32);
-    let dtype = file_dtype.clone();
-    let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
-
-    let writer = session.handle().spawn(async move {
-        let mut file = async_fs::File::create(path).await?;
-        write_options.write(&mut file, array_stream).await
-    });
+    let dtype = vx_dtype::as_ref(dtype).clone();
+    let options = session.write_options().with_strategy(strategy);
+    // Reject unsupported schemas synchronously, before the task can truncate an existing file.
+    options.validate_dtype(&dtype)?;
+    let writer = options.writer(LazyFile { path, file: None }, dtype);
 
     Ok(Box::into_raw(Box::new(vx_array_sink {
-        sink,
-        writer,
-        dtype,
+        writer: Mutex::new(Some(writer)),
     })))
 }
 
@@ -128,17 +135,46 @@ pub unsafe extern "C" fn vx_array_sink_push(
     try_or_default(error_out, || {
         vortex_ensure!(!sink.is_null(), "null sink");
         let array = vx_array::try_as_ref(array)?;
-        let sink = unsafe { &mut *sink };
-
-        vortex_ensure_eq!(*array.dtype(), sink.dtype);
-        RUNTIME
-            .block_on(sink.sink.send(Ok(array.clone())))
-            .map_err(|e| vortex_err!("Send error: {e}"))
+        // SAFETY: the caller keeps the handle live through this call. Concurrent
+        // callers share the handle and borrow the writer only under the lock.
+        let sink = unsafe { &*sink };
+        RUNTIME.block_on(async {
+            let mut guard = sink.writer.lock().await;
+            let writer = guard
+                .as_mut()
+                .ok_or_else(|| vortex_err!("sink is closed"))?;
+            writer.push(array.clone()).await
+        })
     })
 }
 
-/// Closes an array sink, must be called to ensure all the values pushed to the sink are written
-/// to the external resource.
+/// Finish writing without freeing the handle. This may race with pushes.
+/// A push accepted before finish is included. Later pushes and repeated
+/// finish calls return an error. Free the handle even if finishing fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_sink_finish(
+    sink: *mut vx_array_sink,
+    error_out: *mut *mut vx_error,
+) {
+    try_or_default(error_out, || {
+        vortex_ensure!(!sink.is_null(), "null sink");
+        // SAFETY: the caller keeps the handle alive until all calls return.
+        let sink = unsafe { &*sink };
+        RUNTIME.block_on(async {
+            let writer = sink
+                .writer
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| vortex_err!("sink is closed"))?;
+            writer.finish().await?;
+            Ok(())
+        })
+    })
+}
+
+/// Finish writing and consume the handle. Requires exclusive access.
+/// Do not use the handle again, even if closing fails.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_sink_close(
     sink: *mut vx_array_sink,
@@ -146,30 +182,36 @@ pub unsafe extern "C" fn vx_array_sink_close(
 ) {
     try_or_default(error_out, || {
         vortex_ensure!(!sink.is_null(), "null sink");
-        let vx_array_sink {
-            sink,
-            writer,
-            dtype: _,
-        } = *unsafe { Box::from_raw(sink) };
-        drop(sink);
-
-        RUNTIME.block_on(async {
-            let _footer = writer.await?;
-            VortexResult::Ok(())
-        })?;
+        let sink = unsafe { Box::from_raw(sink) };
+        let writer = sink
+            .writer
+            .into_inner()
+            .ok_or_else(|| vortex_err!("sink is closed"))?;
+        RUNTIME.block_on(writer.finish())?;
 
         Ok(())
     })
 }
 
-/// Abort an array sink. File footer is not written, and file is left invalid.
-/// Don't use sink after this call.
+/// Abort an array sink and consume the handle. Requires exclusive access.
+/// An unfinished file will have no footer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
+    // SAFETY: abort and free have the same ownership requirements.
+    unsafe { vx_array_sink_free(sink) };
+}
+
+/// Release the sink after all calls have returned, aborting any unfinished
+/// write. Requires exclusive access and invalidates all pointers to the sink.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vx_array_sink_free(sink: *mut vx_array_sink) {
     if sink.is_null() {
         return;
     }
-    drop(unsafe { Box::from_raw(sink) });
+    let sink = unsafe { Box::from_raw(sink) };
+    if let Some(writer) = sink.writer.into_inner() {
+        RUNTIME.block_on(writer.abort());
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +289,88 @@ mod tests {
             vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn concurrent_pushes_and_late_push_after_finish() -> VortexResult<()> {
+        let temp_file = NamedTempFile::new()?;
+        let path = vx_view::from_str(temp_file.path().to_str().unwrap());
+        let session = unsafe { vx_session_new() };
+        let dtype = vx_dtype::new(buffer![7i32].into_array().dtype().clone());
+        let mut error = std::ptr::null_mut();
+        let sink = unsafe { vx_array_sink_open_file(session, path, dtype, &raw mut error) };
+        assert!(error.is_null() && !sink.is_null());
+        // SAFETY: all scoped producers join before the handle is released.
+        let shared = unsafe { &*sink };
+        let barrier = std::sync::Barrier::new(5);
+        let push = |value: i32| {
+            let mut error = std::ptr::null_mut();
+            let array = vx_array::new(buffer![value].into_array());
+            unsafe {
+                vx_array_sink_push(std::ptr::from_ref(shared).cast_mut(), array, &raw mut error);
+                vx_array_free(array);
+                if !error.is_null() {
+                    vx_error_free(error);
+                    return false;
+                }
+            }
+            true
+        };
+        // Prove that concurrent pushes succeed while the writer is open.
+        std::thread::scope(|scope| {
+            for value in 1..=4 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert!(push(value));
+                });
+            }
+            barrier.wait();
+        });
+        let mut accepted = vec![1, 2, 3, 4];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (5..=8)
+                .map(|value| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        push(value).then_some(value)
+                    })
+                })
+                .collect();
+            barrier.wait();
+            unsafe { vx_array_sink_finish(sink, &raw mut error) };
+            assert!(error.is_null());
+            for handle in handles {
+                if let Some(value) = handle.join().unwrap() {
+                    accepted.push(value);
+                }
+            }
+        });
+        assert!(!push(9));
+        unsafe {
+            vx_array_sink_finish(sink, &raw mut error);
+            assert!(!error.is_null());
+            vx_error_free(error);
+            vx_array_sink_free(sink);
+        }
+
+        let reader = vx_session::as_ref(session);
+        let bytes = ByteBuffer::from(std::fs::read(temp_file.path())?);
+        let file = reader.open_options().open_buffer(bytes)?;
+        let data = RUNTIME.block_on(file.scan()?.into_array_stream()?.read_all())?;
+        let mut actual = data
+            .execute::<PrimitiveArray>(&mut reader.create_execution_ctx())?
+            .as_slice::<i32>()
+            .to_vec();
+        actual.sort_unstable();
+        assert_eq!(actual, accepted);
+        unsafe {
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+        Ok(())
     }
 
     #[test]
@@ -361,6 +485,15 @@ mod tests {
             let mut error = std::ptr::null_mut();
             let sink = vx_array_sink_open_file(session, path, vx_dtype_ptr, &raw mut error);
             assert!(error.is_null());
+
+            // A schema error must cross the C boundary without poisoning the sink.
+            let wrong = vx_array::new(buffer![1i32].into_array());
+            vx_array_sink_push(sink, wrong, &raw mut error);
+            assert!(!error.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+            vx_array_free(wrong);
+            error = std::ptr::null_mut();
 
             // Push multiple arrays
             for i in 0..3 {
