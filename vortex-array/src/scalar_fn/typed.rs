@@ -113,6 +113,7 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
 
     // Bound methods — options accessed from self
     fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar>;
+    fn probe_is_valid(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<bool>;
     fn execute(&self, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
     fn execute_step(
         &self,
@@ -178,6 +179,10 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
 
     fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar> {
         self.vtable.probe_scalar(&self.options, args)
+    }
+
+    fn probe_is_valid(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<bool> {
+        self.vtable.probe_is_valid(&self.options, args)
     }
 
     fn execute(&self, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {

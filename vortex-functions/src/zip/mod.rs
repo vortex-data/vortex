@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -244,23 +246,43 @@ impl ScalarFnVTable for Zip {
             return Ok(None);
         };
 
-        if let Some(mask_value) = mask_constant.as_bool().value() {
-            let selected = if mask_value {
-                node.child(0)
-            } else {
-                node.child(1)
-            };
-            // The selected branch can be less nullable than the zip result, which unions
-            // both branches' nullability, so keep the dtype that binding inferred.
-            let dtype = node.node_dtype()?;
-            return Ok(Some(if selected.node_dtype()? == dtype {
-                selected
-            } else {
-                selected.new_node(Cast.bind(dtype), std::slice::from_ref(&selected))?
-            }));
+        let mask_value = mask_constant.as_bool().value().unwrap_or(false);
+        let selected = if mask_value {
+            node.child(0)
+        } else {
+            node.child(1)
+        };
+        // The selected branch can be less nullable than the zip result, which unions
+        // both branches' nullability, so keep the dtype that binding inferred.
+        let dtype = node.node_dtype()?;
+        Ok(Some(if selected.node_dtype()? == dtype {
+            selected
+        } else {
+            selected.new_node(Cast.bind(dtype), std::slice::from_ref(&selected))?
+        }))
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        let dtype = node.node_dtype()?;
+        if !dtype.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())));
+        }
+        if dtype == DType::Null {
+            return Ok(ReduceNodeValidity::Reduced(node.new_constant(false.into())));
         }
 
-        Ok(None)
+        // A row is valid when the branch it selects is valid. Reading the branches' validity
+        // leaves their values unevaluated.
+        let if_true = branch_validity(&node.child(0))?;
+        let if_false = branch_validity(&node.child(1))?;
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[if_true, if_false, node.child(2)],
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -305,6 +327,19 @@ fn zip_impl(
         builder_with_capacity_in(&return_type, if_true.len(), ctx.allocator()),
         ctx,
     )
+}
+
+/// Symbolic validity for a conditional branch: constant when its dtype decides nullness,
+/// otherwise `is_not_null(branch)` so branch values stay unevaluated.
+pub(crate) fn branch_validity<T: ReduceNode>(branch: &T) -> VortexResult<T> {
+    let dtype = branch.node_dtype()?;
+    if !dtype.is_nullable() {
+        Ok(branch.new_constant(true.into()))
+    } else if dtype == DType::Null {
+        Ok(branch.new_constant(false.into()))
+    } else {
+        is_not_null_node(branch)
+    }
 }
 
 /// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
@@ -476,6 +511,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::UnionVariants;
+    use vortex_array::optimizer::ArrayOptimizer;
     use vortex_array::scalar::NumericOperator;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
@@ -569,6 +605,105 @@ mod tests {
             .execute_scalar(2, &mut ctx)
             .expect_err("selected division by zero");
         assert!(err.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn null_checks_read_branch_validity_without_evaluating_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = || {
+            buffer![1u32, 2, 3]
+                .into_array()
+                .numeric(buffer![0u32, 0, 0].into_array(), NumericOperator::Div)
+        };
+        let if_true = StructArray::try_from_iter([("value", division()?)])?.into_array();
+        let if_false = StructArray::try_new(
+            ["value"].into(),
+            [division()?],
+            3,
+            Validity::from_iter([false, true, false]),
+        )?
+        .into_array();
+        let mask = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+        let zipped = mask.zip(if_true, if_false)?;
+
+        let expected = [true, true, false];
+        let valid = zipped.is_not_null()?;
+        let invalid = zipped.is_null()?;
+        assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+        assert_arrays_eq!(
+            invalid,
+            BoolArray::from_iter(expected.map(|v| !v)),
+            &mut ctx
+        );
+        let mut valid_probe = valid.repeated_probe();
+        let mut zip_probe = zipped.repeated_probe();
+        for (row, expected) in expected.into_iter().enumerate() {
+            assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+            assert_eq!(
+                valid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(expected)
+            );
+            assert_eq!(
+                invalid.execute_scalar(row, &mut ctx)?,
+                Scalar::from(!expected)
+            );
+            assert_eq!(zipped.probe().execute_is_valid(row, &mut ctx)?, expected);
+            assert_eq!(zip_probe.execute_is_valid(row, &mut ctx)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn constant_null_mask_reduces_and_skips_true_branch() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let division = buffer![1u32, 2]
+            .into_array()
+            .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+        let if_false = PrimitiveArray::from_option_iter([Some(7u32), None]).into_array();
+        let null_mask = ConstantArray::new(None::<bool>, 2).into_array();
+        let zipped = null_mask.zip(division, if_false.clone())?;
+
+        // Constant null mask reduces directly to `if_false` without evaluating `if_true`.
+        assert_arrays_eq!(zipped.optimize_ctx(&ctx)?, if_false, &mut ctx);
+        assert_arrays_eq!(zipped, if_false, &mut ctx);
+        let mut probe = zipped.repeated_probe();
+        assert_eq!(
+            zipped.execute_scalar(0, &mut ctx)?,
+            Scalar::from(Some(7u32))
+        );
+        assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(Some(7u32)));
+        assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
+        assert!(probe.execute_is_valid(0, &mut ctx)?);
+        assert!(!probe.execute_is_valid(1, &mut ctx)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_mask_validity_skips_non_nullable_fallible_branch() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fallible_non_null = buffer![1u32, 2, 3]
+            .into_array()
+            .numeric(buffer![0u32, 0, 0].into_array(), NumericOperator::Div)?;
+        let nullable_false =
+            PrimitiveArray::from_option_iter([None, Some(5u32), None]).into_array();
+        let mask = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+        let zipped = mask.zip(fallible_non_null, nullable_false)?;
+
+        let expected = [true, true, false];
+        let valid = zipped.is_not_null()?;
+        assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+        let mut valid_probe = valid.repeated_probe();
+        let mut zip_probe = zipped.repeated_probe();
+        for (row, expected) in expected.into_iter().enumerate() {
+            assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+            assert_eq!(
+                valid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(expected)
+            );
+            assert_eq!(zipped.probe().execute_is_valid(row, &mut ctx)?, expected);
+            assert_eq!(zip_probe.execute_is_valid(row, &mut ctx)?, expected);
+        }
         Ok(())
     }
 

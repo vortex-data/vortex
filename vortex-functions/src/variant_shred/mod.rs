@@ -288,6 +288,10 @@ impl ScalarFnVTable for VariantShred {
             core.encoding_id()
         )
     }
+
+    fn is_strict(&self, _options: &Self::Options) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -10,6 +11,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::ScalarFn;
+use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
@@ -21,9 +23,12 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -31,6 +36,7 @@ use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::and;
 use vortex_expr::col;
+use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::lit;
 use vortex_expr::not;
@@ -41,6 +47,9 @@ use vortex_expr::test_harness;
 use vortex_session::VortexSession;
 
 use crate::builtins::ArrayFunctions;
+use crate::case_when::CaseWhen;
+use crate::case_when::CaseWhenOptions;
+use crate::expr::dynamic;
 use crate::expr::is_null;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -255,6 +264,49 @@ fn reduces_through_validity() -> VortexResult<()> {
     let nullable =
         PrimitiveArray::new(buffer![1, 2, 3], Validity::Array(validity.clone())).into_array();
     assert_arrays_eq!(nullable.is_null()?, validity.not()?, ctx);
+    Ok(())
+}
+
+/// A null check reads only its input's validity, so a row read must not evaluate the values of a
+/// valid row any more than batch execution does, whether the child's validity reduces symbolically
+/// (`CaseWhen`) or probes through `ScalarFnValidity` (`DynamicComparison`).
+#[test]
+fn row_reads_of_null_checks_skip_fallible_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let division = buffer![1u32]
+        .into_array()
+        .numeric(buffer![0u32].into_array(), NumericOperator::Div)?;
+    assert!(division.clone().execute::<Canonical>(&mut ctx).is_err());
+    let packed =
+        StructArray::try_new(["a"].into(), vec![division], 1, Validity::AllValid)?.into_array();
+
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![ConstantArray::new(true, 1).into_array(), packed.clone()],
+    )?
+    .into_array();
+
+    let dynamic_cmp = packed.apply(&dynamic(
+        CompareOperator::Eq,
+        || Some(true.into()),
+        DType::Bool(Nullability::NonNullable),
+        false,
+        eq(root(), root()),
+    ))?;
+
+    for target in [case, dynamic_cmp] {
+        assert!(target.probe().execute_is_valid(0, &mut ctx)?);
+        assert!(target.repeated_probe().execute_is_valid(0, &mut ctx)?);
+        for (check, expected) in [(target.is_null()?, false), (target.is_not_null()?, true)] {
+            assert_arrays_eq!(check, BoolArray::from_iter([expected]), &mut ctx);
+            assert_eq!(check.execute_scalar(0, &mut ctx)?, Scalar::from(expected));
+            let mut probe = check.repeated_probe();
+            assert_eq!(probe.execute_scalar(0, &mut ctx)?, Scalar::from(expected));
+        }
+    }
     Ok(())
 }
 

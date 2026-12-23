@@ -114,11 +114,11 @@ impl OperationsVTable<ScalarFnValidity> for ScalarFnValidity {
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let value = state
+        let valid = state
             .slot(ValiditySlots::CHILD)?
             .vortex_expect("ScalarFnValidity child slot is present")
-            .execute_scalar(index, ctx)?;
-        Ok(Scalar::bool(!value.is_null(), Nullability::NonNullable))
+            .execute_is_valid(index, ctx)?;
+        Ok(Scalar::bool(valid, Nullability::NonNullable))
     }
 
     fn scalar_at(
