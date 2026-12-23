@@ -33,8 +33,6 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::operators::CompareMode;
-use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
@@ -42,7 +40,6 @@ use vortex_array::stats::StatsProviderExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
-use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
@@ -58,37 +55,6 @@ use self::struct_::check_struct_constant;
 pub use self::supported::supports_is_constant;
 use self::varbin::check_varbinview_constant;
 use crate::min_max::has_nan_values;
-
-/// Check if two arrays of the same length have equal values at every position (null-safe).
-///
-/// Two positions are considered equal if they are both null, or both non-null with the same value.
-// TODO(ngates): move this function out when we have any/all aggregate functions.
-fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
-    debug_assert_eq!(a.len(), b.len());
-    if a.is_empty() {
-        return Ok(true);
-    }
-
-    // Check validity masks match (null positions must be identical).
-    let a_mask = a.validity()?.execute_mask(a.len(), ctx)?;
-    let b_mask = b.validity()?.execute_mask(b.len(), ctx)?;
-    if a_mask != b_mask {
-        return Ok(false);
-    }
-
-    let valid_count = a_mask.true_count();
-    if valid_count == 0 {
-        // Both all-null → equal.
-        return Ok(true);
-    }
-
-    // Compare values element-wise. Result is null where both inputs are null,
-    // true/false where both are valid.
-    let eq_result = a.compare(b.clone(), CompareOperator::Eq, CompareMode::TOTAL_ORDER)?;
-    let eq_result = eq_result.fill_null(false)?.execute::<Mask>(ctx)?;
-
-    Ok(eq_result.true_count() == valid_count)
-}
 
 /// Compute whether an array has constant values.
 ///
@@ -517,6 +483,7 @@ impl AggregateFnVTable for IsConstant {
 #[cfg(test)]
 mod tests {
 
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
@@ -534,21 +501,28 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::ExtensionArray;
     use vortex_array::arrays::FixedSizeListArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
+    use vortex_array::arrays::MapArray;
     use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::runend::RunEnd;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builders::MapBuilder;
+    use vortex_array::dtype::Claim;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::dtype::extension::ExtDTypeRef;
+    use vortex_array::dtype::extension::ExtId;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_array::scalar::Scalar;
     use vortex_array::stats::Precision;
     use vortex_array::stats::Stat;
@@ -1061,6 +1035,217 @@ mod tests {
             BoolArray::from_iter([true, false, false, true, false]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    fn foreign_ext_dtype(storage: DType) -> VortexResult<ExtDTypeRef> {
+        #[expect(clippy::disallowed_methods, reason = "test-only ID")]
+        let ext_dtype = ForeignExtDType::from_parts(ExtId::new("test.no_claims"), vec![], storage)?;
+        assert!(!DType::Extension(ext_dtype.clone()).holds(Claim::Eq));
+        Ok(ext_dtype)
+    }
+
+    /// Lists of an extension without the `Eq` claim compare their elements by storage, as struct
+    /// fields and top-level extension arrays of the same dtype do.
+    #[rstest]
+    #[case::equal(["a", "a"], true)]
+    #[case::different(["a", "b"], false)]
+    fn lists_of_extension_without_eq_claim(
+        #[case] values: [&str; 2],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext_dtype = foreign_ext_dtype(DType::Utf8(Nullability::NonNullable))?;
+        let elements = ExtensionArray::new(
+            ext_dtype,
+            VarBinViewArray::from_iter_str(values).into_array(),
+        )
+        .into_array();
+
+        let fixed_size =
+            FixedSizeListArray::try_new(elements.clone(), 1, Validity::NonNullable, 2)?;
+        let variable_size = ListArray::try_new(
+            elements,
+            buffer![0u32, 1, 2].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        assert_eq!(is_constant(&fixed_size.into_array(), &mut ctx)?, expected);
+        assert_eq!(
+            is_constant(&variable_size.into_array(), &mut ctx)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::equal(["k1", "k2", "k1", "k2", "k1", "k2"], ["v1", "v2", "v1", "v2", "v1", "v2"], true)]
+    #[case::different_key(["k1", "k2", "k1", "k2", "k1", "k3"], ["v1", "v2", "v1", "v2", "v1", "v2"], false)]
+    #[case::different_value(["k1", "k2", "k1", "k2", "k1", "k2"], ["v1", "v2", "v1", "v2", "v1", "v3"], false)]
+    fn map_of_extension_without_eq_claim(
+        #[case] keys: [&str; 6],
+        #[case] values: [&str; 6],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext_dtype = foreign_ext_dtype(DType::Utf8(Nullability::NonNullable))?;
+        let key_array = ExtensionArray::new(
+            ext_dtype.clone(),
+            VarBinViewArray::from_iter_str(keys).into_array(),
+        )
+        .into_array();
+        let value_array = ExtensionArray::new(
+            ext_dtype.clone(),
+            VarBinViewArray::from_iter_str(values).into_array(),
+        )
+        .into_array();
+        let map_dtype = MapDType::try_new(
+            DType::Extension(ext_dtype.clone()),
+            DType::Extension(ext_dtype),
+            false,
+        )?;
+        let entry_structs = StructArray::try_new(
+            FieldNames::from(["key", "value"]),
+            vec![key_array, value_array],
+            6,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        let entries = ListViewArray::try_new(
+            entry_structs,
+            buffer![0u32, 2, 4].into_array(),
+            buffer![2u32, 2, 2].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        let map = MapArray::try_new(map_dtype, entries)?;
+        assert_eq!(is_constant(&map.into_array(), &mut ctx)?, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::equal([3u32, 0, 3], true)]
+    #[case::different([0u32, 3, 1], false)]
+    fn non_packed_list_view_of_extension_without_eq_claim(
+        #[case] offsets: [u32; 3],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext_dtype = foreign_ext_dtype(DType::Utf8(Nullability::NonNullable))?;
+        let elements = ExtensionArray::new(
+            ext_dtype,
+            VarBinViewArray::from_iter_str(["a", "b", "c", "a", "b"]).into_array(),
+        )
+        .into_array();
+        let list_view = ListViewArray::try_new(
+            elements,
+            PrimitiveArray::from_iter(offsets).into_array(),
+            buffer![2u32, 2, 2].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        assert!(!list_view.is_zero_copy_to_list());
+        assert_eq!(is_constant(&list_view.into_array(), &mut ctx)?, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::matching_nulls([Some("a"), None, Some("a"), None, Some("a"), None], true)]
+    #[case::all_null_elements([None, None, None, None, None, None], true)]
+    #[case::mismatched_null_position([Some("a"), None, None, Some("a"), Some("a"), None], false)]
+    #[case::mismatched_null_in_later_row([Some("a"), None, Some("a"), None, Some("a"), Some("a")], false)]
+    fn lists_of_nullable_extension_without_eq_claim(
+        #[case] values: [Option<&str>; 6],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ext_dtype = foreign_ext_dtype(DType::Utf8(Nullability::Nullable))?;
+        let elements = ExtensionArray::new(
+            ext_dtype,
+            VarBinViewArray::from_iter_nullable_str(values).into_array(),
+        )
+        .into_array();
+
+        let fixed_size =
+            FixedSizeListArray::try_new(elements.clone(), 2, Validity::NonNullable, 3)?;
+        let variable_size = ListArray::try_new(
+            elements,
+            buffer![0u32, 2, 4, 6].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        assert_eq!(is_constant(&fixed_size.into_array(), &mut ctx)?, expected);
+        assert_eq!(
+            is_constant(&variable_size.into_array(), &mut ctx)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::equal(["a", "b", "a", "b", "a", "b"], true)]
+    #[case::different(["a", "b", "a", "b", "a", "c"], false)]
+    fn extension_wrapping_list_of_extension_without_eq_claim(
+        #[case] values: [&str; 6],
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let inner_ext = foreign_ext_dtype(DType::Utf8(Nullability::NonNullable))?;
+        let elements = ExtensionArray::new(
+            inner_ext.clone(),
+            VarBinViewArray::from_iter_str(values).into_array(),
+        )
+        .into_array();
+        let list = ListArray::try_new(
+            elements,
+            buffer![0u32, 2, 4, 6].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?;
+        let outer_ext = foreign_ext_dtype(DType::List(
+            Arc::new(DType::Extension(inner_ext)),
+            Nullability::NonNullable,
+        ))?;
+        let wrapped = ExtensionArray::new(outer_ext, list.into_array()).into_array();
+        assert_eq!(is_constant(&wrapped, &mut ctx)?, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::signed_zero(0.0f32.to_bits(), (-0.0f32).to_bits(), false)]
+    #[case::identical_nan(0x7fc0_0001, 0x7fc0_0001, true)]
+    #[case::different_nan_payload(0x7fc0_0001, 0x7fc0_0002, false)]
+    fn lists_of_floats_compare_stored_bits(
+        #[case] first_bits: u32,
+        #[case] last_bits: u32,
+        #[case] expected: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let first = f32::from_bits(first_bits);
+        let last = f32::from_bits(last_bits);
+
+        for row_count in [2u32, 3] {
+            let len = usize::try_from(row_count)?;
+            let mut values = vec![first; len - 1];
+            values.push(last);
+            let elements = PrimitiveArray::from_iter(values).into_array();
+            let offsets: Vec<u32> = (0..=row_count).collect();
+
+            let fixed_size =
+                FixedSizeListArray::try_new(elements.clone(), 1, Validity::NonNullable, len)?;
+            let variable_size = ListArray::try_new(
+                elements,
+                PrimitiveArray::from_iter(offsets).into_array(),
+                Validity::NonNullable,
+                &mut ctx,
+            )?;
+
+            assert_eq!(is_constant(&fixed_size.into_array(), &mut ctx)?, expected);
+            assert_eq!(
+                is_constant(&variable_size.into_array(), &mut ctx)?,
+                expected
+            );
+        }
         Ok(())
     }
 
