@@ -23,7 +23,6 @@ bytes = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 itertools = { workspace = true }
-moka = { workspace = true, features = ["sync"], optional = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
@@ -80,7 +79,6 @@ vortex-io = { path = "../vortex-io", default-features = false, features = [
 ] }
 vortex-layout = { path = "../vortex-layout", default-features = false, features = [
     "_test-harness",
-    "moka",
 ] }
 vortex-scan = { path = "../vortex-scan", default-features = false }
 vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
@@ -98,7 +96,7 @@ harness = false
 
 [features]
 default = ["multi", "wasm-bindgen"]
-multi = ["dep:moka", "dep:url"]
+multi = ["dep:url"]
 object_store = ["dep:object_store", "vortex-io/object_store", "tokio"]
 tokio = [
     "dep:tokio",

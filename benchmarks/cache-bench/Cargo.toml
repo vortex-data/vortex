@@ -1,0 +1,31 @@
+[package]
+name = "vortex-cache-bench"
+description = "Benchmarks comparing WeightedCache (Mutex), moka, and an RwLock FIFO variant via benchfmt"
+authors = ["Vortex Authors <hello@vortex.dev>"]
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/vortex-data/vortex"
+version = "0.1.0"
+publish = false
+
+[features]
+default = ["process-alloc"]
+process-alloc = []
+
+[dependencies]
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", rev = "123162340c410ac7a051b98e6c3b8d44a4a0c8a4" }
+futures = { version = "0.3.31", default-features = false, features = ["executor"] }
+hashbrown = "0.17"
+moka = { version = "0.12.16", default-features = false, features = ["sync", "future"] }
+parking_lot = "0.12.5"
+rustc-hash = "2.1"
+vortex-buffer = { path = "../../vortex-buffer" }
+vortex-utils = { path = "../../vortex-utils" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = false
+lto = false
+
+[workspace]

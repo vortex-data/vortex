@@ -11837,7 +11837,6 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "mimalloc",
- "moka",
  "object_store 0.14.3",
  "parking_lot 0.12.5",
  "pin-project-lite",
@@ -12118,7 +12117,6 @@ dependencies = [
  "insta",
  "itertools 0.14.0",
  "mimalloc",
- "moka",
  "object_store 0.14.3",
  "once_cell",
  "parking_lot 0.12.5",
@@ -12128,14 +12126,12 @@ dependencies = [
  "rand 0.10.5",
  "roaring",
  "rstest",
- "rustc-hash",
  "smallvec",
  "temp-env",
  "termtree",
  "tokio",
  "tracing",
  "twox-hash",
- "uuid",
  "vortex-aggregates",
  "vortex-array",
  "vortex-arrow",
@@ -12629,6 +12625,7 @@ version = "0.1.0"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.2",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
