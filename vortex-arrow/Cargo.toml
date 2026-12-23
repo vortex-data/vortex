@@ -45,7 +45,7 @@ tracing = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true, features = ["arrow"] }
 vortex-enum = { workspace = true }
-vortex-error = { workspace = true }
+vortex-error = { workspace = true, features = ["arrow"] }
 vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }

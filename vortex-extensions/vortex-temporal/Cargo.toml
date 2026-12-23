@@ -21,7 +21,7 @@ serde = { workspace = true, optional = true, features = ["derive"] }
 vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
-vortex-error = { workspace = true }
+vortex-error = { workspace = true, features = ["jiff"] }
 vortex-expr = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
