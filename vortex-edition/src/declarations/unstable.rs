@@ -38,6 +38,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::aggregate(&"vortex.approx_distinct.hll"),
         EditionMember::aggregate(&"vortex.variant_keys"),
         EditionMember::array(&"vortex.binned"),
+        EditionMember::array(&"vortex.delta"),
         EditionMember::array(&"vortex.patched.bool"),
         EditionMember::array(&"vortex.patched.float"),
         EditionMember::array(&"vortex.patched.integer"),
