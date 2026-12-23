@@ -7,22 +7,19 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 
-use lasso::Key;
-use lasso::Spur;
-use lasso::ThreadedRodeo;
 use parking_lot::RwLock;
 use vortex_error::VortexExpect;
-use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
 
+use crate::string_interner::StringInterner;
+
 /// Global string interner for [`Id`] values.
-static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
-    LazyLock::new(|| ThreadedRodeo::with_hasher(DefaultHashBuilder::default()));
+static INTERNER: StringInterner = StringInterner::new();
 
 /// A lightweight, copyable identifier backed by a global string interner.
 ///
@@ -30,17 +27,17 @@ static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
 /// globally-unique string identifiers throughout Vortex. Equality and hashing
 /// are O(1) symbol comparisons.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Id(Spur);
+pub struct Id(NonZeroU32);
 
 impl Id {
     /// Intern a string and return its `Id`.
     pub fn new(s: &str) -> Self {
-        Self(INTERNER.get_or_intern(s))
+        Self(INTERNER.intern(s, || Box::leak(Box::from(s))))
     }
 
     /// Intern a string and return its `Id`.
     pub fn new_static(s: &'static str) -> Self {
-        Self(INTERNER.get_or_intern_static(s))
+        Self(INTERNER.intern(s, || s))
     }
 
     /// Returns the id's index in the global interner.
@@ -50,15 +47,13 @@ impl Id {
     #[doc(hidden)]
     #[inline]
     pub fn index(&self) -> usize {
-        self.0.into_usize()
+        (self.0.get() - 1) as usize
     }
 
     /// Returns the interned string.
+    #[inline]
     pub fn as_str(&self) -> &str {
-        let s = INTERNER.resolve(&self.0);
-        // SAFETY: INTERNER is 'static and its arena is append-only, so resolved string
-        // pointers are stable for the lifetime of the program.
-        unsafe { &*(s as *const str) }
+        INTERNER.resolve(self.0)
     }
 }
 
@@ -113,7 +108,7 @@ impl PartialEq<Id> for &Id {
 
 /// A lazily-initialized, cached [`Id`] for use as a `static`.
 ///
-/// Avoids repeated interner write-lock acquisition by storing the interned [`Id`]
+/// Avoids hashing and looking up the string repeatedly by storing the interned [`Id`]
 /// on first access and returning the cached copy on all subsequent calls.
 ///
 /// # Example
@@ -256,13 +251,77 @@ impl Interner {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of;
+    use std::thread;
+
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::CachedId;
+    use super::Id;
     use super::Interner;
 
     static VALID: CachedId = CachedId::new("vortex.test.valid");
     static INVALID: CachedId = CachedId::new("vortex.test.invalid");
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_interns_and_deduplicates_static_and_dynamic() {
+        assert_eq!(size_of::<Id>(), 4);
+        assert_eq!(size_of::<Option<Id>>(), 4);
+
+        let static_id = Id::new_static("vortex.test.intern.shared");
+        let dynamic_id = Id::new(&String::from("vortex.test.intern.shared"));
+        assert_eq!(static_id, dynamic_id);
+        assert_eq!(static_id.index(), dynamic_id.index());
+        assert_eq!(static_id.as_str(), "vortex.test.intern.shared");
+
+        let other = Id::new("vortex.test.intern.other");
+        assert_ne!(static_id, other);
+        assert_eq!(other.as_str(), "vortex.test.intern.other");
+        assert!(other < static_id);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_concurrent_interning_returns_same_id() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| thread::spawn(|| Id::new("vortex.test.intern.concurrent")))
+            .collect();
+        let ids: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| unreachable!()))
+            .collect();
+        for id in &ids[1..] {
+            assert_eq!(*id, ids[0]);
+        }
+        assert_eq!(ids[0].as_str(), "vortex.test.intern.concurrent");
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_interns_across_multiple_buckets_concurrently() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                thread::spawn(|| {
+                    (0..256)
+                        .map(|i| {
+                            let s = format!("vortex.test.bucket.{i}");
+                            let id = Id::new(&s);
+                            assert_eq!(id.as_str(), s);
+                            id
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let all: Vec<Vec<Id>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| unreachable!()))
+            .collect();
+        for ids in &all[1..] {
+            assert_eq!(ids, &all[0]);
+        }
+    }
 
     #[test]
     fn context_filters_interned_ids() {
