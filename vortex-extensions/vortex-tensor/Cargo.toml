@@ -16,7 +16,6 @@ version = { workspace = true }
 workspace = true
 
 [dependencies]
-half = { workspace = true }
 vortex-array = { workspace = true, features = ["unstable_row_fns"] }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -36,6 +35,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+half = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
@@ -45,9 +45,7 @@ vortex-array = { path = "../../vortex-array", default-features = false, features
 vortex-arrow = { path = "../../vortex-arrow", default-features = false, features = [
     "_test-harness-hegel",
 ] }
-vortex-btrblocks = { path = "../../vortex-btrblocks" }
 vortex-hegel = { path = "../../vortex-hegel" }
-vortex-uuid = { path = "../vortex-uuid" }
 
 [[bench]]
 name = "cosine_similarity"

@@ -4109,7 +4109,6 @@ dependencies = [
  "anyhow",
  "clap",
  "mimalloc",
- "similar 3.3.0",
  "tokio",
  "tracing",
  "vortex",
@@ -5515,7 +5514,7 @@ checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
  "console 0.16.8",
  "once_cell",
- "similar 2.7.0",
+ "similar",
  "tempfile",
 ]
 
@@ -9592,31 +9591,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serial_test"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6df5ed973ad8d834e09f824f9e9f449af6b9a3745f78dec7cc752770bd3bf11"
-dependencies = [
- "futures-executor",
- "futures-util",
- "log",
- "once_cell",
- "parking_lot 0.12.5",
- "serial_test_derive",
-]
-
-[[package]]
-name = "serial_test_derive"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9746,22 +9720,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "similar"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
-dependencies = [
- "bstr",
-]
-
-[[package]]
 name = "similar-asserts"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5b441962c817e33508847a22bd82f03a30cff43642dc2fae8b050566121eb9a"
 dependencies = [
  "console 0.15.11",
- "similar 2.7.0",
+ "similar",
 ]
 
 [[package]]
@@ -9899,7 +9864,7 @@ dependencies = [
  "owo-colors",
  "rand 0.8.8",
  "regex",
- "similar 2.7.0",
+ "similar",
  "subst",
  "tempfile",
  "thiserror 2.0.21",
@@ -11213,7 +11178,6 @@ dependencies = [
  "anyhow",
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
- "arrow-cast 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
@@ -11727,8 +11691,6 @@ dependencies = [
  "jiff 1.1.1",
  "object_store 0.14.3",
  "prost 0.14.6",
- "serial_test",
- "temp-env",
  "tokio",
 ]
 
@@ -11829,7 +11791,6 @@ dependencies = [
  "moka",
  "object_store 0.14.3",
  "parking_lot 0.12.5",
- "pin-project-lite",
  "prost 0.14.6",
  "rand 0.10.5",
  "rstest",
@@ -11899,7 +11860,6 @@ dependencies = [
 name = "vortex-functions"
 version = "0.1.0"
 dependencies = [
- "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
  "hegeltest",
  "insta",
@@ -12095,7 +12055,6 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-channel",
- "async-lock",
  "async-stream",
  "async-trait",
  "bit-vec 0.10.2",
@@ -12558,14 +12517,12 @@ dependencies = [
  "serde_json",
  "vortex-array",
  "vortex-arrow",
- "vortex-btrblocks",
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
  "vortex-hegel",
  "vortex-mask",
  "vortex-session",
- "vortex-uuid",
 ]
 
 [[package]]
@@ -12668,7 +12625,6 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "mimalloc",
- "num-traits",
  "rstest",
  "vortex-aggregates",
  "vortex-array",

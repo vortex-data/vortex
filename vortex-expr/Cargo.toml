@@ -16,7 +16,6 @@ version = { workspace = true }
 arbitrary = { workspace = true, optional = true }
 itertools = { workspace = true }
 parking_lot = { workspace = true }
-prost = { workspace = true }
 smallvec = { workspace = true }
 tracing = { workspace = true }
 vortex-aggregates = { workspace = true }
@@ -35,6 +34,7 @@ workspace = true
 divan = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
+prost = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { path = "../vortex-array", default-features = false, features = [
     "_test-harness",

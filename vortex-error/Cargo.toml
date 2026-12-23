@@ -29,9 +29,5 @@ object_store = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 
-[dev-dependencies]
-serial_test = { version = "4.0.0" }
-temp-env = { workspace = true }
-
 [lints]
 workspace = true

@@ -19,7 +19,6 @@ workspace = true
 [dependencies]
 futures = { workspace = true, features = ["std"] }
 vortex-array = { workspace = true }
-vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-expr = { workspace = true }
 vortex-file = { workspace = true }
@@ -36,6 +35,7 @@ vortex = { path = "../vortex" }
 vortex-array = { path = "../vortex-array", default-features = false, features = [
     "_test-harness",
 ] }
+vortex-buffer = { path = "../vortex-buffer", default-features = false }
 vortex-io = { path = "../vortex-io", default-features = false, features = [
     "object_store",
     "tokio",
