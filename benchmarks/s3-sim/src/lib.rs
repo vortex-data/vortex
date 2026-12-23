@@ -11,6 +11,18 @@ use object_store::ObjectStoreExt;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 
+mod config;
+mod model;
+mod network;
+mod pacing;
+mod store;
+
+pub use config::Config;
+pub use config::Mode;
+pub use config::Network;
+pub use store::Metrics;
+pub use store::SimulatedStore;
+
 /// Map one bucket to a directory. Preload only when explicitly requested.
 pub async fn backing(root: &std::path::Path, memory: bool) -> anyhow::Result<Arc<dyn ObjectStore>> {
     let disk = LocalFileSystem::new_with_prefix(root)?;

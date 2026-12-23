@@ -9381,8 +9381,14 @@ name = "s3-sim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
+ "bytes",
  "futures",
  "object_store 0.14.2",
+ "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
