@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use indicatif::ProgressBar;
 use vortex::error::vortex_panic;
+use vortex::file::segments::bench_segment_cache_misses;
+use vortex::file::segments::write_bench_segment_cache_stats;
 use vortex::utils::aliases::hash_set::HashSet;
 
 use crate::Benchmark;
@@ -141,6 +143,7 @@ impl SqlBenchmarkRunner {
 
         let mut runs = Vec::with_capacity(iterations);
         let mut row_count = None;
+        let mut first_misses = 0;
 
         for _ in 0..iterations {
             let start = Instant::now();
@@ -150,10 +153,12 @@ impl SqlBenchmarkRunner {
 
             if row_count.is_none() {
                 row_count = Some(result.row_count());
+                first_misses = bench_segment_cache_misses();
             }
         }
 
         let row_count = row_count.expect("iterations must be > 0");
+        report_segment_cache(query_idx, format, first_misses);
         self.record_query(query_idx, format, runs, row_count);
     }
 
@@ -396,6 +401,7 @@ impl SqlBenchmarkRunner {
 
                         let mut runs = Vec::with_capacity(iterations);
                         let mut row_count = None;
+                        let mut first_misses = 0;
 
                         tracing::debug!(%format, query_idx, "Running query");
 
@@ -411,10 +417,12 @@ impl SqlBenchmarkRunner {
 
                             if row_count.is_none() {
                                 row_count = Some(result.row_count());
+                                first_misses = bench_segment_cache_misses();
                             }
                         }
 
                         let row_count = row_count.expect("iterations must be > 0");
+                        report_segment_cache(query_idx, format, first_misses);
                         self.record_query(query_idx, format, runs, row_count);
 
                         progress_bar.inc(1);
@@ -505,6 +513,15 @@ pub fn filter_queries(
                     .is_none_or(|excluded| !excluded.contains(query_idx))
         })
         .collect()
+}
+
+/// Records the segment requests that missed the benchmark segment cache after the first iteration.
+fn report_segment_cache(query_idx: usize, format: Format, first_misses: u64) {
+    let hot_misses = bench_segment_cache_misses() - first_misses;
+    if let Err(err) = write_bench_segment_cache_stats(&format!("{format}\t{query_idx}"), hot_misses)
+    {
+        vortex_panic!("failed to write segment cache stats: {err}");
+    }
 }
 
 #[cfg(test)]

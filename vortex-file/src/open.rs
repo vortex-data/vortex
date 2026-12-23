@@ -37,6 +37,7 @@ use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
 use crate::segments::InitialReadSegmentCache;
 use crate::segments::RequestMetrics;
+use crate::segments::bench_segment_cache;
 
 const INITIAL_READ_SIZE: usize = MAX_POSTSCRIPT_SIZE as usize + EOF_SIZE;
 
@@ -285,7 +286,13 @@ impl VortexOpenOptions {
     /// Open a [`VortexFile`] using any [`VortexReadAt`] implementation.
     ///
     /// This is the common path for files, object stores, and custom random-access sources.
-    pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
+    pub async fn open_read<R: VortexReadAt + Clone>(
+        mut self,
+        reader: R,
+    ) -> VortexResult<VortexFile> {
+        if self.segment_cache.is_none() {
+            self.segment_cache = bench_segment_cache(reader.uri());
+        }
         let segment_cache = self
             .segment_cache
             .clone()
