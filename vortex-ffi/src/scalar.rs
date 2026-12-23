@@ -5,7 +5,7 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
-use paste::paste;
+use pastey::paste;
 use vortex::dtype::DType;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::Nullability;

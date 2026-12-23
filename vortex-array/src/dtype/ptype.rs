@@ -241,12 +241,12 @@ macro_rules! impl_ptype_downcast {
     ($T:ty) => {
         #[inline]
         fn downcast<V: PTypeDowncast>(visitor: V) -> V::Output<Self> {
-            paste::paste! { visitor.[<into_ $T>]() }
+            pastey::paste! { visitor.[<into_ $T>]() }
         }
 
         #[inline]
         fn upcast<V: PTypeUpcast>(input: V::Input<Self>) -> V {
-            paste::paste! { V::[<from_ $T>](input) }
+            pastey::paste! { V::[<from_ $T>](input) }
         }
     };
 }
