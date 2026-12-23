@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::fmt;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
-use termtree::Tree;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
 use vortex_utils::aliases::hash_map::HashMap;
+use vortex_utils::tree::TreeDisplayAdapter;
+use vortex_utils::tree::write_branch_tree;
 
 use crate::LayoutRef;
 use crate::layouts::flat::Flat;
@@ -120,9 +123,42 @@ pub struct DisplayLayoutTree {
 /// Displays the layout-specific data of a layout, as `metadata_fmt` formats it.
 struct MetadataDisplay<'a>(&'a LayoutRef);
 
-impl std::fmt::Display for MetadataDisplay<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for MetadataDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.metadata_fmt(f)
+    }
+}
+
+/// The rendered label of a layout, with its named children.
+struct LayoutNode {
+    label: String,
+    children: Vec<(Arc<str>, LayoutNode)>,
+}
+
+struct LayoutNodeAdapter;
+
+impl TreeDisplayAdapter for LayoutNodeAdapter {
+    type Node = LayoutNode;
+    type Context = ();
+
+    fn write_node(
+        &self,
+        node: &LayoutNode,
+        _context: &(),
+        formatter: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        formatter.write_str(&node.label)
+    }
+
+    fn visit_children(
+        &self,
+        node: &LayoutNode,
+        visit: &mut dyn FnMut(&str, &LayoutNode, bool) -> fmt::Result,
+    ) -> fmt::Result {
+        for (idx, (name, child)) in node.children.iter().enumerate() {
+            visit(name, child, idx + 1 == node.children.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -136,7 +172,7 @@ impl DisplayLayoutTree {
         }
     }
 
-    fn make_tree(&self, layout: LayoutRef) -> VortexResult<Tree<String>> {
+    fn make_tree(&self, layout: LayoutRef) -> VortexResult<LayoutNode> {
         // Build the node label with encoding, dtype, and metadata
         let mut node_parts = vec![
             format!("{}", layout.encoding_id()),
@@ -181,41 +217,35 @@ impl DisplayLayoutTree {
             }
         }
 
-        let node_name = node_parts.join(", ");
-
-        // Get children and child names directly from the layout
         let children = layout.children()?;
-        let child_names: Vec<_> = layout.child_names().collect();
+        let child_names = layout.child_names().collect::<Vec<_>>();
+        vortex_ensure_eq!(
+            child_names.len(),
+            children.len(),
+            "layout {} must name every child",
+            layout.encoding_id()
+        );
 
-        // Build child trees
-        let child_trees: VortexResult<Vec<Tree<String>>> =
-            if !children.is_empty() && child_names.len() == children.len() {
-                // If we have names for all children, use them
-                children
-                    .into_iter()
-                    .zip(child_names.iter())
-                    .map(|(child, name)| {
-                        let child_tree = self.make_tree(child)?;
-                        Ok(Tree::new(format!("{}: {}", name, child_tree.root))
-                            .with_leaves(child_tree.leaves))
-                    })
-                    .collect()
-            } else if !children.is_empty() {
-                // No names available, just show children
-                children.into_iter().map(|c| self.make_tree(c)).collect()
-            } else {
-                // Leaf node - no children
-                Ok(Vec::new())
-            };
+        let children = child_names
+            .into_iter()
+            .zip(children)
+            .map(|(name, child)| Ok((name, self.make_tree(child)?)))
+            .collect::<VortexResult<Vec<_>>>()?;
 
-        Ok(Tree::new(node_name).with_leaves(child_trees?))
+        Ok(LayoutNode {
+            label: node_parts.join(", "),
+            children,
+        })
     }
 }
 
-impl std::fmt::Display for DisplayLayoutTree {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for DisplayLayoutTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.make_tree(Arc::clone(&self.layout)) {
-            Ok(tree) => write!(f, "{}", tree),
+            Ok(root) => {
+                write_branch_tree(&LayoutNodeAdapter, &root, &mut (), f)?;
+                writeln!(f)
+            }
             Err(e) => write!(f, "Error building layout tree: {}", e),
         }
     }
