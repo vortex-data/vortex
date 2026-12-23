@@ -5,8 +5,9 @@
 //!
 //! [`filter_buffer`] filters values that are already in memory, and [`filter_chunked`] filters
 //! values that a [`ChunkDecoder`] decodes one chunk at a time. Both work for any `T: Copy` and
-//! share one strategy ladder. [`filter_records`] filters records whose byte width is known only
-//! at run time, and uses [`filter_buffer`] for power-of-two widths. The first matching row wins:
+//! share one strategy ladder. [`filter_records`] and [`append_filtered_records`] filter records
+//! whose byte width is known only at run time, and use the fixed-width strategies for
+//! power-of-two widths. The first matching row wins:
 //!
 //! | Priority | Selection or condition                              | Out-of-place   | In-place      |
 //! | -------- | --------------------------------------------------- | -------------- | ------------- |
@@ -47,6 +48,7 @@ use bits::MaskBits;
 pub use chunked::ChunkDecoder;
 pub use chunked::FILTER_CHUNK_LEN;
 pub use chunked::filter_chunked;
+pub use records::append_filtered_records;
 pub use records::filter_records;
 
 const IN_PLACE_MIN_DENSITY: f64 = 0.5;
@@ -228,12 +230,53 @@ pub fn append_filtered<T: Copy>(values: &[T], selection: Selection<'_>, out: &mu
 
     let start = out.len();
     let true_count = selection.true_count();
-    // The SIMD kernels can store one vector past the last value that they write, and the
-    // branchless copy stores one value past it.
-    out.reserve(true_count + (simd::SLACK_BYTES / size_of::<T>()).max(1));
+    // Avoid reallocating an exact-capacity buffer (e.g. a pre-sized builder on its final chunk);
+    // otherwise reserve slack so SIMD and branchless kernels can run.
+    if out.capacity() - start < true_count {
+        out.reserve(true_count + append_slack::<T>(selection));
+    }
     let dst = out.spare_capacity_mut();
 
-    let written = match selection.repr {
+    // SAFETY: `values.len() == selection.len()`, and `dst` holds at least `true_count` elements.
+    let written = unsafe { append_filtered_into_spare(values, selection, dst) };
+
+    assert_eq!(written, true_count);
+    // SAFETY: the strategy above initialized the `true_count` values after `start`.
+    unsafe { out.set_len(start + true_count) };
+}
+
+/// Extra elements to reserve when growing an output buffer for [`append_filtered_into_spare`].
+fn append_slack<T>(selection: Selection<'_>) -> usize {
+    match selection.repr {
+        Repr::Slices(_) | Repr::Indices(_) => 0,
+        Repr::Bitmap(_) => {
+            if size_of::<T>() >= BRANCHLESS_MIN_WIDTH
+                && selection.density() >= BRANCHLESS_MIN_DENSITY
+            {
+                1
+            } else {
+                simd::SLACK_BYTES / size_of::<T>()
+            }
+        }
+    }
+}
+
+/// Copies the values of `values` that `selection` keeps into `dst` and returns the number copied.
+///
+/// # Safety
+///
+/// `values.len()` must equal `selection.len()`, and `dst` must hold at least
+/// `selection.true_count()` elements.
+unsafe fn append_filtered_into_spare<T: Copy>(
+    values: &[T],
+    selection: Selection<'_>,
+    dst: &mut [MaybeUninit<T>],
+) -> usize {
+    debug_assert_eq!(values.len(), selection.len());
+    let true_count = selection.true_count();
+    debug_assert!(dst.len() >= true_count);
+
+    match selection.repr {
         Repr::Slices(slices) => scalar::copy_slices(values, slices, dst),
         Repr::Indices(indices) => {
             // SAFETY: the selection guarantees that each index is less than `values.len()`.
@@ -242,24 +285,25 @@ pub fn append_filtered<T: Copy>(values: &[T], selection: Selection<'_>, out: &mu
         }
         Repr::Bitmap(bits) => {
             let bits = MaskBits::Bitmap(bits);
+            let density = selection.density();
 
-            // SAFETY: the bitmap has one bit for each value, and the output has room for every
-            // selected value plus the slack, which is at least one value.
+            // SAFETY: the bitmap has one bit for each value, and `dst` has room for every
+            // selected value. Branchless and SIMD paths are gated on `dst` also holding their
+            // required slack.
             unsafe {
                 if size_of::<T>() >= BRANCHLESS_MIN_WIDTH
-                    && selection.density() >= BRANCHLESS_MIN_DENSITY
+                    && density >= BRANCHLESS_MIN_DENSITY
+                    && dst.len() > true_count
                 {
                     scalar::compact_branchless(values, bits, dst)
-                } else {
+                } else if dst.len() >= true_count + simd::SLACK_BYTES / size_of::<T>() {
                     compact_bits(values, bits, true_count, dst)
+                } else {
+                    compact_bits_scalar(values, bits, true_count, density, dst)
                 }
             }
         }
-    };
-
-    assert_eq!(written, true_count);
-    // SAFETY: the strategy above initialized the `true_count` values after `start`.
-    unsafe { out.set_len(start + true_count) };
+    }
 }
 
 /// Copies the values of `values` that `selection` keeps to a new buffer.
@@ -346,7 +390,27 @@ unsafe fn compact_bits<T: Copy>(
     unsafe {
         if let Some(written) = simd::compress(src, bits, density, dst) {
             written
-        } else if density >= byte_compress_density_threshold::<T>() {
+        } else {
+            compact_bits_scalar(src, bits, selected, density, dst)
+        }
+    }
+}
+
+/// Scalar bitmap fallback for [`compact_bits`] that requires no slack beyond `selected` values.
+///
+/// # Safety
+///
+/// `bits` must select only values of `src`, and `dst` must hold at least `selected` values.
+unsafe fn compact_bits_scalar<T: Copy>(
+    src: &[T],
+    bits: MaskBits<'_>,
+    selected: usize,
+    density: f64,
+    dst: &mut [MaybeUninit<T>],
+) -> usize {
+    // SAFETY: forwarded from the caller contract.
+    unsafe {
+        if density >= byte_compress_density_threshold::<T>() {
             byte_compress::compress(src, bits, dst)
         } else if has_long_runs::<T>(bits, selected) {
             scalar::compact_runs_by_bitmap(src, bits, dst)
