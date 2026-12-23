@@ -90,11 +90,12 @@ impl CompressorConfig {
 fn coalesce_then_compress(
     buffered: BufferedStrategy,
     compressor: Arc<dyn CompressorPlugin>,
+    compression_concurrency: Option<usize>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
 ) -> RepartitionStrategy {
     RepartitionStrategy::new(
-        CompressingStrategy::new(buffered, compressor),
+        compressing(buffered, compressor, compression_concurrency),
         RepartitionWriterOptions {
             // Write stream partitions roughly become segments. Because Vortex never reads less
             // than one segment, the size of segments and, therefore, partitions, must be small
@@ -108,6 +109,19 @@ fn coalesce_then_compress(
             canonicalize: true,
         },
     )
+}
+
+/// Creates a [`CompressingStrategy`], overriding its default concurrency when one is given.
+fn compressing<S: LayoutStrategy>(
+    child: S,
+    compressor: Arc<dyn CompressorPlugin>,
+    concurrency: Option<usize>,
+) -> CompressingStrategy {
+    let strategy = CompressingStrategy::new(child, compressor);
+    match concurrency {
+        Some(concurrency) => strategy.with_concurrency(concurrency),
+        None => strategy,
+    }
 }
 
 /// A field can replace its entire writer or just customize the table's Variant policy.
@@ -137,6 +151,8 @@ pub struct WriteStrategyBuilder {
     field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
+    /// How many chunks each compressing stage compresses at once, or `None` for its default.
+    compression_concurrency: Option<usize>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
@@ -159,6 +175,7 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
+            compression_concurrency: None,
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
@@ -324,6 +341,22 @@ impl WriteStrategyBuilder {
         self
     }
 
+    /// Override how many chunks each compressing stage compresses at once.
+    ///
+    /// Each stage hands chunks to [`spawn_cpu`] on the session's runtime handle and keeps up to
+    /// this many in flight, so it bounds both the CPU the write occupies and the uncompressed
+    /// chunks it holds. The limit applies to each compressing stage of each column, so a file
+    /// with several columns can still compress more chunks than this at once.
+    ///
+    /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores, even
+    /// when the runtime has fewer worker threads.
+    ///
+    /// [`spawn_cpu`]: vortex_io::runtime::Handle::spawn_cpu
+    pub fn with_compression_concurrency(mut self, concurrency: usize) -> Self {
+        self.compression_concurrency = Some(concurrency);
+        self
+    }
+
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
@@ -345,20 +378,25 @@ impl WriteStrategyBuilder {
         let codes = coalesce_then_compress(
             buffered.clone(),
             compressors.codes,
+            self.compression_concurrency,
             self.row_block_size,
             self.data_block_target_bytes,
         );
         let fallback = coalesce_then_compress(
             buffered,
             Arc::clone(&compressors.full),
+            self.compression_concurrency,
             self.row_block_size,
             self.data_block_target_bytes,
         );
         let full_compressor = compressors.full;
 
         // 2.1. | 3.1. compress stats tables and dict values.
-        let compress_then_flat =
-            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+        let compress_then_flat = compressing(
+            Arc::clone(&flat),
+            Arc::clone(&full_compressor),
+            self.compression_concurrency,
+        );
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {

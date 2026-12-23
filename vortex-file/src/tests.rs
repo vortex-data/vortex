@@ -12,6 +12,9 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
@@ -132,6 +135,7 @@ use vortex_io::VortexWrite;
 use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
+use vortex_io::session::RuntimeSessionExt;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
@@ -4933,5 +4937,69 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+/// Counts how many chunks are being compressed at once and the most seen at any point.
+#[derive(Default)]
+struct InFlight {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Peak number of chunks compressed at once when writing one column with `concurrency`.
+async fn peak_compression_concurrency(concurrency: usize) -> VortexResult<usize> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    vortex_functions::initialize(&session);
+    crate::enable_all_registered_array_encodings(&session);
+    let session = session.with_handle(TokioRuntime::current());
+
+    let in_flight = Arc::new(InFlight::default());
+    let counter = Arc::clone(&in_flight);
+    let compressor = move |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+        let now = counter.now.fetch_add(1, Ordering::SeqCst) + 1;
+        counter.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        counter.now.fetch_sub(1, Ordering::SeqCst);
+        Ok(chunk.clone())
+    };
+    let probe =
+        |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> { Ok(chunk.clone()) };
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(256)
+        .with_data_block_target_bytes(None)
+        .with_compressor(compressor)
+        .with_probe_compressor(probe)
+        .with_compression_concurrency(concurrency);
+
+    let chunks = (0..32u64)
+        .map(|i| {
+            (i * 256..(i + 1) * 256)
+                .collect::<Buffer<u64>>()
+                .into_array()
+        })
+        .collect::<Vec<_>>();
+    let dtype = chunks[0].dtype().clone();
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    session
+        .write_options()
+        .with_strategy(strategy.build())
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
+    Ok(in_flight.peak.load(Ordering::SeqCst))
+}
+
+/// `with_compression_concurrency` caps how many chunks a write compresses at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(miri, ignore)]
+async fn compression_concurrency_caps_chunks_in_flight() -> VortexResult<()> {
+    assert_eq!(peak_compression_concurrency(1).await?, 1);
+    assert!(peak_compression_concurrency(2).await? <= 2);
     Ok(())
 }
