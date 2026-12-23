@@ -9,6 +9,8 @@ use crate::arrays::Slice;
 use crate::arrays::fixed_width::FixedWidthMaskedValidityRule;
 use crate::arrays::slice::SliceReduceAdaptor;
 use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNullReduce;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
 use crate::scalar_fn::builtin::mask::Mask as MaskFn;
@@ -18,6 +20,11 @@ pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Masked, Decimal, const { &FixedWidthMaskedValidityRule });
     kernels.register_reduce_parent_rule(Cast, Decimal, const { &CastReduceAdaptor(Decimal) });
+    kernels.register_reduce_parent_rule(
+        AssertNotNull,
+        Decimal,
+        const { &AssertNotNullReduce(Decimal) },
+    );
     kernels.register_reduce_parent_rule(MaskFn, Decimal, const { &MaskReduceAdaptor(Decimal) });
     kernels.register_reduce_parent_rule(Slice, Decimal, const { &SliceReduceAdaptor(Decimal) });
 }

@@ -52,7 +52,7 @@ impl ArrayParentReduceRule<Struct> for StructCastRule {
         parent: ScalarFnArrayView<'_, Cast>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        if array.dtype() == parent.options {
+        if array.dtype() == parent.dtype() {
             return Ok(Some(array.array().clone()));
         }
 
@@ -64,13 +64,13 @@ fn reduce_struct_cast(
     array: ArrayView<'_, Struct>,
     parent: ScalarFnArrayView<'_, Cast>,
 ) -> VortexResult<Option<ArrayRef>> {
-    let Some(target_fields) = parent.options.as_struct_fields_opt() else {
+    let Some(target_fields) = parent.dtype().as_struct_fields_opt() else {
         return Ok(None);
     };
 
     let Some(validity) = array
         .validity()?
-        .trivially_cast_nullability(parent.options.nullability(), array.len())?
+        .trivially_cast_nullability(parent.dtype().nullability(), array.len())?
     else {
         return Ok(None);
     };
