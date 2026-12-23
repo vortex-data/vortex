@@ -19,8 +19,10 @@ use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::filter::FilterKernel;
 use vortex_array::arrays::slice::SliceReduce;
@@ -43,6 +45,7 @@ use vortex_array::serde::ArrayChildren;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
@@ -1045,4 +1048,40 @@ fn selected_blocks_stop_at_callback_error() {
     );
     assert!(result.is_err());
     assert_eq!(visited, [(1, 1024, 1024), (2, 2048, 1024)]);
+}
+
+#[test]
+fn test_evaluate_predicate_sliced_releases_block_bitmap() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = skewed_bytes(16_384, 7);
+    let prim = primitive(&values, None);
+    let encoded = encode(&prim, ByteOptions::op_pha().with_block_size(16_384));
+    let rows = 5_003..5_019;
+    let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), rows.clone())?
+        .vortex_expect("Pivco slice");
+    let view = sliced.as_::<Pivco>();
+    let target = values[5_003];
+
+    let bits = view
+        .data()
+        .evaluate_predicate(view.len(), BytePredicate::Eq(target))?
+        .vortex_expect("Eq predicate evaluates on Pivco");
+    let expected: Vec<bool> = values[rows].iter().map(|&b| b == target).collect();
+    assert_eq!(bits.iter().collect::<Vec<_>>(), expected);
+    assert!(
+        bits.inner().backing_capacity()
+            <= (bits.offset() + bits.len()).div_ceil(8) + Alignment::DEFAULT_ALIGNMENT.as_usize()
+    );
+
+    let rhs = ConstantArray::new(Scalar::from(target), view.len()).into_array();
+    let compared = <Pivco as CompareKernel>::compare(view, &rhs, CompareOperator::Eq, &mut ctx)?
+        .vortex_expect("Compare pushes down")
+        .execute::<BoolArray>(&mut ctx)?;
+    let compared_bits = compared.to_bit_buffer();
+    assert!(
+        compared_bits.inner().backing_capacity()
+            <= (compared_bits.offset() + compared_bits.len()).div_ceil(8)
+                + Alignment::DEFAULT_ALIGNMENT.as_usize()
+    );
+    Ok(())
 }

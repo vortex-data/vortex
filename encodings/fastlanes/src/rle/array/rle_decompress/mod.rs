@@ -197,7 +197,10 @@ where
     }
 
     Ok(PrimitiveArray::new(
-        buffer.freeze().slice(rle.offset..(rle.offset + rle.len)),
+        buffer
+            .freeze()
+            .slice(rle.offset..(rle.offset + rle.len))
+            .detach_if_oversized(),
         rle.validity,
     ))
 }

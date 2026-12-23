@@ -52,7 +52,7 @@ pub fn delta_decompress(
             DeltaChunks::<T, { T::LANES }>::for_array(array.as_view(), bases.to_buffer(), ctx)?
                 .decode_all();
         // Whole chunks were decoded; keep the values within the Delta array's slice.
-        let buffer = buffer.slice(start..end);
+        let buffer = buffer.slice(start..end).detach_if_oversized();
 
         PrimitiveArray::new(buffer, validity)
     });

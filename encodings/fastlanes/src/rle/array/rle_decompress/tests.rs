@@ -11,9 +11,12 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::arrays::slice::SliceKernel;
 use vortex_array::assert_arrays_eq;
 use vortex_array::validity::Validity;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::BitPacked;
@@ -359,5 +362,23 @@ fn test_decode_delta_encoded_offsets_and_values() -> VortexResult<()> {
 
     let sliced = encoded.into_array().slice(500..2500)?;
     assert_arrays_eq!(sliced, expected.slice(500..2500)?, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_rle_sliced_decompress_releases_chunk_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = PrimitiveArray::from_iter((0..2048).map(|i| (i / 5) as i64));
+    let rle = RLE::encode(expected.as_view(), &mut ctx)?;
+    let rows = 500..504;
+    let sliced = <RLE as SliceKernel>::slice(rle.as_view(), rows.clone(), &mut ctx)?
+        .vortex_expect("RLE slice");
+    assert_eq!(sliced.as_::<RLE>().offset(), 500);
+    let decoded = sliced.execute::<PrimitiveArray>(&mut ctx)?;
+    assert_arrays_eq!(decoded, expected.slice(rows.clone())?, &mut ctx);
+    assert!(
+        decoded.buffer_handle().as_host().backing_capacity()
+            <= rows.len() * size_of::<i64>() + Alignment::DEFAULT_ALIGNMENT.as_usize()
+    );
     Ok(())
 }
