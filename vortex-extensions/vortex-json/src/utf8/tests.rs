@@ -15,6 +15,7 @@ use vortex_array::EmptyMetadata;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
@@ -26,6 +27,7 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::scalar::Scalar;
@@ -35,9 +37,13 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::is_not_null;
+use vortex_expr::lit;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_functions::expr::ext_storage;
+use vortex_functions::expr::is_null;
+use vortex_functions::expr::zip_expr;
 
 use super::json_to_utf8;
 use super::utf8_to_json;
@@ -257,6 +263,33 @@ fn check_proto_round_trip(unknown_value: u64) -> VortexResult<()> {
     ] {
         let decoded = Expression::from_proto(&rewritten.serialize_proto()?, &SESSION)?;
         assert_eq!(decoded, rewritten);
+    }
+
+    Ok(())
+}
+
+/// Null checks read the validity of a branch that a null mask selects without validating its text.
+#[test]
+fn test_null_check_of_selected_branch_skips_validation() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let utf8 = VarBinViewArray::from_iter_nullable_str([Some(""), None, Some("{")]).into_array();
+    let json_dtype = DType::Extension(ExtDType::<Json>::try_new(EmptyMetadata, Nullable)?.erased());
+    let branch = zip_expr(
+        lit(Scalar::null(DType::Bool(Nullable))),
+        lit(Scalar::null(json_dtype)),
+        utf8_to_json(root()),
+    );
+
+    for (expression, expected) in [
+        (is_not_null(branch.clone()), [true, false, true]),
+        (is_null(branch), [false, true, false]),
+    ] {
+        assert_execution_paths(
+            std::slice::from_ref(&utf8),
+            |inputs| inputs[0].clone().apply(&expression),
+            ExpectedOutcome::Array(BoolArray::from_iter(expected).into_array()),
+            &mut ctx,
+        );
     }
 
     Ok(())
