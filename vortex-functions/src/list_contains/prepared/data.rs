@@ -138,6 +138,11 @@ impl PreparedSetData {
         self.0.is_empty
     }
 
+    /// Whether the list holds at least one null element.
+    pub(crate) fn has_null_element(&self) -> bool {
+        self.0.has_null_element
+    }
+
     /// The list that every row holds.
     pub fn list(&self) -> &Scalar {
         self.0.literal.as_::<Literal>()
@@ -192,7 +197,7 @@ impl PreparedSetData {
     }
 
     /// The dtype of the list's elements.
-    fn element_dtype(&self) -> &DType {
+    pub(crate) fn element_dtype(&self) -> &DType {
         let DType::List(element_dtype, _) = self.list_dtype() else {
             vortex_panic!("A prepared set always holds a list");
         };
