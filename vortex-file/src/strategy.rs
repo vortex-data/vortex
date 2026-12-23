@@ -376,6 +376,9 @@ impl WriteStrategyBuilder {
             },
             probe_compressor,
         );
+        // A single row block can contain only one or two cycles of a string key. Give the
+        // compressor a chance to see the repeats without changing the size of pruning zones.
+        let dict = dict.with_utf8_probe_len(self.row_block_size.max(32_768));
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
         let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
