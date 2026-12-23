@@ -6,13 +6,10 @@
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
-use vortex_array::IntoArray;
-use vortex_array::arrays::Primitive;
 use vortex_array::dtype::PType;
 use vortex_binned::Binned;
 use vortex_binned::binned_id;
 use vortex_compressor::scheme::CompressionEstimate;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::pivco_id;
 
@@ -58,13 +55,9 @@ impl Scheme for BinnedFloatScheme {
         &self,
         data: &ArrayAndStats,
         _compress_ctx: &CompressorContext,
-        _exec_ctx: &mut ExecutionCtx,
+        exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        Encoded::of_leaf(data.array().clone(), |input, exec_ctx| {
-            let prim = input
-                .as_opt::<Primitive>()
-                .vortex_expect("compressing validity keeps a primitive leaf primitive");
-            Ok(Binned::encode(prim, exec_ctx)?.into_array())
-        })
+        let encoded = Binned::encode(data.array_as_primitive(), exec_ctx)?;
+        super::super::binned_encoded(self, encoded)
     }
 }

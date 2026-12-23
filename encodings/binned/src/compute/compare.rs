@@ -130,7 +130,7 @@ impl CompareKernel for Binned {
                 eq.slice(rows),
             )
         };
-        let decoder = Decoder::new(data)?;
+        let decoder = Decoder::new(lhs, ctx)?;
         let mut scratch = Vec::new();
         let offset = data.offset();
         // A handful of matches can read individual lanes. Bound those prefix

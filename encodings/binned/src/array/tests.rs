@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
@@ -22,6 +23,10 @@ use crate::BinnedArraySlotsExt;
 use crate::BinnedData;
 use crate::test_session;
 
+fn no_bits() -> ArrayRef {
+    PrimitiveArray::from_iter(Vec::<u8>::new()).into_array()
+}
+
 #[test]
 fn slice_at_second_block_of_aligned_lane_offsets() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
@@ -38,6 +43,7 @@ fn slice_at_second_block_of_aligned_lane_offsets() -> VortexResult<()> {
         input.len(),
         data,
         encoded.bin_ids().clone(),
+        encoded.raw_bits().clone(),
         Validity::NonNullable,
     )?;
     let sliced = Binned::slice(aligned.as_view(), 9..21)?.vortex_expect("Binned slices directly");
@@ -54,21 +60,18 @@ fn check_residual_lane_lengths_and_padding() -> VortexResult<()> {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        let mut bits = vec![0x51, 0x06, 2, 3, 4];
+        let mut bits = vec![0x51u8, 0x06, 2, 3, 4];
         bits.resize(bytes, 0);
-        let data = BinnedData::try_new_pow2(
-            0,
-            8,
-            4,
-            BufferHandle::new_host(ByteBuffer::from(offsets)),
-            BufferHandle::new_host(ByteBuffer::from(bits)),
-        )?;
+        let data =
+            BinnedData::try_new_pow2(0, 8, 4, BufferHandle::new_host(ByteBuffer::from(offsets)))?;
+        let bits = PrimitiveArray::from_iter(bits).into_array();
         let ids = PrimitiveArray::from_iter([5u8; 6]);
         Binned::try_new(
             ids.dtype().clone(),
             6,
             data,
             ids.into_array(),
+            bits,
             Validity::NonNullable,
         )
     };
@@ -96,13 +99,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
     let mut ctx = session.create_execution_ctx();
     for pow2 in [false, true] {
         let data = if pow2 {
-            BinnedData::try_new_pow2(
-                0,
-                8192,
-                0,
-                BufferHandle::new_host(ByteBuffer::empty()),
-                BufferHandle::new_host(ByteBuffer::empty()),
-            )?
+            BinnedData::try_new_pow2(0, 8192, 0, BufferHandle::new_host(ByteBuffer::empty()))?
         } else {
             BinnedData::try_new(
                 0,
@@ -110,7 +107,6 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
                 0,
                 vec![42].into(),
                 vec![0].into(),
-                BufferHandle::new_host(ByteBuffer::empty()),
                 BufferHandle::new_host(ByteBuffer::empty()),
             )?
         };
@@ -126,6 +122,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
                 2,
                 data.clone(),
                 child,
+                no_bits(),
                 Validity::NonNullable,
             )?
             .into_array();
@@ -140,11 +137,11 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
 #[test]
 fn reject_invalid_table_and_buffers() {
     let empty = || BufferHandle::new_host(ByteBuffer::empty());
-    assert!(BinnedData::try_new_pow2(0, 0, 0, empty(), empty()).is_err());
-    assert!(BinnedData::try_new_pow2(8, 8, 0, empty(), empty()).is_err());
-    assert!(BinnedData::try_new_pow2(0, 8, 64, empty(), empty()).is_err());
+    assert!(BinnedData::try_new_pow2(0, 0, 0, empty()).is_err());
+    assert!(BinnedData::try_new_pow2(8, 8, 0, empty()).is_err());
+    assert!(BinnedData::try_new_pow2(0, 8, 64, empty()).is_err());
     if let Some(oversized) = (u32::MAX as usize).checked_add(1) {
-        assert!(BinnedData::try_new_pow2(0, oversized, 0, empty(), empty()).is_err());
+        assert!(BinnedData::try_new_pow2(0, oversized, 0, empty()).is_err());
     }
     for (lowers, widths) in [
         (vec![], vec![]),
@@ -152,12 +149,10 @@ fn reject_invalid_table_and_buffers() {
         (vec![2, 1], vec![0, 0]),
         (vec![0], vec![65]),
     ] {
-        assert!(
-            BinnedData::try_new(0, 8, 0, lowers.into(), widths.into(), empty(), empty()).is_err()
-        );
+        assert!(BinnedData::try_new(0, 8, 0, lowers.into(), widths.into(), empty()).is_err());
     }
-    let data = BinnedData::try_new_pow2(0, 8, 2, empty(), empty()).unwrap();
-    assert!(data.validate_buffers(1).is_err());
+    let data = BinnedData::try_new_pow2(0, 8, 2, empty()).unwrap();
+    assert!(data.validate_buffers(1, 0).is_err());
 }
 
 #[test]
@@ -166,20 +161,9 @@ fn read_explicit_and_implicit_bins() -> VortexResult<()> {
     let mut ctx = session.create_execution_ctx();
     let empty = || BufferHandle::new_host(ByteBuffer::empty());
     for (data, expected) in [
+        (BinnedData::try_new_pow2(0, 8, 0, empty())?, [1u8, 0, 1]),
         (
-            BinnedData::try_new_pow2(0, 8, 0, empty(), empty())?,
-            [1u8, 0, 1],
-        ),
-        (
-            BinnedData::try_new(
-                0,
-                8,
-                0,
-                vec![12, 33].into(),
-                vec![0, 0].into(),
-                empty(),
-                empty(),
-            )?,
+            BinnedData::try_new(0, 8, 0, vec![12, 33].into(), vec![0, 0].into(), empty())?,
             [33u8, 12, 33],
         ),
     ] {
@@ -189,6 +173,7 @@ fn read_explicit_and_implicit_bins() -> VortexResult<()> {
             3,
             data,
             ids.into_array(),
+            no_bits(),
             Validity::NonNullable,
         )?;
         vortex_array::assert_arrays_eq!(
@@ -205,19 +190,16 @@ fn validate_residual_layout() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
     let build = |offsets: [u32; 5], bytes: usize| {
         let offsets: Vec<_> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        let data = BinnedData::try_new_pow2(
-            0,
-            8,
-            2,
-            BufferHandle::new_host(ByteBuffer::from(offsets)),
-            BufferHandle::new_host(ByteBuffer::from(vec![0u8; bytes])),
-        )?;
+        let data =
+            BinnedData::try_new_pow2(0, 8, 2, BufferHandle::new_host(ByteBuffer::from(offsets)))?;
+        let bits = PrimitiveArray::from_iter(vec![0u8; bytes]).into_array();
         let ids = PrimitiveArray::from_iter([0u8; 8]);
         Binned::try_new(
             ids.dtype().clone(),
             8,
             data,
             ids.into_array(),
+            bits,
             Validity::NonNullable,
         )
     };
@@ -242,21 +224,14 @@ fn signed_bins_cross_zero_with_nulls() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
     let empty = || BufferHandle::new_host(ByteBuffer::empty());
     // Block size 2 splits the three rows over two blocks.
-    let data = BinnedData::try_new(
-        0,
-        2,
-        0,
-        vec![127, 128].into(),
-        vec![0, 0].into(),
-        empty(),
-        empty(),
-    )?;
+    let data = BinnedData::try_new(0, 2, 0, vec![127, 128].into(), vec![0, 0].into(), empty())?;
     let ids = PrimitiveArray::from_iter([0u8, 0, 1]);
     let array = Binned::try_new(
         DType::Primitive(PType::I8, Nullability::Nullable),
         3,
         data,
         ids.into_array(),
+        no_bits(),
         Validity::from_iter([true, false, true]),
     )?
     .into_array();
@@ -268,5 +243,36 @@ fn signed_bins_cross_zero_with_nulls() -> VortexResult<()> {
             expected.execute_scalar(index, &mut ctx)?
         );
     }
+    Ok(())
+}
+
+#[test]
+fn scalar_and_batch_reads_reject_missing_padding() -> VortexResult<()> {
+    let mut ctx = test_session().create_execution_ctx();
+    // Every row has width 0, but the table allows 4 bits, so the residual streams are present.
+    // All lane offsets sit at the end of 16 bytes, leaving no slack after the block.
+    let offsets: Vec<_> = [16u32; 5].into_iter().flat_map(u32::to_le_bytes).collect();
+    let data = BinnedData::try_new(
+        0,
+        8,
+        0,
+        vec![0, 100].into(),
+        vec![0, 4].into(),
+        BufferHandle::new_host(ByteBuffer::from(offsets)),
+    )?;
+    let ids = PrimitiveArray::from_iter([0u8; 4]);
+    let array = Binned::try_new(
+        ids.dtype().clone(),
+        4,
+        data,
+        ids.into_array(),
+        PrimitiveArray::from_iter([0u8; 16]).into_array(),
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let scalar = array.execute_scalar(0, &mut ctx).unwrap_err();
+    assert!(scalar.to_string().contains("Missing residual padding"));
+    let batch = array.execute::<PrimitiveArray>(&mut ctx).unwrap_err();
+    assert!(batch.to_string().contains("Missing residual padding"));
     Ok(())
 }

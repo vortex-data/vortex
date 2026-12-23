@@ -31,8 +31,8 @@ fn scalar_reads_across_physical_blocks() -> VortexResult<()> {
         2048,
         parts.max_ebits,
         BufferHandle::new_host(ByteBuffer::from(parts.raw_lane_offsets)),
-        BufferHandle::new_host(ByteBuffer::from(parts.raw_bits)),
     )?;
+    let bits = PrimitiveArray::from_iter(parts.raw_bits).into_array();
     let input = PrimitiveArray::from_iter(values);
     for child in [ids.into_array(), packed.into_array()] {
         let array = Binned::try_new(
@@ -40,6 +40,7 @@ fn scalar_reads_across_physical_blocks() -> VortexResult<()> {
             input.len(),
             data.clone(),
             child,
+            bits.clone(),
             Validity::NonNullable,
         )?
         .into_array();

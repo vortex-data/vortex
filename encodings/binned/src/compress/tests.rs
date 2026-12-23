@@ -21,6 +21,7 @@ use vortex_pivco::ByteOptions;
 
 use super::check_residual_payload_len;
 use crate::Binned;
+use crate::BinnedArraySlotsExt;
 use crate::test_session;
 
 #[test]
@@ -392,7 +393,7 @@ fn periodic_alternating_f64_learns_singleton_bins() -> VortexResult<()> {
     let encoded = Binned::encode(input.as_view(), &mut ctx)?;
     // Both values land in singleton bins (ebits == 0), so no residual payload bytes are written
     // beyond the 16-byte trailing slack.
-    assert!(encoded.data().raw_bits().len() <= 16);
+    assert!(encoded.raw_bits().len() <= 16);
     assert_arrays_eq!(encoded.into_array(), input.into_array(), &mut ctx);
     Ok(())
 }

@@ -18,9 +18,14 @@ impl SliceReduce for Binned {
         let len = range.len();
         let (data, blocks) = array.data().sliced(range.clone(), array.bin_ids().len());
         let ids = array.bin_ids().slice(blocks)?;
+        let bits = if len == 0 {
+            array.raw_bits().slice(0..0)?
+        } else {
+            array.raw_bits().clone()
+        };
         let validity = Binned::validity(array)?.slice(range)?;
         Ok(Some(
-            Binned::try_new(array.dtype().clone(), len, data, ids, validity)?.into_array(),
+            Binned::try_new(array.dtype().clone(), len, data, ids, bits, validity)?.into_array(),
         ))
     }
 }
