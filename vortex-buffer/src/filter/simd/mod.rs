@@ -29,7 +29,7 @@ use std::ptr;
 
 use super::bits::MaskBits;
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
 mod generic;
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod neon;
