@@ -45,6 +45,7 @@ pub use builtins::ExprBuiltins;
 pub use expression::*;
 pub use exprs::and;
 pub use exprs::and_collect;
+pub use exprs::assert_not_null;
 pub use exprs::binary;
 pub use exprs::boolean;
 pub use exprs::bound;

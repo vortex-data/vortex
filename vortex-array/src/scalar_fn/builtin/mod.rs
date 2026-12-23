@@ -15,6 +15,7 @@
 //!
 //! [`ArrayBuiltins`]: crate::builtins::ArrayBuiltins
 
+pub mod assert_not_null;
 mod binary;
 pub mod boolean;
 pub mod cast;

@@ -413,6 +413,21 @@ mod tests {
     }
 
     #[test]
+    fn assert_not_null_preserves_core_and_shredded_rows() -> VortexResult<()> {
+        let core = Scalar::variant(1i32.into()).into_nullable();
+        let shredded = PrimitiveArray::from_option_iter([None, Some(2i32)]);
+        let input = VariantArray::try_new(
+            ConstantArray::new(core, 2).into_array(),
+            Some(shredded.into_array()),
+        )?;
+
+        let result = execute_variant(input.into_array().assert_not_null()?)?;
+
+        assert_eq!(result.dtype(), &DType::Variant(Nullability::NonNullable));
+        assert_variant_rows(&result, &[Some(1), Some(1)], &[None, Some(2)])
+    }
+
+    #[test]
     fn mask_preserves_core_storage_and_shredded_rows() -> VortexResult<()> {
         let variant = variant_with_shredded(0..5, 10..15)?;
         let mask = BoolArray::from_iter([true, false, true, false, true]).into_array();

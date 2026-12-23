@@ -7,6 +7,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::EmptyOptions;
+use vortex_array::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::compare::Compare;
@@ -29,6 +30,9 @@ use crate::ScalarFnExprExt;
 pub trait ExprBuiltins: Sized {
     /// Cast to the given data type.
     fn cast(&self, dtype: DType) -> VortexResult<Expression>;
+
+    /// Builds an expression that rejects null rows and preserves nested nullability.
+    fn assert_not_null(&self) -> VortexResult<Expression>;
 
     /// Replace null values with a literal of the same base dtype as the input.
     fn fill_null(&self, fill_value: Expression) -> VortexResult<Expression>;
@@ -67,6 +71,10 @@ pub trait ExprBuiltins: Sized {
 impl ExprBuiltins for Expression {
     fn cast(&self, dtype: DType) -> VortexResult<Expression> {
         Cast.try_new_expr(dtype, [self.clone()])
+    }
+
+    fn assert_not_null(&self) -> VortexResult<Expression> {
+        AssertNotNull.try_new_expr(EmptyOptions, [self.clone()])
     }
 
     fn fill_null(&self, fill_value: Expression) -> VortexResult<Expression> {

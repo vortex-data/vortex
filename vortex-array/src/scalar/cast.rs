@@ -17,6 +17,7 @@ use crate::dtype::PType;
 use crate::match_each_native_ptype;
 use crate::scalar::Scalar;
 use crate::scalar::check_struct_cast_dtypes;
+use crate::scalar_fn::builtin::assert_not_null::non_nullable_dtype;
 use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
 
 /// How struct fields are matched when casting a [`Scalar`] between struct types.
@@ -50,6 +51,21 @@ impl Scalar {
     /// type.
     pub fn cast(&self, target_dtype: &DType) -> VortexResult<Scalar> {
         self.cast_with_mode(target_dtype, StructCastMode::ByPosition)
+    }
+
+    /// Returns this scalar with only its outer nullability removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scalar is null or its dtype has no known non-nullable form.
+    pub fn assert_not_null(&self) -> VortexResult<Self> {
+        let dtype = non_nullable_dtype(self.dtype())?;
+        vortex_ensure!(self.is_valid(), "Expected a non-null scalar, got null");
+
+        Ok(Self {
+            dtype,
+            value: self.value.clone(),
+        })
     }
 
     /// Cast this scalar to another data type using the given [`StructCastMode`] for struct types
