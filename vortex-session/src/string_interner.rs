@@ -24,8 +24,8 @@ const FIRST_BUCKET_LEN: usize = 1 << FIRST_BUCKET_SHIFT;
 // 28 doubling buckets hold 32 * (2^28 - 1) slots, covering every u32 index.
 const BUCKETS: usize = (u32::BITS - FIRST_BUCKET_SHIFT + 1) as usize;
 
-/// Keeps a value that inserts write away from the read-only lines that lookups load. Aligned to
-/// 128 bytes because adjacent cache lines are prefetched in pairs.
+/// Isolate the insertion counter from fields read on every lookup. Adjacent cache lines
+/// may be prefetched in pairs.
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
@@ -43,9 +43,9 @@ struct Node {
 ///
 /// Strings live in an insert-only hash trie. Nodes are immutable apart from their child links,
 /// which are each set once, so looking up a string that is already interned performs only atomic
-/// loads. It writes no shared memory, not even a reader count, so any number of threads can look
-/// up the same string without bouncing a cache line. Only an insert synchronizes, on the single
-/// link that it fills.
+/// loads. Readers of the same string never contend on a shared reader count. Inserts reserve
+/// an id from a shared counter and populate the reverse lookup table before publishing the
+/// node through its link.
 ///
 /// Nodes and strings are leaked, as ids are valid for the lifetime of the program.
 pub(crate) struct StringInterner {
@@ -174,6 +174,9 @@ impl StringTable {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use super::BUCKETS;
     use super::StringInterner;
     use super::StringTable;
@@ -202,5 +205,34 @@ mod tests {
                 assert_eq!(interner.resolve(id), s);
             }
         }
+    }
+
+    #[test]
+    fn concurrent_collisions_preserve_shared_and_distinct_ids() {
+        let interner = &StringInterner::new();
+        let names = ["alpha", "beta", "gamma", "delta"];
+        let start = Barrier::new(names.len());
+        let intern = |name: &'static str| interner.intern_hashed(0, name, || name);
+
+        thread::scope(|scope| {
+            for name in names {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let shared = intern("shared");
+                    let own = intern(name);
+                    assert_eq!(interner.resolve(own), name);
+                    assert_eq!(interner.resolve(shared), "shared");
+                    assert_eq!(intern("shared"), shared);
+                    assert_eq!(intern(name), own);
+                });
+            }
+        });
+
+        // Every worker interns the shared string first, so it occupies just the first slot.
+        assert_eq!(intern("shared").get(), 1);
+        let mut ids = names.map(|name| intern(name).get());
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 3, 4, 5]);
     }
 }
