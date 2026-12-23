@@ -132,8 +132,9 @@ impl<'a, T: NativePType> SearchSortedPrimitiveArray<'a, T> {
     }
 }
 
-impl<T: NativePType> IndexOrd<T> for SearchSortedPrimitiveArray<'_, T> {
-    fn index_cmp(&self, idx: usize, elem: &T) -> VortexResult<Option<Ordering>> {
+// SAFETY: The reader and cached length refer to the same fixed-length array.
+unsafe impl<T: NativePType> IndexOrd<T> for SearchSortedPrimitiveArray<'_, T> {
+    unsafe fn index_cmp(&self, idx: usize, elem: &T) -> VortexResult<Option<Ordering>> {
         Ok(Some(match self.typed_value(idx)? {
             Some(value) => value.total_compare(*elem),
             None => Ordering::Less,
@@ -145,8 +146,9 @@ impl<T: NativePType> IndexOrd<T> for SearchSortedPrimitiveArray<'_, T> {
     }
 }
 
-impl<T: NativePType> IndexOrd<Option<T>> for SearchSortedPrimitiveArray<'_, T> {
-    fn index_cmp(&self, idx: usize, elem: &Option<T>) -> VortexResult<Option<Ordering>> {
+// SAFETY: The reader and cached length refer to the same fixed-length array.
+unsafe impl<T: NativePType> IndexOrd<Option<T>> for SearchSortedPrimitiveArray<'_, T> {
+    unsafe fn index_cmp(&self, idx: usize, elem: &Option<T>) -> VortexResult<Option<Ordering>> {
         // A null element reads back as a null scalar, so one read answers both whether the
         // element is valid and what its value is.
         let value = self.typed_value(idx)?;
@@ -164,8 +166,9 @@ impl<T: NativePType> IndexOrd<Option<T>> for SearchSortedPrimitiveArray<'_, T> {
     }
 }
 
-impl<T: NativePType> IndexOrd<usize> for SearchSortedPrimitiveArray<'_, T> {
-    fn index_cmp(&self, idx: usize, elem: &usize) -> VortexResult<Option<Ordering>> {
+// SAFETY: The reader and cached length refer to the same fixed-length array.
+unsafe impl<T: NativePType> IndexOrd<usize> for SearchSortedPrimitiveArray<'_, T> {
+    unsafe fn index_cmp(&self, idx: usize, elem: &usize) -> VortexResult<Option<Ordering>> {
         let Some(value) = self.typed_value(idx)? else {
             return Ok(Some(Ordering::Less));
         };

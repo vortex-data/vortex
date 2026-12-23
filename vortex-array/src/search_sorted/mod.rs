@@ -100,30 +100,77 @@ impl Display for SearchResult {
     }
 }
 
-pub trait IndexOrd<V> {
-    /// PartialOrd of the value at index `idx` with `elem`.
-    /// For example, if self\[idx\] > elem, return Some(Greater).
-    fn index_cmp(&self, idx: usize, elem: &V) -> VortexResult<Option<Ordering>>;
+/// Indexed comparisons for [`SearchSorted`]. Use [`SearchSorted::search_sorted`] to let the
+/// search establish the bounds of each comparison.
+///
+/// ```compile_fail,E0133
+/// use vortex_array::search_sorted::IndexOrd;
+///
+/// let values = [10, 20, 30];
+/// let _ = values.index_cmp(1, &20);
+/// ```
+///
+/// # Safety
+///
+/// During a search, `index_len()` must stay constant and every index below it must remain
+/// valid for all comparison methods, even if comparisons use interior mutability.
+pub unsafe trait IndexOrd<V> {
+    /// Compares the value at `idx` with `elem`, returning `None` for incomparable values.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `self.index_len()`.
+    unsafe fn index_cmp(&self, idx: usize, elem: &V) -> VortexResult<Option<Ordering>>;
 
+    /// Returns whether the value at `idx` is less than `elem`.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `self.index_len()`.
     #[inline]
-    fn index_lt(&self, idx: usize, elem: &V) -> VortexResult<bool> {
-        Ok(matches!(self.index_cmp(idx, elem)?, Some(Less)))
+    unsafe fn index_lt(&self, idx: usize, elem: &V) -> VortexResult<bool> {
+        // SAFETY: The caller guarantees that `idx` is in bounds.
+        let cmp = unsafe { self.index_cmp(idx, elem)? };
+        Ok(matches!(cmp, Some(Less)))
     }
 
+    /// Returns whether the value at `idx` is less than or equal to `elem`.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `self.index_len()`.
     #[inline]
-    fn index_le(&self, idx: usize, elem: &V) -> VortexResult<bool> {
-        Ok(matches!(self.index_cmp(idx, elem)?, Some(Less | Equal)))
+    unsafe fn index_le(&self, idx: usize, elem: &V) -> VortexResult<bool> {
+        // SAFETY: The caller guarantees that `idx` is in bounds.
+        let cmp = unsafe { self.index_cmp(idx, elem)? };
+        Ok(matches!(cmp, Some(Less | Equal)))
     }
 
-    fn index_gt(&self, idx: usize, elem: &V) -> VortexResult<bool> {
-        Ok(matches!(self.index_cmp(idx, elem)?, Some(Greater)))
+    /// Returns whether the value at `idx` is greater than `elem`.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `self.index_len()`.
+    #[inline]
+    unsafe fn index_gt(&self, idx: usize, elem: &V) -> VortexResult<bool> {
+        // SAFETY: The caller guarantees that `idx` is in bounds.
+        let cmp = unsafe { self.index_cmp(idx, elem)? };
+        Ok(matches!(cmp, Some(Greater)))
     }
 
-    fn index_ge(&self, idx: usize, elem: &V) -> VortexResult<bool> {
-        Ok(matches!(self.index_cmp(idx, elem)?, Some(Greater | Equal)))
+    /// Returns whether the value at `idx` is greater than or equal to `elem`.
+    ///
+    /// # Safety
+    ///
+    /// `idx` must be less than `self.index_len()`.
+    #[inline]
+    unsafe fn index_ge(&self, idx: usize, elem: &V) -> VortexResult<bool> {
+        // SAFETY: The caller guarantees that `idx` is in bounds.
+        let cmp = unsafe { self.index_cmp(idx, elem)? };
+        Ok(matches!(cmp, Some(Greater | Equal)))
     }
 
-    /// Get the length of the underlying ordered collection
+    /// Returns the length of the underlying ordered collection.
     fn index_len(&self) -> usize;
 }
 
@@ -141,26 +188,31 @@ pub trait SearchSorted<T> {
     where
         Self: IndexOrd<T>,
     {
+        let len = self.index_len();
+        let find = |idx| {
+            // SAFETY: search_sorted_by probes only 0..len. IndexOrd guarantees that
+            // this range stays valid throughout the search.
+            let cmp = unsafe { self.index_cmp(idx, value)? };
+            Ok(cmp.unwrap_or(Less))
+        };
         match side {
-            SearchSortedSide::Left => self.search_sorted_by(
-                |idx| Ok(self.index_cmp(idx, value)?.unwrap_or(Less)),
+            SearchSortedSide::Left => search_sorted_by(
+                len,
+                find,
                 |idx| {
-                    Ok(if self.index_lt(idx, value)? {
-                        Less
-                    } else {
-                        Greater
-                    })
+                    // SAFETY: The left pass probes only 0..found, a subset of 0..len.
+                    let before = unsafe { self.index_lt(idx, value)? };
+                    Ok(if before { Less } else { Greater })
                 },
                 side,
             ),
-            SearchSortedSide::Right => self.search_sorted_by(
-                |idx| Ok(self.index_cmp(idx, value)?.unwrap_or(Less)),
+            SearchSortedSide::Right => search_sorted_by(
+                len,
+                find,
                 |idx| {
-                    Ok(if self.index_le(idx, value)? {
-                        Less
-                    } else {
-                        Greater
-                    })
+                    // SAFETY: The right pass probes only found..len.
+                    let before = unsafe { self.index_le(idx, value)? };
+                    Ok(if before { Less } else { Greater })
                 },
                 side,
             ),
@@ -195,23 +247,30 @@ where
         side_find: N,
         side: SearchSortedSide,
     ) -> VortexResult<SearchResult> {
-        match search_sorted_side_idx(find, 0, self.index_len())? {
-            SearchResult::Found(found) => {
-                let idx_search = match side {
-                    SearchSortedSide::Left => search_sorted_side_idx(side_find, 0, found)?,
-                    SearchSortedSide::Right => {
-                        search_sorted_side_idx(side_find, found, self.index_len())?
-                    }
-                };
-                match idx_search {
-                    SearchResult::NotFound(i) => Ok(SearchResult::Found(i)),
-                    _ => unreachable!(
-                        "searching amongst equal values should never return Found result"
-                    ),
-                }
+        search_sorted_by(self.index_len(), find, side_find, side)
+    }
+}
+
+/// Calls both comparators only with indices in `0..len`.
+#[inline]
+fn search_sorted_by(
+    len: usize,
+    find: impl FnMut(usize) -> VortexResult<Ordering>,
+    side_find: impl FnMut(usize) -> VortexResult<Ordering>,
+    side: SearchSortedSide,
+) -> VortexResult<SearchResult> {
+    match search_sorted_side_idx(find, 0, len)? {
+        SearchResult::Found(found) => {
+            let idx_search = match side {
+                SearchSortedSide::Left => search_sorted_side_idx(side_find, 0, found)?,
+                SearchSortedSide::Right => search_sorted_side_idx(side_find, found, len)?,
+            };
+            match idx_search {
+                SearchResult::NotFound(i) => Ok(SearchResult::Found(i)),
+                _ => unreachable!("searching amongst equal values should never return Found result"),
             }
-            s => Ok(s),
         }
+        s => Ok(s),
     }
 }
 
@@ -236,9 +295,9 @@ fn search_sorted_side_idx<F: FnMut(usize) -> VortexResult<Ordering>>(
         let half = size / 2;
         let mid = base + half;
 
-        // SAFETY: the call is made safe by the following inconstants:
-        // - `mid >= 0`: by definition
-        // - `mid < size`: `mid = size / 2 + size / 4 + size / 8 ...`
+        // The search maintains from <= base and base + size <= to. Since half < size,
+        // mid is in from..to. Advancing base by at most half and shrinking size by half
+        // preserves both bounds regardless of the comparison result.
         let cmp = find(mid)?;
 
         // Binary search interacts poorly with branch prediction, so force
@@ -256,25 +315,25 @@ fn search_sorted_side_idx<F: FnMut(usize) -> VortexResult<Ordering>>(
         size -= half;
     }
 
-    // SAFETY: base is always in [0, size) because base <= mid.
+    // The remaining range has size one, so base is in from..to.
     let cmp = find(base)?;
     if cmp == Equal {
-        // SAFETY: same as the call to `find` above.
+        // SAFETY: base + size <= to and size is one.
         unsafe { hint::assert_unchecked(base < to) };
         Ok(SearchResult::Found(base))
     } else {
         let result = base + (cmp == Less) as usize;
-        // SAFETY: same as the call to `find` above.
-        // Note that this is `<=`, unlike the assert in the `Found` path.
+        // SAFETY: base < to and the insertion point is at most base + 1.
         unsafe { hint::assert_unchecked(result <= to) };
         Ok(SearchResult::NotFound(result))
     }
 }
 
-impl<T: PartialOrd> IndexOrd<T> for [T] {
+// SAFETY: A shared slice has a fixed length and every index below it is valid.
+unsafe impl<T: PartialOrd> IndexOrd<T> for [T] {
     #[inline]
-    fn index_cmp(&self, idx: usize, elem: &T) -> VortexResult<Option<Ordering>> {
-        // SAFETY: Used in search_sorted_by same as the standard library. The search_sorted ensures idx is in bounds
+    unsafe fn index_cmp(&self, idx: usize, elem: &T) -> VortexResult<Option<Ordering>> {
+        // SAFETY: The caller guarantees idx < self.index_len(), which is the slice length.
         Ok(unsafe { self.get_unchecked(idx) }.partial_cmp(elem))
     }
 
