@@ -82,7 +82,7 @@ pub(crate) fn compute_uncached(
             .is_some()
             .then(|| sum(array, ctx))
             .transpose()?,
-        Stat::NullCount => array.invalid_count(ctx).ok().map(Into::into),
+        Stat::NullCount => Some(array.invalid_count(ctx)?.into()),
         Stat::IsConstant => {
             if array.is_empty() || !supports_is_constant(array.dtype()) {
                 None

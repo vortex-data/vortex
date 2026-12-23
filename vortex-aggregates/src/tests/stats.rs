@@ -13,9 +13,11 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
@@ -27,6 +29,7 @@ use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
 use vortex_array::stats::StatsProviderExt;
 use vortex_array::validity::Validity;
+use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::VortexSession;
@@ -54,7 +57,7 @@ fn test_uncompressed_size_in_bytes() -> VortexResult<()> {
         .nbytes();
     let uncompressed_size = struct_array
         .statistics()
-        .compute_uncompressed_size_in_bytes(&mut SESSION.create_execution_ctx());
+        .compute_uncompressed_size_in_bytes(&mut SESSION.create_execution_ctx())?;
 
     assert_eq!(canonical_size, 2);
     assert_eq!(uncompressed_size, Some(4000));
@@ -190,7 +193,7 @@ fn test_canonicalize_propagates_stats() -> VortexResult<()> {
 fn min_of_nulls_is_not_panic() -> VortexResult<()> {
     let min = PrimitiveArray::from_option_iter::<i32, _>([None, None, None, None])
         .statistics()
-        .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx());
+        .compute_as::<i64>(Stat::Min, &mut SESSION.create_execution_ctx())?;
 
     assert_eq!(min, None);
     Ok(())
@@ -224,5 +227,56 @@ fn resolve_aggregate_fn_without_registered_aggregates() -> VortexResult<()> {
     let aggregate_fn =
         crate::resolve_aggregate_fn(Stat::Min.aggregate_fn_id(), &options, &session)?;
     assert_eq!(aggregate_fn, crate::stat_aggregate_fn(Stat::Min));
+    Ok(())
+}
+
+#[test]
+fn compute_as_returns_conversion_error() {
+    let array = buffer![-1i32, 2, 3].into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert!(array.statistics().compute_min::<u32>(&mut ctx).is_err());
+    assert!(
+        array
+            .statistics()
+            .compute_as::<bool>(Stat::Max, &mut ctx)
+            .is_err()
+    );
+}
+
+#[test]
+fn compute_cached_wrong_type_returns_error() {
+    let array = buffer![1i32, 2, 3].into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+
+    array
+        .statistics()
+        .set(Stat::IsSorted, Precision::exact(ScalarValue::from(1i32)));
+    assert!(array.statistics().compute_is_sorted(&mut ctx).is_err());
+
+    array
+        .statistics()
+        .set(Stat::NullCount, Precision::exact(ScalarValue::from(true)));
+    assert!(array.statistics().compute_null_count(&mut ctx).is_err());
+}
+
+#[test]
+fn compute_propagates_computation_errors() -> VortexResult<()> {
+    let failing = BoolArray::from_iter([Some(true), None])
+        .into_array()
+        .cast(DType::Bool(Nullability::NonNullable))?;
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert!(failing.statistics().compute_min::<bool>(&mut ctx).is_err());
+    assert!(failing.statistics().compute_is_sorted(&mut ctx).is_err());
+    assert!(failing.statistics().compute_is_constant(&mut ctx).is_err());
+
+    let failing_validity = buffer![1i32, 2].into_array().mask(failing)?;
+    assert!(
+        failing_validity
+            .statistics()
+            .compute_null_count(&mut ctx)
+            .is_err()
+    );
     Ok(())
 }

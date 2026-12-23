@@ -1130,19 +1130,19 @@ mod tests {
         assert_eq!(
             fresh
                 .statistics()
-                .compute_as::<bool>(Stat::IsConstant, &mut ctx),
+                .compute_as::<bool>(Stat::IsConstant, &mut ctx)?,
             expected_constant
         );
         assert_eq!(
             fresh
                 .statistics()
-                .compute_as::<bool>(Stat::IsSorted, &mut ctx),
+                .compute_as::<bool>(Stat::IsSorted, &mut ctx)?,
             Some(expected_sorted)
         );
         assert_eq!(
             fresh
                 .statistics()
-                .compute_as::<bool>(Stat::IsStrictSorted, &mut ctx),
+                .compute_as::<bool>(Stat::IsStrictSorted, &mut ctx)?,
             Some(expected_strict_sorted)
         );
         Ok(())
