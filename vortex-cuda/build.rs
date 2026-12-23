@@ -8,6 +8,7 @@
 #![expect(clippy::use_debug)]
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::io::Write;
@@ -78,10 +79,10 @@ fn main() {
     let row_offsets: &[&str] = &["arrow_binary", "arrow_offsets", "prefix_scan"];
     // Load the scan, input preparation and validation together on first use.
     let source = kernels_gen.join("row_offsets.cu");
-    let includes: String = row_offsets
-        .iter()
-        .map(|name| format!("#include \"{name}.cu\"\n"))
-        .collect();
+    let mut includes = String::new();
+    for name in row_offsets {
+        writeln!(includes, "#include \"{name}.cu\"").expect("writing to a String cannot fail");
+    }
     std::fs::write(&source, includes).expect("Failed to write row offsets translation unit");
     let kernel = nvcc_compile_kernel(&kernels_src, &kernels_gen, &source, &profile)
         .expect("Failed to compile row offsets image");
