@@ -315,14 +315,14 @@ impl ScalarFnVTable for CaseWhen {
         }
     }
 
-    fn simplify<T: ReduceNode>(
-        &self,
-        options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
-        // The CASE takes the union of its branches' nullabilities, so a simplified branch can be
-        // less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
+    fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
         let node_dtype = node.node_dtype()?;
+        if node_dtype == DType::Null {
+            return Ok(Some(node.new_constant(Scalar::null(node_dtype))));
+        }
+
+        // The CASE takes the union of its branches' nullabilities, so a reduced branch can be
+        // less nullable than it. Cast the rewrite back so that it keeps the CASE's dtype.
         let keep_dtype = |rewritten: T| -> VortexResult<T> {
             if rewritten.node_dtype()? == node_dtype {
                 return Ok(rewritten);
@@ -341,7 +341,7 @@ impl ScalarFnVTable for CaseWhen {
             let then = node.child(i * 2 + 1);
             if let Some(cond) = when.as_constant() {
                 changed = true;
-                if cond.as_bool().value() == Some(true) {
+                if cond.as_bool_opt().and_then(|b| b.value()) == Some(true) {
                     fallback = Some(then);
                     break;
                 }

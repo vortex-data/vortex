@@ -10,6 +10,7 @@
 //! [`ScalarFn<V>`]: crate::arrays::scalar_fn::ScalarFn
 
 use std::any::Any;
+use std::any::TypeId;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -34,12 +35,14 @@ use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ChildName;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ExpressionReduceNode;
+use crate::scalar_fn::ReduceNode;
 use crate::scalar_fn::ReduceNodeValidity;
 use crate::scalar_fn::ScalarFnExecutionResult;
 use crate::scalar_fn::ScalarFnExecutionStep;
 use crate::scalar_fn::ScalarFnId;
 use crate::scalar_fn::ScalarFnRef;
 use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::display::ExprDisplay;
 
 /// A typed scalar function instance, parameterized by a concrete [`ScalarFnVTable`].
@@ -100,6 +103,46 @@ impl<V: ScalarFnVTable> TypedScalarFnInstance<V> {
 
         Ok(())
     }
+
+    fn reduce_node<T: ReduceNode>(&self, node: &T) -> VortexResult<Option<T>> {
+        if let Some(reduced) = self.reduce_strict_null(node)? {
+            return Ok(Some(reduced));
+        }
+        V::reduce(&self.vtable, &self.options, node)
+    }
+
+    /// Folds any strict scalar function to a null constant when any input is unconditionally null
+    /// (`DType::Null` or a null constant).
+    ///
+    /// [`Cast`] is excluded because casting a null to a nullable target still validates structural
+    /// compatibility (such as struct fields and sorted map keys) and folds constants in its own
+    /// `reduce`.
+    fn reduce_strict_null<T: ReduceNode>(&self, node: &T) -> VortexResult<Option<T>> {
+        if TypeId::of::<V>() == TypeId::of::<Cast>() || !V::is_strict(&self.vtable, &self.options) {
+            return Ok(None);
+        }
+
+        let mut has_null_child = false;
+        for i in 0..node.child_count() {
+            let child = node.child(i);
+            if child.node_dtype()? == DType::Null
+                || child.as_constant().is_some_and(Scalar::is_null)
+            {
+                has_null_child = true;
+                break;
+            }
+        }
+        if !has_null_child {
+            return Ok(None);
+        }
+
+        let node_dtype = node.node_dtype()?;
+        if !node_dtype.is_nullable() {
+            return Ok(None);
+        }
+
+        Ok(Some(node.new_constant(Scalar::null(node_dtype))))
+    }
 }
 
 /// An object-safe, sealed trait for bound scalar function dispatch.
@@ -138,10 +181,6 @@ pub(super) trait DynScalarFn: 'static + Send + Sync + super::sealed::Sealed {
 
     // Expression methods — take expressions for tree traversal
     fn fmt_sql(&self, expression: &dyn ExprDisplay, f: &mut Formatter<'_>) -> fmt::Result;
-    fn simplify_expression<'a>(
-        &self,
-        node: &ExpressionReduceNode<'a>,
-    ) -> VortexResult<Option<ExpressionReduceNode<'a>>>;
     fn validity_expression<'a>(
         &self,
         node: &ExpressionReduceNode<'a>,
@@ -237,14 +276,14 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
         &self,
         node: &ExpressionReduceNode<'a>,
     ) -> VortexResult<Option<ExpressionReduceNode<'a>>> {
-        V::reduce(&self.vtable, &self.options, node)
+        self.reduce_node(node)
     }
 
     fn reduce_array<'a>(
         &self,
         node: &ArrayReduceNode<'a>,
     ) -> VortexResult<Option<ArrayReduceNode<'a>>> {
-        V::reduce(&self.vtable, &self.options, node)
+        self.reduce_node(node)
     }
 
     fn arity(&self) -> Arity {
@@ -273,13 +312,6 @@ impl<V: ScalarFnVTable> DynScalarFn for TypedScalarFnInstance<V> {
 
     fn fmt_sql(&self, expression: &dyn ExprDisplay, f: &mut Formatter<'_>) -> fmt::Result {
         V::fmt_sql(&self.vtable, &self.options, expression, f)
-    }
-
-    fn simplify_expression<'a>(
-        &self,
-        node: &ExpressionReduceNode<'a>,
-    ) -> VortexResult<Option<ExpressionReduceNode<'a>>> {
-        V::simplify(&self.vtable, &self.options, node)
     }
 
     fn validity_expression<'a>(
