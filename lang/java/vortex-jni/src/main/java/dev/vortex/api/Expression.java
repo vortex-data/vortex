@@ -5,6 +5,7 @@ package dev.vortex.api;
 
 import dev.vortex.VortexCleaner;
 import dev.vortex.jni.NativeExpression;
+import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -17,25 +18,44 @@ import java.util.UUID;
  * A Vortex expression node backed by a native pointer.
  *
  * <p>Expressions are composed via the static factories ({@link #root()}, {@link #getItem(String, Expression)}, etc.).
- * Each returned {@code Expression} owns its native pointer; the pointer is released automatically when the
- * {@code Expression} is no longer reachable. Passing an expression as an input to a builder does <em>not</em> transfer
- * ownership — the resulting expression is an independent copy on the native side.
+ * Each returned {@code Expression} owns its native pointer. Passing an expression as an input to a builder does
+ * <em>not</em> transfer ownership: the result holds its own reference to the native expression and stays valid when the
+ * input is closed. So does a {@link Scan}, but {@link ScanOptions} doesn't: keep its expressions open until
+ * {@link DataSource#scan} returns.
+ *
+ * <p>{@link #close()} releases the pointer. {@link VortexCleaner} releases it for an expression left unclosed, but only
+ * once the garbage collector finds it unreachable. The collector doesn't see native memory, so close expressions that
+ * hold large literals, such as long lists, and every expression built from them: each keeps the literal alive.
+ *
+ * <p>An expression must not be closed while another thread is using it.
  */
-public final class Expression {
+public final class Expression implements AutoCloseable {
     /** Number of bytes in a UUID's big-endian representation. */
     private static final int UUID_BYTE_LEN = 16;
 
     private final long pointer;
+    private final Cleaner.Cleanable cleanable;
+    private boolean closed;
 
     private Expression(long pointer) {
         if (pointer == 0 || pointer == -1) {
             throw new IllegalArgumentException("invalid expression pointer");
         }
         this.pointer = pointer;
-        VortexCleaner.register(this, () -> NativeExpression.free(pointer));
+        cleanable = VortexCleaner.register(this, () -> NativeExpression.free(pointer));
+    }
+
+    /** Releases the native expression. Expressions and scans already built from it are unaffected. */
+    @Override
+    public void close() {
+        closed = true;
+        cleanable.clean();
     }
 
     long nativePointer() {
+        if (closed) {
+            throw new IllegalStateException("expression is closed");
+        }
         return pointer;
     }
 
@@ -65,7 +85,9 @@ public final class Expression {
 
     /** Shortcut for {@code getItem(fieldName, root())}. */
     public static Expression column(String fieldName) {
-        return getItem(fieldName, root());
+        try (Expression root = root()) {
+            return getItem(fieldName, root);
+        }
     }
 
     /**
@@ -78,7 +100,9 @@ public final class Expression {
         }
         Expression expr = root();
         for (String name : fieldNames) {
-            expr = getItem(name, expr);
+            try (Expression parent = expr) {
+                expr = getItem(name, parent);
+            }
         }
         return expr;
     }
@@ -325,7 +349,9 @@ public final class Expression {
      * admitted.
      */
     public static Expression notIn(Expression value, Expression list) {
-        return not(in(value, list));
+        try (Expression in = in(value, list)) {
+            return not(in);
+        }
     }
 
     public static Expression literal(boolean value) {
