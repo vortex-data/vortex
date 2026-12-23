@@ -6,23 +6,147 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::hash::BuildHasher;
 use std::hash::Hash;
+use std::iter;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
-use lasso::Key;
-use lasso::Spur;
-use lasso::ThreadedRodeo;
 use parking_lot::RwLock;
 use vortex_error::VortexExpect;
 use vortex_utils::aliases::DefaultHashBuilder;
+use vortex_utils::aliases::hash_map::HashTable;
 use vortex_utils::aliases::hash_set::HashSet;
 
+const SHARDS: usize = 64;
+const FIRST_BUCKET_SHIFT: u32 = 5;
+const FIRST_BUCKET_LEN: usize = 1 << FIRST_BUCKET_SHIFT;
+// 28 doubling buckets hold 32 * (2^28 - 1) slots, covering every u32 index.
+const BUCKETS: usize = (u32::BITS - FIRST_BUCKET_SHIFT + 1) as usize;
+
+/// Align hot locks and counters to 128 bytes to avoid false sharing across cache-line pairs.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// Append-only, lock-free table mapping dense 0-based indices to interned strings.
+struct StringTable {
+    buckets: [OnceLock<Box<[OnceLock<&'static str>]>>; BUCKETS],
+}
+
+impl StringTable {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { OnceLock::new() }; BUCKETS],
+        }
+    }
+
+    #[inline]
+    fn locate(index: u32) -> (usize, usize) {
+        let shifted = u64::from(index) + FIRST_BUCKET_LEN as u64;
+        let bit = shifted.ilog2();
+        let bucket = (bit - FIRST_BUCKET_SHIFT) as usize;
+        let offset = usize::try_from(shifted - (1u64 << bit)).vortex_expect("offset fits in usize");
+        (bucket, offset)
+    }
+
+    fn set(&self, index: u32, value: &'static str) {
+        let (bucket, offset) = Self::locate(index);
+        let entries = self.buckets[bucket].get_or_init(|| {
+            iter::repeat_with(OnceLock::new)
+                .take(FIRST_BUCKET_LEN << bucket)
+                .collect()
+        });
+        entries[offset]
+            .set(value)
+            .ok()
+            .vortex_expect("unique interner slot");
+    }
+
+    #[inline]
+    fn get(&self, index: u32) -> &'static str {
+        let (bucket, offset) = Self::locate(index);
+        self.buckets[bucket]
+            .get()
+            .and_then(|entries| entries.get(offset))
+            .and_then(OnceLock::get)
+            .copied()
+            .vortex_expect("valid interned id")
+    }
+}
+
+type Shard = CachePadded<RwLock<HashTable<(&'static str, NonZeroU32)>>>;
+
+struct StringInterner {
+    shards: [Shard; SHARDS],
+    next_id: CachePadded<AtomicU32>,
+    hasher: OnceLock<DefaultHashBuilder>,
+    strings: StringTable,
+}
+
+impl StringInterner {
+    const fn new() -> Self {
+        Self {
+            shards: [const { CachePadded(RwLock::new(HashTable::new())) }; SHARDS],
+            next_id: CachePadded(AtomicU32::new(0)),
+            hasher: OnceLock::new(),
+            strings: StringTable::new(),
+        }
+    }
+
+    fn alloc_id(&self) -> (u32, NonZeroU32) {
+        let mut cur = self.next_id.0.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = cur
+                .checked_add(1)
+                .and_then(NonZeroU32::new)
+                .vortex_expect("interner capacity exceeded");
+            match self.next_id.0.compare_exchange_weak(
+                cur,
+                next.get(),
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return (cur, next),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn intern(&self, s: &str, to_static: impl FnOnce() -> &'static str) -> NonZeroU32 {
+        let hasher = self.hasher.get_or_init(DefaultHashBuilder::default);
+        let hash = hasher.hash_one(s);
+        // Use middle hash bits so hashbrown keeps independent low bits (bucket index) and
+        // top 7 bits (h2 control tag).
+        let shard_idx = ((hash >> 32) & (SHARDS as u64 - 1)) as usize;
+        let shard = &self.shards[shard_idx].0;
+
+        if let Some(&(_, id)) = shard.read().find(hash, |&(existing, _)| existing == s) {
+            return id;
+        }
+
+        let mut map = shard.write();
+        if let Some(&(_, id)) = map.find(hash, |&(existing, _)| existing == s) {
+            return id;
+        }
+
+        let value = to_static();
+        let (index, id) = self.alloc_id();
+        // Publish the string before inserting into the map so any reader observing `id`
+        // sees the populated slot in `as_str`.
+        self.strings.set(index, value);
+        map.insert_unique(hash, (value, id), |&(existing, _)| {
+            hasher.hash_one(existing)
+        });
+        id
+    }
+}
+
 /// Global string interner for [`Id`] values.
-static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
-    LazyLock::new(|| ThreadedRodeo::with_hasher(DefaultHashBuilder::default()));
+static INTERNER: StringInterner = StringInterner::new();
 
 /// A lightweight, copyable identifier backed by a global string interner.
 ///
@@ -30,17 +154,17 @@ static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
 /// globally-unique string identifiers throughout Vortex. Equality and hashing
 /// are O(1) symbol comparisons.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Id(Spur);
+pub struct Id(NonZeroU32);
 
 impl Id {
     /// Intern a string and return its `Id`.
     pub fn new(s: &str) -> Self {
-        Self(INTERNER.get_or_intern(s))
+        Self(INTERNER.intern(s, || Box::leak(Box::from(s))))
     }
 
     /// Intern a string and return its `Id`.
     pub fn new_static(s: &'static str) -> Self {
-        Self(INTERNER.get_or_intern_static(s))
+        Self(INTERNER.intern(s, || s))
     }
 
     /// Returns the id's index in the global interner.
@@ -50,15 +174,13 @@ impl Id {
     #[doc(hidden)]
     #[inline]
     pub fn index(&self) -> usize {
-        self.0.into_usize()
+        (self.0.get() - 1) as usize
     }
 
     /// Returns the interned string.
+    #[inline]
     pub fn as_str(&self) -> &str {
-        let s = INTERNER.resolve(&self.0);
-        // SAFETY: INTERNER is 'static and its arena is append-only, so resolved string
-        // pointers are stable for the lifetime of the program.
-        unsafe { &*(s as *const str) }
+        INTERNER.strings.get(self.0.get() - 1)
     }
 }
 
@@ -256,13 +378,91 @@ impl Interner {
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of;
+    use std::thread;
+
     use vortex_utils::aliases::hash_set::HashSet;
 
+    use super::BUCKETS;
     use super::CachedId;
+    use super::Id;
     use super::Interner;
+    use super::StringTable;
 
     static VALID: CachedId = CachedId::new("vortex.test.valid");
     static INVALID: CachedId = CachedId::new("vortex.test.invalid");
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_interns_and_deduplicates_static_and_dynamic() {
+        assert_eq!(size_of::<Id>(), 4);
+        assert_eq!(size_of::<Option<Id>>(), 4);
+
+        let static_id = Id::new_static("vortex.test.intern.shared");
+        let dynamic_id = Id::new(&String::from("vortex.test.intern.shared"));
+        assert_eq!(static_id, dynamic_id);
+        assert_eq!(static_id.index(), dynamic_id.index());
+        assert_eq!(static_id.as_str(), "vortex.test.intern.shared");
+
+        let other = Id::new("vortex.test.intern.other");
+        assert_ne!(static_id, other);
+        assert_eq!(other.as_str(), "vortex.test.intern.other");
+        assert!(other < static_id);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_concurrent_interning_returns_same_id() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| thread::spawn(|| Id::new("vortex.test.intern.concurrent")))
+            .collect();
+        let ids: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| unreachable!()))
+            .collect();
+        for id in &ids[1..] {
+            assert_eq!(*id, ids[0]);
+        }
+        assert_eq!(ids[0].as_str(), "vortex.test.intern.concurrent");
+    }
+
+    #[test]
+    fn string_table_locate_boundaries() {
+        assert_eq!(StringTable::locate(0), (0, 0));
+        assert_eq!(StringTable::locate(31), (0, 31));
+        assert_eq!(StringTable::locate(32), (1, 0));
+        assert_eq!(StringTable::locate(95), (1, 63));
+        assert_eq!(StringTable::locate(96), (2, 0));
+        let (last_bucket, last_offset) = StringTable::locate(u32::MAX - 1);
+        assert_eq!(last_bucket, BUCKETS - 1);
+        assert_eq!(last_offset, 30);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "testing interner directly")]
+    fn id_interns_across_multiple_buckets_concurrently() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                thread::spawn(|| {
+                    (0..256)
+                        .map(|i| {
+                            let s = format!("vortex.test.bucket.{i}");
+                            let id = Id::new(&s);
+                            assert_eq!(id.as_str(), s);
+                            id
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let all: Vec<Vec<Id>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| unreachable!()))
+            .collect();
+        for ids in &all[1..] {
+            assert_eq!(ids, &all[0]);
+        }
+    }
 
     #[test]
     fn context_filters_interned_ids() {
