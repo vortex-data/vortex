@@ -26,7 +26,6 @@ use vortex_array::block::BlockOp;
 use vortex_array::block::Written;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::match_each_signed_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
@@ -43,8 +42,8 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
-use zigzag::ZigZag as ExternalZigZag;
 
+use crate::codec::ZigZagInt;
 use crate::compute::ZigZagEncoded;
 use crate::zigzag_decode;
 
@@ -130,10 +129,7 @@ impl VTable for ZigZag {
 
 struct Decode<T>(PhantomData<T>);
 
-impl<T: ExternalZigZag + NativePType> BlockOp for Decode<T>
-where
-    T::UInt: NativePType,
-{
+impl<T: ZigZagInt> BlockOp for Decode<T> {
     fn process<'a>(&mut self, block: Block<'a>) -> VortexResult<Written<'a>> {
         Ok(block.map(T::decode))
     }
