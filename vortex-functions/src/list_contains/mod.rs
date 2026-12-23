@@ -9,6 +9,7 @@
 
 mod chunked;
 mod dict;
+mod fold;
 mod haystack;
 mod normalize;
 mod runend;
@@ -30,6 +31,7 @@ pub use prepared::PreparedSet;
 pub use prepared::PreparedSetData;
 use prost::Message;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::Columnar;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -38,11 +40,15 @@ use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::List;
+use vortex_array::arrays::ListView;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::list::ListArrayExt;
+use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
@@ -53,6 +59,8 @@ use vortex_array::dtype::Nullability;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::matcher::Matcher;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::scalar::Scalar;
@@ -74,6 +82,7 @@ use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -671,9 +680,129 @@ fn constant_list_node<T: ReduceNode>(node: &T) -> Option<&Scalar> {
         .map(|set| set.list())
 }
 
+static SEQUENCE_ID: CachedId = CachedId::new("vortex.sequence");
+
+/// Matches an `Array<List>` or `Array<ListView>`.
+struct ListOrListView;
+
+impl Matcher for ListOrListView {
+    type Match<'a> = ();
+
+    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
+        (array.as_opt::<List>().is_some() || array.as_opt::<ListView>().is_some()).then_some(())
+    }
+}
+
+/// Resolved offset representation for a [`vortex_array::arrays::ListArray`], avoiding
+/// decompression when offsets have constant stride (such as `vortex.sequence` or constant).
+enum ListOffsets {
+    ConstantStride { base: usize, stride: usize },
+    Primitive(PrimitiveArray),
+}
+
+impl ListOffsets {
+    fn try_from_list(
+        list_array: ArrayView<'_, List>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
+        let offsets = list_array.offsets().optimize_ctx(ctx)?;
+
+        if let Some(constant) = offsets.as_constant() {
+            let base = constant
+                .as_primitive()
+                .as_::<usize>()
+                .ok_or_else(|| vortex_err!("offset value does not fit in usize"))?;
+            return Ok(Self::ConstantStride { base, stride: 0 });
+        }
+
+        if offsets.encoding_id() == *SEQUENCE_ID && offsets.len() >= 2 {
+            let base = offsets
+                .execute_scalar(0, ctx)?
+                .as_primitive()
+                .as_::<usize>()
+                .ok_or_else(|| vortex_err!("offset value does not fit in usize"))?;
+            let second = offsets
+                .execute_scalar(1, ctx)?
+                .as_primitive()
+                .as_::<usize>()
+                .ok_or_else(|| vortex_err!("offset value does not fit in usize"))?;
+            let stride = second.checked_sub(base).ok_or_else(|| {
+                vortex_err!("ListArray offsets must be monotonically non-decreasing")
+            })?;
+            return Ok(Self::ConstantStride { base, stride });
+        }
+
+        let primitive = offsets.execute::<PrimitiveArray>(ctx)?;
+        let unsigned = primitive.reinterpret_cast(primitive.ptype().to_unsigned());
+        Ok(Self::Primitive(unsigned))
+    }
+
+    fn span(&self, list_len: usize) -> VortexResult<(usize, usize)> {
+        match self {
+            Self::ConstantStride { base, stride } => {
+                let end = list_len
+                    .checked_mul(*stride)
+                    .and_then(|span| base.checked_add(span))
+                    .ok_or_else(|| vortex_err!("ListArray offset span overflows usize"))?;
+                Ok((*base, end))
+            }
+            Self::Primitive(offsets) => {
+                Ok(match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
+                    primitive_offset_endpoints(offsets.as_slice::<O>(), list_len)
+                }))
+            }
+        }
+    }
+
+    fn fold(
+        &self,
+        matches: &BitBuffer,
+        first_offset: usize,
+        list_len: usize,
+        ctx: &ExecutionCtx,
+    ) -> BitBuffer {
+        let allocator = ctx.allocator().clone();
+        match self {
+            Self::ConstantStride { stride, .. } => {
+                fold::fold_constant_stride(matches, list_len, *stride, allocator)
+            }
+            Self::Primitive(offsets) => {
+                let bits = matches.as_view();
+                match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
+                    fold::fold_primitive_offsets(
+                        bits,
+                        offsets.as_slice::<O>(),
+                        first_offset,
+                        list_len,
+                        allocator,
+                    )
+                })
+            }
+        }
+    }
+}
+
+fn primitive_offset_endpoints<O: IntegerPType>(offsets: &[O], list_len: usize) -> (usize, usize) {
+    (offsets[0].as_(), offsets[list_len].as_())
+}
+
+fn non_empty_from_offsets<O: IntegerPType>(
+    offsets: &[O],
+    list_len: usize,
+    allocator: BufferAllocatorRef,
+) -> BitBuffer {
+    BitBuffer::collect_bool_in(list_len, |idx| offsets[idx] != offsets[idx + 1], allocator)
+}
+
+fn empty_from_offsets<O: IntegerPType>(
+    offsets: &[O],
+    list_len: usize,
+    allocator: BufferAllocatorRef,
+) -> BitBuffer {
+    BitBuffer::collect_bool_in(list_len, |idx| offsets[idx] == offsets[idx + 1], allocator)
+}
+
 /// Returns a [`BoolArray`] where each bit represents if a list contains the scalar.
-///
-/// This is the canonical implementation, over an executed [`ListViewArray`].
 fn list_contains_scalar(
     array: &ArrayRef,
     value: &Scalar,
@@ -687,16 +816,116 @@ fn list_contains_scalar(
         return Ok(ConstantArray::new(contains.execute_scalar(0, ctx)?, array.len()).into_array());
     }
 
-    let list_array = array.clone().execute::<ListViewArray>(ctx)?;
+    let any_list = array.clone().execute_until::<ListOrListView>(ctx)?;
+    if let Some(list_array) = any_list.as_opt::<List>() {
+        return list_contains_scalar_list(list_array, value, nullability, options, ctx);
+    }
+
+    let list_array = any_list.execute::<ListViewArray>(ctx)?;
+    list_contains_scalar_listview(&list_array, value, nullability, options, ctx)
+}
+
+fn list_contains_scalar_list(
+    list_array: ArrayView<'_, List>,
+    value: &Scalar,
+    nullability: Nullability,
+    options: &MembershipOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let len = list_array.len();
+    if len == 0 {
+        return Ok(BoolArray::new(BitBuffer::empty(), nullability.into()).into_array());
+    }
+
+    let list_validity = list_array.list_validity();
+    let offsets = ListOffsets::try_from_list(list_array, ctx)?;
 
     if value.is_null() {
-        return null_needle_in_lists(&list_array, nullability, ctx);
+        return null_needle_in_list_offsets(&offsets, len, list_validity, nullability, ctx);
+    }
+
+    let (first_offset, last_offset) = offsets.span(len)?;
+    if first_offset == last_offset {
+        return list_const_or_null(false, len, list_validity, nullability, ctx);
+    }
+
+    let elems = list_array.elements();
+    let active_elems = if first_offset == 0 && last_offset == elems.len() {
+        elems.clone()
+    } else {
+        elems.slice(first_offset..last_offset)?
+    };
+
+    let rhs = ConstantArray::new(value.clone(), active_elems.len());
+    let matching_elements = Compare::try_new(
+        active_elems,
+        rhs.into_array(),
+        CompareOperator::Eq,
+        options.compare_mode,
+    )?
+    .into_array();
+
+    let matches = match matching_elements.execute::<Columnar>(ctx)? {
+        Columnar::Constant(constant) => {
+            return match constant.scalar().as_bool().value() {
+                None if options.sql_null_semantics => {
+                    null_needle_in_list_offsets(&offsets, len, list_validity, nullability, ctx)
+                }
+                None | Some(false) => {
+                    list_const_or_null(false, len, list_validity, nullability, ctx)
+                }
+                Some(true) => {
+                    list_is_not_empty_offsets(&offsets, len, list_validity, nullability, ctx)
+                }
+            };
+        }
+        Columnar::Canonical(canonical) => canonical.into_bool(),
+    };
+    let valid = matches.validity()?.execute_mask(matches.len(), ctx)?;
+
+    if options.sql_null_semantics && !valid.all_true() {
+        let valid = valid.to_bit_buffer();
+        let matched = &matches.to_bit_buffer() & &valid;
+        let any_true = offsets.fold(&matched, first_offset, len, ctx);
+        let any_null = offsets.fold(&!valid, first_offset, len, ctx);
+        let decided = &any_true | &!any_null;
+        let validity = list_validity
+            .and(Validity::from(decided))?
+            .union_nullability(nullability);
+        return Ok(BoolArray::new(any_true, validity).into_array());
+    }
+
+    let match_bits = if valid.all_true() {
+        matches.to_bit_buffer()
+    } else {
+        &matches.to_bit_buffer() & &valid.to_bit_buffer()
+    };
+
+    let list_matches = offsets.fold(&match_bits, first_offset, len, ctx);
+    Ok(BoolArray::new(list_matches, list_validity.union_nullability(nullability)).into_array())
+}
+
+fn list_contains_scalar_listview(
+    list_array: &ListViewArray,
+    value: &Scalar,
+    nullability: Nullability,
+    options: &MembershipOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if value.is_null() {
+        return null_needle_in_lists(list_array, nullability, ctx);
     }
 
     let elems = list_array.elements();
     if elems.is_empty() {
         // Must return false when a list is empty (but valid), or null when the list itself is null.
-        return list_false_or_null(&list_array, nullability, ctx);
+        return list_const_or_null(
+            false,
+            list_array.len(),
+            list_array.validity()?,
+            nullability,
+            ctx,
+        );
     }
 
     let rhs = ConstantArray::new(value.clone(), elems.len());
@@ -713,12 +942,18 @@ fn list_contains_scalar(
             return match constant.scalar().as_bool().value() {
                 // The needle is not null, so every comparison is null only if every element is.
                 None if options.sql_null_semantics => {
-                    null_needle_in_lists(&list_array, nullability, ctx)
+                    null_needle_in_lists(list_array, nullability, ctx)
                 }
                 // No element matches: false, unless the list itself is null.
-                None | Some(false) => list_false_or_null(&list_array, nullability, ctx),
+                None | Some(false) => list_const_or_null(
+                    false,
+                    list_array.len(),
+                    list_array.validity()?,
+                    nullability,
+                    ctx,
+                ),
                 // Every element matches: true, unless the list itself is empty or null.
-                Some(true) => list_is_not_empty(&list_array, nullability, ctx),
+                Some(true) => list_is_not_empty(list_array, nullability, ctx),
             };
         }
         Columnar::Canonical(canonical) => canonical.into_bool(),
@@ -732,12 +967,12 @@ fn list_contains_scalar(
         let valid = valid.to_bit_buffer();
         let any_true = fold_lists(
             BoolArray::new(&matches.to_bit_buffer() & &valid, Validity::NonNullable),
-            &list_array,
+            list_array,
             ctx,
         )?;
         let any_null = fold_lists(
             BoolArray::new(!valid, Validity::NonNullable),
-            &list_array,
+            list_array,
             ctx,
         )?;
         let decided = &any_true | &!any_null;
@@ -756,7 +991,7 @@ fn list_contains_scalar(
         );
     }
 
-    let list_matches = fold_lists(matches, &list_array, ctx)?;
+    let list_matches = fold_lists(matches, list_array, ctx)?;
 
     Ok(BoolArray::new(
         list_matches,
@@ -962,54 +1197,107 @@ where
     let offsets_slice = offsets.as_slice::<O>();
     let sizes_slice = sizes.as_slice::<S>();
     let bits = matches.bit_buffer_view();
+    let bytes = bits.inner();
+    let bit_offset = bits.offset();
 
     BitBuffer::collect_bool_in(
         list_array_len,
-        |i| {
-            let offset = offsets_slice[i].as_();
-            let size = sizes_slice[i].as_();
-
-            // A set bit means at least one element in this list's range matches.
-            bits.slice(offset..offset + size)
-                .set_indices()
-                .next()
-                .is_some()
+        |idx| {
+            let offset = offsets_slice[idx].as_();
+            let size = sizes_slice[idx].as_();
+            fold::any_bit_set(bytes, bit_offset, offset, offset + size)
         },
         ctx.allocator().clone(),
     )
 }
 
-/// Returns a `Bool` array with `false` for lists that are valid,
-/// or `NULL` if the list itself is null.
-fn list_false_or_null(
-    list_array: &ListViewArray,
+/// Returns a `Bool` array with `value` for lists that are valid, or `NULL` if the list is null.
+fn list_const_or_null(
+    value: bool,
+    len: usize,
+    validity: Validity,
     nullability: Nullability,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    match list_array.validity()? {
+    match validity.union_nullability(nullability) {
         Validity::NonNullable => {
-            // All false.
-            Ok(ConstantArray::new(Scalar::bool(false, nullability), list_array.len()).into_array())
+            Ok(ConstantArray::new(Scalar::bool(value, Nullability::NonNullable), len).into_array())
         }
         Validity::AllValid => {
-            // All false, but nullable.
-            Ok(
-                ConstantArray::new(Scalar::bool(false, Nullability::Nullable), list_array.len())
-                    .into_array(),
-            )
+            Ok(ConstantArray::new(Scalar::bool(value, Nullability::Nullable), len).into_array())
         }
-        Validity::AllInvalid => {
-            // All nulls, must be nullable result.
-            Ok(ConstantArray::new(
-                Scalar::null(DType::Bool(Nullability::Nullable)),
-                list_array.len(),
+        Validity::AllInvalid => Ok(ConstantArray::new(
+            Scalar::null(DType::Bool(Nullability::Nullable)),
+            len,
+        )
+        .into_array()),
+        Validity::Array(validity_array) => {
+            let buffer = BitBuffer::full_in(value, len, ctx.allocator().clone());
+            Ok(BoolArray::new(buffer, Validity::Array(validity_array)).into_array())
+        }
+    }
+}
+
+fn null_needle_in_list_offsets(
+    offsets: &ListOffsets,
+    len: usize,
+    list_validity: Validity,
+    nullability: Nullability,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    match offsets {
+        ListOffsets::ConstantStride { stride: 0, .. } => {
+            list_const_or_null(false, len, list_validity, nullability, ctx)
+        }
+        ListOffsets::ConstantStride { .. } => Ok(ConstantArray::new(
+            Scalar::null(DType::Bool(Nullability::Nullable)),
+            len,
+        )
+        .into_array()),
+        ListOffsets::Primitive(prim) => {
+            let empty = match_each_unsigned_integer_ptype!(prim.ptype(), |O| {
+                empty_from_offsets(prim.as_slice::<O>(), len, ctx.allocator().clone())
+            });
+            let validity = list_validity
+                .and(Validity::from(empty))?
+                .union_nullability(nullability);
+            Ok(BoolArray::new(
+                BitBuffer::new_unset_in(len, ctx.allocator().clone()),
+                validity,
             )
             .into_array())
         }
-        Validity::Array(validity_array) => {
-            // Create a new bool array with false, and the provided nulls
-            let buffer = BitBuffer::new_unset_in(list_array.len(), ctx.allocator().clone());
-            Ok(BoolArray::new(buffer, Validity::Array(validity_array)).into_array())
+    }
+}
+
+fn list_is_not_empty_offsets(
+    offsets: &ListOffsets,
+    len: usize,
+    list_validity: Validity,
+    nullability: Nullability,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if list_validity.definitely_all_null() {
+        return Ok(
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), len).into_array(),
+        );
+    }
+
+    match offsets {
+        ListOffsets::ConstantStride { stride: 0, .. } => {
+            list_const_or_null(false, len, list_validity, nullability, ctx)
+        }
+        ListOffsets::ConstantStride { .. } => {
+            list_const_or_null(true, len, list_validity, nullability, ctx)
+        }
+        ListOffsets::Primitive(prim) => {
+            let non_empty = match_each_unsigned_integer_ptype!(prim.ptype(), |O| {
+                non_empty_from_offsets(prim.as_slice::<O>(), len, ctx.allocator().clone())
+            });
+            Ok(
+                BoolArray::new(non_empty, list_validity.union_nullability(nullability))
+                    .into_array(),
+            )
         }
     }
 }

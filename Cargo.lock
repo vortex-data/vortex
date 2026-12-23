@@ -11868,6 +11868,7 @@ dependencies = [
  "vortex-hegel",
  "vortex-json",
  "vortex-mask",
+ "vortex-sequence",
  "vortex-session",
  "vortex-temporal",
  "vortex-tensor",
