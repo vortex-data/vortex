@@ -5540,15 +5540,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
-name = "inventory"
-version = "0.3.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "io-uring"
 version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11128,7 +11119,6 @@ dependencies = [
  "hegeltest",
  "humansize",
  "insta",
- "inventory",
  "itertools 0.14.0",
  "mimalloc",
  "num-traits",
