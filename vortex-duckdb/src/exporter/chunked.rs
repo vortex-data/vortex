@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex::array::ArrayRef;
+use std::cell::OnceCell;
+
 use vortex::array::ExecutionCtx;
 use vortex::array::IntoArray;
 use vortex::array::arrays::ChunkedArray;
+use vortex::array::arrays::Dict;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
+use vortex::encodings::runend::RunEnd;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 
 use crate::duckdb::SelectionVector;
@@ -16,10 +20,14 @@ use crate::exporter::DictionaryParts;
 use crate::exporter::canonical;
 use crate::exporter::new_array_exporter_with_flatten;
 
-/// Exports a chunked array with one exporter per chunk.
+/// Exports a chunked array with an exporter for each chunk that a range falls inside.
 ///
-/// A range inside one chunk goes to that chunk's exporter and keeps its encoding. A range that
-/// crosses chunk boundaries is exported as follows:
+/// A range inside one chunk goes to that chunk's exporter and keeps its encoding. The exporter
+/// is built when the first such range arrives: building one can decode the chunk, and a chunk
+/// that is only ever part of a range across chunks, as every chunk of a list's elements is, is
+/// decoded for that range.
+///
+/// A range that crosses chunk boundaries is exported as follows:
 ///
 /// - If every chunk in the range is a dictionary over the same values, the range becomes one
 ///   dictionary vector over those values, with no copy. DuckDB sees the same dictionary as for
@@ -27,9 +35,12 @@ use crate::exporter::new_array_exporter_with_flatten;
 /// - Otherwise, the range is sliced and canonicalized, and exported as a flat vector. Joining
 ///   different dictionaries would give each range a new dictionary, which DuckDB cannot cache.
 struct ChunkedExporter {
-    array: ArrayRef,
+    array: ChunkedArray,
     chunk_offsets: Vec<usize>,
-    chunks: Vec<Box<dyn ColumnExporter>>,
+    /// The exporter of each chunk, once a range has fallen inside it.
+    chunks: Vec<OnceCell<Box<dyn ColumnExporter>>>,
+    cache: ConversionCache,
+    flatten: bool,
 }
 
 /// The part of an export range that one chunk holds.
@@ -45,24 +56,42 @@ struct Piece {
 pub(crate) fn new_exporter_with_flatten(
     array: ChunkedArray,
     cache: &ConversionCache,
-    ctx: &mut ExecutionCtx,
+    _ctx: &mut ExecutionCtx,
     flatten: bool,
 ) -> VortexResult<Box<dyn ColumnExporter>> {
     let chunk_offsets = array.chunk_offset_values().to_vec();
-    let chunks = array
-        .chunks()
-        .iter()
-        .map(|chunk| new_array_exporter_with_flatten(chunk.clone(), cache, ctx, flatten))
-        .collect::<VortexResult<Vec<_>>>()?;
+    let chunks = (0..array.nchunks()).map(|_| OnceCell::new()).collect();
 
     Ok(Box::new(ChunkedExporter {
-        array: array.into_array(),
+        array,
         chunk_offsets,
         chunks,
+        cache: cache.clone(),
+        flatten,
     }))
 }
 
 impl ChunkedExporter {
+    /// The exporter of a chunk, built on its first use.
+    fn chunk(&self, idx: usize, ctx: &mut ExecutionCtx) -> VortexResult<&dyn ColumnExporter> {
+        let cell = &self.chunks[idx];
+        if cell.get().is_none() {
+            let exporter = new_array_exporter_with_flatten(
+                self.array.chunk(idx).clone(),
+                &self.cache,
+                ctx,
+                self.flatten,
+            )?;
+            // Nothing else fills the cell between the check and here: the exporter is not
+            // shared between threads.
+            cell.get_or_init(|| exporter);
+        }
+        Ok(cell
+            .get()
+            .vortex_expect("the cell was just filled")
+            .as_ref())
+    }
+
     fn chunk_index(&self, offset: usize) -> usize {
         self.chunk_offsets
             .partition_point(|&chunk_offset| chunk_offset <= offset)
@@ -103,10 +132,26 @@ impl ChunkedExporter {
         pieces: &[Piece],
         len: usize,
         vector: &mut VectorRef,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        let Some(dicts) = pieces
+        // Only the exporter of a dictionary or run-end chunk that is not flattened exports
+        // dictionary vectors. The exporters of other chunks decode them, so they are not built
+        // to find out that they do not.
+        let may_be_dictionary = |piece: &Piece| {
+            let chunk = self.array.chunk(piece.chunk_idx);
+            chunk.is::<Dict>() || chunk.is::<RunEnd>()
+        };
+        if self.flatten || !pieces.iter().all(may_be_dictionary) {
+            return Ok(false);
+        }
+
+        let exporters = pieces
             .iter()
-            .map(|piece| self.chunks[piece.chunk_idx].as_dictionary())
+            .map(|piece| self.chunk(piece.chunk_idx, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        let Some(dicts) = exporters
+            .iter()
+            .map(|exporter| exporter.as_dictionary())
             .collect::<Option<Vec<&dyn DictionaryParts>>>()
         else {
             return Ok(false);
@@ -145,17 +190,23 @@ impl ColumnExporter for ChunkedExporter {
 
         let pieces = self.pieces(offset, len);
         if let [piece] = pieces.as_slice() {
-            return self.chunks[piece.chunk_idx].export(piece.chunk_offset, len, vector, ctx);
+            return self
+                .chunk(piece.chunk_idx, ctx)?
+                .export(piece.chunk_offset, len, vector, ctx);
         }
 
-        if self.export_dictionary(&pieces, len, vector)? {
+        if self.export_dictionary(&pieces, len, vector, ctx)? {
             return Ok(());
         }
 
         // Vortex joins canonical chunks without copying string data, so canonicalizing the range
         // costs less than exporting each chunk and copying it into the target. The sliced range
         // is a new array that the scan's cache cannot hold, so it gets its own cache.
-        let range = self.array.slice(offset..offset + len)?;
+        let range = self
+            .array
+            .clone()
+            .into_array()
+            .slice(offset..offset + len)?;
         canonical::new_exporter(range, &ConversionCache::default(), ctx)?
             .export(0, len, vector, ctx)
     }
@@ -234,6 +285,29 @@ mod tests {
 - DICTIONARY VARCHAR: 3 = [ c, d, e]
 "#
         );
+        Ok(())
+    }
+
+    /// A chunk's exporter is built when a range first falls inside the chunk, so a chunk that
+    /// no range falls inside is not decoded for an exporter of its own.
+    #[test]
+    fn chunked_exporter_builds_a_chunk_exporter_on_first_use() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let cache = ConversionCache::default();
+        let exporter = new_array_exporter(dict_chunks()?.into_array(), &cache, &mut ctx)?;
+        // The exporter of a dictionary chunk exports the chunk's values into the cache.
+        assert_eq!(cache.dict_cache.len(), 0);
+
+        let mut chunk = DataChunk::new([LogicalType::varchar()]);
+        exporter.export(2, 3, chunk.get_vector_mut(0), &mut ctx)?;
+        chunk.set_len(3);
+        assert_eq!(cache.dict_cache.len(), 1);
+
+        // A range that reaches the other chunk builds that chunk's exporter too.
+        let mut chunk = DataChunk::new([LogicalType::varchar()]);
+        exporter.export(1, 3, chunk.get_vector_mut(0), &mut ctx)?;
+        chunk.set_len(3);
+        assert_eq!(cache.dict_cache.len(), 2);
         Ok(())
     }
 
