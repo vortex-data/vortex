@@ -21,7 +21,6 @@ vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
-vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
@@ -34,6 +33,7 @@ rstest = { workspace = true }
 vortex-array = { path = "../../vortex-array", features = [
     "_test-harness-hegel",
 ] }
+vortex-expr = { path = "../../vortex-expr", default-features = false }
 vortex-hegel = { path = "../../vortex-hegel" }
 
 [[bench]]

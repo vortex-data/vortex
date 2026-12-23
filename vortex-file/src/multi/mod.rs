@@ -4,6 +4,7 @@
 //! Builder for constructing a [`MultiLayoutDataSource`] from multiple Vortex files.
 
 mod session;
+#[cfg(feature = "object_store")]
 mod uri;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use session::CachedFile;
 pub use session::MultiFileSession;
 use session::MultiFileSessionExt;
 use tracing::debug;
+#[cfg(feature = "object_store")]
 pub use uri::parse_uri_or_path;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;

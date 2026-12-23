@@ -15,8 +15,6 @@ version = { workspace = true }
 all-features = true
 
 [dependencies]
-arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
 async-channel = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -26,7 +24,6 @@ itertools = { workspace = true }
 moka = { workspace = true, features = ["sync"], optional = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
-pin-project-lite = { workspace = true }
 prost = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true }
@@ -34,7 +31,6 @@ url = { workspace = true, optional = true }
 vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
-vortex-arrow = { workspace = true }
 vortex-binned = { workspace = true }
 vortex-btrblocks = { workspace = true }
 vortex-buffer = { workspace = true }
@@ -66,6 +62,8 @@ vortex-zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 allocator-api2 = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 divan = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
@@ -75,6 +73,7 @@ tokio = { workspace = true, features = ["full"] }
 vortex-array = { path = "../vortex-array", default-features = false, features = [
     "_test-harness",
 ] }
+vortex-arrow = { path = "../vortex-arrow", default-features = false }
 vortex-io = { path = "../vortex-io", default-features = false, features = [
     "tokio",
 ] }
@@ -98,8 +97,15 @@ harness = false
 
 [features]
 default = ["multi", "wasm-bindgen"]
-multi = ["dep:moka", "dep:url"]
-object_store = ["dep:object_store", "vortex-io/object_store", "tokio"]
+multi = ["dep:moka"]
+# Also enables `multi::parse_uri_or_path`, which returns a `url::Url`. `object_store` depends on
+# `url` already, so builds without it avoid the IDNA and ICU crates that `url` pulls in.
+object_store = [
+    "dep:object_store",
+    "dep:url",
+    "vortex-io/object_store",
+    "tokio",
+]
 tokio = [
     "dep:tokio",
     "vortex-error/tokio",
