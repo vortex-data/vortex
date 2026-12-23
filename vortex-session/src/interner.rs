@@ -154,44 +154,27 @@ mod tests {
         }
     }
 
-    fn run_threads<T: Send>(threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-        let start = Barrier::new(threads);
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|thread| {
-                    let (start, f) = (&start, &f);
-                    scope.spawn(move || {
-                        start.wait();
-                        f(thread)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(|_| unreachable!()))
-                .collect()
-        })
-    }
-
     #[test]
     fn concurrent_insert() {
         static INTERNER: StringInterner = StringInterner::new();
         let strings: Vec<String> = (0..CAPACITY + 200)
             .map(|i| format!("vortex.test.concurrent.{i}"))
             .collect();
+        let threads = 8;
+        let start = Barrier::new(threads);
 
-        let results = run_threads(8, |_| {
-            strings
-                .iter()
-                .map(|s| intern(&INTERNER, s))
-                .collect::<Vec<_>>()
+        thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    start.wait();
+                    for s in &strings {
+                        assert_eq!(INTERNER.get(intern(&INTERNER, s)), s);
+                    }
+                });
+            }
         });
 
-        for ids in &results {
-            assert_eq!(ids, &results[0]);
-        }
-        for (s, id) in strings.iter().zip(&results[0]) {
-            assert_eq!(INTERNER.get(*id), s);
-        }
+        let distinct = intern(&INTERNER, "vortex.test.concurrent.last");
+        assert_eq!(distinct as usize, strings.len());
     }
 }

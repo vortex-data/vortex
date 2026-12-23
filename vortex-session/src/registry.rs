@@ -22,11 +22,7 @@ use crate::interner::StringInterner;
 /// Global string interner for [`Id`] values.
 static INTERNER: StringInterner = StringInterner::new();
 
-/// A lightweight, copyable identifier backed by a global string interner.
-///
-/// Used for array encoding IDs, scalar function IDs, layout IDs, and similar
-/// globally-unique string identifiers throughout Vortex. Equality and hashing
-/// are O(1) symbol comparisons.
+/// A lightweight, copyable identifier. Eq and Hash are O(1)
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Id(NonZeroU32);
 
