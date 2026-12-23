@@ -10,7 +10,10 @@ use rand::prelude::StdRng;
 use rstest::rstest;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use crate::AnyCanonical;
@@ -33,8 +36,8 @@ use crate::arrays::StructArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::chunked::ChunkedArrayExt;
 use crate::arrays::chunked::ChunkedData;
-use crate::arrays::chunked::ChunkedSlots;
 use crate::arrays::chunked::array::ChunkedArraySlotsExt;
+use crate::arrays::chunked::vtable::WIRE_CHUNK_OFFSETS_CHILD;
 use crate::arrays::listview::ListViewArraySlotsExt;
 use crate::arrays::struct_::StructArrayExt;
 use crate::assert_arrays_eq;
@@ -57,8 +60,7 @@ struct OffsetsOnly<'a> {
 impl ArrayChildren for OffsetsOnly<'_> {
     fn get(&self, index: usize, _dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
         assert_eq!(
-            index,
-            ChunkedSlots::CHUNK_OFFSETS,
+            index, WIRE_CHUNK_OFFSETS_CHILD,
             "attempted to decode data child {index} with length {len}"
         );
 
@@ -68,6 +70,26 @@ impl ArrayChildren for OffsetsOnly<'_> {
 
     fn len(&self) -> usize {
         self.nchunks + 1
+    }
+}
+
+struct VecChildren(Vec<ArrayRef>);
+
+impl ArrayChildren for VecChildren {
+    fn get(&self, index: usize, dtype: &DType, len: usize) -> VortexResult<ArrayRef> {
+        let child = self
+            .0
+            .as_slice()
+            .get(index)
+            .ok_or_else(|| vortex_err!("missing child {index}"))?
+            .clone();
+        assert_eq!(child.dtype(), dtype);
+        assert_eq!(child.len(), len);
+        Ok(child)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -94,14 +116,13 @@ fn rejects_invalid_chunk_offsets(
     let err = Chunked.deserialize(parts, &SESSION).unwrap_err();
     assert!(err.to_string().contains(expected_error), "{err}");
 
-    let mut slots = ArraySlots::with_capacity(nchunks + 1);
-    slots.push(Some(offset_array));
-    slots.resize(nchunks + 1, Some(buffer![0u64, 0].into_array()));
+    let mut slots = ArraySlots::with_capacity(nchunks);
+    slots.resize(nchunks, Some(buffer![0u64, 0].into_array()));
     let err = ChunkedArray::try_from_parts(ArrayParts::new(
         Chunked,
         dtype,
         len,
-        ChunkedData::new(offsets.to_vec()),
+        ChunkedData::with_offsets(Arc::from(offsets)),
         slots,
     ))
     .unwrap_err();
@@ -505,7 +526,7 @@ fn with_slot_rewrites_chunk_and_offsets() {
     let replacement = buffer![1u64, 2, 3].into_array();
     // SAFETY: the replacement chunk has the same logical values as the original chunk; only the
     // physical child handle changes.
-    let array = unsafe { array.with_slot(1, replacement.clone()) }.unwrap();
+    let array = unsafe { array.with_slot(0, replacement.clone()) }.unwrap();
     let array = array.as_::<Chunked>();
 
     assert!(ArrayRef::ptr_eq(array.chunk(0), &replacement));
@@ -530,7 +551,7 @@ fn with_slot_rejects_len_mismatch() {
     let err = unsafe {
         chunked_array()
             .into_array()
-            .with_slot(1, buffer![10u64, 11].into_array())
+            .with_slot(0, buffer![10u64, 11].into_array())
     }
     .unwrap_err();
 
@@ -601,15 +622,179 @@ pub fn pack_nested_lists() {
 /// local view.
 fn view_slots(array: &ArrayRef) -> (&ArrayRef, &ArrayRef) {
     let view = array.as_::<Chunked>();
-    let chunk = view.chunks().get(1).expect("second chunk");
-    (view.chunk_offsets(), chunk)
+    let first = view.chunks().get(0).vortex_expect("first chunk");
+    let second = view.chunks().get(1).vortex_expect("second chunk");
+    (first, second)
 }
 
 #[test]
 fn view_slot_accessors_outlive_local_view() {
     let mut ctx = SESSION.create_execution_ctx();
     let array = chunked_array().into_array();
-    let (chunk_offsets, chunk) = view_slots(&array);
-    assert_arrays_eq!(chunk_offsets, buffer![0u64, 3, 6, 9].into_array(), &mut ctx);
-    assert_arrays_eq!(chunk, buffer![4u64, 5, 6].into_array(), &mut ctx);
+    let (first, second) = view_slots(&array);
+    assert_arrays_eq!(first, buffer![1u64, 2, 3].into_array(), &mut ctx);
+    assert_arrays_eq!(second, buffer![4u64, 5, 6].into_array(), &mut ctx);
+}
+
+#[test]
+fn chunk_offsets_cache_is_lazy_and_shared_across_clones() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = ChunkedArray::try_new(
+        [buffer![1u64, 2].into_array(), buffer![3u64, 4].into_array()],
+        DType::from(PType::U64),
+    )?;
+    assert!(array.chunk_offsets.get().is_none());
+
+    // Iterating chunks and serializing should not force cache initialization.
+    assert_eq!(array.iter_chunks().count(), 2);
+    assert!(array.chunk_offsets.get().is_none());
+
+    let serialized = Chunked
+        .serialize(&array.clone().into_array(), &SESSION)?
+        .ok_or_else(|| vortex_err!("Chunked serialization returned None"))?;
+    assert_eq!(serialized.children.len(), 3);
+    assert_arrays_eq!(
+        serialized.children[WIRE_CHUNK_OFFSETS_CHILD].clone(),
+        buffer![0u64, 2, 4].into_array(),
+        &mut ctx
+    );
+    assert!(array.chunk_offsets.get().is_none());
+
+    // Structural validation via try_from_parts does not force cache initialization.
+    let parts = array
+        .try_into_parts()
+        .map_err(|_| vortex_err!("expected unique ChunkedArray"))?;
+    let array = ChunkedArray::try_from_parts(parts)?;
+    assert!(array.chunk_offsets.get().is_none());
+
+    // First lookup initializes the cache.
+    assert_eq!(array.chunk_offset_values(), [0, 2, 4]);
+    let cached = array
+        .chunk_offsets
+        .get()
+        .ok_or_else(|| vortex_err!("expected cached offsets after lookup"))?;
+
+    // Cloning ChunkedData (e.g. via with_slot) shares the cached offsets allocation.
+    let replacement = buffer![1u64, 2].into_array();
+    // SAFETY: replacement has identical logical values and length.
+    let rewritten = unsafe { array.clone().into_array().with_slot(0, replacement) }?;
+    let rewritten_view = rewritten.as_::<Chunked>();
+    let rewritten_cached = rewritten_view
+        .chunk_offsets
+        .get()
+        .ok_or_else(|| vortex_err!("expected cached offsets to be preserved on clone"))?;
+    assert!(Arc::ptr_eq(cached, rewritten_cached));
+    Ok(())
+}
+
+#[test]
+fn try_from_parts_rejects_stale_cached_offsets() -> VortexResult<()> {
+    let array = ChunkedArray::try_new(
+        [buffer![1u64, 2].into_array(), buffer![3u64, 4].into_array()],
+        DType::from(PType::U64),
+    )?;
+    assert_eq!(array.chunk_offset_values(), [0, 2, 4]);
+
+    let mut parts = array
+        .try_into_parts()
+        .map_err(|_| vortex_err!("expected unique ChunkedArray"))?;
+    parts.slots[0] = Some(buffer![1u64].into_array());
+    parts.slots[1] = Some(buffer![2u64, 3, 4].into_array());
+
+    let Err(err) = ChunkedArray::try_from_parts(parts) else {
+        vortex_bail!("expected validation error for stale cached offsets");
+    };
+    assert!(
+        err.to_string().contains("does not match cached offsets"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn try_from_parts_uninitialized_cloned_data_computes_independent_offsets() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DType::from(PType::U64);
+    let original = ChunkedArray::try_new(
+        [buffer![1u64, 2].into_array(), buffer![3u64, 4].into_array()],
+        dtype.clone(),
+    )?;
+    assert!(original.chunk_offsets.get().is_none());
+
+    // Replacing all chunks by a single chunk of the same length would leave
+    // the displayed count stale, even before offsets have been initialized.
+    let mut replacement = ArraySlots::with_capacity(1);
+    replacement.push(Some(buffer![1u64, 2, 3, 4].into_array()));
+    let err = ChunkedArray::try_from_parts(ArrayParts::new(
+        Chunked,
+        dtype.clone(),
+        4,
+        original.clone().into_data(),
+        replacement,
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("chunk count"), "{err}");
+
+    let mut slots = ArraySlots::with_capacity(2);
+    slots.push(Some(buffer![1u64].into_array()));
+    slots.push(Some(buffer![2u64, 3, 4].into_array()));
+    let modified = ChunkedArray::try_from_parts(ArrayParts::new(
+        Chunked,
+        dtype,
+        4,
+        original.clone().into_data(),
+        slots,
+    ))?;
+
+    assert_eq!(original.chunk_offset_values(), [0, 2, 4]);
+    assert_eq!(modified.chunk_offset_values(), [0, 1, 4]);
+
+    let serialized = Chunked
+        .serialize(&modified.into_array(), &SESSION)?
+        .ok_or_else(|| vortex_err!("Chunked serialization returned None"))?;
+    assert_arrays_eq!(
+        serialized.children[WIRE_CHUNK_OFFSETS_CHILD].clone(),
+        buffer![0u64, 1, 4].into_array(),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::empty(vec![], &[0usize])]
+#[case::mixed_empty_chunks(
+    vec![
+        Buffer::<u64>::empty().into_array(),
+        buffer![1u64, 2].into_array(),
+        Buffer::<u64>::empty().into_array(),
+        buffer![3u64, 4, 5].into_array(),
+    ],
+    &[0usize, 0, 2, 2, 5],
+)]
+fn serialize_deserialize_roundtrip(
+    #[case] chunks: Vec<ArrayRef>,
+    #[case] expected_offsets: &[usize],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DType::from(PType::U64);
+    let array = ChunkedArray::try_new(chunks, dtype.clone())?;
+    let serialized = Chunked
+        .serialize(&array.clone().into_array(), &SESSION)?
+        .ok_or_else(|| vortex_err!("Chunked serialization returned None"))?;
+    let children = VecChildren(serialized.children);
+    let parts = ArrayDeserialization::new(
+        serialized.serialized_id,
+        &dtype,
+        array.len(),
+        &serialized.metadata,
+        &[],
+        &children,
+    );
+    let roundtripped = Chunked.deserialize(parts, &SESSION)?;
+    let roundtripped_chunked = roundtripped.as_::<Chunked>();
+
+    assert_eq!(roundtripped_chunked.nchunks(), array.nchunks());
+    assert_eq!(roundtripped_chunked.chunk_offset_values(), expected_offsets);
+    assert_arrays_eq!(roundtripped, array, &mut ctx);
+    Ok(())
 }
