@@ -23,6 +23,7 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::validity::Validity;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::root;
@@ -213,9 +214,10 @@ impl ListReader {
 
     /// Bounded read for a sub-range or selective mask.
     ///
-    /// Crops leading and trailing unselected lists, reads their offsets, and translates the first
-    /// and last offset into the element-row range to fetch. Any holes in the selection are filtered
-    /// after reconstructing the list array.
+    /// Crops leading and trailing unselected lists and reads their offsets. In the same round it
+    /// reads the element rows the layout's element index gives for those lists, and cuts them
+    /// to the rows between the first and last offset once the offsets arrive. Any holes in the
+    /// selection are filtered after reconstructing the list array.
     fn project_all_bounded(
         &self,
         row_range: &Range<u64>,
@@ -235,19 +237,33 @@ impl ListReader {
         let nullability = self.layout.dtype().nullability();
         let expr = expr.clone();
         let reader = self.clone();
+        // The element index gives element rows that hold every selected list before their
+        // offsets are read, so those rows are read beside the offsets, not after them.
+        let indexed_rows = self
+            .layout
+            .element_index()
+            .element_range(selected_row_range.clone());
         let offsets_fut = self.fetch_raw_offsets(&selected_row_range)?;
+        let elements_fut = self.fetch_raw_elements(&indexed_rows)?;
+        let validity_fut = fetch_validity(
+            self.validity.as_ref(),
+            &selected_row_range,
+            MaskFuture::new_true(selected_mask.len()),
+        )?;
 
         Ok(async move {
-            let offsets = offsets_fut.await?;
-
+            let (offsets, elements, validity) =
+                try_join!(offsets_fut, elements_fut, validity_fut)?;
             let elements_range = elements_range_from_offsets(&offsets, &reader.session)?;
-            let elements_fut = reader.fetch_raw_elements(&elements_range)?;
-            let validity_fut = fetch_validity(
-                reader.validity.as_ref(),
-                &selected_row_range,
-                MaskFuture::new_true(selected_mask.len()),
+            vortex_ensure!(
+                indexed_rows.start <= elements_range.start
+                    && elements_range.end <= indexed_rows.end,
+                "List element index gives rows {indexed_rows:?} for lists that hold {elements_range:?}"
+            );
+            let elements = elements.slice(
+                usize::try_from(elements_range.start - indexed_rows.start)?
+                    ..usize::try_from(elements_range.end - indexed_rows.start)?,
             )?;
-            let (elements, validity) = try_join!(elements_fut, validity_fut)?;
 
             let offsets = rebase_offsets(offsets, elements_range.start)?;
             // SAFETY: the selected offsets remain monotonically increasing, rebasing them against
@@ -650,11 +666,16 @@ mod tests {
     use crate::LayoutStrategy;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::list::List;
+    use crate::layouts::list::ListElementIndex;
+    use crate::layouts::list::ListLayout;
     use crate::layouts::list::writer::ListLayoutStrategy;
     use crate::layouts::repartition::RepartitionStrategy;
     use crate::layouts::repartition::RepartitionWriterOptions;
     use crate::scan::split_by::SplitBy;
     use crate::segments::CountingSegmentSource;
+    use crate::segments::SegmentFuture;
+    use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
@@ -1116,9 +1137,10 @@ mod tests {
         )?
         .into_array();
 
-        let inner_strategy =
-            ListLayoutStrategy::default().with_elements(chunked_elements_strategy());
-        let strategy = ListLayoutStrategy::default().with_elements(Arc::new(inner_strategy));
+        let inner_strategy = chunked_elements_list_strategy();
+        let strategy = ListLayoutStrategy::default()
+            .with_elements(Arc::new(inner_strategy))
+            .with_element_index_spacing(CHUNK_BYTES);
         let (segments, layout, session) = write_layout(&strategy, outer).await?;
         let reader =
             layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
@@ -1128,10 +1150,16 @@ mod tests {
         Ok(())
     }
 
+    /// The bytes of a chunk of `i32` elements that [`chunked_elements_strategy`] writes.
+    const CHUNK_BYTES: u64 = 8;
+
     /// A list strategy whose `elements` child is repartitioned into two-element chunks, so the
-    /// reader takes the bounded (chunk-skipping) path for strict sub-ranges. Offsets stay flat.
+    /// reader takes the bounded (chunk-skipping) path for strict sub-ranges. Its element index
+    /// has an entry for every chunk. Offsets stay flat.
     fn chunked_elements_list_strategy() -> ListLayoutStrategy {
-        ListLayoutStrategy::default().with_elements(chunked_elements_strategy())
+        ListLayoutStrategy::default()
+            .with_elements(chunked_elements_strategy())
+            .with_element_index_spacing(CHUNK_BYTES)
     }
 
     fn chunked_elements_strategy() -> Arc<dyn LayoutStrategy> {
@@ -1183,6 +1211,170 @@ mod tests {
         let mut exec_ctx = session.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut exec_ctx);
         assert_eq!(source.requests(), 2);
+        Ok(())
+    }
+
+    /// A segment source whose reads never arrive.
+    struct NeverArrives;
+
+    impl SegmentSource for NeverArrives {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            futures::future::pending().boxed()
+        }
+    }
+
+    /// A read of some of the lists asks for the element rows the index gives for them in the
+    /// round it asks for their offsets: before any offset has arrived. List 1 holds element rows
+    /// `2..5`, which lie in two of the five element chunks.
+    #[tokio::test]
+    async fn bounded_read_requests_elements_beside_offsets() -> VortexResult<()> {
+        let list = create_wider_list_array(false);
+        let (_segments, layout, session) =
+            write_layout(&chunked_elements_list_strategy(), list).await?;
+        let source = Arc::new(CountingSegmentSource::new(Arc::new(NeverArrives)));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as _,
+            &session,
+            &LayoutReaderContext::new(),
+        )?;
+
+        let expr = root().bind(reader.dtype())?;
+        let read = reader.projection_evaluation(&(1..2), &expr, MaskFuture::new_true(1))?;
+        assert!(read.now_or_never().is_none());
+        assert_eq!(source.requests(), 3);
+        Ok(())
+    }
+
+    /// Lists lighter than the index spacing have an index of its first and last entry only, so
+    /// a read of any of them reads the offsets and all five element chunks at once.
+    #[tokio::test]
+    async fn lists_lighter_than_the_index_spacing_read_every_element() -> VortexResult<()> {
+        let list = create_wider_list_array(false);
+        let strategy = ListLayoutStrategy::default().with_elements(chunked_elements_strategy());
+        let (segments, layout, session) = write_layout(&strategy, list.clone()).await?;
+        let index = layout.as_::<List>().element_index().clone();
+        assert_eq!(index.list_rows(), &[0, 5]);
+        assert_eq!(index.element_rows(), &[0, 10]);
+
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as _,
+            &session,
+            &LayoutReaderContext::new(),
+        )?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&(1..2), &expr, MaskFuture::new_true(1))?
+            .await?;
+
+        let mut exec_ctx = session.create_execution_ctx();
+        assert_arrays_eq!(result, list.slice(1..2)?, &mut exec_ctx);
+        assert_eq!(source.requests(), 6);
+        Ok(())
+    }
+
+    /// A list column of no lists, and one whose lists hold no element, have an index and read
+    /// back as they were written.
+    #[rstest]
+    #[case::no_lists(vec![0], vec![0], vec![0])]
+    #[case::empty_lists(vec![0, 0, 0, 0], vec![0, 3], vec![0, 0])]
+    #[tokio::test]
+    async fn lists_of_no_elements_are_indexed(
+        #[case] offsets: Vec<u32>,
+        #[case] list_rows: Vec<u64>,
+        #[case] element_rows: Vec<u64>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let list_count = offsets.len() as u64 - 1;
+        let list = ListArray::try_new(
+            PrimitiveArray::from_iter(std::iter::empty::<i32>()).into_array(),
+            PrimitiveArray::from_iter(offsets).into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let (segments, layout, session) =
+            write_layout(&chunked_elements_list_strategy(), list.clone()).await?;
+        let index = layout.as_::<List>().element_index().clone();
+        assert_eq!(index.list_rows(), list_rows);
+        assert_eq!(index.element_rows(), element_rows);
+
+        let reader =
+            layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
+        let expr = root().bind(reader.dtype())?;
+        let mut exec_ctx = session.create_execution_ctx();
+        for rows in [0..list_count, 0..list_count.min(1)] {
+            let len = usize::try_from(rows.end - rows.start)?;
+            let result = reader
+                .projection_evaluation(&rows, &expr, MaskFuture::new_true(len))?
+                .await?;
+            assert_arrays_eq!(result, list.slice(0..len)?, &mut exec_ctx);
+        }
+        Ok(())
+    }
+
+    /// A layout whose elements hold rows no list owns, before the first list and after the last,
+    /// reads the same lists whether its index has an entry for every list or only its first
+    /// and last. The offsets are `[2, 5, 5, 9]` over twelve elements.
+    #[rstest]
+    #[case::every_list(vec![0, 1, 2, 3], vec![2, 5, 5, 9])]
+    #[case::first_and_last(vec![0, 3], vec![2, 9])]
+    #[tokio::test]
+    async fn elements_no_list_owns_are_not_read_as_lists(
+        #[case] list_rows: Vec<u64>,
+        #[case] element_rows: Vec<u64>,
+    ) -> VortexResult<()> {
+        let session = layout_test_session().with_tokio();
+        let segments = Arc::new(TestSegments::default());
+        let mut children = Vec::new();
+        for child in [
+            PrimitiveArray::from_iter(0..12_i32).into_array(),
+            buffer![2u64, 5, 5, 9].into_array(),
+        ] {
+            let (ptr, eof) = SequenceId::root().split();
+            let layout = FlatLayoutStrategy::default()
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    child.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            children.push(layout);
+        }
+        let offsets = children.remove(1);
+        let elements = children.remove(0);
+        let layout = ListLayout::try_new(
+            DType::List(Arc::new(elements.dtype().clone()), Nullability::NonNullable),
+            elements,
+            offsets,
+            None,
+            ListElementIndex::try_new(list_rows, element_rows)?,
+        )?
+        .into_layout();
+
+        let mut ctx = session.create_execution_ctx();
+        let expected = ListArray::try_new(
+            buffer![2i32, 3, 4, 5, 6, 7, 8].into_array(),
+            buffer![0u32, 3, 3, 7].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        let reader =
+            layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())?;
+        let expr = root().bind(reader.dtype())?;
+        for rows in [0..3u64, 0..1, 1..3, 2..3] {
+            let len = usize::try_from(rows.end - rows.start)?;
+            let result = reader
+                .projection_evaluation(&rows, &expr, MaskFuture::new_true(len))?
+                .await?;
+            let lists = usize::try_from(rows.start)?..usize::try_from(rows.end)?;
+            assert_arrays_eq!(result, expected.slice(lists)?, &mut ctx);
+        }
         Ok(())
     }
 
