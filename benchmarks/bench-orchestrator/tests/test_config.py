@@ -242,4 +242,4 @@ def test_validate_targets_rejects_v2_on_list_layouts() -> None:
         benchmark=Benchmark.TPCH_NESTED,
     )
 
-    assert errors == ["Benchmark tpch-nested cannot run the v2 scan yet (list layout): duckdb:vortex [file, v2]"]
+    assert errors == ["Benchmark tpch-nested does not run the v2 scan yet (not measured): duckdb:vortex [file, v2]"]
