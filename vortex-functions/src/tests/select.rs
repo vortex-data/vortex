@@ -10,6 +10,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
@@ -375,6 +376,42 @@ fn scalar_skips_removed_fields(
     for index in 0..2 {
         assert_eq!(
             selected.execute_scalar(index, &mut ctx)?,
+            expected.execute_scalar(index, &mut ctx)?
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::include(FieldSelection::Include(FieldNames::from(["a"])))]
+#[case::exclude(FieldSelection::Exclude(FieldNames::from(["b"])))]
+fn scalar_skips_removed_fields_under_masked(#[case] selection: FieldSelection) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let fails = buffer![1u32, 1]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+    let inner = StructArray::try_new(
+        FieldNames::from(["a", "b"]),
+        vec![buffer![1i32, 2].into_array(), fails],
+        2,
+        Validity::NonNullable,
+    )?
+    .into_array();
+    let masked =
+        MaskedArray::try_new(inner, Validity::from_iter([true, false]), &mut ctx)?.into_array();
+    let selected = ScalarFnArray::try_new(Select.bind(selection), [masked])?.into_array();
+    let expected = selected
+        .clone()
+        .execute::<StructArray>(&mut ctx)?
+        .into_array();
+    let mut probe = selected.repeated_probe();
+    for index in 0..2 {
+        assert_eq!(
+            selected.execute_scalar(index, &mut ctx)?,
+            expected.execute_scalar(index, &mut ctx)?
+        );
+        assert_eq!(
+            probe.execute_scalar(index, &mut ctx)?,
             expected.execute_scalar(index, &mut ctx)?
         );
     }

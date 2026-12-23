@@ -12,8 +12,13 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Masked;
+use vortex_array::arrays::MaskedArray;
+use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::masked::MaskedArrayExt;
+use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -54,9 +59,9 @@ use crate::field::DisplayFieldNames;
 /// Registers [`Select`] and its rules with the session.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(Select);
-    session
-        .kernels()
-        .register_reduce_parent_rule(Select, Struct, const { &StructSelectRule });
+    let kernels = session.kernels();
+    kernels.register_reduce_parent_rule(Select, Struct, const { &StructSelectRule });
+    kernels.register_reduce_parent_rule(Select, Masked, const { &MaskedSelectRule });
 }
 
 /// Projects a struct array onto the selected fields, so the other fields are never read.
@@ -75,6 +80,31 @@ impl ArrayParentReduceRule<Struct> for StructSelectRule {
         let included = parent.options.normalize_to_included_fields(child.names())?;
         Ok(Some(
             child.into_owned().project(included.as_ref())?.into_array(),
+        ))
+    }
+}
+
+/// Pushes field selection beneath a [`Masked`] wrapper, matching [`Select::simplify`]'s pushdown
+/// beneath [`Mask`] so dropped fields are never read when probing masked structs.
+#[derive(Debug)]
+struct MaskedSelectRule;
+
+impl ArrayParentReduceRule<Masked> for MaskedSelectRule {
+    type Parent = ExactScalarFn<Select>;
+
+    fn reduce_parent(
+        &self,
+        child: ArrayView<'_, Masked>,
+        parent: ScalarFnArrayView<'_, Select>,
+        _child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let selected =
+            ScalarFnArray::try_new(Select.bind(parent.options.clone()), [child.child().clone()])?
+                .into_array();
+        // SAFETY: `child.child()` contains no nulls and `Select` preserves row validity,
+        // `child.masked_validity()` is nullable, and `selected.len() == child.len()`.
+        Ok(Some(
+            unsafe { MaskedArray::new_unchecked(selected, child.masked_validity()) }.into_array(),
         ))
     }
 }
