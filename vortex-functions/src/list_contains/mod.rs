@@ -9,6 +9,7 @@
 
 mod chunked;
 mod dict;
+mod extension;
 mod haystack;
 mod normalize;
 mod runend;
@@ -38,6 +39,7 @@ use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::Extension;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
@@ -85,7 +87,8 @@ use vortex_session::registry::CachedId;
 
 use crate::list_contains::normalize::FloatNormalization;
 
-/// Registers the membership predicates and their rules for chunked, dictionary, and run-end needles.
+/// Registers the membership predicates and their rules for chunked, dictionary, extension, and
+/// run-end needles.
 pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(ListContains);
     session.register_scalar_fn(InList);
@@ -104,6 +107,11 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
     kernels.register_reduce_parent_rule(
         ListContains,
+        Extension,
+        const { &ListContainsElementReduceAdaptor(Extension) },
+    );
+    kernels.register_reduce_parent_rule(
+        ListContains,
         RunEnd,
         const { &ListContainsElementReduceAdaptor(RunEnd) },
     );
@@ -116,6 +124,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         InList,
         Dict,
         const { &ListContainsElementReduceAdaptor(Dict) },
+    );
+    kernels.register_reduce_parent_rule(
+        InList,
+        Extension,
+        const { &ListContainsElementReduceAdaptor(Extension) },
     );
     kernels.register_reduce_parent_rule(
         InList,
