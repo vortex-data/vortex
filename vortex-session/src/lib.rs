@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 mod arc_swap_map;
+mod interner;
 pub mod registry;
 mod session;
 
