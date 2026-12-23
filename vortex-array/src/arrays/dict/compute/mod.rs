@@ -10,6 +10,7 @@ pub(crate) mod rules;
 pub(crate) mod select;
 mod slice;
 
+pub(crate) use compare::try_take_bool_via_codes;
 pub(super) use select::contains_fallible_scalar_fn;
 use select::select_codes;
 use vortex_error::VortexResult;
