@@ -279,7 +279,7 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         options: &Self::Options,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        if !self.is_strict(options) {
+        if !self.is_strict(options) || !self.is_infallible(options) || !node.is_infallible()? {
             return Ok(ReduceNodeValidity::Irreducible);
         }
 
@@ -494,6 +494,10 @@ impl ReduceNode for ExpressionReduceNode<'_> {
     }
 
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        if !self.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
         match self.expression.as_scalar() {
             Some(scalar_fn) => scalar_fn.validity_expression(self),
             None => Ok(ReduceNodeValidity::Irreducible),
@@ -589,6 +593,10 @@ impl ReduceNode for ArrayReduceNode<'_> {
     }
 
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        if !self.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
         if let Some(scalar_fn) = self.array.as_opt::<ScalarFn>() {
             return scalar_fn.data().scalar_fn().validity_array(self);
         }

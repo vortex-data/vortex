@@ -30,6 +30,7 @@ use crate::scalar_fn::builtin::not::Not;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::display::ExprDisplay;
 use crate::scalar_fn::is_not_null_node;
+use crate::scalar_fn::validity_for_null_check;
 
 /// Reduces a null check over `node`'s only child: `is_null` when `is_null` is set, and
 /// `is_not_null` otherwise.
@@ -59,6 +60,12 @@ pub fn reduce_null_check<T: ReduceNode>(
     check: impl Fn(&T) -> VortexResult<T>,
 ) -> VortexResult<Option<T>> {
     let child = node.child(0);
+
+    // Even a non-nullable child can fail before producing a value.
+    if !child.is_infallible()? {
+        return Ok(None);
+    }
+
     if !child.node_dtype()?.is_nullable() {
         return Ok(Some(node.new_constant((!is_null).into())));
     }
@@ -185,9 +192,11 @@ impl ScalarFnVTable for IsNotNull {
         &self,
         _data: &Self::Options,
         args: &dyn ExecutionArgs,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        Ok(args.get(0)?.validity()?.to_array(args.row_count()))
+        let validity = validity_for_null_check(args.get(0)?, ctx)?;
+
+        Ok(validity.to_array(args.row_count()))
     }
 
     fn reduce<T: ReduceNode>(&self, _options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -226,7 +235,6 @@ mod tests {
     static SESSION: LazyLock<VortexSession> =
         LazyLock::new(|| VortexSession::empty().with::<KernelSession>());
 
-    /// `execute` only reads the validity of its single argument, so it supports every dtype.
     #[rstest]
     #[case::null(vec![DType::Null], true)]
     #[case::primitive(vec![DType::Primitive(PType::I32, Nullable)], true)]

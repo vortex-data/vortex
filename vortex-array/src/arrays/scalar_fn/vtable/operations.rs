@@ -453,9 +453,13 @@ mod tests {
             FillNull::try_new(buffer![1u32, 2].into_array(), div_zero.clone())?.into_array();
         assert_eq!(filled.execute_scalar(0, &mut ctx)?, Scalar::from(1u32));
 
-        // IsNotNull reads validity without evaluating values.
+        // A non-nullable result still requires the division to succeed.
         let non_null = div_zero.is_not_null()?;
-        assert_eq!(non_null.execute_scalar(0, &mut ctx)?, Scalar::from(true));
+        let mut probe = non_null.repeated_probe();
+
+        assert!(non_null.execute_scalar(0, &mut ctx).is_err());
+        assert!(probe.execute_scalar(0, &mut ctx).is_err());
+        assert!(non_null.execute::<BoolArray>(&mut ctx).is_err());
 
         // GetItem on a Struct skips sibling fallible fields.
         let struct_arr = StructArray::try_from_iter([

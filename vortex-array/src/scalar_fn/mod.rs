@@ -18,6 +18,10 @@ use vortex_session::registry::Id;
 
 pub mod display;
 
+mod validity;
+pub(crate) use validity::execute_fallible_validity;
+pub use validity::validity_for_null_check;
+
 mod vtable;
 pub use vtable::*;
 

@@ -3,6 +3,9 @@
 
 use std::sync::LazyLock;
 
+use rstest::rstest;
+use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -14,12 +17,15 @@ use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ArrayReduceNode;
 use vortex_array::scalar_fn::ReduceNode;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
+use vortex_array::validity::Validity;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -28,12 +34,17 @@ use crate::ArrayExprExt;
 use crate::BoundExpression;
 use crate::Expression;
 use crate::and;
+use crate::cast;
+use crate::checked_add;
 use crate::col;
+use crate::eq;
+use crate::fill_null;
 use crate::get_item;
 use crate::is_not_null;
 use crate::lit;
 use crate::not;
 use crate::or;
+use crate::pack;
 use crate::root;
 use crate::test_harness;
 
@@ -189,6 +200,93 @@ fn test_display() {
 
     let expr2 = is_not_null(root());
     assert_eq!(expr2.to_string(), "is_not_null($)");
+}
+
+#[rstest]
+#[case::null_assert_cast(
+    is_not_null(cast(root(), DType::Primitive(PType::I32, Nullability::NonNullable))),
+    PrimitiveArray::from_option_iter([Some(1i32), None]).into_array()
+)]
+#[case::narrowing_cast(
+    is_not_null(cast(root(), DType::Primitive(PType::I8, Nullability::Nullable))),
+    PrimitiveArray::from_option_iter([Some(1000i64), None]).into_array()
+)]
+#[case::strict_parent(
+    is_not_null(eq(checked_add(col("a"), lit(1i8)), col("b"))),
+    StructArray::try_new(
+        ["a", "b"].into(),
+        vec![
+            buffer![i8::MAX].into_array(),
+            PrimitiveArray::from_option_iter([Some(0i8)]).into_array(),
+        ],
+        1,
+        Validity::NonNullable,
+    )?
+    .into_array()
+)]
+#[case::kleene_and(
+    is_not_null(and(
+        cast(col("x"), DType::Bool(Nullability::Nullable)),
+        cast(col("y"), DType::Bool(Nullability::NonNullable)),
+    )),
+    StructArray::try_new(
+        ["x", "y"].into(),
+        vec![
+            BoolArray::from_iter([true]).into_array(),
+            BoolArray::from_iter([None::<bool>]).into_array(),
+        ],
+        1,
+        Validity::NonNullable,
+    )?
+    .into_array()
+)]
+#[case::fill_null(
+    is_not_null(fill_null(
+        cast(root(), DType::Primitive(PType::I8, Nullability::Nullable)),
+        lit(Scalar::primitive(0i8, Nullability::Nullable)),
+    )),
+    buffer![1000i64].into_array()
+)]
+#[case::pack(
+    is_not_null(pack(
+        [("a", cast(root(), DType::Primitive(PType::I8, Nullability::NonNullable)))],
+        Nullability::NonNullable,
+    )),
+    buffer![1000i64].into_array()
+)]
+fn preserves_fallible_errors_under_is_not_null(
+    #[case] expr: Expression,
+    #[case] input: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let bound = expr.bind(input.dtype())?;
+
+    assert_eq!(bound.optimize()?, bound);
+
+    let result = input.apply_bound(&bound)?;
+
+    assert!(result.execute::<Canonical>(&mut ctx).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn infallible_widening_cast_reduces_under_is_not_null() -> VortexResult<()> {
+    let i32_nullable = DType::Primitive(PType::I32, Nullability::Nullable);
+    let i32_non_null = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let i64_nullable = DType::Primitive(PType::I64, Nullability::Nullable);
+    let i64_non_null = DType::Primitive(PType::I64, Nullability::NonNullable);
+
+    assert_eq!(
+        optimized(is_not_null(cast(root(), i64_nullable)), &i32_nullable)?,
+        is_not_null(root()).bind(&i32_nullable)?
+    );
+    assert_eq!(
+        optimized(is_not_null(cast(root(), i64_non_null)), &i32_non_null)?,
+        lit(true).bind(&i32_non_null)?
+    );
+
+    Ok(())
 }
 
 #[test]

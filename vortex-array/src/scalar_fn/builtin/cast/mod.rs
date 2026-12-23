@@ -341,11 +341,17 @@ impl ScalarFnVTable for Cast {
         dtype: &DType,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
-        Ok(ReduceNodeValidity::Reduced(if dtype.is_nullable() {
-            is_not_null_node(&node.child(0))?
+        let child = node.child(0);
+
+        if !cast_is_infallible(&child.node_dtype()?, dtype) || !child.is_infallible()? {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
+
+        if dtype.is_nullable() {
+            Ok(ReduceNodeValidity::Reduced(is_not_null_node(&child)?))
         } else {
-            node.new_constant(true.into())
-        }))
+            Ok(ReduceNodeValidity::Reduced(node.new_constant(true.into())))
+        }
     }
 
     fn is_strict(&self, dtype: &DType) -> bool {
