@@ -15,6 +15,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
+use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBin;
 use crate::arrays::VarBinArray;
@@ -27,6 +28,34 @@ use crate::dtype::IntegerPType;
 use crate::dtype::OffsetBuilderPType;
 use crate::match_each_integer_ptype;
 use crate::match_smallest_list_offset_type;
+use crate::validity::Validity;
+
+/// Maximum number of selected rows for which non-canonical offsets are probed individually
+/// instead of materializing the full offsets array.
+const SPARSE_OFFSET_PROBE_MAX_COUNT: usize = 32;
+
+/// Minimum ratio of total rows to selected rows before probing non-canonical offsets directly.
+const SPARSE_OFFSET_PROBE_RATIO: usize = 32;
+
+fn should_probe_sparse_offsets(
+    offsets: &ArrayRef,
+    selection_count: usize,
+    array_len: usize,
+) -> bool {
+    selection_count <= SPARSE_OFFSET_PROBE_MAX_COUNT
+        && selection_count.saturating_mul(SPARSE_OFFSET_PROBE_RATIO) < array_len
+        && !offsets.is::<Primitive>()
+}
+
+fn all_null_varbin(
+    dtype: DType,
+    selection_count: usize,
+    allocator: &BufferAllocatorRef,
+) -> VarBinArray {
+    let mut builder = VarBinBuilder::<u32>::with_capacity_in(dtype, selection_count, allocator);
+    builder.push_nulls(selection_count);
+    builder.finish_into_varbin()
+}
 
 impl FilterKernel for VarBin {
     fn filter(
@@ -43,16 +72,24 @@ fn filter_select_var_bin(
     mask: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<VarBinArray> {
-    match mask
+    let selection = mask
         .values()
-        .vortex_expect("AllTrue and AllFalse are handled by filter fn")
-        .threshold_iter(0.5)
-    {
+        .vortex_expect("AllTrue and AllFalse are handled by filter fn");
+    let selection_count = selection.true_count();
+    if arr.varbin_validity().definitely_all_null() {
+        return Ok(all_null_varbin(
+            arr.dtype().clone(),
+            selection_count,
+            ctx.allocator(),
+        ));
+    }
+
+    match selection.threshold_iter(0.5) {
         MaskIter::Indices(indices) => {
-            filter_select_var_bin_by_index(arr, indices, mask.true_count(), ctx)
+            filter_select_var_bin_by_index(arr, indices, selection_count, ctx)
         }
         MaskIter::Slices(slices) => {
-            filter_select_var_bin_by_slice(arr, slices, mask.true_count(), ctx)
+            filter_select_var_bin_by_slice(arr, slices, selection_count, ctx)
         }
     }
 }
@@ -170,6 +207,18 @@ fn filter_select_var_bin_by_index(
     selection_count: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<VarBinArray> {
+    if values.varbin_validity().definitely_all_null() {
+        return Ok(all_null_varbin(
+            values.dtype().clone(),
+            selection_count,
+            ctx.allocator(),
+        ));
+    }
+
+    if should_probe_sparse_offsets(values.offsets(), selection_count, values.len()) {
+        return filter_select_var_bin_sparse_offsets(values, mask_indices, ctx);
+    }
+
     let offsets = values.offsets().clone().execute::<PrimitiveArray>(ctx)?;
     match_each_integer_ptype!(offsets.ptype(), |O| {
         match_smallest_list_offset_type!(values.bytes().len(), |B| {
@@ -186,6 +235,73 @@ fn filter_select_var_bin_by_index(
                 ctx.allocator(),
             )
         })
+    })
+}
+
+fn filter_select_var_bin_sparse_offsets(
+    values: ArrayView<'_, VarBin>,
+    mask_indices: &[usize],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<VarBinArray> {
+    let dtype = values.dtype().clone();
+    let selection_count = mask_indices.len();
+    let validity = values.varbin_validity();
+    if validity.definitely_all_null() {
+        return Ok(all_null_varbin(dtype, selection_count, ctx.allocator()));
+    }
+
+    let data = values.bytes().as_slice();
+    let mut offset_probe = values.offsets().repeated_probe();
+    let mut cached_offset: Option<(usize, usize)> = None;
+    let mut offset_at = |offset_idx: usize, ctx: &mut ExecutionCtx| -> VortexResult<usize> {
+        if let Some((cached_idx, cached_val)) = cached_offset
+            && cached_idx == offset_idx
+        {
+            return Ok(cached_val);
+        }
+        let val = offset_probe
+            .execute_scalar(offset_idx, ctx)?
+            .as_primitive()
+            .as_opt::<usize>()
+            .flatten()
+            .ok_or_else(|| {
+                vortex_err!("Failed to convert offset at index {offset_idx} to usize")
+            })?;
+        cached_offset = Some((offset_idx, val));
+        Ok(val)
+    };
+
+    match_smallest_list_offset_type!(values.bytes().len(), |B| {
+        let mut builder =
+            VarBinBuilder::<B>::with_capacity_in(dtype, selection_count, ctx.allocator());
+        match validity {
+            Validity::NonNullable | Validity::AllValid => {
+                for &idx in mask_indices {
+                    let start = offset_at(idx, ctx)?;
+                    let end = offset_at(idx + 1, ctx)?;
+                    builder.append_value(&data[start..end]);
+                }
+            }
+            Validity::AllInvalid => unreachable!("handled above"),
+            Validity::Array(validity_arr) => {
+                let mut validity_probe = validity_arr.repeated_probe();
+                for &idx in mask_indices {
+                    let is_valid = validity_probe
+                        .execute_scalar(idx, ctx)?
+                        .as_bool()
+                        .value()
+                        .ok_or_else(|| vortex_err!("Failed to read validity bit at index {idx}"))?;
+                    if is_valid {
+                        let start = offset_at(idx, ctx)?;
+                        let end = offset_at(idx + 1, ctx)?;
+                        builder.append_value(&data[start..end]);
+                    } else {
+                        builder.push_null();
+                    }
+                }
+            }
+        }
+        Ok(builder.finish_into_varbin())
     })
 }
 
@@ -232,16 +348,21 @@ fn filter_select_var_bin_by_index_primitive_offset<O: IntegerPType, B: OffsetBui
 }
 
 #[cfg(test)]
+#[expect(clippy::cast_possible_truncation)]
 mod test {
     use std::sync::LazyLock;
 
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::PiecewiseSequenceArray;
+    use crate::arrays::RunEnd;
     use crate::arrays::VarBinArray;
     use crate::arrays::varbin::compute::filter::filter_select_var_bin_by_index;
     use crate::arrays::varbin::compute::filter::filter_select_var_bin_by_slice;
@@ -386,5 +507,182 @@ mod test {
             DType::Utf8(Nullable),
         );
         test_filter_conformance(&array.into_array(), &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn sparse_filter_non_canonical_offsets_boundaries_and_adjacent() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_rows = 2048usize;
+        let width = 4usize;
+        let strings = (0..num_rows).map(|i| format!("{i:04}")).collect::<Vec<_>>();
+        let bytes = ByteBuffer::from(
+            strings
+                .iter()
+                .flat_map(|s| s.as_bytes().iter().copied())
+                .collect::<Vec<u8>>(),
+        );
+        let offsets = PiecewiseSequenceArray::try_new(
+            buffer![0u64].into_array(),
+            buffer![(num_rows + 1) as u64].into_array(),
+            buffer![width as u64].into_array(),
+            num_rows + 1,
+        )?
+        .into_array();
+        // SAFETY: `offsets` is `[0, 4, 8, ..., 8192]` over valid ASCII UTF-8 bytes.
+        let arr = unsafe {
+            VarBinArray::new_unchecked(
+                offsets,
+                bytes,
+                DType::Utf8(NonNullable),
+                Validity::NonNullable,
+            )
+        }
+        .into_array();
+
+        for indices in [
+            vec![0usize],
+            vec![1023],
+            vec![num_rows - 1],
+            vec![0, 1, 1000, num_rows - 1],
+            vec![500, 501, 502],
+        ] {
+            let mask = Mask::from_indices(num_rows, indices.clone());
+            let filtered = arr.filter(mask)?;
+            let expected = VarBinArray::from(
+                indices
+                    .iter()
+                    .map(|&i| strings[i].as_str())
+                    .collect::<Vec<_>>(),
+            );
+            assert_arrays_eq!(filtered, expected, &mut ctx);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_filter_non_canonical_empty_and_binary() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_rows = 2048usize;
+        let bytes = ByteBuffer::from(b"alpha\x00\xffbeta".to_vec());
+        // Row 5: b"alpha" (0..5), row 6: b"" (5..5), row 7: b"\x00\xff" (5..7),
+        // row 2000: b"beta" (7..11), all others empty.
+        let offsets = RunEnd::try_new(
+            buffer![6u32, 8, 2001, (num_rows + 1) as u32].into_array(),
+            buffer![0u32, 5, 7, 11].into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        // SAFETY: `offsets` is monotonic within `bytes.len() == 11`.
+        let arr = unsafe {
+            VarBinArray::new_unchecked(
+                offsets,
+                bytes,
+                DType::Binary(NonNullable),
+                Validity::NonNullable,
+            )
+        }
+        .into_array();
+
+        let mask = Mask::from_indices(num_rows, [0, 5, 6, 7, 2000, num_rows - 1]);
+        let filtered = arr.filter(mask)?;
+        let expected = VarBinArray::from(vec![
+            b"".as_slice(),
+            b"alpha".as_slice(),
+            b"".as_slice(),
+            b"\x00\xff".as_slice(),
+            b"beta".as_slice(),
+            b"".as_slice(),
+        ]);
+        assert_arrays_eq!(filtered, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_filter_non_canonical_validity_and_signed_sliced_offsets() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_rows = 2048usize;
+        let width = 4usize;
+        let prefix = 16usize;
+        let strings = (0..num_rows).map(|i| format!("{i:04}")).collect::<Vec<_>>();
+        let mut raw = vec![b'X'; prefix];
+        for s in &strings {
+            raw.extend_from_slice(s.as_bytes());
+        }
+        raw.extend_from_slice(b"YYYY");
+        let bytes = ByteBuffer::from(raw);
+        let signed_offsets = PiecewiseSequenceArray::try_new_i64(
+            buffer![prefix as i64].into_array(),
+            buffer![(num_rows + 1) as u64].into_array(),
+            buffer![width as i64].into_array(),
+            num_rows + 1,
+        )?
+        .into_array();
+
+        // Validity::AllValid
+        let all_valid = unsafe {
+            VarBinArray::new_unchecked(
+                signed_offsets.clone(),
+                bytes.clone(),
+                DType::Utf8(Nullable),
+                Validity::AllValid,
+            )
+        }
+        .into_array();
+        let filtered_valid = all_valid.filter(Mask::from_indices(num_rows, [0, num_rows - 1]))?;
+        assert_arrays_eq!(
+            filtered_valid,
+            VarBinArray::from(vec![
+                Some(strings[0].as_str()),
+                Some(strings[num_rows - 1].as_str()),
+            ]),
+            &mut ctx
+        );
+
+        // Validity::AllInvalid
+        let all_invalid = unsafe {
+            VarBinArray::new_unchecked(
+                signed_offsets.clone(),
+                bytes.clone(),
+                DType::Utf8(Nullable),
+                Validity::AllInvalid,
+            )
+        }
+        .into_array();
+        let filtered_invalid = all_invalid.filter(Mask::from_indices(num_rows, [0, 1000]))?;
+        assert_arrays_eq!(
+            filtered_invalid,
+            VarBinArray::from(vec![None::<&str>, None]),
+            &mut ctx
+        );
+
+        // Validity::Array backed by non-canonical RunEndArray, including adjacent valid/null/valid.
+        let validity_arr = RunEnd::try_new(
+            buffer![11u32, 12, 1500, num_rows as u32].into_array(),
+            BoolArray::from_iter([true, false, true, false]).into_array(),
+            &mut ctx,
+        )?
+        .into_array();
+        let nullable = unsafe {
+            VarBinArray::new_unchecked(
+                signed_offsets,
+                bytes,
+                DType::Utf8(Nullable),
+                Validity::Array(validity_arr),
+            )
+        }
+        .into_array();
+        let filtered_nullable =
+            nullable.filter(Mask::from_indices(num_rows, [10, 11, 12, 2000]))?;
+        assert_arrays_eq!(
+            filtered_nullable,
+            VarBinArray::from(vec![
+                Some(strings[10].as_str()),
+                None,
+                Some(strings[12].as_str()),
+                None,
+            ]),
+            &mut ctx
+        );
+        Ok(())
     }
 }
