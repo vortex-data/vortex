@@ -343,10 +343,13 @@ impl WriteStrategyBuilder {
 
     /// Override how many chunks each compressing stage compresses at once.
     ///
-    /// Each stage hands chunks to [`spawn_cpu`] on the session's runtime handle and keeps up to
-    /// this many in flight, so it bounds both the CPU the write occupies and the uncompressed
-    /// chunks it holds. The limit applies to each compressing stage of each column, so a file
-    /// with several columns can still compress more chunks than this at once.
+    /// Each compressing stage hands chunks to [`spawn_cpu`] on the session's runtime handle and
+    /// keeps up to this many in flight, which bounds the uncompressed chunks that stage holds.
+    /// The limit is per stage, not for the whole write: each column has its own stages, and a
+    /// dict-encoded column compresses its codes and its values in separate stages that can run
+    /// at the same time. It also leaves alone the other CPU work a write spawns, such as zone
+    /// statistics (see [`ZonedLayoutOptions::with_concurrency`]) and file statistics, which still
+    /// run up to one chunk per available core.
     ///
     /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores, even
     /// when the runtime has fewer worker threads.

@@ -12,8 +12,6 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,6 +25,8 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 #[cfg(feature = "object_store")]
 use object_store::path::Path;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -4940,15 +4940,59 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
     Ok(())
 }
 
-/// Counts how many chunks are being compressed at once and the most seen at any point.
+/// How many chunks are being compressed at once, the most seen at any point, and whether the
+/// first wave of chunks has been let through.
 #[derive(Default)]
 struct InFlight {
-    now: AtomicUsize,
-    peak: AtomicUsize,
+    now: usize,
+    peak: usize,
+    released: bool,
 }
 
-/// Peak number of chunks compressed at once when writing one column with `concurrency`.
-async fn peak_compression_concurrency(concurrency: usize) -> VortexResult<usize> {
+/// Holds the first chunks until `target` of them are compressing at once, so that a stage that
+/// allows `target` chunks reaches that peak however its tasks are scheduled.
+struct CompressionGate {
+    target: usize,
+    state: Mutex<InFlight>,
+    changed: Condvar,
+}
+
+impl CompressionGate {
+    /// Bounds the wait for `target` chunks, so that a stage that allows fewer fails its
+    /// assertion instead of hanging.
+    const FILL_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long the full first wave stays in flight, so that a chunk over the limit, if the
+    /// stage lets one in, raises the peak.
+    const HOLD: Duration = Duration::from_millis(50);
+
+    fn compress(&self, chunk: &ArrayRef) -> ArrayRef {
+        let mut state = self.state.lock();
+        state.now += 1;
+        state.peak = state.peak.max(state.now);
+        self.changed.notify_all();
+        if !state.released {
+            let target = self.target;
+            self.changed.wait_while_for(
+                &mut state,
+                |s| s.now < target && !s.released,
+                Self::FILL_TIMEOUT,
+            );
+            self.changed.wait_while_for(
+                &mut state,
+                |s| s.peak <= target && !s.released,
+                Self::HOLD,
+            );
+            state.released = true;
+            self.changed.notify_all();
+        }
+        state.now -= 1;
+        chunk.clone()
+    }
+}
+
+/// Peak number of chunks compressed at once when writing one column with `concurrency`, where
+/// the first wave waits until `target` chunks are compressing together.
+async fn peak_compression_concurrency(concurrency: usize, target: usize) -> VortexResult<usize> {
     let session = VortexSession::empty()
         .with::<LayoutSession>()
         .with::<RuntimeSession>();
@@ -4957,14 +5001,14 @@ async fn peak_compression_concurrency(concurrency: usize) -> VortexResult<usize>
     crate::enable_all_registered_array_encodings(&session);
     let session = session.with_handle(TokioRuntime::current());
 
-    let in_flight = Arc::new(InFlight::default());
-    let counter = Arc::clone(&in_flight);
+    let gate = Arc::new(CompressionGate {
+        target,
+        state: Mutex::default(),
+        changed: Condvar::new(),
+    });
+    let compressor_gate = Arc::clone(&gate);
     let compressor = move |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
-        let now = counter.now.fetch_add(1, Ordering::SeqCst) + 1;
-        counter.peak.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(5));
-        counter.now.fetch_sub(1, Ordering::SeqCst);
-        Ok(chunk.clone())
+        Ok(compressor_gate.compress(chunk))
     };
     let probe =
         |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> { Ok(chunk.clone()) };
@@ -4992,14 +5036,16 @@ async fn peak_compression_concurrency(concurrency: usize) -> VortexResult<usize>
         .with_strategy(strategy.build())
         .write(&mut buffer, array.to_array_stream())
         .await?;
-    Ok(in_flight.peak.load(Ordering::SeqCst))
+    Ok(gate.state.lock().peak)
 }
 
-/// `with_compression_concurrency` caps how many chunks a write compresses at once.
+/// `with_compression_concurrency` sets how many chunks a write compresses at once, and treats
+/// 0 as 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(miri, ignore)]
 async fn compression_concurrency_caps_chunks_in_flight() -> VortexResult<()> {
-    assert_eq!(peak_compression_concurrency(1).await?, 1);
-    assert!(peak_compression_concurrency(2).await? <= 2);
+    assert_eq!(peak_compression_concurrency(0, 1).await?, 1);
+    assert_eq!(peak_compression_concurrency(1, 1).await?, 1);
+    assert_eq!(peak_compression_concurrency(2, 2).await?, 2);
     Ok(())
 }
