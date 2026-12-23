@@ -8,6 +8,10 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::pin_mut;
+use vortex_array::ArrayRef;
+use vortex_array::IntoArray;
+use vortex_array::aggregate_fn::definedness::Definedness;
+use vortex_array::arrays::ConstantArray;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
@@ -47,6 +51,7 @@ impl LayoutStrategy for BufferedStrategy {
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
+        let coalesce_strings = dtype.is_utf8() || dtype.is_binary();
         let buffer_size = self.buffer_size;
         let backpressure = ctx.backpressure().clone();
 
@@ -55,13 +60,27 @@ impl LayoutStrategy for BufferedStrategy {
             pin_mut!(stream);
 
             let mut nbytes = 0u64;
-            let mut chunks = VecDeque::new();
+            let mut chunks = VecDeque::<(ArrayRef, Definedness, _)>::new();
 
             while let Some(chunk) = stream.as_mut().next().await {
                 let (sequence_id, chunk, defined) = chunk?.into_parts();
-                let chunk_size = chunk.nbytes();
-                nbytes += chunk_size;
-                chunks.push_back((chunk, defined, backpressure.reserve_buffered(chunk_size)));
+                // Sorted labels can span many compression blocks. A longer constant has the
+                // same payload, so it can keep the previous block's reservation.
+                if coalesce_strings
+                    && defined.all_true()
+                    && let Some(scalar) = chunk.as_constant()
+                    && let Some((previous, previous_defined, _)) = chunks.back_mut()
+                    && previous_defined.all_true()
+                    && previous.as_constant() == Some(scalar)
+                    && let Some(len) = previous.len().checked_add(chunk.len())
+                {
+                    *previous = ConstantArray::new(scalar.clone(), len).into_array();
+                    *previous_defined = Definedness::new_true(len);
+                } else {
+                    let chunk_size = chunk.nbytes();
+                    nbytes += chunk_size;
+                    chunks.push_back((chunk, defined, backpressure.reserve_buffered(chunk_size)));
+                }
 
                 // If this is the last element, flush everything.
                 if stream.as_mut().peek().await.is_none() {

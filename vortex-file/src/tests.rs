@@ -3912,6 +3912,30 @@ async fn test_flat_chunk_scan_with_row_count_splits(
 
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
+async fn coalesce_adjacent_constant_string_blocks() -> VortexResult<()> {
+    let rows = iter::repeat_n("east", 32_768).chain(iter::repeat_n("west", 32_768));
+    let labels = VarBinViewArray::from_iter_str(rows).into_array();
+    let table = StructArray::from_fields(&[("label", labels)])?.into_array();
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_row_block_size(8192)
+        .with_data_block_target_bytes(None)
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, table.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    assert_eq!(file.splits()?, [0..32_768, 32_768..65_536]);
+    let result = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(result, table, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
 async fn test_string_chunks_stay_fine_grained_under_split_cap() -> VortexResult<()> {
     // Default writing targets ~1MiB uncompressed blocks, so ~120-byte strings chunk at a few
     // thousand rows (~8k with today's defaults). These natural boundaries sit far below the
