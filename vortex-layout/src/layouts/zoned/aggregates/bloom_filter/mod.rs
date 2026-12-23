@@ -281,6 +281,10 @@ impl AggregateFnVTable for BloomFilter {
     type Options = BloomOptions;
     type Partial = BloomPartial;
 
+    fn estimated_partial_bytes(&self, partial: &Self::Partial) -> Option<usize> {
+        Some(partial.estimated_bytes())
+    }
+
     fn id(&self) -> AggregateFnId {
         static ID: CachedId = CachedId::new("vortex.bloom_filter.sbbf");
         *ID
@@ -475,6 +479,26 @@ pub(in crate::layouts::zoned::aggregates::bloom_filter) mod test_utils {
             options,
             DType::Binary(Nullability::NonNullable),
         )
+    }
+
+    #[test]
+    fn estimate_tracks_active_filter_across_flush_and_merge() -> VortexResult<()> {
+        let batch = buffer![1i32, 2].into_array();
+        let options = BloomOptions::default();
+        let bytes = size_of::<BloomPartial>() + options.blocks_count().get() as usize * BLOCK_SIZE;
+        let mut acc = Accumulator::try_new(BloomFilter, options, batch.dtype().clone())?;
+        let acc: &mut dyn DynAccumulator = &mut acc;
+        let mut ctx = setup()?;
+
+        assert_eq!(acc.estimated_state_bytes(), Some(0));
+        acc.accumulate(&batch, &mut ctx)?;
+        assert!(acc.estimated_state_bytes().is_some_and(|n| n >= bytes));
+        let state = acc.flush()?;
+        assert_eq!(acc.estimated_state_bytes(), Some(0));
+        acc.combine_partials(&state)?;
+        assert_eq!(acc.estimated_state_bytes(), Some(bytes));
+        assert_eq!(acc.partial_scalar()?, state);
+        Ok(())
     }
 
     #[test]

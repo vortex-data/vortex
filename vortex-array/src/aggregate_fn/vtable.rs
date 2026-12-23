@@ -6,6 +6,8 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
+use std::mem::needs_drop;
+use std::mem::size_of_val;
 
 use prost::Message;
 use vortex_error::VortexResult;
@@ -124,6 +126,15 @@ pub trait AggregateFnVTable: 'static + Sized + Clone + Send + Sync {
 
     /// The partial accumulator state for a single group.
     type Partial: 'static + Send;
+
+    /// Estimate the inline bytes and owned heap capacity of one active partial.
+    ///
+    /// The default counts inline bytes for types that need no drop and returns `None`
+    /// otherwise. Override this for heap-backed state when a cheap estimate is available.
+    /// Avoid materializing a scalar or serializing the partial to measure it.
+    fn estimated_partial_bytes(&self, partial: &Self::Partial) -> Option<usize> {
+        (!needs_drop::<Self::Partial>()).then_some(size_of_val(partial))
+    }
 
     /// Returns the ID of the aggregate function vtable.
     fn id(&self) -> AggregateFnId;
