@@ -7,7 +7,7 @@ mod rules;
 mod vtable;
 
 pub use array::ScalarFnArrayExt;
-pub(crate) use array::contains_fallible_scalar_fn;
+pub use array::contains_fallible_scalar_fn;
 pub(crate) use array::scalar_fn_is_infallible;
 pub use vtable::*;
 

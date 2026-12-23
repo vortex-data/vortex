@@ -24,6 +24,7 @@ use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::builder_with_capacity_in;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::compute::conformance::hegel::draw_bool_pattern;
 use vortex_array::compute::conformance::hegel::draw_validity_for;
 use vortex_array::dtype::DType;
@@ -50,7 +51,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
-use vortex_expr::cast;
+use vortex_expr::bound;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
@@ -285,14 +286,25 @@ fn check_case_when_differential(tc: &TestCase) -> VortexResult<()> {
 
     let mut expected_dtype = then_arrays[0].dtype().clone();
     for arr in &then_arrays[1..] {
-        expected_dtype = zip_nullability_union(&expected_dtype, arr.dtype())
+        expected_dtype = expected_dtype
+            .merge_nullability(arr.dtype())
             .vortex_expect("same base dtype across THEN branches");
     }
     if let Some((else_arr, _)) = &else_branch {
-        expected_dtype = zip_nullability_union(&expected_dtype, else_arr.dtype())
+        expected_dtype = expected_dtype
+            .merge_nullability(else_arr.dtype())
             .vortex_expect("same base dtype across THEN and ELSE");
     } else {
         expected_dtype = expected_dtype.as_nullable();
+    }
+
+    fn cast_to_merged_dtype(scalar: &Scalar, dtype: &DType) -> VortexResult<Scalar> {
+        let scalar = scalar.cast(dtype)?;
+        if dtype.is_nullable() {
+            Ok(scalar)
+        } else {
+            scalar.assert_not_null()
+        }
     }
 
     // Exact row-by-row SQL CASE WHEN 3-valued truth reference.
@@ -300,9 +312,11 @@ fn check_case_when_differential(tc: &TestCase) -> VortexResult<()> {
     for row in 0..len {
         let matched = (0..num_pairs).find(|&p| cond_truths[p][row] == Some(true));
         let scalar = match matched {
-            Some(p) => then_scalars[p][row].cast(&expected_dtype)?,
+            Some(p) => cast_to_merged_dtype(&then_scalars[p][row], &expected_dtype)?,
             None => match &else_branch {
-                Some((_, else_scalars)) => else_scalars[row].cast(&expected_dtype)?,
+                Some((_, else_scalars)) => {
+                    cast_to_merged_dtype(&else_scalars[row], &expected_dtype)?
+                }
                 None => Scalar::null(expected_dtype.clone()),
             },
         };
@@ -492,7 +506,12 @@ fn check_coalesce_simplify_equivalence(tc: &TestCase) -> VortexResult<()> {
 
     // The rewrite keeps the CASE's dtype, so a less nullable result sits under a cast.
     let bound_root = root().bind(input.dtype())?;
-    let widened = cast(root(), original_dtype.clone()).bind(input.dtype())?;
+    let converted = bound::cast(bound_root.clone(), original_dtype.clone());
+    let widened = if converted.dtype() == &original_dtype {
+        converted
+    } else {
+        bound::assert_not_null(converted)?
+    };
     if fill_scalar.is_null() {
         assert!(
             optimized == bound_root || optimized == widened,
@@ -774,6 +793,29 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
     )?
     .into_array();
     assert!(selected_error.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_missing_else_uses_all_then_dtypes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 2,
+            has_else: false,
+        }),
+        [
+            BoolArray::from_iter([true, false, false]).into_array(),
+            NullArray::new(3).into_array(),
+            BoolArray::from_iter([true, true, false]).into_array(),
+            buffer![1i32, 2, 3].into_array(),
+        ],
+    )?
+    .into_array();
+
+    let expected = PrimitiveArray::from_option_iter([None, Some(2i32), None]);
+    assert_arrays_eq!(case, expected, &mut ctx);
+    assert_eq!(case.execute_scalar(2, &mut ctx)?, Scalar::from(None::<i32>));
     Ok(())
 }
 
