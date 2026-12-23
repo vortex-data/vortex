@@ -273,7 +273,7 @@ fn wire_buffers(data: &BinnedData) -> VortexResult<Vec<ByteBuffer>> {
         trimmed.freeze()
     } else if start != 0 {
         // Residual streams start at arbitrary byte offsets, even in an aligned buffer.
-        bits.slice_unaligned(start..)
+        bits.slice(start..)
     } else {
         bits
     };

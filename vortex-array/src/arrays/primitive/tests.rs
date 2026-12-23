@@ -81,7 +81,7 @@ fn test_filter_primitive_array() {
 #[should_panic(expected = "PrimitiveArray buffer is not aligned")]
 fn test_from_buffer_handle_rejects_misaligned_host_buffer() {
     let bytes = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::of::<i32>());
-    let misaligned = bytes.slice_unaligned(1..5);
+    let misaligned = bytes.slice(1..5);
     assert!(!misaligned.is_aligned(Alignment::of::<i32>()));
 
     PrimitiveArray::from_buffer_handle(

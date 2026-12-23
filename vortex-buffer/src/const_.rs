@@ -113,7 +113,7 @@ mod tests {
     fn align_from_realigns_misaligned_slice() {
         let misaligned =
             ByteBuffer::copy_from_aligned([0u8, 1, 2, 3, 4, 5, 6, 7], Alignment::new(8))
-                .slice_unaligned(1..5);
+                .slice(1..5);
         let const_buf = ConstBuffer::<u8, 8>::align_from(misaligned);
         assert_eq!(const_buf.as_slice(), &[1, 2, 3, 4]);
         assert!(const_buf.inner().is_aligned(Alignment::new(8)));

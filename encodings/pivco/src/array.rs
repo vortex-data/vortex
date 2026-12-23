@@ -549,8 +549,8 @@ impl PivcoData {
             Arc::clone(&self.tree_bytes),
             [
                 BufferHandle::new_host(rebased.freeze()),
-                BufferHandle::new_host(headers.slice_unaligned(h0 as usize..h1 as usize)),
-                BufferHandle::new_host(bodies.slice_unaligned(b0 as usize..b1 as usize)),
+                BufferHandle::new_host(headers.slice(h0 as usize..h1 as usize)),
+                BufferHandle::new_host(bodies.slice(b0 as usize..b1 as usize)),
             ],
         )
     }
