@@ -37,6 +37,7 @@ use vortex_array::dtype::half::f16;
 use vortex_array::partial_ord::partial_max;
 use vortex_array::partial_ord::partial_min;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::StructCastMode;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
@@ -110,15 +111,8 @@ pub fn min_max(
     // NaN-skipping path. Also reached for NaN-free not-skipping float arrays and all non-float
     // arrays, where `skip_nans` has no effect.
 
-    // Short-circuit using cached array statistics.
-    let cached_min = array.statistics().get(Stat::Min).as_exact();
-    let cached_max = array.statistics().get(Stat::Max).as_exact();
-    if let Some((min, max)) = cached_min.zip(cached_max) {
-        let value_dtype = minmax_value_dtype(array.dtype());
-        return Ok(Some(MinMaxResult {
-            min: min.cast(&value_dtype)?,
-            max: max.cast(&value_dtype)?,
-        }));
+    if let Some(result) = MinMaxResult::from_stats(array)? {
+        return Ok(Some(result));
     }
 
     if array.is_empty() || array.valid_count(ctx)? == 0 {
@@ -224,6 +218,21 @@ pub struct MinMaxResult {
 }
 
 impl MinMaxResult {
+    fn from_stats(array: &ArrayRef) -> VortexResult<Option<Self>> {
+        let min = array.statistics().get(Stat::Min).as_exact();
+        let max = array.statistics().get(Stat::Max).as_exact();
+        let Some((min, max)) = min.zip(max) else {
+            return Ok(None);
+        };
+
+        let dtype = minmax_value_dtype(array.dtype());
+
+        Ok(Some(Self {
+            min: min.cast_with_mode(&dtype, StructCastMode::ByPosition)?,
+            max: max.cast_with_mode(&dtype, StructCastMode::ByPosition)?,
+        }))
+    }
+
     /// Extract a `MinMaxResult` from a struct scalar with `{min, max}` fields.
     pub fn from_scalar(scalar: &Scalar) -> VortexResult<Option<Self>> {
         if scalar.is_null() {
@@ -449,22 +458,12 @@ impl AggregateFnVTable for MinMax {
         match batch.statistics().get_as::<u64>(Stat::NaNCount) {
             Precision::Exact(0) => {
                 // NaN-free batch: the cached NaN-skipping extrema (if any) are valid.
-                let cached_min = batch.statistics().get(Stat::Min).as_exact();
-                let cached_max = batch.statistics().get(Stat::Max).as_exact();
-                if let Some((min, max)) = cached_min.zip(cached_max) {
-                    // Cached float stats carry the (possibly nullable) array dtype; `to_scalar`
-                    // builds a struct with non-nullable fields, so normalise here.
-                    let non_nullable_dtype = args.dtype.as_nonnullable();
-                    partial.merge(
-                        args,
-                        Some(MinMaxResult {
-                            min: min.cast(&non_nullable_dtype)?,
-                            max: max.cast(&non_nullable_dtype)?,
-                        }),
-                    )?;
-                    return Ok(true);
-                }
-                Ok(false)
+                let Some(result) = MinMaxResult::from_stats(batch)? else {
+                    return Ok(false);
+                };
+
+                partial.merge(args, Some(result))?;
+                Ok(true)
             }
             Precision::Exact(_) => {
                 // At least one NaN value poisons both extrema without scanning the batch.
@@ -501,12 +500,14 @@ impl AggregateFnVTable for MinMax {
                     }
                     return Ok(());
                 }
-                let cast = scalar.cast(&minmax_value_dtype(scalar.dtype()))?;
+
+                let dtype = minmax_value_dtype(scalar.dtype());
+                let value = scalar.cast_with_mode(&dtype, StructCastMode::ByPosition)?;
                 partial.merge(
                     args,
                     Some(MinMaxResult {
-                        min: cast.clone(),
-                        max: cast,
+                        min: value.clone(),
+                        max: value,
                     }),
                 )
             }
@@ -1099,6 +1100,10 @@ mod tests {
         array
             .statistics()
             .set(Stat::Max, Precision::Exact(ScalarValue::from(3.0f64)));
+
+        let cached = min_max(&array, &mut ctx, KEEP_NANS)?.vortex_expect("should have result");
+        assert_eq!(cached.min.dtype(), &array.dtype().as_nonnullable());
+        assert_eq!(cached.max.dtype(), &array.dtype().as_nonnullable());
 
         let mut acc = Accumulator::try_new(MinMax, KEEP_NANS, array.dtype().clone())?;
         acc.accumulate(&array, &mut ctx)?;

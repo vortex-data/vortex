@@ -13,7 +13,6 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -143,12 +142,13 @@ fn simplify_leaves_failing_cast_unchanged() -> VortexResult<()> {
             PType::I32,
             Nullability::Nullable,
         ))),
-        target.clone(),
+        target,
     );
-    let optimized = expr.bind(&test_harness::struct_dtype())?.optimize()?;
+    let bound = expr.bind(&test_harness::struct_dtype())?;
+    let optimized = bound.optimize()?;
 
     assert!(optimized.as_opt::<Literal>().is_none());
-    assert_eq!(optimized.as_opt::<Cast>(), Some(&target));
+    assert_eq!(optimized, bound);
     Ok(())
 }
 
