@@ -1466,16 +1466,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bit-vec"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
-dependencies = [
- "borsh",
- "serde",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7101,7 +7091,7 @@ version = "0.56.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6832254d731cb022d46927ce64403221b280b17140516cafa21e43ee4140d633"
 dependencies = [
- "bit-vec 0.9.1",
+ "bit-vec",
  "bstr",
  "futures",
  "indexmap 2.15.0",
@@ -12109,7 +12099,6 @@ dependencies = [
  "async-lock",
  "async-stream",
  "async-trait",
- "bit-vec 0.10.2",
  "codspeed-divan-compat",
  "fearless_simd",
  "flatbuffers 26.12.11",
@@ -12368,7 +12357,6 @@ version = "0.1.0"
 dependencies = [
  "async-lock",
  "async-trait",
- "bit-vec 0.10.2",
  "futures",
  "insta",
  "itertools 0.14.0",

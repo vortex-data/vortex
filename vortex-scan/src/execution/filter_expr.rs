@@ -5,7 +5,6 @@
 
 use std::iter;
 
-use bit_vec::BitVec;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use sketches_ddsketch::DDSketch;
@@ -186,7 +185,7 @@ impl FilterExpr {
 
     /// Returns the next preferred conjunct to evaluate.
     #[inline]
-    pub fn next_conjunct(&self, remaining: &BitVec) -> Option<usize> {
+    pub fn next_conjunct(&self, remaining: &[bool]) -> Option<usize> {
         let read = self.ordering.read();
         // Take the first remaining conjunct in the ordered list.
         read.iter().find(|&idx| remaining[*idx]).copied()

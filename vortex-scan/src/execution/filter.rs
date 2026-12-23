@@ -4,7 +4,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use bit_vec::BitVec;
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
@@ -313,7 +312,7 @@ pub(super) struct FilterPlanner {
     scan: Arc<PreparedScan>,
     selected: Option<SelectedRows>,
     filter: Arc<FilterPlans>,
-    remaining: BitVec,
+    remaining: Vec<bool>,
     active: Option<Evaluation>,
     pieces: Vec<Mask>,
     announced: bool,
@@ -351,7 +350,7 @@ impl FilterPlanner {
     pub(super) fn new(scan: Arc<PreparedScan>, selected: SelectedRows) -> Self {
         let filter = Arc::clone(scan.filter.as_ref().vortex_expect("filter plans exist"));
         Self {
-            remaining: BitVec::from_elem(filter.conjuncts.len(), true),
+            remaining: vec![true; filter.conjuncts.len()],
             scan,
             selected: Some(selected),
             filter,
@@ -373,7 +372,7 @@ impl FilterPlanner {
     fn start_next(&mut self) -> VortexResult<bool> {
         let selected = self.selected.as_ref().vortex_expect("selected rows exist");
         while let Some(conjunct) = self.filter.expression.next_conjunct(&self.remaining) {
-            self.remaining.set(conjunct, false);
+            self.remaining[conjunct] = false;
             let version = match &self.filter.conjuncts[conjunct].dynamic {
                 None => None,
                 Some(_) if self.skips(conjunct) => {

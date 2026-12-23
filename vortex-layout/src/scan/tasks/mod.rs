@@ -7,7 +7,6 @@ use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
 
-use bit_vec::BitVec;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use vortex_array::ArrayRef;
@@ -129,9 +128,9 @@ fn build_filter_mask<const TRACK_COUNTERS: bool>(
         }
 
         // Now we loop through the conjuncts in the preferred order and evaluate them.
-        let mut remaining = BitVec::from_elem(filter.conjuncts().len(), true);
+        let mut remaining = vec![true; filter.conjuncts().len()];
         while let Some(idx) = filter.next_conjunct(&remaining) {
-            remaining.set(idx, false);
+            remaining[idx] = false;
             let conjunct = &filter.conjuncts()[idx];
 
             // If the dynamic expression has changed since pruning, re-run the pruning.
