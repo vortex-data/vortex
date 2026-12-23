@@ -385,8 +385,11 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_buffer::buffer;
@@ -396,6 +399,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::builtins::ArrayFunctions;
     use crate::expr::dynamic;
     use crate::tests::opaque_scalar;
 
@@ -554,6 +558,48 @@ mod tests {
         let result = input.apply(&expr)?;
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
 
+        Ok(())
+    }
+
+    /// A null check reads only the validity of a non-strict `dynamic` comparison. Once the
+    /// comparison steps into `compare`, its validity is that of the null right-hand side, so the
+    /// left-hand cast, which cannot rescale either value, is never evaluated. Reading a single row
+    /// must agree with executing the whole array.
+    #[test]
+    fn null_check_of_dynamic_reads_only_validity() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let decimal = DecimalDType::new(56, -21);
+        let lhs = BoolArray::from_iter([false])
+            .into_array()
+            .zip(
+                ConstantArray::new(6_972_725_882_915_095_203u64, 1).into_array(),
+                ConstantArray::new(5_042_967_461_401_843_138u64, 1).into_array(),
+            )?
+            .cast(DType::Decimal(decimal, Nullability::NonNullable))?;
+        let rhs = PrimitiveArray::from_option_iter([None::<i64>])
+            .into_array()
+            .cast(DType::Decimal(decimal, Nullability::Nullable))?;
+        let comparison = dynamic(
+            CompareOperator::NotEq,
+            || Some(false.into()),
+            DType::Bool(Nullability::NonNullable),
+            true,
+            root(),
+        );
+        let input = lhs
+            .compare(rhs, CompareOperator::Gte, CompareMode::TOTAL_ORDER)?
+            .apply(&comparison)?;
+
+        for (check, is_null) in [
+            (ArrayBuiltins::is_not_null(&input)?, false),
+            (ArrayFunctions::is_null(&input)?, true),
+        ] {
+            assert_eq!(
+                check.execute_scalar(0, &mut ctx)?,
+                Scalar::bool(is_null, Nullability::NonNullable)
+            );
+            assert_arrays_eq!(check, BoolArray::from_iter([is_null]), &mut ctx);
+        }
         Ok(())
     }
 }
