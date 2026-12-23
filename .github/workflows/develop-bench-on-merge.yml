@@ -6,27 +6,28 @@
 # last run, so a PR whose effect must be measured on its own takes this label to get a run for
 # exactly its merge commit. The label can be added before or after the merge.
 #
-# `pull_request_target` gives the token `actions: write` for PRs from forks too. It is safe here
-# because the job checks out no code and runs nothing from the PR.
+# Only this default-branch workflow can dispatch. Treat the request as untrusted, read the
+# merge commit and label from GitHub, and never check out code or use artifacts from the PR.
 
 name: Develop Benchmarks On Merge
 
 on:
-  pull_request_target:
-    types: [closed, labeled]
-    branches: [develop]
+  workflow_run:
+    workflows: ["Request Develop Benchmarks"]
+    types: [completed]
 
 permissions:
   actions: write
-  contents: read
+  pull-requests: read
 
 jobs:
   dispatch:
     if: >-
       github.repository == 'vortex-data/vortex'
-      && github.event.pull_request.merged == true
-      && contains(github.event.pull_request.labels.*.name, 'action/bench-on-merge')
-      && (github.event.action == 'closed' || github.event.label.name == 'action/bench-on-merge')
+      && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.path == '.github/workflows/develop-bench-request.yml'
+    concurrency: develop-bench-on-merge-${{ github.event.workflow_run.head_sha }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,10 +35,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REQUEST: ${{ github.event.workflow_run.display_title }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -Eeuo pipefail
+
+          request_pattern='^Benchmark merged PR #([0-9]+)$'
+          if [[ ! "$REQUEST" =~ $request_pattern ]]; then
+            echo "::error::Missing PR number in benchmark request"
+            exit 1
+          fi
+          PR_NUMBER="${BASH_REMATCH[1]}"
+          MERGE_SHA="$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" \
+            | jq -r --arg head "$HEAD_SHA" '
+                select(.merged and .base.ref == "develop")
+                | select(.head.sha == $head or .merge_commit_sha == $head)
+                | select(any(.labels[]; .name == "action/bench-on-merge"))
+                | .merge_commit_sha // empty')"
+          if [[ -z "$MERGE_SHA" ]]; then
+            echo "PR #${PR_NUMBER} does not qualify for a merge benchmark; skipping."
+            exit 0
+          fi
 
           # Skip a commit that already has a non-cancelled run, so re-adding the label does not
           # benchmark it twice.
