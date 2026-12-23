@@ -64,7 +64,7 @@ tracing = { workspace = true }
 vortex-array-macros = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
-vortex-error = { workspace = true, features = ["flatbuffers"] }
+vortex-error = { workspace = true, features = ["flatbuffers", "prost"] }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true, features = ["dyn-traits"] }
