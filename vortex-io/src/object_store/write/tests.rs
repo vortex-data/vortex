@@ -376,7 +376,7 @@ mod multipart_lifecycle_tests {
 
         drop(tokio_rt);
 
-        // Native cleanup runs on smol + Compat even after the caller's Tokio runtime stops.
+        // Native cleanup runs on the global Tokio runtime even after the caller's Tokio runtime stops.
         drop(writer);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while counters.abort_calls.load(Ordering::SeqCst) == 0 {

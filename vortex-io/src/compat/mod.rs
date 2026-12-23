@@ -26,11 +26,10 @@ use futures::Stream;
 use pin_project_lite::pin_project;
 use vortex_error::VortexExpect;
 
-/// Get a handle to the current Tokio runtime, or create a new global single-thread runtime if one
-/// is not found.
+/// Get a handle to the global single-thread Tokio runtime, starting it on first use.
 ///
 /// From
-fn runtime_handle() -> tokio::runtime::Handle {
+fn global_handle() -> &'static tokio::runtime::Handle {
     static TOKIO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         thread::Builder::new()
             .name("vortex-async-compat".into())
@@ -42,7 +41,22 @@ fn runtime_handle() -> tokio::runtime::Handle {
             .vortex_expect("cannot start tokio runtime")
     });
 
-    tokio::runtime::Handle::try_current().unwrap_or_else(|_| TOKIO.handle().clone())
+    TOKIO.handle()
+}
+
+/// Get a handle to the current Tokio runtime, or to the global one if there is none.
+fn runtime_handle() -> tokio::runtime::Handle {
+    tokio::runtime::Handle::try_current().unwrap_or_else(|_| global_handle().clone())
+}
+
+/// Spawn a detached task on the global Tokio runtime, so it outlives the caller's own runtime.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "object_store",
+    feature = "smol"
+))]
+pub(crate) fn spawn_global(future: impl Future<Output = ()> + Send + 'static) {
+    drop(global_handle().spawn(future));
 }
 
 struct Pending;

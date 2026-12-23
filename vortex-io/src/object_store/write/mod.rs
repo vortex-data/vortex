@@ -20,7 +20,7 @@ use vortex_error::VortexResult;
 use crate::IoBuf;
 use crate::VortexWrite;
 #[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
-use crate::compat::Compat;
+use crate::compat::spawn_global;
 
 /// Adapter type to write data through an [`ObjectStore`] instance.
 ///
@@ -177,7 +177,7 @@ impl ObjectStoreWrite {
 fn spawn_detached_cleanup(fut: impl Future<Output = ()> + Send + 'static) {
     #[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
     {
-        smol::spawn(Compat::new(fut)).detach();
+        spawn_global(fut);
     }
 
     #[cfg(all(target_arch = "wasm32", feature = "wasm-bindgen"))]

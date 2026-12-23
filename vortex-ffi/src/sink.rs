@@ -21,6 +21,7 @@ use vortex::file::WriteSummary;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileWrite;
 use vortex::layout::LayoutStrategy;
 
 use crate::RUNTIME;
@@ -86,8 +87,10 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     let dtype = file_dtype.clone();
     let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
 
-    let writer = session.handle().spawn(async move {
-        let mut file = async_fs::File::create(path).await?;
+    let handle = session.handle();
+    let file_handle = handle.clone();
+    let writer = handle.spawn(async move {
+        let mut file = FileWrite::create(path, file_handle).await?;
         write_options.write(&mut file, array_stream).await
     });
 

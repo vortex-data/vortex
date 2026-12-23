@@ -32,6 +32,7 @@ use vortex::encodings::fastlanes::RLEData;
 use vortex::extension::datetime::TimeUnit;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
+use vortex::io::std_file::FileWrite;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::scalar::PValue;
 use vortex::scalar::Scalar;
@@ -75,7 +76,9 @@ async fn write_vortex_file(
     let temp_file_path = create_temp_file();
 
     let struct_array = StructArray::try_from_iter(iter).unwrap();
-    let mut file = async_fs::File::create(&temp_file_path).await.unwrap();
+    let mut file = FileWrite::create(&temp_file_path, RUNTIME.handle())
+        .await
+        .unwrap();
     SESSION
         .write_options()
         .write(&mut file, struct_array.into_array().to_array_stream())
@@ -212,7 +215,9 @@ async fn write_vortex_file_with_encodings() -> NamedTempFile {
     .unwrap();
 
     // Write to file
-    let mut file = async_fs::File::create(&temp_file_path).await.unwrap();
+    let mut file = FileWrite::create(&temp_file_path, RUNTIME.handle())
+        .await
+        .unwrap();
     SESSION
         .write_options()
         .write(&mut file, struct_array.into_array().to_array_stream())
@@ -411,7 +416,7 @@ fn test_duplicate_struct_fields() {
         .into_array();
     let path = create_temp_file();
     RUNTIME.block_on(async {
-        let mut file = async_fs::File::create(&path).await.unwrap();
+        let mut file = FileWrite::create(&path, RUNTIME.handle()).await.unwrap();
         SESSION
             .write_options()
             .with_strategy(Arc::new(FlatLayoutStrategy::default()))

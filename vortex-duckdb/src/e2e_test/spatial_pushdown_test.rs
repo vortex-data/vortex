@@ -15,6 +15,7 @@ use vortex::array::arrays::StructArray;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::io::runtime::BlockingRuntime;
+use vortex::io::std_file::FileWrite;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_spatial::extension::Dimension;
@@ -76,7 +77,7 @@ fn native_point_file(crs: Option<&str>) -> NamedTempFile {
 
         let file = NamedTempFile::with_suffix(".vortex").unwrap();
         let table = StructArray::from_fields(&[("geometry", points)]).unwrap();
-        let mut writer = async_fs::File::create(&file).await.unwrap();
+        let mut writer = FileWrite::create(&file, RUNTIME.handle()).await.unwrap();
         SESSION
             .write_options()
             .write(&mut writer, table.into_array().to_array_stream())
@@ -232,7 +233,7 @@ fn test_geometry_comparisons_remain_in_duckdb() -> anyhow::Result<()> {
         let ids = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
         let table = StructArray::from_fields(&[("id", ids), ("a", left), ("b", right)])?;
         let file = NamedTempFile::with_suffix(".vortex")?;
-        let mut writer = async_fs::File::create(&file).await?;
+        let mut writer = FileWrite::create(&file, RUNTIME.handle()).await?;
         SESSION
             .write_options()
             .write(&mut writer, table.into_array().to_array_stream())

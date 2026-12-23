@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use async_fs::OpenOptions;
 use async_lock::Semaphore;
 use async_lock::SemaphoreGuardArc;
 use futures::StreamExt;
@@ -51,6 +50,7 @@ use vortex::io::object_store::ObjectStoreWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileWrite;
 use vortex::scalar::Scalar;
 use vortex::scalar::ScalarValue;
 use vortex::session::VortexSession;
@@ -457,13 +457,9 @@ pub fn copy_to_initialize_global(
     // Both writers include nested file statistics: DuckLake reads statistics back for every leaf
     // column, including those nested in structs.
     let write_task = if url.scheme() == "file" {
+        let file_handle = handle.clone();
         handle.spawn(async move {
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .create(true)
-                .open(file_path)
-                .await?;
+            let mut writer = FileWrite::create(file_path, file_handle).await?;
             let summary = session
                 .write_options()
                 .include_nested_statistics()

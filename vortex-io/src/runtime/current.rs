@@ -6,14 +6,15 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use async_channel::TryRecvError;
+use async_executor::Task;
 use futures::FutureExt;
 use futures::SinkExt;
 use futures::Stream;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
+use futures_lite::future::block_on;
 use parking_lot::Mutex;
-use smol::block_on;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::runtime::BlockingRuntime;
@@ -183,7 +184,7 @@ pub struct ThreadSafeIterator<T> {
     /// Handle to the task driving the stream. Once the stream ends, the first consumer to
     /// observe it joins the task so a panic raised while driving the stream is re-raised rather
     /// than silently ending the iterator.
-    driver: Arc<Mutex<Option<smol::Task<()>>>>,
+    driver: Arc<Mutex<Option<Task<()>>>>,
 }
 
 // Manual clone implementation since `T` does not need to be `Clone`.
@@ -231,7 +232,7 @@ pub struct PrefetchIterator<T> {
     executor: Arc<SmolExecutor>,
     results: mpsc::Receiver<T>,
     /// Joined once the stream ends so a panic raised while driving it is re-raised.
-    driver: Option<smol::Task<()>>,
+    driver: Option<Task<()>>,
 }
 
 impl<T> Iterator for PrefetchIterator<T> {

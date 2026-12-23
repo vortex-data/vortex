@@ -3,6 +3,7 @@
 
 use std::ops::Deref;
 
+use async_executor::Executor as AsyncExecutor;
 use futures::future::BoxFuture;
 
 use crate::runtime::AbortHandleRef;
@@ -12,27 +13,27 @@ use crate::runtime::blocking_pool::BlockingPool;
 
 /// The async executor and instance-owned blocking pool backing a current-thread runtime.
 pub(crate) struct SmolExecutor {
-    executor: smol::Executor<'static>,
+    executor: AsyncExecutor<'static>,
     blocking_pool: BlockingPool,
 }
 
 impl Default for SmolExecutor {
     fn default() -> Self {
         Self {
-            executor: smol::Executor::new(),
+            executor: AsyncExecutor::new(),
             blocking_pool: BlockingPool::default(),
         }
     }
 }
 
 impl SmolExecutor {
-    pub(crate) fn async_executor(&self) -> &smol::Executor<'static> {
+    pub(crate) fn async_executor(&self) -> &AsyncExecutor<'static> {
         &self.executor
     }
 }
 
 impl Deref for SmolExecutor {
-    type Target = smol::Executor<'static>;
+    type Target = AsyncExecutor<'static>;
 
     fn deref(&self) -> &Self::Target {
         &self.executor

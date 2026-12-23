@@ -30,6 +30,7 @@ use vortex::io::VortexWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::current::CurrentThreadRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileWrite;
 use vortex::session::VortexSession;
 
 static RUNTIME: LazyLock<CurrentThreadRuntime> = LazyLock::new(CurrentThreadRuntime::new);
@@ -138,7 +139,7 @@ pub fn main() -> VortexResult<()> {
 }
 
 async fn write_vortex_file(path: impl AsRef<Path>) -> VortexResult<()> {
-    let mut file = async_fs::File::create(path).await?;
+    let mut file = FileWrite::create(path, RUNTIME.handle()).await?;
 
     let chunk1 = chunk((0..1000).collect(), (0..1000).map(|x| x as f32).collect());
     let chunk2 = chunk(

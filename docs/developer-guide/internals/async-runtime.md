@@ -37,7 +37,8 @@ context is active, it panics. For applications that do not already use Tokio, th
 
 ## CurrentThreadRuntime
 
-The `CurrentThreadRuntime` (CRT) is built on [smol](https://github.com/smol-rs/smol) and provides
+The `CurrentThreadRuntime` (CRT) is built on smol's
+[`async-executor`](https://github.com/smol-rs/async-executor) crate and provides
 a more flexible threading model. Unlike Tokio, the CRT does not spawn its own background threads
 by default. Instead, it relies on the calling thread to drive the executor by calling `block_on`.
 

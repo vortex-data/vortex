@@ -6,6 +6,7 @@
 //! Writes go through an in-flight queue of at most [`WRITE_CHANNEL_CAPACITY`] pending
 //! batches on the same thread that drives the current-thread runtime.
 
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,7 +18,6 @@ use arrow_data::layout;
 use arrow_schema::DataType;
 use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
-use async_fs::File;
 use futures::SinkExt;
 use futures::Stream;
 use futures::StreamExt;
@@ -63,6 +63,7 @@ use vortex::io::object_store::ObjectStoreWrite;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Task;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileWrite;
 use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
 use vortex_arrow::ArrowSessionExt;
@@ -333,12 +334,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeWriter_create(
 
         let writer = match resolved {
             ResolvedStore::Path(path) => {
-                let file = RUNTIME.block_on(async {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        async_fs::create_dir_all(parent).await?;
-                    }
-                    Ok::<_, VortexError>(File::create(path).await?)
-                })?;
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(VortexError::from)?;
+                }
+                let file = RUNTIME
+                    .block_on(FileWrite::create(path, RUNTIME.handle()))
+                    .map_err(VortexError::from)?;
                 NativeWriter::start(session, arrow_schema, write_schema, write_options, file)
             }
             ResolvedStore::ObjectStore(store, path) => {

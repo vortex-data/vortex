@@ -20,7 +20,6 @@ all-features = true
 [dependencies]
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
-async-fs = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 mimalloc = { workspace = true, optional = true }

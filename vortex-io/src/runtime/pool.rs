@@ -2,12 +2,10 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
+use async_channel::Sender;
+use futures_lite::future::block_on;
 use parking_lot::Mutex;
-use smol::block_on;
 use vortex_error::VortexExpect;
 use vortex_utils::parallelism::get_available_parallelism;
 
@@ -50,19 +48,15 @@ impl CurrentThreadWorkerPool {
         if n > current {
             // Spawn new workers
             for _ in current..n {
-                let shutdown = Arc::new(AtomicBool::new(false));
+                let (shutdown, shutdown_rx) = async_channel::bounded(1);
                 let executor = Arc::clone(&self.executor);
-                let shutdown_clone = Arc::clone(&shutdown);
 
                 std::thread::Builder::new()
                     .name("vortex-current-thread-worker".to_string())
                     .spawn(move || {
-                        // Run the executor with a sleeping future that checks for shutdown
-                        block_on(executor.run(async move {
-                            while !shutdown_clone.load(Ordering::Relaxed) {
-                                smol::Timer::after(Duration::from_millis(100)).await;
-                            }
-                        }))
+                        // Nothing is ever sent, so this drives the executor until the worker's
+                        // handle closes the channel.
+                        _ = block_on(executor.run(shutdown_rx.recv()));
                     })
                     .vortex_expect("Failed to spawn current thread worker");
 
@@ -87,13 +81,13 @@ struct PoolState {
 }
 
 struct WorkerHandle {
-    /// The shutdown flag indicating that the worker should stop.
-    shutdown: Arc<AtomicBool>,
+    /// Closed to tell the worker to stop.
+    shutdown: Sender<()>,
 }
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.close();
     }
 }
 
@@ -101,6 +95,7 @@ impl Drop for WorkerHandle {
 mod tests {
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
     use std::time::Instant;
 
     use super::*;
@@ -119,9 +114,9 @@ mod tests {
             .expect("background worker should complete spawned task");
     }
 
-    fn wait_for_worker_exit(shutdown: &Arc<AtomicBool>) {
+    fn wait_for_worker_exit(shutdown: &Sender<()>) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Arc::strong_count(shutdown) > 1 {
+        while shutdown.receiver_count() > 0 {
             assert!(
                 Instant::now() < deadline,
                 "worker thread did not exit after shutdown"
@@ -135,19 +130,19 @@ mod tests {
         let runtime = CurrentThreadRuntime::new();
         let pool = runtime.new_pool();
         pool.set_workers(1);
-        let shutdown = Arc::clone(&pool.state.lock().workers[0].shutdown);
+        let shutdown = pool.state.lock().workers[0].shutdown.clone();
 
         run_task(&runtime);
 
         // Dropping an unused clone must leave the surviving owner's worker running.
         drop(pool.clone());
         assert_eq!(pool.worker_count(), 1);
-        assert!(!shutdown.load(Ordering::Relaxed));
+        assert!(!shutdown.is_closed());
         run_task(&runtime);
 
         // Dropping the last owner must shut down workers.
         drop(pool);
-        assert!(shutdown.load(Ordering::Relaxed));
+        assert!(shutdown.is_closed());
         wait_for_worker_exit(&shutdown);
     }
 }

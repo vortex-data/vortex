@@ -7,7 +7,7 @@ use crate::runtime::Handle;
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     #[cfg(feature = "smol")]
     {
-        smol::block_on(future)
+        futures_lite::future::block_on(future)
     }
     #[cfg(not(feature = "smol"))]
     {
