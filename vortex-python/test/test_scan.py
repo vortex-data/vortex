@@ -46,6 +46,20 @@ def test_execute_row_range(vxscan: RepeatedScan) -> None:
     assert rows == [record(x) for x in range(10, 20)]
 
 
+def test_execute_indices(vxfile: vx.VortexFile, vxscan: RepeatedScan) -> None:
+    for idx in [[0, 10, 999], [5, 500], []]:
+        arr = vx.array(pa.array(idx, type=pa.uint64()))
+        rows = [row for batch in vxscan.execute(indices=arr) for row in batch.to_pylist()]
+        assert rows == [record(x) for x in idx]
+
+    ranged = vxscan.execute(row_range=(10, 30), indices=vx.array([5, 12, 25, 40])).read_all().to_pylist()
+    assert ranged == [record(12), record(25)]
+
+    preselected = vxfile.to_repeated_scan(indices=vx.array([1, 5, 10, 20]))
+    intersected = preselected.execute(indices=vx.array([5, 15, 20])).read_all().to_pylist()
+    assert intersected == [record(5), record(20)]
+
+
 def test_scalar_at(vxscan: RepeatedScan) -> None:
     scalar = vxscan.scalar_at(10)
     assert scalar.as_py() == {

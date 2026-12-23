@@ -3,10 +3,13 @@
 
 //! Defines a selection mask over a scan.
 
+use std::cmp::Ordering;
 use std::ops::Not;
 use std::ops::Range;
 
 use vortex_buffer::BitBufferMut;
+use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
@@ -97,6 +100,113 @@ impl Selection {
             }
         }
     }
+
+    /// Return the intersection of `self` and `other`, selecting only rows included by both.
+    pub fn intersect(self, other: &Selection) -> Selection {
+        match (self, other) {
+            (Selection::All, other) => other.clone(),
+            (this, Selection::All) => this,
+            (Selection::IncludeByIndex(a), Selection::IncludeByIndex(b)) => {
+                let (shorter, longer) = if a.len() <= b.len() { (&a, b) } else { (b, &a) };
+                let filtered = Buffer::from_iter(
+                    shorter
+                        .iter()
+                        .copied()
+                        .filter(|idx| longer.as_slice().binary_search(idx).is_ok()),
+                );
+                // SAFETY: `filtered` is a subsequence of a `StrictSortedBuffer`.
+                Selection::IncludeByIndex(unsafe { StrictSortedBuffer::new_unchecked(filtered) })
+            }
+            (Selection::IncludeByIndex(include), other) => {
+                let filtered =
+                    Buffer::from_iter(include.iter().copied().filter(|&idx| other.contains(idx)));
+                // SAFETY: `filtered` is a subsequence of a `StrictSortedBuffer`.
+                Selection::IncludeByIndex(unsafe { StrictSortedBuffer::new_unchecked(filtered) })
+            }
+            (other, Selection::IncludeByIndex(include)) => {
+                let filtered =
+                    Buffer::from_iter(include.iter().copied().filter(|&idx| other.contains(idx)));
+                // SAFETY: `filtered` is a subsequence of a `StrictSortedBuffer`.
+                Selection::IncludeByIndex(unsafe { StrictSortedBuffer::new_unchecked(filtered) })
+            }
+            (Selection::IncludeRoaring(a), Selection::IncludeRoaring(b)) => {
+                Selection::IncludeRoaring(a & b)
+            }
+            (Selection::IncludeRoaring(a), Selection::ExcludeByIndex(exclude)) => {
+                Selection::IncludeRoaring(roaring_without_sorted(a, exclude.as_slice()))
+            }
+            (Selection::ExcludeByIndex(exclude), Selection::IncludeRoaring(b)) => {
+                Selection::IncludeRoaring(roaring_without_sorted(b.clone(), exclude.as_slice()))
+            }
+            (Selection::IncludeRoaring(a), Selection::ExcludeRoaring(b)) => {
+                Selection::IncludeRoaring(a - b)
+            }
+            (Selection::ExcludeRoaring(a), Selection::IncludeRoaring(b)) => {
+                Selection::IncludeRoaring(b - a)
+            }
+            (Selection::ExcludeByIndex(a), Selection::ExcludeByIndex(b)) => {
+                Selection::ExcludeByIndex(union_strict_sorted(a.as_slice(), b.as_slice()))
+            }
+            (Selection::ExcludeRoaring(mut a), Selection::ExcludeByIndex(b)) => {
+                a.extend(b.iter().copied());
+                Selection::ExcludeRoaring(a)
+            }
+            (Selection::ExcludeByIndex(a), Selection::ExcludeRoaring(b)) => {
+                let mut out = b.clone();
+                out.extend(a.iter().copied());
+                Selection::ExcludeRoaring(out)
+            }
+            (Selection::ExcludeRoaring(a), Selection::ExcludeRoaring(b)) => {
+                Selection::ExcludeRoaring(a | b)
+            }
+        }
+    }
+}
+
+/// Remove every index in the strictly sorted slice `exclude` from `roaring`.
+fn roaring_without_sorted(
+    mut roaring: roaring::RoaringTreemap,
+    exclude: &[u64],
+) -> roaring::RoaringTreemap {
+    if (exclude.len() as u64) <= roaring.len() {
+        for &idx in exclude {
+            roaring.remove(idx);
+        }
+        roaring
+    } else {
+        roaring
+            .into_iter()
+            .filter(|idx| exclude.binary_search(idx).is_err())
+            .collect()
+    }
+}
+
+/// Compute the strictly sorted union of two strictly sorted slices.
+fn union_strict_sorted(left: &[u64], right: &[u64]) -> StrictSortedBuffer<u64> {
+    let mut out = BufferMut::with_capacity(left.len() + right.len());
+    let (mut left_idx, mut right_idx) = (0, 0);
+    while left_idx < left.len() && right_idx < right.len() {
+        match left[left_idx].cmp(&right[right_idx]) {
+            Ordering::Less => {
+                out.push(left[left_idx]);
+                left_idx += 1;
+            }
+            Ordering::Greater => {
+                out.push(right[right_idx]);
+                right_idx += 1;
+            }
+            Ordering::Equal => {
+                out.push(left[left_idx]);
+                left_idx += 1;
+                right_idx += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&left[left_idx..]);
+    out.extend_from_slice(&right[right_idx..]);
+    // SAFETY: Merging two strictly increasing slices while deduplicating equal values yields a
+    // strictly increasing buffer.
+    unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) }
 }
 
 /// Build the mask of positions within `range` that are set in `roaring`.
@@ -576,6 +686,38 @@ mod tests {
             for mask in [buffer_mask, roaring_mask] {
                 assert_eq!(mask.row_range(), range);
                 assert_eq!(mask.mask().values().unwrap().indices(), &[0, 1, 3, 5, 7, 9]);
+            }
+        }
+
+        #[test]
+        fn test_intersect_all_variant_combinations() {
+            let left_set = [1u64, 3, 5, 7, 9, 12];
+            let right_set = [2u64, 3, 5, 8, 12, 15];
+
+            let variants = |set: &[u64]| -> Vec<Selection> {
+                let roaring: RoaringTreemap = set.iter().copied().collect();
+                vec![
+                    Selection::All,
+                    include(set.iter().copied()),
+                    exclude(set.iter().copied()),
+                    Selection::IncludeRoaring(roaring.clone()),
+                    Selection::ExcludeRoaring(roaring),
+                ]
+            };
+
+            let lefts = variants(&left_set);
+            let rights = variants(&right_set);
+            for a in &lefts {
+                for b in &rights {
+                    let intersected = a.clone().intersect(b);
+                    for row in 0..20 {
+                        assert_eq!(
+                            intersected.contains(row),
+                            a.contains(row) && b.contains(row),
+                            "mismatch at row {row} for {a:?} ∩ {b:?}",
+                        );
+                    }
+                }
             }
         }
     }

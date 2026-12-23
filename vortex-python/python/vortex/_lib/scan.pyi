@@ -3,8 +3,8 @@
 
 from typing import final
 
-from vortex import ArrayIterator
-
+from .arrays import Array
+from .iter import ArrayIterator
 from .scalar import Scalar
 
 @final
@@ -14,5 +14,6 @@ class RepeatedScan:
         *,
         start: int | None = None,
         stop: int | None = None,
+        indices: Array | None = None,
     ) -> ArrayIterator: ...
     def scalar_at(self, index: int) -> Scalar: ...

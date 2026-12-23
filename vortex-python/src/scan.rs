@@ -10,9 +10,12 @@ use vortex::array::VortexSessionExecute;
 use vortex::error::VortexResult;
 use vortex::layout::scan::repeated_scan::RepeatedScan;
 use vortex::scalar::Scalar;
+use vortex::scan::selection::Selection;
 
+use crate::arrays::PyArrayRef;
 use crate::current_runtime;
 use crate::error::PyVortexResult;
+use crate::file::row_indices;
 use crate::install_module;
 use crate::iter::PyArrayIterator;
 use crate::scalar::PyScalar;
@@ -36,11 +39,12 @@ pub struct PyRepeatedScan {
 
 #[pymethods]
 impl PyRepeatedScan {
-    #[pyo3(signature = (*, start = None, stop = None))]
+    #[pyo3(signature = (*, start = None, stop = None, indices = None))]
     fn execute(
         slf: Bound<Self>,
         start: Option<u64>,
         stop: Option<u64>,
+        indices: Option<PyArrayRef>,
     ) -> PyVortexResult<PyArrayIterator> {
         let row_count = slf.get().row_count;
         let row_range = match (start, stop) {
@@ -49,12 +53,16 @@ impl PyRepeatedScan {
             (None, Some(stop)) => Some(0..stop),
             (None, None) => None,
         };
+        let selection = match row_indices(slf.py(), indices)? {
+            Some(indices) => Selection::IncludeByIndex(indices),
+            None => Selection::All,
+        };
 
         let scan = Arc::clone(&slf.get().scan);
         slf.py().detach(move || {
             let runtime = current_runtime();
             Ok(PyArrayIterator::new(Box::new(
-                scan.execute_array_iter(row_range, &runtime)?,
+                scan.execute_array_iter_with_selection(row_range, selection, &runtime)?,
             )))
         })
     }

@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import final
 
 from ._lib import scan as _scan
+from ._lib.arrays import Array
 from ._lib.iter import ArrayIterator
 from ._lib.scalar import Scalar
 
@@ -23,6 +24,7 @@ class RepeatedScan:
         self,
         *,
         row_range: tuple[int, int] | None = None,
+        indices: Array | None = None,
     ) -> ArrayIterator:
         """Execute the scan returning a :class:`vortex.ArrayIterator`.
 
@@ -30,6 +32,9 @@ class RepeatedScan:
         ----------
         row_range : tuple[int, int] | None
             Tuple is interpreted as [start, stop).
+        indices : :class:`vortex.Array` | None
+            Sorted, non-null row indices to read, intersected with ``row_range`` and any indices
+            configured when preparing this scan.
 
         Examples
         --------
@@ -65,7 +70,7 @@ class RepeatedScan:
             start, stop = None, None
         else:
             start, stop = row_range
-        return self._scan.execute(start=start, stop=stop)
+        return self._scan.execute(start=start, stop=stop, indices=indices)
 
     def scalar_at(self, index: int) -> Scalar:
         """Fetch a scalar from the scan returning a :class:`vortex.Scalar`.
