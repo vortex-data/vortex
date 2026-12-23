@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use rstest::rstest;
 use smallvec::smallvec;
-use static_assertions::assert_impl_all;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
@@ -51,7 +50,10 @@ use crate::stats::Stat;
 use crate::stats::StatsProviderExt;
 use crate::validity::Validity;
 
-assert_impl_all!(ExecutionCtx: Send, Sync);
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ExecutionCtx>();
+};
 
 fn noop_execute_parent(
     _child: &ArrayRef,

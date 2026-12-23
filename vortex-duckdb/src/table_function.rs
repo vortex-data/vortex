@@ -14,7 +14,6 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 use parking_lot::Mutex;
 use prost::Message;
-use static_assertions::assert_impl_all;
 use tracing::debug;
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::array::ArrayRef;
@@ -101,7 +100,11 @@ pub(crate) struct BindState {
     // Any of files present in scan lack a footer
     pub no_footer_caches: bool,
 }
-assert_impl_all!(BindState: Send, Clone);
+
+const _: () = {
+    const fn assert_send_clone<T: Send + Clone>() {}
+    assert_send_clone::<BindState>();
+};
 
 impl BindState {
     pub fn empty() -> Self {
@@ -212,7 +215,11 @@ pub struct AggregateState {
     pub output_row_written: bool,
     pub partials: Vec<Partials>,
 }
-assert_impl_all!(GlobalState: Send, Sync);
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<GlobalState>();
+};
 
 /// A unit of scan work that one thread takes at a time.
 pub enum Split {

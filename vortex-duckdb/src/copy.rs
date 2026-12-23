@@ -17,7 +17,6 @@ use futures::future::Shared;
 use object_store::ObjectStore;
 use object_store::registry::ObjectStoreRegistry;
 use parking_lot::Mutex;
-use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
 use vortex::aggregate_fn::EmptyOptions;
@@ -74,7 +73,11 @@ pub struct CopyFunctionBind {
     fields: StructFields,
     session: VortexSession,
 }
-assert_impl_all!(CopyFunctionBind: Send, Clone);
+
+const _: () = {
+    const fn assert_send_clone<T: Send + Clone>() {}
+    assert_send_clone::<CopyFunctionBind>();
+};
 
 /// The compressed field sizes and the statistics columns are computed once here rather than per
 /// column, since DuckDB queries statistics one column at a time.
@@ -98,7 +101,11 @@ pub struct CopyFunctionGlobal {
     flush_signal: Mutex<Option<FlushSignal>>,
     flush_tasks: AtomicUsize,
 }
-assert_impl_all!(CopyFunctionGlobal: Send, Sync);
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CopyFunctionGlobal>();
+};
 
 pub fn copy_to_bind(
     column_names: &[String],

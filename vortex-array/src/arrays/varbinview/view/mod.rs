@@ -8,8 +8,6 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
 
-use static_assertions::assert_eq_align;
-use static_assertions::assert_eq_size;
 use vortex_error::VortexExpect;
 
 /// A view over a variable-length binary value.
@@ -40,10 +38,12 @@ pub union BinaryView {
     pub(crate) _ref: Ref,
 }
 
-assert_eq_align!(BinaryView, u128);
-assert_eq_size!(BinaryView, [u8; 16]);
-assert_eq_size!(Inlined, [u8; 16]);
-assert_eq_size!(Ref, [u8; 16]);
+const _: () = {
+    assert!(align_of::<BinaryView>() == align_of::<u128>());
+    assert!(size_of::<BinaryView>() == 16);
+    assert!(size_of::<Inlined>() == 16);
+    assert!(size_of::<Ref>() == 16);
+};
 
 /// Variant of a [`BinaryView`] that holds an inlined value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
