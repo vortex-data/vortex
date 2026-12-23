@@ -35,9 +35,10 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::max::Max;
-use crate::min_max::MinMax;
 use crate::min_max::columnar_min_max;
 use crate::min_max::min_max;
+use crate::min_max::supports_min_max;
+use crate::min_max::supports_min_max_state;
 
 /// Field name for the bounded maximum upper-bound value in the partial state.
 pub const BOUNDED_MAX_BOUND: &str = "bound";
@@ -154,8 +155,8 @@ impl AggregateFnVTable for BoundedMax {
         })
     }
 
-    fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supported_dtype(options, input_dtype).map(DType::as_nullable)
+    fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max(input_dtype).then(|| input_dtype.as_nullable())
     }
 
     fn can_satisfy(
@@ -184,8 +185,8 @@ impl AggregateFnVTable for BoundedMax {
         }
     }
 
-    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supported_dtype(options, input_dtype).map(make_bounded_max_partial_dtype)
+    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max_state(input_dtype).then(|| make_bounded_max_partial_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -335,12 +336,6 @@ fn merge_max(partial: &mut BoundedMaxPartial, max: Scalar, max_bytes: usize) -> 
         None => partial.unknown(),
     }
     Ok(())
-}
-
-fn supported_dtype<'a>(_options: &BoundedMaxOptions, input_dtype: &'a DType) -> Option<&'a DType> {
-    MinMax
-        .return_dtype(&NumericalAggregateOpts::default(), input_dtype)
-        .map(|_| input_dtype)
 }
 
 fn truncate_max(value: Scalar, max_bytes: usize) -> VortexResult<Option<Scalar>> {

@@ -25,7 +25,6 @@ mod plugin;
 mod pruning;
 mod reader;
 mod schema;
-pub(crate) use schema::lacks_min_max_kernel;
 #[cfg(test)]
 mod tests;
 pub mod writer;

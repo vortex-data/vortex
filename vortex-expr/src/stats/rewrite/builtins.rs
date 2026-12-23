@@ -99,7 +99,7 @@ impl StatDerivation for LiteralStatDerivation {
         _session: &VortexSession,
     ) -> Option<BoundExpression> {
         let scalar = expr.as_::<Literal>();
-        aggregate_fn.return_dtype(scalar.dtype())?;
+        aggregate_fn.state_dtype(scalar.dtype())?;
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
             if scalar_is_nan(scalar) {
                 return None;

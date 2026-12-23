@@ -10,8 +10,8 @@ mod decimal;
 pub use vortex_array::arrays::decimal::valid_range;
 mod extension;
 mod fixed_size_binary;
-mod fixed_size_list;
 mod primitive;
+mod uuid_shim;
 mod varbinview;
 
 use std::ops::Range;
@@ -53,10 +53,9 @@ use self::bool::accumulate_bool;
 use self::decimal::accumulate_decimal;
 use self::extension::accumulate_extension;
 use self::fixed_size_binary::accumulate_fixed_size_binary;
-use self::fixed_size_list::accumulate_fixed_size_list;
 use self::primitive::accumulate_primitive;
+use self::uuid_shim::is_list_backed_uuid;
 use self::varbinview::accumulate_varbinview;
-use crate::fixed_size_bytes::is_fixed_size_bytes;
 
 static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "max"]));
 
@@ -68,8 +67,8 @@ static NAMES: LazyLock<FieldNames> = LazyLock::new(|| FieldNames::from(["min", "
 /// extrema NaN, including for extensions with float storage. An exact [`Stat::NaNCount`] avoids
 /// scanning for NaNs.
 ///
-/// Among lists, only fixed-size lists of non-nullable `u8` are supported. They compare
-/// lexicographically by unsigned byte, like fixed-size binary values.
+/// Lists and fixed-size lists are unsupported. UUID is a temporary exception: it compares by its
+/// storage bytes until it is backed by `FixedSizeBinary`.
 ///
 /// The result uses the non-nullable input dtype when possible.
 ///
@@ -325,7 +324,7 @@ fn minmax_value_dtype(dtype: &DType) -> DType {
     dtype.try_as_nonnullable().unwrap_or_else(|| dtype.clone())
 }
 
-fn supports_min_max_binding(dtype: &DType) -> bool {
+pub(crate) fn supports_min_max_state(dtype: &DType) -> bool {
     match dtype {
         DType::Bool(_)
         | DType::Primitive(..)
@@ -336,19 +335,21 @@ fn supports_min_max_binding(dtype: &DType) -> bool {
         | DType::Extension(..) => true,
         // Pruning can use list bounds even when the canonical list has no kernel.
         DType::List(element, _) | DType::FixedSizeList(element, ..) => {
-            supports_min_max_binding(element)
+            supports_min_max_state(element)
         }
         _ => false,
     }
 }
 
 /// Whether [`min_max`] can compute extrema for `dtype`.
+///
+/// Lists and fixed-size lists are unsupported, except as the storage of UUID.
 pub fn supports_min_max(dtype: &DType) -> bool {
     match dtype {
-        DType::Extension(ext) => supports_min_max(ext.storage_dtype()),
-        DType::List(..) => false,
-        DType::FixedSizeList(..) => is_fixed_size_bytes(dtype),
-        _ => supports_min_max_binding(dtype),
+        // TODO(connor)[FSB]: Remove the UUID shim once UUID is backed by `FixedSizeBinary`.
+        DType::Extension(ext) => is_list_backed_uuid(ext) || supports_min_max(ext.storage_dtype()),
+        DType::List(..) | DType::FixedSizeList(..) => false,
+        _ => supports_min_max_state(dtype),
     }
 }
 
@@ -375,11 +376,11 @@ impl AggregateFnVTable for MinMax {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        supports_min_max_binding(input_dtype).then(|| make_minmax_dtype(input_dtype))
+        supports_min_max(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
 
-    fn partial_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        self.return_dtype(options, input_dtype)
+    fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+        supports_min_max_state(input_dtype).then(|| make_minmax_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -518,9 +519,6 @@ impl AggregateFnVTable for MinMax {
                 Canonical::Extension(e) => accumulate_extension(args, partial, e, ctx),
                 Canonical::FixedSizeBinary(f) => {
                     accumulate_fixed_size_binary(args, partial, f, ctx)
-                }
-                Canonical::FixedSizeList(f) if is_fixed_size_bytes(f.dtype()) => {
-                    accumulate_fixed_size_list(args, partial, f, ctx)
                 }
                 Canonical::Null(_) => Ok(()),
                 Canonical::Union(_) => {
@@ -1296,58 +1294,42 @@ mod tests {
     }
 
     #[rstest]
-    #[case::min(Stat::Min, 9, 1)]
-    #[case::max(Stat::Max, 1, 9)]
-    fn uncached_list_batch_fails_after_a_cached_bound(
+    fn cached_list_bounds_do_not_enable_aggregation(
         #[values(false, true)] wrap_in_extension: bool,
-        #[case] stat: Stat,
-        #[case] cached_value: i32,
-        #[case] uncached_value: i32,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let first = list_scalar(cached_value, wrap_in_extension)?;
-        let second = list_scalar(uncached_value, wrap_in_extension)?;
+        let scalar = list_scalar(1, wrap_in_extension)?;
+        let array = ConstantArray::new(scalar.clone(), 1).into_array();
+        let value = scalar.into_value().expect("non-null list");
+        for stat in [Stat::Min, Stat::Max] {
+            array
+                .statistics()
+                .set(stat, Precision::Exact(value.clone()));
+            let aggregate = stat_aggregate_fn(stat).expect("min and max are aggregates");
+            assert!(aggregate.aggregate(&array, &mut ctx).is_err());
+        }
 
-        let cached = ConstantArray::new(first.clone(), 1).into_array();
-        let uncached = ConstantArray::new(second, 1).into_array();
-        let value = first
-            .value()
-            .vortex_expect("list_scalar builds a non-null list");
-        cached
-            .statistics()
-            .set(stat, Precision::Exact(value.clone()));
-
-        let aggregate = stat_aggregate_fn(stat).vortex_expect("both test cases use min or max");
-        let mut acc = aggregate.accumulator(cached.dtype())?;
-
-        acc.accumulate(&cached, &mut ctx)?;
-        assert_eq!(acc.final_scalar()?, first);
-
-        let err = acc
-            .accumulate(&uncached, &mut ctx)
-            .expect_err("the uncached list has no min/max kernel");
-
-        assert!(err.to_string().contains("min_max kernel"), "{err}");
-        assert_eq!(compute_stat(&uncached, stat, &mut ctx)?, None);
-
+        let options = NumericalAggregateOpts::default();
+        assert!(Accumulator::try_new(MinMax, options, array.dtype().clone()).is_err());
+        assert!(min_max(&array, &mut ctx, options).is_err());
         Ok(())
     }
 
     #[test]
-    fn list_and_fixed_size_list_return_dtype() {
+    fn list_bounds_only_have_a_stored_state_dtype() {
         let element_dtype = DType::Primitive(PType::I32, Nullability::Nullable);
         let list_dtype = DType::List(Arc::new(element_dtype.clone()), Nullability::Nullable);
         let fixed_size_list_dtype =
             DType::FixedSizeList(Arc::new(element_dtype), 1, Nullability::Nullable);
 
-        assert_eq!(
-            MinMax.return_dtype(&NumericalAggregateOpts::default(), &list_dtype),
-            Some(make_minmax_dtype(&list_dtype))
-        );
-        assert_eq!(
-            MinMax.return_dtype(&NumericalAggregateOpts::default(), &fixed_size_list_dtype),
-            Some(make_minmax_dtype(&fixed_size_list_dtype))
-        );
+        let options = NumericalAggregateOpts::default();
+        for dtype in [list_dtype, fixed_size_list_dtype] {
+            assert!(MinMax.return_dtype(&options, &dtype).is_none());
+            assert_eq!(
+                MinMax.partial_dtype(&options, &dtype),
+                Some(make_minmax_dtype(&dtype))
+            );
+        }
     }
 
     #[test]
@@ -1370,6 +1352,14 @@ mod tests {
         )?
         .into_array();
 
+        let byte_list_array = FixedSizeListArray::try_new(
+            buffer![1u8, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+
         let constant = ConstantArray::new(list_scalar(1, false)?, 2).into_array();
         let all_null = ConstantArray::new(Scalar::null(constant.dtype().clone()), 2).into_array();
         let variant = Scalar::null(DType::Variant(Nullability::Nullable));
@@ -1378,6 +1368,7 @@ mod tests {
         for array in [
             list_array,
             fixed_size_list_array,
+            byte_list_array,
             constant,
             all_null,
             null_variant,

@@ -49,7 +49,6 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutWriterContext;
 use crate::layouts::zoned::default_bounded_stat_max_bytes;
-use crate::layouts::zoned::lacks_min_max_kernel;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
@@ -398,8 +397,7 @@ impl StatsAccumulator {
             // stat's absence from the result. Check the dtypes first: a failed `accumulator` call
             // builds an error, and an error captures a backtrace, which is expensive for wide
             // schemas.
-            if lacks_min_max_kernel(aggregate_fn, &acc_dtype)
-                || aggregate_fn.return_dtype(&acc_dtype).is_none()
+            if aggregate_fn.return_dtype(&acc_dtype).is_none()
                 || aggregate_fn.state_dtype(&acc_dtype).is_none()
             {
                 continue;
@@ -1125,6 +1123,11 @@ mod tests {
 
     #[rstest]
     #[case::list(DType::list(i32_dtype(), Nullability::Nullable))]
+    #[case::fixed_size_bytes(DType::FixedSizeList(
+        Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
+        16,
+        Nullability::Nullable,
+    ))]
     #[case::extension({
         let list = DType::list(i32_dtype(), Nullability::Nullable);
         DType::Extension(ordered_extension_dtype(list))

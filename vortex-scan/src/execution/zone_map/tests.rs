@@ -29,6 +29,7 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
@@ -382,9 +383,28 @@ fn float_min_max_stat_fn_requires_nan_count() {
 }
 
 #[test]
+fn stored_byte_list_max_still_prunes() -> VortexResult<()> {
+    let max = Max.bind(NumericalAggregateOpts::skip_nans());
+    let bounds = FixedSizeListArray::try_new(
+        buffer![1u8, 2, 0, 0].into_array(),
+        2,
+        Validity::from_iter([true, false]),
+        2,
+    )?
+    .into_array();
+    let column_dtype = bounds.dtype().clone();
+    assert!(max.accumulator(&column_dtype).is_err());
+    let table = StructArray::from_fields(&[(max.to_string(), bounds)])?;
+    let zone_map = ZoneMap::try_new(column_dtype, table, Arc::new([max.clone()]), 4, 8)?;
+
+    let mask = prune(&zone_map, &is_null(stat(root(), max)))?;
+    assert_eq!(mask, Mask::from_iter([false, true]));
+    Ok(())
+}
+
+#[test]
 fn fixed_size_list_min_max_stat_fn_lowers_to_unknown_mask() {
-    // Regression test for issue #8189: Min/Max is defined for FixedSizeList<T>
-    // when T is orderable. If the zone map does not carry the requested stat,
+    // Regression test for issue #8189: If the zone map does not carry the requested stat,
     // lowering should produce an unknown typed null rather than rejecting the dtype.
     let elem_dtype = Arc::new(DType::Decimal(
         DecimalDType::new(10, 2),

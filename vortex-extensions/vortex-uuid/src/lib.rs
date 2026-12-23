@@ -16,8 +16,8 @@
 //! [`initialize`] registers the extension dtype, the [`parse_uuid`] (`vortex.parse_uuid`) and
 //! [`format_uuid`] (`vortex.format_uuid`) scalar functions, the Arrow import/export plugins that
 //! map it to Arrow's `arrow.uuid` extension type over `FixedSizeBinary[16]` storage, and
-//! `is_sorted` and `min_max` over its storage, since big-endian bytes order like the UUIDs they
-//! encode.
+//! `is_sorted` over its storage, since big-endian bytes order like the UUIDs they encode.
+//! `min_max` compares the same bytes.
 //!
 //! [RFC 4122]: https://www.rfc-editor.org/rfc/rfc4122
 //! [canonical UUID extension]: https://arrow.apache.org/docs/format/CanonicalExtensions.html#uuid
@@ -30,6 +30,9 @@ mod vtable;
 pub use metadata::UuidMetadata;
 pub use text::format_uuid;
 pub use text::parse_uuid;
+use vortex_aggregates::is_sorted::IsSorted;
+use vortex_array::aggregate_fn::ExtensionStoragePushdown;
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::dtype::session::DTypeSessionExt;
 use vortex_array::session::SessionRegisterExt;
 use vortex_arrow::ArrowSessionExt;
@@ -44,13 +47,15 @@ pub struct Uuid;
 /// This registers the `vortex.uuid` extension dtype, the `vortex.parse_uuid` and
 /// `vortex.format_uuid` scalar functions (constructed via [`parse_uuid`] and [`format_uuid`]), and
 /// the Arrow exporter and importer for Arrow's canonical `arrow.uuid` extension type. UUIDs are
-/// stored big-endian, so they compare like their storage bytes, and `is_sorted` and `min_max` are
-/// pushed down into the storage.
+/// stored big-endian, so they compare like their storage bytes: `is_sorted` is pushed down into
+/// the storage, and `min_max` compares the bytes directly.
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(Uuid);
     session.register_scalar_fn(text::ParseUuid);
     session.register_scalar_fn(text::FormatUuid);
-    vortex_aggregates::register_storage_ordered(session, Uuid);
+    session
+        .aggregate_fns()
+        .register(ExtensionStoragePushdown::new(IsSorted, Uuid));
     session.arrow().register_extension(Uuid);
 }
 
@@ -64,6 +69,7 @@ mod tests {
     use vortex_aggregates::is_sorted::IsSortedOptions;
     use vortex_aggregates::min_max::MinMax;
     use vortex_aggregates::min_max::MinMaxResult;
+    use vortex_aggregates::min_max::supports_min_max;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
@@ -137,17 +143,14 @@ mod tests {
     }
 
     #[test]
-    fn initialize_registers_order_aggregates() {
+    fn initialize_registers_is_sorted_pushdown() {
         let session = uuid_session();
-        for id in [
-            ExtensionStoragePushdown::new(IsSorted, Uuid).id(),
-            ExtensionStoragePushdown::new(MinMax, Uuid).id(),
-        ] {
-            assert!(
-                session.aggregate_fns().find_plugin(&id).is_some(),
-                "{id} is not registered"
-            );
-        }
+        let id = ExtensionStoragePushdown::new(IsSorted, Uuid).id();
+
+        assert!(
+            session.aggregate_fns().find_plugin(&id).is_some(),
+            "{id} is not registered"
+        );
     }
 
     #[rstest]
@@ -177,8 +180,10 @@ mod tests {
     fn min_max_orders_by_bytes() -> VortexResult<()> {
         let session = uuid_session();
         let column = uuid_column(&[Some(7), None, Some(0xff), Some(3)])?;
+        assert!(supports_min_max(column.dtype()));
+
         let mut acc = Accumulator::try_new(
-            ExtensionStoragePushdown::new(MinMax, Uuid),
+            MinMax,
             NumericalAggregateOpts::default(),
             column.dtype().clone(),
         )?;
@@ -196,13 +201,9 @@ mod tests {
                 Nullability::NonNullable,
             )
         };
-        assert_eq!(
-            MinMaxResult::from_scalar(&acc.finish()?)?,
-            Some(MinMaxResult {
-                min: uuid(3),
-                max: uuid(0xff),
-            })
-        );
+        let result = MinMaxResult::from_scalar(&acc.finish()?)?.expect("some UUIDs are not null");
+        assert_eq!(result.min.as_extension().to_storage_scalar(), uuid(3));
+        assert_eq!(result.max.as_extension().to_storage_scalar(), uuid(0xff));
         Ok(())
     }
 }

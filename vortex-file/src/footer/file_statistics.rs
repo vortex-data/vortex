@@ -398,6 +398,10 @@ fn aggregate_stats_from_partials(
         let partial_dtype = aggregate_fn.state_dtype(dtype).ok_or_else(|| {
             vortex_err!("aggregate {aggregate_fn} does not support field dtype {dtype}")
         })?;
+        // Old list bounds have a state dtype for zone pruning but cannot be finalized.
+        if aggregate_fn.return_dtype(dtype).is_none() {
+            continue;
+        }
         let partial = ScalarValue::from_proto_bytes(bytes, &partial_dtype, session)?;
         let partial = Scalar::try_new(partial_dtype, partial)?;
         aggregates.push(AggregateStat::try_from_partial(
@@ -888,6 +892,26 @@ mod tests {
         encode_varint(partial.len() as u64, &mut prefixed);
         prefixed.extend_from_slice(&partial);
         Ok((options, prefixed))
+    }
+
+    #[test]
+    fn skip_list_min_and_read_the_next_field() -> VortexResult<()> {
+        let element = Arc::new(DType::from(PType::U8));
+        let bytes = DType::FixedSizeList(element, 2, Nullability::Nullable);
+        let dtype = DType::struct_(
+            [("key", bytes), ("col", i32_dtype())],
+            Nullability::NonNullable,
+        );
+        let (options, known_partial) = min_spec_and_partial(7)?;
+        // The reader should skip the list bound by length without decoding its payload.
+        let mut partials = vec![3, 0xde, 0xad, 0xbe];
+        partials.extend_from_slice(&known_partial);
+        let bytes = raw_file_stats(&[("vortex.min", &options)], &[&[0]], &[0, 0], &partials);
+
+        let read = read_raw(&bytes, &dtype)?;
+        assert!(read.get(0).0.get(&min_fn()).is_absent());
+        assert_eq!(value(read.get(1).0, &min_fn()), Precision::exact(7i32));
+        Ok(())
     }
 
     #[test]
