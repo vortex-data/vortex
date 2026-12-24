@@ -487,12 +487,14 @@ fn payload_width(scalar: &Scalar) -> u64 {
                 .map(|(k, v)| payload_width(&k) + payload_width(&v))
                 .sum::<u64>()
         }
-        DType::Struct(..) => scalar
+        DType::Struct(fields, _) => scalar
             .as_struct()
             .fields_iter()
             .into_iter()
             .flatten()
-            .map(|field| payload_width(&field))
+            .zip(fields.names().iter())
+            // Variant objects carry dynamic keys, unlike a column with a fixed struct schema.
+            .map(|(field, name)| 4 + name.len() as u64 + payload_width(&field))
             .sum(),
         DType::Union(..) => 1 + scalar.as_union().child().as_ref().map_or(0, payload_width),
         DType::Variant(_) => 1 + scalar.as_variant().value().map_or(0, payload_width),
@@ -692,6 +694,20 @@ mod tests {
             scalar_width(&Scalar::null(DType::Variant(Nullability::Nullable))),
             1
         );
+    }
+
+    #[test]
+    fn object_budget_counts_key_bytes_independently_of_storage_nullability() {
+        let width = |key: &str, nullability| {
+            let field = Scalar::utf8("v", nullability);
+            let fields = [(key, field.dtype().clone())].into_iter().collect();
+            let object = Scalar::struct_(DType::Struct(fields, nullability), vec![field]);
+            scalar_width(&Scalar::variant(object))
+        };
+        let short = width("k", Nullability::NonNullable);
+        assert_eq!(short, 1 + 4 + 1 + 4 + 1);
+        assert_eq!(width("k", Nullability::Nullable), short);
+        assert_eq!(width("long_key", Nullability::Nullable), short + 7);
     }
 
     #[test]
