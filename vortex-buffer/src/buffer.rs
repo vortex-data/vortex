@@ -168,7 +168,15 @@ impl<T> Buffer<T> {
         }
     }
 
-    pub(crate) fn from_dropped_allocation(
+    /// Transfer ownership of initialized elements to a shared buffer.
+    ///
+    /// # Safety
+    ///
+    /// The byte offset must be in bounds for the allocation. Starting there, the
+    /// allocation must contain `length` initialized elements of `T`, aligned for
+    /// both `T` and `alignment`. No other owner may mutate or drop those elements.
+    /// An empty allocation requires zero offset and length.
+    pub(crate) unsafe fn from_dropped_allocation(
         allocation: Allocation,
         offset: usize,
         length: usize,
@@ -1111,7 +1119,9 @@ where
             // SAFETY: `from_dropped_allocation` wraps the allocation in `DroppedAllocation`, which
             // drops all `length` initialized elements before `Allocation` deallocates the memory.
             let allocation = unsafe { Allocation::from_vec_unchecked(value) };
-            Self::from_dropped_allocation(allocation, 0, length, alignment)
+            // SAFETY: The consumed Vec owned its aligned allocation and initialized
+            // the first `length` elements. Its destructor no longer runs.
+            unsafe { Self::from_dropped_allocation(allocation, 0, length, alignment) }
         } else {
             Self::from_allocation(Allocation::from_vec(value), 0, length, alignment)
         }

@@ -1010,7 +1010,11 @@ impl<T> BufferMut<T> {
         // and any initialized `T` elements to the returned `Buffer`.
         let allocation = unsafe { std::ptr::read(&raw const this.allocation) };
         if const { std::mem::needs_drop::<T>() } {
-            Buffer::from_dropped_allocation(allocation, offset, this.length, this.alignment)
+            // SAFETY: The live slice starts at this aligned offset and contains
+            // `length` initialized elements. ManuallyDrop relinquishes their sole owner.
+            unsafe {
+                Buffer::from_dropped_allocation(allocation, offset, this.length, this.alignment)
+            }
         } else {
             Buffer::from_allocation(allocation, offset, this.length, this.alignment)
         }

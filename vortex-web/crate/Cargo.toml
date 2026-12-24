@@ -42,7 +42,7 @@ arrow-buffer = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 vortex = { path = "../../vortex", default-features = false }
-vortex-arrow = { workspace = true }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false }
 
 [lints]
 workspace = true

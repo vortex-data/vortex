@@ -158,6 +158,7 @@ impl VortexFile {
     }
 
     /// The user-defined metadata segments loaded for this file.
+    #[cfg(feature = "multi")]
     pub(crate) fn metadata(&self) -> &Arc<HashMap<String, ByteBuffer>> {
         &self.metadata
     }

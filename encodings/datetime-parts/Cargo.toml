@@ -33,10 +33,10 @@ divan = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-error = { workspace = true }
-vortex-fastlanes = { workspace = true }
-vortex-sparse = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-error = { path = "../../vortex-error", default-features = false }
+vortex-fastlanes = { path = "../fastlanes", default-features = false }
+vortex-sparse = { path = "../sparse", default-features = false }
 
 [[bench]]
 name = "date_time_parts_decode"
