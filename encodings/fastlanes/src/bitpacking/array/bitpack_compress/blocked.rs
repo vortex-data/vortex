@@ -197,6 +197,7 @@ fn bitpack_blocked_primitive<T: NativePType + BitPacking>(
 }
 
 /// Gather the valid values of `array` that are wider than the bit width of their 1024-value block.
+#[inline(never)]
 fn gather_blocked_patches(
     array: &PrimitiveArray,
     bit_widths: &[u8],
@@ -221,6 +222,7 @@ fn gather_blocked_patches(
     })
 }
 
+#[inline(always)]
 fn gather_blocked_patches_typed<T, I>(
     values: &[T],
     bit_widths: &[u8],
@@ -236,18 +238,15 @@ where
     let mut patch_values = BufferMut::<T>::with_capacity(num_exceptions_hint);
     let mut chunk_offsets = BufferMut::<u64>::with_capacity(bit_widths.len());
 
-    let mut bit_width = 0;
-    for ((idx, value), valid) in values.iter().enumerate().zip(validity_mask.iter()) {
-        if idx % FL_CHUNK_SIZE == 0 {
-            // Record the patch index offset and bit width of each block.
-            chunk_offsets.push(patch_values.len() as u64);
-            bit_width = bit_widths[idx / FL_CHUNK_SIZE];
-        }
-
-        if valid && (value.leading_zeros() as usize) < T::PTYPE.bit_width() - usize::from(bit_width)
-        {
-            indices.push(I::from(idx).vortex_expect("cast index from usize"));
-            patch_values.push(*value);
+    for (block, (chunk, &width)) in values.chunks(FL_CHUNK_SIZE).zip(bit_widths).enumerate() {
+        chunk_offsets.push(patch_values.len() as u64);
+        let required_zeros = T::PTYPE.bit_width() - usize::from(width);
+        for (offset, value) in chunk.iter().enumerate() {
+            let idx = block * FL_CHUNK_SIZE + offset;
+            if (value.leading_zeros() as usize) < required_zeros && validity_mask.value(idx) {
+                indices.push(I::from(idx).vortex_expect("cast index from usize"));
+                patch_values.push(*value);
+            }
         }
     }
 
