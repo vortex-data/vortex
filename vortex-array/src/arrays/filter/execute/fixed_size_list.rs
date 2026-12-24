@@ -99,7 +99,10 @@ fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) 
 
     let elements = elements.freeze();
     if cache_slices {
-        Mask::from_buffer_with_slices(elements, slices)
+        // SAFETY: scaling nonempty, ordered, disjoint runs by a positive list size
+        // preserves their order and bounds. These are exactly the ranges filled above
+        // in the initially empty bitmap.
+        unsafe { Mask::from_buffer_with_slices_unchecked(elements, slices) }
     } else {
         Mask::from_buffer(elements)
     }

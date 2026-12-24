@@ -12100,6 +12100,7 @@ dependencies = [
  "rand 0.10.5",
  "rstest",
  "serde",
+ "serde_test",
  "vortex-bench-support",
  "vortex-buffer",
  "vortex-error",

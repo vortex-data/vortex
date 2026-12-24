@@ -446,8 +446,7 @@ fn mask_from_buffer_with_slices(
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic]
+#[should_panic(expected = "Slices must cover every set bit of the buffer")]
 fn mask_from_buffer_with_slices_missing_set_bit() {
     Mask::from_buffer_with_slices(
         BitBuffer::from_iter([true, true, false, true]),
@@ -456,13 +455,44 @@ fn mask_from_buffer_with_slices_missing_set_bit() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic]
+#[should_panic(expected = "is not fully set in the buffer")]
 fn mask_from_buffer_with_slices_unset_bit() {
     Mask::from_buffer_with_slices(
         BitBuffer::from_iter([true, false, false, true]),
         vec![(0, 2)],
     );
+}
+
+#[test]
+fn test_mask_from_buffer_with_slices_rejects_invalid_slices() {
+    let assert_panics = |f: fn()| {
+        assert!(std::panic::catch_unwind(f).is_err());
+    };
+
+    // Out-of-bounds slice end.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(BitBuffer::from_iter([true, true]), vec![(0, 3)]);
+    });
+    // Unsorted slices.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(
+            BitBuffer::from_iter([true, false, true, false]),
+            vec![(2, 3), (0, 1)],
+        );
+    });
+    // Overlapping slices.
+    assert_panics(|| {
+        Mask::from_buffer_with_slices(
+            BitBuffer::from_iter([true, true, true, false]),
+            vec![(0, 2), (1, 3)],
+        );
+    });
+
+    // Valid unchecked construction coalesces adjacent slices.
+    let buf = BitBuffer::from_iter([false, true, true, true, false]);
+    // SAFETY: `(1, 2)` and `(2, 4)` are sorted, non-overlapping, in-bounds, and cover all set bits.
+    let mask = unsafe { Mask::from_buffer_with_slices_unchecked(buf, vec![(1, 2), (2, 4)]) };
+    assert_eq!(mask.slices(), AllOr::Some(&[(1, 4)][..]));
 }
 
 #[test]
@@ -665,4 +695,146 @@ fn selection_filters_like_bitmap(
         .collect::<Vec<_>>();
     let filtered = filter_buffer(data, selection, BufferAllocatorRef::static_ref());
     assert_eq!(filtered.as_slice(), expected.as_slice());
+}
+
+#[test]
+fn test_mask_value_out_of_bounds_panics() {
+    let values_mask = Mask::from_buffer(BitBuffer::from_iter([true, false, true]));
+    for (mask, bad_idx) in [
+        (Mask::new_true(0), 0),
+        (Mask::new_false(0), 0),
+        (Mask::new_true(3), 3),
+        (Mask::new_false(3), 3),
+        (values_mask, 3),
+    ] {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mask.value(bad_idx))).is_err()
+        );
+    }
+}
+
+#[test]
+fn test_mask_valid_counts_for_indices_rejects_unsorted_and_oob() {
+    let masks = [
+        Mask::new_true(3),
+        Mask::new_false(3),
+        Mask::from_buffer(BitBuffer::from_iter([true, false, true])),
+    ];
+    for mask in &masks {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mask.valid_counts_for_indices(&[2, 1])
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                mask.valid_counts_for_indices(&[0, 4])
+            }))
+            .is_err()
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_tests {
+    use serde_test::Token;
+    use serde_test::assert_de_tokens_error;
+    use serde_test::assert_tokens;
+    use vortex_buffer::BitBuffer;
+
+    use crate::Mask;
+    use crate::MaskValues;
+
+    fn values(bytes: &'static [u8], len: u64, count: u64, density: f64) -> Vec<Token> {
+        vec![
+            Token::Struct {
+                name: "MaskValues",
+                len: 3,
+            },
+            Token::Str("buffer"),
+            Token::Struct {
+                name: "BitBuffer",
+                len: 3,
+            },
+            Token::Str("buffer"),
+            Token::Bytes(bytes),
+            Token::Str("offset"),
+            Token::U64(0),
+            Token::Str("len"),
+            Token::U64(len),
+            Token::StructEnd,
+            Token::Str("true_count"),
+            Token::U64(count),
+            Token::Str("density"),
+            Token::F64(density),
+            Token::StructEnd,
+        ]
+    }
+
+    fn wrapped(mut tokens: Vec<Token>) -> Vec<Token> {
+        tokens.insert(
+            0,
+            Token::NewtypeVariant {
+                name: "Mask",
+                variant: "Values",
+            },
+        );
+        tokens
+    }
+
+    #[test]
+    fn mask_tokens_round_trip() {
+        for len in [0, 7] {
+            for (mask, variant) in [
+                (Mask::new_true(len), "AllTrue"),
+                (Mask::new_false(len), "AllFalse"),
+            ] {
+                assert_tokens(
+                    &mask,
+                    &[
+                        Token::NewtypeVariant {
+                            name: "Mask",
+                            variant,
+                        },
+                        Token::U64(len as u64),
+                    ],
+                );
+            }
+        }
+        let mask = Mask::from_buffer(BitBuffer::from_iter([true, false, true, true, false]));
+        assert_tokens(&mask, &wrapped(values(&[13], 5, 3, 0.6)));
+    }
+
+    #[test]
+    fn rejects_invalid_mask_values() {
+        for count in [1, 4] {
+            let tokens = values(&[13], 5, count, count as f64 / 5.0);
+            let error =
+                format!("MaskValues true_count ({count}) does not match BitBuffer true_count (3)");
+            assert_de_tokens_error::<MaskValues>(&tokens, &error);
+            assert_de_tokens_error::<Mask>(&wrapped(tokens), &error);
+        }
+        for (bytes, count) in [(&[0u8], 0), (&[31u8], 5)] {
+            assert_de_tokens_error::<MaskValues>(
+                &values(bytes, 5, count, count as f64 / 5.0),
+                &format!(
+                    "MaskValues must have 0 < true_count < len, got true_count={count}, len=5"
+                ),
+            );
+        }
+        for density in [f64::NAN, f64::INFINITY, 0.9] {
+            assert_de_tokens_error::<MaskValues>(
+                &values(&[13], 5, 3, density),
+                &format!("MaskValues density ({density}) does not match true_count / len (0.6)"),
+            );
+        }
+        // Deserialization fails at the end of the inner buffer.
+        let mut invalid = wrapped(values(&[255], 20, 8, 0.4));
+        invalid.truncate(11);
+        assert_de_tokens_error::<Mask>(
+            &invalid,
+            "ByteBuffer (len=1) not large enough to back BitBuffer with offset 0 and len 20",
+        );
+    }
 }
