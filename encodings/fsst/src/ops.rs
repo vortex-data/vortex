@@ -13,9 +13,11 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 
 use crate::FSST;
 use crate::FSSTArrayExt;
+use crate::canonical::ends_in_escape;
 
 /// The codes array is rebuilt from the codes buffer and the offsets slot on every read, so a
 /// repeated probe keeps one probe over it and the offsets child keeps its preparation.
@@ -44,6 +46,10 @@ impl OperationsVTable<FSST> for FSST {
                 .execute_scalar(index, ctx)?,
         };
         let binary_datum = compressed.as_binary().value().vortex_expect("non-null");
+        vortex_ensure!(
+            !ends_in_escape(binary_datum),
+            "FSST codes end in an escape code without its literal byte"
+        );
 
         let decoded_buffer = ByteBuffer::from(array.decompressor().decompress(binary_datum));
         match array.dtype() {
