@@ -22,7 +22,13 @@
 //! it.
 
 mod cipher;
+mod layout;
 mod resolver;
+#[allow(
+    dead_code,
+    reason = "Connected by the next encryption stack change in #12789"
+)]
+mod strategy;
 
 use std::fmt;
 use std::fmt::Debug;
@@ -38,6 +44,7 @@ use vortex_error::vortex_err;
 use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
+pub(crate) use self::layout::*;
 pub(crate) use self::resolver::*;
 use crate::Footer;
 use crate::flatbuffers::footer as fb;

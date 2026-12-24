@@ -89,10 +89,6 @@ impl FooterDeserializer {
 
     /// Resolve keys through `resolver`, which the file's segment source shares, so that each key
     /// is retrieved once per opened file.
-    #[allow(
-        dead_code,
-        reason = "Connected by the next encryption stack change in #12788"
-    )]
     pub(crate) fn with_resolver(mut self, resolver: Arc<CipherResolver>) -> Self {
         self.resolver = resolver;
         self
