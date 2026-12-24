@@ -451,3 +451,6 @@ mod cutter_tests {
         assert_eq!(fnv1a, 0xa4c0_4d9d_bc7e_8bbd);
     }
 }
+
+#[cfg(test)]
+mod tests;
