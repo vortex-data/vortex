@@ -24,18 +24,10 @@ use vortex_layout::sequence::SequenceId;
 /// The writer aligns the segment at its write position and records where it put it. It drops the
 /// reservation after it writes the segment, so the bytes of a segment are always in the buffered
 /// bytes or in the bytes written.
-pub(crate) struct SegmentBuffer {
-    bytes: PendingBytes,
-    alignment: Alignment,
-    reservation: BackpressureReservation,
-}
-
-/// The bytes of a segment sent from a [`BufferedSegmentSink`] to the file.
-enum PendingBytes {
-    Ready(Vec<ByteBuffer>),
-    /// A segment that is still being sealed. It is sent in order before the seal starts, so
-    /// that segments can be sealed in parallel and still be written in order.
-    Sealing(oneshot::Receiver<VortexResult<ByteBuffer>>),
+pub(crate) enum SegmentBuffer {
+    Ready(ResolvedSegment),
+    /// Reserve the position in file order before sealing starts.
+    Sealing(oneshot::Receiver<VortexResult<ResolvedSegment>>),
 }
 
 /// A segment that is ready to write.
@@ -48,20 +40,12 @@ pub(crate) struct ResolvedSegment {
 impl SegmentBuffer {
     /// Wait for the bytes of the segment.
     pub(crate) async fn resolve(self) -> VortexResult<ResolvedSegment> {
-        let buffers = match self.bytes {
-            PendingBytes::Ready(buffers) => buffers,
-            PendingBytes::Sealing(receiver) => vec![
-                receiver
-                    .await
-                    .map_err(|_| vortex_err!("Segment seal was cancelled"))??,
-            ],
-        };
-
-        Ok(ResolvedSegment {
-            buffers,
-            alignment: self.alignment,
-            reservation: self.reservation,
-        })
+        match self {
+            Self::Ready(segment) => Ok(segment),
+            Self::Sealing(receiver) => receiver
+                .await
+                .map_err(|_| vortex_err!("Segment seal was cancelled"))?,
+        }
     }
 }
 
@@ -138,11 +122,11 @@ impl SegmentSink for BufferedSegmentSink {
         // and reports why itself.
         drop(
             self.segments
-                .send(SegmentBuffer {
-                    bytes: PendingBytes::Ready(buffers),
+                .send(SegmentBuffer::Ready(ResolvedSegment {
+                    buffers,
                     alignment,
                     reservation,
-                })
+                }))
                 .await,
         );
 
@@ -161,18 +145,24 @@ impl SegmentSink for BufferedSegmentSink {
         // Reserve the segment's place in the stream, then release the ordering before sealing,
         // so that later segments, of this column or others, are not held up by it.
         let (sealed_tx, sealed_rx) = oneshot::channel();
-        drop(
-            self.segments
-                .send(SegmentBuffer {
-                    bytes: PendingBytes::Sealing(sealed_rx),
-                    alignment,
-                    reservation,
-                })
-                .await,
-        );
+        drop(self.segments.send(SegmentBuffer::Sealing(sealed_rx)).await);
         drop(sequence_id);
 
-        let sealed = seal(segment_id, buffers);
+        let sealed = seal(segment_id, buffers).map(|bytes| {
+            // Keep the input charged throughout sealing. Hand the writer a
+            // reservation for the actual output, including any nonce and tag.
+            let size = bytes.len() as u64;
+            let reservation = if size == reservation.bytes() {
+                reservation
+            } else {
+                self.backpressure.reserve_buffered(size)
+            };
+            ResolvedSegment {
+                buffers: vec![bytes],
+                alignment,
+                reservation,
+            }
+        });
         let failed = sealed.is_err();
 
         // The file writer reports the error it receives, before it awaits the layout. If it
@@ -242,9 +232,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sealing_charges_input_then_output() -> VortexResult<()> {
+        let tracker = Backpressure::new();
+        let (send, recv) = bounded(1);
+        let sink = BufferedSegmentSink::new(send, tracker.clone());
+        let during = tracker.clone();
+        let seal: SegmentSeal = Arc::new(move |_, _| {
+            assert_eq!(during.buffered_bytes(), 8);
+            Ok(ByteBuffer::zeroed(36))
+        });
+        sink.write_sealed(
+            SequenceId::root().advance(),
+            vec![ByteBuffer::zeroed(8)],
+            seal,
+        )
+        .await?;
+        assert_eq!(tracker.buffered_bytes(), 36);
+        let segment = recv
+            .recv()
+            .await
+            .map_err(|e| vortex_err!("{e}"))?
+            .resolve()
+            .await?;
+        assert_eq!(tracker.buffered_bytes(), 36);
+        drop(segment);
+        assert_eq!(tracker.buffered_bytes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sealed_segments_are_sealed_with_their_ids_in_order() -> VortexResult<()> {
         let (send, recv) = bounded(4);
-        let sink = BufferedSegmentSink::new(send, Backpressure::new());
+        let tracker = Backpressure::new();
+        let sink = BufferedSegmentSink::new(send, tracker.clone());
 
         // The seal replaces the bytes with the segment id, so the test sees which id it got.
         let seal: SegmentSeal =
@@ -267,6 +287,7 @@ mod tests {
         let (first, second, third) = futures::try_join!(first, second, third)?;
         assert_eq!((*first, *second, *third), (0, 1, 2));
 
+        assert_eq!(tracker.buffered_bytes(), 4 + 8 + 4);
         let mut written = Vec::new();
         for _ in 0..3 {
             let segment = recv
@@ -277,6 +298,7 @@ mod tests {
                 .await?;
             written.push(segment.buffers);
         }
+        assert_eq!(tracker.buffered_bytes(), 0);
         assert_eq!(written[0], vec![ByteBuffer::copy_from(0u32.to_le_bytes())]);
         assert_eq!(written[1], vec![ByteBuffer::zeroed(8)]);
         assert_eq!(written[2], vec![ByteBuffer::copy_from(2u32.to_le_bytes())]);
