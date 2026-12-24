@@ -88,7 +88,11 @@ impl_big_cast!(i16, to_i16);
 impl_big_cast!(i32, to_i32);
 impl_big_cast!(i64, to_i64);
 impl_big_cast!(i128, to_i128);
-impl_big_cast!(#[inline(always)] i256, to_i256);
+impl_big_cast!(
+    #[inline(always)]
+    i256,
+    to_i256
+);
 
 #[cfg(test)]
 mod tests {
