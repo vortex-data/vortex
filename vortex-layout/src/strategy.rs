@@ -13,7 +13,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutId;
 use crate::LayoutRef;
-use crate::layouts::compressed::PlanReuseScope;
+use crate::layouts::compressed::CompressionScope;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -29,7 +29,7 @@ pub struct LayoutWriterContext {
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     backpressure: Backpressure,
-    plan_reuse_scope: Option<PlanReuseScope>,
+    compression_scope: CompressionScope,
 }
 
 impl LayoutWriterContext {
@@ -45,7 +45,7 @@ impl LayoutWriterContext {
             allowed_aggregates: None,
             allowed_layouts: None,
             backpressure,
-            plan_reuse_scope: None,
+            compression_scope: CompressionScope::new(),
         }
     }
 
@@ -86,33 +86,17 @@ impl LayoutWriterContext {
             .is_none_or(|allowed| allowed.contains(layout))
     }
 
-    /// Makes compressing strategies below this write share forked column compressors through
-    /// `scope`, for example across the runs of a dictionary layout.
-    pub(crate) fn with_plan_reuse_scope(mut self, scope: PlanReuseScope) -> Self {
-        self.plan_reuse_scope = Some(scope);
-        self
-    }
-
     /// Derives a child context scoped to a deterministic logical sub-stream `branch`, so sibling
-    /// streams with the same dtype each keep their own forked column compressor across runs.
-    pub(crate) fn with_plan_reuse_branch(&self, branch: u64) -> Self {
+    /// streams with the same dtype each keep their own forked column compressor while still
+    /// sharing this write's global compression state.
+    pub(crate) fn with_compression_branch(&self, branch: u64) -> Self {
         let mut child = self.clone();
-        child.plan_reuse_scope = child
-            .plan_reuse_scope
-            .as_ref()
-            .map(|scope| scope.child(branch));
+        child.compression_scope = child.compression_scope.child(branch);
         child
     }
 
-    /// Returns a context detached from any parent plan reuse scope (for strategies that split a
-    /// stream into independent per-chunk child writes).
-    pub(crate) fn without_plan_reuse_scope(mut self) -> Self {
-        self.plan_reuse_scope = None;
-        self
-    }
-
-    pub(crate) fn plan_reuse_scope(&self) -> Option<&PlanReuseScope> {
-        self.plan_reuse_scope.as_ref()
+    pub(crate) fn compression_scope(&self) -> &CompressionScope {
+        &self.compression_scope
     }
 
     /// Returns the array serialization context.

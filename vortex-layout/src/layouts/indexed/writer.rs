@@ -532,7 +532,7 @@ impl LayoutStrategy for IndexedStrategy {
         let data_layout = self
             .data
             .write_stream(
-                ctx.with_plan_reuse_branch(0),
+                ctx.with_compression_branch(0),
                 Arc::clone(&segment_sink),
                 stream,
                 data_eof,
@@ -577,7 +577,7 @@ impl LayoutStrategy for IndexedStrategy {
             let layout = self
                 .index
                 .write_stream(
-                    ctx.with_plan_reuse_branch((index_pos + 1) as u64),
+                    ctx.with_compression_branch((index_pos + 1) as u64),
                     Arc::clone(&segment_sink),
                     content.sequenced(content_ptr),
                     child_eof,

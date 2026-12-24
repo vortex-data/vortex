@@ -63,7 +63,6 @@ use crate::LayoutWriterContext;
 use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
-use crate::layouts::compressed::PlanReuseScope;
 use crate::layouts::dict::DictLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -189,9 +188,12 @@ impl LayoutStrategy for DictStrategy {
             None => (None, None), // empty stream
             Some(sample) => {
                 let mut exec_ctx = session.create_execution_ctx();
-                let compressed = self
+                let probe_compressor = self
                     .probe_compressor
-                    .compress_chunk(&sample, &mut exec_ctx)?;
+                    .fork_write()
+                    .or_else(|| self.probe_compressor.fork())
+                    .unwrap_or_else(|| Arc::clone(&self.probe_compressor));
+                let compressed = probe_compressor.compress_chunk(&sample, &mut exec_ctx)?;
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
@@ -233,11 +235,6 @@ impl LayoutStrategy for DictStrategy {
         // Each of these pairs becomes a child dict layout.
         let runs = DictionaryTransformer::new(dict_stream);
 
-        // The runs of one column are similar, so their codes streams share a forked compressor,
-        // and so do their values streams.
-        let codes_scope = PlanReuseScope::new();
-        let values_scope = PlanReuseScope::new();
-
         let handle = session.handle();
         let dtype2 = dtype.clone();
         let child_layouts = stream! {
@@ -253,10 +250,13 @@ impl LayoutStrategy for DictStrategy {
                 };
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
+                // Runs of one column share deterministic branches (0 = codes, 1 = values)
+                // within the write's CompressionScope so run 1 reuses run 0's per-column
+                // compressor while sharing write-scoped global state across columns.
                 let ctx2 = ctx
                     .clone()
                     .with_child_scope()
-                    .with_plan_reuse_scope(codes_scope.clone());
+                    .with_compression_branch(0);
                 if let Some((uncompressed, compressed)) = codes_probe {
                     ctx2.backpressure().record_ratio(uncompressed, compressed);
                 }
@@ -277,7 +277,7 @@ impl LayoutStrategy for DictStrategy {
                 let ctx2 = ctx
                     .clone()
                     .with_child_scope()
-                    .with_plan_reuse_scope(values_scope.clone());
+                    .with_compression_branch(1);
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let dtype2 = dtype2.clone();
                 let session2 = session.clone();

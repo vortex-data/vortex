@@ -178,12 +178,12 @@ impl LayoutStrategy for VariantStrategy {
                     let (sender, receiver) = bounded(1);
                     let input =
                         SequentialStreamAdapter::new(array.dtype().clone(), receiver).sendable();
-                    let writer = Arc::clone(if shredding.is_some() {
-                        &self.storage
+                    let (writer, branch) = if shredding.is_some() {
+                        (Arc::clone(&self.storage), 0)
                     } else {
-                        &self.fallback
-                    });
-                    let ctx = ctx.clone();
+                        (Arc::clone(&self.fallback), 1)
+                    };
+                    let ctx = ctx.with_compression_branch(branch);
                     let sink = Arc::clone(&segment_sink);
                     let run_eof = eof.split_off();
                     let session = session.clone();

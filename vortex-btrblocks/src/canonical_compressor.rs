@@ -55,8 +55,14 @@ impl BtrBlocksCompressor {
         BtrBlocksCompressorBuilder::from_session(session).build()
     }
 
-    /// Creates an independent [`BtrBlocksCompressor`] with freshly forked stateful schemes and
-    /// empty node state.
+    /// Creates an independent column [`BtrBlocksCompressor`] sharing this instance's write-scoped
+    /// global state while starting with empty per-column node state.
+    pub fn fork_column(&self) -> Self {
+        Self(self.0.fork_column())
+    }
+
+    /// Creates a fresh [`BtrBlocksCompressor`] for a new independent write with empty write-scoped
+    /// global state and empty per-column node state.
     pub fn fork_fresh(&self) -> Self {
         Self(self.0.fork_fresh())
     }
@@ -78,6 +84,10 @@ impl Compressor for BtrBlocksCompressor {
 
     fn fork(&self) -> Option<Arc<dyn Compressor>> {
         Compressor::fork(&self.0)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn Compressor>> {
+        Compressor::fork_write(&self.0)
     }
 }
 

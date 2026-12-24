@@ -20,6 +20,7 @@ pub(crate) use cascade::exact_uncompressed_size;
 pub use ordered::OrderedCompressor;
 pub(crate) use plan_reuse::NodeState;
 pub use plan_reuse::PlanReuseOptions;
+pub(crate) use plan_reuse::SharedState;
 pub(crate) use plan_reuse::compression_ratio;
 pub(crate) use plan_reuse::ratio_within;
 pub use sample::aligned_chunk_slices;
@@ -43,8 +44,10 @@ use crate::scheme::SchemeId;
 /// A (potentially stateful) array compressor.
 ///
 /// One instance may compress multiple chunks of a single logical column, including concurrently
-/// across threads. Call [`Self::fork`] to obtain an independent instance with fresh mutable state
-/// for another column or child slot.
+/// across threads. Call [`Self::fork_write`] when starting a new independent write (resetting
+/// both write-scoped global state and per-column state), and [`Self::fork`] to obtain an
+/// independent column or child compressor within the same write scope (sharing write-scoped
+/// global state with fresh per-column state).
 pub trait Compressor: Debug + Send + Sync + 'static {
     /// Compresses `array`, optionally reusing and updating internal state.
     ///
@@ -53,10 +56,22 @@ pub trait Compressor: Debug + Send + Sync + 'static {
     /// Returns an error if canonicalization or compression fails.
     fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Creates an independent compressor with fresh mutable state and the same configuration.
+    /// Creates an independent compressor for another column or child slot within the same write
+    /// scope.
     ///
-    /// Stateless compressors inherit the default (`None`), allowing callers to share one [`Arc`].
+    /// The forked instance starts with fresh per-column state while sharing this compressor's
+    /// write-scoped global state. Stateless compressors inherit the default (`None`), allowing
+    /// callers to share one [`Arc`].
     fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        None
+    }
+
+    /// Creates a fresh compressor for a new independent write scope, resetting both write-scoped
+    /// global state and per-column state while preserving immutable configuration and scheme
+    /// templates.
+    ///
+    /// Compressors without write-scoped global state inherit the default (`None`).
+    fn fork_write(&self) -> Option<Arc<dyn Compressor>> {
         None
     }
 }
@@ -68,6 +83,10 @@ impl Compressor for Arc<dyn Compressor> {
 
     fn fork(&self) -> Option<Arc<dyn Compressor>> {
         self.as_ref().fork()
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn Compressor>> {
+        self.as_ref().fork_write()
     }
 }
 
@@ -101,10 +120,13 @@ pub(crate) const VALIDITY_SCHEME_ID: SchemeId = SchemeId {
 /// embedding a custom fixed scheme list or testing scheme interactions.
 #[derive(Debug, Clone)]
 pub struct CascadingCompressor {
-    /// Template schemes cloned/forked for each cascade node.
+    /// Shared global scheme templates used across all columns and cascade nodes.
     schemes: Vec<Arc<dyn Scheme>>,
 
-    /// Root node state tree shared by clones of this compressor instance.
+    /// Write-scoped global scheme state shared across columns forked from the same write.
+    shared: Arc<SharedState>,
+
+    /// Root node state tree shared by clones of this column compressor instance.
     root: Arc<NodeState>,
 
     /// Descendant exclusion rules for the compressor's own cascading (e.g. excluding Dict from
@@ -149,10 +171,12 @@ impl CascadingCompressor {
         }];
         let schemes: Vec<Arc<dyn Scheme>> =
             schemes.into_iter().map(IntoScheme::into_scheme).collect();
+        let shared = SharedState::new();
         let root = NodeState::new();
 
         Self {
             schemes,
+            shared,
             root,
             root_exclusions,
             child_policy: None,
@@ -188,10 +212,23 @@ impl CascadingCompressor {
         self.plan_reuse
     }
 
-    /// Creates an independent compressor with the same configuration and empty per-column state.
+    /// Creates an independent column compressor sharing this instance's write-scoped global state
+    /// while starting with empty per-column node state.
+    pub fn fork_column(&self) -> Self {
+        self.fork_with_shared(Arc::clone(&self.shared))
+    }
+
+    /// Creates a fresh compressor for a new independent write with empty write-scoped global
+    /// state and empty per-column node state.
     pub fn fork_fresh(&self) -> Self {
+        self.fork_with_shared(SharedState::new())
+    }
+
+    /// Forks this compressor with fresh per-column node state attached to `shared`.
+    pub(crate) fn fork_with_shared(&self, shared: Arc<SharedState>) -> Self {
         Self {
             schemes: self.schemes.clone(),
+            shared: Arc::clone(&shared),
             root: NodeState::new(),
             root_exclusions: self.root_exclusions.clone(),
             child_policy: self.child_policy.clone(),
@@ -201,7 +238,7 @@ impl CascadingCompressor {
             variant_storage: self
                 .variant_storage
                 .as_ref()
-                .map(|storage| Arc::new(storage.fork_fresh())),
+                .map(|storage| Arc::new(storage.fork_with_shared(shared))),
         }
     }
 
@@ -240,6 +277,12 @@ impl Compressor for CascadingCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        self.plan_reuse
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn Compressor>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn Compressor>> {
         self.plan_reuse
             .is_some()
             .then(|| Arc::new(self.fork_fresh()) as Arc<dyn Compressor>)

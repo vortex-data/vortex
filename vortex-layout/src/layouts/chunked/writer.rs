@@ -54,11 +54,13 @@ impl LayoutStrategy for ChunkedLayoutStrategy {
         // We spawn each child to allow parallelism when processing chunks.
         let stream = stream! {
             let mut stream = stream;
+            let mut chunk_index: u64 = 0;
             while let Some(chunk) = stream.next().await {
                 let chunk_eof = eof.split_off();
 
                 let chunk_strategy = Arc::clone(&chunk_strategy);
-                let ctx = ctx.clone().without_plan_reuse_scope();
+                let ctx = ctx.with_compression_branch(chunk_index);
+                chunk_index += 1;
                 let segment_sink = Arc::clone(&segment_sink);
                 let dtype = dtype2.clone();
                 let session = session.clone();

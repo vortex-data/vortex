@@ -41,21 +41,40 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-type SlotMap = FxHashMap<(Vec<u64>, DType), Arc<ColumnCompressorSlot>>;
+type WriteMap = FxHashMap<usize, WriteCompressorEntry>;
+type SlotMap = FxHashMap<(usize, Vec<u64>, DType), Arc<ColumnCompressorSlot>>;
 
-/// Shared table of forked per-column compressors scoped to a group of related layout runs
-/// (such as dictionary runs of one column).
+/// Write-scoped compressor forked once per distinct template plugin within a single write.
+struct WriteCompressorEntry {
+    /// Pins the template `Arc` alive so its pointer identity cannot be reused during this write.
+    _template: Arc<dyn CompressorPlugin>,
+    /// Write-scoped compressor returned by [`CompressorPlugin::fork_write`], if any.
+    write_base: Option<Arc<dyn CompressorPlugin>>,
+}
+
+#[derive(Default)]
+struct CompressionScopeInner {
+    write_compressors: RwLock<WriteMap>,
+    slots: RwLock<SlotMap>,
+}
+
+/// Write-scoped compression state shared by every strategy participating in a single layout or
+/// file write.
 ///
-/// Sibling sub-streams derive distinct [`Self::child`] branches so streams with the same dtype
-/// keep independent compressors while repeated runs of the same branch share one forked instance.
+/// Each distinct template [`CompressorPlugin`] gets at most one write-scoped instance per write
+/// via [`CompressorPlugin::fork_write`], and each logical column branch `(template, path, dtype)`
+/// forks an independent per-column compressor from that write-scoped instance via
+/// [`CompressorPlugin::fork`]. Sibling columns therefore share write-scoped global scheme state
+/// while keeping isolated per-column state, and repeated runs of the same branch (such as
+/// dictionary runs) share one per-column compressor and chunk-0 warmup gate.
 #[derive(Clone, Default)]
-pub(crate) struct PlanReuseScope {
-    slots: Arc<RwLock<SlotMap>>,
+pub(crate) struct CompressionScope {
+    inner: Arc<CompressionScopeInner>,
     path: Vec<u64>,
 }
 
-impl PlanReuseScope {
-    /// Creates a fresh root scope.
+impl CompressionScope {
+    /// Creates a fresh root scope for a single write.
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -66,31 +85,60 @@ impl PlanReuseScope {
         path.extend_from_slice(&self.path);
         path.push(branch);
         Self {
-            slots: Arc::clone(&self.slots),
+            inner: Arc::clone(&self.inner),
             path,
         }
     }
 
-    /// Acquires the forked column compressor and warmup role for `(self.path, dtype)`.
+    /// Returns the write-scoped compressor for `base`, creating it at most once per write.
+    fn write_base(
+        &self,
+        template_id: usize,
+        base: &Arc<dyn CompressorPlugin>,
+    ) -> Option<Arc<dyn CompressorPlugin>> {
+        if let Some(entry) = self.inner.write_compressors.read().get(&template_id) {
+            return entry.write_base.clone();
+        }
+        let mut map = self.inner.write_compressors.write();
+        let entry = map
+            .entry(template_id)
+            .or_insert_with(|| WriteCompressorEntry {
+                _template: Arc::clone(base),
+                write_base: base.fork_write(),
+            });
+        entry.write_base.clone()
+    }
+
+    /// Acquires the forked column compressor and warmup role for `(base, self.path, dtype)`.
     ///
-    /// Returns `None` when `base` is stateless (`base.fork()` returns `None`).
+    /// Returns `None` when `base` is stateless (neither `fork_write` nor `fork` returns `Some`).
     fn acquire(
         &self,
         dtype: &DType,
         base: &Arc<dyn CompressorPlugin>,
     ) -> Option<(Arc<dyn CompressorPlugin>, WarmupRole)> {
-        let key = (self.path.clone(), dtype.clone());
+        let template_id = Arc::as_ptr(base).cast::<()>() as usize;
+        let key = (template_id, self.path.clone(), dtype.clone());
         let slot = {
-            let slots = self.slots.read();
+            let slots = self.inner.slots.read();
             slots.get(&key).cloned()
         }
         .unwrap_or_else(|| {
-            let mut slots = self.slots.write();
-            Arc::clone(
-                slots
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(ColumnCompressorSlot::new(base.fork()))),
-            )
+            let write_base = self.write_base(template_id, base);
+            let mut slots = self.inner.slots.write();
+            Arc::clone(slots.entry(key).or_insert_with(|| {
+                let (compressor, needs_warmup) = match write_base.as_ref() {
+                    Some(wb) => match wb.fork() {
+                        Some(col) => (Some(col), true),
+                        None => (Some(Arc::clone(wb)), false),
+                    },
+                    None => match base.fork() {
+                        Some(col) => (Some(col), true),
+                        None => (None, false),
+                    },
+                };
+                Arc::new(ColumnCompressorSlot::new(compressor, needs_warmup))
+            }))
         });
         let compressor = slot.compressor.clone()?;
         Some((compressor, slot.begin_warmup()))
@@ -136,10 +184,14 @@ struct ColumnCompressorSlot {
 }
 
 impl ColumnCompressorSlot {
-    fn new(compressor: Option<Arc<dyn CompressorPlugin>>) -> Self {
+    fn new(compressor: Option<Arc<dyn CompressorPlugin>>, needs_warmup: bool) -> Self {
         Self {
             compressor,
-            warmup: Arc::new(Mutex::new(WarmupState::Unstarted)),
+            warmup: Arc::new(Mutex::new(if needs_warmup {
+                WarmupState::Unstarted
+            } else {
+                WarmupState::Done
+            })),
         }
     }
 
@@ -163,15 +215,26 @@ impl ColumnCompressorSlot {
 /// A boxed compressor from arrays into compressed arrays.
 ///
 /// Stateless plugins only implement [`Self::compress_chunk`]. Stateful plugins that reuse
-/// compression plans or trained scheme state across chunks of a column can also override
-/// [`Self::fork`] to instantiate an independent compressor per column.
+/// compression plans or trained scheme state across chunks of a column override [`Self::fork`] to
+/// instantiate an independent compressor per column, and optionally [`Self::fork_write`] to
+/// create a fresh write-scoped compressor whose global state is shared across columns of one
+/// write without leaking across writes.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Creates an independent compressor instance for a single logical column, if stateful.
+    /// Creates an independent compressor instance for a single logical column, sharing any
+    /// write-scoped global state held by `self` while starting with fresh per-column state.
     ///
     /// Stateless plugins inherit the default (`None`), sharing `self` across all columns.
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        None
+    }
+
+    /// Creates a fresh write-scoped compressor instance for a new file or layout write, resetting
+    /// both write-scoped global state and per-column state.
+    ///
+    /// Plugins without write-scoped global state inherit the default (`None`).
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
         None
     }
 }
@@ -183,6 +246,10 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.as_ref().fork()
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.as_ref().fork_write()
     }
 }
 
@@ -203,6 +270,12 @@ impl CompressorPlugin for CascadingCompressor {
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.plan_reuse()
             .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.plan_reuse()
+            .is_some()
             .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
     }
 }
@@ -213,6 +286,13 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.0
+            .plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.0
             .plan_reuse()
             .is_some()
@@ -227,6 +307,10 @@ impl CompressorPlugin for Arc<dyn Compressor> {
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        Compressor::fork_write(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
     }
 }
 
@@ -297,13 +381,7 @@ impl LayoutStrategy for CompressingStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let stateful_column = if self.stateful {
-            match ctx.plan_reuse_scope() {
-                Some(scope) => scope.acquire(&dtype, &self.compressor),
-                None => self
-                    .compressor
-                    .fork()
-                    .map(|forked| (forked, WarmupRole::Warm(None))),
-            }
+            ctx.compression_scope().acquire(&dtype, &self.compressor)
         } else {
             None
         };
@@ -323,7 +401,10 @@ impl LayoutStrategy for CompressingStrategy {
             let compressor = if stateful {
                 Arc::clone(&compressor)
             } else {
-                compressor.fork().unwrap_or_else(|| Arc::clone(&compressor))
+                compressor
+                    .fork_write()
+                    .or_else(|| compressor.fork())
+                    .unwrap_or_else(|| Arc::clone(&compressor))
             };
             let stats = Arc::clone(&stats);
             let session = compute_session.clone();
@@ -428,8 +509,10 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use parking_lot::Mutex;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayId;
+    use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::ExecutionCtx;
@@ -438,13 +521,19 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::Dict as DictArrayEncoding;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builders::dict::dict_encode;
     use vortex_btrblocks::ArrayAndStats;
     use vortex_btrblocks::BtrBlocksCompressor;
     use vortex_btrblocks::CascadingCompressor;
+    use vortex_btrblocks::Child;
     use vortex_btrblocks::CompressionEstimate;
     use vortex_btrblocks::CompressorContext;
+    use vortex_btrblocks::Encoded;
     use vortex_btrblocks::EstimateVerdict;
     use vortex_btrblocks::PlanReuseOptions;
     use vortex_btrblocks::Scheme;
@@ -816,6 +905,145 @@ mod tests {
             }
             assert_eq!(forks.load(Ordering::Relaxed), if reuse { 2 } else { 4 });
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn struct_columns_share_write_global_state_without_leaking_across_writes()
+    -> VortexResult<()> {
+        #[derive(Debug)]
+        struct WriteTracker {
+            write_id: usize,
+            encodes: AtomicUsize,
+        }
+
+        #[derive(Debug)]
+        struct GlobalTrackingScheme {
+            next_write_id: Arc<AtomicUsize>,
+            observed: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Scheme for GlobalTrackingScheme {
+            fn scheme_name(&self) -> &'static str {
+                "test.layout_write_global"
+            }
+
+            fn matches(&self, canonical: &Canonical) -> bool {
+                canonical.dtype().is_int()
+            }
+
+            fn produced_encodings(&self) -> Vec<ArrayId> {
+                vec![DictArrayEncoding.id()]
+            }
+
+            fn expected_compression_ratio(
+                &self,
+                _data: &ArrayAndStats,
+                _ctx: CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> CompressionEstimate {
+                CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
+            }
+
+            fn encode(
+                &self,
+                data: &ArrayAndStats,
+                ctx: &CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                let col_gen = ctx.state::<usize>().copied().unwrap_or(0);
+                let tracker = ctx
+                    .get_or_init_global_state(|| WriteTracker {
+                        write_id: self.next_write_id.fetch_add(1, Ordering::Relaxed),
+                        encodes: AtomicUsize::new(0),
+                    })
+                    .expect("stateful write must attach write-scoped shared state");
+                tracker.encodes.fetch_add(1, Ordering::Relaxed);
+                self.observed.lock().push((tracker.write_id, col_gen));
+
+                let dict = dict_encode(data.array(), exec_ctx)?;
+                let values = dict.values().clone();
+                let codes = dict.codes().clone();
+                Ok(Encoded::new(
+                    Vec::new(),
+                    vec![Child::new(self, 0, values), Child::new(self, 1, codes)],
+                    |children, _| {
+                        let [values, codes] = children.kept()?;
+                        Ok(DictArray::try_new(codes, values)?.into_array())
+                    },
+                )
+                .with_state(col_gen + 1))
+            }
+        }
+
+        let session = new_session().with_handle(TokioRuntime::current());
+        let next_write_id = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let options = PlanReuseOptions::default()
+            .with_challenge_after(None)
+            .with_max_ratio_deviation(0.9)?;
+        let compressor = BtrBlocksCompressor(
+            CascadingCompressor::empty()
+                .with_scheme(GlobalTrackingScheme {
+                    next_write_id: Arc::clone(&next_write_id),
+                    observed: Arc::clone(&observed),
+                })
+                .with_plan_reuse(Some(options)),
+        );
+        // Single strategy reused across two separate file/layout writes.
+        let compressing = CompressingStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            compressor,
+        )
+        .with_concurrency(1);
+        let strategy = StructStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(compressing),
+        );
+
+        let make_struct_chunk = |base: i64| -> VortexResult<ArrayRef> {
+            let a: Buffer<i64> = (0..256).map(|i| base + (i % 8)).collect();
+            let b: Buffer<i64> = (0..256).map(|i| base + 1000 + (i % 8)).collect();
+            Ok(
+                StructArray::from_fields(&[("a", a.into_array()), ("b", b.into_array())])?
+                    .into_array(),
+            )
+        };
+
+        for write_idx in 0..2 {
+            let chunks = vec![make_struct_chunk(0)?, make_struct_chunk(16)?];
+            let dtype = chunks[0].dtype().clone();
+            let input = ChunkedArray::try_new(chunks, dtype)?.into_array();
+            let (ptr, eof) = SequenceId::root().split();
+            strategy
+                .write_stream(
+                    LayoutWriterContext::new(ArrayContext::empty()),
+                    Arc::new(TestSegments::default()),
+                    input.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            assert_eq!(next_write_id.load(Ordering::Relaxed), write_idx + 1);
+        }
+
+        let mut events = observed.lock().clone();
+        events.sort_unstable();
+        // Write 0: both columns share write_id 0, each advancing its own col_gen 0 -> 1.
+        // Write 1: both columns share write_id 1 (reset across writes), each col_gen 0 -> 1.
+        assert_eq!(
+            events,
+            vec![
+                (0, 0),
+                (0, 0),
+                (0, 1),
+                (0, 1),
+                (1, 0),
+                (1, 0),
+                (1, 1),
+                (1, 1),
+            ]
+        );
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 
 use super::CascadingCompressor;
 use super::Compressor;
+use super::SharedState;
 use super::exact_uncompressed_size;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
@@ -48,6 +49,8 @@ pub struct OrderedCompressor {
     fallback: Option<Arc<dyn Compressor>>,
     /// Number of chunks compressed by this instance.
     chunks_seen: AtomicU64,
+    /// Write-scoped global scheme state shared across columns forked from the same write.
+    shared: Arc<SharedState>,
     /// Per-scheme state committed by winning encodes on this compressor instance.
     scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
 }
@@ -64,11 +67,13 @@ impl OrderedCompressor {
     pub fn new(schemes: impl IntoIterator<Item = impl IntoScheme>) -> Self {
         let schemes: Vec<Arc<dyn Scheme>> =
             schemes.into_iter().map(IntoScheme::into_scheme).collect();
+        let shared = SharedState::new();
         Self {
             schemes,
-            child_compressor: CascadingCompressor::empty(),
+            child_compressor: CascadingCompressor::empty().fork_with_shared(Arc::clone(&shared)),
             fallback: None,
             chunks_seen: AtomicU64::new(0),
+            shared,
             scheme_states: RwLock::new(FxHashMap::default()),
         }
     }
@@ -93,11 +98,12 @@ impl OrderedCompressor {
         self
     }
 
-    /// Creates an independent `OrderedCompressor` with fresh per-column state and a forked
-    /// fallback compressor.
-    pub fn fork_fresh(&self) -> Self {
+    /// Creates an independent column `OrderedCompressor` sharing this instance's write-scoped
+    /// global state while starting with fresh per-column state and a forked fallback compressor.
+    pub fn fork_column(&self) -> Self {
         let schemes = self.schemes.clone();
-        let child_compressor = self.child_compressor.fork_fresh();
+        let shared = Arc::clone(&self.shared);
+        let child_compressor = self.child_compressor.fork_with_shared(Arc::clone(&shared));
         let fallback = self
             .fallback
             .as_ref()
@@ -107,6 +113,28 @@ impl OrderedCompressor {
             child_compressor,
             fallback,
             chunks_seen: AtomicU64::new(0),
+            shared,
+            scheme_states: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    /// Creates a fresh `OrderedCompressor` for a new independent write with empty write-scoped
+    /// global state, empty per-column state, and a write-forked fallback compressor.
+    pub fn fork_fresh(&self) -> Self {
+        let schemes = self.schemes.clone();
+        let shared = SharedState::new();
+        let child_compressor = self.child_compressor.fork_with_shared(Arc::clone(&shared));
+        let fallback = self.fallback.as_ref().map(|fb| {
+            fb.fork_write()
+                .or_else(|| fb.fork())
+                .unwrap_or_else(|| Arc::clone(fb))
+        });
+        Self {
+            schemes,
+            child_compressor,
+            fallback,
+            chunks_seen: AtomicU64::new(0),
+            shared,
             scheme_states: RwLock::new(FxHashMap::default()),
         }
     }
@@ -144,7 +172,12 @@ impl Compressor for OrderedCompressor {
                 .with_merged_stats_options(opts)
                 .with_replay(true)
                 .with_chunk_index(chunk_index)
-                .with_state(self.scheme_state(scheme.id()));
+                .with_shared(Arc::clone(&self.shared))
+                .with_scheme_states(
+                    scheme.id(),
+                    self.scheme_state(scheme.id()),
+                    self.shared.scheme_state(scheme.id()),
+                );
 
             if matches!(
                 scheme.expected_compression_ratio(&data, attempt_ctx.clone(), ctx),
@@ -160,8 +193,11 @@ impl Compressor for OrderedCompressor {
                     err.with_context(format!("Ordered compression with {}", scheme.id()))
                 })?;
             if compressed.nbytes() < before_nbytes {
-                if let Some(state) = next_state {
-                    self.set_scheme_state(scheme.id(), state);
+                if let Some(node_state) = next_state.node {
+                    self.set_scheme_state(scheme.id(), node_state);
+                }
+                if let Some(global_state) = next_state.global {
+                    self.shared.set_scheme_state(scheme.id(), global_state);
                 }
                 return Ok(compressed);
             }
@@ -174,6 +210,10 @@ impl Compressor for OrderedCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn Compressor>> {
+        Some(Arc::new(self.fork_column()))
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn Compressor>> {
         Some(Arc::new(self.fork_fresh()))
     }
 }
@@ -215,6 +255,7 @@ mod tests {
     use crate::scheme::Encoded;
     use crate::scheme::EstimateVerdict;
     use crate::scheme::Scheme;
+    use crate::scheme::SchemeExt;
     use crate::stats::ArrayAndStats;
     use crate::stats::GenerateStatsOptions;
 
@@ -625,6 +666,94 @@ mod tests {
         // Sampled parent lost on both inputs, so its stateful child compressor must remain untouched.
         assert_eq!(child_compressor.chunks_seen.load(Ordering::Relaxed), 0);
         assert!(child_compressor.scheme_states.read().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_compressor_shares_write_global_state_across_columns() -> VortexResult<()> {
+        #[derive(Debug)]
+        struct DualStateScheme;
+
+        impl Scheme for DualStateScheme {
+            fn scheme_name(&self) -> &'static str {
+                "test.ordered_dual_state"
+            }
+
+            fn matches(&self, canonical: &Canonical) -> bool {
+                canonical.dtype().is_int()
+            }
+
+            fn produced_encodings(&self) -> Vec<ArrayId> {
+                vec![Dict.id()]
+            }
+
+            fn stats_options(&self) -> GenerateStatsOptions {
+                IntDictScheme.stats_options()
+            }
+
+            fn expected_compression_ratio(
+                &self,
+                _data: &ArrayAndStats,
+                _ctx: CompressorContext,
+                _exec_ctx: &mut ExecutionCtx,
+            ) -> CompressionEstimate {
+                CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
+            }
+
+            fn encode(
+                &self,
+                data: &ArrayAndStats,
+                ctx: &CompressorContext,
+                exec_ctx: &mut ExecutionCtx,
+            ) -> VortexResult<Encoded> {
+                let col_gen = ctx.state::<usize>().copied().unwrap_or(0);
+                let global_gen = ctx.global_state::<usize>().copied().unwrap_or(0);
+                let dict = dict_encode(data.array(), exec_ctx)?;
+                let values = dict.values().clone();
+                let codes = dict.codes().clone();
+                Ok(Encoded::new(
+                    Vec::new(),
+                    vec![Child::new(self, 0, values), Child::new(self, 1, codes)],
+                    |children, _| {
+                        let [values, codes] = children.kept()?;
+                        Ok(DictArray::try_new(codes, values)?.into_array())
+                    },
+                )
+                .with_state(col_gen + 1)
+                .with_global_state(global_gen + 1))
+            }
+        }
+
+        let template = OrderedCompressor::new([DualStateScheme]);
+        let mut ctx = SESSION.create_execution_ctx();
+        let write1 = template.fork_fresh();
+        let col_a = write1.fork_column();
+        let col_b = write1.fork_column();
+
+        col_a.compress(&low_cardinality(0), &mut ctx)?;
+        col_b.compress(&low_cardinality(100), &mut ctx)?;
+        assert_eq!(
+            col_a
+                .scheme_state(DualStateScheme.id())
+                .and_then(|s| s.downcast_ref::<usize>().copied()),
+            Some(1)
+        );
+        assert_eq!(
+            col_b
+                .scheme_state(DualStateScheme.id())
+                .and_then(|s| s.downcast_ref::<usize>().copied()),
+            Some(1)
+        );
+        assert_eq!(
+            write1
+                .shared
+                .scheme_state(DualStateScheme.id())
+                .and_then(|s| s.downcast_ref::<usize>().copied()),
+            Some(2)
+        );
+
+        let write2 = template.fork_fresh();
+        assert!(write2.shared.scheme_state(DualStateScheme.id()).is_none());
         Ok(())
     }
 }

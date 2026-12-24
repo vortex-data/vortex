@@ -25,7 +25,7 @@ use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
 use crate::scheme::EncodedChildren;
 use crate::scheme::SchemeId;
-use crate::scheme::SchemeState;
+use crate::scheme::StateUpdate;
 
 impl CascadingCompressor {
     /// Compresses the children of an [`Encoded`] and builds its array from them.
@@ -53,15 +53,15 @@ impl CascadingCompressor {
             .map(|(array, _)| array)
     }
 
-    /// Like [`Self::compress_encoded`], also returning any
-    /// [`Encoded::with_state`](crate::scheme::Encoded::with_state) payload.
+    /// Like [`Self::compress_encoded`], also returning any pending per-node or write-scoped global
+    /// state updates attached to `encoded`.
     pub(crate) fn compress_encoded_with_state(
         &self,
         scheme: SchemeId,
         encoded: Encoded,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(ArrayRef, Option<SchemeState>)> {
+    ) -> VortexResult<(ArrayRef, StateUpdate)> {
         vortex_ensure!(
             !encoded.is_uses_compress(),
             "scheme {scheme} does not implement Scheme::encode, so it has no encoding to compress"
@@ -108,11 +108,17 @@ impl CascadingCompressor {
             (ChildDecision::Compress, ChildKind::Cascade { scheme, index }) => {
                 if let Some(custom) = child.compressor {
                     let compressor = if compress_ctx.is_estimating() {
-                        custom.fork().unwrap_or(custom)
+                        custom
+                            .fork_write()
+                            .or_else(|| custom.fork())
+                            .unwrap_or(custom)
                     } else {
                         match compress_ctx.node() {
                             Some(node) => node.child_compressor(scheme, index, &custom),
-                            None => custom.fork().unwrap_or(custom),
+                            None => custom
+                                .fork_write()
+                                .or_else(|| custom.fork())
+                                .unwrap_or(custom),
                         }
                     };
                     compressor.compress(&child.array, exec_ctx)
@@ -123,11 +129,17 @@ impl CascadingCompressor {
             (ChildDecision::Compress, ChildKind::Validity) => {
                 if let Some(custom) = child.compressor {
                     let compressor = if compress_ctx.is_estimating() {
-                        custom.fork().unwrap_or(custom)
+                        custom
+                            .fork_write()
+                            .or_else(|| custom.fork())
+                            .unwrap_or(custom)
                     } else {
                         match compress_ctx.node() {
                             Some(node) => node.child_compressor(VALIDITY_SCHEME_ID, 0, &custom),
-                            None => custom.fork().unwrap_or(custom),
+                            None => custom
+                                .fork_write()
+                                .or_else(|| custom.fork())
+                                .unwrap_or(custom),
                         }
                     };
                     compressor.compress(&child.array, exec_ctx)

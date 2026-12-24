@@ -461,7 +461,7 @@ impl LayoutStrategy for ZonedStrategy {
         let data_layout = self
             .child
             .write_stream(
-                ctx.with_plan_reuse_branch(0),
+                ctx.with_compression_branch(0),
                 Arc::clone(&segment_sink),
                 stream,
                 data_eof,
@@ -490,7 +490,7 @@ impl LayoutStrategy for ZonedStrategy {
             let zones_layout = self
                 .stats
                 .write_stream(
-                    ctx.with_plan_reuse_branch((index + 1) as u64),
+                    ctx.with_compression_branch((index + 1) as u64),
                     Arc::clone(&segment_sink),
                     stats_stream,
                     eof.split_off(),
