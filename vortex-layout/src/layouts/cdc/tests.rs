@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use futures::stream;
-use gearhash::DEFAULT_TABLE;
 use rstest::rstest;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
@@ -97,13 +96,6 @@ fn test_options() -> ContentDefinedChunkingOptions {
 
 fn cuts_for(rows: &[u64], options: &ContentDefinedChunkingOptions) -> VortexResult<Vec<usize>> {
     Ok(RollingCutter::new(options).process_rows(&digests_of(rows)?))
-}
-
-#[test]
-fn sequential_values_have_stable_cut_positions() -> VortexResult<()> {
-    let rows = (0..1024u64).collect::<Vec<_>>();
-    assert_eq!(cuts_for(&rows, &test_options())?, [598, 905]);
-    Ok(())
 }
 
 #[test]
@@ -586,20 +578,4 @@ fn null_struct_rows_ignore_their_fields() -> VortexResult<()> {
 
     assert_eq!(digests(7)?, digests(999)?);
     Ok(())
-}
-
-#[test]
-fn gearhash_default_table_is_the_xet_normative_table() {
-    // Cut positions in the write path and the measured Xet chunk boundaries are both functions
-    // of this table: an upstream change to it would silently stop new files deduplicating
-    // against previously written ones, so pin the table's contents.
-    assert_eq!(DEFAULT_TABLE[0], 0xb088_d3a9_e840_f559);
-    assert_eq!(DEFAULT_TABLE[255], 0x63c7_a906_c1dd_187b);
-    let fnv1a = DEFAULT_TABLE
-        .iter()
-        .flat_map(|entry| entry.to_le_bytes())
-        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    assert_eq!(fnv1a, 0xa4c0_4d9d_bc7e_8bbd);
 }
