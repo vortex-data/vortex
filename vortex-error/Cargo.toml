@@ -16,19 +16,18 @@ version = { workspace = true }
 all-features = true
 
 [features]
+arrow = ["dep:arrow-schema"]
 flatbuffers = ["dep:flatbuffers"]
+jiff = ["dep:jiff"]
+prost = ["dep:prost"]
 
 [dependencies]
-arrow-schema = { workspace = true }
+arrow-schema = { workspace = true, optional = true }
 flatbuffers = { workspace = true, optional = true }
-jiff = { workspace = true }
+jiff = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
-prost = { workspace = true }
+prost = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
-
-[dev-dependencies]
-serial_test = { version = "4.0.0" }
-temp-env = { workspace = true }
 
 [lints]
 workspace = true

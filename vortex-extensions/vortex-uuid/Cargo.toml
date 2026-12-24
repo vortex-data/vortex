@@ -33,7 +33,11 @@ arrow-buffer = { workspace = true }
 base64 = { workspace = true }
 hegeltest = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
-vortex-hegel = { workspace = true }
-vortex-temporal = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false, features = [
+    "_test-harness-hegel",
+] }
+vortex-hegel = { path = "../../vortex-hegel" }
+vortex-temporal = { path = "../vortex-temporal", default-features = false }

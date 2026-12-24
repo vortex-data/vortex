@@ -415,6 +415,7 @@ impl From<Infallible> for VortexError {
     }
 }
 
+#[cfg(feature = "arrow")]
 impl From<arrow_schema::ArrowError> for VortexError {
     fn from(value: arrow_schema::ArrowError) -> Self {
         VortexError::external(value)
@@ -441,6 +442,7 @@ impl From<object_store::Error> for VortexError {
     }
 }
 
+#[cfg(feature = "jiff")]
 impl From<jiff::Error> for VortexError {
     fn from(value: jiff::Error) -> Self {
         VortexError::external(value)
@@ -464,18 +466,21 @@ impl From<TryFromIntError> for VortexError {
     }
 }
 
+#[cfg(feature = "prost")]
 impl From<prost::EncodeError> for VortexError {
     fn from(value: prost::EncodeError) -> Self {
         VortexError::external(value)
     }
 }
 
+#[cfg(feature = "prost")]
 impl From<prost::DecodeError> for VortexError {
     fn from(value: prost::DecodeError) -> Self {
         VortexError::external(value)
     }
 }
 
+#[cfg(feature = "prost")]
 impl From<prost::UnknownEnumValue> for VortexError {
     fn from(value: prost::UnknownEnumValue) -> Self {
         VortexError::external(value)

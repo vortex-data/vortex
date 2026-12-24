@@ -3,17 +3,37 @@
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_mask::MaskValues;
 
+use crate::ArrayRef;
 use crate::ArrayView;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::arrays::Filter;
+use crate::arrays::Primitive;
 use crate::arrays::VarBinView;
 use crate::arrays::filter::FilterArraySlotsExt;
 use crate::arrays::varbinview::VarBinViewArrayExt;
 use crate::builders::ArrayBuilder;
+use crate::builders::PrimitiveBuilder;
 use crate::builders::VarBinViewBuilder;
+use crate::match_each_native_ptype;
+use crate::matcher::Matcher;
+
+/// Stop before filtering a decoded primitive would allocate a temporary values buffer.
+struct FilteredPrimitive;
+
+impl Matcher for FilteredPrimitive {
+    type Match<'a> = (ArrayView<'a, Primitive>, &'a MaskValues);
+
+    fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
+        let filter = array.as_opt::<Filter>()?;
+        let values = filter.child().as_opt::<Primitive>()?;
+        values.buffer_handle().as_host_opt()?;
+        Some((values, filter.data().filter_mask().values()?))
+    }
+}
 
 pub(super) fn append_filter_to_builder(
     array: ArrayView<'_, Filter>,
@@ -53,6 +73,25 @@ pub(super) fn append_filter_to_builder(
         return Ok(());
     }
 
+    // Execute the filter, not just its child, so encoded children such as RunEnd
+    // can still apply their own filter kernels before decoding.
+    if array.dtype().is_primitive() {
+        let result = array
+            .array()
+            .clone()
+            .execute_until::<FilteredPrimitive>(ctx)?;
+        let Some((values, selection)) = result.as_opt::<FilteredPrimitive>() else {
+            return result.append_to_builder(builder, ctx);
+        };
+        let validity = result.validity()?.execute_mask(result.len(), ctx)?;
+        match_each_native_ptype!(values.ptype(), |T| {
+            if let Some(builder) = builder.as_any_mut().downcast_mut::<PrimitiveBuilder<T>>() {
+                builder.append_filtered(values.as_slice::<T>(), selection, &validity);
+                return Ok(());
+            }
+        });
+    }
+
     let canonical = array
         .array()
         .clone()
@@ -71,17 +110,36 @@ mod tests {
     use vortex_session::VortexSession;
 
     use crate::VortexSessionExecute;
+    use crate::arrays::PrimitiveArray;
     use crate::arrays::VarBinViewArray;
     use crate::arrays::varbinview::BinaryView;
     use crate::arrays::varbinview::VarBinViewArrayExt;
     use crate::assert_arrays_eq;
     use crate::buffer::BufferHandle;
+    use crate::builders::PrimitiveBuilder;
     use crate::builders::VarBinViewBuilder;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
 
     const FIRST: &str = "the first selected long string";
     const LAST: &str = "the last selected long string";
+
+    #[test]
+    fn filtered_primitives_append_values_and_validity_after_a_prefix() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let values = PrimitiveArray::from_option_iter([Some(1i64), None, Some(3), None, Some(5)]);
+        let filtered = values.filter(Mask::from_iter([true, false, false, true, true]))?;
+        let mut builder =
+            PrimitiveBuilder::<i64>::with_capacity_in(Nullability::Nullable, 4, ctx.allocator());
+        builder.append_value(0);
+        filtered.append_to_builder(&mut builder, &mut ctx)?;
+        assert_arrays_eq!(
+            builder.finish_into_primitive(),
+            PrimitiveArray::from_option_iter([Some(0i64), Some(1), None, Some(5)]),
+            &mut ctx
+        );
+        Ok(())
+    }
 
     #[test]
     fn selected_null_views_do_not_dereference_payloads() -> VortexResult<()> {
