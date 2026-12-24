@@ -104,8 +104,17 @@ where
     }
 }
 
-#[test]
-fn reject_partial_buffer_element() {
-    let input = serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(&[1, 2, 3]);
-    assert!(Buffer::<u16>::deserialize(input).is_err());
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde::de::value::BytesDeserializer;
+    use serde::de::value::Error;
+
+    use super::Buffer;
+
+    #[test]
+    fn reject_partial_buffer_element() {
+        let input = BytesDeserializer::<Error>::new(&[1, 2, 3]);
+        assert!(Buffer::<u16>::deserialize(input).is_err());
+    }
 }
