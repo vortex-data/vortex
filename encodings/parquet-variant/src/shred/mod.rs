@@ -17,6 +17,7 @@
 
 mod infer;
 mod metadata;
+mod object;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,8 @@ pub(crate) use metadata::has_nested_variant;
 pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
 pub(crate) use metadata::visit_different_dictionaries;
+pub(crate) use object::try_promote_shadowed_fields;
+use object::try_reshred_object;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::unshred_variant;
@@ -66,6 +69,11 @@ pub(crate) fn shred(
         prepare_variant_for_export_with_mode(input, None, PrepareMode::Unify, None, ctx)?
     };
     let array = storage.as_::<ParquetVariant>();
+    if let Some(DataType::Struct(fields)) = &target
+        && let Some(result) = try_reshred_object(array, fields, ctx)?
+    {
+        return Ok(result);
+    }
     let prepared = prepare_unshredding(array, None, ctx)?;
     rewrite(prepared.as_view(), target.as_ref(), ctx)
 }
@@ -99,20 +107,21 @@ fn rewrite(
 }
 
 /// Visit only present residuals. Fully typed fields need neither their
-/// metadata nor a binary value buffer.
+/// metadata nor a binary value buffer. Return the rows visited so a partial
+/// object with both residual and typed fields is counted just once.
 fn visit_values(
     metadata: &ArrayRef,
     value: Option<&ArrayRef>,
     valid: &Mask,
     ctx: &mut ExecutionCtx,
     mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
-) -> VortexResult<()> {
+) -> VortexResult<Mask> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(Mask::new_false(valid.len()));
     };
     let present = valid & &value.validity()?.execute_mask(valid.len(), ctx)?;
     if present.all_false() {
-        return Ok(());
+        return Ok(present);
     }
     let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
@@ -130,7 +139,7 @@ fn visit_values(
             }
         }
     }
-    Ok(())
+    Ok(present)
 }
 
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
