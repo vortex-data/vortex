@@ -996,6 +996,33 @@ mod test {
     }
 
     #[test]
+    fn largest_index_does_not_wrap_the_selection_end() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let indices = [1_u64, u64::MAX];
+        for selection in [
+            Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter(indices))?),
+            Selection::IncludeRoaring(indices.into_iter().collect()),
+        ] {
+            let reader = Arc::new(SplittingLayoutReader::new(Arc::new(AtomicUsize::new(0))));
+            let stream = ScanBuilder::new(session.clone(), reader)
+                .with_selection(selection)
+                .into_stream()?;
+            let mut ctx = SESSION.create_execution_ctx();
+            let mut values = Vec::new();
+            for batch in runtime.block_on_stream(stream) {
+                values.extend_from_slice(
+                    batch?
+                        .execute::<PrimitiveArray>(&mut ctx)?
+                        .as_slice::<i32>(),
+                );
+            }
+            assert_eq!(values, [1]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn supplied_natural_splits_skip_layout_walk() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let calls = Arc::new(AtomicUsize::new(0));
