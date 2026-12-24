@@ -4,6 +4,7 @@
 //! Builder for constructing a [`MultiLayoutDataSource`] from multiple Vortex files.
 
 mod session;
+#[cfg(feature = "object_store")]
 mod uri;
 
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use session::FooterCacheKey;
 pub use session::MultiFileSession;
 use session::MultiFileSessionExt;
 use tracing::debug;
+#[cfg(feature = "object_store")]
 pub use uri::parse_uri_or_path;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -90,6 +92,9 @@ impl MultiFileDataSource {
     }
 
     /// Add a path glob for file discovery.
+    ///
+    /// `data/*.vortex` matches files directly under `data/`. Use `data/**/*.vortex` to include
+    /// files in subdirectories.
     ///
     /// The glob path should be relative to the filesystem's base URL. Pass `None` for the
     /// filesystem to use the local filesystem (auto-created in [`Self::build`]).

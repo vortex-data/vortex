@@ -41,13 +41,17 @@ divan = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-aggregates = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-arrow = { workspace = true, features = ["_test-harness-hegel"] }
-vortex-file = { workspace = true }
-vortex-hegel = { workspace = true }
-vortex-io = { workspace = true }
-vortex-layout = { workspace = true }
+vortex-aggregates = { path = "../../vortex-aggregates", default-features = false }
+vortex-array = { path = "../../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false, features = [
+    "_test-harness-hegel",
+] }
+vortex-file = { path = "../../vortex-file", default-features = false }
+vortex-hegel = { path = "../../vortex-hegel" }
+vortex-io = { path = "../../vortex-io", default-features = false }
+vortex-layout = { path = "../../vortex-layout", default-features = false }
 vortex-spatial = { path = ".", features = ["_test-harness"] }
 
 [[bench]]
