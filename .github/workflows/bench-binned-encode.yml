@@ -23,6 +23,7 @@ env:
   # The head of the binned 0.1.0-unstable.4 release pull request, which includes spiraldb/binned#76.
   HEAD_BINNED_SHA: a6231cd44c0f6a47cccdb2b124d1ee4ac443429c1a941b46ecc39ce4221fbb90
   FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
+  DATASETS: "(?i)cmsprovider|food|taxi"
 
 jobs:
   bench:
@@ -91,7 +92,7 @@ jobs:
         shell: bash
         run: |
           bin/compress-base --print-datasets
-          bin/compress-base --prepare-data --datasets '(?i)bimbo|cmsprovider|food|taxi|statpopgen'
+          bin/compress-base --prepare-data --datasets "$DATASETS"
       - run: sudo bash scripts/setup-benchmark.sh
       - name: Run
         shell: bash
@@ -101,17 +102,27 @@ jobs:
           set -Eeuo pipefail
           out="results/${{ matrix.arch }}"
           mkdir -p "$out"
+          order() { if (( $1 % 2 )); then echo base nofix head; else echo head nofix base; fi; }
           for pass in 1 2 3 4 5 6; do
-            order="base nofix head"
-            if (( pass % 2 == 0 )); then order="head nofix base"; fi
-            for version in $order; do
+            for version in $(order "$pass"); do
               bash scripts/bench-taskset.sh "bin/columns-$version" > "$out/$version-$pass.tsv"
-              bash scripts/bench-taskset.sh "bin/compress-$version" --threads 1 --iterations 3 \
-                --formats vortex --datasets '(?i)bimbo|cmsprovider|food|taxi|statpopgen' \
-                --ingest-jsonl "$out/$version-$pass.jsonl"
             done
           done
-      - if: ${{ !cancelled() }}
+          echo "Columns done after ${SECONDS}s"
+          # Only start a pass that should finish within 45 minutes, so every version has the same passes.
+          longest=0
+          for pass in 1 2 3 4 5 6; do
+            start=$SECONDS
+            if (( start + longest > 2700 )); then break; fi
+            for version in $(order "$pass"); do
+              bash scripts/bench-taskset.sh "bin/compress-$version" --threads 1 --iterations 1 \
+                --formats vortex --datasets "$DATASETS" --ingest-jsonl "$out/$version-$pass.jsonl"
+            done
+            took=$(( SECONDS - start ))
+            if (( took > longest )); then longest=$took; fi
+            echo "Dataset pass $pass took ${took}s"
+          done
+      - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: binned-encode-${{ matrix.arch }}
