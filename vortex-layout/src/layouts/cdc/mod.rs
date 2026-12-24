@@ -325,3 +325,54 @@ impl RollingCutter {
         cuts
     }
 }
+
+#[cfg(test)]
+mod cutter_tests {
+    use gearhash::DEFAULT_TABLE;
+    use vortex_array::arrays::PrimitiveArray;
+
+    use super::*;
+    use crate::test::SESSION;
+
+    #[test]
+    fn cuts_survive_batch_boundaries_and_keep_the_partial_tail() -> VortexResult<()> {
+        let options = ContentDefinedChunkingOptions {
+            min_chunk_bytes: 1024,
+            max_chunk_bytes: 8192,
+            boundary_mask_bits: 7,
+        };
+        let array = Canonical::Primitive(PrimitiveArray::from_iter(0..1024_u64));
+        let rows = row_digests(&array, &mut SESSION.create_execution_ctx())?;
+        for size in [1, 113, 598, 1024] {
+            let mut cutter = RollingCutter::new(&options);
+            let mut cuts = Vec::new();
+            for (i, batch) in rows.chunks(size).enumerate() {
+                cuts.extend(
+                    cutter
+                        .process_rows(batch)
+                        .into_iter()
+                        .map(|end| i * size + end),
+                );
+            }
+            assert_eq!(cuts, [598, 905]);
+            assert_eq!(cutter.serialized_bytes, (1024 - 905) * 8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gearhash_default_table_is_the_xet_normative_table() {
+        // Cut positions in the write path and the measured Xet chunk boundaries are both functions
+        // of this table: an upstream change to it would silently stop new files deduplicating
+        // against previously written ones, so pin the table's contents.
+        assert_eq!(DEFAULT_TABLE[0], 0xb088_d3a9_e840_f559);
+        assert_eq!(DEFAULT_TABLE[255], 0x63c7_a906_c1dd_187b);
+        let fnv1a = DEFAULT_TABLE
+            .iter()
+            .flat_map(|entry| entry.to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(fnv1a, 0xa4c0_4d9d_bc7e_8bbd);
+    }
+}
