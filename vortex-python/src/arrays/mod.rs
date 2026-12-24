@@ -17,7 +17,9 @@ use std::sync::Arc;
 use arrow_array::Array as ArrowArray;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_schema::Field;
-use futures::future::try_join_all;
+use futures::StreamExt;
+use futures::TryStreamExt;
+use futures::stream;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyIndexError;
 use pyo3::exceptions::PyNotImplementedError;
@@ -312,7 +314,8 @@ fn export_chunks(
         return Ok((Vec::new(), arrow_field));
     }
 
-    if nchunks == 1 || with_pool(|pool| pool.worker_count()) == 0 {
+    let workers = with_pool(|pool| pool.worker_count());
+    if nchunks == 1 || workers == 0 {
         let mut ctx = session().create_execution_ctx();
         let chunks = chunked_array
             .iter_chunks()
@@ -324,8 +327,9 @@ fn export_chunks(
     let arrow_field = Arc::new(arrow_field);
     let runtime = current_runtime();
     let handle = runtime.handle();
-    let tasks = chunked_array
-        .iter_chunks()
+    // Submit work lazily so thousands of tiny chunks cannot fill the worker
+    // queue. Ordered buffering preserves the Arrow chunk sequence.
+    let tasks = stream::iter(chunked_array.iter_chunks())
         .map(|chunk| {
             let chunk = chunk.clone();
             let arrow_field = Arc::clone(&arrow_field);
@@ -336,9 +340,9 @@ fn export_chunks(
                 )
             })
         })
-        .collect::<Vec<_>>();
+        .buffered(workers);
 
-    let chunks = runtime.block_on(try_join_all(tasks))?;
+    let chunks = runtime.block_on(tasks.try_collect::<Vec<_>>())?;
     Ok((chunks, Arc::unwrap_or_clone(arrow_field)))
 }
 
