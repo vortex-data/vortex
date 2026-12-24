@@ -154,6 +154,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn filter_skips_the_middle_frame() -> VortexResult<()> {
+        let session = session();
+        let mut ctx = session.create_execution_ctx();
+        let values = [
+            Some("one"),
+            None,
+            Some("two"),
+            Some("three"),
+            Some("four"),
+            Some("five"),
+            Some("six"),
+        ];
+        let (plain, encoded) = compressed(&values, 2, &mut ctx)?;
+        let mask = Mask::from_iter([true, true, false, false, false, false, true]);
+        crate::array::DECODED_FRAMES.set(0);
+        let encoded = encoded.into_array();
+        let result = <Zstd as FilterKernel>::filter(encoded.as_::<Zstd>(), &mask, &mut ctx)?
+            .expect("two disjoint frame groups must use the pruning kernel");
+        assert_arrays_eq!(result, plain.into_array().filter(mask)?, &mut ctx);
+        assert_eq!(crate::array::DECODED_FRAMES.get(), 2);
+        Ok(())
+    }
+
     fn strings(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("value-number-{i:04}")).collect()
     }
