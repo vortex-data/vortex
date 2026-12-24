@@ -106,61 +106,59 @@ impl DictReader {
         })
     }
 
-    fn values_array(&self) -> SharedArrayFuture {
+    fn values_array(&self) -> VortexResult<SharedArrayFuture> {
         // We capture the name, so it may be wrong if we re-use the same reader within multiple
         // different parent readers. But that's rare...
         let values_len = self.values_len;
-        let root = root()
-            .bind(self.values.dtype())
-            .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get_or_init(move || {
-            self.values
+        let root = root().bind(self.values.dtype())?;
+        self.values_array.try_get_or_init(move || {
+            Ok(self
+                .values
                 .projection_evaluation(
                     &(0..values_len as u64),
                     &root,
                     MaskFuture::new_true(values_len),
-                )
-                .vortex_expect("must construct dict values array evaluation")
+                )?
                 .map_err(Arc::new)
                 .map(move |array| Ok(Shared::new(array?).into_array()))
                 .boxed()
-                .shared()
+                .shared())
         })
     }
 
     // This is the dict values array without canonicalization, if not already canonical
-    fn values_array_uncanonical(&self) -> SharedArrayFuture {
+    fn values_array_uncanonical(&self) -> VortexResult<SharedArrayFuture> {
         // We capture the name, so it may be wrong if we re-use the same reader within multiple
         // different parent readers. But that's rare...
+        if let Some(fut) = self.values_array.get() {
+            return Ok(fut);
+        }
         let values_len = self.values_len;
-        let root = root()
-            .bind(self.values.dtype())
-            .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get().unwrap_or_else(|| {
-            self.values
-                .projection_evaluation(
-                    &(0..values_len as u64),
-                    &root,
-                    MaskFuture::new_true(values_len),
-                )
-                .vortex_expect("must construct dict values array evaluation")
-                .map_err(Arc::new)
-                .boxed()
-                .shared()
-        })
+        let root = root().bind(self.values.dtype())?;
+        Ok(self
+            .values
+            .projection_evaluation(
+                &(0..values_len as u64),
+                &root,
+                MaskFuture::new_true(values_len),
+            )?
+            .map_err(Arc::new)
+            .boxed()
+            .shared())
     }
 
-    fn values_eval(&self, expr: &BoundExpression) -> SharedArrayFuture {
+    fn values_eval(&self, expr: &BoundExpression) -> VortexResult<SharedArrayFuture> {
         self.values_evals
-            .get_or_insert_valid_with(expr, is_shared_future_usable, || {
+            .try_get_or_insert_valid_with(expr, is_shared_future_usable, || {
                 let expr = expr.detach_identity();
-                self.values_array_uncanonical()
+                Ok(self
+                    .values_array_uncanonical()?
                     .map(move |array| {
                         let array = array?.apply_bound(&expr)?;
                         Ok(Shared::new(array).into_array())
                     })
                     .boxed()
-                    .shared()
+                    .shared())
             })
     }
 }
@@ -320,7 +318,7 @@ impl LayoutReader for DictReader {
             let total_row_count = self.layout.row_count();
             let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
             let layout_all_values_referenced = self.layout.has_all_values_referenced();
-            let values_eval = self.values_array();
+            let values_eval = self.values_array()?;
             let expr = expr.detach_identity();
             return Ok(MaskFuture::new(mask.len(), async move {
                 let (codes, values) =
@@ -354,7 +352,7 @@ impl LayoutReader for DictReader {
             }));
         }
 
-        let values_eval = self.values_eval(expr);
+        let values_eval = self.values_eval(expr)?;
 
         Ok(MaskFuture::new(mask.len(), async move {
             // Join on the I/O futures first, before the mask.
@@ -402,14 +400,13 @@ impl LayoutReader for DictReader {
                     &(0..values_len as u64),
                     &values_root,
                     MaskFuture::new_true(values_len),
-                )
-                .vortex_expect("must construct dict values array evaluation")
+                )?
                 .map_err(Arc::new)
                 .map(move |array| Ok(Shared::new(array?.apply_bound(&inner)?).into_array()))
                 .boxed()
                 .shared()
         } else {
-            self.values_array()
+            self.values_array()?
         };
         let total_row_count = self.layout.row_count();
         let is_full_range = row_range.start == 0 && row_range.end == total_row_count;

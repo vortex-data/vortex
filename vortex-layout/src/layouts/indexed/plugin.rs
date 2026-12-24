@@ -173,6 +173,7 @@ impl LayoutPlugin for Indexed {
             metadata.indexes.len(),
             parts.children.nchildren()
         );
+        vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
 
         let registry = ctx.session.indexes();
         let indexes = metadata
@@ -231,5 +232,60 @@ impl LayoutPlugin for Indexed {
 
     fn is_indivisible(&self) -> bool {
         VTable::is_indivisible(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_session::registry::ReadContext;
+
+    use super::*;
+    use crate::children::OwnedLayoutChildren;
+    use crate::layouts::flat::FlatLayout;
+    use crate::segments::SegmentId;
+    use crate::test::new_session;
+
+    #[test]
+    fn test_deserialize_rejects_mismatched_data_row_count() {
+        let session = new_session();
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let read_ctx = ReadContext::new([]);
+        let children = OwnedLayoutChildren::layout_children(vec![
+            FlatLayout::new(4, dtype.clone(), SegmentId::from(0), read_ctx).into_layout(),
+        ]);
+        let metadata = IndexedMetadata {
+            indexes: Arc::new([]),
+        }
+        .serialize();
+        let build_read_ctx = ReadContext::new([]);
+        let build_ctx = LayoutBuildContext {
+            session: &session,
+            array_read_ctx: &build_read_ctx,
+        };
+
+        let result = LayoutPlugin::deserialize(
+            &Indexed,
+            LayoutDeserialization {
+                serialized_id: LayoutPlugin::id(&Indexed),
+                dtype: &dtype,
+                row_count: 5,
+                metadata: &metadata,
+                segment_ids: vec![],
+                children: children.as_ref(),
+            },
+            &build_ctx,
+        );
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("child_row_count(0)")),
+            "expected data child row count mismatch error, got {result:?}"
+        );
     }
 }

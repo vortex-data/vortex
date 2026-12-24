@@ -228,3 +228,67 @@ fn test_build_unknown_aggregate_errors_without_allow_unknown() {
     let error = result.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("unknown aggregate function"), "{error}");
 }
+
+#[test]
+fn test_build_v1_rejects_zero_zone_len() {
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let read_ctx = ReadContext::new([]);
+    let children = OwnedLayoutChildren::layout_children(vec![
+        FlatLayout::new(0, dtype.clone(), SegmentId::from(0), read_ctx.clone()).into_layout(),
+        FlatLayout::new(0, dtype.clone(), SegmentId::from(1), read_ctx).into_layout(),
+    ]);
+    let build_read_ctx = ReadContext::new([]);
+    let build_ctx = LayoutBuildContext {
+        session: &SESSION,
+        array_read_ctx: &build_read_ctx,
+    };
+    let metadata = ZonedMetadata {
+        zone_len: 0,
+        aggregate_specs: Arc::new([]),
+        logical_stats: true,
+    };
+
+    let result = read_v1(&dtype, metadata, children.as_ref(), &build_ctx);
+    let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("zone length of zero"), "{error}");
+}
+
+#[rstest]
+#[case::too_few_zones(2)]
+#[case::too_many_zones(5)]
+fn test_build_v1_rejects_mismatched_zone_count(#[case] zone_len: u32) {
+    let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let read_ctx = ReadContext::new([]);
+    let children = OwnedLayoutChildren::layout_children(vec![
+        FlatLayout::new(9, dtype.clone(), SegmentId::from(0), read_ctx.clone()).into_layout(),
+        FlatLayout::new(3, dtype.clone(), SegmentId::from(1), read_ctx).into_layout(),
+    ]);
+    let build_read_ctx = ReadContext::new([]);
+    let build_ctx = LayoutBuildContext {
+        session: &SESSION,
+        array_read_ctx: &build_read_ctx,
+    };
+    let metadata = ZonedMetadata {
+        zone_len,
+        aggregate_specs: Arc::new([]),
+        logical_stats: true,
+    };
+
+    let result = LayoutPlugin::deserialize(
+        &Zoned,
+        LayoutDeserialization {
+            serialized_id: zoned_v1_id(),
+            dtype: &dtype,
+            row_count: 9,
+            metadata: &metadata.serialize(),
+            segment_ids: vec![],
+            children: children.as_ref(),
+        },
+        &build_ctx,
+    );
+    let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(
+        error.contains(&format!("for each zone of {zone_len} rows")),
+        "{error}"
+    );
+}

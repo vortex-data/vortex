@@ -75,12 +75,22 @@ impl<T: Clone> SharedFutureSlot<T> {
         &self,
         init: impl FnOnce() -> Shared<BoxFuture<'static, SharedVortexResult<T>>>,
     ) -> Shared<BoxFuture<'static, SharedVortexResult<T>>> {
+        let Ok(fut) = self.try_get_or_init(|| Ok::<_, std::convert::Infallible>(init()));
+        fut
+    }
+
+    /// Fallible version of [`Self::get_or_init`]. If `init` returns `Err`, the slot is left
+    /// unchanged and the error is returned.
+    pub(crate) fn try_get_or_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<Shared<BoxFuture<'static, SharedVortexResult<T>>>, E>,
+    ) -> Result<Shared<BoxFuture<'static, SharedVortexResult<T>>>, E> {
         {
             let guard = self.slot.read();
             if let Some(fut) = guard.as_ref()
                 && is_shared_future_usable(fut)
             {
-                return fut.clone();
+                return Ok(fut.clone());
             }
         }
 
@@ -88,11 +98,11 @@ impl<T: Clone> SharedFutureSlot<T> {
         if let Some(fut) = guard.as_ref()
             && is_shared_future_usable(fut)
         {
-            return fut.clone();
+            return Ok(fut.clone());
         }
 
-        let fut = init();
+        let fut = init()?;
         *guard = Some(fut.clone());
-        fut
+        Ok(fut)
     }
 }
