@@ -214,19 +214,11 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
     ) -> VortexResult<Option<Box<dyn BlockOp>>>;
 
     /// The encoding's execute step, as a function taking the array by value.
-    ///
-    /// The executor calls it after this borrow of the array's data has ended: the step may drop
-    /// the last reference to the array, which must not happen while a reference into it is still
-    /// a live argument.
     fn execute_fn(&self) -> ExecuteFn;
 
     /// Read the scalar at `index`, including its nullness, retaining nothing.
     ///
     /// Caller must guarantee `index < len`.
-    ///
-    /// Kept apart from [`Self::probe_scalar_retained`] so this entry is a bare trampoline into
-    /// the encoding: sharing one function made the one-off path pay the retained branch's
-    /// register saves before its tail call.
     fn probe_scalar_once(
         &self,
         this: &ArrayRef,
@@ -245,9 +237,17 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar>;
 
-    /// Whether the row at `index` is valid, using the validity kept in `state`.
-    ///
-    /// Caller must guarantee `index < len`.
+    /// Whether row at "index" is valid.
+    /// Caller must guarantee "index" < "len".
+    fn probe_is_valid(
+        &self,
+        this: &ArrayRef,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool>;
+
+    /// Whether row at "index" is valid for a retained probe in "state".
+    /// Caller must guarantee "index" < "len".
     fn probe_is_valid_retained(
         &self,
         this: &ArrayRef,
@@ -261,9 +261,6 @@ pub(crate) trait DynArrayData: 'static + private::Sealed + Send + Sync + Debug {
 pub(crate) type ExecuteFn = fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<ExecutionResult>;
 
 /// Run `V`'s execute step on `this`, failing if it is not an array of `V`.
-///
-/// This is the step the session registers for `V`. An array can carry `V`'s id without being an
-/// array of `V`, such as a foreign array read without `V`'s plugin, which cannot execute either way.
 pub(crate) fn execute_registered<V: VTable>(
     this: ArrayRef,
     ctx: &mut ExecutionCtx,
@@ -532,6 +529,21 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
         )
     }
 
+    fn probe_is_valid(
+        &self,
+        this: &ArrayRef,
+        index: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        // SAFETY: "this" stores ArrayData<V>
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(
+            &mut ProbeState::once(view),
+            index,
+            ctx,
+        )
+    }
+
     fn probe_scalar_retained(
         &self,
         this: &ArrayRef,
@@ -552,7 +564,10 @@ impl<V: VTable> DynArrayData for ArrayData<V> {
         state: &mut Option<Box<dyn Any>>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        repeated_state::<EncodingProbeState<V>>(state)?.is_valid(this, index, ctx)
+        // SAFETY: "this" stores ArrayData<V>
+        let view = unsafe { ArrayView::new_unchecked(this, &self.data) };
+        let mut state = ProbeState::repeated(view, repeated_state(state)?);
+        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(&mut state, index, ctx)
     }
 }
 

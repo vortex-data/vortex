@@ -61,6 +61,12 @@ types, such as array encodings, layout encodings, extension dtypes, compute func
 .. c:autofunction:: vx_session_new
    :file: vortex.h
 
+Data source paths
+-----------------
+
+Each entry in ``vx_data_source_options.paths`` can be a glob. ``data/*.vortex`` matches only files
+directly under ``data/``. Use ``data/**/*.vortex`` to include subdirectories.
+
 Logging
 -------
 
