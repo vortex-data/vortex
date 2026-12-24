@@ -22,6 +22,7 @@ mod arrow_compat;
 mod buffer;
 mod data_source;
 mod encryption;
+mod envelope;
 mod errors;
 mod expression;
 mod file;
