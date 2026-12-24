@@ -2491,18 +2491,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
 
 [[package]]
-name = "custom-labels"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4121f4f539659ad975da5bc6702b7d7d6de59ff1bbaec328dfe7dd5058052ef2"
-dependencies = [
- "bindgen",
- "cc",
- "libc",
- "pin-project-lite",
-]
-
-[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,11 +2666,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "custom-labels",
  "datafusion 56.0.0",
  "datafusion-common 56.0.0",
  "datafusion-physical-plan 56.0.0",
- "futures",
  "itertools 0.14.0",
  "mimalloc",
  "object_store 0.14.3",
@@ -2696,7 +2682,6 @@ dependencies = [
  "vortex-arrow",
  "vortex-bench",
  "vortex-datafusion",
- "vortex-metrics",
 ]
 
 [[package]]
@@ -4109,7 +4094,6 @@ dependencies = [
  "anyhow",
  "clap",
  "mimalloc",
- "similar 3.3.0",
  "tokio",
  "tracing",
  "vortex",
@@ -4782,14 +4766,13 @@ dependencies = [
 
 [[package]]
 name = "git2"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
+checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
 dependencies = [
  "bitflags",
  "libc",
  "libgit2-sys",
- "log",
 ]
 
 [[package]]
@@ -5516,7 +5499,7 @@ checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
  "console 0.16.8",
  "once_cell",
- "similar 2.7.0",
+ "similar",
  "tempfile",
 ]
 
@@ -5538,15 +5521,6 @@ name = "integer-encoding"
 version = "3.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
-
-[[package]]
-name = "inventory"
-version = "0.3.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
-dependencies = [
- "rustversion",
-]
 
 [[package]]
 name = "io-uring"
@@ -6527,9 +6501,9 @@ dependencies = [
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.9+1.9.8"
+version = "0.19.0+2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4315c5691563638d32059b225706b6c84ebff27805b2cdab83887371c4e5db3"
+checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
 dependencies = [
  "cc",
  "libc",
@@ -9602,31 +9576,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serial_test"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6df5ed973ad8d834e09f824f9e9f449af6b9a3745f78dec7cc752770bd3bf11"
-dependencies = [
- "futures-executor",
- "futures-util",
- "log",
- "once_cell",
- "parking_lot 0.12.5",
- "serial_test_derive",
-]
-
-[[package]]
-name = "serial_test_derive"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9756,22 +9705,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "similar"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
-dependencies = [
- "bstr",
-]
-
-[[package]]
 name = "similar-asserts"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5b441962c817e33508847a22bd82f03a30cff43642dc2fae8b050566121eb9a"
 dependencies = [
  "console 0.15.11",
- "similar 2.7.0",
+ "similar",
 ]
 
 [[package]]
@@ -9909,7 +9849,7 @@ dependencies = [
  "owo-colors",
  "rand 0.8.8",
  "regex",
- "similar 2.7.0",
+ "similar",
  "subst",
  "tempfile",
  "thiserror 2.0.21",
@@ -11128,13 +11068,12 @@ dependencies = [
  "hegeltest",
  "humansize",
  "insta",
- "inventory",
  "itertools 0.14.0",
  "mimalloc",
  "num-traits",
  "num_enum",
  "parking_lot 0.12.5",
- "paste",
+ "pastey",
  "pin-project-lite",
  "primitive-types",
  "prost 0.14.6",
@@ -11224,7 +11163,6 @@ dependencies = [
  "anyhow",
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
- "arrow-cast 60.2.0",
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
@@ -11657,7 +11595,6 @@ dependencies = [
  "cbindgen",
  "cc",
  "codspeed-divan-compat",
- "custom-labels",
  "futures",
  "geo-types",
  "itertools 0.14.0",
@@ -11665,7 +11602,7 @@ dependencies = [
  "num-traits",
  "object_store 0.14.3",
  "parking_lot 0.12.5",
- "paste",
+ "pastey",
  "prost 0.14.6",
  "reqwest 0.13.5",
  "rstest",
@@ -11738,8 +11675,6 @@ dependencies = [
  "jiff 1.1.1",
  "object_store 0.14.3",
  "prost 0.14.6",
- "serial_test",
- "temp-env",
  "tokio",
 ]
 
@@ -11808,7 +11743,7 @@ dependencies = [
  "futures",
  "mimalloc",
  "object_store 0.14.3",
- "paste",
+ "pastey",
  "rand 0.10.5",
  "roaring",
  "rstest",
@@ -11840,7 +11775,6 @@ dependencies = [
  "moka",
  "object_store 0.14.3",
  "parking_lot 0.12.5",
- "pin-project-lite",
  "prost 0.14.6",
  "rand 0.10.5",
  "rstest",
@@ -11910,7 +11844,6 @@ dependencies = [
 name = "vortex-functions"
 version = "0.1.0"
 dependencies = [
- "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
  "hegeltest",
  "insta",
@@ -11953,7 +11886,6 @@ dependencies = [
  "itertools 0.14.0",
  "libfuzzer-sys",
  "parquet-variant",
- "parquet-variant-compute",
  "prost 0.14.6",
  "rand 0.10.5",
  "serde_json",
@@ -12009,7 +11941,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "crossbeam-channel",
- "custom-labels",
  "futures",
  "glob",
  "itertools 0.14.0",
@@ -12107,11 +12038,11 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-channel",
- "async-lock",
  "async-stream",
  "async-trait",
  "bit-vec 0.10.2",
  "codspeed-divan-compat",
+ "fearless_simd",
  "flatbuffers 26.12.11",
  "futures",
  "goldenfile",
@@ -12122,7 +12053,7 @@ dependencies = [
  "object_store 0.14.3",
  "once_cell",
  "parking_lot 0.12.5",
- "paste",
+ "pastey",
  "pin-project-lite",
  "prost 0.14.6",
  "rand 0.10.5",
@@ -12570,14 +12501,12 @@ dependencies = [
  "serde_json",
  "vortex-array",
  "vortex-arrow",
- "vortex-btrblocks",
  "vortex-buffer",
  "vortex-edition",
  "vortex-error",
  "vortex-hegel",
  "vortex-mask",
  "vortex-session",
- "vortex-uuid",
 ]
 
 [[package]]
@@ -12680,7 +12609,6 @@ version = "0.1.0"
 dependencies = [
  "codspeed-divan-compat",
  "mimalloc",
- "num-traits",
  "rstest",
  "vortex-aggregates",
  "vortex-array",
@@ -12690,7 +12618,6 @@ dependencies = [
  "vortex-fastlanes",
  "vortex-mask",
  "vortex-session",
- "zigzag",
 ]
 
 [[package]]
@@ -13399,15 +13326,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "zigzag"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70b40401a28d86ce16a330b863b86fd7dbee4d7c940587ab09ab8c019f9e3fdf"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]

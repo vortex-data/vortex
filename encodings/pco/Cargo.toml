@@ -29,10 +29,10 @@ divan = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-aggregates = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-arrow = { workspace = true }
-vortex-zigzag = { workspace = true }
+vortex-aggregates = { path = "../../vortex-aggregates", default-features = false }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false }
+vortex-zigzag = { path = "../zigzag", default-features = false }
 
 [[bench]]
 name = "scalar"

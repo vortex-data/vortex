@@ -19,7 +19,7 @@ use crate::array::ArrayId;
 use crate::array::ArrayParts;
 use crate::array::ArrayView;
 use crate::array::VTable;
-use crate::array::ValidityVTableFromChild;
+use crate::array::ValidityFromSlot;
 use crate::array::with_empty_buffers;
 use crate::arrays::extension::array::ExtensionSlots;
 use crate::arrays::extension::compute::rules::RULES;
@@ -31,7 +31,6 @@ use crate::dtype::DType;
 mod kernel;
 mod operations;
 mod plugin;
-mod validity;
 
 /// An extension array that wraps another array with additional type information.
 ///
@@ -85,7 +84,7 @@ impl VTable for Extension {
     type TypedArrayData = EmptyArrayData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ ExtensionSlots::STORAGE }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.ext");

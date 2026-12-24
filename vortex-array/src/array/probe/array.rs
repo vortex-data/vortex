@@ -14,10 +14,8 @@ use crate::array::VTable;
 use crate::array::probe::RepeatedArrayProbe;
 use crate::array::probe::RepeatedState;
 use crate::array::probe::repeated::child_probe;
-use crate::array::probe::repeated::is_valid_scalar;
 use crate::arrays::Primitive;
 use crate::scalar::Scalar;
-use crate::validity::Validity;
 use crate::vtable::OperationsVTable;
 
 /// A borrowed row accessor.
@@ -107,11 +105,7 @@ fn is_valid_once(array: &ArrayRef, index: usize, ctx: &mut ExecutionCtx) -> Vort
     if !array.dtype().is_nullable() {
         return Ok(true);
     }
-    match array.validity()? {
-        Validity::NonNullable | Validity::AllValid => Ok(true),
-        Validity::AllInvalid => Ok(false),
-        Validity::Array(validity) => is_valid_scalar(validity.execute_scalar(index, ctx)?, index),
-    }
+    array.dyn_array().probe_is_valid(array, index, ctx)
 }
 
 /// Pass an encoding's result through, checking its dtype in debug builds.
@@ -196,9 +190,17 @@ impl<'a, V: VTable> ProbeState<'a, V> {
     /// Will use the cached state to resolve the query.
     #[inline]
     pub fn is_valid(&mut self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+        if !self.array.array().dtype().is_nullable() {
+            return Ok(true);
+        }
+        <V::OperationsVTable as OperationsVTable<V>>::probe_is_valid(self, index, ctx)
+    }
+
+    #[inline]
+    pub fn naive_is_valid(&mut self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         let array = self.array.array();
         match &mut self.retained {
-            None => is_valid_once(array, index, ctx),
+            None => array.validity()?.execute_is_valid(index, ctx),
             Some(retained) => retained.is_valid(array, index, ctx),
         }
     }
