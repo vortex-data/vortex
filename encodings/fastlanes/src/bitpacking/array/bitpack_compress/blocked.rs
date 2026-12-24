@@ -222,6 +222,10 @@ fn gather_blocked_patches(
     })
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "Inlining into the dispatcher sped up patched encoding and saved 44 KiB in the benchmark"
+)]
 #[inline(always)]
 fn gather_blocked_patches_typed<T, I>(
     values: &[T],
