@@ -57,7 +57,6 @@ use vortex_expr::col;
 use vortex_expr::compare_with_mode;
 use vortex_expr::get_item;
 use vortex_expr::lambda::row_count::RowCount;
-use vortex_expr::lambda::row_count::substitute_row_count;
 use vortex_expr::lit;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
@@ -146,6 +145,10 @@ impl StatMask {
 struct ZoneStatBinder<'a>(&'a ArrayRef, StatMask);
 
 impl StatBinder for ZoneStatBinder<'_> {
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
+        Ok(Some(vortex_expr::bound::lit(self.0.len() as u64)))
+    }
+
     fn bind_aggregate(
         &self,
         input: &BoundExpression,
@@ -709,12 +712,8 @@ fn eval_proof(proof: BoundExpression, zone: &ArrayRef, mask: StatMask) -> Vortex
         return Ok(res.as_bool().value() == Some(true));
     }
     let applied = arrays::NullArray::new(1).into_array().apply_bound(&bound)?;
-    let sub = substitute_row_count(
-        applied,
-        &arrays::ConstantArray::new(zone.len() as u64, 1).into_array(),
-    )?;
     let mut ctx = SESSION.create_execution_ctx();
-    let bools = sub.execute::<Canonical>(&mut ctx)?.into_bool();
+    let bools = applied.execute::<Canonical>(&mut ctx)?.into_bool();
     assert_eq!(bools.len(), 1);
     Ok(bools.validity()?.execute_mask(1, &mut ctx)?.value(0) && bools.to_bit_buffer().value(0))
 }
