@@ -4906,8 +4906,7 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
 }
 
 #[tokio::test]
-async fn file_writer_forks_stateful_compressor_by_default_and_respects_opt_out() -> VortexResult<()>
-{
+async fn file_writer_isolates_stateful_plugins_even_when_reuse_is_disabled() -> VortexResult<()> {
     struct TrackFork {
         compressor: BtrBlocksCompressor,
         forked: Arc<AtomicBool>,
@@ -4947,7 +4946,7 @@ async fn file_writer_forks_stateful_compressor_by_default_and_respects_opt_out()
             .with_strategy(builder.build())
             .write(&mut Vec::new(), input.to_array_stream())
             .await?;
-        assert_eq!(forked.load(Ordering::Relaxed), !opt_out);
+        assert!(forked.load(Ordering::Relaxed));
     }
     Ok(())
 }

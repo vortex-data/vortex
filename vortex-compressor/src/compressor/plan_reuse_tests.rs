@@ -165,6 +165,28 @@ impl Scheme for ConfigurableDictScheme {
 }
 
 #[test]
+fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
+    let scheme = Arc::new(ConfigurableDictScheme::new("test.child", 10.0, 0));
+    let compressor = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
+    let input = low_cardinality(0, 8);
+    let mut ctx = SESSION.create_execution_ctx();
+    let parent = CompressorContext::new().with_node(Arc::clone(&compressor.root));
+    let estimated = compressor.compress_child(
+        &input,
+        &parent.clone().with_estimating(),
+        IntDictScheme.id(),
+        0,
+        &mut ctx,
+    )?;
+    assert!(estimated.is::<Dict>());
+    assert_eq!(scheme.wins.load(Ordering::Relaxed), 0);
+    let actual = compressor.compress_child(&input, &parent, IntDictScheme.id(), 0, &mut ctx)?;
+    assert!(actual.is::<Dict>());
+    assert_eq!(scheme.wins.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
 fn replays_cached_winner_without_reestimating_siblings() -> VortexResult<()> {
     let sibling_estimates = Arc::new(AtomicUsize::new(0));
     let options = PlanReuseOptions::default()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Fixed-order stateful compressor that tries schemes in sequence without ratio estimation.
+//! Fixed-order stateful compressor that tries schemes in sequence without ranking candidates by ratio.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -26,8 +26,9 @@ use crate::stats::ArrayAndStats;
 /// A stateful [`Compressor`] that tries a fixed list of schemes in exact order, stopping at the
 /// first scheme that does not skip and shrinks the array.
 ///
-/// Unlike [`CascadingCompressor`], `OrderedCompressor` never runs ratio estimation or sampling
-/// across its scheme list. Stateful schemes receive `is_replay() == true` so they can reuse their
+/// Each candidate can skip via its immediate estimate. The compressor ignores ratios
+/// and never runs deferred estimators. Encoding errors propagate to the caller.
+/// Stateful schemes receive `is_replay() == true` so they can reuse their
 /// own cached state across chunks.
 ///
 /// Attach a fallback compressor via [`Self::with_fallback`] to handle chunks that none of the
@@ -133,14 +134,12 @@ impl Compressor for OrderedCompressor {
                 continue;
             }
 
-            let Ok((compressed, on_win)) = self.child_compressor.compress_with_scheme_callback(
-                scheme.as_ref(),
-                &data,
-                &attempt_ctx,
-                ctx,
-            ) else {
-                continue;
-            };
+            let (compressed, on_win) = self
+                .child_compressor
+                .compress_with_scheme_callback(scheme.as_ref(), &data, &attempt_ctx, ctx)
+                .map_err(|err| {
+                    err.with_context(format!("Ordered compression with {}", scheme.id()))
+                })?;
             if compressed.nbytes() < before_nbytes {
                 if let Some(on_win) = on_win {
                     on_win();
@@ -415,6 +414,29 @@ mod tests {
         assert_arrays_eq!(out, input, &mut ctx);
         assert_eq!(child_calls.load(Ordering::Relaxed), 1);
         Ok(())
+    }
+
+    #[test]
+    fn ordered_compressor_reports_child_errors() {
+        #[derive(Debug)]
+        struct FailingChild;
+        impl Compressor for FailingChild {
+            fn compress(&self, _: &ArrayRef, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+                Err(vortex_error::vortex_err!("child failed"))
+            }
+        }
+        let compressor = OrderedCompressor::new([ParentWithChildCompressor {
+            child_compressor: Arc::new(FailingChild),
+        }]);
+        let error = compressor
+            .compress(&low_cardinality(0), &mut SESSION.create_execution_ctx())
+            .expect_err("child error must reach the caller")
+            .to_string();
+        assert!(
+            error.contains("test.parent_with_child_compressor"),
+            "{error}"
+        );
+        assert!(error.contains("child failed"), "{error}");
     }
 
     #[test]
