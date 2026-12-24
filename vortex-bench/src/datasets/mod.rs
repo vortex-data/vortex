@@ -12,6 +12,7 @@ use vortex::array::ExecutionCtx;
 use vortex::error::vortex_panic;
 
 use crate::clickbench::Flavor;
+use crate::jsonbench::Shredding;
 use crate::tpch_nested::Shape;
 
 pub mod data_downloads;
@@ -96,6 +97,8 @@ pub enum BenchmarkDataset {
     TsmBench,
     #[serde(rename = "job")]
     Job,
+    #[serde(rename = "jsonbench")]
+    JsonBench { n_rows: usize, shredding: Shredding },
     #[serde(rename = "tsbs")]
     Tsbs,
     #[serde(rename = "vortex")]
@@ -121,6 +124,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::GhArchive => "gharchive",
             BenchmarkDataset::TsmBench => "tsm-bench",
             BenchmarkDataset::Job => "job",
+            BenchmarkDataset::JsonBench { .. } => "jsonbench",
             BenchmarkDataset::Tsbs => "tsbs",
             BenchmarkDataset::VortexQueries => "vortex",
             BenchmarkDataset::Westermo => "westermo",
@@ -158,6 +162,9 @@ impl Display for BenchmarkDataset {
             BenchmarkDataset::GhArchive => write!(f, "gharchive"),
             BenchmarkDataset::TsmBench => write!(f, "tsm-bench"),
             BenchmarkDataset::Job => write!(f, "job"),
+            BenchmarkDataset::JsonBench { n_rows, shredding } => {
+                write!(f, "jsonbench(n_rows={n_rows}, shredding={shredding})")
+            }
             BenchmarkDataset::Tsbs => write!(f, "tsbs"),
             BenchmarkDataset::VortexQueries => write!(f, "vortex"),
             BenchmarkDataset::Westermo => write!(f, "westermo"),
@@ -222,6 +229,7 @@ impl BenchmarkDataset {
             BenchmarkDataset::GhArchive => &["events"],
             BenchmarkDataset::TsmBench => &["d1"],
             BenchmarkDataset::Job => crate::job::TABLES,
+            BenchmarkDataset::JsonBench { .. } => &["bluesky"],
             BenchmarkDataset::Tsbs => &["cpu"],
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],

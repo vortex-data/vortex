@@ -288,6 +288,7 @@ fn canonical_tpc_scale_factor(scale_factor: &str) -> String {
 /// | `Job`                       | `job`          | `None`              | `None`                                              | Static IMDB dataset; no scale factor. |
 /// | `PublicBi { name }`         | `public-bi`    | dataset name (e.g. `cms-provider`) | `None`               | Sub-dataset name lives in `dataset_variant`. |
 /// | `SpatialBench { scale_factor }` | `spatialbench` | `None`         | SF as string | Same canonicalization as TPC-H; no historical v2 records to merge with. |
+/// | `JsonBench { n_rows, shredding }` | `jsonbench` | shredding name (`none`) | millions of rows as string (`"1"`) | New live-only suite. |
 /// | `Tsbs` | `tsbs` | `None` | `None` | CPU-only time series for 4,000 hosts. |
 /// | `VortexQueries` | `vortex` | `None` | `None` | Own microbenchmarks |
 /// | `Westermo` | `westermo` | `None` | `None` | Fixed node_exporter dataset |
@@ -340,6 +341,11 @@ pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, 
         BenchmarkDataset::Appian => ("appian".to_string(), None, None),
         BenchmarkDataset::TsmBench => ("tsm-bench".to_string(), None, None),
         BenchmarkDataset::Job => ("job".to_string(), None, None),
+        BenchmarkDataset::JsonBench { n_rows, shredding } => (
+            "jsonbench".to_string(),
+            Some(shredding.name().to_string()),
+            Some((n_rows / 1_000_000).to_string()),
+        ),
         BenchmarkDataset::Tsbs => ("tsbs".to_string(), None, None),
         BenchmarkDataset::VortexQueries => ("vortex".to_string(), None, None),
         BenchmarkDataset::Westermo => ("westermo".to_string(), None, None),
