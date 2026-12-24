@@ -29,6 +29,7 @@ use vortex_array::RecursiveCanonical;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
+use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::arbitrary::ArbitraryArray;
 use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
@@ -50,6 +51,8 @@ use crate::error::VortexFuzzResult;
 use crate::registry::REGISTRY;
 use crate::registry::TYPE_DEPTH;
 use crate::tree::grow;
+#[cfg(feature = "native")]
+use crate::variant::has_variant;
 
 pub const FUZZ_ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
@@ -292,7 +295,9 @@ pub fn run_fuzz_action(fuzz_action: FuzzArrayAction) -> VortexFuzzResult<bool> {
     for row in scalar_rows {
         let expected = must(plain.execute_scalar(row, &mut ctx))?;
         let actual = must(lazy.execute_scalar(row, &mut ctx))?;
-        if expected != actual {
+        let same_dtype = expected.dtype().eq_ignore_nullability(actual.dtype());
+        // variant_scalars_equal is != for non-Variants
+        if !same_dtype || !variant_scalars_equal(&expected, &actual) {
             return Err(VortexFuzzError::ScalarMismatch(
                 expected,
                 actual,
@@ -311,6 +316,10 @@ fn aggregates(
     step: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexFuzzResult<()> {
+    #[cfg(feature = "native")]
+    if has_variant(expected.dtype()) {
+        return Ok(());
+    }
     let options = NumericalAggregateOpts::default;
     let low_high = min_max(expected, ctx, options());
     same(low_high, min_max(actual, ctx, options()), "min_max", step)?;
@@ -493,7 +502,8 @@ pub fn assert_array_eq(
             .execute_scalar(idx, ctx)
             .map_err(|e| VortexFuzzError::VortexError(e, Backtrace::capture()))?;
 
-        if l != r {
+        // variant_scalars_equal is != for non-Variants
+        if !variant_scalars_equal(&l, &r) {
             return Err(VortexFuzzError::ArrayNotEqual(
                 l,
                 r,

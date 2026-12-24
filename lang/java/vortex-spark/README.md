@@ -11,6 +11,8 @@ Choose the artifact matching both Spark and Scala:
 | `dev.vortex:vortex-spark-3.5_2.12` | 3.5.x          | 2.12  |
 | `dev.vortex:vortex-spark-3.5_2.13` | 3.5.x          | 2.13  |
 | `dev.vortex:vortex-spark-4.0_2.13` | 4.0.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.1_2.13` | 4.1.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.2_2.13` | 4.2.x to 4.3.x | 2.13  |
 
 Use the `all` classifier JAR. It bundles the Vortex JNI bindings, native libraries, and
 relocated Arrow, Guava, and Jackson dependencies. The unclassified thin JAR is not usable by
@@ -70,7 +72,8 @@ SELECT * FROM vortex.`/path/to/output`;
 ```
 
 `CREATE TABLE ... USING vortex` and direct path queries work on Spark 3.5 and 4.x without
-catalog configuration. Direct path queries are read-only, as with Spark's built-in formats.
+catalog configuration. The Spark 4 connectors also read and write `VARIANT` columns. Direct path
+queries are read-only, as with Spark's built-in formats.
 Catalog tables read and write through the V1 file format;
 `spark.sql.sources.useV1SourceList=vortex` puts every path on it, which is what the `_metadata`
 column and dynamic partition pruning need.

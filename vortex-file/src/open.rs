@@ -220,6 +220,7 @@ impl VortexOpenOptions {
     }
 
     /// Whether opening the file loads its user-defined metadata segments.
+    #[cfg(feature = "multi")]
     pub(crate) fn includes_metadata(&self) -> bool {
         self.include_metadata
     }
