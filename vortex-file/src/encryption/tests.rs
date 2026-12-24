@@ -717,6 +717,28 @@ async fn rejects_decrypted_footer_segments() -> VortexResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn metadata_segments_are_bound_to_their_keys() -> VortexResult<()> {
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_metadata_segment("a", ByteBuffer::copy_from(b"first"))
+        .with_metadata_segment("b", ByteBuffer::copy_from(b"other"))
+        .with_encryption(FileEncryption::new(footer_key()))
+        .write(&mut buf, array()?.to_array_stream())
+        .await?;
+    let bytes = buf.freeze();
+    let swapped = edit_postscript(&bytes, |postscript| {
+        let (left, right) = postscript.metadata.split_at_mut(1);
+        std::mem::swap(&mut left[0].segment, &mut right[0].segment);
+    })?;
+    expect_err(
+        open(swapped, Some(decryption())),
+        "Failed to decrypt Metadata",
+    );
+    Ok(())
+}
+
 /// Stripping the encryption of a metadata segment would let an attacker forge its value.
 #[tokio::test]
 async fn rejects_stripped_metadata_encryption() -> VortexResult<()> {
