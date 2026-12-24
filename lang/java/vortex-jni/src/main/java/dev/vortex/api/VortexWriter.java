@@ -105,6 +105,7 @@ public final class VortexWriter implements AutoCloseable {
         private final Map<String, byte[]> metadata = new HashMap<>();
         private String[] editions = new String[0];
         private boolean compact;
+        private FileEncryption encryption;
 
         private Builder(
                 Session session, String uri, NativeWritable writable, Schema arrowSchema, BufferAllocator allocator) {
@@ -177,11 +178,17 @@ public final class VortexWriter implements AutoCloseable {
             return this;
         }
 
+        /** Encrypt the written file as configured by {@code encryption}. */
+        public Builder encryption(FileEncryption encryption) {
+            this.encryption = Objects.requireNonNull(encryption, "encryption");
+            return this;
+        }
+
         /**
          * Open the writer.
          *
          * @throws IOException if the writer cannot be opened, including when the native side rejects the configured
-         *     metadata or editions
+         *     metadata, editions or encryption
          */
         public VortexWriter build() throws IOException {
             ArrowSchema ffi = ArrowSchema.allocateNew(allocator);
@@ -194,8 +201,10 @@ public final class VortexWriter implements AutoCloseable {
                         writeSession = NativeSession.newWriteSession(writeSession, editions);
                     }
                     pointer = uri != null
-                            ? NativeWriter.create(writeSession, uri, ffi.memoryAddress(), options, metadata, compact)
-                            : NativeWriter.createStream(writeSession, writable, ffi.memoryAddress(), metadata, compact);
+                            ? NativeWriter.create(
+                                    writeSession, uri, ffi.memoryAddress(), options, metadata, compact, encryption)
+                            : NativeWriter.createStream(
+                                    writeSession, writable, ffi.memoryAddress(), metadata, compact, encryption);
                 } catch (RuntimeException e) {
                     // Native failures arrive as RuntimeException. Wrap them so callers can handle every
                     // failure to open a writer as an IOException, as writeBatch and finish already do.
@@ -211,6 +220,7 @@ public final class VortexWriter implements AutoCloseable {
                     NativeSession.free(writeSession);
                 }
                 Reference.reachabilityFence(session);
+                Reference.reachabilityFence(encryption);
                 // Native code takes and releases the schema. If it failed before it took the schema, release it here.
                 if (ffi.snapshot().release != 0) {
                     ffi.release();

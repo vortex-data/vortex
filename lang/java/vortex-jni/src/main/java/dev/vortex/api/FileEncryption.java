@@ -13,8 +13,7 @@ import java.util.Optional;
  * {@link #footerKey()}. Readers must supply a matching {@link FileDecryption}.
  *
  * <p>Encrypted files use the {@code vortex.encrypted} layout, which only the unstable edition contains. Enable it on
- * the writer's session with {@code session.enableEdition("unstable2026.10.0")} before the writer is built, or the build
- * fails.
+ * the writer's session with {@code session.enableEdition("unstable")} before the writer is built, or the build fails.
  */
 public final class FileEncryption {
     private final KeyConfig footerKey;
