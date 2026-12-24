@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexExpect;
@@ -22,6 +23,8 @@ use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
 use vortex_functions::between::Between;
 use vortex_functions::between::find_between;
 use vortex_functions::dynamic::DynamicExprUpdates;
+use vortex_functions::list_contains::ListContainsAny;
+use vortex_functions::list_contains::fuse_list_contains_or;
 use vortex_io::request::IoBatch;
 use vortex_io::request::IoConsumer;
 use vortex_io::request::IoIntent;
@@ -119,6 +122,11 @@ impl FilterPlans {
         let expression = expression.optimize_recursive()?;
         let expression = if session.stats().has_rewrite_for(Between.id()) {
             find_between(expression)?
+        } else {
+            expression
+        };
+        let expression = if session.kernels().has_execute(ListContainsAny.id()) {
+            fuse_list_contains_or(expression)?
         } else {
             expression
         };

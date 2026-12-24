@@ -8,10 +8,15 @@
 //! [`Claim::Eq`] even for an empty list or a null needle.
 
 mod chunked;
+mod contains_any;
 mod dict;
 mod haystack;
 mod normalize;
 mod runend;
+
+pub use contains_any::ListContainsAny;
+pub use contains_any::ListContainsAnyOptions;
+pub use contains_any::fuse_list_contains_or;
 
 mod in_list;
 pub use in_list::InList;
@@ -64,6 +69,7 @@ use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -92,6 +98,12 @@ pub(crate) fn initialize(session: &VortexSession) {
     session.register_scalar_fn(PreparedSet);
 
     let kernels = session.kernels();
+    // Built at runtime by OR-fusion of `list_contains` predicates rather than deserialized.
+    kernels.register_scalar_fn(ListContainsAny);
+    kernels.register_scalar_fn_reduce_parent_rule(
+        Boolean,
+        const { &contains_any::ListContainsOrFusionRule },
+    );
     kernels.register_reduce_parent_rule(
         ListContains,
         Chunked,
