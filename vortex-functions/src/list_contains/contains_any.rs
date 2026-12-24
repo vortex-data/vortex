@@ -70,6 +70,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_expr::ScalarFnExprExt;
+use vortex_expr::bound::or_collect;
 use vortex_session::registry::CachedId;
 use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::aliases::hash_set::HashSet;
@@ -760,15 +761,8 @@ fn fuse_or_tree(expr: &BoundExpression) -> VortexResult<Option<BoundExpression>>
         }
     }
 
-    let mut iter = surviving.into_iter();
-    let first = iter
-        .next()
-        .vortex_expect("OR tree always has at least one surviving disjunct");
-    let rebuilt = iter.try_fold(first, |lhs, rhs| {
-        Boolean.try_new_bound_expr(BooleanOperator::Or, [lhs, rhs])
-    })?;
-
-    Ok(Some(rebuilt))
+    // Preserve left-to-right order without turning a wide filter into a linear chain.
+    Ok(or_collect(surviving))
 }
 
 struct ExprTerm<'a> {
@@ -810,11 +804,14 @@ fn is_or(expr: &BoundExpression) -> bool {
 }
 
 fn collect_or_disjuncts<'a>(expr: &'a BoundExpression, out: &mut Vec<&'a BoundExpression>) {
-    if is_or(expr) {
-        collect_or_disjuncts(expr.child(0), out);
-        collect_or_disjuncts(expr.child(1), out);
-    } else {
-        out.push(expr);
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        if is_or(node) {
+            pending.push(node.child(1));
+            pending.push(node.child(0));
+        } else {
+            out.push(node);
+        }
     }
 }
 
@@ -1103,6 +1100,41 @@ mod tests {
             ]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wide_or_preserves_order_and_rebuilds_a_balanced_tree() -> VortexResult<()> {
+        use vortex_expr::bound::or as bound_or;
+
+        let scope = utf8_scope();
+        let flag = col("flag").bind(&scope)?;
+        let mut expr = list_contains(col("keywords"), lit("apple")).bind(&scope)?;
+        for _ in 0..4095 {
+            expr = bound_or(expr, flag.clone());
+        }
+        expr = bound_or(
+            expr,
+            list_contains(col("keywords"), lit("pear")).bind(&scope)?,
+        );
+        let fused = fuse_list_contains_or(expr)?;
+        let mut pending = vec![(&fused, 0)];
+        let mut leaves = 0;
+        while let Some((node, depth)) = pending.pop() {
+            assert!(depth <= 12);
+            if super::is_or(node) {
+                pending.push((node.child(1), depth + 1));
+                pending.push((node.child(0), depth + 1));
+            } else {
+                if leaves == 0 {
+                    assert!(node.is::<ListContainsAny>());
+                } else {
+                    assert_eq!(node, &flag);
+                }
+                leaves += 1;
+            }
+        }
+        assert_eq!(leaves, 4096);
         Ok(())
     }
 
