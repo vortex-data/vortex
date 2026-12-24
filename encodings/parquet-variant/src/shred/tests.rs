@@ -534,6 +534,32 @@ fn inferred_integer_preserves_unsampled_widths() -> VortexResult<()> {
 }
 
 #[test]
+fn mixed_float_widths_survive_an_explicit_double_schema() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(2);
+    rows.new_object().with_field("n", 1.5_f32).finish();
+    rows.new_object().with_field("n", 2.5_f64).finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    assert_eq!(
+        InferredShredding::default().infer_schema(&raw, &mut ctx)?,
+        None
+    );
+
+    let schema = object(&[("n", DType::Primitive(PType::F64, Nullability::Nullable))]);
+    let shredded = shred_into(raw, schema)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "n")?,
+        PrimitiveArray::from_option_iter([None, Some(2.5_f64)]),
+        &mut ctx
+    );
+    let values = shredded.apply(&variant_get(root(), VariantPath::new(["n".into()]), None))?;
+    let first = values.execute_scalar(0, &mut ctx)?;
+    let value = first.as_variant().value().unwrap();
+    assert_eq!(value.as_primitive().typed_value::<f32>(), Some(1.5_f32));
+    Ok(())
+}
+
+#[test]
 fn shredded_doubles_read_as_wide_decimals() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let mut rows = VariantArrayBuilder::new(3);
