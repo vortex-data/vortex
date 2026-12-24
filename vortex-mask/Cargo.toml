@@ -30,8 +30,8 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-bench-support = { workspace = true }
-vortex-hegel = { workspace = true }
+vortex-bench-support = { path = "../benchmarks/bench-support" }
+vortex-hegel = { path = "../vortex-hegel" }
 
 [[bench]]
 name = "intersect_by_rank"
