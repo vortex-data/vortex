@@ -20,6 +20,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -146,6 +147,20 @@ impl ScalarFnVTable for DynamicComparison {
         Compare
             .bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode))
             .execute(&operands, ctx)
+    }
+
+    /// Without a bound, the row gets the default and the input is not read, as in
+    /// [`execute`](Self::execute).
+    fn probe_scalar(
+        &self,
+        dynamic: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        if dynamic.rhs.scalar().is_none() {
+            return Ok(Scalar::bool(dynamic.default, args.dtype().nullability()));
+        }
+        let lhs = args.get(0)?;
+        args.execute_inputs(vec![lhs])
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -386,9 +401,11 @@ mod tests {
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar::NumericOperator;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
@@ -530,6 +547,26 @@ mod tests {
             BoolArray::from_iter([false, false, false]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_without_value_skips_fallible_input() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let div_zero = buffer![0u32, 0]
+            .into_array()
+            .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+        let expr = dynamic(
+            CompareOperator::Lt,
+            || None,
+            DType::Primitive(PType::U32, Nullability::NonNullable),
+            true,
+            root(),
+        );
+        let result = div_zero.apply(&expr)?;
+
+        assert_eq!(result.execute_scalar(0, &mut ctx)?, Scalar::from(true));
+        assert_arrays_eq!(result, BoolArray::from_iter([true, true]), &mut ctx);
         Ok(())
     }
 
