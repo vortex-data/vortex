@@ -40,6 +40,7 @@ use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
+use crate::scheme::SchemeExt;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 

@@ -20,6 +20,7 @@ use crate::scheme::CompressorContext;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::IntoScheme;
 use crate::scheme::Scheme;
+use crate::scheme::SchemeExt;
 use crate::scheme::fork_scheme;
 use crate::stats::ArrayAndStats;
 
