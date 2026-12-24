@@ -3,7 +3,6 @@
 
 mod operations;
 mod plugin;
-mod validity;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -23,6 +22,7 @@ use crate::array::ArrayParts;
 use crate::array::ArrayView;
 use crate::array::EmptyArrayData;
 use crate::array::VTable;
+use crate::array::ValidityFromSlot;
 use crate::array::with_empty_buffers;
 use crate::arrays::variant::VariantSlots;
 use crate::buffer::BufferHandle;
@@ -54,7 +54,7 @@ impl VTable for Variant {
 
     type OperationsVTable = Self;
 
-    type ValidityVTable = Self;
+    type ValidityVTable = ValidityFromSlot<{ VariantSlots::CORE_STORAGE }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.variant");

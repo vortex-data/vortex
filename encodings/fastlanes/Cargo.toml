@@ -42,12 +42,12 @@ mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 vortex-alp = { path = "../alp" }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-bench-support = { workspace = true }
-vortex-expr = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-bench-support = { path = "../../benchmarks/bench-support" }
+vortex-expr = { path = "../../vortex-expr", default-features = false }
 vortex-fastlanes = { path = ".", features = ["_test-harness"] }
-vortex-hegel = { workspace = true }
-vortex-sparse = { workspace = true }
+vortex-hegel = { path = "../../vortex-hegel" }
+vortex-sparse = { path = "../sparse", default-features = false }
 
 [features]
 _test-harness = ["dep:rand"]
