@@ -21,6 +21,7 @@ use crate::arrays::PiecewiseSequence;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::all_take_indices_in_bounds;
 use crate::arrays::dict::try_piece_range;
 use crate::arrays::dict::validate_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -43,23 +44,29 @@ impl TakeExecute for Bool {
             return Ok(Some(taken));
         }
 
-        let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
-        if matches!(mask, Mask::AllFalse(_)) {
-            return Ok(Some(
-                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
-                    .into_array(),
-            ));
-        }
-
-        let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
+        let mask = if indices.dtype().is_nullable() {
+            let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+            if matches!(mask, Mask::AllFalse(_)) {
+                return Ok(Some(
+                    ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                        .into_array(),
+                ));
+            }
+            mask
+        } else {
+            Mask::AllTrue(indices.len())
+        };
 
         if matches!(mask, Mask::AllTrue(_)) && !array.dtype().is_nullable() {
             let source = array.bit_buffer_view();
             let count = source.true_count();
             if count == 0 || count == source.len() {
-                match_each_integer_ptype!(indices_values.ptype(), |I| {
-                    validate_take_indices(indices_values.as_slice::<I>(), &mask, array.len())?;
-                });
+                if !all_take_indices_in_bounds(indices.dtype().as_ptype(), array.len()) {
+                    let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
+                    match_each_integer_ptype!(indices_values.ptype(), |I| {
+                        validate_take_indices(indices_values.as_slice::<I>(), &mask, array.len())?;
+                    });
+                }
                 return Ok(Some(
                     ConstantArray::new(
                         Scalar::bool(
@@ -72,6 +79,8 @@ impl TakeExecute for Bool {
                 ));
             }
         }
+
+        let indices_values = indices.clone().execute::<PrimitiveArray>(ctx)?;
 
         let buffer = match_each_integer_ptype!(indices_values.ptype(), |I| {
             try_take_bits(

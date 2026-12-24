@@ -45,6 +45,44 @@ pub fn out_of_bounds_index_err(raw_index: u64, index_ptype: PType, len: usize) -
     vortex_err!("index {index} out of bounds from 0 to {len}")
 }
 
+/// Returns `true` when every possible value of `index_ptype` is guaranteed to be a valid index
+/// into an array of length `len` (i.e. `index_ptype` is unsigned and its maximum value is `< len`).
+#[inline]
+pub fn all_take_indices_in_bounds(index_ptype: PType, len: usize) -> bool {
+    !index_ptype.is_signed_int() && index_ptype.max_value_as_u64() < len as u64
+}
+
+/// Computes the maximum element of an unsigned integer slice using native-width SIMD for narrow
+/// widths and 4-way unrolled independent accumulators for 64-bit integers.
+#[inline]
+pub(crate) fn max_unsigned_slice<T: UnsignedPType>(indices: &[T]) -> Option<T> {
+    if indices.is_empty() {
+        return None;
+    }
+    if const { size_of::<T>() == 8 } {
+        // 64-bit unsigned max has no native vector instruction on ARM64 NEON or x86 AVX2,
+        // so unroll into 4 independent accumulators to break the serial dependency chain.
+        let (chunks, remainder) = indices.as_chunks::<4>();
+        let mut max0 = T::zero();
+        let mut max1 = T::zero();
+        let mut max2 = T::zero();
+        let mut max3 = T::zero();
+        for &[v0, v1, v2, v3] in chunks {
+            max0 = max0.max(v0);
+            max1 = max1.max(v1);
+            max2 = max2.max(v2);
+            max3 = max3.max(v3);
+        }
+        let mut max = max0.max(max1).max(max2.max(max3));
+        for &val in remainder {
+            max = max.max(val);
+        }
+        Some(max)
+    } else {
+        indices.iter().copied().max()
+    }
+}
+
 /// Checks that every valid unsigned (possibly bit-reinterpreted from `index_ptype`) take index is
 /// non-negative in `index_ptype` and strictly less than `len`.
 ///
@@ -55,25 +93,43 @@ pub fn validate_unsigned_take_indices<T: UnsignedPType + Into<u64>>(
     mask: &Mask,
     len: usize,
 ) -> VortexResult<()> {
+    if all_take_indices_in_bounds(index_ptype, len) {
+        return Ok(());
+    }
     let limit = take_index_limit(len, index_ptype);
     match mask {
-        // A plain maximum vectorizes cleanly, whereas early-exit loops do not.
+        // A plain native-width maximum vectorizes cleanly, whereas early-exit loops do not.
         Mask::AllTrue(_) => {
-            if let Some(max) = indices.iter().copied().map(Into::into).max()
-                && max >= limit
-            {
-                return Err(out_of_bounds_index_err(max, index_ptype, len));
+            if let Some(max) = max_unsigned_slice(indices) {
+                let raw: u64 = max.into();
+                if raw >= limit {
+                    return Err(out_of_bounds_index_err(raw, index_ptype, len));
+                }
             }
         }
         Mask::AllFalse(_) => {}
         Mask::Values(values) => {
-            values.bit_buffer().try_for_each_set_index(|i| {
-                let raw: u64 = indices[i].into();
-                if raw >= limit {
-                    return Err(out_of_bounds_index_err(raw, index_ptype, len));
+            if limit == 0 {
+                if let Some(first) = values.bit_buffer().set_indices().next() {
+                    return Err(out_of_bounds_index_err(
+                        indices[first].into(),
+                        index_ptype,
+                        len,
+                    ));
                 }
-                Ok(())
-            })?;
+                return Ok(());
+            }
+            // Since `limit > 0`, `T::zero() < limit`, so tracking the native-width max across
+            // set indices without an inner early-exit branch detects any out-of-bounds value.
+            let mut max = T::zero();
+            values.bit_buffer().for_each_set_index(|idx| {
+                // SAFETY: `mask.len() == indices.len()`.
+                max = max.max(unsafe { *indices.get_unchecked(idx) });
+            });
+            let raw: u64 = max.into();
+            if raw >= limit {
+                return Err(out_of_bounds_index_err(raw, index_ptype, len));
+            }
         }
     }
     Ok(())
@@ -88,36 +144,41 @@ pub fn validate_take_indices<I: IntegerPType>(
     mask: &Mask,
     len: usize,
 ) -> VortexResult<()> {
-    let limit = len as u64;
-    let check = |index: I| -> VortexResult<()> {
-        let Some(u) = index.to_u64() else {
-            return Err(vortex_err!("index {index} out of bounds from 0 to {len}"));
-        };
-        if u >= limit {
-            return Err(vortex_err!("index {index} out of bounds from 0 to {len}"));
-        }
-        Ok(())
-    };
-    match mask {
-        Mask::AllTrue(_) => {
-            if let Some((min, max)) = indices.first().copied().map(|first| {
-                indices
-                    .iter()
-                    .copied()
-                    .fold((first, first), |(lo, hi), x| (lo.min(x), hi.max(x)))
-            }) {
-                check(min)?;
-                check(max)?;
-            }
-        }
-        Mask::AllFalse(_) => {}
-        Mask::Values(values) => {
-            values
-                .bit_buffer()
-                .try_for_each_set_index(|i| check(indices[i]))?;
-        }
+    if all_take_indices_in_bounds(I::PTYPE, len) {
+        return Ok(());
     }
-    Ok(())
+    let ptr = indices.as_ptr();
+    let count = indices.len();
+    // SAFETY: every `IntegerPType` has the same size and alignment as its unsigned counterpart
+    // and every bit pattern is a valid unsigned integer. Reinterpreting lets both signed and
+    // unsigned indices validate in a single unsigned `max < take_index_limit` pass.
+    match I::PTYPE.to_unsigned() {
+        PType::U8 => validate_unsigned_take_indices(
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), count) },
+            I::PTYPE,
+            mask,
+            len,
+        ),
+        PType::U16 => validate_unsigned_take_indices(
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count) },
+            I::PTYPE,
+            mask,
+            len,
+        ),
+        PType::U32 => validate_unsigned_take_indices(
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), count) },
+            I::PTYPE,
+            mask,
+            len,
+        ),
+        PType::U64 => validate_unsigned_take_indices(
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u64>(), count) },
+            I::PTYPE,
+            mask,
+            len,
+        ),
+        _ => unreachable!("IntegerPType::to_unsigned always returns U8/U16/U32/U64"),
+    }
 }
 
 /// Validates a single integer take index against `len` without 32-bit `usize` truncation.

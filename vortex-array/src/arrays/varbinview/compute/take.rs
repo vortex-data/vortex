@@ -57,13 +57,18 @@ impl TakeExecute for VarBinView {
             indices.dtype()
         );
 
-        let indices_mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
-        if matches!(indices_mask, Mask::AllFalse(_)) {
-            return Ok(Some(
-                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
-                    .into_array(),
-            ));
-        }
+        let indices_mask = if indices.dtype().is_nullable() {
+            let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+            if matches!(mask, Mask::AllFalse(_)) {
+                return Ok(Some(
+                    ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                        .into_array(),
+                ));
+            }
+            mask
+        } else {
+            Mask::AllTrue(indices.len())
+        };
 
         let validity = array.validity()?.take(indices)?;
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
@@ -154,9 +159,10 @@ fn take_views<I: IntegerPType + AsPrimitive<usize>>(
     // We do not use iter_bools directly, since the resulting dyn iterator cannot
     // implement TrustedLen.
     Ok(match mask.bit_buffer() {
-        AllOr::All => {
-            Buffer::<BinaryView>::from_trusted_len_iter(indices.iter().map(|i| views_ref[i.as_()]))
-        }
+        AllOr::All => Buffer::<BinaryView>::from_trusted_len_iter(indices.iter().map(|i| {
+            // SAFETY: `validate_take_indices` ensured every index is `< views_ref.len()`.
+            unsafe { *views_ref.get_unchecked(i.as_()) }
+        })),
         AllOr::None => Buffer::<BinaryView>::from_trusted_len_iter(iter::repeat_n(
             BinaryView::default(),
             indices.len(),
@@ -164,7 +170,14 @@ fn take_views<I: IntegerPType + AsPrimitive<usize>>(
         AllOr::Some(buffer) => {
             let mut views = BufferMut::full(BinaryView::default(), indices.len());
             let output = views.as_mut_slice();
-            buffer.for_each_set_index(|i| output[i] = views_ref[indices[i].as_()]);
+            buffer.for_each_set_index(|i| {
+                // SAFETY: `validate_take_indices` ensured every valid index is `< views_ref.len()`,
+                // and `mask.len() == indices.len() == output.len()`.
+                unsafe {
+                    *output.get_unchecked_mut(i) =
+                        *views_ref.get_unchecked(indices.get_unchecked(i).as_());
+                }
+            });
             views.freeze()
         }
     })

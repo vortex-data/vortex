@@ -30,7 +30,7 @@ use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::dict::try_piece_range;
-use crate::arrays::dict::validate_take_indices;
+use crate::arrays::dict::validate_take_index;
 use crate::arrays::dict::validate_unsigned_take_indices;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
@@ -151,13 +151,18 @@ impl TakeExecute for VarBin {
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let indices_mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
-        if matches!(indices_mask, Mask::AllFalse(_)) {
-            return Ok(Some(
-                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
-                    .into_array(),
-            ));
-        }
+        let indices_mask = if indices.dtype().is_nullable() {
+            let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+            if matches!(mask, Mask::AllFalse(_)) {
+                return Ok(Some(
+                    ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                        .into_array(),
+                ));
+            }
+            mask
+        } else {
+            Mask::AllTrue(indices.len())
+        };
 
         let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
@@ -207,11 +212,30 @@ fn take_views<O: UnsignedPType, I: IntegerPType + AsPrimitive<usize>>(
     indices: &[I],
     mask: &Mask,
 ) -> VortexResult<Buffer<BinaryView>> {
-    validate_take_indices(indices, mask, offsets.len().saturating_sub(1))?;
+    let array_len = offsets.len().saturating_sub(1);
+    #[cold]
+    #[inline(never)]
+    fn oob_err<I: std::fmt::Display>(index: I, len: usize) -> vortex_error::VortexError {
+        vortex_err!("index {index} out of bounds from 0 to {len}")
+    }
+
+    let check = |i: I| -> VortexResult<usize> {
+        if const { size_of::<I>() <= size_of::<usize>() } {
+            let idx: usize = i.as_();
+            if idx >= array_len {
+                return Err(oob_err(i, array_len));
+            }
+            Ok(idx)
+        } else {
+            validate_take_index(i, array_len)
+        }
+    };
 
     let build = |idx: usize| -> BinaryView {
-        let start: usize = offsets[idx].as_();
-        let stop: usize = offsets[idx + 1].as_();
+        // SAFETY: `check` ensured `idx < offsets.len() - 1`, so both `idx` and `idx + 1` are in
+        // bounds of `offsets`.
+        let start: usize = unsafe { *offsets.get_unchecked(idx) }.as_();
+        let stop: usize = unsafe { *offsets.get_unchecked(idx + 1) }.as_();
         let value = &data[start..stop];
         let len = stop - start;
 
@@ -228,18 +252,30 @@ fn take_views<O: UnsignedPType, I: IntegerPType + AsPrimitive<usize>>(
     };
 
     Ok(match mask.bit_buffer() {
-        AllOr::All => Buffer::from_trusted_len_iter(indices.iter().map(|i| build(i.as_()))),
+        AllOr::All => {
+            let mut out = BufferMut::with_capacity(indices.len());
+            for &i in indices {
+                let idx = check(i)?;
+                // SAFETY: `out` has capacity `indices.len()`.
+                unsafe { out.push_unchecked(build(idx)) };
+            }
+            out.freeze()
+        }
         AllOr::None => {
             Buffer::from_trusted_len_iter(iter::repeat_n(BinaryView::default(), indices.len()))
         }
         AllOr::Some(buffer) => {
-            Buffer::from_trusted_len_iter(buffer.iter().zip(indices.iter()).map(|(valid, i)| {
-                if valid {
-                    build(i.as_())
+            let mut out = BufferMut::with_capacity(indices.len());
+            for (valid, &i) in buffer.iter().zip(indices.iter()) {
+                let view = if valid {
+                    build(check(i)?)
                 } else {
                     BinaryView::default()
-                }
-            }))
+                };
+                // SAFETY: `out` has capacity `indices.len()`.
+                unsafe { out.push_unchecked(view) };
+            }
+            out.freeze()
         }
     })
 }

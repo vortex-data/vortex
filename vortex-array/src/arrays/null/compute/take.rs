@@ -12,6 +12,7 @@ use crate::arrays::Null;
 use crate::arrays::NullArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::all_take_indices_in_bounds;
 use crate::arrays::dict::validate_take_indices;
 use crate::match_each_integer_ptype;
 
@@ -21,8 +22,17 @@ impl TakeExecute for Null {
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
-        if matches!(mask, Mask::AllFalse(_)) {
+        let mask = if indices.dtype().is_nullable() {
+            let mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+            if matches!(mask, Mask::AllFalse(_)) {
+                return Ok(Some(NullArray::new(indices.len()).into_array()));
+            }
+            mask
+        } else {
+            Mask::AllTrue(indices.len())
+        };
+
+        if all_take_indices_in_bounds(indices.dtype().as_ptype(), array.len()) {
             return Ok(Some(NullArray::new(indices.len()).into_array()));
         }
 

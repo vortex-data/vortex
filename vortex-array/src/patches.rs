@@ -1375,7 +1375,7 @@ fn search_index_binary_search<const N: usize>(
 }
 
 #[expect(clippy::too_many_arguments)] // private function, can clean up one day
-fn take_map<I: NativePType + Hash + Eq + TryFrom<usize>, T: NativePType>(
+fn take_map<I: NativePType + Hash + Eq + TryFrom<usize>, T: UnsignedPType>(
     indices: &[I],
     take_indices: &[T],
     take_validity: Mask,
@@ -1387,7 +1387,6 @@ fn take_map<I: NativePType + Hash + Eq + TryFrom<usize>, T: NativePType>(
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<Option<(ArrayRef, ArrayRef)>>
 where
-    usize: TryFrom<T>,
     VortexError: From<<I as TryFrom<usize>>::Error>,
 {
     let offset_i = I::try_from(indices_offset)?;
@@ -1418,8 +1417,8 @@ where
                 value_indices.push(0);
             }
         } else {
-            let ti = usize::try_from(take_idx)
-                .map_err(|_| vortex_err!("Failed to convert index to usize"))?;
+            // Caller validated every valid `take_idx < array_len <= usize::MAX`.
+            let ti: usize = take_idx.as_();
             if ti >= min_index && ti <= max_index {
                 let ti_as_i = I::try_from(ti)
                     .map_err(|_| vortex_err!("take index does not fit in index type"))?;
@@ -1806,20 +1805,28 @@ impl SortedRuns {
     }
 }
 
+#[inline]
+fn unsigned_to_usize<S: UnsignedPType + Into<u64>>(value: S) -> Option<usize> {
+    if const { size_of::<S>() <= size_of::<usize>() } {
+        Some(value.as_())
+    } else {
+        usize::try_from(value.into()).ok()
+    }
+}
+
 fn constant_runs_are_sorted<S: UnsignedPType + Into<u64>>(
     starts: &[S],
     length: usize,
     array_len: usize,
 ) -> bool {
-    let end =
-        |start: &S| -> Option<usize> { usize::try_from((*start).into()).ok()?.checked_add(length) };
+    let end = |start: &S| -> Option<usize> { unsigned_to_usize(*start)?.checked_add(length) };
     starts
         .last()
         .and_then(end)
         .is_some_and(|last_end| last_end <= array_len)
         && starts.windows(2).all(|w| {
             end(&w[0])
-                .zip(usize::try_from(w[1].into()).ok())
+                .zip(unsigned_to_usize(w[1]))
                 .is_some_and(|(prev_end, next_start)| prev_end <= next_start)
         })
 }
@@ -1835,8 +1842,8 @@ fn sorted_run_offsets<S: UnsignedPType + Into<u64>, L: UnsignedPType + Into<u64>
     let mut total = 0;
     let mut end = 0;
     for (&start, &length) in starts.iter().zip(lengths) {
-        let start = usize::try_from(start.into()).ok()?;
-        let length = usize::try_from(length.into()).ok()?;
+        let start = unsigned_to_usize(start)?;
+        let length = unsigned_to_usize(length)?;
         if start < end {
             return None;
         }

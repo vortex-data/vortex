@@ -32,7 +32,7 @@ use crate::eval::SequenceValue;
 ///
 /// `T` and `O` are unsigned to keep 4x4 instantiations, because wrapping arithmetic produces the
 /// same bits in either signedness.
-fn take_inner<T: UnsignedPType + Into<u64>, O: SequenceValue + UnsignedPType>(
+fn take_inner<T: UnsignedPType + Into<u64> + TryFrom<u64>, O: SequenceValue + UnsignedPType>(
     array: ArrayView<'_, Sequence>,
     indices: &[T],
     indices_ptype: PType,
@@ -44,8 +44,13 @@ fn take_inner<T: UnsignedPType + Into<u64>, O: SequenceValue + UnsignedPType>(
     let ptype = array.dtype().as_ptype();
     let len = array.len();
     let limit = take_index_limit(len, indices_ptype);
+    // Compare at native index width `T` when `limit` fits in `T`; when `limit > T::MAX`, every
+    // value of `T` is in bounds and the check folds away completely.
+    let narrow_limit = T::try_from(limit).ok();
     let value_at = |index: T| {
-        (index.into() < limit).then(|| eval::wrapping_value(base, multiplier, index.as_()))
+        narrow_limit
+            .is_none_or(|lim| index < lim)
+            .then(|| eval::wrapping_value(base, multiplier, index.as_()))
     };
 
     let mut buffer = BufferMut::<O>::with_capacity_in(indices.len(), allocator);

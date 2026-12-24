@@ -3,6 +3,7 @@
 
 use std::mem::MaybeUninit;
 
+use num_traits::AsPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
@@ -181,9 +182,16 @@ fn take_bytes_into<I: IntegerPType>(
     indices_mask: &Mask,
     out: &mut [MaybeUninit<u8>],
 ) -> VortexResult<()> {
-    // Negative and out-of-range indices fail `to_usize()` / `values.get()`. Null indices are
-    // exempt from the bounds check.
-    let value_at = |index: I| index.to_usize().and_then(|i| values.get(i)).copied();
+    // Negative and out-of-range indices fail lookup. On targets where `I` is no wider than
+    // `usize`, negative signed indices sign-extend to `>= isize::MAX as usize >= values.len()`,
+    // so `values.get()` catches both negative and out-of-range indices in a single bounds check.
+    let value_at = |index: I| {
+        if const { size_of::<I>() <= size_of::<usize>() } {
+            values.get(AsPrimitive::<usize>::as_(index)).copied()
+        } else {
+            index.to_usize().and_then(|i| values.get(i)).copied()
+        }
+    };
     let gathered = match indices_mask {
         Mask::AllTrue(_) => indices.try_map_into(out, value_at),
         Mask::AllFalse(_) => unreachable!("all-null indices return early"),

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::TypeId;
+
 use num_traits::AsPrimitive;
 use num_traits::Zero;
 use vortex_error::VortexExpect;
@@ -32,6 +34,24 @@ where
     I: AsPrimitive<usize> + TryInto<usize> + Ord + Zero,
 {
     try_take_bits(bits, indices, validity).vortex_expect("take index out of bounds")
+}
+
+#[inline]
+fn is_unsigned_type<I: 'static>() -> bool {
+    let id = TypeId::of::<I>();
+    id == TypeId::of::<u8>()
+        || id == TypeId::of::<u16>()
+        || id == TypeId::of::<u32>()
+        || id == TypeId::of::<u64>()
+        || id == TypeId::of::<usize>()
+}
+
+#[inline]
+fn all_indices_in_bounds<I: 'static>(len: usize) -> bool {
+    let id = TypeId::of::<I>();
+    (id == TypeId::of::<u8>() && len > u8::MAX as usize)
+        || (id == TypeId::of::<u16>() && len > u16::MAX as usize)
+        || (id == TypeId::of::<u32>() && (len as u64) > u32::MAX as u64)
 }
 
 /// Select bits at indices into a new [`BitBuffer`], returning an error if any valid index is out
@@ -66,15 +86,49 @@ where
 
     let Some(validity) = validity else {
         // Iterating over indices here for a bounds check is faster than a per-element branch in
-        // the `[]` operator, and must happen before the nearly-full/empty fast paths.
-        let first = indices[0];
-        let (min, max) = indices
-            .iter()
-            .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-        vortex_ensure!(
-            min >= I::zero() && max.try_into().is_ok_and(|max| max < bits.len()),
-            "take index out of bounds"
-        );
+        // the `[]` operator, and must happen before the nearly-full/empty fast paths. Skip the
+        // scan entirely when the unsigned index width cannot exceed `bits.len()`.
+        if !all_indices_in_bounds::<I>(bits.len()) {
+            if is_unsigned_type::<I>() {
+                let max = if const { size_of::<I>() == 8 } {
+                    let (chunks, remainder) = indices.as_chunks::<4>();
+                    let mut max0 = I::zero();
+                    let mut max1 = I::zero();
+                    let mut max2 = I::zero();
+                    let mut max3 = I::zero();
+                    for &[v0, v1, v2, v3] in chunks {
+                        max0 = max0.max(v0);
+                        max1 = max1.max(v1);
+                        max2 = max2.max(v2);
+                        max3 = max3.max(v3);
+                    }
+                    let mut max = max0.max(max1).max(max2.max(max3));
+                    for &val in remainder {
+                        max = max.max(val);
+                    }
+                    max
+                } else {
+                    indices
+                        .iter()
+                        .copied()
+                        .max()
+                        .vortex_expect("indices is non-empty")
+                };
+                vortex_ensure!(
+                    max.try_into().is_ok_and(|max| max < bits.len()),
+                    "take index out of bounds"
+                );
+            } else {
+                let first = indices[0];
+                let (min, max) = indices
+                    .iter()
+                    .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                vortex_ensure!(
+                    min >= I::zero() && max.try_into().is_ok_and(|max| max < bits.len()),
+                    "take index out of bounds"
+                );
+            }
+        }
 
         if let Some(taken) = try_take_nearly_constant(bits, indices, None)? {
             return Ok(taken);
@@ -154,8 +208,11 @@ fn validate_nullable_indices<I>(
     len: usize,
 ) -> VortexResult<()>
 where
-    I: TryInto<usize> + Ord + Zero + Copy,
+    I: TryInto<usize> + Ord + Zero + Copy + 'static,
 {
+    if all_indices_in_bounds::<I>(len) {
+        return Ok(());
+    }
     for i in validity.set_indices() {
         // SAFETY: `validity.len() == indices.len()`.
         let idx = unsafe { *indices.get_unchecked(i) };
@@ -287,30 +344,52 @@ where
     let has_non_byte_shift = usize::from(validity_shift != 0);
 
     let mut out = BufferMut::<u8>::with_capacity(total.div_ceil(8));
-    let mut violations = 0usize;
-    for group in 0..groups {
-        let byte = validity_first_byte + group;
-        let next_byte = byte + has_non_byte_shift;
-        // SAFETY: caller verified validity and indices length are equal
-        let lo: u16 = unsafe { *validity_bytes.get_unchecked(byte) }.as_();
-        let hi: u16 = unsafe { *validity_bytes.get_unchecked(next_byte) }.as_();
-        let valid = (lo | hi << 8) >> validity_shift;
+    if all_indices_in_bounds::<I>(max_index + 1) {
+        for group in 0..groups {
+            let byte = validity_first_byte + group;
+            let next_byte = byte + has_non_byte_shift;
+            // SAFETY: caller verified validity and indices length are equal
+            let lo: u16 = unsafe { *validity_bytes.get_unchecked(byte) }.as_();
+            let hi: u16 = unsafe { *validity_bytes.get_unchecked(next_byte) }.as_();
+            let valid = (lo | hi << 8) >> validity_shift;
 
-        let mut packed = 0u8;
-        for bit in 0..8 {
-            // SAFETY: full groups stay within indices
-            let idx = index_to_usize_checked(unsafe { *indices.get_unchecked(group * 8 + bit) });
-            let keep = (usize::from(valid >> bit) & 1).wrapping_neg();
-            let masked = idx & keep;
-            let clamped = masked.min(max_index);
-            violations += usize::from(masked != clamped);
-            packed |= (read(clamped) as u8) << bit;
+            let mut packed = 0u8;
+            for bit in 0..8 {
+                // SAFETY: full groups stay within indices and every value of `I` fits in bounds.
+                let idx = unsafe { *indices.get_unchecked(group * 8 + bit) }.as_();
+                let keep = (usize::from(valid >> bit) & 1).wrapping_neg();
+                packed |= (read(idx & keep) as u8) << bit;
+            }
+            // SAFETY: out has sufficient capacity
+            unsafe { out.push_unchecked(packed) };
         }
-        // SAFETY: out has sufficient capacity
-        unsafe { out.push_unchecked(packed) };
-    }
+    } else {
+        let mut violations = 0usize;
+        for group in 0..groups {
+            let byte = validity_first_byte + group;
+            let next_byte = byte + has_non_byte_shift;
+            // SAFETY: caller verified validity and indices length are equal
+            let lo: u16 = unsafe { *validity_bytes.get_unchecked(byte) }.as_();
+            let hi: u16 = unsafe { *validity_bytes.get_unchecked(next_byte) }.as_();
+            let valid = (lo | hi << 8) >> validity_shift;
 
-    vortex_ensure!(violations == 0, "take index out of bounds");
+            let mut packed = 0u8;
+            for bit in 0..8 {
+                // SAFETY: full groups stay within indices
+                let idx =
+                    index_to_usize_checked(unsafe { *indices.get_unchecked(group * 8 + bit) });
+                let keep = (usize::from(valid >> bit) & 1).wrapping_neg();
+                let masked = idx & keep;
+                let clamped = masked.min(max_index);
+                violations += usize::from(masked != clamped);
+                packed |= (read(clamped) as u8) << bit;
+            }
+            // SAFETY: out has sufficient capacity
+            unsafe { out.push_unchecked(packed) };
+        }
+
+        vortex_ensure!(violations == 0, "take index out of bounds");
+    }
 
     let tail = total % 8;
     if tail == 0 {

@@ -16,12 +16,16 @@ use crate::IntoArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::TakeExecute;
-use crate::arrays::dict::validate_unsigned_take_indices;
+use crate::arrays::dict::all_take_indices_in_bounds;
+use crate::arrays::dict::max_unsigned_slice;
+use crate::arrays::dict::out_of_bounds_index_err;
+use crate::arrays::dict::take_index_limit;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::arrays::runend::RunEnd;
 use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::arrays::runend::iter::slice_relative_ends;
+use crate::dtype::PType;
 use crate::dtype::UnsignedPType;
 use crate::match_each_unsigned_integer_ptype;
 use crate::scalar::Scalar;
@@ -61,8 +65,8 @@ impl TakeExecute for RunEnd {
 
         let taken = match_each_unsigned_integer_ptype!(primitive_indices.ptype(), |P| {
             let slice = primitive_indices.as_slice::<P>();
-            validate_unsigned_take_indices(slice, orig_ptype, &indices_mask, array.len())?;
-            take_indices(array, slice, &indices_validity, &indices_mask, ctx)?
+            let stats = validate_and_stats_unsigned(slice, orig_ptype, &indices_mask, array.len())?;
+            take_indices_with_stats(array, slice, &indices_validity, &indices_mask, stats, ctx)?
         });
 
         Ok(Some(taken))
@@ -97,6 +101,24 @@ fn take_indices<T: AsPrimitive<usize>>(
     }
 
     let stats = valid_indices_stats(indices, validity_mask);
+    take_indices_with_stats(array, indices, validity, validity_mask, stats, ctx)
+}
+
+fn take_indices_with_stats<T: AsPrimitive<usize>>(
+    array: ArrayView<'_, RunEnd>,
+    indices: &[T],
+    validity: &Validity,
+    validity_mask: &Mask,
+    stats: ValidIndicesStats,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if stats.count == 0 {
+        return Ok(
+            ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                .into_array(),
+        );
+    }
+
     let ends = array.ends().clone().execute::<PrimitiveArray>(ctx)?;
 
     let physical_indices = match_each_unsigned_integer_ptype!(ends.ptype(), |I| {
@@ -185,6 +207,95 @@ where
     }
 
     physical_indices_binary(ends, offset, indices, validity_mask)
+}
+
+/// Validates bounds and computes valid-index count and sortedness in a single pass.
+fn validate_and_stats_unsigned<T: UnsignedPType + Into<u64>>(
+    indices: &[T],
+    index_ptype: PType,
+    validity_mask: &Mask,
+    len: usize,
+) -> VortexResult<ValidIndicesStats> {
+    debug_assert_eq!(indices.len(), validity_mask.len());
+
+    let count = validity_mask.true_count();
+    if count == 0 {
+        return Ok(ValidIndicesStats {
+            count,
+            sorted: true,
+        });
+    }
+
+    if all_take_indices_in_bounds(index_ptype, len) {
+        return Ok(valid_indices_stats(indices, validity_mask));
+    }
+
+    let limit = take_index_limit(len, index_ptype);
+    let sorted = match validity_mask.bit_buffer() {
+        AllOr::All => {
+            let mut sorted = true;
+            let mut prev = indices[0];
+            let mut max = prev;
+            for (pos, &val) in indices[1..].iter().enumerate() {
+                if val < prev {
+                    sorted = false;
+                    // Once sortedness is disproven, scan only the remaining tail with the fast
+                    // unrolled/vectorized maximum reduction.
+                    max = prev;
+                    if let Some(tail_max) = max_unsigned_slice(&indices[pos + 1..]) {
+                        max = max.max(tail_max);
+                    }
+                    break;
+                }
+                prev = val;
+            }
+            if sorted {
+                max = prev;
+            }
+            let raw: u64 = max.into();
+            if raw >= limit {
+                return Err(out_of_bounds_index_err(raw, index_ptype, len));
+            }
+            sorted
+        }
+        AllOr::None => true,
+        AllOr::Some(validity) => {
+            if limit == 0 {
+                if let Some(first) = validity.set_indices().next() {
+                    return Err(out_of_bounds_index_err(
+                        indices[first].into(),
+                        index_ptype,
+                        len,
+                    ));
+                }
+                return Ok(ValidIndicesStats {
+                    count: 0,
+                    sorted: true,
+                });
+            }
+            let mut sorted = true;
+            let mut has_prev = false;
+            let mut prev = T::zero();
+            let mut max = T::zero();
+            validity.for_each_set_index(|idx| {
+                // SAFETY: `validity.len() == indices.len()`.
+                let val = unsafe { *indices.get_unchecked(idx) };
+                if has_prev && val < prev {
+                    sorted = false;
+                }
+                has_prev = true;
+                prev = val;
+                max = max.max(val);
+            });
+            let raw: u64 = max.into();
+            if raw >= limit {
+                return Err(out_of_bounds_index_err(raw, index_ptype, len));
+            }
+            sorted
+        }
+    };
+
+    Ok(ValidIndicesStats { count, sorted })
 }
 
 /// Count the valid indices and determine whether they are sorted.
