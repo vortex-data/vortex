@@ -218,7 +218,10 @@ impl CascadingCompressor {
         mut compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if self.plan_reuse.is_some() && !compress_ctx.is_trial() && compress_ctx.node().is_none() {
+        if self.plan_reuse.is_some()
+            && !compress_ctx.is_estimating()
+            && compress_ctx.node().is_none()
+        {
             compress_ctx = compress_ctx.with_node(Arc::clone(&self.root));
         }
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
@@ -421,6 +424,8 @@ impl CascadingCompressor {
                             ctx = ctx.with_sampling();
                         } else if compress_ctx.is_trial() {
                             ctx = ctx.with_trial();
+                        } else if compress_ctx.is_estimating() {
+                            ctx = ctx.with_estimating();
                         } else if vs.plan_reuse.is_some() {
                             ctx = ctx.with_node(Arc::clone(&vs.root));
                         }

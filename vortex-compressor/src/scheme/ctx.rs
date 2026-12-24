@@ -197,6 +197,9 @@ impl CompressorContext {
 
     /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
     pub(crate) fn with_estimating(mut self) -> Self {
+        // The parent can retain its own on_win callback. Its children must not
+        // record winners or advance live plans before that choice is made.
+        self.node = None;
         self.is_estimating = true;
         self
     }

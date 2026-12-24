@@ -166,7 +166,14 @@ impl LayoutStrategy for CompressingStrategy {
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
-        let compressor = Arc::clone(&self.compressor);
+        let stateful = self.stateful;
+        let column = stateful.then(|| self.compressor.fork()).flatten();
+        let concurrency = if column.is_some() {
+            1
+        } else {
+            self.concurrency
+        };
+        let compressor = column.unwrap_or_else(|| Arc::clone(&self.compressor));
         let stats = Arc::clone(&self.stats);
         let session = session.clone();
         let compute_session = session.clone();
@@ -175,7 +182,11 @@ impl LayoutStrategy for CompressingStrategy {
         let handle = session.handle();
         let stream = stream
             .map(move |chunk| {
-                let compressor = Arc::clone(&compressor);
+                let compressor = if stateful {
+                    Arc::clone(&compressor)
+                } else {
+                    compressor.fork().unwrap_or_else(|| Arc::clone(&compressor))
+                };
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 let backpressure = backpressure.clone();
@@ -213,7 +224,7 @@ impl LayoutStrategy for CompressingStrategy {
                     Ok((sequence_id, compressed, defined, output_reservation))
                 })
             })
-            .buffered(self.concurrency)
+            .buffered(concurrency)
             .map(|result: VortexResult<_>| {
                 // The child counts the chunk when it takes it, so release the compressed bytes
                 // here.
