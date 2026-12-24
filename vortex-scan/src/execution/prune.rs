@@ -92,6 +92,7 @@ impl ZonePruning {
             // result and lists no segment, so only unpruned plans prefetch their zone maps.
             let segments = segments_read(
                 &scan.session,
+                &scan.values,
                 self.plans.as_slice().iter(),
                 self.rows.clone(),
                 &self.mask,

@@ -26,12 +26,12 @@ use crate::source::SegmentSource;
 /// Reusable state for repeated scans of one source.
 ///
 /// Every scan otherwise lowers the layout into a fresh physical plan, optimizes its projection
-/// over it, indexes every segment's byte range, and decodes the dictionary values it needs. A scan
-/// that finds an entry here reuses it, and one that misses builds the entry and keeps it for later
-/// scans. The lowered plan keeps the children it has initialized, each distinct projection keeps
-/// its optimized plan, each distinct filter keeps its conjunct and pruning plans along with the
-/// zones those plans have already excluded, and dictionary values stay keyed by the cached plan
-/// that produced them.
+/// over it, indexes every segment's byte range, and decodes the dictionary values and expressions
+/// it needs. A scan that finds an entry here reuses it, and one that misses builds the entry and
+/// keeps it for later scans. The lowered plan keeps the children it has initialized, each distinct
+/// projection keeps its optimized plan, each distinct filter keeps its conjunct and pruning plans
+/// along with the zones those plans have already excluded, and shared values and evaluated
+/// expressions stay keyed by the cached plan that produced them within a byte budget.
 ///
 /// Segments are never kept between scans. Each scan retains its own recently read segments up to
 /// the cache's byte budget, so the chunks of that scan that share a stored segment read it once,
@@ -67,6 +67,16 @@ impl ScanCache {
     pub fn with_retained_bytes(bytes: u64) -> Self {
         Self(Arc::new(Inner {
             retained_bytes: Some(bytes),
+            ..Inner::default()
+        }))
+    }
+
+    /// Returns a fresh cache with the same retained-segment setting and a byte budget of `bytes`
+    /// for caching evaluated expression outputs across scans. Off (zero) by default.
+    pub fn with_eval_cache_bytes(self, bytes: u64) -> Self {
+        Self(Arc::new(Inner {
+            retained_bytes: self.0.retained_bytes,
+            values: ValueCache::with_eval_cache_bytes(bytes),
             ..Inner::default()
         }))
     }
