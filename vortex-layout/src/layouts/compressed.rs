@@ -12,6 +12,8 @@ use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::Compressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -28,16 +30,44 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-/// A boxed compressor function from arrays into compressed arrays.
+/// A boxed compressor from arrays into compressed arrays.
 ///
-/// API consumers are free to implement this trait to provide new plugin compressors.
+/// Stateless plugins only implement [`Self::compress_chunk`]. Stateful plugins that reuse
+/// compression plans or trained scheme state across chunks of a column override [`Self::fork`] to
+/// instantiate an independent compressor per column, and optionally [`Self::fork_write`] to
+/// create a fresh write-scoped compressor whose global state is shared across columns of one
+/// write without leaking across writes.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates an independent compressor instance for a single logical column, sharing any
+    /// write-scoped global state held by `self` while starting with fresh per-column state.
+    ///
+    /// Stateless plugins inherit the default (`None`), sharing `self` across all columns.
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        None
+    }
+
+    /// Creates a fresh write-scoped compressor instance for a new file or layout write, resetting
+    /// both write-scoped global state and per-column state.
+    ///
+    /// Plugins without write-scoped global state inherit the default (`None`).
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        None
+    }
 }
 
 impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.as_ref().compress_chunk(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.as_ref().fork()
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.as_ref().fork_write()
     }
 }
 
@@ -50,9 +80,55 @@ where
     }
 }
 
+impl CompressorPlugin for CascadingCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+    }
+}
+
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.0
+            .plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.0
+            .plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+    }
+}
+
+impl CompressorPlugin for Arc<dyn Compressor> {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        Compressor::fork_write(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
     }
 }
 
@@ -70,6 +146,7 @@ pub struct CompressingStrategy {
     compressor: Arc<dyn CompressorPlugin>,
     stats: Arc<[Stat]>,
     concurrency: usize,
+    stateful: bool,
 }
 
 impl CompressingStrategy {
@@ -80,6 +157,7 @@ impl CompressingStrategy {
             compressor: Arc::new(compressor),
             stats: Stat::all().collect(),
             concurrency: get_available_parallelism().unwrap_or(1),
+            stateful: true,
         }
     }
 
@@ -88,6 +166,16 @@ impl CompressingStrategy {
     /// Values less than 1 are clamped to 1. Defaults to the number of available CPU cores.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Configures whether the strategy forks an independent per-column compressor via
+    /// [`CompressorPlugin::fork`] when supported by the compressor.
+    ///
+    /// Defaults to `true`. Pass `false` to compress every chunk independently through
+    /// [`CompressorPlugin::compress_chunk`] without per-column state.
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
         self
     }
 
@@ -110,7 +198,15 @@ impl LayoutStrategy for CompressingStrategy {
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
-        let compressor = Arc::clone(&self.compressor);
+        let stateful = self.stateful;
+        let column = stateful
+            .then(|| {
+                self.compressor
+                    .fork_write()
+                    .or_else(|| self.compressor.fork())
+            })
+            .flatten();
+        let compressor = column.unwrap_or_else(|| Arc::clone(&self.compressor));
         let stats = Arc::clone(&self.stats);
         let session = session.clone();
         let compute_session = session.clone();
@@ -119,7 +215,14 @@ impl LayoutStrategy for CompressingStrategy {
         let handle = session.handle();
         let stream = stream
             .map(move |chunk| {
-                let compressor = Arc::clone(&compressor);
+                let compressor = if stateful {
+                    Arc::clone(&compressor)
+                } else {
+                    compressor
+                        .fork_write()
+                        .or_else(|| compressor.fork())
+                        .unwrap_or_else(|| Arc::clone(&compressor))
+                };
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();
                 let backpressure = backpressure.clone();
@@ -264,6 +367,75 @@ mod tests {
         .await
         .expect("compression write stalled")?;
         assert_eq!(layout.row_count(), 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolate_columns_and_only_reuse_state_within_enabled_columns() -> VortexResult<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use super::CompressorPlugin;
+
+        struct Recorder {
+            forks: Arc<AtomicUsize>,
+            calls: AtomicUsize,
+            reuse: bool,
+        }
+
+        impl CompressorPlugin for Recorder {
+            fn compress_chunk(
+                &self,
+                chunk: &ArrayRef,
+                _: &mut ExecutionCtx,
+            ) -> VortexResult<ArrayRef> {
+                let prior = self.calls.fetch_add(1, Ordering::Relaxed);
+                assert!(prior == 0 || (self.reuse && prior == 1));
+                Ok(chunk.clone())
+            }
+
+            fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+                self.forks.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::new(Self {
+                    forks: Arc::clone(&self.forks),
+                    calls: AtomicUsize::new(0),
+                    reuse: self.reuse,
+                }))
+            }
+        }
+
+        let session = new_session().with_handle(TokioRuntime::current());
+        for reuse in [true, false] {
+            let forks = Arc::new(AtomicUsize::new(0));
+            let strategy = CompressingStrategy::new(
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+                Recorder {
+                    forks: Arc::clone(&forks),
+                    calls: AtomicUsize::new(0),
+                    reuse,
+                },
+            )
+            .with_stateful(reuse);
+            for offset in [0, 100] {
+                let chunks = [
+                    Buffer::from_iter(offset..offset + 8).into_array(),
+                    Buffer::from_iter(offset + 8..offset + 16).into_array(),
+                ];
+                let dtype = chunks[0].dtype().clone();
+                let input = ChunkedArray::try_new(chunks, dtype)?.into_array();
+                let (ptr, eof) = SequenceId::root().split();
+                strategy
+                    .write_stream(
+                        ArrayContext::empty().into(),
+                        Arc::new(TestSegments::default()),
+                        input.to_array_stream().sequenced(ptr),
+                        eof,
+                        &session,
+                    )
+                    .await?;
+            }
+            assert_eq!(forks.load(Ordering::Relaxed), if reuse { 2 } else { 4 });
+        }
         Ok(())
     }
 }

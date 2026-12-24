@@ -3,6 +3,8 @@
 
 //! Sparse encoding for null-dominated float arrays.
 
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -55,12 +57,12 @@ impl Scheme for NullDominatedSparseScheme {
         vec![Sparse.id()]
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&float_patches_id()) {
-            &PatchedNullDominatedSparseScheme
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        Some(if allowed(&float_patches_id()) {
+            Arc::new(PatchedNullDominatedSparseScheme)
         } else {
-            self
-        }
+            Arc::new(NullDominatedSparseScheme)
+        })
     }
 
     /// Children: values=0, indices=1.
@@ -145,7 +147,7 @@ impl Scheme for PatchedNullDominatedSparseScheme {
     fn matches(&self, canonical: &Canonical) -> bool {
         NullDominatedSparseScheme.matches(canonical)
     }
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
         NullDominatedSparseScheme.refine(allowed)
     }
     fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -300,13 +302,12 @@ mod tests {
         }))
         .into_array();
 
-        let compressor = CascadingCompressor::new(vec![
-            &NullDominatedSparseScheme,
-            &FloatPcoScheme,
-            &IntPcoScheme,
-        ]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(NullDominatedSparseScheme)
+            .with_scheme(FloatPcoScheme)
+            .with_scheme(IntPcoScheme);
         let pco_only =
-            CascadingCompressor::new(vec![&FloatPcoScheme]).compress(&sparse_f64, &mut ctx)?;
+            CascadingCompressor::new([FloatPcoScheme]).compress(&sparse_f64, &mut ctx)?;
         for array in [&sparse_f64, &tail_only] {
             let compressed = compressor.compress(array, &mut ctx)?;
             assert!(compressed.is::<Sparse>());

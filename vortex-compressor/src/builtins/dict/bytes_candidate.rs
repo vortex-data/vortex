@@ -43,6 +43,7 @@ use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
+use crate::scheme::StateUpdate;
 use crate::stats::ArrayAndStats;
 
 /// Limits the number of entries so that trial codes remain two bytes wide.
@@ -174,6 +175,7 @@ fn estimate_bytes_dictionary(
     data.get_or_insert_with(|| TrialOutput {
         scheme: scheme.id(),
         array: compressed,
+        state: StateUpdate::default(),
     });
     if !score_is_best(score, best_so_far) {
         return Ok(EstimateVerdict::Skip);

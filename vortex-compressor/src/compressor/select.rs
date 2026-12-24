@@ -3,11 +3,11 @@
 
 //! Scheme selection: estimating each eligible scheme and choosing the winner.
 
-use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
 use super::ROOT_SCHEME_ID;
+use super::TrialOutput;
 use super::sample::estimate_with_sampling;
 use crate::CascadingCompressor;
 use crate::scheme::CompressionEstimate;
@@ -40,33 +40,33 @@ impl WinnerEstimate {
 }
 
 /// The scheme chosen by [`CascadingCompressor::choose_best_scheme_with_output`].
-pub(super) struct SelectedScheme {
+pub(super) struct SelectedScheme<'a> {
     /// Winning scheme selected for the array.
-    pub(super) scheme: &'static dyn Scheme,
+    pub(super) scheme: &'a (dyn Scheme + 'static),
     /// Estimate that justified selecting `scheme`.
     pub(super) estimate: WinnerEstimate,
     /// Compressed output already produced during a full-input trial over `data`, which
     /// `choose_and_compress` can reuse instead of running the scheme a second time.
-    pub(super) output: Option<ArrayRef>,
+    pub(super) output: Option<TrialOutput>,
 }
 
 /// Returns `true` if `score` beats the current best estimate.
 fn is_better_score(
     score: EstimateScore,
-    best: Option<&(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)>,
+    best: Option<&(&(dyn Scheme + 'static), EstimateScore, Option<TrialOutput>)>,
 ) -> bool {
     score.is_valid() && best.is_none_or(|(_, best_score, _)| score.beats(*best_score))
 }
 
 impl CascadingCompressor {
     #[cfg(test)]
-    pub(super) fn choose_best_scheme(
+    pub(super) fn choose_best_scheme<'a>(
         &self,
-        schemes: &[&'static dyn Scheme],
+        schemes: &[&'a (dyn Scheme + 'static)],
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(&'static dyn Scheme, WinnerEstimate)>> {
+    ) -> VortexResult<Option<(&'a (dyn Scheme + 'static), WinnerEstimate)>> {
         Ok(self
             .choose_best_scheme_with_output(schemes, data, compress_ctx, exec_ctx)?
             .map(|selected| (selected.scheme, selected.estimate)))
@@ -94,24 +94,40 @@ impl CascadingCompressor {
     /// callbacks, each in registration order.
     ///
     /// [`expected_compression_ratio`]: Scheme::expected_compression_ratio
-    pub(super) fn choose_best_scheme_with_output(
+    pub(super) fn choose_best_scheme_with_output<'a>(
         &self,
-        schemes: &[&'static dyn Scheme],
+        schemes: &[&'a (dyn Scheme + 'static)],
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<SelectedScheme>> {
-        let mut best: Option<(&'static dyn Scheme, EstimateScore, Option<ArrayRef>)> = None;
-        let mut deferred: Vec<(&'static dyn Scheme, DeferredEstimate)> = Vec::new();
+    ) -> VortexResult<Option<SelectedScheme<'a>>> {
+        let mut best: Option<(
+            &'a (dyn Scheme + 'static),
+            EstimateScore,
+            Option<TrialOutput>,
+        )> = None;
+        let mut deferred: Vec<(&'a (dyn Scheme + 'static), DeferredEstimate)> = Vec::new();
         // The first `AlwaysUse` scheme is the default, which the other candidates have to beat.
-        let mut default: Option<&'static dyn Scheme> = None;
-        let mut default_output: Option<ArrayRef> = None;
+        let mut default: Option<&'a (dyn Scheme + 'static)> = None;
+        let mut default_output: Option<TrialOutput> = None;
+
+        let scheme_ctx = |scheme: &dyn Scheme| {
+            let node_state = compress_ctx
+                .node()
+                .and_then(|node| node.scheme_state(scheme.id()));
+            let global_state = compress_ctx
+                .shared()
+                .and_then(|shared| shared.scheme_state(scheme.id()));
+            compress_ctx
+                .clone()
+                .with_scheme_states(scheme.id(), node_state, global_state)
+        };
 
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.
         {
             let _verdict_pass = trace::verdict_pass_span().entered();
             for &scheme in schemes {
-                match scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx) {
+                match scheme.expected_compression_ratio(data, scheme_ctx(scheme), exec_ctx) {
                     CompressionEstimate::Verdict(EstimateVerdict::Skip) => {}
                     CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse) => {
                         default.get_or_insert(scheme);
@@ -158,9 +174,9 @@ impl CascadingCompressor {
                     // output is then only the real one when this selection is itself a trial.
                     let is_default = default.is_some_and(|d| d.id() == scheme.id());
                     let trial_ctx = if is_default {
-                        compress_ctx.clone().with_trial()
+                        scheme_ctx(scheme).with_trial()
                     } else {
-                        compress_ctx.clone()
+                        scheme_ctx(scheme)
                     };
                     let (score, output) =
                         estimate_with_sampling(self, scheme, data, trial_ctx, exec_ctx)?;
@@ -174,7 +190,7 @@ impl CascadingCompressor {
                     }
                 }
                 DeferredEstimate::Callback(callback) => {
-                    match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
+                    match callback(self, data, threshold, scheme_ctx(scheme), exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {
                             return Ok(Some(SelectedScheme {

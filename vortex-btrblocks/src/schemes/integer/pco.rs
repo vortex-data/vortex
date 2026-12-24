@@ -146,16 +146,19 @@ mod tests {
         let mut ctx = SESSION.create_execution_ctx();
         let array = PrimitiveArray::new(skewed_int_values(131_072), Validity::NonNullable);
 
-        let unamortized =
-            CascadingCompressor::new(vec![&UnamortizedScheme(PcoScheme), &IntDictScheme])
-                .compress(&array.clone().into_array(), &mut ctx)?;
+        let unamortized = CascadingCompressor::empty()
+            .with_scheme(UnamortizedScheme(PcoScheme))
+            .with_scheme(IntDictScheme)
+            .compress(&array.clone().into_array(), &mut ctx)?;
         assert!(
             unamortized.is::<Dict>(),
             "got {}",
             unamortized.encoding_id()
         );
 
-        let compressed = CascadingCompressor::new(vec![&PcoScheme, &IntDictScheme])
+        let compressed = CascadingCompressor::empty()
+            .with_scheme(PcoScheme)
+            .with_scheme(IntDictScheme)
             .compress(&array.clone().into_array(), &mut ctx)?;
         assert!(compressed.is::<Pco>(), "got {}", compressed.encoding_id());
         assert!(
@@ -180,7 +183,7 @@ mod tests {
         // actual full-array size and stays within 10% of the actual ratio.
         for validity in [Validity::NonNullable, half_null] {
             let array = PrimitiveArray::new(values.clone(), validity).into_array();
-            let actual = CascadingCompressor::new(vec![&PcoScheme]).compress(&array, &mut ctx)?;
+            let actual = CascadingCompressor::new([PcoScheme]).compress(&array, &mut ctx)?;
             assert!(actual.is::<Pco>());
             let actual_ratio = array.nbytes() as f64 / actual.nbytes() as f64;
 
@@ -192,12 +195,16 @@ mod tests {
             }));
 
             assert!(
-                !CascadingCompressor::new(vec![exact, &PcoScheme])
+                !CascadingCompressor::empty()
+                    .with_scheme(exact)
+                    .with_scheme(PcoScheme)
                     .compress(&array, &mut ctx)?
                     .is::<Pco>()
             );
             assert!(
-                CascadingCompressor::new(vec![loose, &PcoScheme])
+                CascadingCompressor::empty()
+                    .with_scheme(loose)
+                    .with_scheme(PcoScheme)
                     .compress(&array, &mut ctx)?
                     .is::<Pco>()
             );

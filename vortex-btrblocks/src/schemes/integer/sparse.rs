@@ -3,6 +3,8 @@
 
 //! Sparse integer encoding for single-value-dominated arrays.
 
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -63,12 +65,12 @@ impl Scheme for SparseScheme {
         vec![Sparse.id(), Constant.id()]
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&integer_patches_id()) {
-            &PatchedSparseScheme
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        Some(if allowed(&integer_patches_id()) {
+            Arc::new(PatchedSparseScheme)
         } else {
-            self
-        }
+            Arc::new(SparseScheme)
+        })
     }
 
     fn stats_options(&self) -> GenerateStatsOptions {
@@ -262,7 +264,7 @@ impl Scheme for PatchedSparseScheme {
     fn matches(&self, canonical: &Canonical) -> bool {
         SparseScheme.matches(canonical)
     }
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
         SparseScheme.refine(allowed)
     }
     fn produced_encodings(&self) -> Vec<ArrayId> {
@@ -394,8 +396,8 @@ mod tests {
             PrimitiveArray::from_iter((0..10_000).map(|i| u8::from(i % 10 == 0))).into_array();
 
         let compressor = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&*BITPACKING)
-            .with_new_scheme(&SparseScheme)
+            .with_new_scheme(*BITPACKING)
+            .with_new_scheme(SparseScheme)
             .build();
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(
@@ -425,8 +427,7 @@ mod tests {
         }))
         .into_array();
 
-        let compressed =
-            CascadingCompressor::new(vec![&SparseScheme]).compress(&array, &mut ctx)?;
+        let compressed = CascadingCompressor::new([SparseScheme]).compress(&array, &mut ctx)?;
         let sparse = compressed.as_opt::<Sparse>().expect("expected Sparse");
         assert!(sparse.fill_scalar().is_null());
         assert_eq!(sparse.patches().num_patches(), 300);
@@ -451,9 +452,10 @@ mod tests {
         }))
         .into_array();
 
-        let compressor = CascadingCompressor::new(vec![&SparseScheme, &PcoScheme]);
-        let pco_only =
-            CascadingCompressor::new(vec![&PcoScheme]).compress(&sparse_i64, &mut ctx)?;
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(SparseScheme)
+            .with_scheme(PcoScheme);
+        let pco_only = CascadingCompressor::new([PcoScheme]).compress(&sparse_i64, &mut ctx)?;
         for array in [&sparse_i64, &tail_only] {
             let compressed = compressor.compress(array, &mut ctx)?;
             assert!(compressed.is::<Sparse>());

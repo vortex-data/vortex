@@ -12,6 +12,7 @@ use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 
+use crate::IntoScheme;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::SchemeId;
@@ -24,16 +25,7 @@ use crate::schemes::integer;
 use crate::schemes::string;
 use crate::schemes::temporal;
 
-/// Delta, with the minimum compression ratio it needs after its decompression penalty.
-///
-/// `fastlanes.delta` is in the `preview` edition, not `core`, so the session's enabled editions
-/// decide whether the compressor may use it.
-static DELTA_SCHEME: integer::DeltaScheme = integer::DeltaScheme::new(1.25);
-
-static ONPAIR_SCHEME: string::OnPairScheme =
-    string::OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
-
-type SchemeRegistration = (SchemeId, &'static dyn Scheme);
+type SchemeRegistration = (SchemeId, Arc<dyn Scheme>);
 type SchemeRegistry = Arc<RwLock<Vec<SchemeRegistration>>>;
 
 /// The compression schemes registered on a session, in registration order.
@@ -54,71 +46,71 @@ pub struct CompressionSession {
 
 impl Default for CompressionSession {
     fn default() -> Self {
-        let schemes: Vec<&'static dyn Scheme> = vec![
-            &boolean::BoolRunEndScheme,
-            &boolean::BoolSparseScheme,
+        let schemes: Vec<Arc<dyn Scheme>> = vec![
+            Arc::new(boolean::BoolRunEndScheme),
+            Arc::new(boolean::BoolSparseScheme),
             // Only where the `unstable` edition permits `vortex.pivco`.
-            &boolean::BoolPivcoScheme,
+            Arc::new(boolean::BoolPivcoScheme),
             ////////////////////////////////////////////////////////////////////////////////////
             // Integer schemes.
             ////////////////////////////////////////////////////////////////////////////////////
             // NOTE: FoR must precede BitPacking to avoid unnecessary patches.
-            &integer::FOR_V1,
+            Arc::new(integer::FOR_V1),
             // NOTE: ZigZag should precede BitPacking because we don't want negative numbers.
-            &integer::ZigZagScheme,
-            &integer::BITPACKING_V1,
-            &integer::SparseScheme,
-            &integer::IntDictScheme,
-            &integer::RunEndScheme,
-            &integer::SequenceScheme,
-            &integer::PiecewiseSequenceScheme,
-            &integer::IntRLEScheme,
-            &DELTA_SCHEME,
+            Arc::new(integer::ZigZagScheme),
+            Arc::new(integer::BITPACKING_V1),
+            Arc::new(integer::SparseScheme),
+            Arc::new(integer::IntDictScheme),
+            Arc::new(integer::RunEndScheme),
+            Arc::new(integer::SequenceScheme),
+            Arc::new(integer::PiecewiseSequenceScheme),
+            Arc::new(integer::IntRLEScheme),
+            Arc::new(integer::DeltaScheme::new(1.25)),
             // `u8` only, and only where the `unstable` edition permits `vortex.pivco`.
-            &integer::PivcoScheme,
+            Arc::new(integer::PivcoScheme),
             // Unified `Pow2` + DP-learned `Explicit` binned integers (`unstable` edition).
-            &integer::BinnedIntScheme,
+            Arc::new(integer::BinnedIntScheme),
             #[cfg(feature = "pco")]
-            &integer::PcoScheme,
+            Arc::new(integer::PcoScheme),
             ////////////////////////////////////////////////////////////////////////////////////
             // Float schemes.
             ////////////////////////////////////////////////////////////////////////////////////
-            &float::ALPScheme,
-            &float::ALPRDScheme,
-            &float::BinnedFloatScheme,
-            &float::FloatDictScheme,
-            &float::NullDominatedSparseScheme,
-            &float::FloatRLEScheme,
+            Arc::new(float::ALPScheme),
+            Arc::new(float::ALPRDScheme),
+            Arc::new(float::BinnedFloatScheme),
+            Arc::new(float::FloatDictScheme),
+            Arc::new(float::NullDominatedSparseScheme),
+            Arc::new(float::FloatRLEScheme),
             #[cfg(feature = "pco")]
-            &float::PcoScheme,
+            Arc::new(float::PcoScheme),
             ////////////////////////////////////////////////////////////////////////////////////
             // String schemes.
             ////////////////////////////////////////////////////////////////////////////////////
-            &string::StringDictScheme,
+            Arc::new(string::StringDictScheme),
             // Both string-fragmentation schemes are registered; the sample-based
             // selector keeps whichever is smaller per column.
-            &string::FSSTScheme,
-            &ONPAIR_SCHEME,
-            &string::NullDominatedSparseScheme,
+            Arc::new(string::FSSTScheme::new()),
+            Arc::new(string::OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits)),
+            Arc::new(string::NullDominatedSparseScheme),
             #[cfg(feature = "zstd")]
-            &string::ZstdScheme,
+            Arc::new(string::ZstdScheme),
             ////////////////////////////////////////////////////////////////////////////////////
             // Binary schemes.
             ////////////////////////////////////////////////////////////////////////////////////
-            &binary::BinaryDictScheme,
-            &binary::VarBinScheme,
+            Arc::new(binary::BinaryDictScheme),
+            Arc::new(binary::VarBinScheme),
             #[cfg(feature = "zstd")]
-            &binary::ZstdScheme,
+            Arc::new(binary::ZstdScheme),
             #[cfg(feature = "zstd")]
-            &binary::ZstdBuffersScheme,
+            Arc::new(binary::ZstdBuffersScheme),
             // Decimal schemes. `refine` switches to v2 where the v2 ID is allowed.
             // Byte parts are the default, which the dictionary's estimate has to beat.
-            &decimal::DecimalDictScheme,
-            &decimal::DECIMAL_V1,
+            Arc::new(decimal::DecimalDictScheme),
+            Arc::new(decimal::DECIMAL_V1),
             // Temporal schemes.
-            &temporal::TemporalScheme,
+            Arc::new(temporal::TemporalScheme),
             // Fixed-size list schemes.
-            &fixed_size_list::FixedSizeListSparseScheme,
+            Arc::new(fixed_size_list::FixedSizeListSparseScheme),
         ];
         let schemes: Vec<SchemeRegistration> = schemes
             .into_iter()
@@ -150,7 +142,8 @@ impl CompressionSession {
     /// # Panics
     ///
     /// Panics if a scheme with the same [`SchemeId`] is already registered.
-    pub fn register(&self, scheme: &'static dyn Scheme) {
+    pub fn register(&self, scheme: impl IntoScheme) {
+        let scheme = scheme.into_scheme();
         let id = scheme.id();
         let mut schemes = self.schemes.write();
         assert!(
@@ -164,11 +157,11 @@ impl CompressionSession {
     }
 
     /// Returns a stable snapshot of the registered schemes in registration order.
-    pub fn schemes(&self) -> Vec<&'static dyn Scheme> {
+    pub fn schemes(&self) -> Vec<Arc<dyn Scheme>> {
         self.schemes
             .read()
             .iter()
-            .map(|(_, scheme)| *scheme)
+            .map(|(_, scheme)| Arc::clone(scheme))
             .collect()
     }
 }
@@ -180,7 +173,7 @@ pub trait CompressionSessionExt: SessionExt {
 
     /// Registers a compression scheme on the session. Registration is synchronized and shared
     /// across cloned [`CompressionSession`]s. See [`CompressionSession::register`].
-    fn register_scheme(&self, scheme: &'static dyn Scheme);
+    fn register_scheme(&self, scheme: impl IntoScheme);
 }
 
 impl<S: SessionExt> CompressionSessionExt for S {
@@ -188,7 +181,7 @@ impl<S: SessionExt> CompressionSessionExt for S {
         self.get::<CompressionSession>()
     }
 
-    fn register_scheme(&self, scheme: &'static dyn Scheme) {
+    fn register_scheme(&self, scheme: impl IntoScheme) {
         self.get::<CompressionSession>().register(scheme);
     }
 }
@@ -214,7 +207,7 @@ mod tests {
     use crate::SchemeExt;
     use crate::SchemeId;
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     struct TestScheme(&'static str);
 
     impl Scheme for TestScheme {
@@ -243,7 +236,7 @@ mod tests {
     static FIRST_SCHEME: TestScheme = TestScheme("vortex.test.registry.first");
     static SECOND_SCHEME: TestScheme = TestScheme("vortex.test.registry.second");
 
-    fn scheme_ids(schemes: &[&'static dyn Scheme]) -> Vec<SchemeId> {
+    fn scheme_ids(schemes: &[Arc<dyn Scheme>]) -> Vec<SchemeId> {
         schemes.iter().map(|scheme| scheme.id()).collect()
     }
 
@@ -253,7 +246,7 @@ mod tests {
         let snapshot = session.schemes();
         let snapshot_ids = scheme_ids(&snapshot);
 
-        session.clone().register(&FIRST_SCHEME);
+        session.clone().register(FIRST_SCHEME);
 
         assert_eq!(scheme_ids(&snapshot), snapshot_ids);
         let schemes = session.schemes();
@@ -270,14 +263,14 @@ mod tests {
         let first_barrier = Arc::clone(&barrier);
         let first = thread::spawn(move || {
             first_barrier.wait();
-            first_session.register_scheme(&FIRST_SCHEME);
+            first_session.register_scheme(FIRST_SCHEME);
         });
 
         let second_session = session.clone();
         let second_barrier = Arc::clone(&barrier);
         let second = thread::spawn(move || {
             second_barrier.wait();
-            second_session.register_scheme(&SECOND_SCHEME);
+            second_session.register_scheme(SECOND_SCHEME);
         });
 
         barrier.wait();
@@ -296,7 +289,7 @@ mod tests {
     fn test_duplicate_scheme_registration_panics() {
         let session = CompressionSession::default();
 
-        session.register(&FIRST_SCHEME);
-        session.register(&FIRST_SCHEME);
+        session.register(FIRST_SCHEME);
+        session.register(FIRST_SCHEME);
     }
 }

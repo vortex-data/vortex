@@ -34,7 +34,7 @@
 //! # fn example() -> vortex_error::VortexResult<()> {
 //! let session = VortexSession::empty();
 //! let array = PrimitiveArray::new(buffer![1i32, 2, 3], Validity::NonNullable).into_array();
-//! let compressor = CascadingCompressor::new(Vec::new());
+//! let compressor = CascadingCompressor::empty();
 //!
 //! let result = compressor.compress(&array, &mut session.create_execution_ctx())?;
 //! assert_eq!(result.dtype(), array.dtype());
@@ -69,6 +69,9 @@ pub mod stats;
 
 mod compressor;
 pub use compressor::CascadingCompressor;
+pub use compressor::Compressor;
+pub use compressor::OrderedCompressor;
+pub use compressor::PlanReuseOptions;
 pub use compressor::aligned_chunk_slices;
 pub use compressor::sample_aligned_chunks;
 

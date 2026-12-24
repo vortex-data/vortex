@@ -3,6 +3,9 @@
 
 //! FSST (Fast Static Symbol Table) string compression.
 
+use std::fmt;
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -20,6 +23,7 @@ use vortex_error::VortexResult;
 use vortex_fsst::FSST;
 use vortex_fsst::FSSTArrayExt;
 use vortex_fsst::FSSTArraySlotsExt;
+use vortex_fsst::FsstCompressor;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 
@@ -35,8 +39,48 @@ use crate::Scheme;
 /// [`crate::CompressionSession`] (alongside `OnPairScheme`); the sample-based selector
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct FSSTScheme;
+///
+/// Use [`FSSTScheme::with_compressor`] to seed a global pre-trained symbol table up front.
+/// Per-column trained symbol tables are owned by the compressor and passed into [`Scheme::encode`]
+/// via [`CompressorContext::state`].
+pub struct FSSTScheme {
+    /// Optional global seed table used before a column learns its own table.
+    initial: Option<Arc<FsstCompressor>>,
+}
+
+impl fmt::Debug for FSSTScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FSSTScheme")
+            .field("has_initial", &self.initial.is_some())
+            .finish()
+    }
+}
+
+impl Default for FSSTScheme {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FSSTScheme {
+    /// Creates an FSST scheme with no pre-trained symbol table.
+    pub fn new() -> Self {
+        Self { initial: None }
+    }
+
+    /// Creates an FSST scheme seeded with a pre-trained symbol table from
+    /// [`fsst_train_compressor`].
+    pub fn with_compressor(compressor: FsstCompressor) -> Self {
+        Self::with_shared_compressor(Arc::new(compressor))
+    }
+
+    /// Like [`Self::with_compressor`], sharing an existing [`Arc`] without re-boxing it.
+    pub fn with_shared_compressor(compressor: Arc<FsstCompressor>) -> Self {
+        Self {
+            initial: Some(compressor),
+        }
+    }
+}
 
 impl Scheme for FSSTScheme {
     fn scheme_name(&self) -> &'static str {
@@ -77,12 +121,36 @@ impl Scheme for FSSTScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+        let existing_trained = compress_ctx.state::<Arc<FsstCompressor>>();
+
+        // Reuse the trained table on replay. On fresh selection (chunk 0, sampling, or one-shot)
+        // before any table has been learned, use the global initial seed if present. During a
+        // fresh drift challenge (`!is_replay && existing_trained.is_some()`), train a fresh table
+        // and return it via `Encoded::with_state` so the compressor publishes it only on a win.
+        let (fsst, next_state) = if compress_ctx.is_replay() {
+            if let Some(table) = existing_trained.or(self.initial.as_ref()) {
+                (fsst_compress(array, table, exec_ctx)?, None)
+            } else {
+                let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
+                let fsst = fsst_compress(array, &trained, exec_ctx)?;
+                (fsst, Some(trained))
+            }
+        } else if existing_trained.is_none()
+            && let Some(initial) = &self.initial
+        {
+            (
+                fsst_compress(array, initial, exec_ctx)?,
+                Some(Arc::clone(initial)),
+            )
+        } else {
+            let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
+            let fsst = fsst_compress(array, &trained, exec_ctx)?;
+            (fsst, Some(trained))
+        };
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -101,7 +169,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let mut encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -126,6 +194,10 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        if let Some(table) = next_state {
+            encoded = encoded.with_state(table);
+        }
+        Ok(encoded)
     }
 }

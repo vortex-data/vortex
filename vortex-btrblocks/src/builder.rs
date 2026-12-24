@@ -22,6 +22,8 @@ use crate::BtrBlocksCompressor;
 use crate::CascadingCompressor;
 use crate::ChildPolicy;
 use crate::CompressionSessionExt;
+use crate::IntoScheme;
+use crate::PlanReuseOptions;
 use crate::Scheme;
 use crate::SchemeExt;
 use crate::SchemeId;
@@ -114,13 +116,13 @@ impl CompressionMode {
     }
 
     /// Returns the mode-specific implementation of `scheme`, if any, or `scheme` itself.
-    fn scheme_for_mode(self, scheme: &'static dyn Scheme) -> &'static dyn Scheme {
+    fn scheme_for_mode(self, scheme: Arc<dyn Scheme>) -> Arc<dyn Scheme> {
         if self == Self::Cuda {
             if scheme.id() == integer::SparseScheme.id() {
-                return &integer::CudaSparseScheme;
+                return Arc::new(integer::CudaSparseScheme);
             }
             if scheme.id() == float::ALPRDScheme.id() {
-                return &float::CudaALPRDScheme;
+                return Arc::new(float::CudaALPRDScheme);
             }
         }
         scheme
@@ -192,10 +194,11 @@ impl CompressionMode {
 /// ```
 #[derive(Debug, Clone)]
 pub struct BtrBlocksCompressorBuilder {
-    schemes: Vec<&'static dyn Scheme>,
+    schemes: Vec<Arc<dyn Scheme>>,
     pub(crate) allowed: AllowedIds,
     mode: CompressionMode,
     child_policy: Option<Arc<dyn ChildPolicy>>,
+    plan_reuse: Option<PlanReuseOptions>,
 }
 
 impl BtrBlocksCompressorBuilder {
@@ -208,6 +211,7 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::from_session(session),
             mode: CompressionMode::Default,
             child_policy: None,
+            plan_reuse: Some(PlanReuseOptions::default()),
         }
     }
 
@@ -221,18 +225,23 @@ impl BtrBlocksCompressorBuilder {
             allowed: AllowedIds::all(),
             mode: CompressionMode::All,
             child_policy: None,
+            plan_reuse: Some(PlanReuseOptions::default()),
         }
     }
 
     /// Adds a compression scheme not registered on the session.
     ///
     /// This allows encoding crates outside of `vortex-btrblocks` to register their own schemes
-    /// with the compressor.
+    /// with the compressor, or callers to pass a configured stateful scheme such as
+    /// [`FSSTScheme::with_compressor`].
     ///
     /// # Panics
     ///
     /// Panics if a scheme with the same [`SchemeId`] is already present.
-    pub fn with_new_scheme(mut self, scheme: &'static dyn Scheme) -> Self {
+    ///
+    /// [`FSSTScheme::with_compressor`]: crate::schemes::string::FSSTScheme::with_compressor
+    pub fn with_new_scheme(mut self, scheme: impl IntoScheme) -> Self {
+        let scheme = scheme.into_scheme();
         assert!(
             !self.schemes.iter().any(|s| s.id() == scheme.id()),
             "scheme {:?} is already present in the builder",
@@ -293,6 +302,13 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
+    /// Configures cross-chunk plan reuse, or disables plan reuse and stateful scheme commits with
+    /// `None`.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.plan_reuse = options;
+        self
+    }
+
     /// Builds the configured [`BtrBlocksCompressor`] from the schemes that its preset does not
     /// exclude and whose produced serialized IDs are all allowed.
     pub fn build(self) -> BtrBlocksCompressor {
@@ -300,11 +316,12 @@ impl BtrBlocksCompressorBuilder {
         let allow_constant = allowed(&Constant.id());
         let allow_masked = allowed(&Masked.id());
 
-        // The child policy and built-in allowlist apply to the Variant storage compressor too.
+        // The child policy, plan reuse, and built-in allowlist apply to Variant storage too.
         let configure = |compressor: CascadingCompressor| {
             let compressor = compressor
                 .with_allow_constant(allow_constant)
-                .with_allow_masked(allow_masked);
+                .with_allow_masked(allow_masked)
+                .with_plan_reuse(self.plan_reuse);
             match &self.child_policy {
                 Some(policy) => compressor.with_child_policy(Arc::clone(policy)),
                 None => compressor,
@@ -333,7 +350,7 @@ impl BtrBlocksCompressorBuilder {
     }
 
     #[cfg(test)]
-    fn allowed_schemes(&self) -> Vec<&'static dyn Scheme> {
+    fn allowed_schemes(&self) -> Vec<Arc<dyn Scheme>> {
         let allowed = self.encoding_allowed();
         self.schemes_without(self.mode.excluded_schemes(), &allowed)
     }
@@ -342,7 +359,7 @@ impl BtrBlocksCompressorBuilder {
     fn variant_storage_schemes_with(
         &self,
         allowed: &impl Fn(&ArrayId) -> bool,
-    ) -> Vec<&'static dyn Scheme> {
+    ) -> Vec<Arc<dyn Scheme>> {
         let kept = self.mode.variant_storage_schemes();
         let mut excluded = self.mode.excluded_schemes();
         excluded.retain(|id| !kept.contains(id));
@@ -353,14 +370,14 @@ impl BtrBlocksCompressorBuilder {
         &self,
         excluded: Vec<SchemeId>,
         allowed: &impl Fn(&ArrayId) -> bool,
-    ) -> Vec<&'static dyn Scheme> {
+    ) -> Vec<Arc<dyn Scheme>> {
         let excluded: HashSet<SchemeId> = excluded.into_iter().collect();
         self.schemes
             .iter()
-            .copied()
             .filter(|s| !excluded.contains(&s.id()))
+            .cloned()
             .map(|s| self.mode.scheme_for_mode(s))
-            .map(|s| s.refine(allowed))
+            .map(|s| s.refine(allowed).unwrap_or(s))
             .filter(|s| s.produced_encodings().iter().all(allowed))
             .collect()
     }
@@ -423,84 +440,84 @@ mod tests {
         LazyLock::new(|| VortexSession::empty().with::<CompressionSession>());
 
     #[rstest]
-    #[case::fsst_missing_codes(&string::FSSTScheme, vec![FSST.id()], false)]
-    #[case::fsst_with_codes(&string::FSSTScheme, vec![FSST.id(), VarBin.id()], true)]
-    #[case::decimal_v1_id(&DECIMAL_V1, vec![decimal_byte_parts_v1_id()], true)]
-    #[case::decimal_both_ids(&DECIMAL_V2, vec![decimal_byte_parts_v1_id(), DecimalByteParts.id()], true)]
-    #[case::bitpacking_without_patches(&integer::BITPACKING_V1, vec![bitpacked_v1_id()], false)]
+    #[case::fsst_missing_codes(string::FSSTScheme::new(), vec![FSST.id()], false)]
+    #[case::fsst_with_codes(string::FSSTScheme::new(), vec![FSST.id(), VarBin.id()], true)]
+    #[case::decimal_v1_id(DECIMAL_V1, vec![decimal_byte_parts_v1_id()], true)]
+    #[case::decimal_both_ids(DECIMAL_V2, vec![decimal_byte_parts_v1_id(), DecimalByteParts.id()], true)]
+    #[case::bitpacking_without_patches(integer::BITPACKING_V1, vec![bitpacked_v1_id()], false)]
     #[case::bitpacking_patched_without_constant(
-        &integer::BITPACKING_V1,
+        integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), integer_patches_id()],
         true
     )]
     #[case::bitpacking_v1_id(
-        &integer::BITPACKING_V1,
+        integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::bitpacking_with_only_float_patches(
-        &integer::BITPACKING_V1,
+        integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), Constant.id(), float_patches_id()],
         true
     )]
     #[case::bitpacking_both_ids(
-        &integer::BITPACKING_V1,
+        integer::BITPACKING_V1,
         vec![bitpacked_v1_id(), bitpacked_v2_id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::bitpacking_v2_only(
-        &integer::BITPACKING_V1,
+        integer::BITPACKING_V1,
         vec![bitpacked_v2_id(), Constant.id(), integer_patches_id()],
         false
     )]
-    #[case::for_without_bitpacked(&integer::FOR_V1, vec![for_v1_id()], false)]
+    #[case::for_without_bitpacked(integer::FOR_V1, vec![for_v1_id()], false)]
     #[case::for_with_patched_bitpacked(
-        &integer::FOR_V1,
+        integer::FOR_V1,
         vec![for_v1_id(), bitpacked_v1_id(), integer_patches_id()],
         true
     )]
     #[case::for_with_bitpacked(
-        &integer::FOR_V1,
+        integer::FOR_V1,
         vec![for_v1_id(), bitpacked_v1_id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::alp_without_constant(
-        &float::ALPScheme,
+        float::ALPScheme,
         vec![vortex_alp::ALP.id()],
         false
     )]
     #[case::alp_with_constant(
-        &float::ALPScheme,
+        float::ALPScheme,
         vec![vortex_alp::ALP.id(), Constant.id(), float_patches_id()],
         true
     )]
     #[case::alp_with_only_integer_patches(
-        &float::ALPScheme,
+        float::ALPScheme,
         vec![vortex_alp::ALP.id(), Constant.id(), integer_patches_id()],
         true
     )]
     #[case::alp_patched_without_constant(
-        &float::ALPScheme,
+        float::ALPScheme,
         vec![vortex_alp::ALP.id(), float_patches_id()],
         true
     )]
     #[case::alprd_without_bitpacked(
-        &float::ALPRDScheme,
+        float::ALPRDScheme,
         vec![vortex_alp::ALPRD.id(), Constant.id()],
         false
     )]
     #[case::alprd_without_constant(
-        &float::ALPRDScheme,
+        float::ALPRDScheme,
         vec![vortex_alp::ALPRD.id(), bitpacked_v1_id()],
         false
     )]
     #[case::alprd_with_dependencies(
-        &float::ALPRDScheme,
+        float::ALPRDScheme,
         vec![vortex_alp::ALPRD.id(), bitpacked_v1_id(), Constant.id()],
         true
     )]
     fn test_allowed_schemes(
-        #[case] scheme: &'static dyn Scheme,
+        #[case] scheme: impl IntoScheme,
         #[case] allowed: Vec<ArrayId>,
         #[case] retained: bool,
     ) {
@@ -851,8 +868,8 @@ mod tests {
         )
         .into_array();
         let mut builder = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&float::ALPRDScheme)
-            .with_new_scheme(&float::NullDominatedSparseScheme);
+            .with_new_scheme(float::ALPRDScheme)
+            .with_new_scheme(float::NullDominatedSparseScheme);
         // Compare interior Sparse patches: the CUDA preset never writes Patched arrays.
         builder
             .allowed
@@ -882,10 +899,10 @@ mod tests {
         )
         .into_array();
         let compressor = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&float::ALPScheme)
-            .with_new_scheme(&integer::SparseScheme)
-            .with_new_scheme(&float::NullDominatedSparseScheme)
-            .with_new_scheme(&integer::BITPACKING_V1)
+            .with_new_scheme(float::ALPScheme)
+            .with_new_scheme(integer::SparseScheme)
+            .with_new_scheme(float::NullDominatedSparseScheme)
+            .with_new_scheme(integer::BITPACKING_V1)
             .only_cuda_compatible()
             .build();
         let mut ctx = SESSION.create_execution_ctx();
@@ -916,17 +933,13 @@ mod tests {
         };
 
         // Positive control: the plain sparse scheme does pick these codes.
-        let control_schemes = cuda
-            .allowed_schemes()
-            .into_iter()
-            .map(|scheme| {
-                if scheme.id() == integer::SparseScheme.id() {
-                    &integer::SparseScheme
-                } else {
-                    scheme
-                }
-            })
-            .collect();
+        let control_schemes = cuda.allowed_schemes().into_iter().map(|scheme| {
+            if scheme.id() == integer::SparseScheme.id() {
+                Arc::new(integer::SparseScheme)
+            } else {
+                scheme
+            }
+        });
         let control = BtrBlocksCompressor(CascadingCompressor::new(control_schemes))
             .compress(&input, &mut ctx)?;
         assert!(control.is::<Dict>() && has_sparse(&control));
@@ -943,7 +956,7 @@ mod tests {
             .only_cuda_compatible();
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(!has(binary::VarBinScheme.id()));
-        assert!(has(string::FSSTScheme.id()));
+        assert!(has(string::FSSTScheme::new().id()));
 
         // 1,023 fixed-width random binary values fit in one compression sample and yield 1,024
         // offsets so `DeltaScheme` compresses them during sampling (whereas `SequenceScheme` skips
@@ -962,7 +975,7 @@ mod tests {
         // Positive control: with `binary::VarBinScheme` present alongside the CUDA schemes,
         // this fixture selects `VarBin`.
         let mut with_varbin_schemes = cuda.allowed_schemes();
-        with_varbin_schemes.push(&binary::VarBinScheme);
+        with_varbin_schemes.push(Arc::new(binary::VarBinScheme));
         let with_varbin = BtrBlocksCompressor(CascadingCompressor::new(with_varbin_schemes))
             .compress(&input, &mut ctx)?;
         assert!(

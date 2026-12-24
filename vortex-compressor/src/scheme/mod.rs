@@ -15,6 +15,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 
 pub use encoded::Child;
 pub use encoded::ChildDecision;
@@ -24,6 +25,8 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
+pub(crate) use encoded::SchemeState;
+pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -121,6 +124,16 @@ impl fmt::Display for SchemeId {
 /// compressor uses scheme order for deterministic tie-breaking, so non-deterministic estimates make
 /// compressed output harder to reproduce and compare.
 ///
+/// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold
+/// only immutable configuration or pre-trained seeds (such as a pre-trained symbol table).
+/// Mutable per-write global state (shared across columns of one write) and per-column /
+/// per-iteration state are owned by the compressor and accessed via
+/// [`CompressorContext::global_state`](crate::scheme::CompressorContext::global_state),
+/// [`CompressorContext::get_or_init_global_state`](crate::scheme::CompressorContext::get_or_init_global_state),
+/// [`CompressorContext::state`](crate::scheme::CompressorContext::state),
+/// [`Encoded::with_global_state`](crate::scheme::Encoded::with_global_state), and
+/// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
+///
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
 /// [`encode`]: Scheme::encode
@@ -147,13 +160,13 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// formats declares the wire IDs the scheme writes, which may differ from its in-memory ID.
     fn produced_encodings(&self) -> Vec<ArrayId>;
 
-    /// Returns the variant of this scheme to use given which serialized IDs are `allowed`.
+    /// Returns the variant of this scheme to use given which serialized IDs are `allowed`, or
+    /// `None` to keep this scheme unchanged.
     ///
-    /// The default returns `self`. A variant must share this scheme's [`SchemeId`]. Every ID the
-    /// variant declares in [`produced_encodings`](Self::produced_encodings) must still be allowed
-    /// for it to be used.
-    fn refine(&self, _allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        self.as_dyn()
+    /// A refined variant must share this scheme's [`SchemeId`]. Every ID the variant declares in
+    /// [`produced_encodings`](Self::produced_encodings) must still be allowed for it to be used.
+    fn refine(&self, _allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        None
     }
 
     /// Returns the stats generation options this scheme requires. The compressor merges all
@@ -343,5 +356,115 @@ pub trait AsDynScheme {
 impl<T: Scheme> AsDynScheme for T {
     fn as_dyn(&self) -> &dyn Scheme {
         self
+    }
+}
+
+/// Converts a scheme value, static reference, or shared [`Arc`] into an `Arc<dyn Scheme>`.
+pub trait IntoScheme {
+    /// Converts `self` into a shared scheme handle.
+    fn into_scheme(self) -> Arc<dyn Scheme>;
+}
+
+impl IntoScheme for Arc<dyn Scheme> {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        self
+    }
+}
+
+impl<S: Scheme + 'static> IntoScheme for Arc<S> {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        self
+    }
+}
+
+impl<S: Scheme + 'static> IntoScheme for S {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        Arc::new(self)
+    }
+}
+
+/// Wraps a `&'static dyn Scheme` reference as an owned [`Scheme`] for [`IntoScheme`].
+#[derive(Debug, Clone, Copy)]
+struct StaticScheme(&'static dyn Scheme);
+
+impl IntoScheme for &'static dyn Scheme {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        Arc::new(StaticScheme(self))
+    }
+}
+
+impl Scheme for StaticScheme {
+    fn scheme_name(&self) -> &'static str {
+        self.0.scheme_name()
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        self.0.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        self.0.produced_encodings()
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        self.0.refine(allowed)
+    }
+
+    fn stats_options(&self) -> GenerateStatsOptions {
+        self.0.stats_options()
+    }
+
+    fn num_children(&self) -> usize {
+        self.0.num_children()
+    }
+
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        self.0.descendant_exclusions()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        self.0.ancestor_exclusions()
+    }
+
+    fn fixed_nbytes(&self, compressed: &ArrayRef) -> u64 {
+        self.0.fixed_nbytes(compressed)
+    }
+
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        self.0.fixed_nbytes_chunks(data, exec_ctx)
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        self.0
+            .expected_compression_ratio(data, compress_ctx, exec_ctx)
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        self.0.encode(data, compress_ctx, exec_ctx)
+    }
+
+    #[expect(deprecated, reason = "forwards deprecated compress fallback")]
+    fn compress(
+        &self,
+        compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        self.0.compress(compressor, data, compress_ctx, exec_ctx)
     }
 }

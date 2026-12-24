@@ -67,7 +67,7 @@ use crate::verify_canonicalized;
 fn default_string_scheme_ids() -> Vec<SchemeId> {
     vec![
         StringDictScheme.id(),
-        FSSTScheme.id(),
+        FSSTScheme::new().id(),
         OnPairScheme::default().id(),
         NullDominatedSparseScheme.id(),
     ]
@@ -76,13 +76,10 @@ fn default_string_scheme_ids() -> Vec<SchemeId> {
 impl Candidate {
     /// The btrblocks string scheme that produces this candidate's on-disk
     /// arrays, configured as the candidate is.
-    ///
-    /// The compressor holds `'static` schemes, so a configured OnPair scheme is
-    /// leaked: this runs once per (column, candidate), outside every timed region.
-    fn scheme(&self) -> &'static dyn Scheme {
+    fn scheme(&self) -> Arc<dyn Scheme> {
         match self {
-            Self::OnPair(config) => Box::leak(Box::new(OnPairScheme::new(config.max_dict_bits))),
-            Self::Fsst => &FSSTScheme,
+            Self::OnPair(config) => Arc::new(OnPairScheme::new(config.max_dict_bits)),
+            Self::Fsst => Arc::new(FSSTScheme::new()),
         }
     }
 }

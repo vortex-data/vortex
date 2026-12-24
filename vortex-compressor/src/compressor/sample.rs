@@ -16,6 +16,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use super::TrialOutput;
 use super::cascade::exact_uncompressed_size;
 use crate::CascadingCompressor;
 use crate::scheme::CompressorContext;
@@ -374,7 +375,7 @@ pub(super) fn estimate_with_sampling(
     data: &ArrayAndStats,
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<(EstimateScore, Option<ArrayRef>)> {
+) -> VortexResult<(EstimateScore, Option<TrialOutput>)> {
     let sample = compression_sample(data, scheme.stats_options(), &compress_ctx, exec_ctx)?;
 
     // A sample of only nulls compresses to almost nothing whatever the scheme, so its ratio says
@@ -391,13 +392,13 @@ pub(super) fn estimate_with_sampling(
     // compresses the full input directly, so schemes and their children should run in normal mode
     // and the winner can be reused without re-encoding.
     let trial_ctx = if whole_input {
-        compress_ctx.clone()
+        compress_ctx.clone().with_estimating()
     } else {
         compress_ctx.with_sampling()
     };
 
-    let compressed =
-        match compressor.compress_with_scheme(scheme, &sample.data, &trial_ctx, exec_ctx) {
+    let (compressed, state) =
+        match compressor.compress_with_scheme_state(scheme, &sample.data, &trial_ctx, exec_ctx) {
             Ok(compressed) => compressed,
             Err(err) => {
                 trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
@@ -434,7 +435,11 @@ pub(super) fn estimate_with_sampling(
 
     // When `whole_input` is true, `sample.data` is the whole `data` and `trial_ctx` equals
     // `compress_ctx`, so `compressed` is already the exact output for `data`.
-    let reusable = whole_input.then_some(compressed);
+    let reusable = whole_input.then(|| TrialOutput {
+        scheme: scheme.id(),
+        array: compressed,
+        state,
+    });
     Ok((score, reusable))
 }
 
@@ -624,7 +629,7 @@ mod tests {
         }
 
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&CountingSampleScheme]);
+        let compressor = CascadingCompressor::new([CountingSampleScheme]).with_plan_reuse(None);
 
         // Arrays at or below the 1,024-row sample threshold are compressed once directly in normal
         // mode and reused when selected.

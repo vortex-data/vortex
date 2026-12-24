@@ -27,6 +27,7 @@ mod tests;
 
 pub use array::*;
 pub use compress::*;
+pub use fsst::Compressor as FsstCompressor;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayVTable;
 use vortex_array::aggregate_fn::AggregateFnVTable;

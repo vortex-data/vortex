@@ -193,8 +193,13 @@ pub mod buffer {
 pub mod compressor {
     pub use vortex_btrblocks::BtrBlocksCompressor;
     pub use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    pub use vortex_btrblocks::CascadingCompressor;
     pub use vortex_btrblocks::CompressionSession;
     pub use vortex_btrblocks::CompressionSessionExt;
+    pub use vortex_btrblocks::Compressor;
+    pub use vortex_btrblocks::IntoScheme;
+    pub use vortex_btrblocks::OrderedCompressor;
+    pub use vortex_btrblocks::PlanReuseOptions;
     pub use vortex_btrblocks::Scheme;
     pub use vortex_btrblocks::SchemeId;
 }

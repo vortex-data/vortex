@@ -3,6 +3,8 @@
 
 //! Frame of Reference integer encoding.
 
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -51,6 +53,7 @@ enum FoRSchemeMode {
 pub(crate) static FOR_V1: FoRScheme = FoRScheme::v1();
 
 /// The FoR scheme that may produce one reference per 1024-element chunk.
+#[cfg(test)]
 pub(crate) static FOR_V2: FoRScheme = FoRScheme::v2();
 
 /// Frame of Reference encoding.
@@ -121,31 +124,21 @@ impl Scheme for FoRScheme {
         encodings
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        let refs_v2 = allowed(&for_v2_id());
-        let widths_v2 = allowed(&bitpacked_v2_id());
-        match (refs_v2, widths_v2, allowed(&integer_patches_id())) {
-            (false, false, false) => &FOR_V1,
-            (true, false, false) => &FOR_V2,
-            (false, true, false) => {
-                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v2()) }
-            }
-            (true, true, false) => {
-                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v2()) }
-            }
-            (false, false, true) => {
-                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v1().with_patched_array()) }
-            }
-            (true, false, true) => {
-                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v1().with_patched_array()) }
-            }
-            (false, true, true) => {
-                &const { FoRScheme::v1().with_bitpacking(BitPackingScheme::v2().with_patched_array()) }
-            }
-            (true, true, true) => {
-                &const { FoRScheme::v2().with_bitpacking(BitPackingScheme::v2().with_patched_array()) }
-            }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        let mut bitpacking = if allowed(&bitpacked_v2_id()) {
+            BitPackingScheme::v2()
+        } else {
+            BitPackingScheme::v1()
+        };
+        if allowed(&integer_patches_id()) {
+            bitpacking = bitpacking.with_patched_array();
         }
+        let for_scheme = if allowed(&for_v2_id()) {
+            FoRScheme::v2()
+        } else {
+            FoRScheme::v1()
+        };
+        Some(Arc::new(for_scheme.with_bitpacking(bitpacking)))
     }
 
     /// Children: references=0 in v2 mode. The encoded child is always bit-packed.
@@ -339,6 +332,8 @@ impl Scheme for FoRScheme {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
     use vortex_array::ArrayId;
     use vortex_array::ArrayRef;
@@ -451,7 +446,7 @@ mod tests {
     ) {
         let allowed =
             |id: &ArrayId| (allow_v1 && *id == for_v1_id()) || (allow_v2 && *id == for_v2_id());
-        let refined = scheme.refine(&allowed);
+        let refined = scheme.refine(&allowed).expect("for refine returns variant");
         assert_eq!(refined.id(), scheme.id());
         let mut expected = if expect_v2 {
             vec![for_v1_id(), for_v2_id()]
@@ -469,7 +464,9 @@ mod tests {
         #[values(false, true)] allow_v2: bool,
         #[values(&FOR_V1, &FOR_V2)] scheme: &'static dyn Scheme,
     ) {
-        let refined = scheme.refine(&|id: &ArrayId| allow_v2 && *id == bitpacked_v2_id());
+        let refined = scheme
+            .refine(&|id: &ArrayId| allow_v2 && *id == bitpacked_v2_id())
+            .expect("for refine returns variant");
         assert_eq!(
             refined.produced_encodings().contains(&bitpacked_v2_id()),
             allow_v2
@@ -493,11 +490,10 @@ mod tests {
             .collect();
         let input = PrimitiveArray::from_iter(values).into_array();
 
-        let compressor = CascadingCompressor::new(vec![
-            for_scheme,
-            &IntDictScheme,
-            &super::super::BITPACKING_V1,
-        ]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(for_scheme)
+            .with_scheme(Arc::new(IntDictScheme))
+            .with_scheme(Arc::new(super::super::BITPACKING_V1));
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(
             !compressed.is::<FoR>() && !compressed.is_canonical(),
@@ -528,7 +524,9 @@ mod tests {
             .collect();
         let input = PrimitiveArray::from_iter(values).into_array();
 
-        let compressor = CascadingCompressor::new(vec![for_scheme, &super::super::BITPACKING_V1]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(for_scheme)
+            .with_scheme(Arc::new(super::super::BITPACKING_V1));
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(
             compressed.is::<FoR>(),
@@ -552,8 +550,10 @@ mod tests {
             .collect();
         let input = PrimitiveArray::from_iter(values).into_array();
 
-        let compressor =
-            CascadingCompressor::new(vec![&FOR_V1, &IntDictScheme, &super::super::BITPACKING_V1]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(Arc::new(FOR_V1))
+            .with_scheme(Arc::new(IntDictScheme))
+            .with_scheme(Arc::new(super::super::BITPACKING_V1));
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(
             !compressed.is::<FoR>() && !compressed.is_canonical(),
@@ -574,7 +574,9 @@ mod tests {
         // takes 512 + 8 bytes. Sequence must win instead of FoR outscoring it and failing size.
         let input = PrimitiveArray::from_iter(1000u64..1010).into_array();
 
-        let compressor = CascadingCompressor::new(vec![for_scheme, &SequenceScheme]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(for_scheme)
+            .with_scheme(Arc::new(SequenceScheme));
         let compressed = compressor.compress(&input, &mut ctx)?;
         assert!(
             compressed.is::<Sequence>(),
@@ -593,7 +595,11 @@ mod tests {
 
         // Three burners exhaust `MAX_CASCADE` (3), leaving `allowed_cascading == 0` for FoR.
         // Use `CascadingCompressor::new` directly so `FOR_V1` is not refined to `FOR_V2`.
-        let v1_compressor = CascadingCompressor::new(vec![&BURN_1, &BURN_2, &BURN_3, &FOR_V1]);
+        let v1_compressor = CascadingCompressor::empty()
+            .with_scheme(&BURN_1 as &'static dyn Scheme)
+            .with_scheme(&BURN_2 as &'static dyn Scheme)
+            .with_scheme(&BURN_3 as &'static dyn Scheme)
+            .with_scheme(Arc::new(FOR_V1));
         let v1_compressed = v1_compressor.compress(&input, &mut ctx)?;
         assert!(
             v1_compressed.is::<FoR>(),
@@ -605,7 +611,11 @@ mod tests {
 
         // V2 still skips at exhausted cascade depth because its per-chunk references child needs
         // cascading.
-        let v2_compressor = CascadingCompressor::new(vec![&BURN_1, &BURN_2, &BURN_3, &FOR_V2]);
+        let v2_compressor = CascadingCompressor::empty()
+            .with_scheme(&BURN_1 as &'static dyn Scheme)
+            .with_scheme(&BURN_2 as &'static dyn Scheme)
+            .with_scheme(&BURN_3 as &'static dyn Scheme)
+            .with_scheme(Arc::new(FOR_V2));
         let v2_compressed = v2_compressor.compress(&input, &mut ctx)?;
         assert!(
             !v2_compressed.is::<FoR>(),

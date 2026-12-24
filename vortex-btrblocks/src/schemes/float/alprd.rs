@@ -206,7 +206,7 @@ mod tests {
             .unzip();
         let array = PrimitiveArray::new(Buffer::from(raw), Validity::from_iter(is_valid));
 
-        let compressed = CascadingCompressor::new(vec![&ALPRDScheme])
+        let compressed = CascadingCompressor::new([ALPRDScheme])
             .compress(&array.clone().into_array(), &mut ctx)?;
         let alprd = compressed.as_opt::<ALPRD>().expect("expected ALPRD");
         assert!(alprd.left_parts_patches().is_none());
