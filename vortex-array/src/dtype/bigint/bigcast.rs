@@ -17,7 +17,7 @@ pub trait ToI256 {
 macro_rules! impl_toprimitive_lossless {
     ($T:ty) => {
         impl ToI256 for $T {
-            #[inline]
+            #[inline(always)]
             fn to_i256(&self) -> Option<i256> {
                 Some(i256::from_i128(*self as i128))
             }
@@ -68,8 +68,9 @@ pub trait BigCast: Sized + ToPrimitive + ToI256 {
 }
 
 macro_rules! impl_big_cast {
-    ($T:ty, $conv:ident) => {
+    ($(#[$attr:meta])? $T:ty, $conv:ident) => {
         impl BigCast for $T {
+            $(#[$attr])?
             fn from<T: ToPrimitive + ToI256>(n: T) -> Option<Self> {
                 n.$conv()
             }
@@ -87,7 +88,11 @@ impl_big_cast!(i16, to_i16);
 impl_big_cast!(i32, to_i32);
 impl_big_cast!(i64, to_i64);
 impl_big_cast!(i128, to_i128);
-impl_big_cast!(i256, to_i256);
+impl_big_cast!(
+    #[inline(always)]
+    i256,
+    to_i256
+);
 
 #[cfg(test)]
 mod tests {
