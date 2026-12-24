@@ -102,6 +102,7 @@ fn test_context_on_a_clone_leaves_the_other_clone_alone() {
     );
 }
 
+#[cfg(feature = "arrow")]
 #[test]
 fn test_arrow_error_is_kept_as_the_source() {
     let err = VortexError::from(arrow_schema::ArrowError::ComputeError("x".into()));

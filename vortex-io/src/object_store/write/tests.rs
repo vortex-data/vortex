@@ -356,6 +356,7 @@ mod multipart_lifecycle_tests {
         Ok(())
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
     #[test]
     fn test_drop_aborts_after_caller_tokio_runtime_stops() -> anyhow::Result<()> {
         let (store, counters) = make_store(UploadBehavior {
