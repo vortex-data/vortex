@@ -203,12 +203,20 @@ impl<A: 'static + Send> ScanPlan<A> {
 
     fn split_ranges(&self) -> Vec<Range<u64>> {
         let selection_range: Option<Range<u64>> = match &self.selection {
-            Selection::IncludeByIndex(buf) if !buf.is_empty() => {
-                Some(buf[0]..buf[buf.len() - 1] + 1)
-            }
-            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => {
-                Some(roaring.min().vortex_expect("empty")..roaring.max().vortex_expect("empty") + 1)
-            }
+            Selection::IncludeByIndex(buf) if !buf.is_empty() => Some(
+                buf[0]
+                    ..buf[buf.len() - 1]
+                        .saturating_add(1)
+                        .min(self.layout_reader.row_count()),
+            ),
+            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => Some(
+                roaring.min().vortex_expect("empty")
+                    ..roaring
+                        .max()
+                        .vortex_expect("empty")
+                        .saturating_add(1)
+                        .min(self.layout_reader.row_count()),
+            ),
             _ => None,
         };
         let row_range = intersect_ranges(self.row_range.as_ref(), selection_range);
