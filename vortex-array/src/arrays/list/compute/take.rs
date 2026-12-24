@@ -23,6 +23,8 @@ use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::try_piece_range;
+use crate::arrays::dict::validate_unsigned_take_indices;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -34,6 +36,7 @@ use crate::dtype::UnsignedPType;
 use crate::executor::ExecutionCtx;
 use crate::match_each_unsigned_integer_ptype;
 use crate::match_smallest_offset_type;
+use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 // TODO(connor)[ListView]: Re-revert to the version where we simply convert to a `ListView` and call
@@ -57,9 +60,27 @@ impl TakeExecute for List {
             return Ok(Some(taken));
         }
 
+        let indices_mask = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        if matches!(indices_mask, Mask::AllFalse(_)) {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
+
         let new_validity = array.validity()?.take(indices)?;
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
-        let indices = indices.reinterpret_cast(indices.ptype().to_unsigned());
+        let orig_ptype = indices.ptype();
+        let indices = indices.reinterpret_cast(orig_ptype.to_unsigned());
+        match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
+            validate_unsigned_take_indices(
+                indices.as_slice::<I>(),
+                orig_ptype,
+                &indices_mask,
+                array.len(),
+            )?;
+        });
+
         let offsets = array.offsets().clone().execute::<PrimitiveArray>(ctx)?;
         let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
         let validity_mask = new_validity.execute_mask(indices.len(), ctx)?;
@@ -170,7 +191,7 @@ fn take_slices(
     let starts = pieces_as_u64(&starts);
     let taken = match lengths {
         Columnar::Constant(lengths) => {
-            let length = constant_unsigned_usize(&lengths);
+            let length = constant_unsigned_usize(&lengths)?;
             match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
                 take_slices_constant_length::<u64, O>(
                     array,
@@ -226,7 +247,7 @@ fn take_slices_constant_length<S, Offset>(
     data_validity: &Mask,
 ) -> VortexResult<ArrayRef>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
     let computed_len = starts
@@ -288,13 +309,13 @@ fn take_slices_typed<S, L, Offset>(
     data_validity: &Mask,
 ) -> VortexResult<ArrayRef>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
     let mut computed_len = 0usize;
     for &length in lengths {
-        let length: usize = length.as_();
+        let length = usize::try_from(length.into())?;
         computed_len = computed_len
             .checked_add(length)
             .ok_or_else(|| vortex_err!("PiecewiseSequenceArray output length overflows usize"))?;
@@ -362,17 +383,18 @@ fn piecewise_list_elements_len_constant<S, Offset>(
     length: usize,
 ) -> VortexResult<usize>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
     if length == 0 {
         return Ok(0);
     }
 
+    let list_len = offsets.len().saturating_sub(1);
     let mut total = 0usize;
-    for start in starts {
-        let start: usize = start.as_();
-        let offset_range = &offsets[start..][..=length];
+    for &start in starts {
+        let range = try_piece_range(start.into(), length as u64, list_len)?;
+        let offset_range = &offsets[range.start..=range.end];
         let element_start: usize = offset_range[0].as_();
         let element_end: usize = offset_range[length].as_();
         total = total
@@ -389,17 +411,18 @@ fn piecewise_list_elements_len_constant_validity<S, Offset>(
     data_validity: &Mask,
 ) -> VortexResult<usize>
 where
-    S: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
     if length == 0 {
         return Ok(0);
     }
 
+    let list_len = offsets.len().saturating_sub(1);
     let mut total = 0usize;
-    for start in starts {
-        let start: usize = start.as_();
-        let additional = valid_piece_elements_len(offsets, data_validity, start, length)?;
+    for &start in starts {
+        let range = try_piece_range(start.into(), length as u64, list_len)?;
+        let additional = valid_piece_elements_len(offsets, data_validity, range.start, length)?;
         total = total
             .checked_add(additional)
             .ok_or_else(|| vortex_err!("List take output elements length overflow"))?;
@@ -413,17 +436,20 @@ fn piecewise_list_elements_len<S, L, Offset>(
     lengths: &[L],
 ) -> VortexResult<usize>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
+    let list_len = offsets.len().saturating_sub(1);
     let mut total = 0usize;
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start: usize = start.as_();
-        let length: usize = length.as_();
-        let offset_range = &offsets[start..][..=length];
+        let range = try_piece_range(start.into(), length.into(), list_len)?;
+        if range.is_empty() {
+            continue;
+        }
+        let offset_range = &offsets[range.start..=range.end];
         let element_start: usize = offset_range[0].as_();
-        let element_end: usize = offset_range[length].as_();
+        let element_end: usize = offset_range[range.len()].as_();
         total = total
             .checked_add(element_end - element_start)
             .ok_or_else(|| vortex_err!("List take output elements length overflow"))?;
@@ -438,15 +464,19 @@ fn piecewise_list_elements_len_validity<S, L, Offset>(
     data_validity: &Mask,
 ) -> VortexResult<usize>
 where
-    S: UnsignedPType,
-    L: UnsignedPType,
+    S: UnsignedPType + Into<u64>,
+    L: UnsignedPType + Into<u64>,
     Offset: UnsignedPType,
 {
+    let list_len = offsets.len().saturating_sub(1);
     let mut total = 0usize;
     for (&start, &length) in starts.iter().zip_eq(lengths) {
-        let start: usize = start.as_();
-        let length: usize = length.as_();
-        let additional = valid_piece_elements_len(offsets, data_validity, start, length)?;
+        let range = try_piece_range(start.into(), length.into(), list_len)?;
+        if range.is_empty() {
+            continue;
+        }
+        let additional =
+            valid_piece_elements_len(offsets, data_validity, range.start, range.len())?;
         total = total
             .checked_add(additional)
             .ok_or_else(|| vortex_err!("List take output elements length overflow"))?;

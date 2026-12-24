@@ -194,7 +194,7 @@ fn take_contiguous_ranges<V: FixedWidthArray>(
     let output_len = indices_ref.len();
     let taken = match lengths {
         Columnar::Constant(lengths) => {
-            let length = constant_unsigned_usize(&lengths);
+            let length = constant_unsigned_usize(&lengths)?;
             match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
                 take_slices_constant_length(
                     &values,

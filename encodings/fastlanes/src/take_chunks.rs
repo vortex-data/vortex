@@ -20,12 +20,12 @@ use std::mem::MaybeUninit;
 use std::slice::from_raw_parts;
 
 use num_traits::AsPrimitive;
+use vortex_array::arrays::dict::validate_take_indices;
 use vortex_array::dtype::IntegerPType;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::filter::ChunkDecoder;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_mask::Mask;
 
 use crate::FL_CHUNK_SIZE;
@@ -36,22 +36,7 @@ pub(crate) fn check_indices<I: IntegerPType>(
     validity: &Mask,
     len: usize,
 ) -> VortexResult<()> {
-    // A negative index converts to a `usize` above any length, so one comparison checks both ends.
-    let as_usize = |index: &I| AsPrimitive::<usize>::as_(*index);
-    let invalid_index = match validity {
-        // A plain maximum vectorizes, where a search for the first bad index would not.
-        Mask::AllTrue(_) => indices.iter().map(as_usize).max().filter(|&max| max >= len),
-        Mask::AllFalse(_) => None,
-        Mask::Values(values) => indices
-            .iter()
-            .zip(values.bit_buffer().iter())
-            .find(|&(index, valid)| valid && as_usize(index) >= len)
-            .map(|(index, _)| as_usize(index)),
-    };
-    if let Some(index) = invalid_index {
-        vortex_bail!("Take index {index} is out of bounds for length {len}");
-    }
-    Ok(())
+    validate_take_indices(indices, validity, len)
 }
 
 /// The positions, counted from the start of the first chunk, of `indices` into an array that
