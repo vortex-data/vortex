@@ -24,6 +24,7 @@ use vortex_array::ArrayView;
 use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
+use vortex_array::IntoArray;
 use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
@@ -299,11 +300,12 @@ where
         .execute_mask(array.array().len(), ctx)?;
     let decompressor = array.decompressor();
     let symbol_lengths = array.padded_symbol_lengths_array();
+    let max_symbol_shift = array.max_symbol_shift();
     let is_utf8 = matches!(array.dtype(), DType::Utf8(_));
     // Built once, outside the ptype match: the decoder is `#[inline(always)]`, so creating the
     // closure inside each arm would stamp out a copy of the whole decode loop per length type.
     let mut decode = |out: &mut [MaybeUninit<u8>]| {
-        let len = plan.decode_into(&decompressor, symbol_lengths, out)?;
+        let len = plan.decode_into(&decompressor, symbol_lengths, max_symbol_shift, out)?;
         if is_utf8 {
             // SAFETY: `decode_into` initialized the first `len` bytes of `out`.
             let decoded = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), len) };
@@ -388,6 +390,9 @@ pub struct FSSTSymbolTable {
     padded_symbol_lengths: Buffer<u8>,
     /// The number of populated symbols. Entries at or past this index are padding.
     n_symbols: usize,
+    /// Base-2 log of the smallest power of two `>= max_symbol_len` (`0..=3`), so
+    /// `remaining >> max_symbol_shift` bounds safe prefix lengths in a single cycle without `udiv`.
+    max_symbol_shift: u8,
     /// Memoized compressor used for push-down of compute by compressing the RHS.
     compressor: OnceLock<Compressor>,
 }
@@ -400,10 +405,14 @@ impl FSSTSymbolTable {
     /// longer than [`FSST_SYMBOL_TABLE_LEN`] are truncated; callers are expected to have rejected
     /// them already (see [`FSSTData::try_new`]).
     pub fn new(symbols: Buffer<Symbol>, symbol_lengths: Buffer<u8>, n_symbols: usize) -> Self {
+        let n_symbols = n_symbols.min(FSST_SYMBOL_TABLE_LEN);
+        let padded_symbol_lengths = pad_symbol_table(symbol_lengths, 0);
+        let max_symbol_shift = max_symbol_shift(&padded_symbol_lengths.as_slice()[..n_symbols]);
         Self {
             padded_symbols: pad_symbol_table(symbols, Symbol::ZERO),
-            padded_symbol_lengths: pad_symbol_table(symbol_lengths, 0),
-            n_symbols: n_symbols.min(FSST_SYMBOL_TABLE_LEN),
+            padded_symbol_lengths,
+            n_symbols,
+            max_symbol_shift,
             compressor: OnceLock::new(),
         }
     }
@@ -430,10 +439,12 @@ impl FSSTSymbolTable {
             n_symbols <= FSST_SYMBOL_TABLE_LEN,
             "n_symbols must be <= {FSST_SYMBOL_TABLE_LEN}, found {n_symbols}"
         );
+        let max_symbol_shift = max_symbol_shift(&padded_symbol_lengths.as_slice()[..n_symbols]);
         Ok(Self {
             padded_symbols,
             padded_symbol_lengths,
             n_symbols,
+            max_symbol_shift,
             compressor: OnceLock::new(),
         })
     }
@@ -459,6 +470,14 @@ impl FSSTSymbolTable {
         &self.padded_symbol_lengths
     }
 
+    /// Borrow the padded symbols as the fixed-size array expected by [`Decompressor`].
+    fn padded_symbols_array(&self) -> &[Symbol; FSST_SYMBOL_TABLE_LEN] {
+        self.padded_symbols
+            .as_slice()
+            .first_chunk::<FSST_SYMBOL_TABLE_LEN>()
+            .vortex_expect("FSST symbol table is padded to FSST_SYMBOL_TABLE_LEN entries")
+    }
+
     /// Borrow the padded symbol lengths as the fixed-size array expected by [`Decompressor`].
     fn padded_symbol_lengths_array(&self) -> &[u8; FSST_SYMBOL_TABLE_LEN] {
         self.padded_symbol_lengths
@@ -472,12 +491,10 @@ impl FSSTSymbolTable {
     /// Both buffers are padded to [`FSST_SYMBOL_TABLE_LEN`] on construction, so this is a
     /// length check and a pointer cast rather than a copy.
     fn decompressor(&self) -> Decompressor<'_> {
-        let symbols = self
-            .padded_symbols
-            .as_slice()
-            .first_chunk::<FSST_SYMBOL_TABLE_LEN>()
-            .vortex_expect("FSST symbol table is padded to FSST_SYMBOL_TABLE_LEN entries");
-        Decompressor::new(symbols, self.padded_symbol_lengths_array())
+        Decompressor::new(
+            self.padded_symbols_array(),
+            self.padded_symbol_lengths_array(),
+        )
     }
 
     fn compressor(&self) -> &Compressor {
@@ -781,26 +798,30 @@ impl FSSTData {
     }
 
     /// Validates that host-resident codes offsets are sorted, non-negative, and do not exceed
-    /// `codes_bytes.len()`.
-    fn validate_codes_bounds(
+    /// `codes_bytes.len()`, returning the materialized host offsets array so callers avoid
+    /// decompressing compressed offsets a second time.
+    pub(crate) fn validate_codes_bounds(
         codes_bytes: &BufferHandle,
         codes_offsets: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<ArrayRef> {
         if !codes_offsets.is_host() {
-            return Ok(());
+            return Ok(codes_offsets.clone());
         }
 
         // Read the offset values directly rather than trusting cached statistics, which may come
         // from untrusted serialized input.
         let primitive_offsets = codes_offsets.clone().execute::<PrimitiveArray>(ctx)?;
-        match_each_integer_ptype!(primitive_offsets.ptype(), |P| {
+        let materialized = primitive_offsets.into_array();
+        match_each_integer_ptype!(materialized.dtype().as_ptype(), |P| {
             validate_codes_offset_slice(
                 codes_offsets,
-                primitive_offsets.as_slice::<P>(),
+                &materialized,
+                materialized.as_::<Primitive>().as_slice::<P>(),
                 codes_bytes.len(),
             )
-        })
+        })?;
+        Ok(materialized)
     }
 
     fn validate_symbol_lengths(symbol_lengths: &[u8]) -> VortexResult<()> {
@@ -852,7 +873,8 @@ impl FSSTData {
             dtype,
             len,
         )?;
-        Self::validate_codes_bounds(codes.bytes_handle(), codes.offsets(), ctx)
+        Self::validate_codes_bounds(codes.bytes_handle(), codes.offsets(), ctx)?;
+        Ok(())
     }
 
     pub(crate) unsafe fn new_unchecked_with_symbol_table(
@@ -910,6 +932,11 @@ impl FSSTData {
         self.symbol_table.padded_symbol_lengths_array()
     }
 
+    /// Shift `0..=3` such that `1 << shift >= max_symbol_len` for this symbol table.
+    pub(crate) fn max_symbol_shift(&self) -> u8 {
+        self.symbol_table.max_symbol_shift
+    }
+
     /// The number of populated entries in the symbol table.
     pub fn n_symbols(&self) -> usize {
         self.symbol_table.n_symbols
@@ -941,8 +968,39 @@ impl FSSTData {
     }
 }
 
+fn max_symbol_shift(symbol_lengths: &[u8]) -> u8 {
+    let max_len = symbol_lengths
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 8);
+    u8::try_from(max_len.next_power_of_two().trailing_zeros())
+        .vortex_expect("max_len <= 8 has shift <= 3")
+}
+
+#[inline]
+fn is_sorted_non_decreasing<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] <= next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] <= window[1])
+}
+
 fn validate_codes_offset_slice<P>(
-    offsets: &ArrayRef,
+    original_offsets: &ArrayRef,
+    materialized_offsets: &ArrayRef,
     offsets_slice: &[P],
     bytes_len: usize,
 ) -> VortexResult<()>
@@ -954,10 +1012,11 @@ where
         "codes offsets must have at least one element"
     );
 
-    if let Some(idx) = offsets_slice
-        .windows(2)
-        .position(|window| window[0] > window[1])
-    {
+    if !is_sorted_non_decreasing(offsets_slice) {
+        let idx = offsets_slice
+            .windows(2)
+            .position(|window| window[0] > window[1])
+            .vortex_expect("unsorted slice must contain an inversion");
         vortex_bail!(
             "codes offsets must be sorted, but offset {} at index {idx} is greater than \
              offset {} at index {}",
@@ -982,10 +1041,12 @@ where
 
         // The checked values are exact, so keep them as statistics. This replaces any untrusted
         // statistics on `offsets` and saves later scans.
-        let stats = offsets.statistics();
-        stats.set(Stat::IsSorted, Precision::exact(true));
-        stats.set(Stat::Min, Precision::exact(min));
-        stats.set(Stat::Max, Precision::exact(max));
+        for array in [original_offsets, materialized_offsets] {
+            let stats = array.statistics();
+            stats.set(Stat::IsSorted, Precision::exact(true));
+            stats.set(Stat::Min, Precision::exact(min));
+            stats.set(Stat::Max, Precision::exact(max));
+        }
     }
 
     Ok(())

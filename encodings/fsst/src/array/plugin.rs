@@ -157,7 +157,8 @@ impl ArrayPlugin for FSST {
                 dtype,
                 len,
             )?;
-            FSSTData::validate_codes_bounds(codes_bytes, &codes_offsets, &mut ctx)?;
+            let codes_offsets =
+                FSSTData::validate_codes_bounds(codes_bytes, &codes_offsets, &mut ctx)?;
             let slots = FSSTSlots {
                 uncompressed_lengths,
                 codes_offsets,

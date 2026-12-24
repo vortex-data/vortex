@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use fsst::Decompressor;
 use fsst::ESCAPE_CODE;
-use fsst::Symbol;
 use num_traits::AsPrimitive;
 use num_traits::ToPrimitive;
 use vortex_array::ArrayRef;
@@ -47,6 +46,7 @@ pub(super) fn canonicalize_fsst(
     let (uncompressed_bytes, uncompressed_lens) = decode_bytes(
         &array.decompressor(),
         array.padded_symbol_lengths_array(),
+        array.max_symbol_shift(),
         plan,
     )?;
     let validity = array.validity()?;
@@ -188,6 +188,7 @@ pub(crate) fn ends_in_escape(codes: &[u8]) -> bool {
 
 /// Returns the number of bytes that [`Decompressor::decompress_into`] writes for `codes`, or
 /// `None` if they end in an escape code without its literal byte.
+#[inline(never)]
 fn decoded_len(codes: &[u8], symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN]) -> Option<usize> {
     let mut len = 0usize;
     let mut codes = codes.iter();
@@ -292,18 +293,19 @@ impl FsstDecodePlan {
         &self,
         decompressor: &Decompressor<'_>,
         symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN],
+        max_symbol_shift: u8,
         out: &mut [MaybeUninit<u8>],
     ) -> VortexResult<usize> {
         // `decompress_into` panics, rather than failing, if the codes decode past `out` or end in
         // an escape code, and only the stored lengths, which corrupt codes can disagree with,
-        // size `out`. No code byte decodes to more than 8 bytes, so decode the codes in prefixes
-        // whose worst case fits the space left, and count the exact length of the last few before
-        // decoding them. Checking the lengths against all the codes up front would cost a second
-        // pass over them.
+        // size `out`. No code byte decodes to more than `1 << max_symbol_shift` bytes, so decode
+        // in bounded prefixes through a single `decompress_into` call site and decode only the
+        // small remaining tail in one checked pass.
+        let shift = u32::from(max_symbol_shift.min(3));
         let mut codes = self.codes.as_slice();
         let mut len = 0;
         loop {
-            let max_codes = (out.len() - len) / size_of::<Symbol>();
+            let max_codes = (out.len() - len) >> shift;
             if codes.len() <= max_codes {
                 vortex_ensure!(
                     !ends_in_escape(codes),
@@ -341,6 +343,7 @@ pub(crate) fn fsst_decode_bytes(
     decode_bytes(
         &fsst_array.decompressor(),
         fsst_array.padded_symbol_lengths_array(),
+        fsst_array.max_symbol_shift(),
         plan,
     )
 }
@@ -348,6 +351,7 @@ pub(crate) fn fsst_decode_bytes(
 fn decode_bytes(
     decompressor: &Decompressor<'_>,
     symbol_lengths: &[u8; FSST_SYMBOL_TABLE_LEN],
+    max_symbol_shift: u8,
     plan: FsstDecodePlan,
 ) -> VortexResult<(ByteBufferMut, PrimitiveArray)> {
     let capacity = plan
@@ -363,6 +367,7 @@ fn decode_bytes(
     let len = plan.decode_into(
         decompressor,
         symbol_lengths,
+        max_symbol_shift,
         uncompressed_bytes.spare_capacity_mut(),
     )?;
     // SAFETY: `decode_into` initialized the first `len` bytes.
@@ -1012,6 +1017,6 @@ mod tests {
             lengths: PrimitiveArray::empty::<u32>(Nullability::NonNullable),
             total_size: usize::MAX,
         };
-        assert!(decode_bytes(&decompressor, &symbol_lengths, plan).is_err());
+        assert!(decode_bytes(&decompressor, &symbol_lengths, 0, plan).is_err());
     }
 }
