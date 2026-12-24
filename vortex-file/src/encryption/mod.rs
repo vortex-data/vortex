@@ -38,6 +38,8 @@ use vortex_error::vortex_err;
 use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
+pub(crate) use self::resolver::*;
+use crate::Footer;
 use crate::flatbuffers::footer as fb;
 
 /// The supported AES key lengths in bytes: AES-128, AES-192, and AES-256.
@@ -261,6 +263,10 @@ impl FileEncryption {
         &self.footer_key
     }
 
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12789"
+    )]
     pub(crate) fn validate(&self) -> VortexResult<()> {
         if self.algorithm == EncryptionAlgorithm::None {
             vortex_bail!("EncryptionAlgorithm::None cannot be used to encrypt a file");
@@ -313,6 +319,10 @@ impl FileDecryption {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "Connected by the next encryption stack change in #12790"
+    )]
     pub(crate) fn static_key(&self) -> Option<&EncryptionKey> {
         self.keys.static_key()
     }
@@ -350,6 +360,17 @@ impl FileDecryption {
     pub fn with_plaintext_files_allowed(mut self) -> Self {
         self.allow_plaintext_files = true;
         self
+    }
+    /// Fail if `footer` describes a file without encryption and plaintext files are not allowed.
+    pub(crate) fn check_plaintext_file(&self, footer: &Footer) -> VortexResult<()> {
+        // Writers only record encryption specs for files written with encryption.
+        if footer.encryption_specs().is_empty() && !self.allow_plaintext_files {
+            vortex_bail!(
+                "Vortex file is not encrypted, but decryption was configured; allow plaintext \
+                 files with FileDecryption::with_plaintext_files_allowed"
+            );
+        }
+        Ok(())
     }
 }
 
