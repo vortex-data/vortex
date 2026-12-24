@@ -50,7 +50,9 @@ enum-iterator = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 vortex-parquet-variant = { path = "../encodings/parquet-variant" }
 
 [features]
