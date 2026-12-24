@@ -198,6 +198,11 @@ These CI checks are the ones most often missed when adding files rather than edi
   extending an existing implementation over adding a parallel one.
 - When adding or changing a serialized format (an `ArrayPlugin`, layout, or other wire ID), follow
   `docs/specs/versioning/wire-contracts.md`.
+- In `[dev-dependencies]`, specify in-repo workspace crates as path-only dependencies
+  (`{ path = "..." }`, with `default-features = false` to match `[workspace.dependencies]` when
+  applicable) rather than `{ workspace = true }`. Workspace entries for published crates carry a
+  version, which Cargo keeps in published manifests and can introduce crates.io publish-order
+  cycles; path-only dev-dependencies are stripped on publish.
 
 ## Tests
 
@@ -208,7 +213,7 @@ These CI checks are the ones most often missed when adding files rather than edi
   the same arguments and multiplies `test_cases` (default 100) by `VORTEX_HEGEL_SCALE`, which
   pull request CI leaves unset and the nightly run raises. Set `test_cases` to what a pull request
   can afford; the nightly run supplies the volume. A crate that adds Hegel tests needs
-  `vortex-hegel = { workspace = true }` in its `[dev-dependencies]`, which also puts it in the
+  `vortex-hegel = { path = "..." }` in its `[dev-dependencies]`, which also puts it in the
   nightly run.
 - Keep test additions bounded: if a change adds more than 20 test cases or a parameterized test
   monomorphizes to more than 20 cases, justify it or reduce it.
@@ -261,6 +266,8 @@ Check new and modified lines against this list before finishing:
 - Updating expected test output to match buggy behavior without independently verifying the
   intended semantics.
 - Silently reducing the scope of an approved plan when implementation is harder than expected.
+- Using `{ workspace = true }` for in-repo crates in `[dev-dependencies]` instead of a path-only
+  dependency (`{ path = "..." }`).
 
 ## Summaries
 

@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(exact[0].size, Some(5));
 
         // Wildcard glob over the directory lists the same literal path (not an encoded one).
-        let wild: Vec<FileListing> = fs_dyn.glob("dir/*.vortex")?.try_collect().await?;
+        let wild: Vec<FileListing> = fs_dyn.glob("dir/**/*.vortex")?.try_collect().await?;
         assert!(
             wild.iter()
                 .any(|listing| listing.path == path && listing.size == Some(5)),

@@ -29,7 +29,7 @@ vortex-session = { workspace = true }
 divan = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
 
 [[bench]]
 name = "pivco"
