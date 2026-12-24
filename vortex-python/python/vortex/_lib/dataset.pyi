@@ -3,6 +3,7 @@
 
 import pyarrow
 
+from ..type_aliases import IntoRowIndices
 from . import CosStore, HfStore
 from .arrays import Array
 from .dtype import DType
@@ -20,7 +21,7 @@ class VortexDataset:
         self,
         columns: list[str] | list[int] | None = None,
         row_filter: Expr | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         row_range: tuple[int, int] | None = None,
         concurrency: int | None = None,
     ) -> Array: ...

@@ -573,7 +573,7 @@ impl PyVortexDataset {
         self_: PyRef<'py, Self>,
         columns: Option<Vec<ProjectionColumn>>,
         row_filter: Option<&Bound<'py, PyExpr>>,
-        indices: Option<PyArrayRef>,
+        indices: Option<&Bound<'py, PyAny>>,
         row_range: Option<(u64, u64)>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyArrayRef> {

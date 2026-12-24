@@ -364,7 +364,9 @@ def test_array_iterator_concurrent_transfer_does_not_deadlock(mode: str) -> None
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
-@pytest.mark.parametrize("method", ["next", "read_all", "to_arrow_array", "to_arrow", "write"])
+@pytest.mark.parametrize(
+    "method", ["next", "read_all", "to_arrow_array", "to_arrow", "to_arrow_table", "to_arrow_table_combined", "write"]
+)
 def test_python_array_iterator_rejects_reentrant_access(tmp_path, method: str) -> None:
     batch = vx.array(pa.table({"a": [1, 2]}))
     holder: dict[str, vx.ArrayIterator] = {}
@@ -380,6 +382,10 @@ def test_python_array_iterator_rejects_reentrant_access(tmp_path, method: str) -
                 it.to_arrow_array()
             elif method == "to_arrow":
                 it.to_arrow()
+            elif method == "to_arrow_table":
+                it.to_arrow_table()
+            elif method == "to_arrow_table_combined":
+                it.to_arrow_table(combine_chunks=True)
             else:
                 vx.io.write(it, str(tmp_path / "reentrant.vortex"))
         yield batch

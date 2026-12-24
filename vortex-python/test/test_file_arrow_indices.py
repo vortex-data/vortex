@@ -3,6 +3,7 @@
 
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -126,3 +127,168 @@ def test_long_row_indices(tmp_path: Path):
     result = vx.open(str(path)).scan(indices=vx.array(indices)).to_arrow_array(combine_chunks=True)
     assert isinstance(result, pa.StructArray)
     assert result.field("x").to_pylist() == indices
+
+
+def test_file_take_input_types_and_ordering(indexed_file: tuple[vx.VortexFile, pa.Table]):
+    file, table = indexed_file
+    default_schema = pa.schema([("id", pa.int64()), ("payload", pa.string_view())])
+    sorted_rows = [0, 2, 5, 8]
+    expected_sorted = table.take(pa.array(sorted_rows, type=pa.uint64())).cast(default_schema)
+
+    for indices in (
+        vx.array(sorted_rows),
+        pa.array(sorted_rows, type=pa.int64()),
+        pa.array(sorted_rows, type=pa.uint32()),
+        pa.chunked_array([[0, 2], [5, 8]]),
+        np.array(sorted_rows, dtype=np.int64),
+        np.array(sorted_rows, dtype=np.int32),
+        sorted_rows,
+        tuple(sorted_rows),
+    ):
+        assert file.take(indices).equals(expected_sorted)
+
+    assert file.take(range(1, 8, 2)).equals(table.take(pa.array([1, 3, 5, 7], type=pa.uint64())).cast(default_schema))
+    assert file.take(range(7, 0, -2)).equals(table.take(pa.array([7, 5, 3, 1], type=pa.uint64())).cast(default_schema))
+
+    unordered_rows = [8, 1, 5, 1, 0, 5]
+    expected_unordered = table.take(pa.array(unordered_rows, type=pa.uint64())).cast(default_schema)
+    for indices in (
+        unordered_rows,
+        np.array(unordered_rows, dtype=np.int64),
+        pa.array(unordered_rows, type=pa.int64()),
+        vx.array(unordered_rows),
+    ):
+        assert file.take(indices).equals(expected_unordered)
+
+
+def test_file_take_empty_columns_schema_and_concurrency(indexed_file: tuple[vx.VortexFile, pa.Table]):
+    file, table = indexed_file
+    schema = pa.schema([("payload", pa.string())])
+    expected_empty = table.select(["payload"]).slice(0, 0).cast(schema)
+
+    for empty in (
+        [],
+        (),
+        range(0),
+        np.array([], dtype=np.int64),
+        pa.array([], type=pa.uint64()),
+        vx.array(pa.array([], type=pa.uint64())),
+    ):
+        taken = file.take(empty, columns=["payload"], schema=schema, concurrency=2)
+        assert taken.schema == schema
+        assert taken.equals(expected_empty)
+
+    taken = file.take([5, 2, 5], columns=["payload"], schema=schema, concurrency=2)
+    assert taken.schema == schema
+    assert taken.equals(table.select(["payload"]).take(pa.array([5, 2, 5])).cast(schema))
+
+
+def test_file_take_errors(indexed_file: tuple[vx.VortexFile, pa.Table]):
+    file, _ = indexed_file
+
+    for bad_oob in ([-1], [0, -1], [5, -1], [9], [0, 9], [9, 0], range(-1, 2), range(0, 10)):
+        with pytest.raises(IndexError):
+            file.take(bad_oob)
+
+    for bad_null in ([None], [0, None, 2], pa.array([0, None], type=pa.int64()), vx.array([0, None])):
+        with pytest.raises(ValueError, match="null"):
+            file.take(bad_null)  # ty: ignore[invalid-argument-type]
+
+    for bad_type in ("012", b"\x00\x01", [1.5], [True, False], np.array([0.0, 1.0]), pa.array(["a"])):
+        with pytest.raises(TypeError):
+            file.take(bad_type)  # ty: ignore[invalid-argument-type]
+
+
+def test_ergonomic_indices_across_file_and_io(indexed_file: tuple[vx.VortexFile, pa.Table]):
+    file, table = indexed_file
+    default_schema = pa.schema([("id", pa.int64()), ("payload", pa.string_view())])
+    rows = [0, 2, 5, 8]
+    expected = table.take(pa.array(rows, type=pa.uint64())).cast(default_schema)
+
+    for indices in (
+        rows,
+        tuple(rows),
+        pa.array(rows, type=pa.int64()),
+        pa.array(rows, type=pa.int32()),
+        pa.chunked_array([[0, 2], [5, 8]]),
+        np.array(rows, dtype=np.int64),
+        np.array(rows, dtype=np.uint32),
+        np.arange(9, dtype=np.int64)[::3],
+    ):
+        expected_rows = (
+            list(range(0, 9, 3))
+            if isinstance(indices, np.ndarray) and len(indices) == 3 and int(indices[1]) == 3
+            else rows
+        )
+        expected_tbl = table.take(pa.array(expected_rows, type=pa.uint64())).cast(default_schema)
+        assert file.to_arrow(indices=indices).read_all().equals(expected_tbl)
+        assert file.scan(indices=indices).to_arrow_table().equals(expected_tbl)
+        assert file.to_repeated_scan(indices=indices).execute().to_arrow_table().equals(expected_tbl)
+
+    assert (
+        file.to_arrow(indices=range(1, 8, 2)).read_all().equals(table.take(pa.array([1, 3, 5, 7])).cast(default_schema))
+    )
+    assert vx.io.read_url(file.path, indices=rows).to_arrow_table().equals(expected)
+    assert vx.io.read_url(file.path, indices=np.array(rows, dtype=np.int64)).to_arrow_table().equals(expected)
+
+    for empty in ([], (), range(0), np.array([], dtype=np.int64), pa.array([], type=pa.int64())):
+        assert file.to_arrow(indices=empty).read_all().num_rows == 0
+
+    with pytest.raises(RuntimeError, match="exceeds u64::MAX"):
+        file.to_arrow(indices=range(0, 2**65, 2**62))
+
+    for bad_values in ([-1, 0], [2, 1], [1, 1], [0, None], range(5, 1, -1), range(-2, 1)):
+        with pytest.raises(RuntimeError):
+            file.to_arrow(indices=bad_values)  # ty: ignore[invalid-argument-type]
+
+    for bad_types in ("01", b"\x00", [True], [1.5], 42):
+        with pytest.raises(TypeError):
+            file.to_arrow(indices=bad_types)  # ty: ignore[invalid-argument-type]
+
+
+def test_iterator_to_arrow_table(indexed_file: tuple[vx.VortexFile, pa.Table]):
+    file, table = indexed_file
+    default_table = table.cast(pa.schema([("id", pa.int64()), ("payload", pa.string_view())]))
+
+    # Uncombined preserves multiple chunks; combined produces a single chunk per column.
+    uncombined = file.scan(batch_size=3).to_arrow_table()
+    assert uncombined.equals(default_table)
+    assert uncombined.column("id").num_chunks == 3
+
+    combined = file.scan(batch_size=3).to_arrow_table(combine_chunks=True)
+    assert combined.equals(default_table)
+    assert combined.column("id").num_chunks == 1
+    assert combined.column("payload").num_chunks == 1
+
+    # Empty scan and already-exhausted iterator both return empty tables with full schema.
+    empty = file.scan(indices=[]).to_arrow_table()
+    assert empty.num_rows == 0
+    assert empty.schema == default_table.schema
+
+    empty_combined = file.scan(indices=[]).to_arrow_table(combine_chunks=True)
+    assert empty_combined.num_rows == 0
+    assert empty_combined.schema == default_table.schema
+
+    it = file.scan()
+    assert it.to_arrow_table().equals(default_table)
+    assert it.to_arrow_table().num_rows == 0
+    assert it.to_arrow_table(combine_chunks=True).num_rows == 0
+
+
+def test_iterator_to_arrow_table_errors():
+    ints = vx.array([1, 2, 3])
+    with pytest.raises(ValueError, match="Only struct-typed arrays"):
+        ints.to_arrow_table()
+
+    it = vx.ArrayIterator.from_iter(ints.dtype, iter([ints]))
+    with pytest.raises(ValueError, match="Only struct-typed arrays"):
+        it.to_arrow_table()
+    with pytest.raises(ValueError, match="Only struct-typed arrays"):
+        it.to_arrow_table(combine_chunks=True)
+    # Failed dtype check must not consume the iterator.
+    assert next(it).to_arrow_array() == pa.array([1, 2, 3])
+
+    nullable = vx.array(pa.array([{"x": 1}, None]))
+    for combine_chunks in (False, True):
+        with pytest.raises(ValueError, match="Cannot convert nullable StructArray to RecordBatch"):
+            vx.ArrayIterator.from_iter(nullable.dtype, iter([nullable])).to_arrow_table(combine_chunks=combine_chunks)
