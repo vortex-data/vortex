@@ -453,6 +453,9 @@ jobs:
           -x :vortex-spark-4.0_2.13:spark41CompatTest
           -x :vortex-spark-4.0_2.13:spark42CompatTest
           -x :vortex-spark-4.0_2.13:spark43CompatTest
+          -x :vortex-spark-4.1_2.13:spark42CompatTest
+          -x :vortex-spark-4.1_2.13:spark43CompatTest
+          -x :vortex-spark-4.2_2.13:spark43CompatTest
         working-directory: ./lang/java
 
   # The Spark 4.x compat suites all live in one Gradle project, and Gradle runs one project's
@@ -474,6 +477,12 @@ jobs:
             tasks: ":vortex-spark-4.0_2.13:spark42CompatTest"
           - name: Spark 4.3 compat
             tasks: ":vortex-spark-4.0_2.13:spark43CompatTest"
+          - name: Spark 4.1 jar on 4.2
+            tasks: ":vortex-spark-4.1_2.13:spark42CompatTest"
+          - name: Spark 4.1 jar on 4.3
+            tasks: ":vortex-spark-4.1_2.13:spark43CompatTest"
+          - name: Spark 4.2 jar on 4.3
+            tasks: ":vortex-spark-4.2_2.13:spark43CompatTest"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
           && format(

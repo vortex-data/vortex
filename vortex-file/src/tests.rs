@@ -30,6 +30,8 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::approx_distinct::ApproxDistinct;
+use vortex_aggregates::approx_distinct::ApproxDistinctOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
@@ -114,6 +116,7 @@ use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
@@ -2980,6 +2983,78 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     Ok(())
 }
 
+/// `ApproxDistinct` is only written when the unstable edition is enabled. Its sketches merge
+/// across chunks, so values repeated in several chunks count once and nulls do not count.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+async fn approx_distinct_needs_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let approx_distinct = ApproxDistinct.bind(ApproxDistinctOptions::default());
+    let dtype = DType::struct_(
+        [("numbers", DType::Primitive(I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let chunks = [
+        vec![Some(1), Some(2), None, Some(3)],
+        vec![Some(3), Some(4), None],
+        vec![Some(4), Some(5), Some(1)],
+    ]
+    .into_iter()
+    .map(|chunk| {
+        let numbers = PrimitiveArray::from_option_iter(chunk).into_array();
+        Ok(StructArray::from_fields(&[("numbers", numbers)])?.into_array())
+    })
+    .collect::<VortexResult<Vec<_>>>()?;
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(vec![approx_distinct.clone()])
+        .write(&mut buf, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error
+                .to_string()
+                .contains("vortex.approx_distinct.hll not permitted"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let source = session.open_options().open_buffer(buf)?.data_source()?;
+    let partial = source
+        .field_statistic(&field_path!(numbers), &approx_distinct)
+        .await?
+        .as_exact()
+        .expect("stored partial");
+    let mut accumulator =
+        approx_distinct.accumulator(&DType::Primitive(I32, Nullability::Nullable))?;
+    accumulator.combine_partials(&partial)?;
+    assert_eq!(
+        accumulator.final_scalar()?,
+        Scalar::primitive(5_u64, Nullability::NonNullable)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn file_data_source_returns_mergeable_partials() -> VortexResult<()> {
     let sum = SumV2.bind(NumericalAggregateOpts::default());
@@ -4316,6 +4391,42 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
     assert!(!file.can_prune(&gt(col("age"), lit(20)))?);
     assert!(!file.can_prune(&eq(col("age"), lit(18)))?);
     assert!(!file.can_prune(&and(gt(col("age"), lit(20)), gt(col("price"), lit(100))))?);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_null_predicates() -> VortexResult<()> {
+    let st = StructArray::from_fields(&[
+        (
+            "never_null",
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3)]).into_array(),
+        ),
+        (
+            "always_null",
+            PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array(),
+        ),
+        (
+            "sometimes_null",
+            PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
+        ),
+    ])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    assert!(file.can_prune(&is_null(col("never_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("never_null")))?);
+
+    assert!(file.can_prune(&is_not_null(col("always_null")))?);
+    assert!(!file.can_prune(&is_null(col("always_null")))?);
+
+    assert!(!file.can_prune(&is_null(col("sometimes_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("sometimes_null")))?);
 
     Ok(())
 }

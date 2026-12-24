@@ -81,6 +81,7 @@ members through ordinary edition inclusions.
 - `array`: `vortex.binned`, `vortex.patched.bool`, `vortex.patched.float`, `vortex.patched.integer`, `vortex.pivco`
 - `layout`: `vortex.variant`, `vortex.zoned.v2`
 - `dtype`: `vortex.duration`, `vortex.enum`
+- `aggregate`: `vortex.approx_distinct.hll`, `vortex.variant_keys`
 
 ### `preview`
 

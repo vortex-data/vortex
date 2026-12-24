@@ -57,7 +57,14 @@ impl ArrayReduceRule<Dict> for DictConstantCodesRule {
         };
 
         // A single value is the reduced form, so stop here to reach a fixpoint.
-        if array.values().len() <= 1 {
+        if array.is_empty() || array.values().len() <= 1 {
+            return Ok(None);
+        }
+
+        let Some(opt_code) = code.scalar().as_primitive().as_opt::<usize>() else {
+            return Ok(None);
+        };
+        if opt_code.is_some_and(|idx| idx >= array.values().len()) {
             return Ok(None);
         }
 
@@ -266,6 +273,10 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnCodesPullUpRule {
             return Ok(None);
         }
 
+        if !parent.scalar_fn().signature().is_strict() && array.codes().dtype().is_nullable() {
+            return Ok(None);
+        }
+
         // Pulling up the codes evaluates every dictionary value, including unreferenced entries
         // on which a fallible function could fail even though no row would evaluate them.
         if !array.has_all_values_referenced() && !parent.scalar_fn().signature().is_infallible() {
@@ -322,6 +333,10 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnCodesPullUpRule {
         }
         .into_array();
 
+        if new_dict.dtype() != parent.dtype() {
+            return Ok(None);
+        }
+
         Ok(Some(new_dict))
     }
 }
@@ -335,6 +350,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use super::DictionaryScalarFnCodesPullUpRule;
     use crate::ArrayRef;
     use crate::Canonical;
     use crate::IntoArray;
@@ -345,16 +361,22 @@ mod tests {
     use crate::arrays::Dict;
     use crate::arrays::DictArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::ScalarFn;
     use crate::arrays::ScalarFnArray;
+    use crate::arrays::Struct;
+    use crate::arrays::StructArray;
     use crate::arrays::chunked::ChunkedArrayExt;
     use crate::arrays::dict::DictArrayExt;
     use crate::arrays::dict::DictArraySlotsExt;
     use crate::assert_arrays_eq;
+    use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::executor::VortexSessionExecute;
     use crate::optimizer::ArrayOptimizer;
+    use crate::optimizer::rules::ArrayParentReduceRule;
     use crate::scalar::NumericOperator;
     use crate::scalar::Scalar;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::boolean::Boolean;
     use crate::scalar_fn::builtin::compare::Compare;
     use crate::scalar_fn::builtin::not::Not;
@@ -362,6 +384,9 @@ mod tests {
     use crate::scalar_fn::builtin::operators::BooleanOperator;
     use crate::scalar_fn::builtin::operators::CompareMode;
     use crate::scalar_fn::builtin::operators::CompareOperator;
+    use crate::scalar_fn::builtin::pack::Pack;
+    use crate::scalar_fn::builtin::pack::PackOptions;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -552,6 +577,120 @@ mod tests {
             .execute::<Canonical>(&mut SESSION.create_execution_ctx())
             .unwrap_err();
         assert!(error.to_string().contains("division by zero"));
+        Ok(())
+    }
+
+    #[test]
+    fn codes_pull_up_preserves_pack_over_nullable_dicts() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let names = FieldNames::from(["a", "b"]);
+
+        // Nullable codes with a null entry: Nullable Pack must yield `Some({a: None, b: None})`
+        // at row 1, not outer `None`.
+        let codes_with_null =
+            PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array();
+        let dict_a = DictArray::try_new(
+            codes_with_null.clone(),
+            PrimitiveArray::from_option_iter([Some(10i32), Some(20)]).into_array(),
+        )?
+        .into_array();
+        let dict_b = DictArray::try_new(
+            codes_with_null,
+            PrimitiveArray::from_option_iter([Some(30i32), Some(40)]).into_array(),
+        )?
+        .into_array();
+        let packed_nullable = ScalarFnArray::try_new(
+            Pack.bind(PackOptions {
+                names: names.clone(),
+                nullability: Nullability::Nullable,
+            }),
+            vec![dict_a.clone(), dict_b],
+        )?
+        .into_array();
+        assert!(
+            DictionaryScalarFnCodesPullUpRule
+                .reduce_parent(dict_a.as_::<Dict>(), packed_nullable.as_::<ScalarFn>(), 0)?
+                .is_none()
+        );
+        let optimized = packed_nullable.optimize_ctx(&SESSION)?;
+        assert!(optimized.is::<Struct>());
+        assert_arrays_eq!(
+            optimized,
+            StructArray::try_new(
+                names.clone(),
+                vec![
+                    PrimitiveArray::from_option_iter([Some(10i32), None, Some(20)]).into_array(),
+                    PrimitiveArray::from_option_iter([Some(30i32), None, Some(40)]).into_array(),
+                ],
+                3,
+                Validity::AllValid,
+            )?,
+            &mut ctx
+        );
+
+        // Nullable AllValid codes over NonNullable values: Pack dtype and structure stay intact.
+        let all_valid_codes = PrimitiveArray::new(buffer![0u8, 1], Validity::AllValid).into_array();
+        let dict_c = DictArray::try_new(all_valid_codes.clone(), buffer![1i32, 2].into_array())?
+            .into_array();
+        let dict_d =
+            DictArray::try_new(all_valid_codes, buffer![3i32, 4].into_array())?.into_array();
+        let packed_nonnull = ScalarFnArray::try_new(
+            Pack.bind(PackOptions {
+                names: names.clone(),
+                nullability: Nullability::NonNullable,
+            }),
+            vec![dict_c.clone(), dict_d],
+        )?
+        .into_array();
+        assert!(
+            DictionaryScalarFnCodesPullUpRule
+                .reduce_parent(dict_c.as_::<Dict>(), packed_nonnull.as_::<ScalarFn>(), 0)?
+                .is_none()
+        );
+        let expected_dtype = packed_nonnull.dtype().clone();
+        let optimized_nonnull = packed_nonnull.optimize_ctx(&SESSION)?;
+        assert!(optimized_nonnull.is::<Struct>());
+        assert_eq!(optimized_nonnull.dtype(), &expected_dtype);
+        assert_arrays_eq!(
+            optimized_nonnull,
+            StructArray::try_new(
+                names,
+                vec![
+                    PrimitiveArray::new(buffer![1i32, 2], Validity::AllValid).into_array(),
+                    PrimitiveArray::new(buffer![3i32, 4], Validity::AllValid).into_array(),
+                ],
+                2,
+                Validity::NonNullable,
+            )?,
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codes_pull_up_skips_non_strict_fn_with_nullable_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let all_valid_codes = PrimitiveArray::new(buffer![0u8, 1], Validity::AllValid).into_array();
+        let lhs = DictArray::try_new(
+            all_valid_codes.clone(),
+            BoolArray::from_iter([true, false]).into_array(),
+        )?
+        .into_array();
+        let rhs = DictArray::try_new(
+            all_valid_codes,
+            BoolArray::from_iter([false, true]).into_array(),
+        )?
+        .into_array();
+
+        let expr = Boolean::try_new(lhs, rhs, BooleanOperator::And)?.into_array();
+        let expected_dtype = expr.dtype().clone();
+        let optimized = expr.optimize_ctx(&SESSION)?;
+        assert_eq!(optimized.dtype(), &expected_dtype);
+        assert_arrays_eq!(
+            optimized,
+            BoolArray::from_iter([Some(false), Some(false)]),
+            &mut ctx
+        );
         Ok(())
     }
 }
