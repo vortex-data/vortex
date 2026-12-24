@@ -7,7 +7,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
+use vortex_array::Canonical;
 use vortex_array::EmptyMetadata;
+use vortex_array::IntoArray;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar_fn::builtin::pack::Pack;
@@ -18,13 +20,19 @@ use vortex_expr::BoundExpression;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
 use vortex_expr::traversal::TraversalOrder;
+use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::execution::operators::EvalStage;
+use crate::execution::operators::OnceSource;
+use crate::execution::operators::UNBOUNDED;
+use crate::execution::operators::WholeSource;
 use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Compiler;
+use crate::execution::pipeline::overlapping;
+use crate::plan::Concat;
 use crate::plan::PackPlan;
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -32,6 +40,9 @@ use crate::plan::PlanParts;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
+use crate::plan::RowIdx;
+use crate::plan::Zoned;
+use crate::plan::builtins::share::selected_slice_rows;
 use crate::plan::optimizer::PlanParentReduceRule;
 use crate::plan::optimizer::PlanReduceRule;
 
@@ -134,9 +145,78 @@ impl PlanVTable for Eval {
         mask: &Mask,
         compiler: &mut Compiler<'_>,
     ) -> VortexResult<Option<Chain>> {
-        let chain = compiler.compile(&plan.child_plan()?, rows, mask)?;
-        Ok(chain.map(|chain| chain.with(EvalStage::new(plan.expression().clone()))))
+        if mask.all_false() {
+            return Ok(None);
+        }
+
+        let plan_ref = plan.clone().into_plan();
+        if let Some((cached, slice)) = compiler.values().get_eval(&plan_ref, &rows) {
+            return Ok(Some(Chain::new(OnceSource::new(selected_slice_rows(
+                &cached, &slice, mask,
+            )?))));
+        }
+
+        let cache = (mask.all_true()
+            && compiler.values().eval_cache_enabled()
+            && is_cacheable(&plan_ref, &rows)?)
+        .then(|| compiler.values().clone());
+
+        let Some(chain) = compiler.compile(&plan.child_plan()?, rows.clone(), mask)? else {
+            return Ok(None);
+        };
+        let chain = chain.with(EvalStage::new(plan.expression().clone()));
+
+        let Some(cache) = cache else {
+            return Ok(Some(chain));
+        };
+
+        let source = WholeSource::new(plan.dtype().clone(), move |whole, cx| {
+            let evaluated = whole.execute::<Canonical>(cx.exec)?.into_array();
+            Ok(cache.insert_eval(&plan_ref, rows, evaluated))
+        });
+        Ok(Some(compiler.join_with(vec![chain], |_| UNBOUNDED, source)))
     }
+}
+
+/// Returns whether `plan` over `rows` produces a deterministic, execution-independent value that
+/// can be safely cached in [`ValueCache`](crate::execution::pipeline::ValueCache).
+///
+/// Rejects subtrees containing [`RowIdx`] (which depends on the scan's `row_offset`), pruning
+/// [`Zoned`] plans (which manage their own zone-map proof cache and dynamic versions), and
+/// [`Eval`] nodes with dynamic expressions. For [`Concat`], only inspects the chunks overlapping
+/// `rows` so unaccessed lazy chunks are never initialized.
+fn is_cacheable(plan: &PlanRef, rows: &Range<u64>) -> VortexResult<bool> {
+    if plan.is::<RowIdx>() {
+        return Ok(false);
+    }
+    if plan
+        .as_opt::<Zoned>()
+        .is_some_and(|zoned| zoned.is_pruning())
+    {
+        return Ok(false);
+    }
+    if let Some(eval) = plan.as_opt::<Eval>()
+        && DynamicExprUpdates::new(eval.expression()).is_some()
+    {
+        return Ok(false);
+    }
+    if let Some(concat) = plan.as_opt::<Concat>() {
+        for (index, start, local) in overlapping(concat, rows) {
+            let chunk = concat.slot_required(index)?;
+            let local_rows = local.start - start..local.end - start;
+            if !is_cacheable(&chunk, &local_rows)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for (_, lazy) in plan.slots().present() {
+        let child = lazy.get()?;
+        if !is_cacheable(child, rows)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn validate_expression_child(expression: &BoundExpression, child: &PlanRef) -> VortexResult<()> {

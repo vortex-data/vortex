@@ -660,7 +660,19 @@ impl Scan {
         rows: Range<u64>,
         mask: &Mask,
     ) -> VortexResult<Vec<SegmentId>> {
+        Self::segments_with_values(session, &ValueCache::default(), plan, rows, mask)
+    }
+
+    /// Like [`segments`](Self::segments), skipping subplans already cached in `values`.
+    pub(crate) fn segments_with_values(
+        session: &VortexSession,
+        values: &ValueCache,
+        plan: &PlanRef,
+        rows: Range<u64>,
+        mask: &Mask,
+    ) -> VortexResult<Vec<SegmentId>> {
         let mut core = Core::new(session.clone(), 0);
+        core.values = values.clone();
         core.compile(plan, rows, mask)?;
         let mut segments = core.segments;
         segments.sort_unstable();

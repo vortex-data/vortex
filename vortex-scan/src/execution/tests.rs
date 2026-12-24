@@ -1750,3 +1750,171 @@ async fn nullable_struct_scan_prunes_bounds_and_preserves_parent_nulls() -> Vort
     assert_eq!(store.requests() - before, 4);
     Ok(())
 }
+
+/// Repeated static filter expressions reuse their evaluated results across scans sharing a
+/// [`ScanCache`] with expression caching enabled without re-reading the filtered column, even
+/// when bound separately.
+#[tokio::test]
+async fn shared_cache_reuses_evaluated_filter_expressions() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let counted = Arc::clone(&segments);
+    let segments = Arc::clone(&counted);
+    let mut file = scan_input(&segments, &layout)?;
+    // Disable retained segments so only the eval cache can avoid re-reading `ints`.
+    file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
+    let filter = || gt(get_item("ints", root()), lit(2_999i32)).bind(layout.dtype());
+    let projection = || get_item("strings", root()).bind(layout.dtype());
+
+    let mut reads = Vec::new();
+    for _ in 0..2 {
+        let before = counted.requests();
+        let proj = projection()?;
+        let scan = ScanBuilder::new(session.clone(), file.clone())
+            .with_projection(proj.clone())
+            .with_some_filter(Some(filter()?));
+        let actual = collect_scan(proj.dtype().clone(), scan).await?;
+        assert_eq!(actual.len(), 1_000);
+        reads.push(counted.requests() - before);
+    }
+    // Scan 1 reads the 4 `ints` chunks for the filter plus the 4 announced `strings` chunks.
+    // Scan 2 reuses the cached filter evaluations, saving all 4 `ints` segment reads.
+    assert_eq!(reads[0] - reads[1], CHUNKS);
+    Ok(())
+}
+
+/// A cached computed projection serves subsequent full and sparse scans with zero segment reads,
+/// while the default zero eval-cache budget re-reads every time.
+#[tokio::test]
+async fn shared_cache_reuses_computed_projection_for_full_and_sparse_scans() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let counted = Arc::clone(&segments);
+    let segments = Arc::clone(&counted);
+    let expr =
+        || numeric(NumericOperator::Add, get_item("ints", root()), lit(10i32)).bind(layout.dtype());
+
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
+
+    let before = counted.requests();
+    let proj = expr()?;
+    let first = collect_scan(
+        proj.dtype().clone(),
+        ScanBuilder::new(session.clone(), file.clone()).with_projection(proj),
+    )
+    .await?;
+    assert_eq!(counted.requests() - before, CHUNKS);
+    assert_eq!(first.len(), CHUNKS * CHUNK_ROWS);
+
+    // Second full scan reuses cached evaluations with zero reads.
+    let before = counted.requests();
+    let proj = expr()?;
+    let second = collect_scan(
+        proj.dtype().clone(),
+        ScanBuilder::new(session.clone(), file.clone()).with_projection(proj),
+    )
+    .await?;
+    assert_eq!(counted.requests() - before, 0);
+    assert_arrays_eq!(second, first, &mut session.create_execution_ctx());
+
+    // Sparse follow-up scan over the same cached expression also reads zero segments.
+    let before = counted.requests();
+    let proj = expr()?;
+    let sparse = collect_scan(
+        proj.dtype().clone(),
+        ScanBuilder::new(session.clone(), file)
+            .with_projection(proj)
+            .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![
+                5u64, 1_500, 3_999,
+            ]))?),
+    )
+    .await?;
+    assert_eq!(counted.requests() - before, 0);
+    assert_arrays_eq!(
+        sparse,
+        PrimitiveArray::from_iter([15i32, 1_510, 4_009]),
+        &mut session.create_execution_ctx()
+    );
+
+    // Default zero eval-cache budget disables expression caching, so every scan reads again.
+    let mut uncached = scan_input(&segments, &layout)?;
+    uncached.cache = Some(ScanCache::with_retained_bytes(0));
+    for _ in 0..2 {
+        let before = counted.requests();
+        let proj = expr()?;
+        drop(
+            collect_scan(
+                proj.dtype().clone(),
+                ScanBuilder::new(session.clone(), uncached.clone()).with_projection(proj),
+            )
+            .await?,
+        );
+        assert_eq!(counted.requests() - before, CHUNKS);
+    }
+    Ok(())
+}
+
+/// Expressions containing `row_idx()` depend on `row_offset` and are never cached across scans.
+#[tokio::test]
+async fn row_idx_expressions_are_not_cached_across_row_offsets() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
+    let proj = numeric(NumericOperator::Add, row_idx(), lit(1u64)).bind(layout.dtype())?;
+
+    for offset in [0u64, 10_000] {
+        let actual = collect_scan(
+            proj.dtype().clone(),
+            ScanBuilder::new(session.clone(), file.clone())
+                .with_projection(proj.clone())
+                .with_row_offset(offset)
+                .with_row_range(0..4),
+        )
+        .await?;
+        assert_arrays_eq!(
+            actual,
+            PrimitiveArray::from_iter(offset + 1..offset + 5),
+            &mut session.create_execution_ctx()
+        );
+    }
+    Ok(())
+}
+
+/// Expressions containing dynamic values are never cached across updates.
+#[tokio::test]
+async fn dynamic_expressions_are_not_cached_across_updates() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
+
+    let bound = Arc::new(AtomicI32::new(3_995));
+    let value = Arc::clone(&bound);
+    let ints = get_item("ints", root());
+    let pred = dynamic(
+        CompareOperator::Gt,
+        move || Some(value.load(Ordering::Relaxed).into()),
+        ints.return_dtype(layout.dtype())?,
+        true,
+        ints,
+    )
+    .bind(layout.dtype())?;
+
+    let first = collect_scan(
+        layout.dtype().clone(),
+        ScanBuilder::new(session.clone(), file.clone()).with_some_filter(Some(pred.clone())),
+    )
+    .await?;
+    assert_eq!(first.len(), 4);
+
+    bound.store(3_998, Ordering::Relaxed);
+    let second = collect_scan(
+        layout.dtype().clone(),
+        ScanBuilder::new(session, file).with_some_filter(Some(pred)),
+    )
+    .await?;
+    assert_eq!(second.len(), 1);
+    Ok(())
+}
