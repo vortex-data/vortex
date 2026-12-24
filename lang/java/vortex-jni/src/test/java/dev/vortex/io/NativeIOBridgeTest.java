@@ -159,6 +159,33 @@ public final class NativeIOBridgeTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void contentDefinedSplitsSurviveBothWriterPaths(boolean stream) throws IOException {
+        Session session = Session.create();
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Schema schema = new Schema(List.of(Field.notNullable("id", new ArrowType.Int(32, true))));
+        Path path = tempDir.resolve("cdc.vortex");
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+                StreamWritable sink = stream ? new StreamWritable(path) : null) {
+            IntVector ids = (IntVector) root.getVector("id");
+            ids.allocateNew(50_000);
+            for (int i = 0; i < 50_000; i++) {
+                ids.setSafe(i, i);
+            }
+            root.setRowCount(50_000);
+            VortexWriter.Builder builder = stream
+                    ? VortexWriter.builder(session, sink, schema, allocator)
+                    : VortexWriter.builder(session, path.toUri().toString(), schema, allocator);
+            try (VortexWriter writer = builder.contentDefinedChunking(true).build()) {
+                writer.writeBatch(root, allocator);
+            }
+        }
+        try (FileChannelReadable readable = new FileChannelReadable(path)) {
+            assertArrayEquals(new long[] {0, 36_162, 50_000}, NativeFiles.splits(session, readable));
+        }
+    }
+
     private void writePeopleFile(Session session, BufferAllocator allocator, Path path) throws IOException {
         Schema schema = personSchema();
         VortexWriteSummary summary;
