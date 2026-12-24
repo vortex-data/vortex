@@ -142,7 +142,9 @@ impl ValueCache {
     ) -> ArrayRef {
         let budget = self.0.eval_budget;
         let bytes = values.nbytes();
-        if budget == 0 || bytes > budget {
+        // Bufferless outputs (e.g. Null) would retain a plan and a queue entry for
+        // every range without ever triggering byte-based eviction.
+        if budget == 0 || bytes == 0 || bytes > budget {
             return values;
         }
         let key = EvalKey {
@@ -199,6 +201,7 @@ fn evict(state: &mut EvalState, budget: u64, keep: &EvalKey) {
 #[cfg(test)]
 mod tests {
     use vortex_array::IntoArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -235,6 +238,21 @@ mod tests {
         assert!(cache.get_eval(&p1, &(0..10)).is_none());
         assert!(cache.get_eval(&p0, &(0..10)).is_some());
         assert!(cache.get_eval(&p2, &(0..10)).is_some());
+    }
+
+    #[test]
+    fn bufferless_ranges_do_not_accumulate_in_the_cache() {
+        let cache = ValueCache::with_eval_cache_bytes(64);
+        let plan = dummy_plan(128);
+        for row in 0..128 {
+            let rows = row..row + 1;
+            let result = cache.insert_eval(&plan, rows.clone(), NullArray::new(1).into_array());
+            assert_eq!(result.len(), 1);
+            assert!(cache.get_eval(&plan, &rows).is_none());
+        }
+        let state = cache.0.eval.read();
+        assert!(state.entries.is_empty());
+        assert!(state.queue.is_empty());
     }
 
     #[test]
