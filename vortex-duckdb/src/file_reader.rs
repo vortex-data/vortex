@@ -248,13 +248,12 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
 
     let reader = Arc::clone(file.reader());
     let filter = &global.filter;
-    let builder = ScanBuilder::new(SESSION.clone(), reader)
+    let mut splits: Vec<Split> = ScanBuilder::new(SESSION.clone(), reader)
         .with_projection(global.projection.clone())
         .with_some_filter(filter.filter.clone())
-        .with_selection(filter.row_selection.clone());
-    let scan = builder.prepare()?;
-    let mut splits: Vec<Split> = scan
-        .execute(filter.row_range.clone())?
+        .with_selection(filter.row_selection.clone())
+        .with_some_row_range(filter.row_range.clone())
+        .build()?
         .into_iter()
         .map(Split::V1)
         .collect();

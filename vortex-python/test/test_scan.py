@@ -56,6 +56,43 @@ def test_scalar_at(vxscan: RepeatedScan) -> None:
     }
 
 
+def test_to_repeated_scan_is_deprecated(vxfile: vx.VortexFile) -> None:
+    with pytest.warns(DeprecationWarning, match="to_repeated_scan"):
+        scan = vxfile.to_repeated_scan()
+    rows = [row for batch in scan.execute(row_range=(5, 8)) for row in batch.to_pylist()]
+    assert rows == [record(x) for x in range(5, 8)]
+
+
+def test_scan_row_range(vxfile: vx.VortexFile) -> None:
+    rows = [row for batch in vxfile.scan(row_range=(10, 20)) for row in batch.to_pylist()]
+    assert rows == [record(x) for x in range(10, 20)]
+
+    filtered = vxfile.scan(
+        ["index", "bool"],
+        expr=ve.column("bool"),
+        row_range=(10, 20),
+    ).read_all()
+    assert filtered.to_pylist() == [record(x, {"index", "bool"}) for x in range(10, 20, 2)]
+
+    empty = vxfile.scan(row_range=(20, 10)).read_all()
+    assert len(empty) == 0
+
+    with pytest.raises(RuntimeError):
+        vxfile.scan(row_range=(0, len(vxfile) + 1))
+
+
+def test_to_arrow_row_range(vxfile: vx.VortexFile) -> None:
+    table = vxfile.to_arrow(
+        ["index", "string"],
+        expr=ve.column("index") >= 15,
+        row_range=(10, 20),
+    ).read_all()
+    assert table.to_pylist() == [record(x, {"index", "string"}) for x in range(15, 20)]
+
+    with pytest.raises(RuntimeError):
+        vxfile.to_arrow(row_range=(len(vxfile) + 1, len(vxfile) + 2))
+
+
 def test_scan_with_cast(vxfile: vx.VortexFile) -> None:
     actual = vxfile.scan(expr=ve.cast(ve.column("index"), vx.int_(16)) == ve.literal(vx.int_(16), 1)).read_all()
     expected = pa.array(

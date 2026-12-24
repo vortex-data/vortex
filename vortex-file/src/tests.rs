@@ -323,14 +323,24 @@ async fn test_scan_row_range_past_the_end() -> VortexResult<()> {
         .write_options()
         .write(&mut buf, chunked.to_array_stream())
         .await?;
-    let scan = SESSION.open_options().open_buffer(buf)?.scan()?.prepare()?;
+    let file = SESSION.open_options().open_buffer(buf)?;
 
     for range in [rows - 5..rows + 100, rows + 5..rows + 9, 0..rows + 1] {
-        assert!(scan.execute_array_stream(Some(range)).is_err());
+        assert!(file.scan()?.with_row_range(range.clone()).build().is_err());
+        assert!(
+            file.scan()?
+                .with_row_range(range)
+                .into_array_stream()?
+                .read_all()
+                .await
+                .is_err()
+        );
     }
 
-    let tail = scan
-        .execute_array_stream(Some(rows - 5..rows))?
+    let tail = file
+        .scan()?
+        .with_row_range(rows - 5..rows)
+        .into_array_stream()?
         .read_all()
         .await?;
     assert_eq!(tail.len(), 5);

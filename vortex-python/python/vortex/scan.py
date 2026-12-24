@@ -14,6 +14,10 @@ from ._lib.scalar import Scalar
 class RepeatedScan:
     """
     A prepared scan that is optimized for repeated execution.
+
+    .. deprecated::
+        Use :meth:`vortex.VortexFile.scan` or :meth:`vortex.VortexFile.to_arrow` with ``row_range``
+        instead.
     """
 
     def __init__(self, scan: _scan.RepeatedScan) -> None:

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::RecordBatchReader;
@@ -22,6 +23,7 @@ use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability::NonNullable;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
+use vortex::error::vortex_ensure;
 use vortex::expr::Expression;
 use vortex::expr::root;
 use vortex::expr::select;
@@ -490,13 +492,18 @@ impl PyVortexFile {
         }
     }
 
-    #[pyo3(signature = (projection = None, *, expr = None, limit = None, indices = None, batch_size = None, concurrency = None))]
+    #[pyo3(signature = (projection = None, *, expr = None, limit = None, indices = None, row_range = None, batch_size = None, concurrency = None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the Python keyword arguments"
+    )]
     fn scan(
         slf: Bound<Self>,
         projection: Option<PyIntoProjection>,
         expr: Option<PyExpr>,
         limit: Option<u64>,
         indices: Option<PyArrayRef>,
+        row_range: Option<(u64, u64)>,
         batch_size: Option<usize>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyArrayIterator> {
@@ -513,6 +520,7 @@ impl PyVortexFile {
             expr,
             limit,
             indices,
+            row_range,
             batch_size,
             concurrency,
         )?;
@@ -535,26 +543,44 @@ impl PyVortexFile {
         let projection = projection.map(|p| p.0);
         let expr = expr.map(|e| e.into_inner());
         let indices = row_indices(slf.py(), indices)?;
+        let batch_size = validate_positive_split_size(batch_size)?;
         let concurrency = check_concurrency(concurrency)?;
 
-        let scan = scan_builder(
-            vxf,
+        let projection = projection
+            .unwrap_or_else(root)
+            .bind(vxf.dtype())?
+            .optimize_recursive()?;
+        let filter = expr
+            .map(|expr| expr.bind(vxf.dtype())?.optimize_recursive())
+            .transpose()?;
+        let layout_reader = vxf.layout_reader()?;
+        let natural_splits = if batch_size.is_none() && indices.is_none() {
+            Some(
+                ScanBuilder::new(vxf.session().clone(), Arc::clone(&layout_reader))
+                    .with_projection(projection.clone())
+                    .with_some_filter(filter.clone())
+                    .full_file_splits()?
+                    .into(),
+            )
+        } else {
+            None
+        };
+
+        Ok(PyRepeatedScan {
+            session: vxf.session().clone(),
+            layout_reader,
             projection,
-            expr,
+            filter,
             limit,
             indices,
             batch_size,
             concurrency,
-        )?
-        .prepare()?;
-
-        Ok(PyRepeatedScan {
-            scan: Arc::new(scan),
-            row_count: slf.get().vxf.row_count(),
+            natural_splits,
+            row_count: vxf.row_count(),
         })
     }
 
-    #[pyo3(signature = (projection = None, *, expr = None, limit = None, indices = None, batch_size = None, schema = None, concurrency = None))]
+    #[pyo3(signature = (projection = None, *, expr = None, limit = None, indices = None, row_range = None, batch_size = None, schema = None, concurrency = None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the Python keyword arguments"
@@ -565,6 +591,7 @@ impl PyVortexFile {
         expr: Option<PyExpr>,
         limit: Option<u64>,
         indices: Option<PyArrayRef>,
+        row_range: Option<(u64, u64)>,
         batch_size: Option<usize>,
         schema: Option<&Bound<PyAny>>,
         concurrency: Option<usize>,
@@ -587,6 +614,7 @@ impl PyVortexFile {
             expr,
             limit,
             indices,
+            row_range,
             batch_size,
             concurrency,
         )?;
@@ -652,6 +680,28 @@ pub(crate) fn row_indices(
     if detach { py.detach(decode) } else { decode() }
 }
 
+/// Validate that a `row_range`, if given, does not extend past `row_count`.
+pub(crate) fn validate_row_range(
+    row_range: Option<Range<u64>>,
+    row_count: u64,
+) -> VortexResult<Option<Range<u64>>> {
+    if let Some(range) = &row_range {
+        vortex_ensure!(
+            range.start <= row_count,
+            "Row range start {} exceeds row count {}",
+            range.start,
+            row_count
+        );
+        vortex_ensure!(
+            range.end <= row_count,
+            "Row range end {} exceeds row count {}",
+            range.end,
+            row_count
+        );
+    }
+    Ok(row_range)
+}
+
 pub(crate) fn validate_positive_split_size(size: Option<usize>) -> PyVortexResult<Option<usize>> {
     if size == Some(0) {
         return Err(PyValueError::new_err("batch_size must be greater than zero").into());
@@ -667,12 +717,17 @@ pub(crate) fn check_concurrency(concurrency: Option<usize>) -> PyResult<Option<u
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the Python scan parameters"
+)]
 fn scan_builder(
     vxf: &VortexFile,
     projection: Option<Expression>,
     expr: Option<Expression>,
     limit: Option<u64>,
     indices: Option<StrictSortedBuffer<u64>>,
+    row_range: Option<(u64, u64)>,
     batch_size: Option<usize>,
     concurrency: Option<usize>,
 ) -> PyVortexResult<ScanBuilder<ArrayRef>> {
@@ -695,6 +750,12 @@ fn scan_builder(
 
     if let Some(indices) = indices {
         builder = builder.with_row_indices(indices);
+    }
+
+    if let Some(row_range) =
+        validate_row_range(row_range.map(|(start, end)| start..end), vxf.row_count())?
+    {
+        builder = builder.with_row_range(row_range);
     }
 
     if let Some(batch_size) = batch_size {

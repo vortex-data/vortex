@@ -20,18 +20,12 @@ use futures::stream::BoxStream;
 use itertools::Either;
 use itertools::Itertools;
 use vortex_array::ArrayRef;
-use vortex_array::dtype::DType;
-use vortex_array::iter::ArrayIterator;
-use vortex_array::iter::ArrayIteratorAdapter;
 use vortex_array::optimizer::ArrayOptimizer;
-use vortex_array::stream::ArrayStream;
-use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
-use vortex_io::runtime::BlockingRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::row_mask::RowMask;
 use vortex_scan::selection::Selection;
@@ -51,80 +45,39 @@ use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
 use crate::scan::tasks::split_exec;
 
-/// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
-///
-/// The method of this struct enable, possibly concurrent, scanning of multiple row ranges of this
-/// data source.
-pub struct RepeatedScan<A> {
-    session: VortexSession,
-    layout_reader: LayoutReaderRef,
-    projection: BoundExpression,
-    filter: Option<BoundExpression>,
-    ordered: bool,
-    /// Optionally read a subset of the rows in the file.
-    row_range: Option<Range<u64>>,
-    /// The selection mask to apply to the selected row range.
-    selection: Selection,
-    /// The natural splits of the file.
-    splits: Splits,
-    /// How many splits to make progress on at once.
-    concurrency: SplitConcurrency,
-    /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
-    map_fn: MapFn<A>,
-    /// Caller-owned usage that every execution adds to.
-    usage: Option<Arc<ScanUsage>>,
-    /// Registry counters that every execution adds to.
-    metrics: Option<ScanMetrics>,
-    /// Maximal number of rows to read (after filtering).
-    limit: Option<ScanLimit>,
-    /// The dtype of the projected arrays.
-    dtype: DType,
-}
-
 /// Split tasks for one scan execution.
 pub type ScanTasks<A> = Vec<BoxFuture<'static, VortexResult<Option<A>>>>;
 
 /// A function applied to each projected split array.
-type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
+pub(crate) type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
 
-impl RepeatedScan<ArrayRef> {
-    pub fn execute_array_iter<B: BlockingRuntime>(
-        &self,
-        row_range: Option<Range<u64>>,
-        runtime: &B,
-    ) -> VortexResult<impl ArrayIterator + 'static> {
-        let dtype = self.dtype.clone();
-        let stream = self.execute_stream(row_range)?;
-        let iter = runtime.block_on_stream(stream);
-        Ok(ArrayIteratorAdapter::new(dtype, iter))
-    }
-
-    pub fn execute_array_stream(
-        &self,
-        row_range: Option<Range<u64>>,
-    ) -> VortexResult<impl ArrayStream + Send + 'static> {
-        let dtype = self.dtype.clone();
-        let stream = self.execute_stream(row_range)?;
-        Ok(ArrayStreamAdapter::new(dtype, stream))
-    }
+/// Resolved execution state for a single scan built by [`super::scan_builder::ScanBuilder`].
+pub(crate) struct ScanPlan<A> {
+    pub(crate) session: VortexSession,
+    pub(crate) layout_reader: LayoutReaderRef,
+    pub(crate) projection: BoundExpression,
+    pub(crate) filter: Option<BoundExpression>,
+    pub(crate) ordered: bool,
+    pub(crate) row_range: Option<Range<u64>>,
+    pub(crate) selection: Selection,
+    pub(crate) splits: Splits,
+    pub(crate) concurrency: SplitConcurrency,
+    pub(crate) map_fn: MapFn<A>,
+    pub(crate) usage: Option<Arc<ScanUsage>>,
+    pub(crate) metrics: Option<ScanMetrics>,
+    pub(crate) limit: Option<ScanLimit>,
 }
 
-impl<A: 'static + Send> RepeatedScan<A> {
+impl<A: 'static + Send> ScanPlan<A> {
     /// Create split futures for an executor that schedules its own scan work.
-    ///
-    /// No tasks are spawned. Each future returns the mapped split, or `None` when its split is
-    /// filtered out. The futures may be polled independently in any order.
-    ///
-    /// Scans with row limits must use [`Self::execute_stream`] so the scan can coordinate the
-    /// limit across splits.
-    pub fn execute(&self, row_range: Option<Range<u64>>) -> VortexResult<ScanTasks<A>> {
+    pub(crate) fn build_tasks(self) -> VortexResult<ScanTasks<A>> {
         if self.limit.is_some() {
             vortex_bail!("Split futures do not support row limits; use a scan stream or iterator");
         }
-        self.check_row_range(row_range.as_ref())?;
+        check_row_range(self.row_range.as_ref(), self.layout_reader.row_count())?;
 
         let ctx = self.task_context();
-        let mut masks = self.split_masks(row_range).peekable();
+        let mut masks = self.split_masks().peekable();
         if masks.peek().is_some() && can_prune_file(&ctx)? {
             return Ok(Vec::new());
         }
@@ -133,144 +86,11 @@ impl<A: 'static + Send> RepeatedScan<A> {
             .collect()
     }
 
-    pub fn dtype(&self) -> &DType {
-        &self.dtype
-    }
-
-    fn check_row_range(&self, row_range: Option<&Range<u64>>) -> VortexResult<()> {
-        let Some(range) = row_range else {
-            return Ok(());
-        };
-        let len = self.layout_reader.row_count();
-        vortex_ensure!(range.start <= len);
-        vortex_ensure!(range.end <= len);
-        Ok(())
-    }
-
-    /// Constructor just to allow `scan_builder` to create a `RepeatedScan`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "all arguments are needed for scan construction"
-    )]
-    pub(crate) fn new(
-        session: VortexSession,
-        layout_reader: LayoutReaderRef,
-        projection: BoundExpression,
-        filter: Option<BoundExpression>,
-        ordered: bool,
-        row_range: Option<Range<u64>>,
-        selection: Selection,
-        splits: Splits,
-        concurrency: SplitConcurrency,
-        map_fn: MapFn<A>,
-        usage: Option<Arc<ScanUsage>>,
-        metrics: Option<ScanMetrics>,
-        limit: Option<ScanLimit>,
-        dtype: DType,
-    ) -> Self {
-        Self {
-            session,
-            layout_reader,
-            projection,
-            filter,
-            ordered,
-            row_range,
-            selection,
-            splits,
-            concurrency,
-            map_fn,
-            usage,
-            metrics,
-            limit,
-            dtype,
-        }
-    }
-
-    /// Each execution gets its own recorder, so file events count once for each execution.
-    fn task_context(&self) -> Arc<TaskContext> {
-        Arc::new(TaskContext {
-            filter: self
-                .filter
-                .clone()
-                .map(|filter| Arc::new(FilterExpr::new(filter))),
-            reader: Arc::clone(&self.layout_reader),
-            projection: self.projection.clone(),
-            session: self.session.clone(),
-            recorder: ScanRecorder::new(self.usage.clone(), self.metrics.clone()),
-        })
-    }
-
-    fn split_ranges(&self, row_range: Option<Range<u64>>) -> Vec<Range<u64>> {
-        let selection_range: Option<Range<u64>> = match &self.selection {
-            Selection::IncludeByIndex(buf) if !buf.is_empty() => {
-                Some(buf[0]..buf[buf.len() - 1] + 1)
-            }
-            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => {
-                Some(roaring.min().vortex_expect("empty")..roaring.max().vortex_expect("empty") + 1)
-            }
-            _ => None,
-        };
-        let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
-        let row_range = intersect_ranges(row_range.as_ref(), selection_range);
-
-        match &self.splits {
-            Splits::Natural(vec) => {
-                debug_assert!(vec.is_sorted());
-                let splits_iter = match row_range {
-                    None => Either::Left(vec.iter().copied()),
-                    Some(range) => {
-                        if range.is_empty() {
-                            return Vec::new();
-                        }
-                        let lo = vec.partition_point(|&x| x <= range.start);
-                        let hi = vec.partition_point(|&x| x < range.end);
-                        Either::Right(
-                            iter::once(range.start)
-                                .chain(vec[lo..hi].iter().copied())
-                                .chain(iter::once(range.end)),
-                        )
-                    }
-                };
-
-                splits_iter
-                    .tuple_windows()
-                    .map(|(start, end)| start..end)
-                    .collect()
-            }
-            Splits::Ranges(ranges) => match row_range {
-                None => ranges.to_vec(),
-                Some(range) => {
-                    if range.is_empty() {
-                        return Vec::new();
-                    }
-                    ranges
-                        .iter()
-                        .filter_map(move |r| {
-                            let start = cmp::max(r.start, range.start);
-                            let end = cmp::min(r.end, range.end);
-                            (start < end).then_some(start..end)
-                        })
-                        .collect()
-                }
-            },
-        }
-    }
-
-    /// The non-empty row masks of the splits within `row_range`, in split order.
-    fn split_masks(&self, row_range: Option<Range<u64>>) -> impl Iterator<Item = RowMask> + '_ {
-        self.split_ranges(row_range)
-            .into_iter()
-            .filter_map(|range| selected_mask(&self.selection, &range))
-    }
-
-    /// Execute the scan over `row_range` as a stream of the mapped split arrays.
+    /// Execute the scan as a stream of mapped split arrays.
     ///
     /// The stream ends after yielding its first error.
-    pub fn execute_stream(
-        &self,
-        row_range: Option<Range<u64>>,
-    ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
-        self.check_row_range(row_range.as_ref())?;
+    pub(crate) fn into_stream(self) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
+        check_row_range(self.row_range.as_ref(), self.layout_reader.row_count())?;
         let concurrency = self.concurrency.splits_in_flight();
         let handle = self.session.handle();
         let ordered = self.ordered;
@@ -279,7 +99,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             return Ok(stream::empty().boxed());
         }
         let ctx = self.task_context();
-        let mut ranges = self.split_ranges(row_range).into_iter();
+        let mut ranges = self.split_ranges().into_iter();
         let first_mask = ranges
             .by_ref()
             .find_map(|range| selected_mask(&self.selection, &range));
@@ -367,6 +187,108 @@ impl<A: 'static + Send> RepeatedScan<A> {
 
         Ok(stop_on_error(arrays))
     }
+
+    fn task_context(&self) -> Arc<TaskContext> {
+        Arc::new(TaskContext {
+            filter: self
+                .filter
+                .clone()
+                .map(|filter| Arc::new(FilterExpr::new(filter))),
+            reader: Arc::clone(&self.layout_reader),
+            projection: self.projection.clone(),
+            session: self.session.clone(),
+            recorder: ScanRecorder::new(self.usage.clone(), self.metrics.clone()),
+        })
+    }
+
+    fn split_ranges(&self) -> Vec<Range<u64>> {
+        let selection_range: Option<Range<u64>> = match &self.selection {
+            Selection::IncludeByIndex(buf) if !buf.is_empty() => Some(
+                buf[0]
+                    ..buf[buf.len() - 1]
+                        .saturating_add(1)
+                        .min(self.layout_reader.row_count()),
+            ),
+            Selection::IncludeRoaring(roaring) if !roaring.is_empty() => Some(
+                roaring.min().vortex_expect("empty")
+                    ..roaring
+                        .max()
+                        .vortex_expect("empty")
+                        .saturating_add(1)
+                        .min(self.layout_reader.row_count()),
+            ),
+            _ => None,
+        };
+        let row_range = intersect_ranges(self.row_range.as_ref(), selection_range);
+
+        match &self.splits {
+            Splits::Natural(vec) => {
+                debug_assert!(vec.is_sorted());
+                let splits_iter = match row_range {
+                    None => Either::Left(vec.iter().copied()),
+                    Some(range) => {
+                        if range.is_empty() {
+                            return Vec::new();
+                        }
+                        let lo = vec.partition_point(|&x| x <= range.start);
+                        let hi = vec.partition_point(|&x| x < range.end);
+                        Either::Right(
+                            iter::once(range.start)
+                                .chain(vec[lo..hi].iter().copied())
+                                .chain(iter::once(range.end)),
+                        )
+                    }
+                };
+
+                splits_iter
+                    .tuple_windows()
+                    .map(|(start, end)| start..end)
+                    .collect()
+            }
+            Splits::Ranges(ranges) => match row_range {
+                None => ranges.to_vec(),
+                Some(range) => {
+                    if range.is_empty() {
+                        return Vec::new();
+                    }
+                    ranges
+                        .iter()
+                        .filter_map(move |r| {
+                            let start = cmp::max(r.start, range.start);
+                            let end = cmp::min(r.end, range.end);
+                            (start < end).then_some(start..end)
+                        })
+                        .collect()
+                }
+            },
+        }
+    }
+
+    /// The non-empty row masks of the splits, in split order.
+    fn split_masks(&self) -> impl Iterator<Item = RowMask> + '_ {
+        self.split_ranges()
+            .into_iter()
+            .filter_map(|range| selected_mask(&self.selection, &range))
+    }
+}
+
+pub(crate) fn check_row_range(row_range: Option<&Range<u64>>, row_count: u64) -> VortexResult<()> {
+    let Some(range) = row_range else {
+        return Ok(());
+    };
+    vortex_ensure!(
+        range.start <= row_count,
+        "Row range start {} exceeds row count {}",
+        range.start,
+        row_count
+    );
+    vortex_ensure!(
+        range.end <= row_count,
+        "Row range end {} exceeds row count {}",
+        range.end,
+        row_count
+    );
+    Ok(())
 }
 
 /// This function returns `None` if the selection excludes every row in `range`.
