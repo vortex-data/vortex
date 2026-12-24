@@ -12,9 +12,18 @@ use std::sync::LazyLock;
 
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
+use arrow_schema::DataType;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
+use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantBuilderExt;
+use parquet_variant::VariantDecimal4;
+use parquet_variant::VariantDecimal8;
+use parquet_variant::VariantDecimal16;
 use parquet_variant::VariantMetadata;
+use parquet_variant_compute::VariantArray as ArrowVariantArray;
+use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::json_to_variant;
+use parquet_variant_compute::shred_variant;
 use rstest::rstest;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -33,6 +42,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -272,6 +282,10 @@ fn infers_from_a_bounded_sample() -> VortexResult<()> {
                 ("commit", object(&[("collection", utf8()), ("rev", utf8())])),
                 ("kind", utf8()),
                 ("mixed", utf8()),
+                (
+                    "time_us",
+                    DType::Primitive(PType::I8, Nullability::Nullable)
+                ),
             ]))
         );
     }
@@ -310,6 +324,263 @@ fn overrides_merge_with_inferred_siblings_within_budget() -> VortexResult<()> {
     let commit = object(&[("collection", utf8()), ("operation", utf8())]);
     assert_eq!(inferred(&policy)?, Some(object(&[("commit", commit)])));
     assert_eq!(inferred(&policy.with_max_fields(1))?, Some(overrides));
+    Ok(())
+}
+
+#[test]
+fn explicit_leaves_win_over_inference_and_exclusions() -> VortexResult<()> {
+    let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+    let overrides = DType::struct_([("kind", dtype.clone())], Nullability::Nullable);
+    let policy = InferredShredding::default()
+        .with_overrides(overrides)
+        .with_excluded_paths([VariantPath::field("commit"), VariantPath::field("kind")]);
+    assert_eq!(inferred(&policy)?, Some(object(&[("kind", dtype)])));
+    Ok(())
+}
+
+#[test]
+fn infers_and_shreds_boolean_integer_and_float_scalars() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"ok":true,"count":10,"score":1.5,"mixed_num":1}"#,
+        r#"{"ok":false,"count":20,"score":2.25,"mixed_num":2.5}"#,
+        r#"{"ok":null,"count":30,"score":3.0,"mixed_num":3}"#,
+    ]));
+    let array = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let nullable = Nullability::Nullable;
+    let expected = object(&[
+        ("count", DType::Primitive(PType::I8, nullable)),
+        ("ok", DType::Bool(nullable)),
+        ("score", DType::Primitive(PType::F64, nullable)),
+    ]);
+    let schema = InferredShredding::default().infer_schema(&array, &mut ctx)?;
+    assert_eq!(schema, Some(expected.clone()));
+    let shredded = shred_into(array.clone(), expected.clone())?;
+    assert_eq!(
+        InferredShredding::default().infer_schema(&shredded, &mut ctx)?,
+        Some(expected)
+    );
+    for (name, dtype) in [
+        ("ok", DType::Bool(nullable)),
+        ("count", DType::Primitive(PType::I64, nullable)),
+        ("score", DType::Primitive(PType::F64, nullable)),
+    ] {
+        assert_arrays_eq!(
+            get(shredded.clone(), &[name], dtype.clone())?,
+            get(array.clone(), &[name], dtype)?,
+            &mut ctx
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_widths_stay_in_residual_beside_typed_fields() -> VortexResult<()> {
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"ok":true,"count":1,"time_us":1700000000000000}"#,
+        r#"{"ok":false,"count":1000,"time_us":1700000000000001}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let expected = object(&[
+        ("ok", DType::Bool(Nullability::Nullable)),
+        (
+            "time_us",
+            DType::Primitive(PType::I64, Nullability::Nullable),
+        ),
+    ]);
+    let schema = InferredShredding::default().infer_schema(&raw, &mut ctx)?;
+    assert_eq!(schema, Some(expected.clone()));
+    // The first count is typed I8 while the second count is in the residual
+    // as I16. Both widths must contribute to the decision.
+    let first = shred_into(
+        raw.slice(0..1)?,
+        object(&[("count", DType::Primitive(PType::I8, Nullability::Nullable))]),
+    )?;
+    let mixed = ChunkedArray::from_iter([first, raw.slice(1..2)?]).into_array();
+    assert_eq!(
+        InferredShredding::default().infer_schema(&mixed, &mut ctx)?,
+        Some(expected.clone())
+    );
+    assert_arrays_eq!(shred_into(raw.clone(), expected)?, raw, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::bool(DType::Bool(Nullability::Nullable), DataType::Boolean)]
+#[case::i8(DType::Primitive(PType::I8, Nullability::Nullable), DataType::Int8)]
+#[case::i16(DType::Primitive(PType::I16, Nullability::Nullable), DataType::Int16)]
+#[case::i32(DType::Primitive(PType::I32, Nullability::Nullable), DataType::Int32)]
+#[case::i64(DType::Primitive(PType::I64, Nullability::Nullable), DataType::Int64)]
+#[case::f32(DType::Primitive(PType::F32, Nullability::Nullable), DataType::Float32)]
+#[case::f64(DType::Primitive(PType::F64, Nullability::Nullable), DataType::Float64)]
+fn scalar_shredding_matches_arrow(
+    #[case] dtype: DType,
+    #[case] arrow_type: DataType,
+) -> VortexResult<()> {
+    // Compare physical output where Arrow does not coerce integer widths.
+    let integer = match arrow_type {
+        DataType::Int8 => PqVariant::Int8(-2),
+        DataType::Int16 => PqVariant::Int16(128),
+        DataType::Int32 => PqVariant::Int32(70000),
+        _ => PqVariant::Int64(1_i64 << 40),
+    };
+    let mut builder = VariantArrayBuilder::new(8);
+    for value in [
+        integer,
+        PqVariant::Decimal4(VariantDecimal4::try_new(45, 1)?),
+        PqVariant::Float(1.5),
+        PqVariant::Double(2.5),
+        PqVariant::BooleanTrue,
+        PqVariant::BooleanFalse,
+        PqVariant::Null,
+    ] {
+        builder.append_variant(value);
+    }
+    builder.append_null();
+    assert_shredding_matches_arrow(&builder.build(), dtype, &arrow_type)
+}
+
+#[test]
+fn integer_shredding_preserves_decimals_at_root_and_in_lists() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let integer = DType::Primitive(PType::I64, Nullability::Nullable);
+    let decimals = [
+        PqVariant::Decimal4(VariantDecimal4::try_new(4, 0)?),
+        PqVariant::Decimal8(VariantDecimal8::try_new(5, 0)?),
+        PqVariant::Decimal16(VariantDecimal16::try_new(6, 0)?),
+    ];
+    let mut rows = VariantArrayBuilder::new(4);
+    let mut lists = VariantArrayBuilder::new(2);
+    lists.new_list().with_value(1_i64).finish();
+    let mut items = lists.new_list();
+    rows.append_variant(PqVariant::Int64(1));
+    for decimal in decimals {
+        items.append_value(decimal.clone());
+        rows.append_variant(decimal);
+    }
+    items.finish();
+    for (input, target) in [
+        (rows.build(), integer.clone()),
+        (lists.build(), list(integer)),
+    ] {
+        let raw = ParquetVariant::from_arrow_variant(&input, &SESSION.arrow())?;
+        let shredded = shred_into(raw.clone(), target)?;
+        assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn decimal_fallback_keeps_integer_siblings_and_existing_residuals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    rows.new_object()
+        .with_field("n", 3_i8)
+        .with_field("other", 1_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", VariantDecimal4::try_new(4, 0)?)
+        .with_field("other", 2_i8)
+        .finish();
+    rows.new_object()
+        .with_field("n", "text")
+        .with_field("other", 3_i8)
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let integer = DType::Primitive(PType::I8, Nullability::Nullable);
+    let target = object(&[("n", integer.clone()), ("other", integer)]);
+    let shredded = shred_into(raw.clone(), target)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "n")?,
+        PrimitiveArray::from_option_iter([Some(3_i8), None, None]),
+        &mut ctx
+    );
+    assert!(typed_field(&shredded, "other")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn inferred_integer_preserves_unsampled_widths() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    rows.new_object()
+        .with_field("count", 1000_i16)
+        .with_field("label", "first")
+        .finish();
+    rows.new_object()
+        .with_field("count", 1_i8)
+        .with_field("label", "small")
+        .finish();
+    rows.new_object()
+        .with_field("count", 2_i64)
+        .with_field("label", "wide")
+        .finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let schema = InferredShredding::default()
+        .with_max_sampled_rows(1)
+        .infer_schema(&raw, &mut ctx)?
+        .unwrap();
+    let shredded = shred_into(raw.clone(), schema)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "count")?,
+        PrimitiveArray::from_option_iter([Some(1000_i16), None, None]),
+        &mut ctx
+    );
+    assert!(typed_field(&shredded, "label")?.all_valid(&mut ctx)?);
+    assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn shredded_doubles_read_as_wide_decimals() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(3);
+    for value in [2.0_f64.powi(128), -2.0_f64.powi(128), 1e40] {
+        rows.new_object().with_field("n", value).finish();
+    }
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    let schema = object(&[("n", DType::Primitive(PType::F64, Nullability::Nullable))]);
+    let shredded = shred_into(raw.clone(), schema)?;
+    assert!(typed_field(&shredded, "n")?.all_valid(&mut ctx)?);
+    let target = DType::Decimal(DecimalDType::new(39, 0), Nullability::Nullable);
+    let expected = get(raw, &["n"], target.clone())?;
+    assert_eq!(
+        expected.validity()?.execute_mask(3, &mut ctx)?.true_count(),
+        2
+    );
+    assert_arrays_eq!(get(shredded, &["n"], target)?, expected, &mut ctx);
+    Ok(())
+}
+
+fn assert_shredding_matches_arrow(
+    input: &ArrowVariantArray,
+    dtype: DType,
+    arrow_type: &DataType,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = ParquetVariant::from_arrow_variant(input, &SESSION.arrow())?;
+    let actual = shred_into(raw, dtype)?.execute::<VariantArray>(&mut ctx)?;
+    let expected =
+        ParquetVariant::from_arrow_variant(&shred_variant(input, arrow_type)?, &SESSION.arrow())?
+            .execute::<VariantArray>(&mut ctx)?;
+    assert_arrays_eq!(
+        actual
+            .shredded()
+            .ok_or_else(|| vortex_err!("missing typed values"))?
+            .clone(),
+        expected
+            .shredded()
+            .ok_or_else(|| vortex_err!("missing Arrow typed values"))?
+            .clone(),
+        &mut ctx
+    );
+    assert_arrays_eq!(
+        actual.core_storage().clone(),
+        expected.core_storage().clone(),
+        &mut ctx
+    );
     Ok(())
 }
 
@@ -361,10 +632,10 @@ fn shreds_by_the_inferred_schema() -> VortexResult<()> {
 }
 
 #[rstest]
-#[case::integer(DType::Primitive(PType::I64, Nullability::Nullable))]
-#[case::boolean(DType::Bool(Nullability::Nullable))]
+#[case::unsigned(DType::Primitive(PType::U64, Nullability::Nullable))]
+#[case::binary(DType::Binary(Nullability::Nullable))]
 #[case::variant(DType::Variant(Nullability::Nullable))]
-fn shreds_strings_alone(#[case] leaf: DType) -> VortexResult<()> {
+fn rejects_unsupported_leaf_types(#[case] leaf: DType) -> VortexResult<()> {
     // Unsupported schemas must fail even if no input row matches the requested field.
     assert!(shred_into(variants()?, object(&[("time_us", leaf)])).is_err());
     Ok(())

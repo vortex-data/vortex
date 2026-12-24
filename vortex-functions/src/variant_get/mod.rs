@@ -22,6 +22,7 @@ use vortex_array::arrays::variant::decode_unshredded_storage;
 use vortex_array::builders::VariantBuilder;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
@@ -487,6 +488,11 @@ pub(super) fn convert_to_decimal(scalar: &Scalar, dtype: &DType) -> Option<Scala
         DType::Primitive(ptype, _) if ptype.is_float() => {
             let float = value.as_primitive().as_::<f64>()?;
             let scaled = (10f64.powi(i32::from(target.scale())) * float).round();
+            if target.canonical_values_type() == DecimalType::I256 {
+                let wide = arrow_buffer::i256::from_f64(scaled)?;
+                return Scalar::try_decimal(DecimalValue::I256(wide.into()), *target, *nullability)
+                    .ok();
+            }
             i128_from_f64(scaled)?
         }
         DType::Primitive(..) => {
