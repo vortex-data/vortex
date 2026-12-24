@@ -98,6 +98,7 @@ use crate::scheme::MAX_CASCADE;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
+use crate::scheme::StateUpdate;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 
@@ -503,7 +504,7 @@ impl Scheme for TrialStoringScheme {
                 data.get_or_insert_with(|| TrialOutput {
                     scheme: TrialStoringScheme.id(),
                     array,
-                    state: None,
+                    state: StateUpdate::default(),
                 });
                 Ok(EstimateVerdict::Skip)
             },

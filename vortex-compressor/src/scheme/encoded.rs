@@ -167,8 +167,17 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
-/// Type-erased per-iteration scheme state carried between chunks of a node.
+/// Type-erased scheme state carried across chunks or across columns within a write.
 pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
+
+/// Pending per-node and write-scoped global state updates attached to an [`Encoded`] result.
+#[derive(Clone, Default)]
+pub(crate) struct StateUpdate {
+    /// Per-node state committed to the winning cascade node.
+    pub(crate) node: Option<SchemeState>,
+    /// Write-scoped global state committed to the shared write state.
+    pub(crate) global: Option<SchemeState>,
+}
 
 /// A scheme's encoding, with its children not compressed yet.
 ///
@@ -188,8 +197,8 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
-    /// Optional updated per-node state committed only if this encoding wins at this node.
-    state: Option<SchemeState>,
+    /// Optional per-node and write-scoped global state committed only if this encoding wins.
+    state: StateUpdate,
 }
 
 impl Debug for Encoded {
@@ -215,7 +224,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
-            state: None,
+            state: StateUpdate::default(),
         }
     }
 
@@ -322,7 +331,19 @@ impl Encoded {
     /// [`CompressorContext::state`](crate::scheme::CompressorContext::state). Losing trials,
     /// rejected expansions, and losing drift challengers discard this payload automatically.
     pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
-        self.state = Some(Arc::new(state));
+        self.state.node = Some(Arc::new(state));
+        self
+    }
+
+    /// Attaches updated write-scoped global state for this scheme, committed only if this encoding
+    /// is accepted as the winner.
+    ///
+    /// Schemes read the previously committed value from any column in the same write via
+    /// [`CompressorContext::global_state`](crate::scheme::CompressorContext::global_state).
+    /// Losing trials, rejected expansions, and losing drift challengers discard this payload
+    /// automatically.
+    pub fn with_global_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
+        self.state.global = Some(Arc::new(state));
         self
     }
 
@@ -346,7 +367,7 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children, constructor, and optional updated per-node state.
+    /// Splits the encoding into its children, constructor, and optional updated state payloads.
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -354,7 +375,7 @@ impl Encoded {
         Vec<Child>,
         Option<Validity>,
         EncodedCtor,
-        Option<SchemeState>,
+        StateUpdate,
     ) {
         (
             self.compress,

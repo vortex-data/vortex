@@ -112,10 +112,15 @@ impl CascadingCompressor {
         let mut default_output: Option<TrialOutput> = None;
 
         let scheme_ctx = |scheme: &dyn Scheme| {
-            let state = compress_ctx
+            let node_state = compress_ctx
                 .node()
                 .and_then(|node| node.scheme_state(scheme.id()));
-            compress_ctx.clone().with_state(state)
+            let global_state = compress_ctx
+                .shared()
+                .and_then(|shared| shared.scheme_state(scheme.id()));
+            compress_ctx
+                .clone()
+                .with_scheme_states(scheme.id(), node_state, global_state)
         };
 
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.

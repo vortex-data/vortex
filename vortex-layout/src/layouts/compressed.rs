@@ -33,15 +33,26 @@ use crate::sequence::SequentialStreamExt;
 /// A boxed compressor from arrays into compressed arrays.
 ///
 /// Stateless plugins only implement [`Self::compress_chunk`]. Stateful plugins that reuse
-/// compression plans or trained scheme state across chunks of a column can also override
-/// [`Self::fork`] to instantiate an independent compressor per column.
+/// compression plans or trained scheme state across chunks of a column override [`Self::fork`] to
+/// instantiate an independent compressor per column, and optionally [`Self::fork_write`] to
+/// create a fresh write-scoped compressor whose global state is shared across columns of one
+/// write without leaking across writes.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Creates an independent compressor instance for a single logical column, if stateful.
+    /// Creates an independent compressor instance for a single logical column, sharing any
+    /// write-scoped global state held by `self` while starting with fresh per-column state.
     ///
     /// Stateless plugins inherit the default (`None`), sharing `self` across all columns.
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        None
+    }
+
+    /// Creates a fresh write-scoped compressor instance for a new file or layout write, resetting
+    /// both write-scoped global state and per-column state.
+    ///
+    /// Plugins without write-scoped global state inherit the default (`None`).
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
         None
     }
 }
@@ -53,6 +64,10 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.as_ref().fork()
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.as_ref().fork_write()
     }
 }
 
@@ -73,6 +88,12 @@ impl CompressorPlugin for CascadingCompressor {
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.plan_reuse()
             .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.plan_reuse()
+            .is_some()
             .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
     }
 }
@@ -83,6 +104,13 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        self.0
+            .plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.0
             .plan_reuse()
             .is_some()
@@ -97,6 +125,10 @@ impl CompressorPlugin for Arc<dyn Compressor> {
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+    }
+
+    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
+        Compressor::fork_write(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
     }
 }
 
@@ -167,7 +199,13 @@ impl LayoutStrategy for CompressingStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let stateful = self.stateful;
-        let column = stateful.then(|| self.compressor.fork()).flatten();
+        let column = stateful
+            .then(|| {
+                self.compressor
+                    .fork_write()
+                    .or_else(|| self.compressor.fork())
+            })
+            .flatten();
         let compressor = column.unwrap_or_else(|| Arc::clone(&self.compressor));
         let stats = Arc::clone(&self.stats);
         let session = session.clone();
@@ -180,7 +218,10 @@ impl LayoutStrategy for CompressingStrategy {
                 let compressor = if stateful {
                     Arc::clone(&compressor)
                 } else {
-                    compressor.fork().unwrap_or_else(|| Arc::clone(&compressor))
+                    compressor
+                        .fork_write()
+                        .or_else(|| compressor.fork())
+                        .unwrap_or_else(|| Arc::clone(&compressor))
                 };
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();

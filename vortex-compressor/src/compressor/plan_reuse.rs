@@ -111,6 +111,52 @@ pub(crate) struct CachedPlan {
     pub(crate) replays: usize,
 }
 
+/// Write-scoped state shared across all columns and cascade nodes derived from the same
+/// compression write.
+///
+/// Unlike [`NodeState`], which is isolated per column and cascade position, `SharedState` is
+/// shared across sibling columns forked from the same write scope (via [`Compressor::fork`]) and
+/// reset when a new independent write starts (via [`Compressor::fork_write`]).
+#[derive(Debug, Default)]
+pub(crate) struct SharedState {
+    /// Per-scheme global state shared across all columns in this write.
+    scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
+}
+
+impl SharedState {
+    /// Creates an empty write-scoped shared state container.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Returns the write-scoped global state stored for `scheme`, if any.
+    pub(crate) fn scheme_state(&self, scheme: SchemeId) -> Option<SchemeState> {
+        self.scheme_states.read().get(&scheme).cloned()
+    }
+
+    /// Stores updated write-scoped global state for `scheme`.
+    pub(crate) fn set_scheme_state(&self, scheme: SchemeId, state: SchemeState) {
+        self.scheme_states.write().insert(scheme, state);
+    }
+
+    /// Returns the write-scoped global state for `scheme` as `Arc<T>`, initializing it once with
+    /// `init` if absent.
+    ///
+    /// Returns `None` if an incompatible type is already stored for `scheme`.
+    pub(crate) fn get_or_init_scheme_state<T: Send + Sync + 'static>(
+        &self,
+        scheme: SchemeId,
+        init: impl FnOnce() -> T,
+    ) -> Option<Arc<T>> {
+        if let Some(existing) = self.scheme_states.read().get(&scheme) {
+            return Arc::clone(existing).downcast::<T>().ok();
+        }
+        let mut guard = self.scheme_states.write();
+        let entry = guard.entry(scheme).or_insert_with(|| Arc::new(init()));
+        Arc::clone(entry).downcast::<T>().ok()
+    }
+}
+
 /// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
 ///
 /// Each node owns its cached winning plan, per-scheme learned state (such as trained FSST symbol
@@ -208,11 +254,12 @@ impl NodeState {
             return Arc::clone(existing);
         }
         let mut guard = self.child_compressors.write();
-        Arc::clone(
-            guard
-                .entry(key)
-                .or_insert_with(|| template.fork().unwrap_or_else(|| Arc::clone(template))),
-        )
+        Arc::clone(guard.entry(key).or_insert_with(|| {
+            template
+                .fork_write()
+                .or_else(|| template.fork())
+                .unwrap_or_else(|| Arc::clone(template))
+        }))
     }
 }
 

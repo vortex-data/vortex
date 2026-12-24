@@ -26,6 +26,7 @@ pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
 pub(crate) use encoded::SchemeState;
+pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -123,10 +124,14 @@ impl fmt::Display for SchemeId {
 /// compressor uses scheme order for deterministic tie-breaking, so non-deterministic estimates make
 /// compressed output harder to reproduce and compare.
 ///
-/// Scheme instances are shared across columns and cascade nodes, so they should hold only global
-/// configuration or immutable seeds (such as a pre-trained symbol table). Per-column /
-/// per-iteration state is managed by the compressor and passed via
-/// [`CompressorContext::state`](crate::scheme::CompressorContext::state) and updated via
+/// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold
+/// only immutable configuration or pre-trained seeds (such as a pre-trained symbol table).
+/// Mutable per-write global state (shared across columns of one write) and per-column /
+/// per-iteration state are owned by the compressor and accessed via
+/// [`CompressorContext::global_state`](crate::scheme::CompressorContext::global_state),
+/// [`CompressorContext::get_or_init_global_state`](crate::scheme::CompressorContext::get_or_init_global_state),
+/// [`CompressorContext::state`](crate::scheme::CompressorContext::state),
+/// [`Encoded::with_global_state`](crate::scheme::Encoded::with_global_state), and
 /// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
 ///
 /// [`scheme_name`]: Scheme::scheme_name
