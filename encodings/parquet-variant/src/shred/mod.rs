@@ -7,15 +7,14 @@
 //! the fields that the values have in common moves each into a typed column of its own, which a
 //! reader extracts without touching the rest.
 //!
-//! Shredding never changes what a Variant holds: a row whose value does not fit the schema keeps
-//! it in the residual binary value. So the schema only has to fit most rows to be worth it, and
-//! [`InferredShredding`] infers it from a sample.
+//! A schema can specify strings, booleans, signed integers and floats at the root or nested
+//! in structs and lists. Only matching types move into typed columns. Other values,
+//! including integers of a different width and scale-zero decimals, stay in the residual.
 //!
-//! Vortex currently accepts UTF-8 shredding leaves at the root or nested in structs and lists.
-//! Numeric schemas need a separate type-preservation decision. For example, parquet-rs permits a
-//! scale-zero decimal to occupy an integer column, which would change its type on an untyped read.
+//! [`InferredShredding`] chooses a schema from a sample.
 
 mod infer;
+mod integer;
 mod metadata;
 mod object;
 #[cfg(test)]
@@ -27,6 +26,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 pub use infer::InferredShredding;
+use integer::preserve_integer_types;
 pub(crate) use metadata::has_nested_variant;
 pub(crate) use metadata::nested_metadata;
 pub(crate) use metadata::prepare_unshredding;
@@ -41,6 +41,7 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::PType;
 use vortex_arrow::ArrowExportOptions;
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
@@ -97,7 +98,7 @@ fn rewrite(
         rows = unshred_variant(&rows)?;
     }
     if let Some(target) = target {
-        rows = shred_variant(&rows, target)?;
+        rows = preserve_integer_types(&rows, shred_variant(&rows, target)?)?;
     }
     ParquetVariant::from_arrow_variant_with_nullability(
         &rows,
@@ -149,6 +150,13 @@ pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
     }
     Ok(match dtype {
         DType::Utf8(_) => DataType::Utf8,
+        DType::Bool(_) => DataType::Boolean,
+        DType::Primitive(PType::I8, _) => DataType::Int8,
+        DType::Primitive(PType::I16, _) => DataType::Int16,
+        DType::Primitive(PType::I32, _) => DataType::Int32,
+        DType::Primitive(PType::I64, _) => DataType::Int64,
+        DType::Primitive(PType::F32, _) => DataType::Float32,
+        DType::Primitive(PType::F64, _) => DataType::Float64,
         DType::Struct(fields, _) => DataType::Struct(
             fields
                 .names()
@@ -162,7 +170,7 @@ pub(crate) fn shredding_type(dtype: &DType) -> VortexResult<DataType> {
             true,
         ))),
         _ => vortex_bail!(
-            "unsupported dtype {dtype} in Vortex's Parquet Variant shredding schema (expected UTF-8, struct, or list)"
+            "unsupported dtype {dtype} in Vortex's Parquet Variant shredding schema (expected UTF-8, bool, signed integer, float, struct or list)"
         ),
     })
 }

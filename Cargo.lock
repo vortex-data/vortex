@@ -11844,6 +11844,7 @@ dependencies = [
 name = "vortex-functions"
 version = "0.1.0"
 dependencies = [
+ "arrow-buffer 60.2.0",
  "codspeed-divan-compat",
  "hegeltest",
  "insta",
