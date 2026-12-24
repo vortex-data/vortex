@@ -43,7 +43,7 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
-use vortex_error::vortex_err;
+use vortex_mask::Mask;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
@@ -81,7 +81,8 @@ fn rewrite(
             return Ok(array.array().clone());
         }
         // Arrow's shredder uses the panicking Variant::new on binary storage.
-        visit_rows(&array, 0..array.len(), ctx, |_| Ok(()))?;
+        let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+        visit_values(array.metadata(), array.value(), &valid, ctx, |_| Ok(()))?;
     }
     let mut rows = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
     if array.typed_value().is_some() {
@@ -97,36 +98,40 @@ fn rewrite(
     )
 }
 
-/// Arrow's VariantArray::value and even try_value use the panicking Variant::new for
-/// binary storage. Validate the bytes before handing them to the Arrow shredder.
-fn visit_rows(
-    array: &ArrayView<'_, ParquetVariant>,
-    rows: impl Iterator<Item = usize>,
+/// Visit only present residuals. Fully typed fields need neither their
+/// metadata nor a binary value buffer. Return the rows visited so a partial
+/// object with both residual and typed fields is counted just once.
+fn visit_values(
+    metadata: &ArrayRef,
+    value: Option<&ArrayRef>,
+    valid: &Mask,
     ctx: &mut ExecutionCtx,
     mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
-) -> VortexResult<()> {
-    let value = array
-        .value()
-        .ok_or_else(|| vortex_err!("missing Variant value"))?;
-    let valid = array
-        .parquet_variant_validity()
-        .execute_mask(array.len(), ctx)?;
-    let present = value.validity()?.execute_mask(array.len(), ctx)?;
-    let metadata = array.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+) -> VortexResult<Mask> {
+    let Some(value) = value else {
+        return Ok(Mask::new_false(valid.len()));
+    };
+    let present = valid & &value.validity()?.execute_mask(valid.len(), ctx)?;
+    if present.all_false() {
+        return Ok(present);
+    }
+    let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
     let metadata = metadata.resolved_views();
     let values = values.resolved_views();
-    for row in rows {
-        if valid.value(row) {
-            let value = if present.value(row) {
-                PqVariant::try_new(metadata.bytes(row), values.bytes(row))?
-            } else {
-                PqVariant::Null
-            };
-            visit(value)?;
+    let mut visit_row = |row| visit(PqVariant::try_new(metadata.bytes(row), values.bytes(row))?);
+    if let Mask::Values(mask) = &present
+        && let Some(rows) = mask.cached_indices()
+    {
+        rows.iter().copied().try_for_each(visit_row)?;
+    } else {
+        for (row, present) in present.iter().enumerate() {
+            if present {
+                visit_row(row)?;
+            }
         }
     }
-    Ok(())
+    Ok(present)
 }
 
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.

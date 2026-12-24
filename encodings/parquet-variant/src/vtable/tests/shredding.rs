@@ -60,6 +60,7 @@ use super::file_session_with_layout_edition;
 use super::typed_value_variant_array;
 use crate::InferredShredding;
 use crate::ParquetVariant;
+use crate::Reshred;
 
 const WRITER_ROWS: [&str; 3] = [
     r#"{"kind":"commit","n":1,"commit":{"collection":"post"},"mixed":1}"#,
@@ -595,11 +596,13 @@ async fn variant_keys_prune_only_zones_missing_the_field(
 }
 
 #[rstest]
-#[case::inferred(true)]
-#[case::fixed(false)]
+#[case::inferred(true, false)]
+#[case::fixed(false, false)]
+#[case::reshred_fixed(false, true)]
 #[tokio::test]
 async fn writer_shreds_parquet_variant_beside_constant_chunks(
     #[case] inferred: bool,
+    #[case] reshred: bool,
 ) -> VortexResult<()> {
     let session = file_session()?;
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(WRITER_ROWS));
@@ -615,6 +618,8 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
     let builder = WriteStrategyBuilder::from_session(&session);
     let builder = if inferred {
         builder.with_variant_shredding(InferredShredding::default())
+    } else if reshred {
+        builder.with_variant_shredding(Reshred(FixedShredding::new(kind_schema())))
     } else {
         builder.with_variant_shredding(FixedShredding::new(kind_schema()))
     };
@@ -627,6 +632,105 @@ async fn writer_shreds_parquet_variant_beside_constant_chunks(
             .any(|child| child.is::<VariantLayoutEncoding>())
     );
     assert_variant_rows(&file, &input).await
+}
+
+#[tokio::test]
+async fn compaction_can_preserve_replace_or_remove_shredding() -> VortexResult<()> {
+    let session = file_session()?;
+    let raw = variants(&session, &WRITER_ROWS)?;
+    let builder = || WriteStrategyBuilder::from_session(&session);
+    let original = write_file(
+        &session,
+        &raw,
+        builder().with_variant_shredding(InferredShredding::default()),
+    )
+    .await?;
+    let input = original.scan()?.into_array_stream()?.read_all().await?;
+    let fixed = FixedShredding::new(kind_schema());
+
+    let preserved = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(fixed.clone()),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&preserved, preserved.footer().layout()).await?,
+        ["commit", "kind"]
+    );
+
+    struct Deferred;
+    impl VariantShreddingPolicy for Deferred {
+        fn sample_rows(&self, _: u64, _: Option<&VariantArray>) -> Option<usize> {
+            None
+        }
+
+        fn schema(&self, _: &ArrayRef, _: &mut ExecutionCtx) -> VortexResult<Option<DType>> {
+            unreachable!("a deferred sample must not select a schema")
+        }
+    }
+    let deferred = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(Deferred)),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&deferred, deferred.footer().layout()).await?,
+        ["commit", "kind"]
+    );
+    assert_variant_rows(&deferred, &raw).await?;
+
+    let replaced = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(fixed)),
+    )
+    .await?;
+    assert_eq!(
+        shredded_fields(&replaced, replaced.footer().layout()).await?,
+        ["kind"]
+    );
+    assert_variant_rows(&replaced, &raw).await?;
+
+    let plain = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(InferredShredding::default().with_max_fields(0))),
+    )
+    .await?;
+    assert!(!plain.footer().layout().is::<VariantLayoutEncoding>());
+    assert_variant_rows(&plain, &raw).await?;
+
+    let root = write_file(
+        &session,
+        &input,
+        builder().with_variant_shredding(Reshred(FixedShredding::new(input.dtype().clone()))),
+    )
+    .await?;
+    assert!(!root.footer().layout().is::<VariantLayoutEncoding>());
+    assert_variant_rows(&root, &raw).await
+}
+
+#[tokio::test]
+async fn compaction_samples_typed_and_residual_fields_across_batches() -> VortexResult<()> {
+    let session = file_session()?;
+    // Skipping the typed second row would make rare appear in 100% of the sample.
+    let rows = [r#"{"kind":"one","rare":"x"}"#, r#"{"kind":"two"}"#];
+    let raw = variants(&session, &rows)?;
+    let typed = VariantShred::try_new(raw.slice(1..2)?, kind_schema())?
+        .into_array()
+        .execute::<VariantArray>(&mut session.create_execution_ctx())?;
+    let input = ChunkedArray::from_iter([raw.slice(0..1)?, typed.into_array()]).into_array();
+    let policy = InferredShredding::default().with_min_presence_percent(100);
+    let builder =
+        WriteStrategyBuilder::from_session(&session).with_variant_shredding(Reshred(policy));
+    let file = write_file(&session, &input, builder).await?;
+    assert_eq!(
+        shredded_fields(&file, file.footer().layout()).await?,
+        ["kind"]
+    );
+    assert_variant_rows(&file, &raw).await
 }
 
 #[tokio::test]

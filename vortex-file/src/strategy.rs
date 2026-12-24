@@ -14,7 +14,7 @@ use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
-use vortex_functions::variant_shred::VariantShreddingPolicy;
+use vortex_functions::variant_shred::VariantShredding;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
@@ -113,7 +113,7 @@ fn coalesce_then_compress(
 /// A field can replace its entire writer or just customize the table's Variant policy.
 enum FieldWriter {
     Layout(Arc<dyn LayoutStrategy>),
-    Variant(Arc<dyn VariantShreddingPolicy>),
+    Variant(VariantShredding),
 }
 
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
@@ -129,7 +129,7 @@ enum FieldWriter {
 /// layouts.
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
-    variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
+    variant_shredding: Option<VariantShredding>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     dict_constraints: DictLayoutConstraints,
@@ -166,7 +166,8 @@ impl WriteStrategyBuilder {
     }
 
     /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
-    /// By default the writer preserves the shredding supplied by the input.
+    /// By default the writer preserves the shredding supplied by the input. A policy can opt
+    /// into replacing it through [`Reshred`](vortex_functions::variant_shred::Reshred).
     ///
     /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
     /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For
@@ -184,8 +185,8 @@ impl WriteStrategyBuilder {
     ///     .build();
     /// # }
     /// ```
-    pub fn with_variant_shredding(mut self, policy: impl VariantShreddingPolicy) -> Self {
-        self.variant_shredding = Some(Arc::new(policy));
+    pub fn with_variant_shredding(mut self, policy: impl Into<VariantShredding>) -> Self {
+        self.variant_shredding = Some(policy.into());
         self
     }
 
@@ -216,10 +217,10 @@ impl WriteStrategyBuilder {
     pub fn with_variant_shredding_for(
         mut self,
         field: impl Into<FieldPath>,
-        policy: impl VariantShreddingPolicy,
+        policy: impl Into<VariantShredding>,
     ) -> Self {
         self.field_writers
-            .insert(field.into(), FieldWriter::Variant(Arc::new(policy)));
+            .insert(field.into(), FieldWriter::Variant(policy.into()));
         self
     }
 
