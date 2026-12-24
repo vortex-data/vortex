@@ -15,6 +15,12 @@ use crate::BufferMut;
 use crate::ByteBuffer;
 use crate::ByteRepr;
 
+/// Serializing raw storage requires every byte of each element to be initialized.
+///
+/// ```compile_fail,E0277
+/// fn serializable<T: serde::Serialize>() {}
+/// serializable::<vortex_buffer::Buffer<bool>>();
+/// ```
 impl<T> Serialize for Buffer<T>
 where
     T: ByteRepr + Serialize,
@@ -49,26 +55,16 @@ where
         write!(formatter, "byte buffer")
     }
 
-    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
-        Ok(Buffer::from_byte_buffer(bytes))
-    }
-
-    fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
-        Ok(Buffer::from_byte_buffer(bytes))
-    }
-
     fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
+        if !v.len().is_multiple_of(size_of::<T>()) {
+            return Err(E::invalid_length(
+                v.len(),
+                &"a whole number of buffer elements",
+            ));
+        }
         let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
         Ok(Buffer::from_byte_buffer(bytes))
     }
@@ -90,6 +86,12 @@ where
     }
 }
 
+/// Arbitrary bytes cannot be interpreted as a buffer of booleans.
+///
+/// ```compile_fail,E0277
+/// fn deserializable<T: serde::de::DeserializeOwned>() {}
+/// deserializable::<vortex_buffer::Buffer<bool>>();
+/// ```
 impl<'de, T> Deserialize<'de> for Buffer<T>
 where
     T: ByteRepr + Deserialize<'de>,
@@ -100,4 +102,10 @@ where
     {
         deserializer.deserialize_byte_buf(BufferVisitor::<T>::default())
     }
+}
+
+#[test]
+fn reject_partial_buffer_element() {
+    let input = serde::de::value::BytesDeserializer::<serde::de::value::Error>::new(&[1, 2, 3]);
+    assert!(Buffer::<u16>::deserialize(input).is_err());
 }
