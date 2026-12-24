@@ -135,6 +135,7 @@ use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
+use vortex_layout::layouts::cdc::ContentDefinedChunkingOptions;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::constant::ConstantStrategy;
 use vortex_layout::layouts::dict::DictLayoutEncoding;
@@ -4933,5 +4934,164 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn content_defined_splits_survive_input_batch_boundaries() -> VortexResult<()> {
+    // With the default GEAR mask the first eligible cut in this sequence is after row 36,162.
+    let array = PrimitiveArray::from_iter(0..50_000i64).into_array();
+    for batch_size in [50_000, 4096] {
+        let batches = (0..array.len())
+            .step_by(batch_size)
+            .map(|start| array.slice(start..(start + batch_size).min(array.len())))
+            .collect::<Vec<_>>();
+        let input = ArrayStreamAdapter::new(array.dtype().clone(), futures::stream::iter(batches));
+        let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+            .with_content_defined_chunking(ContentDefinedChunkingOptions::default())
+            .build();
+        let mut buf = ByteBufferMut::empty();
+        SESSION
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut buf, input)
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        assert_eq!(file.splits()?, [0..36_162, 36_162..50_000]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_content_defined_chunking_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Enough rows to produce several content-defined chunks per column.
+    let len = 100_000usize;
+    let mix = |i: usize| {
+        let mut z = (i as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^ (z >> 27)
+    };
+    let ids = PrimitiveArray::from_iter((0..len).map(|i| i as u64));
+    let values =
+        PrimitiveArray::from_iter((0..len).map(|i| f64::from_bits((mix(i) >> 12) | (1023 << 52))));
+    let names = VarBinViewArray::from_iter_str((0..len).map(|i| format!("user-{}", mix(i) % 1000)));
+    let st = StructArray::from_fields(&[
+        ("id", ids.into_array()),
+        ("value", values.into_array()),
+        ("name", names.into_array()),
+    ])?;
+    let expected = st.clone().into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
+            min_chunk_bytes: 32 * 1024,
+            max_chunk_bytes: 128 * 1024,
+            boundary_mask_bits: 13,
+        })
+        .build();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, expected, &mut ctx);
+
+    // Zone maps are written over fixed row blocks even though the data chunks are
+    // content-defined: a pruning filter over the sorted id column must still read correctly.
+    let filter = gt_eq(get_item("id", root()), lit(len as u64 - 1000));
+    let filtered = file
+        .scan()?
+        .with_filter(bind_scan_expr(&file, filter))
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(filtered, expected.slice(len - 1000..len)?, &mut ctx);
+    Ok(())
+}
+
+/// Content-defined chunking shares the rest of the write pipeline, list layout included: `SESSION`
+/// enables the `vortex.list` layout, so the builder decomposes list columns.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_content_defined_chunking_with_list_layout() -> VortexResult<()> {
+    let len = 20_000u32;
+    let elements = PrimitiveArray::from_iter((0..len * 3).map(|i| i as i32)).into_array();
+    let offsets = PrimitiveArray::from_iter((0..=len).map(|i| i * 3)).into_array();
+    let lists = ListArray::try_new(
+        elements,
+        offsets,
+        Validity::NonNullable,
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array();
+    let st = StructArray::from_fields(&[("lists", lists)])?.into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
+            min_chunk_bytes: 16 * 1024,
+            max_chunk_bytes: 64 * 1024,
+            boundary_mask_bits: 10,
+        })
+        .build();
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, st.to_array_stream())
+        .await?;
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, st, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_content_defined_chunking_composes_with_compact_compressor() -> VortexResult<()> {
+    let st = StructArray::from_fields(&[(
+        "values",
+        PrimitiveArray::from_iter(0..20_000i64).into_array(),
+    )])?
+    .into_array();
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_content_defined_chunking(ContentDefinedChunkingOptions {
+            min_chunk_bytes: 16 * 1024,
+            max_chunk_bytes: 64 * 1024,
+            boundary_mask_bits: 10,
+        })
+        .with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact())
+        .build();
+
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut buf, st.clone().to_array_stream())
+        .await?;
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buf)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, st, &mut SESSION.create_execution_ctx());
     Ok(())
 }

@@ -12550,6 +12550,7 @@ dependencies = [
  "serde",
  "serde_json",
  "taffy",
+ "tempfile",
  "tokio",
  "vortex",
  "vortex-arrow",
