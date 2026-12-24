@@ -25,15 +25,18 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::expr::stats::Precision;
+use vortex::file::encryption::FileDecryption;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::filesystem::FileSystemRef;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::DataSourceRef;
+use vortex::utils::aliases::hash_map::HashMap;
 use vortex_arrow::ArrowSessionExt;
 
 use crate::RUNTIME;
+use crate::encryption::extract_file_decryption;
 use crate::errors::is_invalid_handle;
 use crate::errors::try_or_throw;
 use crate::file::extract_properties;
@@ -71,10 +74,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
     session_ptr: jlong,
     uris: JObjectArray,
     options: JObject,
+    decryption: JObject,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
         let properties = extract_properties(env, &options)?;
+        let decryption = extract_file_decryption(env, &decryption, session.handle())?;
 
         let mut glob_strings = Vec::new();
         let uri_count = uris.len(env)?;
@@ -102,6 +107,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
             let (fs, glob) = object_store_fs(glob_url, &properties, session.handle())?;
             builder = builder.with_glob(glob, Some(fs));
         }
+        if let Some(decryption) = decryption {
+            builder =
+                builder.with_open_options(move |opts| opts.with_decryption(decryption.clone()));
+        }
 
         let inner = RUNTIME
             .block_on(builder.build())
@@ -127,6 +136,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
     paths: JObjectArray,
     lengths: JLongArray,
     read_concurrency: jint,
+    decryptions: JObjectArray,
 ) -> jlong {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
@@ -138,6 +148,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
         if paths.len(env)? != count || lengths.len(env)? != count {
             throw_runtime!("readables, paths, and lengths must have equal length");
         }
+        let has_decryptions = !decryptions.is_null();
+        if has_decryptions && decryptions.len(env)? != count {
+            throw_runtime!("decryptions and readables must have equal length");
+        }
 
         let mut sizes = vec![0 as jlong; count];
         lengths.get_region(env, 0, &mut sizes)?;
@@ -146,6 +160,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
         let concurrency = usize::try_from(read_concurrency).ok().filter(|c| *c > 0);
         let mut fs = JavaFileSystem::new(vm, session.handle(), concurrency);
         let mut ordered_paths = Vec::with_capacity(count);
+        let mut decryption_by_path: HashMap<String, FileDecryption> = HashMap::new();
         for idx in 0..count {
             let path_obj = paths.get_element(env, idx)?;
             let path: String = env.cast_local::<JString>(path_obj)?.try_to_string(env)?;
@@ -166,6 +181,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
             // are bucket-relative), so key the registry by the same normalized form.
             let key = path.trim_start_matches('/').to_string();
             fs.insert(key.clone(), readable, size, coalesce_config)?;
+            if has_decryptions {
+                let dec_obj = decryptions.get_element(env, idx)?;
+                if let Some(dec) = extract_file_decryption(env, &dec_obj, session.handle())? {
+                    decryption_by_path.insert(key.clone(), dec);
+                }
+                env.delete_local_ref(dec_obj);
+            }
             ordered_paths.push(key);
         }
 
@@ -173,6 +195,15 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
         let mut builder = MultiFileDataSource::new(session.clone());
         for path in ordered_paths {
             builder = builder.with_glob(path, Some(Arc::clone(&fs)));
+        }
+        if !decryption_by_path.is_empty() {
+            builder =
+                builder.with_open_options_for_path(move |path, opts| {
+                    match decryption_by_path.get(path) {
+                        Some(dec) => opts.with_decryption(dec.clone()),
+                        None => opts,
+                    }
+                });
         }
 
         let inner = RUNTIME
