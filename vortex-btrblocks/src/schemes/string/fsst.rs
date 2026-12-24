@@ -6,7 +6,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -41,20 +40,18 @@ use crate::Scheme;
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
 ///
-/// Use [`FSSTScheme::with_compressor`] to seed a pre-trained symbol table up front. Each forked
-/// column/cascade node starts with its own mutable table slot and preserves any configured seed.
+/// Use [`FSSTScheme::with_compressor`] to seed a global pre-trained symbol table up front.
+/// Per-column trained symbol tables are owned by the compressor and passed into [`Scheme::encode`]
+/// via [`CompressorContext::state`].
 pub struct FSSTScheme {
-    /// Optional caller-provided seed table used before a fresh table is learned.
+    /// Optional global seed table used before a column learns its own table.
     initial: Option<Arc<FsstCompressor>>,
-    /// Learned symbol table committed by winning encodes at this cascade node.
-    trained: Arc<RwLock<Option<Arc<FsstCompressor>>>>,
 }
 
 impl fmt::Debug for FSSTScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FSSTScheme")
             .field("has_initial", &self.initial.is_some())
-            .field("has_trained", &self.trained.read().is_some())
             .finish()
     }
 }
@@ -68,10 +65,7 @@ impl Default for FSSTScheme {
 impl FSSTScheme {
     /// Creates an FSST scheme with no pre-trained symbol table.
     pub fn new() -> Self {
-        Self {
-            initial: None,
-            trained: Arc::new(RwLock::new(None)),
-        }
+        Self { initial: None }
     }
 
     /// Creates an FSST scheme seeded with a pre-trained symbol table from
@@ -84,7 +78,6 @@ impl FSSTScheme {
     pub fn with_shared_compressor(compressor: Arc<FsstCompressor>) -> Self {
         Self {
             initial: Some(compressor),
-            trained: Arc::new(RwLock::new(None)),
         }
     }
 }
@@ -100,13 +93,6 @@ impl Scheme for FSSTScheme {
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![FSST.id(), VarBin.id()]
-    }
-
-    fn fork(&self) -> Option<Arc<dyn Scheme>> {
-        Some(Arc::new(Self {
-            initial: self.initial.clone(),
-            trained: Arc::new(RwLock::new(None)),
-        }))
     }
 
     /// Children: lengths=0, code_offsets=1.
@@ -139,15 +125,15 @@ impl Scheme for FSSTScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let existing_trained = self.trained.read().clone();
+        let existing_trained = compress_ctx.state::<Arc<FsstCompressor>>();
 
         // Reuse the trained table on replay. On fresh selection (chunk 0, sampling, or one-shot)
-        // before any table has been learned, use the caller-configured initial seed if present.
-        // During a fresh drift challenge (`!is_replay && existing_trained.is_some()`), train a
-        // fresh table and only publish it if this encoding wins.
-        let (fsst, commit_table) = if compress_ctx.is_replay() {
-            if let Some(table) = existing_trained.or_else(|| self.initial.clone()) {
-                (fsst_compress(array, &table, exec_ctx)?, None)
+        // before any table has been learned, use the global initial seed if present. During a
+        // fresh drift challenge (`!is_replay && existing_trained.is_some()`), train a fresh table
+        // and return it via `Encoded::with_state` so the compressor publishes it only on a win.
+        let (fsst, next_state) = if compress_ctx.is_replay() {
+            if let Some(table) = existing_trained.or(self.initial.as_ref()) {
+                (fsst_compress(array, table, exec_ctx)?, None)
             } else {
                 let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
                 let fsst = fsst_compress(array, &trained, exec_ctx)?;
@@ -209,13 +195,8 @@ impl Scheme for FSSTScheme {
             },
         )
         .with_validity(codes.validity()?);
-        if !compress_ctx.is_trial()
-            && let Some(table) = commit_table
-        {
-            let slot = Arc::clone(&self.trained);
-            encoded = encoded.on_win(move || {
-                *slot.write() = Some(Arc::clone(&table));
-            });
+        if let Some(table) = next_state {
+            encoded = encoded.with_state(table);
         }
         Ok(encoded)
     }

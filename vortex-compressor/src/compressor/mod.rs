@@ -39,7 +39,6 @@ use crate::scheme::IntoScheme;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
-use crate::scheme::fork_scheme;
 
 /// A (potentially stateful) array compressor.
 ///
@@ -150,7 +149,7 @@ impl CascadingCompressor {
         }];
         let schemes: Vec<Arc<dyn Scheme>> =
             schemes.into_iter().map(IntoScheme::into_scheme).collect();
-        let root = NodeState::new(&schemes);
+        let root = NodeState::new();
 
         Self {
             schemes,
@@ -167,7 +166,6 @@ impl CascadingCompressor {
     /// Appends a scheme to this compressor.
     pub fn with_scheme(mut self, scheme: impl IntoScheme) -> Self {
         self.schemes.push(scheme.into_scheme());
-        self.root = NodeState::new(&self.schemes);
         self
     }
 
@@ -175,7 +173,6 @@ impl CascadingCompressor {
     pub fn with_schemes(mut self, schemes: impl IntoIterator<Item = impl IntoScheme>) -> Self {
         self.schemes
             .extend(schemes.into_iter().map(IntoScheme::into_scheme));
-        self.root = NodeState::new(&self.schemes);
         self
     }
 
@@ -191,14 +188,11 @@ impl CascadingCompressor {
         self.plan_reuse
     }
 
-    /// Creates an independent compressor with the same configuration and freshly forked stateful
-    /// schemes and empty node state.
+    /// Creates an independent compressor with the same configuration and empty per-column state.
     pub fn fork_fresh(&self) -> Self {
-        let schemes: Vec<Arc<dyn Scheme>> = self.schemes.iter().map(fork_scheme).collect();
-        let root = NodeState::new(&schemes);
         Self {
-            schemes,
-            root,
+            schemes: self.schemes.clone(),
+            root: NodeState::new(),
             root_exclusions: self.root_exclusions.clone(),
             child_policy: self.child_policy.clone(),
             plan_reuse: self.plan_reuse,

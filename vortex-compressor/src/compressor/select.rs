@@ -111,11 +111,18 @@ impl CascadingCompressor {
         let mut default: Option<&'a (dyn Scheme + 'static)> = None;
         let mut default_output: Option<TrialOutput> = None;
 
+        let scheme_ctx = |scheme: &dyn Scheme| {
+            let state = compress_ctx
+                .node()
+                .and_then(|node| node.scheme_state(scheme.id()));
+            compress_ctx.clone().with_state(state)
+        };
+
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.
         {
             let _verdict_pass = trace::verdict_pass_span().entered();
             for &scheme in schemes {
-                match scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx) {
+                match scheme.expected_compression_ratio(data, scheme_ctx(scheme), exec_ctx) {
                     CompressionEstimate::Verdict(EstimateVerdict::Skip) => {}
                     CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse) => {
                         default.get_or_insert(scheme);
@@ -162,9 +169,9 @@ impl CascadingCompressor {
                     // output is then only the real one when this selection is itself a trial.
                     let is_default = default.is_some_and(|d| d.id() == scheme.id());
                     let trial_ctx = if is_default {
-                        compress_ctx.clone().with_trial()
+                        scheme_ctx(scheme).with_trial()
                     } else {
-                        compress_ctx.clone()
+                        scheme_ctx(scheme)
                     };
                     let (score, output) =
                         estimate_with_sampling(self, scheme, data, trial_ctx, exec_ctx)?;
@@ -178,7 +185,7 @@ impl CascadingCompressor {
                     }
                 }
                 DeferredEstimate::Callback(callback) => {
-                    match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
+                    match callback(self, data, threshold, scheme_ctx(scheme), exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {
                             return Ok(Some(SelectedScheme {

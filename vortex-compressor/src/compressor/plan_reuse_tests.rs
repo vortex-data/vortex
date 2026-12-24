@@ -83,14 +83,14 @@ impl Scheme for CountingSkipScheme {
     }
 }
 
-/// Dict-backed test scheme with controllable estimate, padding width, and win counter.
+/// Dict-backed test scheme with controllable estimate, padding width, and per-node state tracking.
 #[derive(Debug)]
 struct ConfigurableDictScheme {
     name: &'static str,
     ratio: f64,
     padding_width: Arc<AtomicUsize>,
     active: Arc<AtomicBool>,
-    wins: Arc<AtomicUsize>,
+    last_observed_state: Arc<AtomicUsize>,
     encodes: Arc<AtomicUsize>,
 }
 
@@ -101,7 +101,7 @@ impl ConfigurableDictScheme {
             ratio,
             padding_width: Arc::new(AtomicUsize::new(padding)),
             active: Arc::new(AtomicBool::new(true)),
-            wins: Arc::new(AtomicUsize::new(0)),
+            last_observed_state: Arc::new(AtomicUsize::new(0)),
             encodes: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -136,10 +136,12 @@ impl Scheme for ConfigurableDictScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _ctx: &CompressorContext,
+        ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         self.encodes.fetch_add(1, Ordering::Relaxed);
+        let prev = ctx.state::<usize>().copied().unwrap_or(0);
+        self.last_observed_state.store(prev, Ordering::Relaxed);
         let dict = dict_encode(data.array(), exec_ctx)?;
         let values_prim = dict.values().clone().execute::<PrimitiveArray>(exec_ctx)?;
         let mut vals = values_prim.as_slice::<i64>().to_vec();
@@ -147,7 +149,6 @@ impl Scheme for ConfigurableDictScheme {
         vals.resize(target_len, 0);
         let padded_values = PrimitiveArray::from_iter(vals).into_array();
         let codes = dict.codes().clone();
-        let wins = Arc::clone(&self.wins);
         Ok(Encoded::new(
             Vec::new(),
             vec![
@@ -159,9 +160,7 @@ impl Scheme for ConfigurableDictScheme {
                 Ok(DictArray::try_new(codes, values)?.into_array())
             },
         )
-        .on_win(move || {
-            wins.fetch_add(1, Ordering::Relaxed);
-        }))
+        .with_state(prev + 1))
     }
 }
 
@@ -172,6 +171,7 @@ fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
     let input = low_cardinality(0, 8);
     let mut ctx = SESSION.create_execution_ctx();
     let parent = CompressorContext::new().with_node(Arc::clone(&compressor.root));
+    let child_node = compressor.root.child(IntDictScheme.id(), 0);
     let estimated = compressor.compress_child(
         &input,
         &parent.clone().with_estimating(),
@@ -180,10 +180,16 @@ fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
         &mut ctx,
     )?;
     assert!(estimated.is::<Dict>());
-    assert_eq!(scheme.wins.load(Ordering::Relaxed), 0);
+    assert!(child_node.scheme_state(scheme.id()).is_none());
+    assert!(child_node.plan().is_none());
     let actual = compressor.compress_child(&input, &parent, IntDictScheme.id(), 0, &mut ctx)?;
     assert!(actual.is::<Dict>());
-    assert_eq!(scheme.wins.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        child_node
+            .scheme_state(scheme.id())
+            .and_then(|s| s.downcast_ref::<usize>().copied()),
+        Some(1)
+    );
     Ok(())
 }
 
@@ -242,45 +248,48 @@ fn challenges_on_ratio_drift_and_cadence_and_protects_losing_state() -> VortexRe
         .with_plan_reuse(Some(options));
     let mut ctx = SESSION.create_execution_ctx();
 
-    // Chunk 0: fresh selection picks A (wins = 1).
+    // Chunk 0: fresh selection picks A (observes 0, commits 1).
     let input = low_cardinality(0, 8);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert_eq!(scheme_a.wins.load(Ordering::Relaxed), 1);
-    assert_eq!(scheme_b.wins.load(Ordering::Relaxed), 0);
+    assert_eq!(scheme_a.last_observed_state.load(Ordering::Relaxed), 0);
+    assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 0);
 
-    // Chunks 1 and 2: replay A directly (replays = 1, 2).
+    // Chunks 1 and 2: replay A directly (observes 1 then 2, commits 2 then 3).
     scheme_b.active.store(true, Ordering::Relaxed);
-    for _ in 0..2 {
+    for expected_prev in [1usize, 2] {
         let out = compressor.compress(&input, &mut ctx)?;
         assert_arrays_eq!(out, input, &mut ctx);
+        assert_eq!(
+            scheme_a.last_observed_state.load(Ordering::Relaxed),
+            expected_prev
+        );
     }
-    assert_eq!(scheme_a.wins.load(Ordering::Relaxed), 3);
     assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 0);
 
     // Chunk 3: challenge_after == 2 fires. B is chosen by fresh estimate (20.0 > 10.0) and
     // encoded, but its padded output is LARGER than A's replayed output — so A keeps the win
-    // and B's `on_win` callback must NOT fire!
+    // (committing 4) and B's proposed state must NOT be committed!
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
     assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 1);
-    assert_eq!(scheme_b.wins.load(Ordering::Relaxed), 0);
-    assert_eq!(scheme_a.wins.load(Ordering::Relaxed), 4);
+    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 0);
+    assert_eq!(scheme_a.last_observed_state.load(Ordering::Relaxed), 3);
 
     // Now make A bloat (ratio drift) and B compact so drift triggers fresh selection and B wins.
+    // Because B's losing challenge on chunk 3 was NOT committed, B still observes state 0 here.
     scheme_a.padding_width.store(1500, Ordering::Relaxed);
     scheme_b.padding_width.store(0, Ordering::Relaxed);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert_eq!(scheme_b.wins.load(Ordering::Relaxed), 1);
-    assert_eq!(scheme_a.wins.load(Ordering::Relaxed), 4);
+    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 0);
 
-    // Next chunk replays B directly without encoding A.
+    // Next chunk replays B directly without encoding A, and B observes its committed state (1).
     let a_encodes_before = scheme_a.encodes.load(Ordering::Relaxed);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
     assert_eq!(scheme_a.encodes.load(Ordering::Relaxed), a_encodes_before);
-    assert_eq!(scheme_b.wins.load(Ordering::Relaxed), 2);
+    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
@@ -356,11 +365,10 @@ fn periodic_scheme_uses_chunk_index_to_run_every_n_chunks() -> VortexResult<()> 
 
 #[test]
 fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> {
-    /// Stateful scheme that remembers the first chunk's base value it observed and pads its
-    /// dictionary length by `1 + generation`, plus uses a stateful custom child compressor.
+    /// Global-config-only scheme whose per-field generation state is owned by `NodeState` and
+    /// passed through `CompressorContext::state`, plus a stateful custom child compressor.
     #[derive(Debug)]
     struct FieldTrackingScheme {
-        generation: Arc<AtomicUsize>,
         child_comp: Arc<dyn Compressor>,
     }
 
@@ -395,13 +403,6 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
             IntDictScheme.stats_options()
         }
 
-        fn fork(&self) -> Option<Arc<dyn Scheme>> {
-            Some(Arc::new(Self {
-                generation: Arc::new(AtomicUsize::new(0)),
-                child_comp: Arc::clone(&self.child_comp),
-            }))
-        }
-
         fn expected_compression_ratio(
             &self,
             _data: &ArrayAndStats,
@@ -414,17 +415,16 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
         fn encode(
             &self,
             data: &ArrayAndStats,
-            _ctx: &CompressorContext,
+            ctx: &CompressorContext,
             exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<Encoded> {
             let dict = dict_encode(data.array(), exec_ctx)?;
             let values_prim = dict.values().clone().execute::<PrimitiveArray>(exec_ctx)?;
             let mut vals = values_prim.as_slice::<i64>().to_vec();
-            let generation = self.generation.load(Ordering::Relaxed);
+            let generation = ctx.state::<usize>().copied().unwrap_or(0);
             vals.resize(vals.len() + generation, 0);
             let padded_values = PrimitiveArray::from_iter(vals).into_array();
             let codes = dict.codes().clone();
-            let gen_counter = Arc::clone(&self.generation);
             Ok(Encoded::new(
                 vec![Child::new(self, 1, codes).with_compressor(Arc::clone(&self.child_comp))],
                 vec![Child::new(self, 0, padded_values)],
@@ -434,15 +434,12 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
                     Ok(DictArray::try_new(codes, values)?.into_array())
                 },
             )
-            .on_win(move || {
-                gen_counter.fetch_add(1, Ordering::Relaxed);
-            }))
+            .with_state(generation + 1))
         }
     }
 
     let root_child_calls = Arc::new(AtomicUsize::new(0));
     let compressor = CascadingCompressor::new([FieldTrackingScheme {
-        generation: Arc::new(AtomicUsize::new(0)),
         child_comp: Arc::new(CountingChildCompressor(Arc::clone(&root_child_calls))),
     }]);
     let mut ctx = SESSION.create_execution_ctx();

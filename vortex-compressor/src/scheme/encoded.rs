@@ -22,6 +22,7 @@
 //! [`Scheme`]: crate::scheme::Scheme
 //! [`Scheme::encode`]: crate::scheme::Scheme::encode
 
+use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -166,8 +167,8 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
-/// Callback invoked only when an [`Encoded`] result is accepted as the winning encoding.
-pub(crate) type WinCallback = Arc<dyn Fn() + Send + Sync>;
+/// Type-erased per-iteration scheme state carried between chunks of a node.
+pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
 
 /// A scheme's encoding, with its children not compressed yet.
 ///
@@ -187,8 +188,8 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
-    /// Optional callback run only if this encoding is accepted as the winner at this node.
-    on_win: Option<WinCallback>,
+    /// Optional updated per-node state committed only if this encoding wins at this node.
+    state: Option<SchemeState>,
 }
 
 impl Debug for Encoded {
@@ -214,7 +215,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
-            on_win: None,
+            state: None,
         }
     }
 
@@ -280,10 +281,10 @@ impl Encoded {
     /// children, then calls `wrap` with its output and the children that remain: the outer ones.
     ///
     /// The outer encoding registers no validity of its own: the result keeps this encoding's,
-    /// which [`with_validity`](Self::with_validity) on the result would replace. Any [`on_win`]
-    /// callback registered on the inner encoding is preserved.
+    /// which [`with_validity`](Self::with_validity) on the result would replace. Any [`with_state`]
+    /// payload attached to the inner encoding is preserved.
     ///
-    /// [`on_win`]: Self::on_win
+    /// [`with_state`]: Self::with_state
     pub fn wrap(
         self,
         compress: Vec<Child>,
@@ -297,7 +298,7 @@ impl Encoded {
             validity,
             ctor,
             uses_compress,
-            on_win,
+            state,
         } = self;
         inner_compress.extend(compress);
         inner_keep.extend(keep);
@@ -310,24 +311,18 @@ impl Encoded {
                 wrap(inner, children, exec_ctx)
             }),
             uses_compress,
-            on_win,
+            state,
         }
     }
 
-    /// Registers a callback invoked only if this encoding is accepted as the winner at the current
-    /// cascade node.
+    /// Attaches updated per-node state for this scheme, committed only if this encoding is
+    /// accepted as the winner at the current node.
     ///
-    /// Stateful schemes use this to publish newly trained state (such as an FSST symbol table)
-    /// without letting losing trials, rejected expansions, or losing drift challengers overwrite
-    /// committed state. Calling this again chains the new callback after any existing one.
-    pub fn on_win(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
-        self.on_win = match self.on_win.take() {
-            Some(prev) => Some(Arc::new(move || {
-                prev();
-                callback();
-            })),
-            None => Some(Arc::new(callback)),
-        };
+    /// Schemes read the previously committed value on later chunks via
+    /// [`CompressorContext::state`](crate::scheme::CompressorContext::state). Losing trials,
+    /// rejected expansions, and losing drift challengers discard this payload automatically.
+    pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
+        self.state = Some(Arc::new(state));
         self
     }
 
@@ -351,7 +346,7 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children, constructor, and optional win callback.
+    /// Splits the encoding into its children, constructor, and optional updated per-node state.
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -359,14 +354,14 @@ impl Encoded {
         Vec<Child>,
         Option<Validity>,
         EncodedCtor,
-        Option<WinCallback>,
+        Option<SchemeState>,
     ) {
         (
             self.compress,
             self.keep,
             self.validity,
             self.ctor,
-            self.on_win,
+            self.state,
         )
     }
 }

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use vortex_array::ArrayRef;
 use vortex_array::CanonicalValidity;
 use vortex_array::ExecutionCtx;
@@ -21,7 +23,8 @@ use crate::scheme::EstimateVerdict;
 use crate::scheme::IntoScheme;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
-use crate::scheme::fork_scheme;
+use crate::scheme::SchemeId;
+use crate::scheme::SchemeState;
 use crate::stats::ArrayAndStats;
 
 /// A stateful [`Compressor`] that tries a fixed list of schemes in exact order, stopping at the
@@ -29,8 +32,8 @@ use crate::stats::ArrayAndStats;
 ///
 /// Each candidate can skip via its immediate estimate. The compressor ignores ratios
 /// and never runs deferred estimators. Encoding errors propagate to the caller.
-/// Stateful schemes receive `is_replay() == true` so they can reuse their
-/// own cached state across chunks.
+/// Schemes receive `is_replay() == true` together with any previously committed per-instance
+/// state via [`CompressorContext::state`].
 ///
 /// Attach a fallback compressor via [`Self::with_fallback`] to handle chunks that none of the
 /// ordered schemes compress, or attach an `OrderedCompressor` to a parent scheme's
@@ -45,6 +48,8 @@ pub struct OrderedCompressor {
     fallback: Option<Arc<dyn Compressor>>,
     /// Number of chunks compressed by this instance.
     chunks_seen: AtomicU64,
+    /// Per-scheme state committed by winning encodes on this compressor instance.
+    scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
 }
 
 impl OrderedCompressor {
@@ -64,6 +69,7 @@ impl OrderedCompressor {
             child_compressor: CascadingCompressor::empty(),
             fallback: None,
             chunks_seen: AtomicU64::new(0),
+            scheme_states: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -87,10 +93,10 @@ impl OrderedCompressor {
         self
     }
 
-    /// Creates an independent `OrderedCompressor` with freshly forked stateful schemes and
+    /// Creates an independent `OrderedCompressor` with fresh per-column state and a forked
     /// fallback compressor.
     pub fn fork_fresh(&self) -> Self {
-        let schemes: Vec<Arc<dyn Scheme>> = self.schemes.iter().map(fork_scheme).collect();
+        let schemes = self.schemes.clone();
         let child_compressor = self.child_compressor.fork_fresh();
         let fallback = self
             .fallback
@@ -101,7 +107,18 @@ impl OrderedCompressor {
             child_compressor,
             fallback,
             chunks_seen: AtomicU64::new(0),
+            scheme_states: RwLock::new(FxHashMap::default()),
         }
+    }
+
+    /// Returns the committed per-instance state for `id`, if any.
+    fn scheme_state(&self, id: SchemeId) -> Option<SchemeState> {
+        self.scheme_states.read().get(&id).cloned()
+    }
+
+    /// Commits updated per-instance state for `id`.
+    fn set_scheme_state(&self, id: SchemeId, state: SchemeState) {
+        self.scheme_states.write().insert(id, state);
     }
 }
 
@@ -126,7 +143,8 @@ impl Compressor for OrderedCompressor {
             let attempt_ctx = CompressorContext::new()
                 .with_merged_stats_options(opts)
                 .with_replay(true)
-                .with_chunk_index(chunk_index);
+                .with_chunk_index(chunk_index)
+                .with_state(self.scheme_state(scheme.id()));
 
             if matches!(
                 scheme.expected_compression_ratio(&data, attempt_ctx.clone(), ctx),
@@ -135,15 +153,15 @@ impl Compressor for OrderedCompressor {
                 continue;
             }
 
-            let (compressed, on_win) = self
+            let (compressed, next_state) = self
                 .child_compressor
-                .compress_with_scheme_callback(scheme.as_ref(), &data, &attempt_ctx, ctx)
+                .compress_with_scheme_state(scheme.as_ref(), &data, &attempt_ctx, ctx)
                 .map_err(|err| {
                     err.with_context(format!("Ordered compression with {}", scheme.id()))
                 })?;
             if compressed.nbytes() < before_nbytes {
-                if let Some(on_win) = on_win {
-                    on_win();
+                if let Some(state) = next_state {
+                    self.set_scheme_state(scheme.id(), state);
                 }
                 return Ok(compressed);
             }
@@ -207,7 +225,6 @@ mod tests {
         name: &'static str,
         target_tag: i64,
         base_width: usize,
-        wins: Arc<AtomicUsize>,
     }
 
     impl StatefulCountingScheme {
@@ -216,7 +233,6 @@ mod tests {
                 name,
                 target_tag,
                 base_width,
-                wins: Arc::new(AtomicUsize::new(0)),
             }
         }
     }
@@ -232,14 +248,6 @@ mod tests {
 
         fn produced_encodings(&self) -> Vec<ArrayId> {
             vec![Dict.id()]
-        }
-
-        fn fork(&self) -> Option<Arc<dyn Scheme>> {
-            Some(Arc::new(Self::new(
-                self.name,
-                self.target_tag,
-                self.base_width,
-            )))
         }
 
         fn expected_compression_ratio(
@@ -263,17 +271,16 @@ mod tests {
         fn encode(
             &self,
             data: &ArrayAndStats,
-            _ctx: &CompressorContext,
+            ctx: &CompressorContext,
             exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<Encoded> {
             let dict = dict_encode(data.array(), exec_ctx)?;
-            let generation = self.wins.load(Ordering::Relaxed);
+            let generation = ctx.state::<usize>().copied().unwrap_or(0);
             let width = self.base_width + generation;
             let mut vals: Vec<i64> = (0..8).map(|i| self.target_tag * 8 + i).collect();
             vals.resize(width, 0);
             let padded_values = PrimitiveArray::from_iter(vals).into_array();
             let codes = dict.codes().clone();
-            let wins = Arc::clone(&self.wins);
             Ok(Encoded::new(
                 Vec::new(),
                 vec![
@@ -285,9 +292,7 @@ mod tests {
                     Ok(DictArray::try_new(codes, values)?.into_array())
                 },
             )
-            .on_win(move || {
-                wins.fetch_add(1, Ordering::Relaxed);
-            }))
+            .with_state(generation + 1))
         }
     }
 
@@ -598,8 +603,11 @@ mod tests {
             }
         }
 
-        let child_scheme = Arc::new(StatefulCountingScheme::new("test.child_state", 0, 10));
-        let child_compressor = Arc::new(OrderedCompressor::new([Arc::clone(&child_scheme)]));
+        let child_compressor = Arc::new(OrderedCompressor::new([StatefulCountingScheme::new(
+            "test.child_state",
+            0,
+            10,
+        )]));
         let compressor = CascadingCompressor::empty()
             .with_scheme(SampledLosingParent {
                 child_compressor: Arc::clone(&child_compressor) as Arc<dyn Compressor>,
@@ -616,7 +624,7 @@ mod tests {
         }
         // Sampled parent lost on both inputs, so its stateful child compressor must remain untouched.
         assert_eq!(child_compressor.chunks_seen.load(Ordering::Relaxed), 0);
-        assert_eq!(child_scheme.wins.load(Ordering::Relaxed), 0);
+        assert!(child_compressor.scheme_states.read().is_empty());
         Ok(())
     }
 }
