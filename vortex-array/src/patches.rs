@@ -9,6 +9,7 @@ use fearless_simd::Simd;
 use fearless_simd::dispatch;
 use fearless_simd_macros::simd;
 use num_traits::NumCast;
+use num_traits::ToPrimitive;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
@@ -42,8 +43,8 @@ use crate::arrays::piecewise_sequence::constant_unsigned_usize;
 use crate::arrays::piecewise_sequence::contiguous_runs;
 use crate::arrays::piecewise_sequence::maybe_contiguous_slices;
 use crate::arrays::primitive::PrimitiveArrayExt;
-use crate::arrays::primitive::integer_is_sorted;
-use crate::arrays::primitive::integer_is_strict_sorted;
+use crate::arrays::primitive::is_sorted_slice;
+use crate::arrays::primitive::is_strict_sorted_slice;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
@@ -66,6 +67,65 @@ use crate::vtable::VTable;
 /// One patch index offset is stored for each chunk.
 /// This allows for constant time patch index lookups.
 pub const PATCH_CHUNK_SIZE: usize = 1024;
+
+fn validate_patch_indices_slice<P: UnsignedPType>(
+    indices: &[P],
+    offset: usize,
+    array_len: usize,
+) -> VortexResult<()> {
+    let min = indices[0]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("indices must be a number"))?;
+    vortex_ensure!(
+        min >= offset,
+        "Patch minimum index {min} is less than offset {offset}"
+    );
+
+    let max = indices[indices.len() - 1]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("indices must be a number"))?;
+    vortex_ensure!(
+        max.checked_sub(offset)
+            .is_some_and(|max_idx| max_idx < array_len),
+        "Patch indices {max:?}, offset {offset} are longer than the array length {array_len}"
+    );
+
+    vortex_ensure!(
+        is_strict_sorted_slice(indices),
+        "Patch indices must be strictly increasing"
+    );
+    Ok(())
+}
+
+fn validate_chunk_offsets_slice<P: UnsignedPType>(
+    chunk_offsets: &[P],
+    offset: usize,
+    offset_within_chunk: Option<usize>,
+    num_patches: usize,
+) -> VortexResult<()> {
+    vortex_ensure!(
+        is_sorted_slice(chunk_offsets),
+        "Patch chunk offsets must be monotonically non-decreasing"
+    );
+
+    let first = chunk_offsets[0]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("Patch chunk offset does not fit in usize"))?;
+    let last = chunk_offsets[chunk_offsets.len() - 1]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("Patch chunk offset does not fit in usize"))?;
+
+    let preceding_elements = offset - (offset % PATCH_CHUNK_SIZE);
+    vortex_ensure!(
+        first <= preceding_elements,
+        "Patch first chunk offset {first} exceeds preceding elements {preceding_elements}"
+    );
+    vortex_ensure!(
+        (last - first).saturating_sub(offset_within_chunk.unwrap_or(0)) <= num_patches,
+        "Patch chunk offsets [{first}..={last}] exceed patch indices length {num_patches}"
+    );
+    Ok(())
+}
 
 #[derive(Copy, Clone, prost::Message)]
 pub struct PatchesMetadata {
@@ -327,6 +387,27 @@ impl Patches {
         offset_within_chunk: Option<usize>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
+        let (patches, ..) = Self::new_validated(
+            array_len,
+            offset,
+            indices,
+            values,
+            chunk_offsets,
+            offset_within_chunk,
+            ctx,
+        )?;
+        Ok(patches)
+    }
+
+    fn new_validated(
+        array_len: usize,
+        offset: usize,
+        indices: ArrayRef,
+        values: ArrayRef,
+        chunk_offsets: Option<ArrayRef>,
+        offset_within_chunk: Option<usize>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(Self, Option<PrimitiveArray>, Option<PrimitiveArray>)> {
         vortex_ensure_eq!(indices.len(), values.len());
         vortex_ensure!(
             indices.dtype().is_unsigned_int() && !indices.dtype().is_nullable(),
@@ -340,33 +421,19 @@ impl Patches {
         );
         vortex_ensure!(!indices.is_empty(), "Patch indices must not be empty");
 
-        // Perform validation of host-resident indices.
-        // This is not possible to do eagerly when the data is on GPU memory.
-        if indices.is_host() {
-            let min = usize::try_from(&indices.execute_scalar(0, ctx)?)
-                .map_err(|_| vortex_err!("indices must be a number"))?;
-            vortex_ensure!(
-                min >= offset,
-                "Patch minimum index {min} is less than offset {offset}"
-            );
+        // Perform validation of host-resident indices in a single pass over the materialized slice
+        // without trusting cached statistics or issuing separate scalar probes.
+        let indices_primitive = if indices.is_host() {
+            let primitive = indices.clone().execute::<PrimitiveArray>(ctx)?;
+            match_each_unsigned_integer_ptype!(primitive.ptype(), |P| {
+                validate_patch_indices_slice(primitive.as_slice::<P>(), offset, array_len)?;
+            });
+            Some(primitive)
+        } else {
+            None
+        };
 
-            let max = if indices.len() == 1 {
-                min
-            } else {
-                usize::try_from(&indices.execute_scalar(indices.len() - 1, ctx)?)
-                    .map_err(|_| vortex_err!("indices must be a number"))?
-            };
-            vortex_ensure!(
-                max.checked_sub(offset)
-                    .is_some_and(|max_idx| max_idx < array_len),
-                "Patch indices {max:?}, offset {offset} are longer than the array length {array_len}"
-            );
-
-            let is_sorted = ctx.without_stats(|ctx| integer_is_strict_sorted(&indices, ctx))?;
-            vortex_ensure!(is_sorted, "Patch indices must be strictly increasing");
-        }
-
-        if let Some(chunk_offsets) = &chunk_offsets {
+        let chunk_offsets_primitive = if let Some(chunk_offsets) = &chunk_offsets {
             vortex_ensure!(
                 chunk_offsets.dtype().is_unsigned_int() && !chunk_offsets.dtype().is_nullable(),
                 "Patch chunk offsets must be non-nullable unsigned integers, got {:?}",
@@ -378,43 +445,35 @@ impl Patches {
             );
 
             if chunk_offsets.is_host() {
-                let is_sorted = ctx.without_stats(|ctx| integer_is_sorted(chunk_offsets, ctx))?;
-                vortex_ensure!(
-                    is_sorted,
-                    "Patch chunk offsets must be monotonically non-decreasing"
-                );
-
-                let first = usize::try_from(&chunk_offsets.execute_scalar(0, ctx)?)
-                    .map_err(|_| vortex_err!("Patch chunk offset does not fit in usize"))?;
-                let last = if chunk_offsets.len() == 1 {
-                    first
-                } else {
-                    usize::try_from(&chunk_offsets.execute_scalar(chunk_offsets.len() - 1, ctx)?)
-                        .map_err(|_| vortex_err!("Patch chunk offset does not fit in usize"))?
-                };
-
-                let preceding_elements = offset - (offset % PATCH_CHUNK_SIZE);
-                vortex_ensure!(
-                    first <= preceding_elements,
-                    "Patch first chunk offset {first} exceeds preceding elements {preceding_elements}"
-                );
-                vortex_ensure!(
-                    (last - first).saturating_sub(offset_within_chunk.unwrap_or(0))
-                        <= indices.len(),
-                    "Patch chunk offsets [{first}..={last}] exceed patch indices length {}",
-                    indices.len()
-                );
+                let primitive = chunk_offsets.clone().execute::<PrimitiveArray>(ctx)?;
+                match_each_unsigned_integer_ptype!(primitive.ptype(), |P| {
+                    validate_chunk_offsets_slice(
+                        primitive.as_slice::<P>(),
+                        offset,
+                        offset_within_chunk,
+                        indices.len(),
+                    )?;
+                });
+                Some(primitive)
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        Ok(Self {
-            array_len,
-            offset,
-            indices,
-            values,
-            chunk_offsets,
-            offset_within_chunk,
-        })
+        Ok((
+            Self {
+                array_len,
+                offset,
+                indices,
+                values,
+                chunk_offsets,
+                offset_within_chunk,
+            },
+            indices_primitive,
+            chunk_offsets_primitive,
+        ))
     }
 
     /// Reconstruct patches from serialized metadata and their child arrays.
@@ -442,7 +501,7 @@ impl Patches {
             None
         };
 
-        let patches = Self::new_with_offset_within_chunk(
+        let (patches, indices_primitive, chunk_offsets_primitive) = Self::new_validated(
             array_len,
             offset,
             indices,
@@ -451,31 +510,49 @@ impl Patches {
             offset_within_chunk,
             ctx,
         )?;
-        if let Some(chunk_offsets) = &patches.chunk_offsets {
+        if let (Some(indices_primitive), Some(chunk_offsets_primitive)) =
+            (indices_primitive, chunk_offsets_primitive)
+            && chunk_offsets_primitive.len() > 1
+        {
             let offset_within_chunk = patches.offset_within_chunk.unwrap_or(0);
             let sliced_rows = patches.offset % PATCH_CHUNK_SIZE;
 
             // A wrong offset can assign first-chunk patches to a later chunk during decoding.
             // Check the boundary against the indices, not just the original chunk's patch count.
-            if chunk_offsets.len() > 1 && chunk_offsets.is_host() && patches.indices.is_host() {
-                let first_chunk_end = patches
-                    .offset
-                    .checked_add(PATCH_CHUNK_SIZE - sliced_rows)
-                    .ok_or_else(|| vortex_err!("Patch chunk boundary overflows usize"))?;
-                let [retained] =
-                    search_index_binary_search(&patches.indices, [first_chunk_end], ctx)?;
-                let retained = retained.to_index();
-                let expected_offset = patches
-                    .chunk_offset_at(1, ctx)?
-                    .checked_sub(patches.chunk_offset_at(0, ctx)?)
-                    .and_then(|count| count.checked_sub(retained))
-                    .ok_or_else(|| vortex_err!("Invalid patch chunk offsets"))?;
-                vortex_ensure_eq!(
-                    offset_within_chunk,
-                    expected_offset,
-                    "Patch offset within chunk disagrees with the patch indices"
-                );
-            }
+            let first_chunk_end = patches
+                .offset
+                .checked_add(PATCH_CHUNK_SIZE - sliced_rows)
+                .ok_or_else(|| vortex_err!("Patch chunk boundary overflows usize"))?;
+            let retained = match_each_unsigned_integer_ptype!(indices_primitive.ptype(), |P| {
+                let values = indices_primitive.as_slice::<P>();
+                match P::try_from(first_chunk_end) {
+                    Ok(needle) => values
+                        .search_sorted(&needle, SearchSortedSide::Left)?
+                        .to_index(),
+                    Err(_) => values.len(),
+                }
+            });
+            let (first_chunk_offset, second_chunk_offset) =
+                match_each_unsigned_integer_ptype!(chunk_offsets_primitive.ptype(), |P| {
+                    let slice = chunk_offsets_primitive.as_slice::<P>();
+                    (
+                        slice[0].to_usize().ok_or_else(|| {
+                            vortex_err!("Patch chunk offset does not fit in usize")
+                        })?,
+                        slice[1].to_usize().ok_or_else(|| {
+                            vortex_err!("Patch chunk offset does not fit in usize")
+                        })?,
+                    )
+                });
+            let expected_offset = second_chunk_offset
+                .checked_sub(first_chunk_offset)
+                .and_then(|count| count.checked_sub(retained))
+                .ok_or_else(|| vortex_err!("Invalid patch chunk offsets"))?;
+            vortex_ensure_eq!(
+                offset_within_chunk,
+                expected_offset,
+                "Patch offset within chunk disagrees with the patch indices"
+            );
         }
         Ok(patches)
     }

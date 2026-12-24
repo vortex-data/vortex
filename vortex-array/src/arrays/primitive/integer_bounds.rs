@@ -225,9 +225,76 @@ struct Scanned<P> {
     is_strict_sorted: bool,
 }
 
+/// Returns whether `slice` is in non-decreasing order (`slice[i] <= slice[i + 1]`).
+#[inline]
+pub(crate) fn is_sorted_slice<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] <= next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] <= window[1])
+}
+
+/// Returns whether `slice` is in strictly increasing order (`slice[i] < slice[i + 1]`).
+#[inline]
+pub(crate) fn is_strict_sorted_slice<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] < next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] < window[1])
+}
+
 /// Returns the minimum and maximum of valid values and the sortedness of all elements,
 /// ordering nulls before all valid values to match the `IsSorted` and `IsStrictSorted` aggregates.
-fn scan<P: Copy + PartialOrd>(values: &[P], mask: &Mask) -> Scanned<P> {
+fn scan<P: Copy + Ord>(values: &[P], mask: &Mask) -> Scanned<P> {
+    if let Mask::AllTrue(_) = mask {
+        let Some(&first) = values.first() else {
+            return Scanned {
+                bounds: None,
+                is_sorted: true,
+                is_strict_sorted: true,
+            };
+        };
+        let mut min = first;
+        let mut max = first;
+        let mut is_sorted = true;
+        let mut is_strict_sorted = true;
+        let mut prev = first;
+        for &value in &values[1..] {
+            min = min.min(value);
+            max = max.max(value);
+            is_sorted &= prev <= value;
+            is_strict_sorted &= prev < value;
+            prev = value;
+        }
+        return Scanned {
+            bounds: Some((min, max)),
+            is_sorted,
+            is_strict_sorted,
+        };
+    }
+
     let mut elements = values.iter().enumerate().map(|(idx, &value)| {
         let valid = match mask {
             Mask::AllTrue(_) => true,

@@ -14,6 +14,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
 
+use num_traits::ToPrimitive;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -46,7 +47,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
-use crate::arrays::primitive::integer_is_strict_sorted;
+use crate::arrays::primitive::is_strict_sorted_slice;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
 use crate::arrays::runend::compress::runend_decode_varbinview;
@@ -59,6 +60,8 @@ use crate::arrays::runend::ops::find_slice_end_index;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::PType;
+use crate::dtype::UnsignedPType;
+use crate::match_each_unsigned_integer_ptype;
 use crate::require_child;
 use crate::validity::Validity;
 use crate::vtable::VTable;
@@ -269,8 +272,23 @@ impl RunEnd {
         values: ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<RunEndArray> {
-        let len = RunEndData::logical_len_from_ends(&ends, ctx)?;
-        RunEndData::validate_parts(&ends, &values, 0, len, ctx)?;
+        let len = if ends.is_host() {
+            // Validate dtype/length and materialize host ends once to both check strict
+            // monotonicity and infer the logical length without extra scalar probes.
+            RunEndData::validate_shape(&ends, &values, 0, 0)?;
+            if ends.is_empty() {
+                0
+            } else {
+                let ends_primitive = ends.clone().execute::<PrimitiveArray>(ctx)?;
+                match_each_unsigned_integer_ptype!(ends_primitive.ptype(), |P| {
+                    validate_run_ends_and_infer_len(ends_primitive.as_slice::<P>())?
+                })
+            }
+        } else {
+            let len = RunEndData::logical_len_from_ends(&ends, ctx)?;
+            RunEndData::validate_shape(&ends, &values, 0, len)?;
+            len
+        };
         let dtype = values.dtype().clone();
         let slots = RunEndSlots { ends, values }.into_slots();
         let data = RunEndData::new(0);
@@ -347,22 +365,11 @@ impl RunEndData {
         }
 
         // Run ends must be strictly increasing for binary search and decoding to work correctly.
-        // Ignore cached statistics so untrusted serialized stats cannot bypass validation.
-        let is_sorted = ctx.without_stats(|ctx| integer_is_strict_sorted(ends, ctx))?;
-        vortex_ensure!(is_sorted, "Run ends must be strictly increasing");
-
-        // Zero-length logical slices may retain run metadata from the source array.
-        if length == 0 {
-            return Ok(());
-        }
-
-        let first_run_end = if offset == 0 {
-            0
-        } else {
-            usize::try_from(&ends.execute_scalar(0, ctx)?)?
-        };
-        let last_run_end = usize::try_from(&ends.execute_scalar(ends.len() - 1, ctx)?)?;
-        Self::validate_run_end_bounds(first_run_end, last_run_end, offset, length)
+        // Materialize once directly rather than going through cached statistics or scalar probes.
+        let ends_primitive = ends.clone().execute::<PrimitiveArray>(ctx)?;
+        match_each_unsigned_integer_ptype!(ends_primitive.ptype(), |P| {
+            validate_run_ends_slice(ends_primitive.as_slice::<P>(), offset, length)
+        })
     }
 
     /// Validates the dtypes and lengths of the parts.
@@ -409,6 +416,44 @@ impl RunEndData {
 
         Ok(())
     }
+}
+
+fn validate_run_ends_and_infer_len<P: UnsignedPType>(ends: &[P]) -> VortexResult<usize> {
+    vortex_ensure!(
+        is_strict_sorted_slice(ends),
+        "Run ends must be strictly increasing"
+    );
+    ends.last()
+        .and_then(ToPrimitive::to_usize)
+        .ok_or_else(|| vortex_err!("Last run end does not fit in usize"))
+}
+
+fn validate_run_ends_slice<P: UnsignedPType>(
+    ends: &[P],
+    offset: usize,
+    length: usize,
+) -> VortexResult<()> {
+    vortex_ensure!(
+        is_strict_sorted_slice(ends),
+        "Run ends must be strictly increasing"
+    );
+
+    // Zero-length logical slices may retain run metadata from the source array.
+    if length == 0 {
+        return Ok(());
+    }
+
+    let first_run_end = if offset == 0 {
+        0
+    } else {
+        ends[0]
+            .to_usize()
+            .ok_or_else(|| vortex_err!("First run end does not fit in usize"))?
+    };
+    let last_run_end = ends[ends.len() - 1]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("Last run end does not fit in usize"))?;
+    RunEndData::validate_run_end_bounds(first_run_end, last_run_end, offset, length)
 }
 
 impl RunEndData {
