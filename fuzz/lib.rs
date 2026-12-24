@@ -100,7 +100,7 @@ mod wasm_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default().with_handle(WasmRuntime::handle());
-        vortex_json::initialize(&session);
+        vortex_parquet_variant::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });
@@ -120,7 +120,7 @@ mod wasi_runtime {
 
     pub static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::default();
-        vortex_json::initialize(&session);
+        vortex_parquet_variant::initialize(&session);
         super::enable_fuzz_editions(&session);
         session
     });

@@ -9,7 +9,6 @@ use clap::Parser;
 use clap::value_parser;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::runtime::set_join_set_tracer;
 use datafusion::datasource::listing::ListingOptions;
 use datafusion::datasource::listing::ListingTable;
 use datafusion::datasource::listing::ListingTableConfig;
@@ -17,10 +16,6 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionContext;
 use datafusion_bench::format_to_df_format;
 use datafusion_bench::metrics::MetricsSetExt;
-use datafusion_bench::tracer::Label;
-use datafusion_bench::tracer::get_labelset_from_global;
-use datafusion_bench::tracer::get_static_tracer;
-use datafusion_bench::tracer::set_labels;
 use datafusion_common::TableReference;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::collect;
@@ -145,7 +140,6 @@ async fn main() -> anyhow::Result<()> {
     let scan_v2 = !args.scan_v1;
     let scan_api = args.scan_api;
 
-    set_join_set_tracer(get_static_tracer())?;
     setup_logging_and_tracing(args.verbose, args.tracing)?;
 
     let benchmark = create_benchmark(args.benchmark, &opts)?;
@@ -164,8 +158,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     require_prepared_data(&*benchmark, &args.formats)?;
-
-    let benchmark_name = benchmark.dataset().to_string();
 
     let mut runner = SqlBenchmarkRunner::new(
         &*benchmark,
@@ -211,32 +203,25 @@ async fn main() -> anyhow::Result<()> {
             |query_idx, (session, format), query| {
                 let plans = Arc::clone(&collected_plans);
 
-                let labelset = set_labels(benchmark_name.clone(), query_idx, *format);
+                Box::pin(async move {
+                    let timer = Instant::now();
+                    let (batches, plan) = execute_query(session, query).await?;
+                    let time = timer.elapsed();
 
-                Box::pin(
-                    async move {
-                        let timer = Instant::now();
-                        let (batches, plan) = execute_query(session, query)
-                            .with_labelset(get_labelset_from_global())
-                            .await?;
-                        let time = timer.elapsed();
-
-                        // Store plan for metrics (only store once per query/format combination)
-                        if show_metrics {
-                            let mut plans_mut = plans.lock();
-                            // Only store if we don't already have this query/format combo
-                            if !plans_mut
-                                .iter()
-                                .any(|(idx, f, _)| *idx == query_idx && *f == *format)
-                            {
-                                plans_mut.push((query_idx, *format, Arc::clone(&plan)));
-                            }
+                    // Store plan for metrics (only store once per query/format combination)
+                    if show_metrics {
+                        let mut plans_mut = plans.lock();
+                        // Only store if we don't already have this query/format combo
+                        if !plans_mut
+                            .iter()
+                            .any(|(idx, f, _)| *idx == query_idx && *f == *format)
+                        {
+                            plans_mut.push((query_idx, *format, Arc::clone(&plan)));
                         }
-
-                        anyhow::Ok((Some(time), DataFusionQueryResult(batches)))
                     }
-                    .with_labelset(labelset),
-                )
+
+                    anyhow::Ok((Some(time), DataFusionQueryResult(batches)))
+                })
             },
         )
         .await?;
@@ -366,19 +351,11 @@ pub async fn execute_query(
     ctx: &SessionContext,
     query: &str,
 ) -> anyhow::Result<(Vec<RecordBatch>, Arc<dyn ExecutionPlan>)> {
-    let df = ctx
-        .sql(query)
-        .with_labelset(get_labelset_from_global())
-        .await?;
+    let df = ctx.sql(query).await?;
 
     let task_ctx = Arc::new(df.task_ctx());
-    let plan = df
-        .create_physical_plan()
-        .with_labelset(get_labelset_from_global())
-        .await?;
-    let result = collect(Arc::clone(&plan), task_ctx)
-        .with_labelset(get_labelset_from_global())
-        .await?;
+    let plan = df.create_physical_plan().await?;
+    let result = collect(Arc::clone(&plan), task_ctx).await?;
 
     Ok((result, plan))
 }

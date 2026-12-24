@@ -107,6 +107,7 @@ pub mod encryption;
 mod file;
 pub mod flatbuffers;
 mod footer;
+#[cfg(feature = "multi")]
 pub mod multi;
 mod open;
 mod pruning;

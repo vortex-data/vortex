@@ -17,13 +17,15 @@ arrow-schema = { workspace = true, features = ["ffi"] }
 futures = { workspace = true, features = ["executor"] }
 vortex = { workspace = true, features = ["object_store"] }
 vortex-cuda = { path = ".." }
-vortex-cuda-driver = { workspace = true }
 vortex-ffi = { path = "../../vortex-ffi" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-cuda-macros = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-cuda-driver = { path = "../driver" }
+vortex-cuda-macros = { path = "../macros" }
 
 [build-dependencies]
 cbindgen = { workspace = true }
