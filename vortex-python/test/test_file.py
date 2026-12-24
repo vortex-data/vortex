@@ -436,7 +436,12 @@ def test_write_preserves_array_iterator_on_early_failure(tmp_path, writer_kind: 
 
 @pytest.mark.parametrize(
     ("edition", "exc_type"),
-    [("unknown", RuntimeError), (123, TypeError)],
+    [
+        ("unknown", RuntimeError),
+        (123, TypeError),
+        (["core2025.10.0", "unknown"], RuntimeError),
+        (["core2025.10.0", 123], TypeError),
+    ],
 )
 def test_write_preserves_array_iterator_on_invalid_edition(
     tmp_path, edition: object, exc_type: type[Exception]

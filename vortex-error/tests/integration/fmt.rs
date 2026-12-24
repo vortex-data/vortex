@@ -4,6 +4,7 @@
 use std::env;
 use std::process::Command;
 
+#[cfg(feature = "arrow")]
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -63,6 +64,7 @@ fn test_basic_display() -> VortexResult<()> {
     })
 }
 
+#[cfg(feature = "arrow")]
 #[test]
 fn test_from_arrow_with_backtrace() -> VortexResult<()> {
     with_isolated_backtrace(
@@ -88,6 +90,7 @@ fn test_from_arrow_with_backtrace() -> VortexResult<()> {
     )
 }
 
+#[cfg(feature = "arrow")]
 #[test]
 fn test_from_arrow_no_backtrace() -> VortexResult<()> {
     with_isolated_backtrace(

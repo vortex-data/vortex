@@ -8,6 +8,7 @@ use vortex::array::Canonical;
 use vortex::array::IntoArray;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
+use vortex::encodings::sparse::Sparse;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
@@ -15,6 +16,7 @@ use vortex::error::vortex_err;
 use crate::CudaExecutionCtx;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
+use crate::kernel::SparseExecutor;
 
 #[derive(Debug)]
 pub struct SliceExecutor;
@@ -35,30 +37,18 @@ impl CudaExecute for SliceExecutor {
         })?;
 
         let range = slice_array.data().slice_range().clone();
+        if let Some(sparse) = slice_array.child().as_opt::<Sparse>() {
+            return SparseExecutor::execute_range(sparse, range, ctx).await;
+        }
         let child = slice_array.child().clone().execute_cuda(ctx).await?;
 
         match child {
-            Canonical::Null(null_array) => null_array
-                .into_array()
-                .slice(range)?
-                .execute::<Canonical>(ctx.execution_ctx()),
-            Canonical::Bool(bool_array) => bool_array
-                .into_array()
-                .slice(range)?
-                .execute::<Canonical>(ctx.execution_ctx()),
-            Canonical::Primitive(prim_array) => prim_array
-                .into_array()
-                .slice(range)?
-                .execute::<Canonical>(ctx.execution_ctx()),
-            Canonical::Decimal(decimal_array) => decimal_array
-                .into_array()
-                .slice(range)?
-                .execute::<Canonical>(ctx.execution_ctx()),
-            Canonical::VarBinView(varbinview) => varbinview
-                .into_array()
-                .slice(range)?
-                .execute::<Canonical>(ctx.execution_ctx()),
-            Canonical::Extension(extension_array) => extension_array
+            Canonical::Null(_)
+            | Canonical::Bool(_)
+            | Canonical::Primitive(_)
+            | Canonical::Decimal(_)
+            | Canonical::VarBinView(_)
+            | Canonical::Extension(_) => child
                 .into_array()
                 .slice(range)?
                 .execute::<Canonical>(ctx.execution_ctx()),

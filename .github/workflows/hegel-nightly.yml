@@ -18,18 +18,12 @@ permissions:
 
 jobs:
   hegel:
-    name: "Hegel property tests (shard ${{ matrix.shard }}/4)"
+    name: "Hegel property tests"
     timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex' && format(
-            'runs-on={0}/region={1}/{2}/extras=s3-cache/tag=hegel-nightly-{3}',
-            github.run_id, vars.CI_REGION || 'us-east-1',
-            'runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2',
-            matrix.shard
+            'runs-on={0}/region={1}/runner=arm64-hegel/tag=hegel-nightly',
+            github.run_id, vars.CI_REGION || 'us-east-1'
           ) || 'ubuntu-24.04-arm' }}
     env:
       VORTEX_HEGEL_SCALE: ${{ github.event_name == 'pull_request' && 2 || 500 }}
@@ -55,8 +49,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ env.HEGEL_DATABASE }}
-          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: hegel-db-${{ matrix.shard }}-
+          key: hegel-db-${{ github.run_id }}
+          restore-keys: hegel-db-
       - name: Find the crates that use vortex-hegel
         run: |
           packages=$(cargo tree --locked -i vortex-hegel -e dev --depth 1 --prefix none --all-features \
@@ -67,7 +61,7 @@ jobs:
       - name: Run tests with VORTEX_HEGEL_SCALE=${{ env.VORTEX_HEGEL_SCALE }}
         run: |
           cargo nextest run --cargo-profile bench_assert --locked --all-features \
-            $HEGEL_PACKAGES --profile hegel-nightly --partition "hash:${{ matrix.shard }}/4" --no-fail-fast
+            $HEGEL_PACKAGES --profile hegel-nightly --no-fail-fast
       - name: Keep the cache in step with the database
         if: always()
         # An empty directory makes the save below replace an older cache even when no failures
@@ -78,12 +72,12 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ env.HEGEL_DATABASE }}
-          key: hegel-db-${{ matrix.shard }}-${{ github.run_id }}
+          key: hegel-db-${{ github.run_id }}
       - name: Upload the Hegel example database
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: hegel-db-${{ matrix.shard }}
+          name: hegel-db
           path: ${{ env.HEGEL_DATABASE }}
           include-hidden-files: true
           if-no-files-found: ignore
@@ -91,7 +85,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: hegel-junit-${{ matrix.shard }}
+          name: hegel-junit
           path: target/nextest/hegel-nightly/junit.xml
           if-no-files-found: ignore
 
@@ -108,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
-          pattern: hegel-junit-*
+          name: hegel-junit
           path: ./logs
       - name: Create or count issues
         env:

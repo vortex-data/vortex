@@ -5,9 +5,8 @@ use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::nan_count::nan_count;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::ALP;
@@ -21,18 +20,18 @@ use crate::ALPArrayExt;
 pub(crate) struct ALPNanCountKernel;
 
 impl DynAggregateKernel for ALPNanCountKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<NanCount>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<NanCount>() else {
+            return Ok(false);
+        };
 
         let Some(alp) = batch.as_opt::<ALP>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let count = if let Some(patches) = alp.patches() {
@@ -41,6 +40,7 @@ impl DynAggregateKernel for ALPNanCountKernel {
             0
         };
 
-        Ok(Some(Scalar::from(count as u64)))
+        acc.fold_partial(count as u64)?;
+        Ok(true)
     }
 }

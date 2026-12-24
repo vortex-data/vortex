@@ -1,6 +1,7 @@
 #  SPDX-License-Identifier: Apache-2.0
 #  SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+from collections.abc import Sequence
 from typing import Protocol
 
 from ..type_aliases import IntoArrayIterator
@@ -26,13 +27,13 @@ def write(
     path: str,
     *,
     store: ObjectStore | None = None,
-    edition: str | None = None,
+    edition: str | Sequence[str] | None = None,
 ) -> None: ...
 def write_to(
     iter: IntoArrayIterator,
     output: _BinaryOutput,
     *,
-    edition: str | None = None,
+    edition: str | Sequence[str] | None = None,
 ) -> None: ...
 
 class VortexWriteOptions:
@@ -40,7 +41,7 @@ class VortexWriteOptions:
     def default() -> VortexWriteOptions: ...
     @staticmethod
     def compact() -> VortexWriteOptions: ...
-    def with_edition(self, edition: str) -> VortexWriteOptions: ...
+    def with_edition(self, edition: str | Sequence[str]) -> VortexWriteOptions: ...
     @staticmethod
     def write(
         iter: IntoArrayIterator,

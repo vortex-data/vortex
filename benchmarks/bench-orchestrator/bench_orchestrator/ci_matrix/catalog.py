@@ -425,6 +425,15 @@ BENCHMARKS = (
             "develop": DEFAULT,
         },
     ),
+    BenchmarkCase(
+        id="westermo",
+        benchmark=Benchmark.WESTERMO,
+        name="Prometheus time-series queries (Westermo)",
+        runs={
+            "pr-full": DEFAULT,
+            "develop": DEFAULT,
+        },
+    ),
 )
 
 # Presets whose every benchmark runs every valid integration and scan engine combination, except

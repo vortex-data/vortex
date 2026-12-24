@@ -8,6 +8,7 @@ mod slice;
 #[cfg(test)]
 mod tests;
 
+use num_traits::AsPrimitive;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -209,8 +210,6 @@ impl VTable for Patched {
                 values: values.to_buffer::<T>(),
                 valid,
                 offset: array.offset,
-                chunk: 0,
-                position: 0,
             }) as Box<dyn BlockOp>))
         })
     }
@@ -225,33 +224,34 @@ pub struct PatchReplace<T: NativePType> {
     values: Buffer<T>,
     valid: Mask,
     offset: usize,
-    chunk: usize,
-    position: usize,
 }
 
 impl<T: NativePType> PatchReplace<T> {
-    /// Patch `values` and `validity`, the rows from `start` on. Calls must come in row order.
-    pub fn apply(&mut self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
+    /// Patch `values` and `validity`, the rows from `start` on.
+    pub fn apply(&self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
         let begin = self.offset + start;
         let end = begin + values.len();
-        while self.position < self.indices.len() {
-            while self
+        let keep_validity = validity.known_all_valid() && self.valid.all_true();
+
+        // A block usually spans one patch chunk. A slice can straddle two.
+        for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
+            let lane = chunk - self.offset / PATCH_CHUNK_SIZE;
+            // Validated offsets index the patch values, so they fit usize.
+            let first: usize = self.offsets[lane].as_();
+            let last = self
                 .offsets
-                .get(self.chunk + 1)
-                .is_some_and(|&next| next <= self.position as u64)
-            {
-                self.chunk += 1;
+                .get(lane + 1)
+                .map_or(self.indices.len(), |n| n.as_());
+            let base = chunk * PATCH_CHUNK_SIZE;
+            for (i, &index) in self.indices[first..last].iter().enumerate() {
+                let row = base + usize::from(index);
+                if (begin..end).contains(&row) {
+                    values[row - begin] = self.values[first + i];
+                    if !keep_validity {
+                        validity.set(row - begin, self.valid.value(first + i));
+                    }
+                }
             }
-            let row = (self.offset / PATCH_CHUNK_SIZE + self.chunk) * PATCH_CHUNK_SIZE
-                + usize::from(self.indices[self.position]);
-            if row >= end {
-                break;
-            }
-            if row >= begin {
-                values[row - begin] = self.values[self.position];
-                validity.set(row - begin, self.valid.value(self.position));
-            }
-            self.position += 1;
         }
     }
 }

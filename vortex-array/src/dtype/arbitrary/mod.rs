@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Arbitrary Vortex dtypes for array and expression generators.
+//!
+//! [`DType::arbitrary_flat`] lets generators choose their own nesting while drawing leaves from
+//! the same distribution as [`DType::arbitrary`].
+
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
@@ -22,6 +27,13 @@ use crate::dtype::UnionVariants;
 use crate::dtype::i256;
 
 mod decimal;
+
+impl DType {
+    /// Generates a built-in dtype without children or extension metadata.
+    pub fn arbitrary_flat(u: &mut Unstructured<'_>) -> Result<Self> {
+        random_dtype(u, 0, false)
+    }
+}
 
 impl<'a> Arbitrary<'a> for DType {
     fn arbitrary(u: &mut Unstructured<'a>) -> Result<Self> {
@@ -54,7 +66,7 @@ fn random_dtype(u: &mut Unstructured<'_>, depth: u8, union: bool) -> Result<DTyp
         4 => DType::Utf8(u.arbitrary()?),
         5 => DType::Binary(u.arbitrary()?),
         6 => DType::Null,
-        7 => DType::FixedSizeBinary(u.int_in_range(1..=16)?, u.arbitrary()?),
+        7 => DType::FixedSizeBinary(u.int_in_range(0..=64)?, u.arbitrary()?),
 
         // container types
         8 => DType::Struct(random_struct_dtype(u, depth - 1, union)?, u.arbitrary()?),

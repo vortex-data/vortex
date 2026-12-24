@@ -7,10 +7,7 @@
 // scatter finds its output start from a hierarchy of exclusive prefixes. The bounded path
 // for four-byte records instead sums earlier tile counts, avoiding a separate scan.
 
-#include "warp_scan.cuh"
-
-#include <cuda_runtime.h>
-#include <stdint.h>
+#include "packed_filter.cuh"
 
 namespace packed_filter {
 
@@ -19,62 +16,8 @@ using warp_scan::inclusive_scan_warp;
 using warp_scan::sum_warp_lanes;
 using warp_scan::WARP;
 
-constexpr unsigned THREADS = 256;
 constexpr unsigned WARPS = THREADS / WARP;
-constexpr unsigned TILE_ROWS = THREADS * 32;      // One packed word per thread.
-constexpr unsigned BOUNDED_TILE_ROWS = WARP * 32; // One packed word per lane of the counting warp.
-
-// Passed by value; the field layout must match `PackedMask` in `src/filter/mod.rs`.
-struct Mask {
-    const uint8_t *data; // Whole groups of 32 leading bits already skipped.
-    uint64_t bytes;
-    unsigned shift;
-    unsigned padding;
-
-    /// Loads a little-endian word at byte offset `i`, filling missing high bytes with zeros.
-    ///
-    /// The mask window need not be aligned or padded. Only a complete, aligned word can
-    /// use a single 32-bit load; the byte path stays within the window.
-    __device__ uint32_t load_word(uint64_t i) const {
-        if (i >= bytes) {
-            return 0;
-        }
-        const uint8_t *p = data + i;
-        const uint64_t avail = bytes - i;
-        if (avail >= 4 && (reinterpret_cast<uintptr_t>(p) & 3) == 0) {
-            return *reinterpret_cast<const uint32_t *>(p);
-        }
-        uint32_t v = p[0];
-        if (avail >= 2) {
-            v |= uint32_t {p[1]} << 8;
-        }
-        if (avail >= 3) {
-            v |= uint32_t {p[2]} << 16;
-        }
-        if (avail >= 4) {
-            v |= uint32_t {p[3]} << 24;
-        }
-        return v;
-    }
-
-    /// Returns the selection bits for 32 logical rows starting at `row`.
-    ///
-    /// `row` is a multiple of 32 and `shift` is the slice's bit offset modulo 32.
-    /// Clear bits beyond `n` so neither counting nor scatter treats tail padding as rows.
-    __device__ uint32_t selection_word(uint64_t row, uint64_t n) const {
-        if (row >= n) {
-            return 0;
-        }
-        const uint64_t i = row / 8;
-        uint32_t v = load_word(i);
-        if (shift != 0) {
-            v = (v >> shift) | (load_word(i + 4) << (32 - shift));
-        }
-        const uint64_t left = n - row;
-        return left >= 32 ? v : v & ((1u << left) - 1);
-    }
-};
-static_assert(sizeof(Mask) == 24);
+constexpr unsigned TILE_ROWS = THREADS * 32; // One packed word per thread.
 
 /// Returns the inclusive sum through this thread in a 256-thread block.
 ///
@@ -92,21 +35,6 @@ __device__ T inclusive_scan_block(T v, T *warp_totals) {
     const T totals = inclusive_scan_warp<WARPS>(lane < WARPS ? warp_totals[lane] : T {0});
     const T carry = __shfl_sync(FULL_MASK, totals, (warp + WARP - 1) % WARP);
     return warp == 0 ? local : carry + local;
-}
-
-/// Returns the number of selected records in tiles before this block.
-///
-/// The buffer starts with tile prefixes, followed by each successive level of group prefixes.
-/// Adding the prefix at each level accounts for all earlier tiles. A single tile needs no buffer.
-__device__ uint64_t tile_output_start(const uint64_t *level) {
-    uint64_t base = 0;
-    unsigned i = blockIdx.x;
-    for (unsigned len = gridDim.x; len > 1; len = (len + THREADS - 1) / THREADS) {
-        base += level[i];
-        level += len;
-        i /= THREADS;
-    }
-    return base;
 }
 
 struct alignas(16) Pair128 {
@@ -206,7 +134,8 @@ __device__ void scatter(Mask mask,
     const unsigned lane = t % WARP;
     const uint64_t first = uint64_t {blockIdx.x} * TILE_ROWS;
     if (t == 0) {
-        base = tile_output_start(levels); // The block scan's barrier also publishes the tile base.
+        // The block scan's barrier also publishes the tile base.
+        base = tile_output_start(levels, blockIdx.x, gridDim.x);
     }
     const uint32_t bits = mask.selection_word(first + t * 32, n);
     const unsigned count = __popc(bits);
@@ -291,14 +220,14 @@ extern "C" __global__ void packed_filter_count(Mask mask, uint64_t n, uint64_t *
     }
 }
 
-/// Writes one count per 1,024-row tile for bounded scatter.
+/// Writes one count per 1,024-row tile for bounded scatter or filtered decode.
 ///
 /// Each warp counts a tile, so one 256-thread block covers up to eight tiles. Extra warps
 /// in the final block write nothing; `counts` only needs an entry for each actual tile.
 extern "C" __global__ void packed_filter_bounded_count(Mask mask, uint64_t n, uint64_t *counts) {
     const unsigned lane = threadIdx.x % WARP;
     const unsigned tile = blockIdx.x * WARPS + threadIdx.x / WARP;
-    const uint64_t first = uint64_t {tile} * BOUNDED_TILE_ROWS;
+    const uint64_t first = uint64_t {tile} * WARP_TILE_ROWS;
     if (first < n) {
         const unsigned total = sum_warp_lanes(__popc(mask.selection_word(first + lane * 32, n)));
         if (lane == 0) {
@@ -322,7 +251,7 @@ extern "C" __global__ void packed_filter_bounded_scatter_4(Mask mask,
     const unsigned t = threadIdx.x;
     const unsigned lane = t % WARP;
     const unsigned warp = t / WARP;
-    const uint64_t first = uint64_t {blockIdx.x} * BOUNDED_TILE_ROWS;
+    const uint64_t first = uint64_t {blockIdx.x} * WARP_TILE_ROWS;
 
     uint64_t sum = 0;
     for (unsigned i = t; i < blockIdx.x; i += THREADS) {

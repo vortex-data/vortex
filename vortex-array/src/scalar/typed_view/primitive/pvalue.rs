@@ -13,7 +13,7 @@ use num_traits::ToPrimitive;
 use num_traits::Zero;
 use num_traits::bounds::LowerBounded;
 use num_traits::bounds::UpperBounded;
-use paste::paste;
+use pastey::paste;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;

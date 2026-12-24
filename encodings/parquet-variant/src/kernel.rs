@@ -13,6 +13,7 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
+use arrow_schema::Schema;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -21,6 +22,8 @@ use parquet_variant_compute::ShreddedSchemaBuilder;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::shred_variant;
 use parquet_variant_compute::variant_get as arrow_variant_get;
+use vortex_aggregates::variant_keys::KeyFilter;
+use vortex_aggregates::variant_keys::VariantKeys;
 use vortex_array::ArrayDataRef;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
@@ -28,7 +31,9 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnVTable;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
+use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
@@ -38,15 +43,15 @@ use vortex_array::arrays::ScalarFn;
 use vortex_array::arrays::Slice;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
-use vortex_array::arrays::dict::TakeExecute;
-use vortex_array::arrays::dict::TakeExecuteAdaptor;
+use vortex_array::arrays::dict::TakeReduce;
+use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::arrays::filter::FilterExecuteAdaptor;
-use vortex_array::arrays::filter::FilterKernel;
+use vortex_array::arrays::filter::FilterReduce;
+use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
-use vortex_array::arrays::slice::SliceExecuteAdaptor;
-use vortex_array::arrays::slice::SliceKernel;
+use vortex_array::arrays::slice::SliceReduce;
+use vortex_array::arrays::slice::SliceReduceAdaptor;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -83,24 +88,75 @@ use crate::ParquetVariantArraySlotsExt;
 use crate::compute::AllNonDistinctParquetVariant;
 use crate::extract::covers;
 use crate::extract::extract;
+use crate::extract::visit_object_keys;
 use crate::shred::shred;
+
+/// A missing or incomplete key filter cannot rule out any lookups.
+#[derive(Debug)]
+struct ParquetVariantKeys;
+
+impl DynAggregateKernel for ParquetVariantKeys {
+    fn try_accumulate(
+        &self,
+        accumulator: &mut dyn DynAccumulator,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<VariantKeys>() else {
+            return Ok(false);
+        };
+        let storage = batch.as_::<ParquetVariant>();
+        let Some(value) = storage.value().filter(|_| storage.typed_value().is_none()) else {
+            acc.fold_partial(None)?;
+            return Ok(true);
+        };
+        let valid = storage
+            .parquet_variant_validity()
+            .execute_mask(batch.len(), ctx)?;
+        let present = value.validity()?.execute_mask(batch.len(), ctx)?;
+        let metadata = storage.metadata().clone().execute::<VarBinViewArray>(ctx)?;
+        let values = value.clone().execute::<VarBinViewArray>(ctx)?;
+        let metadata = metadata.resolved_views();
+        let values = values.resolved_views();
+        let mut keys = KeyFilter::default();
+        for (row, (valid, present)) in valid.iter().zip(present.iter()).enumerate() {
+            if valid
+                && present
+                && visit_object_keys(metadata.bytes(row), values.bytes(row), |name| {
+                    keys.insert(name)
+                })
+                .is_none()
+            {
+                acc.fold_partial(None)?;
+                return Ok(true);
+            }
+        }
+        acc.fold_partial(Some(keys))?;
+        Ok(true)
+    }
+}
 
 pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(
-        Filter.id(),
+    kernels.register_reduce_parent_rule(
+        Filter,
         ParquetVariant,
-        FilterExecuteAdaptor(ParquetVariant),
+        const { &FilterReduceAdaptor(ParquetVariant) },
     );
-    kernels.register_execute_parent_kernel(
-        Slice.id(),
+    kernels.register_reduce_parent_rule(
+        Slice,
         ParquetVariant,
-        SliceExecuteAdaptor(ParquetVariant),
+        const { &SliceReduceAdaptor(ParquetVariant) },
+    );
+    kernels.register_reduce_parent_rule(
+        Dict,
+        ParquetVariant,
+        const { &TakeReduceAdaptor(ParquetVariant) },
     );
     kernels.register_execute_parent_kernel(
         Dict.id(),
         ParquetVariant,
-        TakeExecuteAdaptor(ParquetVariant),
+        TakeReduceAdaptor(ParquetVariant),
     );
     kernels.register_execute_parent_kernel(
         MaskFn.id(),
@@ -120,6 +176,11 @@ pub(crate) fn initialize(session: &VortexSession) {
         JsonExtensionToVariantKernel,
     );
     let aggregates = session.aggregate_fns();
+    aggregates.register_aggregate_kernel(
+        ParquetVariant.id(),
+        Some(VariantKeys.id()),
+        &ParquetVariantKeys,
+    );
     aggregates.register_aggregate_kernel(
         Struct.id(),
         Some(AllNonDistinct.id()),
@@ -218,10 +279,31 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(Some(extracted));
         }
 
+        let session = ctx.session().clone();
+        let arrow = session.arrow();
+        let as_type = to_arrow_as_type(parent.options.dtype(), &arrow)?;
+
+        // An ordered dictionary field omits the enum variants. Arrow builds the dictionary from
+        // the extracted values, so it can omit or reorder variants even in a nested field.
+        if let Some(field) = &as_type
+            && !arrow
+                .from_arrow_field(field)
+                .is_ok_and(|dtype| &dtype == parent.dtype())
+        {
+            return Ok(None);
+        }
+
+        if let Some(field) = &as_type
+            && Schema::new(vec![Arc::clone(field)])
+                .flattened_fields()
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
+        {
+            return Ok(None);
+        }
+
         let arrow_variant = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
         let arrow_input: ArrowArrayRef = Arc::new(arrow_variant.into_inner());
-        let session = ctx.session().clone();
-        let as_type = to_arrow_as_type(parent.options.dtype(), &session.arrow())?;
         let get_options =
             GetOptions::new_with_path(to_parquet_variant_path(parent.options.path())?)
                 .with_as_type(as_type.clone());
@@ -229,17 +311,14 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
         let arrow_output = null_if_decimal_overflows(arrow_variant_get(&arrow_input, get_options)?);
         let output = if parent.options.dtype().is_none_or(DType::is_variant) {
             let arrow_variant_output = ArrowVariantArray::try_new(arrow_output.as_ref())?;
-            ParquetVariant::from_arrow_variant_nullable(
-                &arrow_variant_output,
-                &ctx.session().arrow(),
-            )?
+            ParquetVariant::from_arrow_variant_nullable(&arrow_variant_output, &arrow)?
         } else {
             // Import through the same `as_type` field the cast targeted, so an extension target
             // dtype comes back as that extension rather than as its bare storage type.
             let as_type = as_type.ok_or_else(|| {
                 vortex_err!("a non-variant target dtype must produce an as_type field")
             })?;
-            session.arrow().from_arrow_array(arrow_output, &as_type)?
+            arrow.from_arrow_array(arrow_output, &as_type)?
         };
 
         vortex_ensure_eq!(
@@ -433,12 +512,8 @@ fn to_arrow_as_type(
     }
 }
 
-impl SliceKernel for ParquetVariant {
-    fn slice(
-        array: ArrayView<'_, Self>,
-        range: Range<usize>,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl SliceReduce for ParquetVariant {
+    fn slice(array: ArrayView<'_, Self>, range: Range<usize>) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.slice(range.clone())?;
         let metadata = array.metadata().slice(range.clone())?;
         let value = array.value().map(|v| v.slice(range.clone())).transpose()?;
@@ -449,12 +524,8 @@ impl SliceKernel for ParquetVariant {
     }
 }
 
-impl FilterKernel for ParquetVariant {
-    fn filter(
-        array: ArrayView<'_, Self>,
-        mask: &Mask,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl FilterReduce for ParquetVariant {
+    fn filter(array: ArrayView<'_, Self>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.filter(mask)?;
         let metadata = array.metadata().filter(mask.clone())?;
         let value = array.value().map(|v| v.filter(mask.clone())).transpose()?;
@@ -468,12 +539,8 @@ impl FilterKernel for ParquetVariant {
     }
 }
 
-impl TakeExecute for ParquetVariant {
-    fn take(
-        array: ArrayView<'_, Self>,
-        indices: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<ArrayRef>> {
+impl TakeReduce for ParquetVariant {
+    fn take(array: ArrayView<'_, Self>, indices: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
         let validity = array.validity()?.take(indices)?;
         let mut metadata = array.metadata().take(indices.clone())?;
         // Parquet Variant requires `metadata` to be non-nullable binary. Taking with nullable
@@ -557,6 +624,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
@@ -578,11 +646,15 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::extension::ExtDType;
     use vortex_array::expr::BoundExpression;
     use vortex_array::optimizer::ArrayOptimizer;
+    use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
+    use vortex_enum::Enum;
+    use vortex_enum::EnumMetadata;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
@@ -598,7 +670,7 @@ mod tests {
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
-    use super::TakeExecute;
+    use super::TakeReduce;
     use super::to_arrow_as_type;
     use crate::ParquetVariant;
     use crate::ParquetVariantArraySlotsExt;
@@ -608,6 +680,7 @@ mod tests {
         vortex_functions::initialize(&session);
         crate::initialize(&session);
         vortex_uuid::initialize(&session);
+        vortex_enum::initialize(&session);
         session
     });
 
@@ -618,7 +691,6 @@ mod tests {
     fn to_arrow_as_type_keeps_extension_metadata() -> VortexResult<()> {
         use arrow_schema::extension::ExtensionType;
         use arrow_schema::extension::Uuid as ArrowUuid;
-        use vortex_array::dtype::extension::ExtDType;
         use vortex_uuid::Uuid;
         use vortex_uuid::UuidMetadata;
 
@@ -937,6 +1009,70 @@ mod tests {
     }
 
     #[test]
+    fn test_variant_get_preserves_enum_variants() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![
+            Some(r#"{"kind":"b"}"#), // The second variant appears first.
+            Some(r#"{"kind":"a"}"#), // The third variant never appears.
+        ])?;
+
+        let metadata = EnumMetadata::try_new(["a", "b", "c"])?;
+        let dtype = ExtDType::<Enum>::try_new(metadata, Nullability::Nullable)?;
+        let requested = VortexDType::Extension(dtype.erased());
+
+        // Casting a string to an enum fails even when the string names a variant.
+        let result = execute_variant_get(array, "$.kind", Some(requested.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(requested), 2);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_missing_struct_with_required_enum_field() -> VortexResult<()> {
+        let array = make_unshredded_json_array(vec![Some(r#"{"other":1}"#)])?;
+
+        let metadata = EnumMetadata::try_new(["a"])?;
+        let dtype = ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?;
+        let requested = VortexDType::struct_(
+            [("kind", VortexDType::Extension(dtype.erased()))],
+            Nullability::Nullable,
+        );
+
+        let result = execute_variant_get(array, "$.missing", Some(requested.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(requested), 1);
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_unshredded_as_fieldless_struct() -> VortexResult<()> {
+        let array =
+            make_unshredded_json_array(vec![Some(r#"{"a": {}}"#), Some(r#"{"a": 1}"#), Some("5")])?;
+        let fieldless =
+            VortexDType::struct_(Vec::<(&str, VortexDType)>::new(), Nullability::Nullable);
+        let requested = VortexDType::struct_([("a", fieldless)], Nullability::NonNullable);
+
+        let result = execute_variant_get(array, "$", Some(requested))?;
+
+        let expected = VortexStructArray::try_from_iter_with_validity(
+            [(
+                "a",
+                VortexStructArray::try_new(
+                    FieldNames::default(),
+                    Vec::<ArrayRef>::new(),
+                    3,
+                    Validity::from_iter([true, false, false]),
+                )?
+                .into_array(),
+            )],
+            Validity::from_iter([true, true, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
     fn test_variant_get_unshredded_field_as_variant() -> VortexResult<()> {
         let arr = make_unshredded_json_array(vec![
             Some(r#"{"a": "ok"}"#),
@@ -967,6 +1103,37 @@ mod tests {
         );
         assert_nth_scalar_is_null!(result, 3, &mut ctx);
 
+        Ok(())
+    }
+
+    /// A string does not cast to an enum, so an enum target, alone or in a struct, reads as null.
+    #[rstest]
+    #[case::enum_target(false)]
+    #[case::struct_of_enum_target(true)]
+    fn test_variant_get_unshredded_as_enum(#[case] in_struct: bool) -> VortexResult<()> {
+        let metadata = EnumMetadata::try_new(["enum_0"])?;
+        let enum_dtype = VortexDType::Extension(
+            ExtDType::<Enum>::try_new(metadata, Nullability::NonNullable)?.erased(),
+        );
+        let dtype = if in_struct {
+            VortexDType::Struct(
+                StructFields::new(FieldNames::from([""]), vec![enum_dtype]),
+                Nullability::Nullable,
+            )
+        } else {
+            enum_dtype
+        };
+        let arr = make_unshredded_json_array(vec![
+            Some(r#""enum_0""#),
+            Some(r#""other""#),
+            Some("1"),
+            None,
+        ])?;
+
+        let result = execute_variant_get(arr, "$", Some(dtype.clone()))?;
+
+        let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 
@@ -1285,11 +1452,9 @@ mod tests {
         expected: impl IntoIterator<Item = Option<i32>>,
     ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let executed = array
-            .optimize_ctx(&SESSION)?
-            .execute::<ArrayRef>(&mut ctx)?;
-        let executed_variant = executed.as_::<ParquetVariant>();
-        let typed_value = executed_variant
+        let reduced = array.optimize_ctx(&SESSION)?;
+        let reduced_variant = reduced.as_::<ParquetVariant>();
+        let typed_value = reduced_variant
             .typed_value()
             .ok_or_else(|| vortex_err!("expected typed_value child"))?;
 
@@ -1632,9 +1797,8 @@ mod tests {
         let arr = make_unshredded_array()?;
         let indices = PrimitiveArray::from_option_iter([Some(0u64), None, Some(2)]).into_array();
         let mut ctx = SESSION.create_execution_ctx();
-        let taken =
-            <ParquetVariant as TakeExecute>::take(arr.as_::<ParquetVariant>(), &indices, &mut ctx)?
-                .ok_or_else(|| vortex_err!("ParquetVariant take must return Some"))?;
+        let taken = <ParquetVariant as TakeReduce>::take(arr.as_::<ParquetVariant>(), &indices)?
+            .ok_or_else(|| vortex_err!("ParquetVariant take must return Some"))?;
 
         let pv = taken.as_::<ParquetVariant>();
         assert_eq!(

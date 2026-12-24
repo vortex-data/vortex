@@ -7,6 +7,7 @@
 //! that field in the query result.
 
 mod normalize;
+mod null_runs;
 mod plugin;
 pub(in crate::layouts) mod pruning;
 pub mod writer;
