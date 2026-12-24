@@ -197,6 +197,7 @@ fn bitpack_blocked_primitive<T: NativePType + BitPacking>(
 }
 
 /// Gather the valid values of `array` that are wider than the bit width of their 1024-value block.
+// Keep all the typed loops out of the encoder's fast path when there are no patches.
 #[inline(never)]
 fn gather_blocked_patches(
     array: &PrimitiveArray,
@@ -224,7 +225,8 @@ fn gather_blocked_patches(
 
 #[expect(
     clippy::inline_always,
-    reason = "Inlining into the dispatcher sped up patched encoding and saved 44 KiB in the benchmark"
+    reason = "Each (value, index) type pair has a single call site, so LLVM can share code \
+              across dispatch arms without duplicating the loop."
 )]
 #[inline(always)]
 fn gather_blocked_patches_typed<T, I>(
