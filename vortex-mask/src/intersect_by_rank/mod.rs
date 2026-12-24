@@ -465,9 +465,12 @@ fn intersect_bit_buffers_dispatch(
     true_count: usize,
     self_density: f64,
 ) -> Mask {
-    static KERNEL: CpuKernel<IntersectBuffers> = CpuKernel::new(select_bit_buffers::<Portable>);
+    // SAFETY: `IntersectBuffers` is a higher-ranked thin `unsafe fn` pointer.
+    static KERNEL: CpuKernel<IntersectBuffers> =
+        unsafe { CpuKernel::new(select_bit_buffers::<Portable>) };
+    // SAFETY: `IntersectBuffers` is a higher-ranked thin `unsafe fn` pointer.
     static SPARSE_KERNEL: CpuKernel<IntersectBuffers> =
-        CpuKernel::new(select_bit_buffers::<PortableLoop>);
+        unsafe { CpuKernel::new(select_bit_buffers::<PortableLoop>) };
     let kernel = if self_density < PORTABLE_LOOP_MAX_DENSITY {
         &SPARSE_KERNEL
     } else {
@@ -484,10 +487,12 @@ fn intersect_rank_indices_dispatch(
     mask_indices: &[usize],
     self_density: f64,
 ) -> Mask {
+    // SAFETY: `IntersectRankIndices` is a higher-ranked thin `unsafe fn` pointer.
     static KERNEL: CpuKernel<IntersectRankIndices> =
-        CpuKernel::new(select_rank_indices::<Portable>);
+        unsafe { CpuKernel::new(select_rank_indices::<Portable>) };
+    // SAFETY: `IntersectRankIndices` is a higher-ranked thin `unsafe fn` pointer.
     static SPARSE_KERNEL: CpuKernel<IntersectRankIndices> =
-        CpuKernel::new(select_rank_indices::<PortableLoop>);
+        unsafe { CpuKernel::new(select_rank_indices::<PortableLoop>) };
     let kernel = if self_density < PORTABLE_LOOP_MAX_DENSITY {
         &SPARSE_KERNEL
     } else {
