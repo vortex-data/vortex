@@ -234,6 +234,9 @@ def test_ergonomic_indices_across_file_and_io(indexed_file: tuple[vx.VortexFile,
     for empty in ([], (), range(0), np.array([], dtype=np.int64), pa.array([], type=pa.int64())):
         assert file.to_arrow(indices=empty).read_all().num_rows == 0
 
+    with pytest.raises(RuntimeError, match="exceeds u64::MAX"):
+        file.to_arrow(indices=range(0, 2**65, 2**62))
+
     for bad_values in ([-1, 0], [2, 1], [1, 1], [0, None], range(5, 1, -1), range(-2, 1)):
         with pytest.raises(RuntimeError):
             file.to_arrow(indices=bad_values)  # ty: ignore[invalid-argument-type]

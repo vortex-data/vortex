@@ -865,6 +865,13 @@ fn range_to_row_indices(
         0
     };
 
+    // Python integers are arbitrary precision. A range can have a representable
+    // start, step and length while its last value exceeds u64::MAX.
+    step_u64
+        .checked_mul((len - 1) as u64)
+        .and_then(|delta| start_u64.checked_add(delta))
+        .ok_or_else(|| vortex_err!("row index at position {} exceeds u64::MAX", len - 1))?;
+
     let build = move || {
         let mut out = BufferMut::<u64>::with_capacity(len);
         let mut value = start_u64;
@@ -872,8 +879,8 @@ fn range_to_row_indices(
             out.push(value);
             value = value.wrapping_add(step_u64);
         }
-        // SAFETY: `start_u64 >= 0`, `step_u64 > 0` whenever `len >= 2`, and `stop <= isize::MAX`,
-        // so all pushed elements strictly increase without wrapping.
+        // SAFETY: Multi-element ranges have a positive step, and the last
+        // emitted value was checked above. Only the unused next value may wrap.
         unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) }
     };
 
