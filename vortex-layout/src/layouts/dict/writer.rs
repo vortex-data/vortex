@@ -188,9 +188,12 @@ impl LayoutStrategy for DictStrategy {
             None => (None, None), // empty stream
             Some(sample) => {
                 let mut exec_ctx = session.create_execution_ctx();
-                let compressed = self
+                let probe_compressor = self
                     .probe_compressor
-                    .compress_chunk(&sample, &mut exec_ctx)?;
+                    .fork_write()
+                    .or_else(|| self.probe_compressor.fork())
+                    .unwrap_or_else(|| Arc::clone(&self.probe_compressor));
+                let compressed = probe_compressor.compress_chunk(&sample, &mut exec_ctx)?;
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
@@ -247,7 +250,13 @@ impl LayoutStrategy for DictStrategy {
                 };
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                // Runs of one column share deterministic branches (0 = codes, 1 = values)
+                // within the write's CompressionScope so run 1 reuses run 0's per-column
+                // compressor while sharing write-scoped global state across columns.
+                let ctx2 = ctx
+                    .clone()
+                    .with_child_scope()
+                    .with_compression_branch(0);
                 if let Some((uncompressed, compressed)) = codes_probe {
                     ctx2.backpressure().record_ratio(uncompressed, compressed);
                 }
@@ -265,7 +274,10 @@ impl LayoutStrategy for DictStrategy {
 
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                let ctx2 = ctx
+                    .clone()
+                    .with_child_scope()
+                    .with_compression_branch(1);
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let dtype2 = dtype2.clone();
                 let session2 = session.clone();

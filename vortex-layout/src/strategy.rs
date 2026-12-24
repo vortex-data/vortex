@@ -13,6 +13,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::LayoutId;
 use crate::LayoutRef;
+use crate::layouts::compressed::CompressionScope;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -28,6 +29,7 @@ pub struct LayoutWriterContext {
     allowed_aggregates: Option<Arc<HashSet<AggregateFnId>>>,
     allowed_layouts: Option<Arc<HashSet<LayoutId>>>,
     backpressure: Backpressure,
+    compression_scope: CompressionScope,
 }
 
 impl LayoutWriterContext {
@@ -43,6 +45,7 @@ impl LayoutWriterContext {
             allowed_aggregates: None,
             allowed_layouts: None,
             backpressure,
+            compression_scope: CompressionScope::new(),
         }
     }
 
@@ -81,6 +84,19 @@ impl LayoutWriterContext {
         self.allowed_layouts
             .as_ref()
             .is_none_or(|allowed| allowed.contains(layout))
+    }
+
+    /// Derives a child context scoped to a deterministic logical sub-stream `branch`, so sibling
+    /// streams with the same dtype each keep their own forked column compressor while still
+    /// sharing this write's global compression state.
+    pub(crate) fn with_compression_branch(&self, branch: u64) -> Self {
+        let mut child = self.clone();
+        child.compression_scope = child.compression_scope.child(branch);
+        child
+    }
+
+    pub(crate) fn compression_scope(&self) -> &CompressionScope {
+        &self.compression_scope
     }
 
     /// Returns the array serialization context.

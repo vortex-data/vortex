@@ -12,6 +12,8 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
@@ -88,7 +90,9 @@ use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
+use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::PlanReuseOptions;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::string::StringDictScheme;
 use vortex_buffer::Buffer;
@@ -132,10 +136,12 @@ use vortex_io::VortexWrite;
 use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
+use vortex_io::session::RuntimeSessionExt;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::compressed::CompressorPlugin;
 use vortex_layout::layouts::constant::ConstantStrategy;
 use vortex_layout::layouts::dict::DictLayoutEncoding;
 use vortex_layout::layouts::file_stats::AggregateStats;
@@ -4933,5 +4939,112 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_writer_isolates_stateful_plugins_even_when_reuse_is_disabled() -> VortexResult<()> {
+    struct TrackFork {
+        compressor: BtrBlocksCompressor,
+        forked: Arc<AtomicBool>,
+    }
+
+    impl CompressorPlugin for TrackFork {
+        fn compress_chunk(
+            &self,
+            chunk: &ArrayRef,
+            ctx: &mut ExecutionCtx,
+        ) -> VortexResult<ArrayRef> {
+            self.compressor.compress_chunk(chunk, ctx)
+        }
+
+        fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+            let forked = self.compressor.fork();
+            self.forked.store(forked.is_some(), Ordering::Relaxed);
+            forked
+        }
+    }
+
+    for opt_out in [false, true] {
+        let forked = Arc::new(AtomicBool::new(false));
+        let mut builder = crate::WriteStrategyBuilder::from_session(&SESSION)
+            .with_compressor(TrackFork {
+                compressor: BtrBlocksCompressor::from_session(&SESSION),
+                forked: Arc::clone(&forked),
+            })
+            .with_row_block_size(256)
+            .with_data_block_target_bytes(None);
+        if opt_out {
+            builder = builder.with_plan_reuse(None);
+        }
+        let input = PrimitiveArray::from_iter(0..1024i64).into_array();
+        SESSION
+            .write_options()
+            .with_strategy(builder.build())
+            .write(&mut Vec::new(), input.to_array_stream())
+            .await?;
+        assert!(forked.load(Ordering::Relaxed));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_writer_plan_reuse_roundtrip_concurrent() -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>()
+        .with_handle(TokioRuntime::current());
+    crate::register_default_encodings(&session);
+    crate::enable_all_registered_array_encodings(&session);
+
+    let chunks: Vec<ArrayRef> = (0..24u64)
+        .map(|chunk_idx| {
+            let values: Buffer<i64> = (0..4096i64)
+                .map(|i| {
+                    if chunk_idx < 10 {
+                        (i * 7) % 8
+                    } else {
+                        chunk_idx as i64 * 100_000 + i * 1_000_003
+                    }
+                })
+                .collect();
+            PrimitiveArray::new(values, Validity::NonNullable).into_array()
+        })
+        .collect();
+    let dtype = chunks[0].dtype().clone();
+    let expected = ChunkedArray::try_new(chunks.clone(), dtype.clone())?.into_array();
+
+    for plan_reuse in [
+        Some(
+            PlanReuseOptions::default()
+                .with_challenge_after(Some(4))
+                .with_max_ratio_deviation(0.1)?,
+        ),
+        None,
+    ] {
+        let strategy = crate::WriteStrategyBuilder::from_session(&session)
+            .with_plan_reuse(plan_reuse)
+            .with_row_block_size(4096)
+            .with_data_block_target_bytes(None)
+            .build();
+        let stream = ArrayStreamExt::boxed(ArrayStreamAdapter::new(
+            dtype.clone(),
+            futures::stream::iter(chunks.clone().into_iter().map(Ok)),
+        ));
+        let mut buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .with_strategy(strategy)
+            .write(&mut buf, stream)
+            .await?;
+        let actual = session
+            .open_options()
+            .open_buffer(buf)?
+            .scan()?
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        assert_arrays_eq!(actual, expected, &mut session.create_execution_ctx());
+    }
     Ok(())
 }
