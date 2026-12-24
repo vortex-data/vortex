@@ -7,6 +7,7 @@ use std::slice;
 use num_traits::AsPrimitive;
 use vortex_buffer::BufferMut;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteRepr;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -309,7 +310,7 @@ fn float_to_int(array: ArrayView<'_, Primitive>, to: PType) -> ByteBuffer {
 fn convert_buffer<A, B>(src: &[A]) -> ByteBuffer
 where
     A: AsPrimitive<B>,
-    B: Copy + 'static,
+    B: ByteRepr,
 {
     let len = src.len();
     let mut out = BufferMut::<B>::with_capacity(len);
