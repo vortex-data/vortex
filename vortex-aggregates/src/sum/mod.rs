@@ -47,7 +47,9 @@ pub(crate) use self::primitive::sum_unsigned_all;
 /// See [`Sum`] for details.
 pub fn sum(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> {
     // Short-circuit using cached array statistics.
-    if let Precision::Exact(sum_scalar) = array.statistics().get(Stat::Sum) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(sum_scalar) = array.statistics().get(Stat::Sum)
+    {
         return Ok(sum_scalar);
     }
 
@@ -187,11 +189,14 @@ impl AggregateFnVTable for Sum {
         args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
         // NaN-aware shortcircuits only apply to NaN-including float sums; everything else takes
         // the default dispatch path.
-        if args.options.skip_nans || !matches!(partial.current, Some(SumState::Float(_))) {
+        if ctx.ignore_stats()
+            || args.options.skip_nans
+            || !matches!(partial.current, Some(SumState::Float(_)))
+        {
             return Ok(false);
         }
         match batch.statistics().get_as::<u64>(Stat::NaNCount) {

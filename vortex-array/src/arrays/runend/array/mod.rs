@@ -14,6 +14,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::ops::Range;
 
+use num_traits::ToPrimitive;
 use vortex_error::VortexExpect as _;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -31,6 +32,7 @@ use crate::ArrayId;
 use crate::ArrayParts;
 use crate::ArrayRef;
 use crate::ArrayView;
+use crate::Canonical;
 use crate::EqMode;
 use crate::ExecutionCtx;
 use crate::ExecutionResult;
@@ -45,8 +47,7 @@ use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
 use crate::arrays::listview::ListViewArraySlotsExt;
-#[cfg(debug_assertions)]
-use crate::arrays::primitive::integer_is_strict_sorted;
+use crate::arrays::primitive::is_strict_sorted_slice;
 use crate::arrays::runend::compress::runend_decode_decimal;
 use crate::arrays::runend::compress::runend_decode_primitive;
 use crate::arrays::runend::compress::runend_decode_varbinview;
@@ -59,6 +60,8 @@ use crate::arrays::runend::ops::find_slice_end_index;
 use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::PType;
+use crate::dtype::UnsignedPType;
+use crate::match_each_unsigned_integer_ptype;
 use crate::require_child;
 use crate::validity::Validity;
 use crate::vtable::VTable;
@@ -154,6 +157,9 @@ impl VTable for RunEnd {
     }
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
+        if array.is_empty() {
+            return Ok(ExecutionResult::done(Canonical::empty(array.dtype())));
+        }
         let array = require_child!(array, array.ends(), RunEndSlots::ENDS => Primitive);
         let array = require_child!(array, array.values(), RunEndSlots::VALUES => AnyCanonical);
         run_end_canonicalize(array, ctx).map(ExecutionResult::done)
@@ -266,8 +272,23 @@ impl RunEnd {
         values: ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<RunEndArray> {
-        let len = RunEndData::logical_len_from_ends(&ends, ctx)?;
-        RunEndData::validate_parts(&ends, &values, 0, len, ctx)?;
+        let len = if ends.is_host() {
+            // Validate dtype/length and materialize host ends once to both check strict
+            // monotonicity and infer the logical length without extra scalar probes.
+            RunEndData::validate_shape(&ends, &values, 0, 0)?;
+            if ends.is_empty() {
+                0
+            } else {
+                let ends_primitive = ends.clone().execute::<PrimitiveArray>(ctx)?;
+                match_each_unsigned_integer_ptype!(ends_primitive.ptype(), |P| {
+                    validate_run_ends_and_infer_len(ends_primitive.as_slice::<P>())?
+                })
+            }
+        } else {
+            let len = RunEndData::logical_len_from_ends(&ends, ctx)?;
+            RunEndData::validate_shape(&ends, &values, 0, len)?;
+            len
+        };
         let dtype = values.dtype().clone();
         let slots = RunEndSlots { ends, values }.into_slots();
         let data = RunEndData::new(0);
@@ -336,45 +357,28 @@ impl RunEndData {
         length: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        if !Self::validate_shape(ends, values, offset, length)? {
+        Self::validate_shape(ends, values, offset, length)?;
+
+        // Skip host-only validation when there are no runs or ends are not host-resident.
+        if ends.is_empty() || !ends.is_host() {
             return Ok(());
         }
 
-        #[cfg(debug_assertions)]
-        {
-            // Run ends must be strictly sorted for binary search to work correctly.
-            let pre_validation = ends.statistics().to_owned();
-
-            let is_sorted = integer_is_strict_sorted(ends, ctx)?;
-
-            // Preserve the original statistics since computing sortedness may have cached new ones.
-            // We don't want to run with different stats in debug mode and outside.
-            ends.statistics().inherit(pre_validation.iter());
-            debug_assert!(is_sorted);
-        }
-
-        // Skip host-only validation when ends are not host-resident.
-        if !ends.is_host() {
-            return Ok(());
-        }
-
-        let first_run_end = if offset == 0 {
-            0
-        } else {
-            usize::try_from(&ends.execute_scalar(0, ctx)?)?
-        };
-        let last_run_end = usize::try_from(&ends.execute_scalar(ends.len() - 1, ctx)?)?;
-        Self::validate_run_end_bounds(first_run_end, last_run_end, offset, length)
+        // Run ends must be strictly increasing for binary search and decoding to work correctly.
+        // Materialize once directly rather than going through cached statistics or scalar probes.
+        let ends_primitive = ends.clone().execute::<PrimitiveArray>(ctx)?;
+        match_each_unsigned_integer_ptype!(ends_primitive.ptype(), |P| {
+            validate_run_ends_slice(ends_primitive.as_slice::<P>(), offset, length)
+        })
     }
 
-    /// Validates the dtypes and lengths of the parts. Returns `false` when there are no runs to
-    /// check against `offset..offset + length`.
+    /// Validates the dtypes and lengths of the parts.
     fn validate_shape(
         ends: &ArrayRef,
         values: &ArrayRef,
         offset: usize,
         length: usize,
-    ) -> VortexResult<bool> {
+    ) -> VortexResult<()> {
         // DType validation
         vortex_ensure!(
             ends.dtype().is_unsigned_int() && !ends.dtype().is_nullable(),
@@ -387,11 +391,9 @@ impl RunEndData {
         if ends.is_empty() {
             vortex_ensure_eq!(offset, 0, "non-zero offset provided for empty RunEndArray");
             vortex_ensure_eq!(length, 0, "non-zero length provided for empty RunEndArray");
-            return Ok(false);
         }
 
-        // Zero-length logical slices may retain run metadata from the source array.
-        Ok(length != 0)
+        Ok(())
     }
 
     /// Validates that the first and last run ends cover `offset..offset + length`.
@@ -414,6 +416,44 @@ impl RunEndData {
 
         Ok(())
     }
+}
+
+fn validate_run_ends_and_infer_len<P: UnsignedPType>(ends: &[P]) -> VortexResult<usize> {
+    vortex_ensure!(
+        is_strict_sorted_slice(ends),
+        "Run ends must be strictly increasing"
+    );
+    ends.last()
+        .and_then(ToPrimitive::to_usize)
+        .ok_or_else(|| vortex_err!("Last run end does not fit in usize"))
+}
+
+fn validate_run_ends_slice<P: UnsignedPType>(
+    ends: &[P],
+    offset: usize,
+    length: usize,
+) -> VortexResult<()> {
+    vortex_ensure!(
+        is_strict_sorted_slice(ends),
+        "Run ends must be strictly increasing"
+    );
+
+    // Zero-length logical slices may retain run metadata from the source array.
+    if length == 0 {
+        return Ok(());
+    }
+
+    let first_run_end = if offset == 0 {
+        0
+    } else {
+        ends[0]
+            .to_usize()
+            .ok_or_else(|| vortex_err!("First run end does not fit in usize"))?
+    };
+    let last_run_end = ends[ends.len() - 1]
+        .to_usize()
+        .ok_or_else(|| vortex_err!("Last run end does not fit in usize"))?;
+    RunEndData::validate_run_end_bounds(first_run_end, last_run_end, offset, length)
 }
 
 impl RunEndData {
@@ -612,6 +652,8 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::i256;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
     use crate::validity::Validity;
     use crate::vtable::VTable;
 
@@ -1087,5 +1129,159 @@ mod tests {
             err.to_string().contains("overflowed usize"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_deserialize_rejects_unsorted_ends() -> VortexResult<()> {
+        let ends = buffer![5u32, 3, 10].into_array();
+        // Even forged statistics on untrusted deserialized children must not bypass validation.
+        ends.statistics()
+            .set(Stat::IsStrictSorted, Precision::exact(true));
+        let values = buffer![1i32, 2, 3].into_array();
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![ends, values];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                10,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Run ends must be strictly increasing")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_rejects_duplicate_ends() -> VortexResult<()> {
+        let ends = buffer![2u32, 2, 5].into_array();
+        let values = buffer![1i32, 2, 3].into_array();
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![ends, values];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                5,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Run ends must be strictly increasing")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_length_rejects_unsorted_ends() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        // `logical_len_from_ends` reads the last end `0`, so length is 0 with non-empty ends.
+        let err = RunEnd::try_new(
+            buffer![5u32, 0].into_array(),
+            buffer![1i32, 2].into_array(),
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Run ends must be strictly increasing"),
+            "unexpected error: {err}"
+        );
+
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 0,
+        }
+        .encode_to_vec();
+        let children = vec![
+            buffer![4u32, 2, 6].into_array(),
+            buffer![1i32, 2, 3].into_array(),
+        ];
+        let result = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                0,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        );
+        assert!(result.is_err_and(|err| {
+            err.to_string()
+                .contains("Run ends must be strictly increasing")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_length_with_offset_past_first_run_end_executes_empty() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = buffer![3u32, 5, 8].into_array();
+        let values = buffer![10i32, 20, 30].into_array();
+        let expected = PrimitiveArray::empty::<i32>(Nullability::NonNullable).into_array();
+
+        let arr = RunEnd::try_new_offset_length(ends.clone(), values.clone(), 8, 0, &mut ctx)?;
+        assert_arrays_eq!(arr, expected, &mut ctx);
+
+        let metadata = RunEndMetadata {
+            ends_ptype: PType::U32 as i32,
+            num_runs: 3,
+            offset: 8,
+        }
+        .encode_to_vec();
+        let children = vec![ends, values];
+        let deserialized = ArrayPlugin::deserialize(
+            &RunEnd,
+            ArrayDeserialization::new(
+                VTable::id(&RunEnd),
+                &DType::Primitive(PType::I32, Nullability::NonNullable),
+                0,
+                &metadata,
+                &[],
+                &children,
+            ),
+            &SESSION,
+        )?;
+        assert_arrays_eq!(deserialized, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_does_not_mutate_ends_stats() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let ends = buffer![2u32, 4, 6].into_array();
+        let values = buffer![1i32, 2, 3].into_array();
+
+        let arr = RunEnd::try_new(ends.clone(), values, &mut ctx)?;
+        assert_eq!(arr.len(), 6);
+        assert!(ends.statistics().to_owned().is_empty());
+        Ok(())
     }
 }

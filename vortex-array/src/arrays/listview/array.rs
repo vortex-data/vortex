@@ -6,8 +6,10 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use num_traits::AsPrimitive;
+use num_traits::NumCast;
 use num_traits::ToPrimitive;
 use vortex_buffer::BitBufferMut;
+use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -34,11 +36,13 @@ use crate::arrays::primitive::integer_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
+use crate::dtype::UnsignedPType;
 use crate::match_each_integer_ptype;
 use crate::match_each_signed_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
 use crate::optimizer::ArrayOptimizer;
 use crate::scalar::NumericOperator;
+use crate::stats::Precision;
 use crate::stats::Stat;
 use crate::validity::Validity;
 
@@ -278,8 +282,8 @@ impl ListViewData {
             let sizes_primitive =
                 sizes_primitive.reinterpret_cast(sizes_primitive.ptype().to_unsigned());
 
-            // Validate the `offsets` and `sizes` arrays.
-            match_each_unsigned_integer_ptype!(offsets_primitive.ptype(), |O| {
+            // Validate the `offsets` and `sizes` arrays and compute verified bounds in one pass.
+            let bounds = match_each_unsigned_integer_ptype!(offsets_primitive.ptype(), |O| {
                 match_each_unsigned_integer_ptype!(sizes_primitive.ptype(), |S| {
                     let offsets_slice = offsets_primitive.as_slice::<O>();
                     let sizes_slice = sizes_primitive.as_slice::<S>();
@@ -288,9 +292,24 @@ impl ListViewData {
                         offsets_slice,
                         sizes_slice,
                         elements.len() as u64,
-                    )?;
+                    )
                 })
-            });
+            })?;
+
+            // Overwrite cached Min/Max statistics with the verified bounds so untrusted wire
+            // statistics on `offsets` or `sizes` cannot mislead later consumers.
+            match bounds {
+                Some(bounds) => {
+                    set_verified_bounds(offsets, bounds.min_offset, bounds.max_offset);
+                    set_verified_bounds(sizes, bounds.min_size, bounds.max_size);
+                }
+                None => {
+                    offsets.statistics().clear(Stat::Min);
+                    offsets.statistics().clear(Stat::Max);
+                    sizes.statistics().clear(Stat::Min);
+                    sizes.statistics().clear(Stat::Max);
+                }
+            }
         }
 
         Ok(())
@@ -544,32 +563,109 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
             return Ok((start, end));
         }
 
-        let offsets_bounds =
-            integer_bounds(self.offsets(), ctx)?.vortex_expect("non-empty offsets have bounds");
-        let start = usize::try_from(offsets_bounds.min).vortex_expect("offsets are non-negative");
-        let max_offset =
-            usize::try_from(offsets_bounds.max).vortex_expect("offsets are non-negative");
-
         let elements_len = self.elements().len();
+        if self.offsets().is_host() && self.sizes().is_host() {
+            let offsets_primitive = self.offsets().clone().execute::<PrimitiveArray>(ctx)?;
+            ensure_non_negative_integers(&offsets_primitive)?;
+            let offsets_unsigned =
+                offsets_primitive.reinterpret_cast(offsets_primitive.ptype().to_unsigned());
+
+            if let Some(constant) = self.sizes().as_opt::<Constant>() {
+                let (start_u64, max_offset_u64) =
+                    match_each_unsigned_integer_ptype!(offsets_unsigned.ptype(), |O| {
+                        min_max_unsigned_slice(offsets_unsigned.as_slice::<O>())
+                    });
+                let start = usize::try_from(start_u64)
+                    .map_err(|_| vortex_err!("offset minimum {start_u64} must fit in usize"))?;
+                let max_offset = usize::try_from(max_offset_u64).map_err(|_| {
+                    vortex_err!("offset maximum {max_offset_u64} must fit in usize")
+                })?;
+                vortex_ensure!(
+                    max_offset <= elements_len,
+                    "offset maximum {max_offset} exceeds elements length {elements_len}"
+                );
+                let size = constant
+                    .scalar()
+                    .as_primitive()
+                    .as_::<usize>()
+                    .ok_or_else(|| vortex_err!("constant size must fit in usize"))?;
+                let end = max_offset
+                    .checked_add(size)
+                    .ok_or_else(|| vortex_err!("offset + size overflowed usize"))?;
+                vortex_ensure!(
+                    end <= elements_len,
+                    "offset + size ({end}) exceeds elements length {elements_len}"
+                );
+                return Ok((start, end));
+            }
+
+            let sizes_primitive = self.sizes().clone().execute::<PrimitiveArray>(ctx)?;
+            ensure_non_negative_integers(&sizes_primitive)?;
+            let sizes_unsigned =
+                sizes_primitive.reinterpret_cast(sizes_primitive.ptype().to_unsigned());
+
+            let (start_u64, end_u64) =
+                match_each_unsigned_integer_ptype!(offsets_unsigned.ptype(), |O| {
+                    match_each_unsigned_integer_ptype!(sizes_unsigned.ptype(), |S| {
+                        compute_referenced_bounds::<O, S>(
+                            offsets_unsigned.as_slice::<O>(),
+                            sizes_unsigned.as_slice::<S>(),
+                            elements_len as u64,
+                        )
+                    })
+                })?;
+            let start = usize::try_from(start_u64)
+                .map_err(|_| vortex_err!("offset minimum {start_u64} must fit in usize"))?;
+            let end = usize::try_from(end_u64)
+                .map_err(|_| vortex_err!("max `offset + size` must fit in usize"))?;
+            return Ok((start, end));
+        }
+
+        let offsets_bounds = ctx
+            .without_stats(|ctx| integer_bounds(self.offsets(), ctx))?
+            .ok_or_else(|| vortex_err!("non-empty offsets have no bounds"))?;
+        let start = usize::try_from(offsets_bounds.min)
+            .map_err(|_| vortex_err!("offset minimum {} must fit in usize", offsets_bounds.min))?;
+        let max_offset = usize::try_from(offsets_bounds.max)
+            .map_err(|_| vortex_err!("offset maximum {} must fit in usize", offsets_bounds.max))?;
+
+        vortex_ensure!(
+            max_offset <= elements_len,
+            "offset maximum {max_offset} exceeds elements length {elements_len}"
+        );
         if max_offset == elements_len {
             return Ok((start, elements_len));
         }
         if start == max_offset {
             let max_size = usize::try_from(
-                integer_bounds(self.sizes(), ctx)?
-                    .vortex_expect("non-empty sizes have a maximum")
+                ctx.without_stats(|ctx| integer_bounds(self.sizes(), ctx))?
+                    .ok_or_else(|| vortex_err!("non-empty sizes have no bounds"))?
                     .max,
             )
-            .vortex_expect("sizes are non-negative");
-            return Ok((start, start + max_size));
+            .map_err(|_| vortex_err!("size maximum must fit in usize"))?;
+            let end = start
+                .checked_add(max_size)
+                .ok_or_else(|| vortex_err!("offset + size overflowed usize"))?;
+            vortex_ensure!(
+                end <= elements_len,
+                "offset + size ({end}) exceeds elements length {elements_len}"
+            );
+            return Ok((start, end));
         }
         if let Some(constant) = self.sizes().as_opt::<Constant>() {
             let size = constant
                 .scalar()
                 .as_primitive()
                 .as_::<usize>()
-                .vortex_expect("sizes are non-negative");
-            return Ok((start, max_offset + size));
+                .ok_or_else(|| vortex_err!("constant size must fit in usize"))?;
+            let end = max_offset
+                .checked_add(size)
+                .ok_or_else(|| vortex_err!("offset + size overflowed usize"))?;
+            vortex_ensure!(
+                end <= elements_len,
+                "offset + size ({end}) exceeds elements length {elements_len}"
+            );
+            return Ok((start, end));
         }
 
         // Only widen `offsets` / `sizes` when `elements_len` cannot fit in their existing integer
@@ -587,12 +683,17 @@ pub trait ListViewArrayExt: TypedArrayRef<ListView> {
         let add_dtype = DType::from(add_ptype);
         let offsets = self.offsets().cast(add_dtype.clone())?;
         let sizes = self.sizes().cast(add_dtype)?;
+        let ends = offsets.numeric(sizes, NumericOperator::Add)?;
         let end = usize::try_from(
-            integer_bounds(&offsets.numeric(sizes, NumericOperator::Add)?, ctx)?
-                .vortex_expect("non-empty array has a maximum")
+            ctx.without_stats(|ctx| integer_bounds(&ends, ctx))?
+                .ok_or_else(|| vortex_err!("non-empty array has no bounds"))?
                 .max,
         )
-        .vortex_expect("max `offset + size` must fit in a usize");
+        .map_err(|_| vortex_err!("max `offset + size` must fit in usize"))?;
+        vortex_ensure!(
+            end <= elements_len,
+            "max `offset + size` ({end}) exceeds elements length {elements_len}"
+        );
 
         Ok((start, end))
     }
@@ -703,60 +804,190 @@ fn ensure_non_negative_integers(array: &PrimitiveArray) -> VortexResult<()> {
     }
 
     match_each_signed_integer_ptype!(array.ptype(), |P| {
-        vortex_ensure!(
-            array.as_slice::<P>().iter().all(|&v| v >= 0),
-            "cannot have negative values"
-        );
+        let slice = array.as_slice::<P>();
+        let mut or_bits: P = 0;
+        for &value in slice {
+            or_bits |= value;
+        }
+        vortex_ensure!(or_bits >= 0, "cannot have negative values");
     });
 
     Ok(())
 }
 
-/// Helper function to validate `offsets` and `sizes` with specific types.
+fn min_max_unsigned_slice<O: UnsignedPType + Into<u64>>(slice: &[O]) -> (u64, u64) {
+    debug_assert!(!slice.is_empty());
+    let mut min_val = slice[0];
+    let mut max_val = slice[0];
+    for &value in &slice[1..] {
+        min_val = min_val.min(value);
+        max_val = max_val.max(value);
+    }
+    (min_val.into(), max_val.into())
+}
+
+fn compute_referenced_bounds<O, S>(
+    offsets_slice: &[O],
+    sizes_slice: &[S],
+    elements_len: u64,
+) -> VortexResult<(u64, u64)>
+where
+    O: UnsignedPType + Into<u64>,
+    S: UnsignedPType + Into<u64>,
+{
+    debug_assert_eq!(offsets_slice.len(), sizes_slice.len());
+    debug_assert!(!offsets_slice.is_empty());
+
+    let mut min_offset = offsets_slice[0];
+    let mut max_end = 0u64;
+    let mut overflowed = false;
+
+    if const { size_of::<O>() < 8 && size_of::<S>() < 8 } {
+        for (&offset, &size) in offsets_slice.iter().zip(sizes_slice) {
+            min_offset = min_offset.min(offset);
+            let end = offset.into() + size.into();
+            max_end = max_end.max(end);
+        }
+    } else {
+        for (&offset, &size) in offsets_slice.iter().zip(sizes_slice) {
+            min_offset = min_offset.min(offset);
+            let offset_u64: u64 = offset.into();
+            let size_u64: u64 = size.into();
+            let end = offset_u64.wrapping_add(size_u64);
+            overflowed |= end < offset_u64;
+            max_end = max_end.max(end);
+        }
+    }
+
+    if overflowed || max_end > elements_len {
+        return Err(find_invalid_offset_and_size(
+            offsets_slice,
+            sizes_slice,
+            elements_len,
+        ));
+    }
+
+    Ok((min_offset.into(), max_end))
+}
+
+/// Overwrites `Stat::Min` and `Stat::Max` on an integer array with verified bounds.
+fn set_verified_bounds(array: &ArrayRef, min: u64, max: u64) {
+    let stats = array.statistics();
+    match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
+        let min = <P as NumCast>::from(min).vortex_expect("verified bound fits in array ptype");
+        let max = <P as NumCast>::from(max).vortex_expect("verified bound fits in array ptype");
+        stats.set(Stat::Min, Precision::exact(min));
+        stats.set(Stat::Max, Precision::exact(max));
+    });
+}
+
+struct ValidatedListViewBounds {
+    min_offset: u64,
+    max_offset: u64,
+    min_size: u64,
+    max_size: u64,
+}
+
+/// Helper function to validate `offsets` and `sizes` with specific types, returning verified
+/// offset and size bounds when non-empty.
 fn validate_offsets_and_sizes<O, S>(
     offsets_slice: &[O],
     sizes_slice: &[S],
     elements_len: u64,
-) -> VortexResult<()>
+) -> VortexResult<Option<ValidatedListViewBounds>>
 where
-    O: IntegerPType,
-    S: IntegerPType,
+    O: UnsignedPType + Into<u64>,
+    S: UnsignedPType + Into<u64>,
 {
     debug_assert_eq!(offsets_slice.len(), sizes_slice.len());
 
-    for i in 0..offsets_slice.len() {
-        let offset = offsets_slice[i];
-        let size = sizes_slice[i];
+    if offsets_slice.is_empty() {
+        return Ok(None);
+    }
 
-        let offset_u64 = offset
-            .to_u64()
-            .ok_or_else(|| vortex_err!("offset[{i}] = {offset:?} cannot be converted to u64"))?;
+    let mut min_offset = offsets_slice[0];
+    let mut max_offset = offsets_slice[0];
+    let mut min_size = sizes_slice[0];
+    let mut max_size = sizes_slice[0];
+    let mut max_end = 0u64;
+    let mut overflowed = false;
 
-        let size_u64 = size
-            .to_u64()
-            .ok_or_else(|| vortex_err!("size[{i}] = {size:?} cannot be converted to u64"))?;
+    if const { size_of::<O>() < 8 && size_of::<S>() < 8 } {
+        for (&offset, &size) in offsets_slice.iter().zip(sizes_slice) {
+            min_offset = min_offset.min(offset);
+            max_offset = max_offset.max(offset);
+            min_size = min_size.min(size);
+            max_size = max_size.max(size);
+            let end = offset.into() + size.into();
+            max_end = max_end.max(end);
+        }
+    } else {
+        for (&offset, &size) in offsets_slice.iter().zip(sizes_slice) {
+            min_offset = min_offset.min(offset);
+            max_offset = max_offset.max(offset);
+            min_size = min_size.min(size);
+            max_size = max_size.max(size);
+            let offset_u64: u64 = offset.into();
+            let size_u64: u64 = size.into();
+            let end = offset_u64.wrapping_add(size_u64);
+            overflowed |= end < offset_u64;
+            max_end = max_end.max(end);
+        }
+    }
 
-        // Check for overflow when adding offset + size.
-        let end = offset_u64.checked_add(size_u64).ok_or_else(|| {
-            vortex_err!("offset[{i}] ({offset_u64}) + size[{i}] ({size_u64}) would overflow u64")
-        })?;
+    if overflowed || max_end > elements_len {
+        return Err(find_invalid_offset_and_size(
+            offsets_slice,
+            sizes_slice,
+            elements_len,
+        ));
+    }
 
-        if offset_u64 == elements_len {
-            vortex_ensure_eq!(
-                size_u64,
-                0,
-                "views to the end of the elements array (length {elements_len}) must have size 0",
+    Ok(Some(ValidatedListViewBounds {
+        min_offset: min_offset.into(),
+        max_offset: max_offset.into(),
+        min_size: min_size.into(),
+        max_size: max_size.into(),
+    }))
+}
+
+#[cold]
+#[inline(never)]
+fn find_invalid_offset_and_size<O, S>(
+    offsets_slice: &[O],
+    sizes_slice: &[S],
+    elements_len: u64,
+) -> VortexError
+where
+    O: UnsignedPType + Into<u64>,
+    S: UnsignedPType + Into<u64>,
+{
+    for (idx, (&offset, &size)) in offsets_slice.iter().zip(sizes_slice).enumerate() {
+        let offset_u64: u64 = offset.into();
+        let size_u64: u64 = size.into();
+
+        let Some(end) = offset_u64.checked_add(size_u64) else {
+            return vortex_err!(
+                "offset[{idx}] ({offset_u64}) + size[{idx}] ({size_u64}) would overflow u64"
+            );
+        };
+
+        if offset_u64 == elements_len && size_u64 != 0 {
+            return vortex_err!(
+                "views to the end of the elements array (length {elements_len}) must have size 0, \
+                 got {size_u64}"
             );
         }
 
-        vortex_ensure!(
-            end <= elements_len,
-            "offset[{i}] + size[{i}] = {offset_u64} + {size_u64} = {end} \
-            exceeds elements length {elements_len}",
-        );
+        if end > elements_len {
+            return vortex_err!(
+                "offset[{idx}] + size[{idx}] = {offset_u64} + {size_u64} = {end} \
+                exceeds elements length {elements_len}"
+            );
+        }
     }
 
-    Ok(())
+    vortex_err!("offset + size exceeds elements length {elements_len}")
 }
 
 /// Helper function to validate if the `ListViewArray` components are actually zero-copyable to

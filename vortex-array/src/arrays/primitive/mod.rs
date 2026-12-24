@@ -15,6 +15,8 @@ pub(crate) use integer_bounds::SessionMinMax;
 pub use integer_bounds::integer_bounds;
 pub use integer_bounds::integer_is_sorted;
 pub use integer_bounds::integer_is_strict_sorted;
+pub(crate) use integer_bounds::is_sorted_slice;
+pub(crate) use integer_bounds::is_strict_sorted_slice;
 pub(crate) use integer_bounds::session_min_max;
 pub use vtable::PrimitiveArray;
 
