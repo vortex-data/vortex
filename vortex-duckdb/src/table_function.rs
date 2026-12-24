@@ -37,6 +37,7 @@ use vortex::expr::BoundExpression;
 use vortex::expr::Expression;
 use vortex::expr::col;
 use vortex::expr::proto::ExprSerializeProtoExt;
+use vortex::io::filesystem::FileGeneration;
 use vortex::proto::expr as expr_pb;
 use vortex::scalar::Scalar;
 use vortex::scan::analysis::referenced_field_paths;
@@ -98,6 +99,11 @@ pub(crate) struct BindState {
     pub aggregates: Vec<ColumnAggregate>,
     // Any of files present in scan lack a footer
     pub no_footer_caches: bool,
+    // Object store generations that the partition statistics lookup read, by DuckDB file path.
+    // The first open of each file takes its generation, so that it does not send a second HEAD.
+    // A later execution of the same bind, such as a prepared statement, finds no generation and
+    // reads it again. They are not serialized.
+    pub file_generations: Arc<Mutex<HashMap<String, FileGeneration>>>,
 }
 assert_impl_all!(BindState: Send, Clone);
 
@@ -111,6 +117,7 @@ impl BindState {
             has_non_optional_filter: AtomicBool::new(false),
             aggregates: vec![],
             no_footer_caches: true,
+            file_generations: Arc::default(),
         }
     }
 
@@ -136,6 +143,7 @@ impl Clone for BindState {
             ),
             aggregates: self.aggregates.clone(),
             no_footer_caches: self.no_footer_caches,
+            file_generations: Arc::clone(&self.file_generations),
         }
     }
 }

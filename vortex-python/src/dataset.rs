@@ -925,13 +925,7 @@ async fn discover_source(
         };
 
     if !expand {
-        return Ok(vec![(
-            fs,
-            FileListing {
-                path: literal_key,
-                size: None,
-            },
-        )]);
+        return Ok(vec![(fs, FileListing::new(literal_key, None))]);
     }
 
     let mut listings: Vec<FileListing> = if is_prefix {

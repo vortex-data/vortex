@@ -9,6 +9,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use vortex_buffer::ByteBuffer;
+use vortex_io::CacheScope;
+use vortex_io::filesystem::FileGeneration;
 use vortex_session::SessionExt;
 use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
@@ -21,12 +23,20 @@ use crate::footer::Footer;
 /// Larger metadata would take the room of many footers, so it is read again on each open.
 const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
 
+/// Cache key scoping a file path to its backing storage system.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FooterCacheKey {
+    pub(crate) scope: CacheScope,
+    pub(crate) path: String,
+}
+
 /// Session state for multi-file scanning.
 ///
 /// Provides a shared, in-memory footer cache so that repeated scans over the same files
 /// avoid redundant footer I/O. A file opened with its user-defined metadata also keeps that
 /// metadata in the cache, up to 1 MiB per file, so later opens that include metadata do not
-/// read it again. The cache is bounded by size and lives as long as the
+/// read it again. Entries are scoped by [`CacheScope`] and validated by [`FileGeneration`], and
+/// the cache is bounded by size and lives as long as the
 /// [`VortexSession`](vortex_session::VortexSession).
 ///
 /// # Future Work
@@ -35,12 +45,14 @@ const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
 /// that single-file opens also benefit from session-level footer caching.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<String, CachedFile>,
+    footer_cache: moka::sync::Cache<FooterCacheKey, CachedFile>,
 }
 
 /// The cached parts of an opened file.
 #[derive(Clone)]
 pub(crate) struct CachedFile {
+    /// Non-path identity metadata of the cached file generation.
+    pub(crate) generation: Option<FileGeneration>,
     pub(crate) footer: Footer,
     /// The user-defined metadata segments, when an open has loaded them.
     pub(crate) metadata: Option<Arc<HashMap<String, ByteBuffer>>>,
@@ -84,20 +96,47 @@ impl Debug for MultiFileSession {
 }
 
 impl MultiFileSession {
-    /// Retrieve a cached footer for the given file path.
-    pub fn get_footer(&self, path: &str) -> Option<Footer> {
-        self.footer_cache.get(path).map(|file| file.footer)
+    /// Retrieve a cached footer matching `scope`, `path`, and `generation`.
+    pub fn get_footer(
+        &self,
+        scope: &CacheScope,
+        path: &str,
+        generation: Option<&FileGeneration>,
+    ) -> Option<Footer> {
+        let key = FooterCacheKey {
+            scope: scope.clone(),
+            path: path.to_string(),
+        };
+        self.get_file(&key, generation).map(|file| file.footer)
     }
 
-    /// Retrieve the cached footer and metadata for the given file path.
-    pub(crate) fn get_file(&self, path: &str) -> Option<CachedFile> {
-        self.footer_cache.get(path)
-    }
-
-    /// Store a footer, and the metadata when it was loaded, under the given file path.
+    /// Returns whether a footer of any generation is cached for `scope` and `path`.
     ///
-    /// An entry without metadata keeps the metadata that a concurrent open has already cached.
-    pub(crate) fn put_file(&self, path: &str, mut file: CachedFile) {
+    /// This needs no generation, so callers can check it before they read one.
+    pub fn has_footer(&self, scope: &CacheScope, path: &str) -> bool {
+        let key = FooterCacheKey {
+            scope: scope.clone(),
+            path: path.to_string(),
+        };
+        self.footer_cache.contains_key(&key)
+    }
+
+    /// Retrieve the cached footer and metadata matching `key` and `generation`.
+    pub(crate) fn get_file(
+        &self,
+        key: &FooterCacheKey,
+        generation: Option<&FileGeneration>,
+    ) -> Option<CachedFile> {
+        self.footer_cache
+            .get(key)
+            .filter(|file| file.generation.as_ref() == generation)
+    }
+
+    /// Store a footer, and the metadata when it was loaded, under `key`.
+    ///
+    /// An entry without metadata keeps the metadata that a concurrent open of the same generation
+    /// has already cached; a new generation replaces stale metadata instead of merging it.
+    pub(crate) fn put_file(&self, key: FooterCacheKey, mut file: CachedFile) {
         if file
             .metadata
             .as_deref()
@@ -107,12 +146,20 @@ impl MultiFileSession {
         }
 
         self.footer_cache
-            .entry(path.to_string())
+            .entry(key)
             .and_upsert_with(|existing| match existing {
-                Some(existing) if file.metadata.is_none() => CachedFile {
-                    footer: file.footer,
-                    metadata: existing.into_value().metadata,
-                },
+                Some(existing) if file.metadata.is_none() => {
+                    let existing = existing.into_value();
+                    if existing.generation == file.generation {
+                        CachedFile {
+                            generation: file.generation,
+                            footer: file.footer,
+                            metadata: existing.metadata,
+                        }
+                    } else {
+                        file
+                    }
+                }
                 _ => file,
             });
     }

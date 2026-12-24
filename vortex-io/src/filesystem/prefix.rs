@@ -113,19 +113,12 @@ mod tests {
     impl FileSystem for RecordingFs {
         fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
             self.calls.lock().push(("list", prefix.to_owned()));
-            stream::iter([Ok(FileListing {
-                path: format!("{prefix}a.vortex"),
-                size: Some(3),
-            })])
-            .boxed()
+            stream::iter([Ok(FileListing::new(format!("{prefix}a.vortex"), Some(3)))]).boxed()
         }
 
         async fn head(&self, path: &str) -> VortexResult<Option<FileListing>> {
             self.calls.lock().push(("head", path.to_owned()));
-            Ok(Some(FileListing {
-                path: path.to_owned(),
-                size: Some(3),
-            }))
+            Ok(Some(FileListing::new(path.to_owned(), Some(3))))
         }
 
         async fn open_read(&self, path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {

@@ -25,12 +25,14 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
+use crate::CacheScope;
 use crate::CoalesceConfig;
 use crate::CoalescedReadAtRequest;
 use crate::CoalescedReadAtStream;
 use crate::CoalescedReadResult;
 use crate::ReadAtRequest;
 use crate::VortexReadAt;
+use crate::filesystem::FileGeneration;
 use crate::runtime::Handle;
 
 /// Read exactly `buffer.len()` bytes from `file` starting at `offset`.
@@ -395,6 +397,10 @@ impl VortexReadAt for FileReadAt {
         Some(&self.uri)
     }
 
+    fn cache_scope(&self) -> CacheScope {
+        CacheScope::LocalFileSystem
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         Some(CoalesceConfig::file())
     }
@@ -408,6 +414,17 @@ impl VortexReadAt for FileReadAt {
         async move {
             let metadata = file.metadata()?;
             Ok(metadata.len())
+        }
+        .boxed()
+    }
+
+    /// Reads the generation of the open file handle, so a path that was replaced after the open
+    /// cannot give the generation of a different file.
+    fn generation(&self) -> BoxFuture<'static, VortexResult<Option<FileGeneration>>> {
+        let file = Arc::clone(&self.file);
+        async move {
+            let metadata = file.metadata()?;
+            Ok(Some(FileGeneration::from_std_metadata(&metadata)))
         }
         .boxed()
     }
