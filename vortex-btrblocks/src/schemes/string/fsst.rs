@@ -47,7 +47,6 @@ pub struct FSSTScheme {
     /// Optional caller-provided seed table used before a fresh table is learned.
     initial: Option<Arc<FsstCompressor>>,
     /// Learned symbol table committed by winning encodes at this cascade node.
-    #[allow(dead_code)]
     trained: Arc<RwLock<Option<Arc<FsstCompressor>>>>,
 }
 
@@ -136,15 +135,35 @@ impl Scheme for FSSTScheme {
     fn encode(
         &self,
         data: &ArrayAndStats,
-        _compress_ctx: &CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let fsst = if let Some(initial) = &self.initial {
-            fsst_compress(array, initial, exec_ctx)?
+        let existing_trained = self.trained.read().clone();
+
+        // Reuse the trained table on replay. On fresh selection (chunk 0, sampling, or one-shot)
+        // before any table has been learned, use the caller-configured initial seed if present.
+        // During a fresh drift challenge (`!is_replay && existing_trained.is_some()`), train a
+        // fresh table and only publish it if this encoding wins.
+        let (fsst, commit_table) = if compress_ctx.is_replay() {
+            if let Some(table) = existing_trained.or_else(|| self.initial.clone()) {
+                (fsst_compress(array, &table, exec_ctx)?, None)
+            } else {
+                let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
+                let fsst = fsst_compress(array, &trained, exec_ctx)?;
+                (fsst, Some(trained))
+            }
+        } else if existing_trained.is_none()
+            && let Some(initial) = &self.initial
+        {
+            (
+                fsst_compress(array, initial, exec_ctx)?,
+                Some(Arc::clone(initial)),
+            )
         } else {
-            let trained = fsst_train_compressor(array, exec_ctx)?;
-            fsst_compress(array, &trained, exec_ctx)?
+            let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
+            let fsst = fsst_compress(array, &trained, exec_ctx)?;
+            (fsst, Some(trained))
         };
 
         let uncompressed_lengths = fsst
@@ -164,7 +183,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let mut encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -189,6 +208,15 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        if !compress_ctx.is_trial()
+            && let Some(table) = commit_table
+        {
+            let slot = Arc::clone(&self.trained);
+            encoded = encoded.on_win(move || {
+                *slot.write() = Some(Arc::clone(&table));
+            });
+        }
+        Ok(encoded)
     }
 }

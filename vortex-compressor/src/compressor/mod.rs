@@ -18,7 +18,10 @@ use std::sync::Arc;
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
 pub use ordered::OrderedCompressor;
+pub(crate) use plan_reuse::NodeState;
 pub use plan_reuse::PlanReuseOptions;
+pub(crate) use plan_reuse::compression_ratio;
+pub(crate) use plan_reuse::ratio_within;
 pub use sample::aligned_chunk_slices;
 pub(crate) use sample::estimate_compression_ratio_with_sampling;
 pub use sample::sample_aligned_chunks;
@@ -74,6 +77,11 @@ pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
     name: "vortex.compressor.root",
 };
 
+/// Synthetic scheme ID used to isolate validity-bitmap state from its parent node.
+pub(crate) const VALIDITY_SCHEME_ID: SchemeId = SchemeId {
+    name: "vortex.compressor.validity",
+};
+
 /// The main compressor type implementing cascading adaptive compression.
 ///
 /// This compressor applies adaptive compression [`Scheme`]s to arrays based on their data types and
@@ -94,8 +102,11 @@ pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
 /// embedding a custom fixed scheme list or testing scheme interactions.
 #[derive(Debug, Clone)]
 pub struct CascadingCompressor {
-    /// The enabled compression schemes.
+    /// Template schemes cloned/forked for each cascade node.
     schemes: Vec<Arc<dyn Scheme>>,
+
+    /// Root node state tree shared by clones of this compressor instance.
+    root: Arc<NodeState>,
 
     /// Descendant exclusion rules for the compressor's own cascading (e.g. excluding Dict from
     /// list offsets).
@@ -137,10 +148,13 @@ impl CascadingCompressor {
             excluded: IntDictScheme.id(),
             children: ChildSelection::One(structural::root_list_children::OFFSETS),
         }];
-        let schemes = schemes.into_iter().map(IntoScheme::into_scheme).collect();
+        let schemes: Vec<Arc<dyn Scheme>> =
+            schemes.into_iter().map(IntoScheme::into_scheme).collect();
+        let root = NodeState::new(&schemes);
 
         Self {
             schemes,
+            root,
             root_exclusions,
             child_policy: None,
             plan_reuse: Some(PlanReuseOptions::default()),
@@ -153,6 +167,7 @@ impl CascadingCompressor {
     /// Appends a scheme to this compressor.
     pub fn with_scheme(mut self, scheme: impl IntoScheme) -> Self {
         self.schemes.push(scheme.into_scheme());
+        self.root = NodeState::new(&self.schemes);
         self
     }
 
@@ -160,6 +175,7 @@ impl CascadingCompressor {
     pub fn with_schemes(mut self, schemes: impl IntoIterator<Item = impl IntoScheme>) -> Self {
         self.schemes
             .extend(schemes.into_iter().map(IntoScheme::into_scheme));
+        self.root = NodeState::new(&self.schemes);
         self
     }
 
@@ -178,8 +194,11 @@ impl CascadingCompressor {
     /// Creates an independent compressor with the same configuration and freshly forked stateful
     /// schemes and empty node state.
     pub fn fork_fresh(&self) -> Self {
+        let schemes: Vec<Arc<dyn Scheme>> = self.schemes.iter().map(fork_scheme).collect();
+        let root = NodeState::new(&schemes);
         Self {
-            schemes: self.schemes.iter().map(fork_scheme).collect(),
+            schemes,
+            root,
             root_exclusions: self.root_exclusions.clone(),
             child_policy: self.child_policy.clone(),
             plan_reuse: self.plan_reuse,

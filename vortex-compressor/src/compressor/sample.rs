@@ -633,7 +633,7 @@ mod tests {
         }
 
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new([CountingSampleScheme]);
+        let compressor = CascadingCompressor::new([CountingSampleScheme]).with_plan_reuse(None);
 
         // Arrays at or below the 1,024-row sample threshold are compressed once directly in normal
         // mode and reused when selected.
