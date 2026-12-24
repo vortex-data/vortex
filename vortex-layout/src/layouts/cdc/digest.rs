@@ -494,7 +494,7 @@ fn payload_width(scalar: &Scalar) -> u64 {
             .flatten()
             .zip(fields.names().iter())
             // Variant objects carry dynamic keys, unlike a column with a fixed struct schema.
-            .map(|(field, name)| 4 + name.len() as u64 + payload_width(&field))
+            .map(|(field, name)| 4 + name.as_ref().len() as u64 + payload_width(&field))
             .sum(),
         DType::Union(..) => 1 + scalar.as_union().child().as_ref().map_or(0, payload_width),
         DType::Variant(_) => 1 + scalar.as_variant().value().map_or(0, payload_width),
