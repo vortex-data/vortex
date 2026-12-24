@@ -99,21 +99,20 @@ fn rewrite(
 }
 
 /// Visit only present residuals. Fully typed fields need neither their
-/// metadata nor a binary value buffer. Return the rows visited so a partial
-/// object with both residual and typed fields is counted just once.
+/// metadata nor a binary value buffer.
 fn visit_values(
     metadata: &ArrayRef,
     value: Option<&ArrayRef>,
     valid: &Mask,
     ctx: &mut ExecutionCtx,
     mut visit: impl FnMut(PqVariant<'_, '_>) -> VortexResult<()>,
-) -> VortexResult<Mask> {
+) -> VortexResult<()> {
     let Some(value) = value else {
-        return Ok(Mask::new_false(valid.len()));
+        return Ok(());
     };
     let present = valid & &value.validity()?.execute_mask(valid.len(), ctx)?;
     if present.all_false() {
-        return Ok(present);
+        return Ok(());
     }
     let metadata = metadata.clone().execute::<VarBinViewArray>(ctx)?;
     let values = value.clone().execute::<VarBinViewArray>(ctx)?;
@@ -131,7 +130,7 @@ fn visit_values(
             }
         }
     }
-    Ok(present)
+    Ok(())
 }
 
 /// Converts a Vortex schema into the Arrow type accepted by the Parquet shredder.
