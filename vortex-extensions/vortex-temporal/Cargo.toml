@@ -39,8 +39,11 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness-hegel", "serde"] }
-vortex-hegel = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = [
+    "_test-harness-hegel",
+    "serde",
+] }
+vortex-hegel = { path = "../../vortex-hegel" }
 
 [[bench]]
 name = "timestamp_compare"

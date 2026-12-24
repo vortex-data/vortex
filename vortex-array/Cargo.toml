@@ -97,10 +97,9 @@ vortex-array = { path = ".", features = [
     "table-display",
     "unstable_row_fns",
 ] }
-vortex-bench-support = { workspace = true }
-# Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
+vortex-bench-support = { path = "../benchmarks/bench-support" }
 vortex-functions = { path = "../vortex-functions" }
-vortex-hegel = { workspace = true }
+vortex-hegel = { path = "../vortex-hegel" }
 
 [[bench]]
 name = "array_drop"

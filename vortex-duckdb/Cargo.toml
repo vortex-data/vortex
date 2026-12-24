@@ -41,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 vortex = { workspace = true, features = [
+    "custom-labels",
     "files",
     "hf",
     "tokio",
@@ -62,10 +63,12 @@ geo-types = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 vortex-duckdb = { path = ".", features = ["static-extensions"] }
-vortex-json = { workspace = true }
-vortex-sequence = { workspace = true }
+vortex-json = { path = "../vortex-extensions/vortex-json", default-features = false }
+vortex-sequence = { path = "../encodings/sequence", default-features = false }
 wkb = { workspace = true }
 
 [[bench]]

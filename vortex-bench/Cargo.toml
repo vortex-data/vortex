@@ -89,4 +89,6 @@ wkb = { workspace = true }
 [dev-dependencies]
 insta = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }

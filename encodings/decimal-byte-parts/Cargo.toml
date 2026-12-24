@@ -37,8 +37,8 @@ rstest = { workspace = true }
 vortex-array = { path = "../../vortex-array", features = [
     "_test-harness-hegel",
 ] }
-vortex-bench-support = { workspace = true }
-vortex-hegel = { workspace = true }
+vortex-bench-support = { path = "../../benchmarks/bench-support" }
+vortex-hegel = { path = "../../vortex-hegel" }
 
 [[bench]]
 name = "dbp_assemble"

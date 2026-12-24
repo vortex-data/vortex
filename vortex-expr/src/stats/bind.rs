@@ -50,7 +50,7 @@ pub trait StatBinder {
     /// This also visits expressions introduced by [`Self::bind_aggregate`].
     /// Return `None` to keep the expression. Replacements must be fully bound.
     fn bind_placeholder(&self, expr: &BoundExpression) -> VortexResult<Option<BoundExpression>> {
-        if expr.is::<RowCount>() {
+        if expr.children().is_empty() && expr.is::<RowCount>() {
             match self.bind_row_count()? {
                 Some(bound) => Ok(Some(bound)),
                 None => self.missing_stat(expr.dtype().clone()).map(Some),
@@ -80,8 +80,9 @@ pub fn bind_stats<B: StatBinder + ?Sized>(
 /// Bind all `vortex.stat` expressions in `predicate` as [`bind_stats`] does, or return `None` if
 /// `binder` binds none of them.
 ///
-/// A predicate none of whose statistics `binder` binds reads only missing statistics from it, so
-/// it proves nothing about the data that `binder` describes.
+/// Only a successful [`StatBinder::bind_aggregate`] counts as reading a stored statistic.
+/// A scope placeholder such as [`RowCount`] may be known without reading the stats table.
+/// Use [`bind_stats`] to retain proofs that depend only on such placeholders.
 pub fn try_bind_stats<B: StatBinder + ?Sized>(
     predicate: BoundExpression,
     binder: &B,
@@ -105,8 +106,8 @@ fn bind_stats_impl<B: StatBinder + ?Sized>(
 
 /// Whether `binder` binds any `vortex.stat` expression in `predicate`.
 ///
-/// A predicate none of whose statistics `binder` binds reads only missing statistics from it, so
-/// it proves nothing about the data that `binder` describes.
+/// Like [`try_bind_stats`], this excludes scope placeholders. A reader can use this check
+/// to decide whether it needs to load a stats table.
 pub fn binds_any_stat<B: StatBinder + ?Sized>(
     predicate: &BoundExpression,
     binder: &B,
@@ -131,7 +132,7 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
     type NodeTy = BoundExpression;
 
     fn visit_down(&mut self, expr: BoundExpression) -> VortexResult<Transformed<BoundExpression>> {
-        if !expr.is::<StatFn>() {
+        if expr.children().len() != 1 || !expr.is::<StatFn>() {
             return Ok(Transformed::no(expr));
         }
 
@@ -152,16 +153,34 @@ impl<B: StatBinder + ?Sized> NodeRewriter for StatsRewriter<'_, B> {
         }
 
         // `a or a` and `a and a` are idempotent under Kleene three-valued logic.
-        let is_duplicate = expr
-            .as_opt::<Boolean>()
-            .is_some_and(|operator| matches!(operator, BooleanOperator::Or | BooleanOperator::And))
-            && expr.child(0) == expr.child(1);
-
-        if is_duplicate {
-            return Ok(Transformed::yes(expr.child(0).clone()));
+        if let [lhs, rhs] = expr.children()
+            && matches!(
+                expr.as_opt::<Boolean>(),
+                Some(BooleanOperator::Or | BooleanOperator::And)
+            )
+            && same_small_proof(lhs, rhs)
+        {
+            return Ok(Transformed::yes(lhs.clone()));
         }
         Ok(Transformed::no(expr))
     }
+}
+
+/// Bound the work at each boolean node, including for wide or deeply nested proofs.
+/// Eight nodes cover a comparison of two field references with room for casts.
+/// If the budget runs out, keeping both operands is always safe.
+fn same_small_proof(lhs: &BoundExpression, rhs: &BoundExpression) -> bool {
+    fn fits(expr: &BoundExpression, remaining: &mut usize) -> bool {
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        expr.children().iter().all(|child| fits(child, remaining))
+    }
+
+    // Equality stops at the first mismatch, so bounding one side is sufficient.
+    let mut remaining = 8;
+    fits(lhs, &mut remaining) && lhs == rhs
 }
 
 fn bind_stat_fn(
@@ -199,6 +218,7 @@ mod tests {
     use crate::is_not_null;
     use crate::lambda::row_count::RowCount as RowCountFn;
     use crate::lit;
+    use crate::not;
     use crate::or;
     use crate::root;
     use crate::stats::all_nan;
@@ -338,6 +358,21 @@ mod tests {
     }
 
     #[test]
+    fn row_count_alone_does_not_require_stored_statistics() -> VortexResult<()> {
+        let binder = TestBinder::new(false);
+        let predicate =
+            eq(RowCountFn.new_expr(EmptyOptions, []), lit(0u64)).bind(&binder.input_scope)?;
+
+        assert!(!binds_any_stat(&predicate, &binder)?);
+        assert!(try_bind_stats(predicate.clone(), &binder)?.is_none());
+        assert_eq!(
+            bind_stats(predicate, &binder)?,
+            eq(lit(10u64), lit(0u64)).bind(&binder.stats_scope)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn row_count_at_replacement_root_resolves_in_the_same_pass() -> VortexResult<()> {
         let mut binder = TestBinder::new(true);
         binder.all_rows_nan = true;
@@ -366,16 +401,27 @@ mod tests {
     fn duplicate_proofs_collapse() -> VortexResult<()> {
         let binder = TestBinder::new(true);
 
-        let predicate = or(
-            eq(nan_count(col("f")), RowCountFn.new_expr(EmptyOptions, [])),
-            all_nan(col("f")),
-        );
-        let bound = bind_stats(predicate.bind(&binder.input_scope)?, &binder)?;
+        for combine in [and, or] {
+            let predicate = combine(
+                eq(nan_count(col("f")), RowCountFn.new_expr(EmptyOptions, [])),
+                all_nan(col("f")),
+            );
+            let bound = bind_stats(predicate.bind(&binder.input_scope)?, &binder)?;
 
-        assert_eq!(
-            bound,
-            eq(col("f_nan_count"), lit(10u64)).bind(&binder.stats_scope)?
-        );
+            assert_eq!(
+                bound,
+                eq(col("f_nan_count"), lit(10u64)).bind(&binder.stats_scope)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_both_operands_when_the_comparison_budget_runs_out() -> VortexResult<()> {
+        let binder = TestBinder::new(false);
+        let deep = (0..32).fold(lit(true), |expr, _| not(expr));
+        let proof = and(deep.clone(), deep).bind(&binder.input_scope)?;
+        assert_eq!(bind_stats(proof.clone(), &binder)?, proof);
         Ok(())
     }
 

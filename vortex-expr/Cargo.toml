@@ -36,9 +36,11 @@ divan = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-buffer = { workspace = true }
-vortex-mask = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-buffer = { path = "../vortex-buffer", default-features = false }
+vortex-mask = { path = "../vortex-mask", default-features = false }
 
 [[bench]]
 name = "expr_large_struct_pack"

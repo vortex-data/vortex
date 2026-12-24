@@ -23,14 +23,14 @@ bytes = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 itertools = { workspace = true }
-moka = { workspace = true, features = ["sync"] }
+moka = { workspace = true, features = ["sync"], optional = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true }
-url = { workspace = true }
+url = { workspace = true, optional = true }
 vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
@@ -72,11 +72,18 @@ rand = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-io = { workspace = true, features = ["tokio"] }
-vortex-layout = { workspace = true, features = ["_test-harness"] }
-vortex-scan = { workspace = true }
-vortex-temporal = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-io = { path = "../vortex-io", default-features = false, features = [
+    "tokio",
+] }
+vortex-layout = { path = "../vortex-layout", default-features = false, features = [
+    "_test-harness",
+    "moka",
+] }
+vortex-scan = { path = "../vortex-scan", default-features = false }
+vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
 
 [lints]
 workspace = true
@@ -90,7 +97,8 @@ name = "split_collection"
 harness = false
 
 [features]
-default = ["wasm-bindgen"]
+default = ["multi", "wasm-bindgen"]
+multi = ["dep:moka", "dep:url"]
 object_store = ["dep:object_store", "vortex-io/object_store", "tokio"]
 tokio = [
     "dep:tokio",

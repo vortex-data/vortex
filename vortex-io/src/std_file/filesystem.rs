@@ -126,11 +126,11 @@ mod tests {
     use super::*;
     use crate::filesystem::FileSystemRef;
     use crate::runtime::BlockingRuntime;
-    use crate::runtime::current::CurrentThreadRuntime;
+    use crate::runtime::single::SingleThreadRuntime;
 
     #[test]
     fn test_std_fs_empty_prefix_list_strips_dot() -> VortexResult<()> {
-        let runtime = CurrentThreadRuntime::new();
+        let runtime = SingleThreadRuntime::default();
         let fs_ref: FileSystemRef = Arc::new(StdFileSystem::new(runtime.handle()));
 
         runtime.block_on(async {

@@ -25,17 +25,18 @@ async-lock = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bit-vec = { workspace = true }
+fearless_simd = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc", "async-await", "executor"] }
 itertools = { workspace = true }
-moka = { workspace = true, features = ["future"] }
+moka = { workspace = true, features = ["future"], optional = true }
 once_cell = { workspace = true, features = ["parking_lot"] }
 parking_lot = { workspace = true }
 paste = { workspace = true }
 pin-project-lite = { workspace = true }
 prost = { workspace = true }
 roaring = { workspace = true }
-rustc-hash = { workspace = true }
+rustc-hash = { workspace = true, optional = true }
 smallvec = { workspace = true }
 termtree = { workspace = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
@@ -77,16 +78,17 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 vortex-array = { path = "../vortex-array", features = ["_test-harness"] }
-vortex-buffer = { workspace = true }
-vortex-edition = { workspace = true }
+vortex-buffer = { path = "../vortex-buffer", default-features = false }
+vortex-edition = { path = "../vortex-edition", default-features = false }
 vortex-file = { path = "../vortex-file" }
 vortex-io = { path = "../vortex-io", features = ["tokio", "object_store"] }
-vortex-temporal = { workspace = true }
-vortex-zstd = { workspace = true }
+vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
+vortex-zstd = { path = "../encodings/zstd", default-features = false }
 
 [features]
-default = ["wasm-bindgen"]
+default = ["moka", "wasm-bindgen"]
 _test-harness = ["vortex-array/_test-harness"]
+moka = ["dep:moka", "dep:rustc-hash"]
 tokio = ["dep:tokio", "vortex-error/tokio"]
 # `moka` enables uuid's `v4`, which needs a randomness source on wasm32-unknown-unknown.
 # Disable this to supply your own instead, by depending on uuid from your own manifest with

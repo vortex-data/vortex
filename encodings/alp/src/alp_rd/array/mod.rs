@@ -37,8 +37,7 @@ use vortex_array::require_patches;
 use vortex_array::smallvec::smallvec;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -103,7 +102,7 @@ impl VTable for ALPRD {
     type TypedArrayData = ALPRDData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ ALPRDSlots::LEFT_PARTS }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.alprd");
@@ -491,12 +490,6 @@ impl ALPRDArrayOwnedExt for Array<ALPRD> {
         };
         parts.left_parts_patches = left_parts_patches;
         parts
-    }
-}
-
-impl ValidityChild<ALPRD> for ALPRD {
-    fn validity_child(array: ArrayView<'_, ALPRD>) -> ArrayRef {
-        array.left_parts().clone()
     }
 }
 
