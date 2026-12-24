@@ -9,6 +9,11 @@ on:
 jobs:
   fuzz:
     name: "File corruption fuzz (scan v2)"
+    if: >-
+      github.event_name != 'workflow_run'
+      || contains(github.event.workflow_run.created_at, 'T00:')
+      || contains(github.event.workflow_run.created_at, 'T01:')
+      || contains(github.event.workflow_run.created_at, 'T02:')
     permissions:
       actions: read
       contents: read

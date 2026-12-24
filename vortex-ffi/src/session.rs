@@ -52,7 +52,7 @@ pub unsafe extern "C" fn vx_session_clone(session: *const vx_session) -> *mut vx
 }
 
 /// Enable a registered edition by its UTF-8 name. Pass an edition macro with `vx_view_from_cstr`,
-/// for example `VX_EDITION_DEFAULT_PREVIEW` to opt in to this header's preview edition.
+/// for example `VX_EDITION_PREVIEW` to opt in to the rolling preview edition.
 ///
 /// This replaces the enabled edition of the same family on the shared session. Call this
 /// before opening a file sink. Use separate sessions for overlapping writes with different editions.

@@ -35,9 +35,9 @@ divan = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-aggregates = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-hegel = { workspace = true }
+vortex-aggregates = { path = "../../vortex-aggregates", default-features = false }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-hegel = { path = "../../vortex-hegel" }
 
 [[bench]]
 name = "filter_zstd"

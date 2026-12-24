@@ -30,6 +30,8 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::approx_distinct::ApproxDistinct;
+use vortex_aggregates::approx_distinct::ApproxDistinctOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
 use vortex_aggregates::is_compound_sorted::IsCompoundSortedOptions;
 use vortex_aggregates::is_compound_sorted::SortDirection;
@@ -98,9 +100,9 @@ use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
+use vortex_edition::PREVIEW;
+use vortex_edition::UNSTABLE;
 use vortex_edition::declarations::core::CORE_2026_08_3;
-use vortex_edition::declarations::preview::PREVIEW_2026_08_0;
-use vortex_edition::declarations::unstable::UNSTABLE;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -114,6 +116,7 @@ use vortex_expr::eq;
 use vortex_expr::get_item;
 use vortex_expr::gt;
 use vortex_expr::gt_eq;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
@@ -133,8 +136,12 @@ use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex_layout::layouts::constant::ConstantStrategy;
+use vortex_layout::layouts::dict::DictLayoutEncoding;
 use vortex_layout::layouts::file_stats::AggregateStats;
+use vortex_layout::layouts::flat::Flat;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
 use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
@@ -143,6 +150,7 @@ use vortex_layout::layouts::zoned::writer::ZonedStrategy;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
+use vortex_layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
@@ -161,6 +169,8 @@ use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
+use crate::v2::ScanDriver;
+
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
         .with::<LayoutSession>()
@@ -211,13 +221,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_148 } else { 70_084 }
+    if cfg!(feature = "zstd") { 70_228 } else { 70_164 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_244
+        55_324
     )
 )]
 #[tokio::test]
@@ -386,6 +396,49 @@ async fn test_fixed_size_binary_file_round_trip(
     let actual = write_read_roundtrip(expected.clone().into_array()).await?;
 
     assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
+#[case::zero_width(0)]
+#[case::four_byte_alignment(4)]
+#[case::wide_odd(33)]
+#[case::wide_power_of_two(64)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn flat_fixed_size_binary_round_trips_through_both_scans(
+    #[case] width: u8,
+) -> VortexResult<()> {
+    let rows = [
+        Some((0..width).collect::<Vec<_>>()),
+        None,
+        Some((0..width).rev().collect()),
+    ];
+    let expected = FixedSizeBinaryArray::from_option_iter(rows, width.into()).into_array();
+
+    // Bypass compression so both scans read the FixedSizeBinary encoding even at width zero.
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, expected.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    let v1 = file.scan()?.into_array_stream()?.read_all().await?;
+
+    let scan = V2ScanBuilder::new(SESSION.clone(), file.scan_file());
+    let driver = ScanDriver::new(TokioRuntime::current(), 1, true);
+    let v2 = ArrayStreamAdapter::new(scan.dtype().clone(), driver.run(scan))
+        .read_all()
+        .await?;
+
+    let mut ctx = SESSION.create_execution_ctx();
+    for actual in [v1, v2] {
+        assert_eq!(actual.encoding_id(), expected.encoding_id());
+        assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
     Ok(())
 }
 
@@ -2044,7 +2097,7 @@ async fn uncompressed_size_follows_editions(
     }
     session.enable_edition(CORE_2026_08_3)?;
     if preview {
-        session.enable_edition(PREVIEW_2026_08_0)?;
+        session.enable_edition(PREVIEW)?;
     }
 
     let c = PrimitiveArray::from_iter([4i32, 5, 6]).into_array();
@@ -2671,6 +2724,48 @@ async fn write_read_roundtrip(array: ArrayRef) -> VortexResult<ArrayRef> {
         .await
 }
 
+#[tokio::test]
+async fn sparse_nested_struct_runs_preserve_constant_fields() -> VortexResult<()> {
+    let batch = |float, validity| {
+        let float = PrimitiveArray::from_option_iter([float; 2]);
+        let inner = StructArray::try_from_iter_with_validity(
+            [
+                ("float", float.into_array()),
+                ("required", ConstantArray::new(7i32, 2).into_array()),
+            ],
+            Validity::from_iter([true, false]),
+        )?;
+        StructArray::try_from_iter_with_validity([("inner", inner)], validity)
+            .map(IntoArray::into_array)
+    };
+    let present = batch(Some(0.0f64), Validity::AllValid)?;
+    let absent = batch(None, Validity::AllInvalid)?;
+    let input =
+        ChunkedArray::from_iter([absent.clone(), present, absent.clone(), absent]).into_array();
+
+    // Validity records one chunk per batch. A constant leaf gets one flat layout for all batches.
+    let chunked = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+    let constant = ConstantStrategy::new(chunked.clone(), FlatLayoutStrategy::default());
+    let strategy = TableStrategy::new(Arc::new(chunked), Arc::new(constant));
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(Arc::new(strategy))
+        .write(&mut buf, input.to_array_stream())
+        .await?;
+
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let root = file.footer().layout();
+    assert_eq!(root.slot(0)?.expect("validity").children()?.len(), 3);
+    let inner = root.slot(1)?.expect("inner");
+    for slot in [1, 2] {
+        assert!(inner.slot(slot)?.expect("field").is::<Flat>());
+    }
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, input, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 /// A `list<list<i32>>` column round-trips through the `TableStrategy` dispatcher, exercising list
 /// decomposition recursing into itself (the outer list's `elements` are themselves lists).
 #[tokio::test]
@@ -2885,6 +2980,78 @@ async fn unreadable_file_statistics_do_not_fail_the_open() -> VortexResult<()> {
     assert!(file.file_stats().is_none());
     let actual = file.scan()?.into_array_stream()?.read_all().await?;
     assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// `ApproxDistinct` is only written when the unstable edition is enabled. Its sketches merge
+/// across chunks, so values repeated in several chunks count once and nulls do not count.
+#[rstest]
+#[case::core(false)]
+#[case::unstable(true)]
+#[tokio::test]
+async fn approx_distinct_needs_the_unstable_edition(#[case] unstable: bool) -> VortexResult<()> {
+    let session = VortexSession::empty()
+        .with::<EditionSession>()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    for declaration in EDITION_DECLARATIONS {
+        session.register_edition(declaration)?;
+    }
+    session.enable_edition(CORE_2026_08_3)?;
+    if unstable {
+        session.enable_edition(UNSTABLE)?;
+    }
+
+    let approx_distinct = ApproxDistinct.bind(ApproxDistinctOptions::default());
+    let dtype = DType::struct_(
+        [("numbers", DType::Primitive(I32, Nullability::Nullable))],
+        Nullability::NonNullable,
+    );
+    let chunks = [
+        vec![Some(1), Some(2), None, Some(3)],
+        vec![Some(3), Some(4), None],
+        vec![Some(4), Some(5), Some(1)],
+    ]
+    .into_iter()
+    .map(|chunk| {
+        let numbers = PrimitiveArray::from_option_iter(chunk).into_array();
+        Ok(StructArray::from_fields(&[("numbers", numbers)])?.into_array())
+    })
+    .collect::<VortexResult<Vec<_>>>()?;
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+    let mut buf = ByteBufferMut::empty();
+    let written = session
+        .write_options()
+        .include_nested_statistics()
+        .with_file_statistics(vec![approx_distinct.clone()])
+        .write(&mut buf, array.to_array_stream())
+        .await;
+
+    if !unstable {
+        let error = written.err().vortex_expect("the write is not permitted");
+        assert!(
+            error
+                .to_string()
+                .contains("vortex.approx_distinct.hll not permitted"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    written?;
+    let source = session.open_options().open_buffer(buf)?.data_source()?;
+    let partial = source
+        .field_statistic(&field_path!(numbers), &approx_distinct)
+        .await?
+        .as_exact()
+        .expect("stored partial");
+    let mut accumulator =
+        approx_distinct.accumulator(&DType::Primitive(I32, Nullability::Nullable))?;
+    accumulator.combine_partials(&partial)?;
+    assert_eq!(
+        accumulator.final_scalar()?,
+        Scalar::primitive(5_u64, Nullability::NonNullable)
+    );
     Ok(())
 }
 
@@ -3839,6 +4006,58 @@ async fn test_segment_ordering_dict_codes_before_values() -> VortexResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::default(None, 2 << 20, PType::U16, &[65_535, 2])]
+#[case::last_u16(Some(65_536), 2 << 20, PType::U16, &[65_536, 1])]
+#[case::first_u32(Some(65_537), 2 << 20, PType::U32, &[65_537])]
+#[case::byte_limit(Some(u32::MAX), 32_768 * 16, PType::U32, &[32_768, 32_768, 1])]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn dict_entry_and_byte_limits(
+    #[case] max_len: Option<u32>,
+    #[case] max_bytes: usize,
+    #[case] code_type: PType,
+    #[case] expected_lengths: &[u64],
+) -> VortexResult<()> {
+    // A low-cardinality probe selects the dictionary layout. Each distinct string
+    // fits in a 16-byte view, so the byte limit gives an exact entry count.
+    let array = VarBinViewArray::from_iter_str(
+        (0..8192)
+            .map(|i| i % 3)
+            .chain(0..65_537)
+            .map(|i| i.to_string()),
+    )
+    .into_array();
+    let mut builder =
+        crate::WriteStrategyBuilder::from_session(&SESSION).with_dict_max_bytes(max_bytes);
+    if let Some(max_len) = max_len {
+        builder = builder.with_dict_max_len(max_len);
+    }
+    let mut bytes = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .write(&mut bytes, array.to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(bytes)?;
+    let mut lengths = Vec::new();
+    for layout in file.footer().layout().depth_first_traversal() {
+        let layout = layout?;
+        if layout.is::<DictLayoutEncoding>() {
+            let children = layout.children()?;
+            lengths.push(children[0].row_count());
+            assert_eq!(
+                children[1].dtype(),
+                &DType::Primitive(code_type, Nullability::NonNullable)
+            );
+        }
+    }
+    assert_eq!(lengths, expected_lengths);
+    let actual = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn dict_probe_honours_configured_compressor() -> VortexResult<()> {
@@ -4171,6 +4390,42 @@ async fn test_can_prune_composite_predicates() -> VortexResult<()> {
     assert!(!file.can_prune(&gt(col("age"), lit(20)))?);
     assert!(!file.can_prune(&eq(col("age"), lit(18)))?);
     assert!(!file.can_prune(&and(gt(col("age"), lit(20)), gt(col("price"), lit(100))))?);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_null_predicates() -> VortexResult<()> {
+    let st = StructArray::from_fields(&[
+        (
+            "never_null",
+            PrimitiveArray::from_option_iter([Some(1i32), Some(2), Some(3)]).into_array(),
+        ),
+        (
+            "always_null",
+            PrimitiveArray::from_option_iter::<i32, _>([None, None, None]).into_array(),
+        ),
+        (
+            "sometimes_null",
+            PrimitiveArray::from_option_iter([Some(1i32), None, Some(3)]).into_array(),
+        ),
+    ])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buf, st.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+
+    assert!(file.can_prune(&is_null(col("never_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("never_null")))?);
+
+    assert!(file.can_prune(&is_not_null(col("always_null")))?);
+    assert!(!file.can_prune(&is_null(col("always_null")))?);
+
+    assert!(!file.can_prune(&is_null(col("sometimes_null")))?);
+    assert!(!file.can_prune(&is_not_null(col("sometimes_null")))?);
 
     Ok(())
 }

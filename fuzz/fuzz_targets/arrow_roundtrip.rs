@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Fuzz Arrow field and array round trips for registered extension types.
+//! Fuzz Arrow round trips for flat dtypes, extensions, and Parquet Variant.
 //!
-//! Inputs select an extension family and generate storage with its declared dtype.
-//! Most storage uses [`ArbitraryArray`](vortex_array::arrays::arbitrary::ArbitraryArray). JSON and
-//! WKB use valid serialized payloads because arbitrary UTF-8 and binary bytes need not represent
-//! those logical values. The shared Arrow harness checks each
-//! [`ExtensionArray`](vortex_array::arrays::ExtensionArray) in every container. Variant inputs
-//! encode generated Parquet Variant values with rows of each value kind, null rows, and Variant
-//! nulls, and are checked the same way.
+//! Flat arrays and most extension storage use [`ArbitraryArray`]. Types that constrain their
+//! storage, such as JSON and WKB, need valid payloads. [`check_containers`] checks the same rows
+//! at the top level and inside Arrow containers.
 
 #![no_main]
 
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -34,6 +31,8 @@ use vortex_array::ArrayRef;
 use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
@@ -47,6 +46,8 @@ use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
@@ -54,8 +55,10 @@ use vortex_arrow::test_harness::check_containers;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_fuzz::variant::VariantRow;
+use vortex_fuzz::variant::encode;
+use vortex_fuzz::variant::unshredded;
 use vortex_json::Json;
+use vortex_parquet_variant::unify_variant_shredding;
 use vortex_session::VortexSession;
 use vortex_spatial::extension::Dimension;
 use vortex_spatial::extension::LineString;
@@ -77,6 +80,8 @@ use vortex_tensor::vector::Vector;
 use vortex_tensor::vector::VectorMetadata;
 use vortex_uuid::Uuid;
 use vortex_uuid::UuidMetadata;
+
+const MAX_LEN: usize = 32;
 
 static ARROW_ROUND_TRIP_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -109,6 +114,7 @@ enum LogicalKind {
     WellKnownBinary,
     Variant,
     Enum,
+    Flat,
 }
 
 impl<'a> Arbitrary<'a> for LogicalKind {
@@ -131,6 +137,7 @@ impl<'a> Arbitrary<'a> for LogicalKind {
             Self::WellKnownBinary,
             Self::Variant,
             Self::Enum,
+            Self::Flat,
         ])
         .copied()
     }
@@ -190,27 +197,59 @@ impl EnumInput {
     }
 }
 
-/// An extension or Variant array with valid storage.
-///
-/// Input decoding errors are returned to the fuzz engine. Failures to construct the selected
-/// dtype or wrap its generated storage are generator defects and panic.
+#[derive(Debug)]
+struct VariantInput {
+    rows: Vec<Scalar>,
+    chunks: Vec<ArrayRef>,
+    nullability: Nullability,
+}
+
+impl VariantInput {
+    fn arbitrary(
+        u: &mut Unstructured<'_>,
+        len: usize,
+        nullability: Nullability,
+    ) -> arbitrary::Result<Self> {
+        let dtype = DType::Variant(nullability);
+        let rows = (0..len).map(|_| random_scalar(u, &dtype, &[]));
+        let rows = rows.collect::<arbitrary::Result<Vec<_>>>()?;
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < len {
+            let end = start + u.int_in_range(1..=len - start)?;
+            chunks.push(encode(u, &rows[start..end], nullability)?);
+            start = end;
+        }
+        Ok(Self {
+            rows,
+            chunks,
+            nullability,
+        })
+    }
+}
+
 #[derive(Debug)]
 enum ArrowRoundTrip {
-    /// Storage was generated from this array's dtype.
     Array(ArrayRef),
-    /// An enum with an independent record of its codes and declared variants.
     Enum(EnumInput),
+    Variant(VariantInput),
 }
 
 impl<'a> Arbitrary<'a> for ArrowRoundTrip {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let kind = u.arbitrary::<LogicalKind>()?;
+
+        if matches!(kind, LogicalKind::Flat) {
+            let dtype = DType::arbitrary_flat(u)?;
+
+            return arbitrary_array(u, dtype, 0..=MAX_LEN).map(Self::Array);
+        }
+
         let nullability = Nullability::from(u.arbitrary::<bool>()?);
-        let len = u.int_in_range(0usize..=32)?;
+        let len = u.int_in_range(0..=MAX_LEN)?;
 
         if matches!(kind, LogicalKind::Variant) {
-            let rows = VariantRow::arbitrary_rows(u, nullability, len)?;
-            return Ok(Self::Array(VariantRow::array(rows.iter(), nullability)));
+            return VariantInput::arbitrary(u, len, nullability).map(Self::Variant);
         }
 
         if matches!(kind, LogicalKind::Enum) {
@@ -237,6 +276,7 @@ impl ArrowRoundTrip {
                 check_containers(array, &mut ARROW_ROUND_TRIP_SESSION.create_execution_ctx())
             }
             Self::Enum(input) => check_enum(&input),
+            Self::Variant(input) => check_variant(input),
         }
         .vortex_expect("Arrow transport must preserve dtype and stored values");
     }
@@ -276,6 +316,30 @@ fn check_enum(input: &EnumInput) -> VortexResult<()> {
         let exported = exported.as_dictionary::<UInt32Type>();
         assert_eq!(exported.keys(), expected.keys());
         assert_eq!(exported.values().to_data(), expected.values().to_data());
+    }
+
+    Ok(())
+}
+
+fn check_variant(input: VariantInput) -> VortexResult<()> {
+    let mut ctx = ARROW_ROUND_TRIP_SESSION.create_execution_ctx();
+    let arrow = ARROW_ROUND_TRIP_SESSION.arrow();
+    let dtype = DType::Variant(input.nullability);
+    let plain = unshredded(&input.rows, input.nullability);
+    check_containers(plain, &mut ctx)?;
+
+    let field = arrow.to_arrow_field("value", &dtype)?;
+    let chunked = ChunkedArray::try_new(input.chunks, dtype)?.into_array();
+    let unified = unify_variant_shredding(chunked, &mut ctx)?;
+    let exported = unified.execute_arrow(Some(&field), &mut ctx)?;
+    let restored = arrow.from_arrow_array(exported, &field)?;
+    assert_eq!(restored.len(), input.rows.len());
+    for (row, expected) in input.rows.iter().enumerate() {
+        let actual = restored.execute_scalar(row, &mut ctx)?;
+        assert!(
+            variant_scalars_equal(&actual, expected),
+            "row {row}: {actual} vs {expected}"
+        );
     }
 
     Ok(())
@@ -426,7 +490,9 @@ impl LogicalKind {
                     .vortex_expect("WKB metadata has no coordinate dimension")
                     .erased()
             }
-            Self::Variant | Self::Enum => unreachable!("generated separately"),
+            Self::Flat | Self::Variant | Self::Enum => {
+                unreachable!("ArrowRoundTrip::arbitrary generates these arrays directly")
+            }
         };
 
         Ok(dtype)
@@ -465,21 +531,25 @@ impl LogicalKind {
                     .cast(dtype.clone())
                     .vortex_expect("WKB storage only changes the nullability of binary values")
             }
-            _ => {
-                ArbitraryArray::arbitrary_with_config(
-                    u,
-                    &ArbitraryArrayConfig {
-                        dtype: dtype.clone(),
-                        len: len..=len,
-                        ext_generators: &[],
-                    },
-                )?
-                .0
-            }
+            _ => arbitrary_array(u, dtype.clone(), len..=len)?,
         };
 
         Ok(storage)
     }
+}
+
+fn arbitrary_array(
+    u: &mut Unstructured<'_>,
+    dtype: DType,
+    len: RangeInclusive<usize>,
+) -> arbitrary::Result<ArrayRef> {
+    let config = ArbitraryArrayConfig {
+        dtype,
+        len,
+        ..Default::default()
+    };
+
+    Ok(ArbitraryArray::arbitrary_with_config(u, &config)?.0)
 }
 
 fuzz_target!(|case: ArrowRoundTrip| case.check());

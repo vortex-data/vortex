@@ -58,6 +58,8 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
+use vortex_expr::col;
+use vortex_expr::mask;
 use vortex_expr::proto::ExprSerializeProtoExt;
 use vortex_expr::root;
 use vortex_mask::Mask;
@@ -65,6 +67,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::expr::variant_get;
+use crate::expr::variant_pack;
 use crate::variant_get::VariantGet;
 use crate::variant_get::VariantGetOptions;
 use crate::variant_get::VariantPath;
@@ -1559,6 +1562,36 @@ fn masked_shredded_complete_pack_skips_nullable_core() -> VortexResult<()> {
         reduced,
         PrimitiveArray::from_option_iter([None, None, Some(9i32)]),
         &mut ctx
+    );
+    Ok(())
+}
+
+/// A nullable parent must hide the second row without forcing a read of the complete
+/// Variant's core. In a partial pack the third row still comes from the core.
+#[rstest]
+#[case::complete(true, None)]
+#[case::partial(false, Some(7))]
+fn variant_get_through_parent_mask(
+    #[case] complete: bool,
+    #[case] third: Option<i32>,
+) -> VortexResult<()> {
+    let (core, fields) = pack_over_core(complete)?;
+    let core = core.cast(DType::Variant(Nullability::NonNullable))?;
+    let valid = BoolArray::from_iter([true, false, true, true]).into_array();
+    let input = StructArray::from_fields(&[("core", core), ("fields", fields), ("valid", valid)])?
+        .into_array();
+    let packed = variant_pack(col("core"), col("fields"), complete);
+    let expr = variant_get(
+        mask(packed, col("valid")),
+        VariantPath::field("a"),
+        Some(nullable(PType::I32)),
+    );
+    let optimized = expr.bind(input.dtype())?.optimize_recursive()?;
+    assert_eq!(optimized.contains::<VariantPack>()?, !complete);
+    assert_arrays_eq!(
+        input.apply_bound(&optimized)?,
+        PrimitiveArray::from_option_iter([Some(10i32), None, third, None]),
+        &mut SESSION.create_execution_ctx()
     );
     Ok(())
 }

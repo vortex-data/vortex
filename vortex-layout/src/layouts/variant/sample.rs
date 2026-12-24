@@ -13,7 +13,7 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
-use vortex_array::arrays::variant::VariantArraySlotsExt;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
 use vortex_io::Backpressure;
@@ -59,15 +59,19 @@ pub(super) fn sample_rows(
     defined: &Definedness,
     rows: usize,
 ) -> VortexResult<ArrayRef> {
-    if rows == 0 || defined.all_true() {
-        return chunk.slice(0..rows.min(chunk.len()));
+    if rows == 0 {
+        return chunk.slice(0..0);
     }
-    let visible = defined.present() & defined.defined();
-    chunk.filter(visible.limit(rows))
+    let sample = (defined.present() & defined.defined()).sample_evenly(rows);
+    if sample.all_true() {
+        Ok(chunk.clone())
+    } else {
+        chunk.filter(sample)
+    }
 }
 
 /// Extend a short sample while retaining the original chunks and masks for replay.
-pub(super) async fn sample_prefix(
+pub(super) async fn extend_sample(
     first: (ArrayRef, Definedness),
     first_sample: ArrayRef,
     rows: usize,
@@ -89,13 +93,11 @@ pub(super) async fn sample_prefix(
             input.input = SequentialStreamAdapter::new(dtype.clone(), stream::empty()).sendable();
             break eof;
         };
-        let (id, chunk, defined) = item.into_parts();
+        let (id, mut chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
-            let variant = chunk.clone().execute::<VariantArray>(ctx)?;
-            let variant = VariantShred::resolve_storage(variant, ctx)?;
-            if variant.shredded().is_none()
-                && VariantShred::can_shred(variant.core_storage(), ctx.session())
-            {
+            let variant = chunk.optimize_ctx(ctx)?.execute::<VariantArray>(ctx)?;
+            if let Some(input) = VariantShred::shreddable_input(&variant, ctx)? {
+                chunk = input.into_array();
                 let visible = sample_rows(&chunk, &defined, remaining)?;
                 remaining -= visible.len();
                 if !visible.is_empty() {

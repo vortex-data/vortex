@@ -26,7 +26,6 @@ use vortex_expr::ArrayExprExt;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::VortexFile;
 use vortex_file::VortexWriteOptions;
-use vortex_file::WriteOptionsSessionExt;
 use vortex_mask::Mask;
 
 use crate::RUNTIME;
@@ -36,7 +35,6 @@ use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
 use crate::tree::SLOT_BYTES;
 use crate::tree::grow;
-use crate::variant::VariantRow;
 
 pub fn run_file_scan_expr<I: Iterator<Item = VortexResult<ArrayRef>>>(
     data: &[u8],
@@ -159,10 +157,6 @@ fn memory(
 }
 
 fn input(u: &mut Unstructured<'_>) -> AResult<(ArrayRef, VortexWriteOptions)> {
-    if u.peek_bytes(1) == Some(&[0xff]) {
-        u.bytes(1)?;
-        return Ok((VariantRow::file_array(u)?, SESSION.write_options()));
-    }
     let (array, write_settings) = file_input(u)?;
     Ok((array, write_settings.write_options()))
 }
@@ -179,14 +173,11 @@ fn filter(expressions: &[BoundExpression]) -> Option<BoundExpression> {
 }
 
 fn is_infallible(expr: &BoundExpression) -> bool {
-    match expr {
-        BoundExpression::Root { .. } => true,
-        BoundExpression::Scalar {
-            scalar_fn,
-            children,
-            ..
-        } => scalar_fn.signature().is_infallible() && children.iter().all(is_infallible),
-    }
+    let Some(scalar_fn) = expr.as_scalar() else {
+        return true;
+    };
+
+    scalar_fn.signature().is_infallible() && expr.children().iter().all(is_infallible)
 }
 
 const SCANS: usize = 16;

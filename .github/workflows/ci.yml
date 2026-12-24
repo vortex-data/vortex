@@ -105,7 +105,7 @@ jobs:
       # benchmarks-database fact row. The golden vectors are a frozen artifact (see the note inside
       # the JSON); this job fails if a change to scripts/_measurement_id.py drifts the hash, which
       # would break ON CONFLICT idempotency against the rows already in production.
-      - name: Pytest - measurement_id, benchmark reporting, ingestion, CodSpeed shards, fuzz corpus, triage and compat
+      - name: Pytest
         if: "!cancelled()"
         run: |
           uv run --no-project --with pytest --with pandas --with numpy --with orjson \
@@ -125,7 +125,18 @@ jobs:
     if: github.event.pull_request.draft != true && github.event_name != 'merge_group'
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=python-test', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-medium',
+            'image=ubuntu26-full-x64-pre-v2',
+            'python-test')
           || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
@@ -236,7 +247,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-build-default-features', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-build-default-features')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -267,7 +289,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-large/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-lint', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-medium',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-lint')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -420,6 +453,9 @@ jobs:
           -x :vortex-spark-4.0_2.13:spark41CompatTest
           -x :vortex-spark-4.0_2.13:spark42CompatTest
           -x :vortex-spark-4.0_2.13:spark43CompatTest
+          -x :vortex-spark-4.1_2.13:spark42CompatTest
+          -x :vortex-spark-4.1_2.13:spark43CompatTest
+          -x :vortex-spark-4.2_2.13:spark43CompatTest
         working-directory: ./lang/java
 
   # The Spark 4.x compat suites all live in one Gradle project, and Gradle runs one project's
@@ -441,9 +477,26 @@ jobs:
             tasks: ":vortex-spark-4.0_2.13:spark42CompatTest"
           - name: Spark 4.3 compat
             tasks: ":vortex-spark-4.0_2.13:spark43CompatTest"
+          - name: Spark 4.1 jar on 4.2
+            tasks: ":vortex-spark-4.1_2.13:spark42CompatTest"
+          - name: Spark 4.1 jar on 4.3
+            tasks: ":vortex-spark-4.1_2.13:spark43CompatTest"
+          - name: Spark 4.2 jar on 4.3
+            tasks: ":vortex-spark-4.2_2.13:spark43CompatTest"
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=java', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small/ram=16',
+            'image=ubuntu26-full-x64-pre-v2',
+            'java')
           || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -569,7 +622,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=c-cxx-generated', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'c-cxx-generated')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -589,8 +653,9 @@ jobs:
       # The CI images include flatc and Ninja.
       - parallel:
           # The only job that needs flatc: builds use the checked-in bindings.
+          # Runs on the CI images too so flatc bumps work before images are rebuilt;
+          # setup-flatc is a no-op when the installed version already matches.
           - uses: ./.github/actions/setup-flatc
-            if: github.repository != 'vortex-data/vortex'
           - name: Install Ninja for CMake integration tests
             if: github.repository != 'vortex-data/vortex'
             run: |
@@ -826,7 +891,18 @@ jobs:
     timeout-minutes: 90
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-publish-dry-run', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-publish-dry-run')
           || 'ubuntu-latest' }}
     steps:
       - parallel:
@@ -860,7 +936,18 @@ jobs:
     timeout-minutes: 30
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
-          && format('runs-on={0}/runner=amd64-ci-medium/image=ubuntu26-full-x64-pre-v2/extras=s3-cache/tag=rust-msrv', format('{0}/region={1}', github.run_id, vars.CI_REGION || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1') || (contains(github.event.pull_request.updated_at || github.event.head_commit.timestamp, 'T2') && 'eu-central-1') || 'us-east-1'))
+          && format(
+            'runs-on={0}/region={1}/{2}/{3}/extras=s3-cache/tag={4}',
+            github.run_id,
+            vars.CI_REGION
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T1') && 'ap-northeast-1'
+              || contains(github.event.pull_request.updated_at
+                || github.event.head_commit.timestamp, 'T2') && 'eu-central-1'
+              || 'us-east-1',
+            'runner=amd64-ci-small',
+            'image=ubuntu26-full-x64-pre-v2',
+            'rust-msrv')
           || 'ubuntu-latest' }}
     env:
       RUSTFLAGS: "-A warnings"

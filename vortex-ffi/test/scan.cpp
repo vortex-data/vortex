@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <random>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <fstream>
@@ -159,10 +160,7 @@ UniqueArrayStream sample_array_stream() {
     return stream;
 }
 
-[[nodiscard]] TempPath write_sample(vx_session *session) {
-    const fs::path path = std::filesystem::temp_directory_path() /
-                          fs::path("test-" + std::to_string(std::random_device {}()) + ".vortex");
-
+void write_sample_file(vx_session *session, const fs::path &path, size_t batches) {
     const vx_dtype *dtype = sample_dtype();
     defer {
         vx_dtype_free(dtype);
@@ -177,13 +175,21 @@ UniqueArrayStream sample_array_stream() {
     defer {
         vx_array_free(array);
     };
-    vx_array_sink_push(sink, array, &error);
-    require_no_error(error);
+    for (size_t i = 0; i < batches; ++i) {
+        vx_array_sink_push(sink, array, &error);
+        require_no_error(error);
+    }
 
     vx_array_sink_close(sink, &error);
     require_no_error(error);
 
     INFO("Written vortex file "s + path.generic_string());
+}
+
+[[nodiscard]] TempPath write_sample(vx_session *session) {
+    const fs::path path = std::filesystem::temp_directory_path() /
+                          fs::path("test-" + std::to_string(std::random_device {}()) + ".vortex");
+    write_sample_file(session, path, 1);
     return TempPath {path};
 }
 
@@ -233,6 +239,61 @@ TEST_CASE("Creating datasources", "[datasource]") {
     require_no_error(error);
     REQUIRE(ds != nullptr);
     vx_data_source_free(ds);
+}
+
+TEST_CASE("C data source globs require ** to cross directories", "[datasource]") {
+    vx_session *session = vx_session_new();
+    defer {
+        vx_session_free(session);
+    };
+
+    const auto root = fs::temp_directory_path() / ("vortex-glob-" + std::to_string(std::random_device {}()));
+    REQUIRE(fs::create_directory(root));
+    defer {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    };
+    const fs::path data = root / "data-01";
+    fs::create_directories(data / "archive");
+    write_sample_file(session, data / "part.vortex", 1);
+    write_sample_file(session, data / "archive" / "part.vortex", 2);
+
+    auto scan_rows = [&](const fs::path &pattern) {
+        const std::string path = pattern.generic_string();
+        const vx_view view = vx_view_from_cstr(path.c_str());
+        const vx_data_source_options opts = {.paths = &view, .paths_len = 1};
+        vx_error *error = nullptr;
+        const vx_data_source *ds = vx_data_source_new(session, &opts, &error);
+        require_no_error(error);
+        REQUIRE(ds != nullptr);
+        defer {
+            vx_data_source_free(ds);
+        };
+
+        vx_scan *scan = vx_data_source_scan(ds, nullptr, nullptr, &error);
+        require_no_error(error);
+        REQUIRE(scan != nullptr);
+        defer {
+            vx_scan_free(scan);
+        };
+
+        size_t rows = 0;
+        while (vx_partition *partition = vx_scan_next_partition(scan, &error)) {
+            defer {
+                vx_partition_free(partition);
+            };
+            while (const vx_array *batch = vx_partition_next(partition, &error)) {
+                rows += vx_array_len(batch);
+                vx_array_free(batch);
+            }
+            require_no_error(error);
+        }
+        require_no_error(error);
+        return rows;
+    };
+
+    CHECK(scan_rows(root / "data-*/part.vortex") == SAMPLE_ROWS);
+    CHECK(scan_rows(root / "data-*/**/part.vortex") == 3 * SAMPLE_ROWS);
 }
 
 TEST_CASE("Write file and read dtypes", "[datasource]") {

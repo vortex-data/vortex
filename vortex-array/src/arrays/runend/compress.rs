@@ -11,7 +11,6 @@ use vortex_compute::lane_kernels::for_each_mask_word;
 use vortex_compute::lane_kernels::low_bits_mask;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
 use vortex_mask::Mask;
 
 use crate::ArrayRef;
@@ -188,36 +187,55 @@ fn runend_encode_nullable_primitive<T: NativePType>(
     )
 }
 
-/// Run-end encode a `BoolArray` without nulls, returning a tuple of `(ends, values)`.
+/// Run-end encode a `BoolArray`, returning a tuple of `(ends, values)`.
 ///
-/// The values child keeps the input's nullability.
+/// The values child keeps the input's nullability. A null run is stored as a null value, so a run
+/// ends wherever either the value or the validity changes. The bits under nulls are ignored.
 ///
 /// # Errors
 ///
-/// Returns an error if the array contains nulls.
+/// Returns an error if the validity cannot be computed.
 pub fn runend_encode_bool(
     array: ArrayView<Bool>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(PrimitiveArray, ArrayRef)> {
-    let has_nulls = match array.validity()? {
-        Validity::NonNullable | Validity::AllValid => false,
-        Validity::AllInvalid => !array.is_empty(),
-        Validity::Array(validity) => {
-            validity
-                .execute::<BoolArray>(ctx)?
-                .to_bit_buffer()
-                .true_count()
-                != array.len()
-        }
-    };
-    if has_nulls {
-        vortex_bail!("run-end encoding of booleans with nulls is not supported");
-    }
-
     let bits = array.to_bit_buffer();
+    let Some(valid) = null_bitmap(array, ctx)? else {
+        return runend_encode_bits(&bits, array.dtype().nullability(), ctx);
+    };
 
+    // Unset the bits under nulls, so that they cannot split a null run.
+    let values = &bits & &valid;
     let mut ends = BufferMut::<u64>::empty();
-    for_each_transition_word(&bits, |base, mut transitions| {
+    let mut run_values = BitBufferMut::empty();
+    let mut run_validity = BitBufferMut::empty();
+    // Each run takes the value and validity of its first element.
+    let mut push_run = |start: usize, end: usize| {
+        ends.push(end as u64);
+        run_values.append(values.value(start));
+        run_validity.append(valid.value(start));
+    };
+    let mut start = 0;
+    for boundary in run_boundaries(&values, &valid).set_indices() {
+        push_run(start, boundary + 1);
+        start = boundary + 1;
+    }
+    push_run(start, bits.len());
+
+    let ends = narrow_sorted_ends(ends, ctx)?;
+    let values =
+        BoolArray::new(run_values.freeze(), Validity::from(run_validity.freeze())).into_array();
+    Ok((ends, values))
+}
+
+/// Run-end encodes a bitmap without nulls, whose runs alternate between `true` and `false`.
+fn runend_encode_bits(
+    bits: &BitBuffer,
+    nullability: Nullability,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(PrimitiveArray, ArrayRef)> {
+    let mut ends = BufferMut::<u64>::empty();
+    for_each_transition_word(bits, |base, mut transitions| {
         while transitions != 0 {
             ends.push((base + transitions.trailing_zeros() as usize) as u64);
             transitions &= transitions - 1;
@@ -231,11 +249,58 @@ pub fn runend_encode_bool(
     let first = !bits.is_empty() && bits.value(0);
     let values = BitBuffer::collect_bool(ends.len(), |run| first ^ (run % 2 == 1));
 
+    let ends = narrow_sorted_ends(ends, ctx)?;
+    let values = BoolArray::new(values, nullability.into()).into_array();
+    Ok((ends, values))
+}
+
+/// Narrows strictly increasing run ends to the tightest unsigned type.
+fn narrow_sorted_ends(
+    ends: BufferMut<u64>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<PrimitiveArray> {
     let ends = PrimitiveArray::new(ends.freeze(), Validity::NonNullable).narrow(ctx)?;
     ends.statistics()
         .set(Stat::IsStrictSorted, Precision::Exact(true.into()));
-    let values = BoolArray::new(values, array.dtype().nullability().into()).into_array();
-    Ok((ends, values))
+    Ok(ends)
+}
+
+/// Returns the validity bitmap of `array` if it has at least one null.
+fn null_bitmap(array: ArrayView<Bool>, ctx: &mut ExecutionCtx) -> VortexResult<Option<BitBuffer>> {
+    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
+    Ok((!mask.all_true()).then(|| mask.into_bit_buffer()))
+}
+
+/// Returns a bitmap of `values.len() - 1` bits, where bit `i` is set when a run ends after
+/// element `i`: the value or the validity of element `i + 1` differs from element `i`.
+///
+/// `values` must be unset wherever `valid` is.
+fn run_boundaries(values: &BitBuffer, valid: &BitBuffer) -> BitBuffer {
+    debug_assert_eq!(values.len(), valid.len());
+    let n = values.len();
+    if n < 2 {
+        return BitBuffer::new_unset(0);
+    }
+    let changes = |bits: &BitBuffer| &bits.slice(1..) ^ &bits.slice(..n - 1);
+    &changes(values) | &changes(valid)
+}
+
+/// Count the runs of `array`, a null run counting as one run, as [`runend_encode_bool`] stores
+/// them.
+///
+/// # Errors
+///
+/// Returns an error if the validity cannot be computed.
+pub fn bool_run_count_nullable(
+    array: ArrayView<Bool>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<usize> {
+    let bits = array.to_bit_buffer();
+    let Some(valid) = null_bitmap(array, ctx)? else {
+        return Ok(bool_run_count(&bits));
+    };
+    let values = &bits & &valid;
+    Ok(run_boundaries(&values, &valid).true_count() + 1)
 }
 
 /// Count the runs of equal values in a bitmap, a word at a time.
@@ -530,6 +595,8 @@ pub fn runend_decode_varbinview(
 mod tests {
     use std::sync::LazyLock;
 
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_buffer::BitBuffer;
     use vortex_buffer::buffer;
@@ -543,7 +610,9 @@ mod tests {
     use crate::arrays::PrimitiveArray;
     use crate::arrays::RunEnd;
     use crate::arrays::bool::BoolArrayExt;
+    use crate::arrays::runend::RunEndArraySlotsExt;
     use crate::arrays::runend::compress::bool_run_count;
+    use crate::arrays::runend::compress::bool_run_count_nullable;
     use crate::arrays::runend::compress::runend_decode_primitive;
     use crate::arrays::runend::compress::runend_decode_typed_primitive;
     use crate::arrays::runend::compress::runend_encode;
@@ -586,11 +655,71 @@ mod tests {
             assert_arrays_eq!(encoded, sliced, &mut ctx);
         }
 
-        let encoded = RunEnd::encode(arr.clone().into_array(), &mut ctx);
-        if valid == Some(false) {
-            assert!(encoded.is_err());
-        } else {
-            assert_arrays_eq!(encoded?, arr, &mut ctx);
+        let encoded = RunEnd::encode(arr.clone().into_array(), &mut ctx)?;
+        assert_arrays_eq!(encoded, arr, &mut ctx);
+        Ok(())
+    }
+
+    /// Encoding round-trips, and makes one run per maximal stretch of equal values or of nulls,
+    /// whatever the bits under the nulls and however the value and validity bitmaps are offset.
+    #[vortex_hegel::test(test_cases = 200)]
+    fn encode_bool_with_nulls_round_trips(tc: TestCase) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = tc.draw(gs::vecs(gs::optional(gs::booleans())).max_size(300));
+        let len = values.len();
+        let garbage = tc.draw(gs::vecs(gs::booleans()).min_size(len).max_size(len));
+        let bits_offset = tc.draw(gs::integers::<usize>().max_value(70));
+        let validity_offset = tc.draw(gs::integers::<usize>().max_value(70));
+
+        let bits = std::iter::repeat_n(false, bits_offset)
+            .chain(values.iter().zip(&garbage).map(|(v, g)| v.unwrap_or(*g)));
+        let bits = BitBuffer::from_iter(bits).slice(bits_offset..);
+        let validity =
+            std::iter::repeat_n(false, validity_offset).chain(values.iter().map(Option::is_some));
+        let validity = BitBuffer::from_iter(validity).slice(validity_offset..);
+        let arr = BoolArray::new(bits, Validity::from(validity));
+
+        let expected_runs = len.min(1) + values.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(
+            bool_run_count_nullable(arr.as_view(), &mut ctx).unwrap(),
+            expected_runs
+        );
+        let encoded = RunEnd::encode(arr.clone().into_array(), &mut ctx).unwrap();
+        assert_eq!(encoded.ends().len(), expected_runs);
+        let expected = BoolArray::from_iter(values.iter().copied());
+        assert_arrays_eq!(encoded, expected, &mut ctx);
+    }
+
+    /// Null runs are stored as null values, and the bits under them do not split them.
+    #[rstest]
+    #[case::leading_nulls(vec![None, None, Some(true), Some(true), Some(false)], 3)]
+    #[case::trailing_nulls(vec![Some(false), Some(false), None, None], 2)]
+    #[case::null_between_equal_values(vec![Some(true), None, Some(true)], 3)]
+    #[case::all_null(vec![None, None, None], 1)]
+    #[case::single_null(vec![None], 1)]
+    fn encode_bool_with_nulls(
+        #[case] values: Vec<Option<bool>>,
+        #[case] expected_runs: usize,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let len = values.len();
+        let bits = values.iter().map(|v| v.unwrap_or_default());
+        let validity = BoolArray::from_iter(values.iter().map(Option::is_some)).into_array();
+        let arr = BoolArray::new(BitBuffer::from_iter(bits), Validity::Array(validity));
+        // Set every bit under a null, which must not split the null runs.
+        let garbage = BoolArray::new(
+            BitBuffer::from_iter(values.iter().map(|v| v.unwrap_or(true))),
+            arr.validity()?,
+        );
+        for input in [arr, garbage] {
+            assert_eq!(
+                bool_run_count_nullable(input.as_view(), &mut ctx)?,
+                expected_runs
+            );
+            let encoded = RunEnd::encode(input.clone().into_array(), &mut ctx)?;
+            assert_eq!(encoded.ends().len(), expected_runs);
+            assert_eq!(encoded.len(), len);
+            assert_arrays_eq!(encoded, input, &mut ctx);
         }
         Ok(())
     }

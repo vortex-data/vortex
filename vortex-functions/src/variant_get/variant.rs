@@ -7,6 +7,7 @@ use vortex_array::ArrayView;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::FixedSizeList;
 use vortex_array::arrays::FixedSizeListArray;
 use vortex_array::arrays::ListView;
@@ -75,6 +76,11 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
         // Raw core storage is the authoritative fallback for paths that are not
         // perfectly represented by the canonical shredded tree.
         let core_validity = array.core_storage().validity()?;
+        let null_result =
+            || ConstantArray::new(Scalar::null(parent.dtype().clone()), array.len()).into_array();
+        if core_validity.definitely_all_null() {
+            return Ok(Some(null_result()));
+        }
         let make_fallback = |ctx: &mut ExecutionCtx| {
             execute_fallback_variant_get(parent.options.clone(), array.core_storage().clone(), ctx)
         };
@@ -106,6 +112,20 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
                     .dtype()
                     .is_some_and(|dtype| !dtype.is_variant()))
         {
+            if is_core_always_null_variant(array.core_storage()) {
+                if typed.validity()?.definitely_all_null() {
+                    return Ok(Some(null_result()));
+                }
+                return execute_fallback_variant_get(
+                    VariantGetOptions::new(
+                        VariantPath::new(remaining.iter().cloned()),
+                        parent.options.dtype().cloned(),
+                    ),
+                    typed,
+                    ctx,
+                )
+                .map(Some);
+            }
             let typed_mask = typed.validity()?.execute_mask(typed.len(), ctx)?;
             if typed_mask.all_false() {
                 return make_fallback(ctx).map(Some);
@@ -191,6 +211,11 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
             return scatter_absent(typed, complete, incomplete, ctx).map(Some);
         }
 
+        // When core storage holds only null variants, no absent row can come from core.
+        if is_core_always_null_variant(array.core_storage()) {
+            return convert_typed(typed, parent.dtype(), ctx).map(Some);
+        }
+
         // Null typed rows are not necessarily missing from the logical variant value;
         // fill those rows from core storage and keep valid typed rows unchanged.
         let typed_mask = typed.validity()?.execute_mask(typed.len(), ctx)?;
@@ -203,6 +228,19 @@ impl ExecuteParentKernel<Variant> for VariantGetKernel {
         fill_absent_from_core(typed, typed_mask, array.core_storage(), parent.options, ctx)
             .map(Some)
     }
+}
+
+/// Returns true when `core` is a constant null or constant null-variant, so no absent shredded row
+/// can have a fallback value in core storage.
+fn is_core_always_null_variant(core: &ArrayRef) -> bool {
+    let Some(c) = core.as_constant() else {
+        return false;
+    };
+    if c.is_null() {
+        return true;
+    }
+    c.as_variant_opt()
+        .is_some_and(|v| v.value().is_none_or(|inner| inner.is_null()))
 }
 
 /// Fills the rows of `extracted` that `present` marks absent from the shredded child, with the
@@ -501,6 +539,7 @@ mod tests {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ListArray;
+    use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinViewArray;
@@ -715,6 +754,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn skips_all_invalid_nested_variant_with_no_fallback() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let child = ConstantArray::new(Scalar::variant(variant_object([("c", int(1))])), 3);
+        let nested = MaskedArray::try_new(child.into_array(), Validity::AllInvalid, &mut ctx)?;
+        let path = VariantPath::new([
+            VariantPathElement::field("a"),
+            VariantPathElement::field("c"),
+        ]);
+        let result = execute(shredded_a(nested.into_array())?, path, Some(nullable_i32()))?;
+        assert_eq!(result.dtype(), &nullable_i32());
+        assert_eq!(result.len(), 3);
+        assert!(result.as_constant().is_some_and(|c| c.is_null()));
+        Ok(())
+    }
+
     /// A path continues through a shredded Variant child. A row reads the leaf from the typed
     /// child of the nested Variant, from the core storage of the nested Variant, or from the top
     /// core storage when the nested Variant does not hold the row.
@@ -864,6 +919,38 @@ mod tests {
             Validity::AllValid,
         )?;
         assert_arrays_eq!(actual, expected.into_array(), &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::null_scalar(
+        Scalar::null(DType::Variant(Nullability::Nullable)),
+        [None, None, None],
+    )]
+    #[case::variant_null(
+        Scalar::variant(Scalar::null(DType::Null)),
+        [Some(10i32), None, Some(30)],
+    )]
+    #[case::nullable_variant_null(
+        Scalar::variant(Scalar::null(DType::Null)).into_nullable(),
+        [Some(10i32), None, Some(30)],
+    )]
+    fn skips_core_fallback_when_core_is_constant_null_variant(
+        #[case] core_scalar: Scalar,
+        #[case] expected: [Option<i32>; 3],
+    ) -> VortexResult<()> {
+        let typed = PrimitiveArray::from_option_iter([Some(10i32), None, Some(30)]).into_array();
+        let core = ConstantArray::new(core_scalar, 3).into_array();
+        let array = shredded("x", typed, core)?;
+
+        let actual = execute(array, VariantPath::field("x"), Some(nullable_i32()))?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        assert_arrays_eq!(
+            actual,
+            PrimitiveArray::from_option_iter(expected).into_array(),
+            &mut ctx
+        );
         Ok(())
     }
 }
