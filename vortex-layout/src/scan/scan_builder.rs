@@ -14,6 +14,7 @@ use futures::stream::BoxStream;
 use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Field;
 use vortex_array::dtype::FieldMask;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorAdapter;
@@ -393,6 +394,9 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.filter
         };
 
+        let has_natural_splits = self.natural_splits.is_some();
+        let mut computed_field_mask = None;
+
         // Compute the row splits of the scan.
         let splits =
             if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref()) {
@@ -406,12 +410,26 @@ impl<A: 'static + Send> ScanBuilder<A> {
                     .row_range
                     .clone()
                     .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
+                let boundaries = self
+                    .split_by
+                    .splits(layout_reader.as_ref(), &split_range, &field_mask)?
+                    .into();
+                computed_field_mask = Some(field_mask);
+                Splits::Natural(boundaries)
             };
+
+        let coalesce_sparse_splits = bound_filter.is_none()
+            && self.limit.is_none()
+            && matches!(
+                self.selection,
+                Selection::IncludeByIndex(_) | Selection::IncludeRoaring(_)
+            )
+            && (has_natural_splits || !matches!(self.split_by, SplitBy::RowCount(_)))
+            && !projection_references_list(
+                &bound_projection,
+                layout_reader.dtype(),
+                computed_field_mask.as_deref(),
+            )?;
 
         Ok(RepeatedScan::new(
             self.session.clone(),
@@ -422,6 +440,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.row_range,
             self.selection,
             splits,
+            coalesce_sparse_splits,
             self.concurrency,
             self.map_fn,
             self.usage,
@@ -531,8 +550,53 @@ pub fn referenced_field_masks(
         .collect_vec())
 }
 
+/// Returns whether `dtype` is or contains a variable-length [`DType::List`] at any depth.
+fn contains_list(dtype: &DType) -> bool {
+    match dtype {
+        DType::List(..) => true,
+        DType::Struct(fields, _) => fields.fields().any(|field| contains_list(&field)),
+        DType::FixedSizeList(element, ..) => contains_list(element),
+        DType::Map(map, _) => contains_list(&map.entries_dtype()),
+        DType::Union(variants, _) => variants.variants().any(|child| contains_list(&child)),
+        DType::Extension(ext) => contains_list(ext.storage_dtype()),
+        _ => false,
+    }
+}
+
+/// Returns whether any field referenced by `projection` contains a [`DType::List`].
+///
+/// `ListReader` bounds reads to the full contiguous span between the first and last selected list,
+/// so coalescing sparse splits across gaps would amplify element reads.
+fn projection_references_list(
+    projection: &BoundExpression,
+    root_dtype: &DType,
+    field_masks: Option<&[FieldMask]>,
+) -> VortexResult<bool> {
+    if !contains_list(root_dtype) {
+        return Ok(false);
+    }
+    let owned_masks;
+    let masks = match field_masks {
+        Some(masks) => masks,
+        None => {
+            owned_masks = referenced_field_masks(projection, None)?;
+            &owned_masks
+        }
+    };
+    Ok(masks.iter().any(|mask| match mask {
+        FieldMask::All => contains_list(root_dtype),
+        FieldMask::Prefix(path) | FieldMask::Exact(path) => {
+            path.parts().contains(&Field::ElementType)
+                || path
+                    .resolve(root_dtype.clone())
+                    .is_none_or(|dtype| contains_list(&dtype))
+        }
+    }))
+}
+
 #[cfg(test)]
 mod test {
+    use std::num::NonZeroU32;
     use std::ops::Range;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -546,13 +610,19 @@ mod test {
 
     use futures::Stream;
     use futures::StreamExt;
+    use futures::stream;
     use futures::task::noop_waker_ref;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::FieldPath;
@@ -589,8 +659,14 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::LayoutStrategy;
     use crate::RowSplits;
     use crate::SplitRange;
+    use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+    use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::struct_::StructLayout;
+    use crate::layouts::zoned::writer::ZonedLayoutOptions;
+    use crate::layouts::zoned::writer::ZonedStrategy;
     use crate::scan::limit::RowLimit;
     use crate::scan::split_by::SplitBy;
     use crate::scan::test::SCAN_SESSION;
@@ -600,6 +676,12 @@ mod test {
     use crate::scan::test::keep_all;
     use crate::scan::test::keep_odd;
     use crate::scan::test::session_with_handle;
+    use crate::segments::SegmentSource;
+    use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
+    use crate::sequence::SequentialChunk;
+    use crate::sequence::SequentialStreamAdapter;
+    use crate::sequence::SequentialStreamExt as _;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -910,6 +992,33 @@ mod test {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(values.as_ref(), [0, 1, 2, 3]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn largest_index_does_not_wrap_the_selection_end() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let indices = [1_u64, u64::MAX];
+        for selection in [
+            Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter(indices))?),
+            Selection::IncludeRoaring(indices.into_iter().collect()),
+        ] {
+            let reader = Arc::new(SplittingLayoutReader::new(Arc::new(AtomicUsize::new(0))));
+            let stream = ScanBuilder::new(session.clone(), reader)
+                .with_selection(selection)
+                .into_stream()?;
+            let mut ctx = SESSION.create_execution_ctx();
+            let mut values = Vec::new();
+            for batch in runtime.block_on_stream(stream) {
+                values.extend_from_slice(
+                    batch?
+                        .execute::<PrimitiveArray>(&mut ctx)?
+                        .as_slice::<i32>(),
+                );
+            }
+            assert_eq!(values, [1]);
+        }
         Ok(())
     }
 
@@ -1440,6 +1549,342 @@ mod test {
             .expect("sparse selection should reject zero split size");
             assert!(sparse_err.to_string().contains("must be greater than zero"));
         }
+
+        Ok(())
+    }
+
+    fn index_selection(indices: &[u64]) -> VortexResult<Selection> {
+        Ok(Selection::IncludeByIndex(StrictSortedBuffer::try_new(
+            Buffer::from_iter(indices.iter().copied()),
+        )?))
+    }
+
+    fn roaring_selection(indices: &[u64]) -> Selection {
+        Selection::IncludeRoaring(indices.iter().copied().collect())
+    }
+
+    /// Writes a multi-chunk `StructLayout` whose fields cover `Zoned(Chunked(Flat))` and
+    /// `Chunked(Flat)`, returning both the struct reader and the standalone chunked reader.
+    fn multi_chunk_struct_and_chunked_readers(
+        session: &VortexSession,
+        runtime: &SingleThreadRuntime,
+        num_chunks: u32,
+        chunk_len: u32,
+    ) -> VortexResult<(Arc<dyn LayoutReader>, Arc<dyn LayoutReader>)> {
+        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let segments = Arc::new(TestSegments::default());
+        let chunk_len_i32 = i32::try_from(chunk_len)?;
+
+        let write_chunks = |strategy: &dyn LayoutStrategy, offset: i32| -> VortexResult<_> {
+            let ctx = ArrayContext::empty();
+            let (mut seq, eof) = SequenceId::root().split();
+            let chunks = (0..num_chunks).map(move |chunk| {
+                let base = i32::try_from(chunk)? * chunk_len_i32 + offset;
+                let array = PrimitiveArray::from_iter(base..base + chunk_len_i32).into_array();
+                Ok(SequentialChunk::fully_defined(seq.advance(), array))
+            });
+            let stream =
+                SequentialStreamAdapter::new(i32_dtype.clone(), stream::iter(chunks)).sendable();
+            runtime.block_on(strategy.write_stream(
+                ctx.into(),
+                Arc::<TestSegments>::clone(&segments),
+                stream,
+                eof,
+                session,
+            ))
+        };
+
+        let zoned_strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::with_one_default_zone(
+                NonZeroU32::new(chunk_len).expect("non-zero chunk len"),
+            ),
+        );
+        let chunked_strategy = ChunkedLayoutStrategy::new(FlatLayoutStrategy::default());
+
+        let col_a = write_chunks(&zoned_strategy, 0)?;
+        let col_b = write_chunks(&chunked_strategy, 100_000)?;
+        let total_rows = u64::from(num_chunks) * u64::from(chunk_len);
+        let struct_dtype = DType::Struct(
+            StructFields::from_iter([("a", i32_dtype.clone()), ("b", i32_dtype)]),
+            Nullability::NonNullable,
+        );
+        let struct_layout =
+            StructLayout::new(total_rows, struct_dtype, vec![col_a, Arc::clone(&col_b)])
+                .into_layout();
+
+        let seg_source: Arc<dyn SegmentSource> = segments;
+        let struct_reader = struct_layout.new_reader(
+            "struct".into(),
+            Arc::clone(&seg_source),
+            session,
+            &Default::default(),
+        )?;
+        let chunked_reader =
+            col_b.new_reader("chunked".into(), seg_source, session, &Default::default())?;
+        Ok((struct_reader, chunked_reader))
+    }
+
+    #[test]
+    fn sparse_index_and_roaring_scans_coalesce_splits_across_layouts() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let mut ctx = session.create_execution_ctx();
+        // 12 chunks of 500 rows = 6,000 rows (> MAX_RANGE_SIZE = 4,000, gaps < MIN_GAP_BETWEEN_RANGES),
+        // so `attempt_split_ranges` falls back to 12 natural splits.
+        let (struct_reader, chunked_reader) =
+            multi_chunk_struct_and_chunked_readers(&session, &runtime, 12, 500)?;
+
+        // Two rows per chunk including exact chunk boundaries (0, 499, 500, 999, ...).
+        let indices: Vec<u64> = (0..12u64).flat_map(|c| [c * 500, c * 500 + 499]).collect();
+        let expected_a_vals: Vec<i32> = indices
+            .iter()
+            .map(|&i| i32::try_from(i))
+            .collect::<Result<_, _>>()?;
+        let expected_b_vals: Vec<i32> = expected_a_vals.iter().map(|&v| v + 100_000).collect();
+        let expected_a = PrimitiveArray::from_iter(expected_a_vals).into_array();
+        let expected_b = PrimitiveArray::from_iter(expected_b_vals).into_array();
+        let expected_struct =
+            StructArray::from_fields(&[("a", expected_a), ("b", expected_b.clone())])?.into_array();
+
+        for selection in [index_selection(&indices)?, roaring_selection(&indices)] {
+            // Struct (Zoned + Chunked + Flat) collapses 12 natural splits into 1.
+            let scan = ScanBuilder::new(session.clone(), Arc::clone(&struct_reader))
+                .with_split_by(SplitBy::Layout)
+                .with_selection(selection.clone())
+                .prepare()?;
+            let tasks = scan.execute(None)?;
+            assert_eq!(tasks.len(), 1);
+            let chunks: Vec<ArrayRef> = runtime
+                .block_on_stream(scan.execute_stream(None)?)
+                .collect::<VortexResult<_>>()?;
+            assert_eq!(chunks.len(), 1);
+            assert_arrays_eq!(chunks[0].clone(), expected_struct.clone(), &mut ctx);
+
+            // Standalone Chunked(Flat) also collapses 12 natural splits into 1.
+            let chunked_scan = ScanBuilder::new(session.clone(), Arc::clone(&chunked_reader))
+                .with_split_by(SplitBy::Layout)
+                .with_selection(selection)
+                .prepare()?;
+            assert_eq!(chunked_scan.execute(None)?.len(), 1);
+            let actual = ChunkedArray::try_new(
+                runtime
+                    .block_on_stream(chunked_scan.execute_stream(None)?)
+                    .collect::<VortexResult<Vec<_>>>()?,
+                chunked_reader.dtype().clone(),
+            )?;
+            assert_arrays_eq!(actual, expected_b.clone(), &mut ctx);
+
+            // Sub-range execution on a prepared RepeatedScan stays coalesced and exact.
+            let sub_tasks = chunked_scan.execute(Some(1_000..4_500))?;
+            assert_eq!(sub_tasks.len(), 1);
+            let sub_values = collect_scan_values(
+                runtime.block_on_stream(chunked_scan.execute_stream(Some(1_000..4_500))?),
+            )?;
+            let expected_sub: Vec<i32> = indices
+                .iter()
+                .copied()
+                .filter(|&i| (1_000..4_500).contains(&i))
+                .map(|i| Ok(i32::try_from(i)? + 100_000))
+                .collect::<VortexResult<_>>()?;
+            assert_eq!(sub_values, expected_sub);
+        }
+
+        // Corner cases: empty, single-row, and all-rows selections.
+        for (selection, expected_vals) in [
+            (index_selection(&[])?, Vec::new()),
+            (roaring_selection(&[]), Vec::new()),
+            (index_selection(&[2_500])?, vec![102_500]),
+            (
+                index_selection(&(0..6_000u64).collect::<Vec<_>>())?,
+                (100_000..106_000).collect(),
+            ),
+        ] {
+            let values = collect_scan_values(
+                ScanBuilder::new(session.clone(), Arc::clone(&chunked_reader))
+                    .with_split_by(SplitBy::Layout)
+                    .with_selection(selection)
+                    .into_array_iter(&runtime)?,
+            )?;
+            assert_eq!(values, expected_vals);
+        }
+
+        drain_runtime(&runtime);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_splits_ranges_with_large_gaps_coalesce_within_span() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let reader = Arc::new(TestLayoutReader::new(600_000).with_split_size(10_000));
+
+        // 10 rows spaced by 60,000 (> MIN_GAP_BETWEEN_RANGES = 50,000), so `attempt_split_ranges`
+        // produces 10 single-row `Splits::Ranges` whose span (540,001) fits in one coalesced split.
+        let indices: Vec<u64> = (0..10).map(|i| i * 60_000 + 5).collect();
+        let expected: Vec<i32> = indices
+            .iter()
+            .map(|&i| i32::try_from(i))
+            .collect::<Result<_, _>>()?;
+
+        for selection in [index_selection(&indices)?, roaring_selection(&indices)] {
+            let scan = ScanBuilder::new(
+                session.clone(),
+                Arc::clone(&reader) as Arc<dyn LayoutReader>,
+            )
+            .with_selection(selection)
+            .prepare()?;
+            assert_eq!(scan.execute(None)?.len(), 1);
+            let values = collect_scan_values(scan.execute_array_iter(None, &runtime)?)?;
+            assert_eq!(values, expected);
+        }
+
+        // Indices separated by more than MAX_COALESCED_INPUT_ROWS stay in separate splits.
+        let wide_reader = Arc::new(TestLayoutReader::new(2_100_000).with_split_size(10_000));
+        let wide_scan = ScanBuilder::new(session, wide_reader)
+            .with_selection(index_selection(&[10, 2_000_000])?)
+            .prepare()?;
+        assert_eq!(wide_scan.execute(None)?.len(), 2);
+        let wide_values = collect_scan_values(wide_scan.execute_array_iter(None, &runtime)?)?;
+        assert_eq!(wide_values, [10, 2_000_000]);
+
+        drain_runtime(&runtime);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_coalescing_respects_explicit_row_count_splits() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let reader = Arc::new(TestLayoutReader::new(20_000).with_split_size(1_000));
+        let indices: Vec<u64> = (0..20).map(|i| i * 1_000 + 10).collect();
+        let expected: Vec<i32> = indices
+            .iter()
+            .map(|&i| i32::try_from(i))
+            .collect::<Result<_, _>>()?;
+
+        let explicit_scan = ScanBuilder::new(
+            session.clone(),
+            Arc::clone(&reader) as Arc<dyn LayoutReader>,
+        )
+        .with_split_by(SplitBy::RowCount(2_000))
+        .with_selection(index_selection(&indices)?)
+        .prepare()?;
+        assert_eq!(explicit_scan.execute(None)?.len(), 10);
+        assert_eq!(
+            collect_scan_values(explicit_scan.execute_array_iter(None, &runtime)?)?,
+            expected
+        );
+
+        let layout_scan = ScanBuilder::new(session, reader)
+            .with_split_by(SplitBy::Layout)
+            .with_selection(index_selection(&indices)?)
+            .prepare()?;
+        assert_eq!(layout_scan.execute(None)?.len(), 1);
+        assert_eq!(
+            collect_scan_values(layout_scan.execute_array_iter(None, &runtime)?)?,
+            expected
+        );
+
+        drain_runtime(&runtime);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_coalescing_preserves_filter_and_limit_split_behavior() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        let indices: Vec<u64> = (0..20).map(|i| i * 1_000 + 1).collect();
+
+        // With a filter, all 20 natural splits are preserved.
+        let filter_reader = Arc::new(
+            TestLayoutReader::new(20_000)
+                .with_split_size(1_000)
+                .with_keep_row(keep_odd),
+        );
+        let filter = root().bind(filter_reader.dtype())?;
+        let filtered_scan = ScanBuilder::new(session.clone(), filter_reader)
+            .with_split_by(SplitBy::Layout)
+            .with_selection(index_selection(&indices)?)
+            .with_filter(filter)
+            .prepare()?;
+        assert_eq!(filtered_scan.execute(None)?.len(), 20);
+        let expected: Vec<i32> = indices
+            .iter()
+            .map(|&i| i32::try_from(i))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            collect_scan_values(filtered_scan.execute_array_iter(None, &runtime)?)?,
+            expected
+        );
+
+        // With a limit, splits are not coalesced so only the first 5 splits are projected.
+        let projection_masks = Arc::new(Mutex::new(Vec::new()));
+        let limit_reader = Arc::new(
+            TestLayoutReader::new(20_000)
+                .with_split_size(1_000)
+                .with_projection_masks(Arc::clone(&projection_masks)),
+        );
+        let values = collect_scan_values(
+            ScanBuilder::new(session, limit_reader)
+                .with_split_by(SplitBy::Layout)
+                .with_selection(index_selection(&indices)?)
+                .with_limit(5)
+                .into_array_iter(&runtime)?,
+        )?;
+        assert_eq!(values, [1, 1_001, 2_001, 3_001, 4_001]);
+        assert_eq!(projection_masks.lock().as_slice(), [1, 1, 1, 1, 1]);
+
+        drain_runtime(&runtime);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_coalescing_skips_list_projections_only() -> VortexResult<()> {
+        let i32_dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("a", i32_dtype.clone()),
+                (
+                    "items",
+                    DType::List(Arc::new(i32_dtype), Nullability::NonNullable),
+                ),
+            ]),
+            Nullability::NonNullable,
+        );
+        let reader = Arc::new(
+            TestLayoutReader::new(20_000)
+                .with_dtype(dtype.clone())
+                .with_split_size(1_000),
+        );
+        let indices: Vec<u64> = (0..20).map(|i| i * 1_000 + 5).collect();
+
+        let root_tasks = ScanBuilder::new(
+            SCAN_SESSION.clone(),
+            Arc::clone(&reader) as Arc<dyn LayoutReader>,
+        )
+        .with_split_by(SplitBy::Layout)
+        .with_selection(index_selection(&indices)?)
+        .build()?;
+        assert_eq!(root_tasks.len(), 20);
+
+        let list_tasks = ScanBuilder::new(
+            SCAN_SESSION.clone(),
+            Arc::clone(&reader) as Arc<dyn LayoutReader>,
+        )
+        .with_split_by(SplitBy::Layout)
+        .with_projection(col("items").bind(&dtype)?)
+        .with_selection(index_selection(&indices)?)
+        .build()?;
+        assert_eq!(list_tasks.len(), 20);
+
+        let scalar_tasks = ScanBuilder::new(SCAN_SESSION.clone(), reader)
+            .with_split_by(SplitBy::Layout)
+            .with_projection(col("a").bind(&dtype)?)
+            .with_selection(index_selection(&indices)?)
+            .build()?;
+        assert_eq!(scalar_tasks.len(), 1);
 
         Ok(())
     }
