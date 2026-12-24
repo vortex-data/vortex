@@ -172,12 +172,7 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
             let mut rows = masked_digests(&mask, validity.nullability(), |_, seed| (seed, 0));
             // Keep one field in memory at a time and fold it in declaration order.
             for field in array.iter_unmasked_fields() {
-                let children = child_digests(field, ctx)?;
-                for ((row, child), valid) in rows.iter_mut().zip(children).zip(mask.iter()) {
-                    if valid {
-                        row.fold(child);
-                    }
-                }
+                fold_selected(&mut rows, field, &mask, ctx)?;
             }
             Ok(rows)
         }
@@ -223,12 +218,10 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
             });
             // Sparse children are row-aligned. Keep just the selected digest for each row.
             for (index, child) in array.iter_children().enumerate() {
-                let children = child_digests(child, ctx)?;
-                for (row, valid) in mask.iter().enumerate() {
-                    if valid && variants.tag_to_child_index(tags[row]) == Some(index) {
-                        rows[row].fold(children[row]);
-                    }
-                }
+                let selected = Mask::from_iter(mask.iter().enumerate().map(|(row, valid)| {
+                    valid && variants.tag_to_child_index(tags[row]) == Some(index)
+                }));
+                fold_selected(&mut rows, child, &selected, ctx)?;
             }
             Ok(rows)
         }
@@ -259,6 +252,31 @@ fn content_digests(canonical: &Canonical, ctx: &mut ExecutionCtx) -> VortexResul
                 .collect()
         }
     }
+}
+
+/// Select before descending so a hidden list view cannot cause its elements
+/// to be folded, even when many hidden rows reference the same large span.
+fn fold_selected(
+    rows: &mut [RowDigest],
+    child: &ArrayRef,
+    selected: &Mask,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    match selected {
+        Mask::AllFalse(_) => {}
+        Mask::AllTrue(_) => {
+            for (row, digest) in rows.iter_mut().zip(child_digests(child, ctx)?) {
+                row.fold(digest);
+            }
+        }
+        Mask::Values(mask) => {
+            let visible = child.filter(selected.clone())?;
+            for (&index, digest) in mask.indices().iter().zip(child_digests(&visible, ctx)?) {
+                rows[index].fold(digest);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Digest a child array, canonicalizing it first.
@@ -679,20 +697,24 @@ mod tests {
     #[test]
     fn union_tag_and_matching_value_do_not_cancel() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let left = PrimitiveArray::from_iter([5i32, 0]).into_array();
-        let right = PrimitiveArray::from_iter([0i64, 9]).into_array();
+        let left = PrimitiveArray::from_iter([5i32, 0, 6, 5]).into_array();
+        let right = PrimitiveArray::from_iter([0i64, 9, 0, 101]).into_array();
         let variants = UnionVariants::try_new(
             ["left", "right"].into(),
             vec![left.dtype().clone(), right.dtype().clone()],
             vec![5, 9],
         )?;
         let array = UnionArray::try_new(
-            PrimitiveArray::from_iter([5u8, 9]).into_array(),
+            PrimitiveArray::from_iter([5u8, 9, 5, 5]).into_array(),
             variants,
             [left, right],
         )?;
         let rows = row_digests(&Canonical::Union(array), &mut ctx)?;
         assert_ne!(rows[0].hash, rows[1].hash);
+        assert_ne!(rows[0].hash, rows[2].hash);
+        assert_eq!(rows[0], rows[3]);
+        assert_eq!(rows[0].width, 5);
+        assert_eq!(rows[1].width, 9);
         assert!(rows.iter().all(|row| row.hash != mix64(0)));
         Ok(())
     }
