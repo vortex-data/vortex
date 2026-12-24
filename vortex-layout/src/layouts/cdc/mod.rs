@@ -361,6 +361,81 @@ mod cutter_tests {
     }
 
     #[test]
+    fn writer_preserves_values_and_definedness_across_batches() -> VortexResult<()> {
+        use futures::stream;
+        use vortex_array::ArrayContext;
+        use vortex_array::assert_arrays_eq;
+        use vortex_io::runtime::single::block_on;
+        use vortex_io::session::RuntimeSessionExt;
+
+        use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
+        use crate::layouts::flat::writer::FlatLayoutStrategy;
+        use crate::segments::TestSegments;
+        use crate::sequence::SequenceId;
+        use crate::test::new_session;
+
+        struct CheckBlocks(ArrayRef, Definedness);
+        #[async_trait]
+        impl LayoutStrategy for CheckBlocks {
+            async fn write_stream(
+                &self,
+                ctx: LayoutWriterContext,
+                sink: SegmentSinkRef,
+                mut input: SendableSequentialStream,
+                eof: SequencePointer,
+                session: &VortexSession,
+            ) -> VortexResult<LayoutRef> {
+                let mut blocks = Vec::new();
+                for range in [0..4, 4..8, 8..10] {
+                    let block = input.next().await.expect("missing block")?;
+                    assert_eq!(block.definedness(), &self.1.slice(range.clone()));
+                    assert_arrays_eq!(
+                        block.array().clone(),
+                        self.0.slice(range)?,
+                        &mut session.create_execution_ctx()
+                    );
+                    blocks.push(Ok(block));
+                }
+                assert!(input.next().await.is_none());
+                let checked =
+                    SequentialStreamAdapter::new(self.0.dtype().clone(), stream::iter(blocks));
+                ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())
+                    .write_stream(ctx, sink, checked.sendable(), eof, session)
+                    .await
+            }
+        }
+        block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            let (mut ptr, eof) = SequenceId::root().split();
+            let values = PrimitiveArray::from_iter(0..10i64).into_array();
+            let masks = Definedness::try_new(
+                Mask::from_iter((0..10).map(|i| i % 3 != 0)),
+                Mask::from_iter((0..10).map(|i| i % 2 == 0)),
+            )?;
+            let batches = [0..3, 3..6, 6..10].map(|r| {
+                SequentialChunk::try_new(ptr.advance(), values.slice(r.clone())?, masks.slice(r))
+            });
+            let stream =
+                SequentialStreamAdapter::new(values.dtype().clone(), stream::iter(batches));
+            let options = ContentDefinedChunkingOptions {
+                min_chunk_bytes: 31,
+                max_chunk_bytes: 32,
+                boundary_mask_bits: 7,
+            };
+            CdcRepartitionStrategy::new(CheckBlocks(values, masks), options)
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::new(TestSegments::default()),
+                    stream.sendable(),
+                    eof,
+                    &session,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    #[test]
     fn gearhash_default_table_is_the_xet_normative_table() {
         // Cut positions in the write path and the measured Xet chunk boundaries are both functions
         // of this table: an upstream change to it would silently stop new files deduplicating

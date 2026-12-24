@@ -367,7 +367,7 @@ fn assert_blocks(
     })
 }
 
-/// A four-row canonical array of `kind`, whose rows all differ in content.
+/// Four sample rows, or five for Variant to include two equal-width strings.
 fn sample_rows(kind: &str, ctx: &mut ExecutionCtx) -> VortexResult<Canonical> {
     Ok(match kind {
         "null" => Canonical::Null(NullArray::new(4)),
@@ -533,7 +533,7 @@ fn sliced_rows_keep_digests(#[values("list", "union", "variant")] kind: &str) ->
     let array = sample_rows(kind, &mut ctx)?;
     let expected = row_digests(&array, &mut ctx)?;
     let array = array.into_array();
-    for range in [0..1, 1..3, 3..4] {
+    for range in [0..1, 1..3, 3..array.len()] {
         let slice = array.slice(range.clone())?.execute::<Canonical>(&mut ctx)?;
         assert_eq!(row_digests(&slice, &mut ctx)?, expected[range]);
     }
