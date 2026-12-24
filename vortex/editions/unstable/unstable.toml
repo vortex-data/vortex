@@ -28,6 +28,7 @@ dtypes = [
     "vortex.enum",
 ]
 aggregates = [
+    "vortex.approx_distinct.hll",
     "vortex.variant_keys",
 ]
 
@@ -52,5 +53,6 @@ dtypes = [
     "vortex.enum",
 ]
 aggregates = [
+    "vortex.approx_distinct.hll",
     "vortex.variant_keys",
 ]

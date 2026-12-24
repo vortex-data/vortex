@@ -26,7 +26,9 @@ vortex-session = { workspace = true }
 [dev-dependencies]
 rstest = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 
 [lints]
 workspace = true

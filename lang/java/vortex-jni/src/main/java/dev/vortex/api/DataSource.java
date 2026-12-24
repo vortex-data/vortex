@@ -23,6 +23,8 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * A set of Vortex files opened through a {@link Session}. Data sources are cheap to open (only the first file is read
  * eagerly, to determine the schema) and can be scanned multiple times.
  *
+ * <p>In globs, {@code *} matches within one path component. Use {@code **} to include subdirectories.
+ *
  * <p>Call {@link #close()} to release this handle and its cached file resources promptly. Scans and partitions already
  * created from it remain valid and retain the resources they still need. {@link VortexCleaner} releases an unclosed
  * handle when it becomes unreachable.
@@ -45,7 +47,7 @@ public final class DataSource implements AutoCloseable {
         cleanable = VortexCleaner.register(this, () -> NativeDataSource.free(pointer));
     }
 
-    /** Open a single URI. */
+    /** Open a single URI or glob. */
     public static DataSource open(Session session, String uri) {
         return open(session, uri, Collections.emptyMap());
     }
