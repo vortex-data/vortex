@@ -1889,7 +1889,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
- "block-buffer 0.12.1",
+ "block-buffer 0.12.3",
  "crypto-common 0.2.2",
  "inout",
 ]
@@ -8167,7 +8167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
 dependencies = [
  "cpubits",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.3.2",
  "universal-hash",
  "zeroize",
 ]
@@ -11838,7 +11838,7 @@ dependencies = [
  "codspeed-divan-compat",
  "flatbuffers 26.12.11",
  "futures",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "itertools 0.14.0",
  "mimalloc",
  "moka",
