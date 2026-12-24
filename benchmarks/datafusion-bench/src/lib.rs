@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 pub mod metrics;
-pub mod tracer;
 pub mod variant;
 
 use std::sync::Arc;

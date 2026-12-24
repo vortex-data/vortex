@@ -211,6 +211,29 @@ fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResul
 }
 
 #[test]
+fn inference_admits_the_same_paths_at_the_node_limit() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // The residual keys alone fill the 16,384-node budget. In row order,
+    // the recurring field is visible before most of these keys.
+    let rows = (0..128).map(|row| {
+        let keys = (0..128)
+            .map(|key| format!(r#""k{row}_{key}":1"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"event":"click",{keys}}}"#)
+    });
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let schema = object(&[("event", utf8())]);
+    let shredded = shred_into(raw.clone(), schema.clone())?;
+    let policy = InferredShredding::default();
+    let expected = policy.infer_schema(&raw, &mut ctx)?;
+    assert_eq!(expected, Some(schema));
+    assert_eq!(policy.infer_schema(&shredded, &mut ctx)?, expected);
+    Ok(())
+}
+
+#[test]
 fn inference_combines_typed_and_residual_observations() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let json: ArrowArrayRef = Arc::new(StringArray::from(vec![
@@ -507,6 +530,32 @@ fn inferred_integer_preserves_unsampled_widths() -> VortexResult<()> {
     );
     assert!(typed_field(&shredded, "label")?.all_valid(&mut ctx)?);
     assert_arrays_eq!(shred_into(shredded, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn mixed_float_widths_survive_an_explicit_double_schema() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rows = VariantArrayBuilder::new(2);
+    rows.new_object().with_field("n", 1.5_f32).finish();
+    rows.new_object().with_field("n", 2.5_f64).finish();
+    let raw = ParquetVariant::from_arrow_variant(&rows.build(), &SESSION.arrow())?;
+    assert_eq!(
+        InferredShredding::default().infer_schema(&raw, &mut ctx)?,
+        None
+    );
+
+    let schema = object(&[("n", DType::Primitive(PType::F64, Nullability::Nullable))]);
+    let shredded = shred_into(raw, schema)?;
+    assert_arrays_eq!(
+        typed_field(&shredded, "n")?,
+        PrimitiveArray::from_option_iter([None, Some(2.5_f64)]),
+        &mut ctx
+    );
+    let values = shredded.apply(&variant_get(root(), VariantPath::new(["n".into()]), None))?;
+    let first = values.execute_scalar(0, &mut ctx)?;
+    let value = first.as_variant().value().unwrap();
+    assert_eq!(value.as_primitive().typed_value::<f32>(), Some(1.5_f32));
     Ok(())
 }
 
