@@ -11,6 +11,7 @@ use vortex_error::VortexExpect;
 use crate::compressor::NodeState;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
+use crate::scheme::SchemeState;
 use crate::stats::GenerateStatsOptions;
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
@@ -38,6 +39,9 @@ pub struct CompressorContext {
 
     /// Zero-based chunk index observed at the current node.
     chunk_index: u64,
+
+    /// Per-node state previously committed by the scheme currently being evaluated, if any.
+    scheme_state: Option<SchemeState>,
 
     /// Per-node state handle for stateful compression, absent during trials or stateless mode.
     node: Option<Arc<NodeState>>,
@@ -69,6 +73,7 @@ impl CompressorContext {
             is_estimating: false,
             is_replay: false,
             chunk_index: 0,
+            scheme_state: None,
             node: None,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
@@ -115,6 +120,14 @@ impl CompressorContext {
     /// [`Scheme::expected_compression_ratio`](crate::scheme::Scheme::expected_compression_ratio).
     pub fn chunk_index(&self) -> u64 {
         self.chunk_index
+    }
+
+    /// Borrows the per-node state previously committed by the current scheme via
+    /// [`Encoded::with_state`](crate::scheme::Encoded::with_state), if present and of type `T`.
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.scheme_state
+            .as_ref()
+            .and_then(|state| state.downcast_ref::<T>())
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -180,6 +193,12 @@ impl CompressorContext {
         self
     }
 
+    /// Attaches the current scheme's previously committed per-node state.
+    pub(crate) fn with_state(mut self, state: Option<SchemeState>) -> Self {
+        self.scheme_state = state;
+        self
+    }
+
     /// Returns a context marked as compressing a subsample, which is also a trial.
     pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
@@ -197,7 +216,7 @@ impl CompressorContext {
 
     /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
     pub(crate) fn with_estimating(mut self) -> Self {
-        // The parent can retain its own on_win callback. Its children must not
+        // The parent can retain its own state update. Its children must not
         // record winners or advance live plans before that choice is made.
         self.node = None;
         self.is_estimating = true;
@@ -237,6 +256,7 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.is_replay = false;
+        self.scheme_state = None;
         self.node = self.node.as_ref().map(|node| node.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self

@@ -14,9 +14,8 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use super::Compressor;
-use crate::scheme::Scheme;
 use crate::scheme::SchemeId;
-use crate::scheme::fork_scheme;
+use crate::scheme::SchemeState;
 
 /// Options controlling cross-chunk plan reuse in [`CascadingCompressor`](crate::CascadingCompressor).
 ///
@@ -114,20 +113,19 @@ pub(crate) struct CachedPlan {
 
 /// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
 ///
-/// Each node owns freshly forked scheme instances so sibling columns, struct fields, and cascade
-/// children keep independent state (such as trained FSST symbol tables), along with a cached
-/// winning plan and lazily-created child nodes. All locks are held only for brief metadata reads
-/// and swaps — never across encoding or estimation.
+/// Each node owns its cached winning plan, per-scheme learned state (such as trained FSST symbol
+/// tables), lazily-created child nodes, and forked custom child compressors so sibling columns,
+/// struct fields, and cascade children stay isolated while sharing global [`Scheme`](crate::scheme::Scheme)
+/// instances. All locks are held only for brief metadata reads and swaps — never across encoding
+/// or estimation.
 #[derive(Debug)]
 pub(crate) struct NodeState {
-    /// Template schemes used to fork child nodes lazily.
-    templates: Arc<[Arc<dyn Scheme>]>,
-    /// Independent scheme instances for this cascade node.
-    schemes: Vec<Arc<dyn Scheme>>,
     /// Number of chunks observed at this node.
     chunks_seen: AtomicU64,
     /// Cached winning scheme and ratio baseline, if any.
     plan: RwLock<Option<CachedPlan>>,
+    /// Per-scheme state committed by winning encodes at this node.
+    scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
     /// Child node states keyed by `(owner_scheme_id, child_index)`.
     children: RwLock<FxHashMap<(SchemeId, usize), Arc<NodeState>>>,
     /// Forked custom child compressors keyed by `(owner_scheme_id, child_index)`.
@@ -135,28 +133,15 @@ pub(crate) struct NodeState {
 }
 
 impl NodeState {
-    /// Creates a fresh node by forking every stateful scheme in `template_schemes`.
-    pub(crate) fn new(template_schemes: &[Arc<dyn Scheme>]) -> Arc<Self> {
-        let templates: Arc<[Arc<dyn Scheme>]> = template_schemes.iter().cloned().collect();
-        Self::from_templates(templates)
-    }
-
-    /// Creates a fresh node sharing `templates`.
-    fn from_templates(templates: Arc<[Arc<dyn Scheme>]>) -> Arc<Self> {
-        let schemes = templates.iter().map(fork_scheme).collect();
+    /// Creates an empty per-node state container.
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            templates,
-            schemes,
             chunks_seen: AtomicU64::new(0),
             plan: RwLock::new(None),
+            scheme_states: RwLock::new(FxHashMap::default()),
             children: RwLock::new(FxHashMap::default()),
             child_compressors: RwLock::new(FxHashMap::default()),
         })
-    }
-
-    /// Returns this node's independent scheme instances.
-    pub(crate) fn schemes(&self) -> &[Arc<dyn Scheme>] {
-        &self.schemes
     }
 
     /// Assigns the next zero-based chunk index at this node.
@@ -167,6 +152,16 @@ impl NodeState {
     /// Snapshots the currently cached winning plan, if any.
     pub(crate) fn plan(&self) -> Option<CachedPlan> {
         self.plan.read().clone()
+    }
+
+    /// Returns the per-node state previously committed by `scheme`, if any.
+    pub(crate) fn scheme_state(&self, scheme: SchemeId) -> Option<SchemeState> {
+        self.scheme_states.read().get(&scheme).cloned()
+    }
+
+    /// Commits updated per-node state for `scheme`.
+    pub(crate) fn set_scheme_state(&self, scheme: SchemeId, state: SchemeState) {
+        self.scheme_states.write().insert(scheme, state);
     }
 
     /// Records an accepted replay of `winner`, incrementing its consecutive replay count if
@@ -191,18 +186,14 @@ impl NodeState {
         });
     }
 
-    /// Returns the child [`NodeState`] for `(owner, index)`, creating and forking it lazily.
+    /// Returns the child [`NodeState`] for `(owner, index)`, creating it lazily.
     pub(crate) fn child(&self, owner: SchemeId, index: usize) -> Arc<NodeState> {
         let key = (owner, index);
         if let Some(existing) = self.children.read().get(&key) {
             return Arc::clone(existing);
         }
         let mut guard = self.children.write();
-        Arc::clone(
-            guard
-                .entry(key)
-                .or_insert_with(|| NodeState::from_templates(Arc::clone(&self.templates))),
-        )
+        Arc::clone(guard.entry(key).or_insert_with(NodeState::new))
     }
 
     /// Returns the forked custom child [`Compressor`] for `(owner, index)`, creating it lazily.

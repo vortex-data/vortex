@@ -25,7 +25,7 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
-pub(crate) use encoded::WinCallback;
+pub(crate) use encoded::SchemeState;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -123,6 +123,12 @@ impl fmt::Display for SchemeId {
 /// compressor uses scheme order for deterministic tie-breaking, so non-deterministic estimates make
 /// compressed output harder to reproduce and compare.
 ///
+/// Scheme instances are shared across columns and cascade nodes, so they should hold only global
+/// configuration or immutable seeds (such as a pre-trained symbol table). Per-column /
+/// per-iteration state is managed by the compressor and passed via
+/// [`CompressorContext::state`](crate::scheme::CompressorContext::state) and updated via
+/// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
+///
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
 /// [`encode`]: Scheme::encode
@@ -155,15 +161,6 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// A refined variant must share this scheme's [`SchemeId`]. Every ID the variant declares in
     /// [`produced_encodings`](Self::produced_encodings) must still be allowed for it to be used.
     fn refine(&self, _allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
-        None
-    }
-
-    /// Creates an independent instance of this scheme with fresh mutable state (while preserving
-    /// immutable configuration such as a pre-trained seed table) for a new column or cascade node.
-    ///
-    /// Stateless schemes inherit the default (`None`), letting the compressor share the same
-    /// [`Arc`] with zero allocation.
-    fn fork(&self) -> Option<Arc<dyn Scheme>> {
         None
     }
 
@@ -381,11 +378,6 @@ impl<S: Scheme + 'static> IntoScheme for S {
     }
 }
 
-/// Returns a freshly forked copy of `scheme` if it is stateful, or clones the `Arc`.
-pub fn fork_scheme(scheme: &Arc<dyn Scheme>) -> Arc<dyn Scheme> {
-    scheme.fork().unwrap_or_else(|| Arc::clone(scheme))
-}
-
 /// Wraps a `&'static dyn Scheme` reference as an owned [`Scheme`] for [`IntoScheme`].
 #[derive(Debug, Clone, Copy)]
 struct StaticScheme(&'static dyn Scheme);
@@ -411,10 +403,6 @@ impl Scheme for StaticScheme {
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
         self.0.refine(allowed)
-    }
-
-    fn fork(&self) -> Option<Arc<dyn Scheme>> {
-        self.0.fork()
     }
 
     fn stats_options(&self) -> GenerateStatsOptions {

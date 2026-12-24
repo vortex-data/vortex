@@ -397,18 +397,14 @@ pub(super) fn estimate_with_sampling(
         compress_ctx.with_sampling()
     };
 
-    let (compressed, on_win) = match compressor.compress_with_scheme_callback(
-        scheme,
-        &sample.data,
-        &trial_ctx,
-        exec_ctx,
-    ) {
-        Ok(compressed) => compressed,
-        Err(err) => {
-            trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
-            return Err(err);
-        }
-    };
+    let (compressed, state) =
+        match compressor.compress_with_scheme_state(scheme, &sample.data, &trial_ctx, exec_ctx) {
+            Ok(compressed) => compressed,
+            Err(err) => {
+                trace::sample_compress_failed(scheme.id(), error_ctx.as_ref(), &err);
+                return Err(err);
+            }
+        };
 
     let fixed = scheme.fixed_nbytes(&compressed);
     let after = if fixed == 0 || whole_input || sample.data.array().len() >= data.array().len() {
@@ -442,7 +438,7 @@ pub(super) fn estimate_with_sampling(
     let reusable = whole_input.then(|| TrialOutput {
         scheme: scheme.id(),
         array: compressed,
-        on_win,
+        state,
     });
     Ok((score, reusable))
 }
