@@ -15,7 +15,6 @@ permissions:
 
 env:
   U3: 439317ae9153ef86b9ccc6aa7f5ae32de6f6985bc893b3c15c65a9b674fcfd98
-  NOFIX: 74159ee53ea3e8b600a08d84908352536e5f852a102ae4e333e96ba807793b92
   FIX: d7c6f6ab147f3c2da335f975112df5e0d8bcc4a32a7f29e466ee82fa57f42f54
 
 jobs:
@@ -47,10 +46,10 @@ jobs:
             cp "$RUNNER_TEMP/$1/target/release/examples/cols" "bin/$1"
           }
           build u3 "$U3"
-          build nofix "$NOFIX"
           # v1 is spiraldb/binned#77. The rest search and pack in one pass on ARM after a check
-          # for runs, four values at a time. v9 is v8 with unchecked writes, and v10 is v9 with an `if`.
-          for v in v1 v8 v9 v10; do build "$v" "$FIX" "$v"; done
+          # for runs, four values at a time. a is the plain version, b uses an `if`
+          # for more than 32 bins, c gives up on runs sooner, and d does both.
+          for v in v1 a b c d; do build "$v" "$FIX" "$v"; done
       - name: Run
         shell: bash
         run: |
@@ -59,14 +58,14 @@ jobs:
           taskset -c 3 bin/v1 stats 2>&1 >/dev/null | sort -u
           mkdir out
           for pass in 1 2 3 4 5; do
-            order="u3 nofix v1 v8 v9 v10"
-            if (( pass % 2 == 0 )); then order="v10 v9 v8 v1 nofix u3"; fi
+            order="u3 v1 a b c d"
+            if (( pass % 2 == 0 )); then order="d c b a v1 u3"; fi
             for v in $order; do taskset -c 3 "bin/$v" > "out/$v-$pass"; done
           done
           python3 - <<'P'
           from pathlib import Path
           from statistics import median
-          vs = ["u3", "nofix", "v1", "v8", "v9", "v10"]
+          vs = ["u3", "v1", "a", "b", "c", "d"]
           d = {v: [[l.split("\t") for l in p.read_text().splitlines()] for p in sorted(Path("out").glob(v + "-*"))] for v in vs}
           print("RESULT column block " + " ".join(vs))
           for i, row in enumerate(d["u3"][0]):
