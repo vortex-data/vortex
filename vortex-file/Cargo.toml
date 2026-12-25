@@ -45,7 +45,7 @@ vortex-fastlanes = { workspace = true }
 vortex-fsst = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-io = { workspace = true }
-vortex-layout = { workspace = true }
+vortex-layout = { workspace = true, features = ["moka"] }
 vortex-mask = { workspace = true }
 vortex-metrics = { workspace = true }
 vortex-onpair = { workspace = true }

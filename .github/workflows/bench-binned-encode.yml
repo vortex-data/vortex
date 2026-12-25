@@ -1,0 +1,165 @@
+# DO NOT MERGE. Times encoding and decoding through Vortex for three binned builds on one machine,
+# without target-cpu=native, and comments the comparison on the pull request.
+
+name: Binned Encode Benchmarks
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  id-token: write  # enables AWS-GitHub OIDC
+
+env:
+  # The develop commit that this branch starts from, which uses binned 0.1.0-unstable.3.
+  BASE_SHA: dbb05aa271ab9a0039d73f29cf0e5c204e2f35a1
+  # binned just before spiraldb/binned#76.
+  NOFIX_SHA: 74159ee
+  # The head of the binned 0.1.0-unstable.4 release pull request, which includes
+  # spiraldb/binned#70, #71, #76, #77 and #80.
+  HEAD_BINNED_SHA: 76c41022ceaf3f9cfaa2d49b1e88bb0f1ae779b6a8ddb007db7a85bed38ef2e3
+  FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
+  DATASETS: "(?i)cmsprovider|food|taxi"
+
+jobs:
+  bench:
+    if: github.repository == 'vortex-data/vortex' && github.event.pull_request.head.repo.fork == false
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: runner=amd64-large/image=ubuntu26-full-x64-pre-v2
+            rustflags: "-C target-cpu=x86-64"
+          - arch: x86-64-v3
+            runner: runner=amd64-large/image=ubuntu26-full-x64-pre-v2
+            rustflags: "-C target-cpu=x86-64-v3"
+          - arch: arm64
+            runner: runner=arm64-bench
+            rustflags: "-C target-cpu=generic"
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/${{ matrix.runner }}/tag=binned-encode-${{ matrix.arch }}/extras=s3-cache
+    steps:
+      - uses: runs-on/action@v2
+        with:
+          sccache: s3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          enable-sccache: "true"
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+      - name: Build three versions
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p bin
+          build() {
+            cargo build --profile release_debug -p compress-bench --bin compress-bench
+            cargo build --profile release_debug -p vortex-binned --example encode_columns
+            cp target/release_debug/compress-bench "bin/compress-$1"
+            cp target/release_debug/examples/encode_columns "bin/columns-$1"
+            grep -A2 '^name = "binned"$' Cargo.lock
+          }
+          # Cargo cannot clone this SHA-256 repository, so use path dependencies.
+          git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/binned-head"
+          git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/binned-nofix"
+          git -C "$RUNNER_TEMP/binned-head" checkout -q "$HEAD_BINNED_SHA"
+          git -C "$RUNNER_TEMP/binned-nofix" checkout -q "$NOFIX_SHA"
+          sed -i 's/^version = "0.1.0-unstable.3"/version = "0.1.0-unstable.4"/' "$RUNNER_TEMP/binned-nofix/Cargo.toml"
+          for version in head nofix; do
+            git checkout -q HEAD -- Cargo.toml Cargo.lock
+            sed -i "s|^binned = {|binned = { path = \"$RUNNER_TEMP/binned-$version\",|" Cargo.toml
+            build "$version"
+          done
+          git fetch -q --depth=1 origin "$BASE_SHA"
+          git checkout -q "$BASE_SHA" -- Cargo.toml Cargo.lock encodings
+          build base
+          sha256sum bin/*
+      - name: Prepare data
+        shell: bash
+        run: |
+          bin/compress-base --print-datasets
+          bin/compress-base --prepare-data --datasets "$DATASETS"
+      - run: sudo bash scripts/setup-benchmark.sh
+      - name: Run
+        shell: bash
+        env:
+          BENCH_MAX_CPUS: "1"
+        run: |
+          set -Eeuo pipefail
+          out="results/${{ matrix.arch }}"
+          mkdir -p "$out"
+          order() { if (( $1 % 2 )); then echo base nofix head; else echo head nofix base; fi; }
+          for pass in 1 2 3 4 5 6; do
+            for version in $(order "$pass"); do
+              bash scripts/bench-taskset.sh "bin/columns-$version" > "$out/$version-$pass.tsv"
+            done
+          done
+          echo "Columns done after ${SECONDS}s"
+          # Only start a pass that should finish within 45 minutes, so every version has the same passes.
+          longest=0
+          for pass in 1 2 3 4 5 6; do
+            start=$SECONDS
+            if (( start + longest > 2700 )); then break; fi
+            for version in $(order "$pass"); do
+              bash scripts/bench-taskset.sh "bin/compress-$version" --threads 1 --iterations 1 \
+                --formats vortex --datasets "$DATASETS" --ingest-jsonl "$out/$version-$pass.jsonl"
+            done
+            took=$(( SECONDS - start ))
+            if (( took > longest )); then longest=$took; fi
+            echo "Dataset pass $pass took ${took}s"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: binned-encode-${{ matrix.arch }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  comment:
+    needs: bench
+    if: ${{ !cancelled() && needs.bench.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write  # for commenting on the PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: binned-encode-*
+          path: results
+          merge-multiple: true
+      - name: Compare
+        shell: bash
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p results
+          python3 scripts/compare-binned-encode.py results > comment.md
+          printf '\nunstable.4 is spiraldb/binned `%s`. [Workflow run](%s)\n' "${HEAD_BINNED_SHA:0:7}" "$RUN_URL" >> comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          file-path: comment.md
+          comment-tag: binned-encode-benchmarks

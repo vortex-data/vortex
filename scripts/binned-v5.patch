@@ -1,0 +1,174 @@
+diff --git a/src/pack/scalar.rs b/src/pack/scalar.rs
+index 62c0990..f72f92e 100644
+--- a/src/pack/scalar.rs
++++ b/src/pack/scalar.rs
+@@ -43,25 +43,32 @@ fn direct_table(n: usize, lowers: &[u64]) -> Option<Vec<u8>> {
+ 
+ /// Interleave 16 independent searches. Byte indices fit a batch in 128 bits and
+ /// keep every probe in bounds, including for a full table.
++///
++/// `SELECT` picks how a hit updates its index. LLVM vectorizes an `if` better
++/// where it can, but otherwise compiles it to a branch per value, and most of
++/// those mispredict. The result is the same either way.
+ #[expect(
+     clippy::inline_always,
+     reason = "a call per batch costs several percent"
+ )]
+ #[inline(always)]
+-fn search_batch(batch: &[u64; 16], lowers: &[u64; 256], levels: u32, last_bin: usize) -> [u8; 16] {
++fn search_batch<const SELECT: bool>(
++    batch: &[u64; 16],
++    lowers: &[u64; 256],
++    levels: u32,
++    last_bin: usize,
++) -> [u8; 16] {
+     let mut idx = [0u8; 16];
+     for level in (0..levels).rev() {
+         let step = 1u8 << level;
+         for k in 0..16 {
+             let next = idx[k] | step;
+             let hit = lowers[usize::from(next)] <= batch[k];
+-            if cfg!(any(target_feature = "avx2", target_arch = "aarch64")) {
++            if SELECT {
+                 if hit {
+                     idx[k] = next;
+                 }
+             } else {
+-                // Without AVX2, LLVM can compile the `if` to a branch per value,
+-                // and most of those mispredict.
+                 idx[k] |= u8::from(hit) << level;
+             }
+         }
+@@ -97,7 +104,8 @@ fn classify_runs(
+             return i;
+         }
+         searches -= 1;
+-        *dst = search_batch(batch, lowers, levels, last_bin);
++        // LLVM does not vectorize the `if` in this loop on Arm.
++        *dst = search_batch::<{ cfg!(target_feature = "avx2") }>(batch, lowers, levels, last_bin);
+         bin = dst[15];
+         width = 0;
+         if *dst == [bin; 16] {
+@@ -135,7 +143,9 @@ fn classify(
+     let (out, rest) = ids.as_chunks_mut::<16>();
+     let done = classify_runs(batches, out, lowers, levels, last_bin);
+     for (batch, dst) in batches[done..].iter().zip(&mut out[done..]) {
+-        *dst = search_batch(batch, lowers, levels, last_bin);
++        *dst = search_batch::<{ cfg!(any(target_feature = "avx2", target_arch = "aarch64")) }>(
++            batch, lowers, levels, last_bin,
++        );
+     }
+     for (&value, id) in tail.iter().zip(rest) {
+         *id = find_bin_256(lowers, last_bin, value) as u8;
+@@ -147,16 +157,15 @@ fn classify(
+ #[inline]
+ fn pack_remainders<const WIDE: bool>(
+     values: &[u64],
+-    ids: &[u8],
++    mut bin: impl FnMut(usize) -> usize,
+     lowers: &[u64; 256],
+     widths: &[u8; 256],
+     lanes: &mut [&mut [u8]; 4],
+ ) -> [usize; 4] {
+-    assert_eq!(ids.len(), values.len());
+     let mut bits = [0usize; 4];
+     let mut buf = [0u64; 4];
+     let mut write = |i: usize, lane: usize| {
+-        let id = usize::from(ids[i]);
++        let id = bin(i) & 255;
+         let width = usize::from(widths[id]);
+         let delta = values[i].wrapping_sub(lowers[id]);
+         let bit = bits[lane];
+@@ -188,6 +197,22 @@ fn pack_remainders<const WIDE: bool>(
+     bits
+ }
+ 
++const MIN_ONE_PASS: usize = 0;
++
++#[inline(always)]
++fn find<const N: usize>(lowers: &[u64; N], value: u64) -> usize {
++    let mut idx = 0;
++    let mut step = N / 2;
++    while step > 0 {
++        let hit = lowers[(idx + step) & (N - 1)] <= value;
++        if hit {
++            idx += step;
++        }
++        step /= 2;
++    }
++    idx
++}
++
+ struct PackTable {
+     lowers: [u64; 256],
+     ebits: [u8; 256],
+@@ -238,6 +263,30 @@ impl PackTable {
+         (self.ebits[bin] == 0).then_some(bin as u8)
+     }
+ 
++    #[inline(never)]
++    fn pack_searched<const N: usize>(
++        &self,
++        vals: &[u64],
++        syms: &mut [u8],
++        lanes: &mut [&mut [u8]; 4],
++    ) -> [usize; 4] {
++        let mut lowers = [0; N];
++        lowers.copy_from_slice(&self.lowers[..N]);
++        let last = self.len - 1;
++        assert_eq!(vals.len(), syms.len());
++        pack_remainders::<false>(
++            vals,
++            |i| {
++                let bin = find::<N>(&lowers, vals[i]).min(last);
++                syms[i] = bin as u8;
++                bin
++            },
++            &self.lowers,
++            &self.ebits,
++            lanes,
++        )
++    }
++
+     fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
+         // On ARM, interleave the wide stores with four independent searches.
+         // This avoids a second pass over the block for wide float residuals.
+@@ -275,11 +324,28 @@ impl PackTable {
+             writer.append([0; 4]);
+             return;
+         }
++        if cfg!(target_arch = "aarch64")
++            && self.direct.is_none()
++            && self.max_ebits <= 56
++            && self.len > MIN_ONE_PASS
++        {
++            let mut lanes = writer.overwrite_lanes();
++            let bits = match self.len {
++                ..=8 => self.pack_searched::<8>(vals, syms, &mut lanes),
++                ..=16 => self.pack_searched::<16>(vals, syms, &mut lanes),
++                ..=32 => self.pack_searched::<32>(vals, syms, &mut lanes),
++                ..=64 => self.pack_searched::<64>(vals, syms, &mut lanes),
++                ..=128 => self.pack_searched::<128>(vals, syms, &mut lanes),
++                _ => self.pack_searched::<256>(vals, syms, &mut lanes),
++            };
++            writer.append(bits);
++            return;
++        }
+         self.symbols(vals, syms);
+         let bits = if self.max_ebits <= 56 {
+             pack_remainders::<false>(
+                 vals,
+-                syms,
++                |i| usize::from(syms[i]),
+                 &self.lowers,
+                 &self.ebits,
+                 &mut writer.overwrite_lanes(),
+@@ -287,7 +353,7 @@ impl PackTable {
+         } else {
+             pack_remainders::<true>(
+                 vals,
+-                syms,
++                |i| usize::from(syms[i]),
+                 &self.lowers,
+                 &self.ebits,
+                 &mut writer.overwrite_lanes(),

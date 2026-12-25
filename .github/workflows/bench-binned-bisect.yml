@@ -1,0 +1,85 @@
+# Times each binned merge since #76 on AVX2 through Vortex. Not for merging.
+name: Binned Bisect
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    if: github.repository == 'vortex-data/vortex' && github.event.pull_request.head.repo.fork == false
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=amd64-large/image=ubuntu26-full-x64-pre-v2/tag=binned-bisect-${{ matrix.machine }}/extras=s3-cache
+    steps:
+      - uses: runs-on/action@v2
+        with:
+          sccache: s3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          enable-sccache: "true"
+      - name: Build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p bin out
+          git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/binned"
+          sed -i "s|^binned = {|binned = { path = \"$RUNNER_TEMP/binned\",|" Cargo.toml
+          build() {
+            git -C "$RUNNER_TEMP/binned" checkout -q -f "$2"
+            sed -i 's/^version = "0.1.0-unstable.3"/version = "0.1.0-unstable.4"/' "$RUNNER_TEMP/binned/Cargo.toml"
+            RUSTFLAGS="-C target-cpu=x86-64-v3 ${3:-}" cargo build --profile release_debug -p vortex-binned --example encode_columns
+            cp target/release_debug/examples/encode_columns "bin/$1"
+          }
+          build pr76 d7c6f6ab147f3c2da335f975112df5e0d8bcc4a32a7f29e466ee82fa57f42f54
+          build pr77_80 2df6fe16df3a54a2e95d2cee137655c3377a5e790fa96ded91d0b98e2305eaf2
+          build pr70 2002ed1725c52022ad1ac08c702bc18bd0eaae84491599b7626a9a3b1601409b
+          build pr71 922686383f5f3c75312f3e320c570614d01a3e53d2226eb343d33c6038eb8b21
+          align="-C llvm-args=-align-all-nofallthru-blocks=5"
+          build pr76_aligned d7c6f6ab147f3c2da335f975112df5e0d8bcc4a32a7f29e466ee82fa57f42f54 "$align"
+          build pr71_aligned 922686383f5f3c75312f3e320c570614d01a3e53d2226eb343d33c6038eb8b21 "$align"
+          sha256sum bin/*
+      - run: sudo bash scripts/setup-benchmark.sh
+      - name: Run
+        shell: bash
+        env:
+          BENCH_MAX_CPUS: "1"
+        run: |
+          set -Eeuo pipefail
+          lscpu | grep 'Model name'
+          versions="pr76 pr77_80 pr70 pr71 pr76_aligned pr71_aligned"
+          for pass in 1 2 3 4; do
+            order=$versions
+            if (( pass % 2 == 0 )); then order=$(tr ' ' '\n' <<< "$versions" | tac); fi
+            for v in $order; do bash scripts/bench-taskset.sh "bin/$v" > "out/$v-$pass.tsv"; done
+          done
+          python3 - <<'P'
+          from pathlib import Path
+          from statistics import median
+          vs = "pr76 pr77_80 pr70 pr71 pr76_aligned pr71_aligned".split()
+          t = {}
+          for v in vs:
+              for p in Path("out").glob(f"{v}-[0-9].tsv"):
+                  for line in p.read_text().splitlines():
+                      name, _, enc, _ = line.split("\t")
+                      t.setdefault(name, {}).setdefault(v, []).append(float(enc))
+          print("RESULT", "column", *vs)
+          for name, d in t.items():
+              print("RESULT", name.replace(" ", "_"), *(f"{median(d[v]):.1f}" for v in vs))
+          P

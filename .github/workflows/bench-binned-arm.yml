@@ -1,0 +1,82 @@
+# DO NOT MERGE. Times candidate binned fixes on two generations of Graviton.
+
+name: Binned ARM Variants
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+env:
+  U3: 439317ae9153ef86b9ccc6aa7f5ae32de6f6985bc893b3c15c65a9b674fcfd98
+  FIX: d7c6f6ab147f3c2da335f975112df5e0d8bcc4a32a7f29e466ee82fa57f42f54
+
+jobs:
+  bench:
+    if: github.repository == 'vortex-data/vortex' && github.event.pull_request.head.repo.fork == false
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {family: c7g, image: ubuntu24-full-arm64, flags: ""}
+          - {family: c8g, image: ubuntu24-full-arm64, flags: ""}
+          - {family: c7i, image: ubuntu24-full-x64, flags: ""}
+          - {family: c7i, image: ubuntu24-full-x64, flags: "-C target-cpu=x86-64-v3"}
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/family=${{ matrix.family }}.2xlarge/image=${{ matrix.image }}/spot=false/tag=binned-arm-${{ matrix.family }}${{ matrix.flags && '-v3' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.flags }}
+        run: |
+          set -Eeuo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          mkdir bin
+          build() {
+            git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/$1"
+            git -C "$RUNNER_TEMP/$1" checkout -q "$2"
+            cp scripts/binned-cols.rs "$RUNNER_TEMP/$1/examples/cols.rs"
+            if [[ -n "${3:-}" ]]; then git -C "$RUNNER_TEMP/$1" apply "$PWD/scripts/binned-$3.patch"; fi
+            (cd "$RUNNER_TEMP/$1" && cargo +1.100.0 build -q --release --features std --example cols)
+            cp "$RUNNER_TEMP/$1/target/release/examples/cols" "bin/$1"
+          }
+          build u3 "$U3"
+          # v1 is spiraldb/binned#77. The rest search and pack in one pass on ARM after a check
+          # for runs, four values at a time. e keeps the sorted path and uses an
+          # `if` for more than 32 bins. f to h add no inlining, giving up on runs sooner and
+          # no table copy, each on top of the last.
+          for v in v1 final; do build "$v" "$FIX" "$v"; done
+      - name: Run
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          lscpu | grep 'Model name'
+          taskset -c 3 bin/v1 stats 2>&1 >/dev/null | sort -u
+          mkdir out
+          for pass in 1 2 3 4 5 6 7 8; do
+            order="u3 v1 final"
+            if (( pass % 2 == 0 )); then order="final v1 u3"; fi
+            for v in $order; do taskset -c 3 "bin/$v" > "out/$v-$pass"; done
+          done
+          python3 - <<'P'
+          from pathlib import Path
+          from statistics import median
+          vs = ["u3", "v1", "final"]
+          d = {v: [[l.split("\t") for l in p.read_text().splitlines()] for p in sorted(Path("out").glob(v + "-*"))] for v in vs}
+          print("RESULT column block " + " ".join(vs))
+          for i, row in enumerate(d["u3"][0]):
+              sizes = {r[i][2] for v in vs for r in d[v]}
+              speeds = (f"{median(float(r[i][3]) for r in d[v]):.1f}" for v in vs)
+              print("RESULT", row[0].replace(" ", "_"), row[1], *speeds, "same" if len(sizes) == 1 else "SIZE-DIFFERS")
+          P

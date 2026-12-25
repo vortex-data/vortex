@@ -1,0 +1,230 @@
+# DO NOT MERGE. Times SQL benchmarks with every Vortex segment held in memory, for the codec
+# version on this branch and the one on develop, and comments the comparison on the pull request.
+
+name: Segment Cache Benchmarks
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+  id-token: write  # enables AWS-GitHub OIDC
+
+env:
+  # The develop commit that the release pull requests branch from.
+  BASE_SHA: dbb05aa271ab9a0039d73f29cf0e5c204e2f35a1
+  # The head of the binned 0.1.0-unstable.4 release pull request.
+  BINNED_SHA: c44f28d2207750fdd5034be8a8e7d80e4ece4df24d59ba0b9c10a52095078d17
+  FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
+
+jobs:
+  matrix:
+    if: github.repository == 'vortex-data/vortex' && github.event.pull_request.head.repo.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      entries: ${{ steps.resolve.outputs.entries }}
+      count: ${{ steps.resolve.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
+        with:
+          sync: false
+      - id: resolve
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Cached S3 reads equal cached NVMe reads, and Parquet and DuckDB files have no segments.
+          entries="$(uv run --project benchmarks/bench-orchestrator vx-bench matrix pr-all | jq -c '
+            map(select(.remote_key == null)
+              | .targets |= map(select(.format | startswith("vortex")))
+              | .data_formats |= map(select(startswith("vortex")))
+              | select(.targets | length > 0))')"
+          echo "entries=$entries" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length <<<"$entries")" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: matrix
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=arm64-bench/tag=build-segment-cache/extras=s3-cache
+    timeout-minutes: 90
+    steps:
+      - uses: runs-on/action@v2
+        with:
+          sccache: s3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/assert-cpu
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          enable-sccache: "true"
+      - name: Build both versions
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-cpu=native -C force-frame-pointers=yes"
+        run: |
+          set -Eeuo pipefail
+          out=target/release_debug
+          build() {
+            cargo build --bin data-gen --bin datafusion-bench --bin duckdb-bench --profile release_debug
+            mkdir -p "$out/$1"
+            cp "$out"/{data-gen,datafusion-bench,duckdb-bench} "$out/$1/"
+            grep -A2 -E '^name = "(pivco|binned)"$' Cargo.lock | tee "$out/$1/versions"
+          }
+          # This version is not on crates.io yet, so build it from its release commit.
+          git clone -q https://github.com/spiraldb/binned "$RUNNER_TEMP/binned"
+          git -C "$RUNNER_TEMP/binned" checkout -q "$BINNED_SHA"
+          sed -i "s|^binned = {|binned = { path = \"$RUNNER_TEMP/binned\",|" Cargo.toml
+          build head
+          git fetch --depth=1 origin "$BASE_SHA"
+          git checkout "$BASE_SHA" -- Cargo.toml Cargo.lock encodings
+          build base
+          if cmp -s "$out/head/versions" "$out/base/versions"; then
+            echo "::error::Both builds have the same codec versions"
+            exit 1
+          fi
+          cd "$out"
+          mapfile -t libduckdb < <(find build -path '*/vortex-duckdb-cache/duckdb-lib-*/libduckdb.so')
+          [ "${#libduckdb[@]}" -gt 0 ]
+          tar -I 'zstd -T0 -3' -cf "$GITHUB_WORKSPACE/binaries.tar.zst" head base "${libduckdb[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: segment-cache-binaries
+          path: binaries.tar.zst
+          compression-level: 0
+          retention-days: 5
+          if-no-files-found: error
+
+  bench:
+    needs: [matrix, build]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Each entry launches its own metal host, and the spot pool is only a few hosts deep.
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.entries) }}
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=bench-dedicated/family=c8gd.metal-24xl/image=ubuntu26-full-arm64-pre-v2/tag=segment-cache-${{ matrix.id }}/extras=s3-cache
+    steps:
+      - uses: runs-on/action@v2
+        with:
+          sccache: s3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-prebuild
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6
+        with:
+          role-to-assume: arn:aws:iam::245040174862:role/GitHubBenchmarkRole
+          aws-region: us-east-1
+          role-duration-seconds: 7200
+      - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
+        with:
+          sync: false
+      - name: Install Go for the TSBS data generator
+        if: matrix.subcommand == 'tsbs'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: "1.26"
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: segment-cache-binaries
+      - name: Generate data
+        shell: bash
+        env:
+          DATA_FORMATS: ${{ toJSON(matrix.data_formats) }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p target/release_debug
+          tar -C target/release_debug --zstd -xf binaries.tar.zst
+          rm binaries.tar.zst
+          # The old version writes the files, so that both versions can read them.
+          cp target/release_debug/base/data-gen target/release_debug/
+          uv run --project benchmarks/bench-orchestrator vx-bench prepare-data "${{ matrix.subcommand }}" \
+            --formats-json "$DATA_FORMATS" \
+            --s3-cache s3://vortex-ci-benchmark-datasets/data-gen-cache/ \
+            ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
+      - run: sudo bash scripts/setup-benchmark.sh
+      - name: Run ${{ matrix.name }}
+        shell: bash
+        env:
+          TARGETS: ${{ toJSON(matrix.targets) }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -Eeuo pipefail
+          out="$PWD/results/${{ matrix.id }}"
+          mkdir -p "$out"
+          echo "$NAME" > "$out/name"
+          for run in base-cached-1 head-cached-1 head-cached-2 base-cached-2 base-file-1 head-file-1; do
+            echo "::group::$run"
+            cp "target/release_debug/${run%%-*}"/{datafusion-bench,duckdb-bench} target/release_debug/
+            unset VORTEX_BENCH_SEGMENT_CACHE_BYTES
+            if [[ "$run" == *-cached-* ]]; then
+              export VORTEX_BENCH_SEGMENT_CACHE_BYTES=68719476736
+            fi
+            export VORTEX_BENCH_SEGMENT_CACHE_STATS="$out/$run.stats"
+            bash scripts/bench-taskset.sh uv run --project benchmarks/bench-orchestrator vx-bench run "${{ matrix.subcommand }}" \
+              --targets-json "$TARGETS" \
+              --output "$out/$run.json" \
+              --ingest-jsonl "$out/$run.jsonl" \
+              --no-build \
+              --iterations ${{ matrix.iterations || 5 }} \
+              ${{ matrix.scale_factor && format('--opt scale-factor={0}', matrix.scale_factor) || '' }}
+            echo "::endgroup::"
+          done
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: segment-cache-results-${{ matrix.id }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  comment:
+    needs: [matrix, build, bench]
+    if: ${{ !cancelled() && needs.matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write  # for commenting on the PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: segment-cache-results-*
+          path: results
+          merge-multiple: true
+      - name: Compare
+        shell: bash
+        env:
+          CODEC: binned 0.1.0-unstable.4
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p results
+          python3 scripts/compare-segment-cache.py results --codec "$CODEC" \
+            --expected "${{ needs.matrix.outputs.count }}" > comment.md
+          printf '\n[Workflow run](%s) for `%s`\n' "$RUN_URL" "${{ github.event.pull_request.head.sha }}" >> comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b  # v3
+        with:
+          file-path: comment.md
+          comment-tag: segment-cache-benchmarks
