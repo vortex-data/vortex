@@ -12,6 +12,7 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
@@ -24,6 +25,8 @@ use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 #[cfg(feature = "object_store")]
 use object_store::path::Path;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -64,6 +67,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
+use vortex_array::builders::dict::dict_encode;
 use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
@@ -132,6 +136,7 @@ use vortex_io::VortexWrite;
 use vortex_io::object_store::ObjectStoreWrite;
 use vortex_io::runtime::tokio::TokioRuntime;
 use vortex_io::session::RuntimeSession;
+use vortex_io::session::RuntimeSessionExt;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
@@ -4933,5 +4938,145 @@ async fn test_fallible_cast_does_not_shortcut_nan_count_satisfier() -> VortexRes
         err.to_string().contains("Cannot cast f64 to i32"),
         "unexpected error: {err}"
     );
+    Ok(())
+}
+
+/// How many chunks are being compressed at once, the most seen at any point, and whether the
+/// first wave of chunks has been let through.
+#[derive(Default)]
+struct InFlight {
+    now: usize,
+    peak: usize,
+    released: bool,
+}
+
+/// Holds the first unsigned integer chunks until `target` of them are compressing at once, so
+/// that a stage that allows `target` chunks reaches that peak however its tasks are scheduled.
+///
+/// Only unsigned integer chunks are counted: the data of a `u64` column, or the codes of a
+/// dict-encoded string column. Other chunks, such as dict values and zone statistics, come from
+/// other stages that may compress at the same time, and pass through unchanged.
+struct CompressionGate {
+    target: usize,
+    state: Mutex<InFlight>,
+    changed: Condvar,
+}
+
+impl CompressionGate {
+    /// Bounds the wait for `target` chunks, so that a stage that allows fewer fails its
+    /// assertion instead of hanging.
+    const FILL_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long the full first wave stays in flight, so that a chunk over the limit, if the
+    /// stage lets one in, raises the peak.
+    const HOLD: Duration = Duration::from_millis(50);
+
+    fn compress(&self, chunk: &ArrayRef) -> ArrayRef {
+        if !chunk.dtype().is_unsigned_int() {
+            return chunk.clone();
+        }
+        let mut state = self.state.lock();
+        state.now += 1;
+        state.peak = state.peak.max(state.now);
+        self.changed.notify_all();
+        if !state.released {
+            let target = self.target;
+            self.changed.wait_while_for(
+                &mut state,
+                |s| s.now < target && !s.released,
+                Self::FILL_TIMEOUT,
+            );
+            self.changed.wait_while_for(
+                &mut state,
+                |s| s.peak <= target && !s.released,
+                Self::HOLD,
+            );
+            state.released = true;
+            self.changed.notify_all();
+        }
+        state.now -= 1;
+        chunk.clone()
+    }
+}
+
+/// Peak number of chunks compressed at once when writing one column with `concurrency`, where
+/// the first wave waits until `target` chunks are compressing together, and whether the column
+/// was written as a dict layout.
+///
+/// With `dict`, the column holds low-cardinality strings that the probe dict-encodes, so the
+/// peak is that of the dict codes stage. Otherwise it holds distinct `u64`s that the probe leaves
+/// alone, so the peak is that of the fallback stage.
+async fn peak_compression_concurrency(
+    dict: bool,
+    concurrency: usize,
+    target: usize,
+) -> VortexResult<(usize, bool)> {
+    let session = VortexSession::empty()
+        .with::<LayoutSession>()
+        .with::<RuntimeSession>();
+    crate::register_default_encodings(&session);
+    vortex_functions::initialize(&session);
+    crate::enable_all_registered_array_encodings(&session);
+    let session = session.with_handle(TokioRuntime::current());
+
+    let gate = Arc::new(CompressionGate {
+        target,
+        state: Mutex::default(),
+        changed: Condvar::new(),
+    });
+    let compressor_gate = Arc::clone(&gate);
+    let compressor = move |chunk: &ArrayRef, _ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+        Ok(compressor_gate.compress(chunk))
+    };
+    let probe = move |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+        if dict {
+            Ok(dict_encode(chunk, ctx)?.into_array())
+        } else {
+            Ok(chunk.clone())
+        }
+    };
+
+    let strategy = crate::strategy::WriteStrategyBuilder::from_session(&session)
+        .with_row_block_size(256)
+        .with_data_block_target_bytes(None)
+        .with_compressor(compressor)
+        .with_probe_compressor(probe)
+        .with_compression_concurrency(concurrency);
+
+    let chunks = (0..32u64)
+        .map(|i| {
+            if dict {
+                VarBinViewArray::from_iter_str((0..256).map(|j| ["a", "b", "c", "d"][j % 4]))
+                    .into_array()
+            } else {
+                (i * 256..(i + 1) * 256)
+                    .collect::<Buffer<u64>>()
+                    .into_array()
+            }
+        })
+        .collect::<Vec<_>>();
+    let dtype = chunks[0].dtype().clone();
+    let array = ChunkedArray::try_new(chunks, dtype)?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = session
+        .write_options()
+        .with_strategy(strategy.build())
+        .write(&mut buffer, array.to_array_stream())
+        .await?;
+    let peak = gate.state.lock().peak;
+    Ok((peak, layout_has_dict(summary.footer().layout().as_ref())))
+}
+
+/// `with_compression_concurrency` sets how many chunks a write compresses at once, in both the
+/// fallback stage and the dict codes stage, and treats 0 as 1.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(miri, ignore)]
+async fn compression_concurrency_caps_chunks_in_flight(
+    #[values(false, true)] dict: bool,
+) -> VortexResult<()> {
+    assert_eq!(peak_compression_concurrency(dict, 0, 1).await?, (1, dict));
+    assert_eq!(peak_compression_concurrency(dict, 1, 1).await?, (1, dict));
+    assert_eq!(peak_compression_concurrency(dict, 2, 2).await?, (2, dict));
     Ok(())
 }
