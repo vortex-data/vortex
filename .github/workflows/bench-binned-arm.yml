@@ -48,9 +48,9 @@ jobs:
           }
           build u3 "$U3"
           build nofix "$NOFIX"
-          # v1 is spiraldb/binned#77. The rest search and pack in one pass on ARM: v4 with an
-          # arithmetic search, v5 with an `if`, and v7 is v4 after a check for runs.
-          for v in v1 v4 v5 v7; do build "$v" "$FIX" "$v"; done
+          # v1 is spiraldb/binned#77. The rest search and pack in one pass on ARM after a check
+          # for runs, four values at a time. v9 is v8 with unchecked writes, and v10 is v9 with an `if`.
+          for v in v1 v8 v9 v10; do build "$v" "$FIX" "$v"; done
       - name: Run
         shell: bash
         run: |
@@ -59,14 +59,14 @@ jobs:
           taskset -c 3 bin/v1 stats 2>&1 >/dev/null | sort -u
           mkdir out
           for pass in 1 2 3 4 5; do
-            order="u3 nofix v1 v4 v5 v7"
-            if (( pass % 2 == 0 )); then order="v7 v5 v4 v1 nofix u3"; fi
+            order="u3 nofix v1 v8 v9 v10"
+            if (( pass % 2 == 0 )); then order="v10 v9 v8 v1 nofix u3"; fi
             for v in $order; do taskset -c 3 "bin/$v" > "out/$v-$pass"; done
           done
           python3 - <<'P'
           from pathlib import Path
           from statistics import median
-          vs = ["u3", "nofix", "v1", "v4", "v5", "v7"]
+          vs = ["u3", "nofix", "v1", "v8", "v9", "v10"]
           d = {v: [[l.split("\t") for l in p.read_text().splitlines()] for p in sorted(Path("out").glob(v + "-*"))] for v in vs}
           print("RESULT column block " + " ".join(vs))
           for i, row in enumerate(d["u3"][0]):
