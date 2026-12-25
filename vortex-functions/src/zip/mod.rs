@@ -55,11 +55,13 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_array::session::SessionRegisterExt;
 use vortex_array::validity::Validity;
 use vortex_error::VortexResult;
@@ -261,6 +263,23 @@ impl ScalarFnVTable for Zip {
         }
 
         Ok(None)
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        _options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch that the mask selects is valid, so validity needs no
+        // branch values.
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            Zip.bind(EmptyOptions),
+            &[
+                is_not_null_node(&node.child(0))?,
+                is_not_null_node(&node.child(1))?,
+                node.child(2),
+            ],
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -935,6 +954,33 @@ mod tests {
             .execute::<Canonical>(&mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("is not supported"), "{error}");
+        Ok(())
+    }
+
+    /// The selected branch is null because a strict operand is null, so its validity needs no
+    /// values, even though the other operand cannot be computed. Batch execution and scalar reads
+    /// must agree.
+    #[test]
+    fn null_check_reads_selected_branch_validity_without_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let select_true = || BoolArray::from_iter([true, true]).into_array();
+        let division_by_zero = buffer![1i32, 2]
+            .into_array()
+            .numeric(buffer![0i32, 0].into_array(), NumericOperator::Div)?;
+        let nullable = DType::Primitive(PType::I32, Nullability::Nullable);
+        let null = select_true().zip(
+            ConstantArray::new(Scalar::null(nullable.clone()), 2).into_array(),
+            ConstantArray::new(Scalar::zero_value(&nullable), 2).into_array(),
+        )?;
+        let sum = division_by_zero.numeric(null, NumericOperator::Add)?;
+        let zipped = select_true().zip(
+            sum,
+            ConstantArray::new(Scalar::zero_value(&nullable), 2).into_array(),
+        )?;
+
+        let not_null = zipped.is_not_null()?;
+        assert_arrays_eq!(not_null, BoolArray::from_iter([false, false]), &mut ctx);
+        assert_eq!(not_null.execute_scalar(0, &mut ctx)?, Scalar::from(false));
         Ok(())
     }
 }

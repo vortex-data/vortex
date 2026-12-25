@@ -40,6 +40,7 @@ use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ReduceNode;
+use vortex_array::scalar_fn::ReduceNodeValidity;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
@@ -48,6 +49,7 @@ use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::fill_null::FillNull;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::display::ExprDisplay;
+use vortex_array::scalar_fn::is_not_null_node;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -428,6 +430,33 @@ impl ScalarFnVTable for CaseWhen {
         };
 
         keep_dtype(node.new_node(FillNull.bind(EmptyOptions), &[x, fill])?).map(Some)
+    }
+
+    fn validity<T: ReduceNode>(
+        &self,
+        options: &Self::Options,
+        node: &T,
+    ) -> VortexResult<ReduceNodeValidity<T>> {
+        // A row is valid when the branch that it selects is valid, and an unmatched row without
+        // ELSE is null, so validity needs no branch values.
+        let num_pairs = options.num_when_then_pairs as usize;
+        let mut children = Vec::with_capacity(num_pairs * 2 + 1);
+        for i in 0..num_pairs {
+            children.push(node.child(i * 2));
+            children.push(is_not_null_node(&node.child(i * 2 + 1))?);
+        }
+        children.push(if options.has_else {
+            is_not_null_node(&node.child(num_pairs * 2))?
+        } else {
+            node.new_constant(Scalar::from(false))
+        });
+        Ok(ReduceNodeValidity::Reduced(node.new_node(
+            CaseWhen.bind(CaseWhenOptions {
+                num_when_then_pairs: options.num_when_then_pairs,
+                has_else: true,
+            }),
+            &children,
+        )?))
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {

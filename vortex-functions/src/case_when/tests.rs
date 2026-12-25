@@ -839,6 +839,47 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     Ok(())
 }
 
+/// The selected branch is null because a strict operand is null, so its validity needs no values,
+/// even though the other operand cannot be computed. Batch execution and scalar reads must agree.
+#[test]
+fn null_check_reads_selected_branch_validity_without_values() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let target = DType::Decimal(DecimalDType::new(21, -46), Nullability::Nullable);
+    // Rescaling to scale -46 needs more digits than precision 21 holds.
+    let unrepresentable =
+        DecimalArray::from_iter([75_239_893_586_089_774_089i128], DecimalDType::new(20, -60))
+            .into_array()
+            .cast(target.clone())?;
+    assert!(
+        unrepresentable
+            .clone()
+            .execute::<Canonical>(&mut ctx)
+            .is_err()
+    );
+
+    let no_else = CaseWhen.bind(CaseWhenOptions {
+        num_when_then_pairs: 1,
+        has_else: false,
+    });
+    let null = ScalarFnArray::try_new(
+        no_else.clone(),
+        vec![
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 1).into_array(),
+            ConstantArray::new(Scalar::zero_value(&target.as_nonnullable()), 1).into_array(),
+        ],
+    )?
+    .into_array();
+    let sum = unrepresentable.numeric(null, NumericOperator::Add)?;
+    let case =
+        ScalarFnArray::try_new(no_else, vec![ConstantArray::new(true, 1).into_array(), sum])?
+            .into_array();
+
+    let not_null = case.is_not_null()?;
+    assert_arrays_eq!(not_null, BoolArray::from_iter([false]), &mut ctx);
+    assert_eq!(not_null.execute_scalar(0, &mut ctx)?, Scalar::from(false));
+    Ok(())
+}
+
 #[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]
