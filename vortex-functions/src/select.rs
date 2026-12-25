@@ -7,16 +7,22 @@ use std::fmt::Formatter;
 use itertools::Itertools;
 use prost::Message;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::scalar_fn::ExactScalarFn;
+use vortex_array::arrays::scalar_fn::ScalarFnArrayView;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_array::optimizer::rules::ArrayParentReduceRule;
 use vortex_array::proto::expr::FieldNames as ProtoFieldNames;
 use vortex_array::proto::expr::SelectOpts;
 use vortex_array::proto::expr::select_opts::Opts;
@@ -33,6 +39,7 @@ use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::scalar_fn::is_not_null_node;
+use vortex_array::session::SessionRegisterExt;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -43,6 +50,36 @@ use vortex_session::registry::CachedId;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::field::DisplayFieldNames;
+
+/// Registers [`Select`] and its parent-reduce rule.
+pub(crate) fn initialize(session: &VortexSession) {
+    session.register_scalar_fn(Select);
+    session
+        .kernels()
+        .register_reduce_parent_rule(Select, Struct, const { &SelectStructRule });
+}
+
+/// Projects the fields of a struct array, so a selection never reads the fields it drops.
+#[derive(Debug)]
+struct SelectStructRule;
+
+impl ArrayParentReduceRule<Struct> for SelectStructRule {
+    type Parent = ExactScalarFn<Select>;
+
+    fn reduce_parent(
+        &self,
+        array: ArrayView<'_, Struct>,
+        parent: ScalarFnArrayView<'_, Select>,
+        _child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let included = parent
+            .options
+            .normalize_to_included_fields(array.dtype().as_struct_fields().names())?;
+        Ok(Some(
+            array.into_owned().project(included.as_ref())?.into_array(),
+        ))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FieldSelection {
