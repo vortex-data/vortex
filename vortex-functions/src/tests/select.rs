@@ -22,6 +22,7 @@ use vortex_array::dtype::Nullability::Nullable;
 use vortex_array::dtype::PType::I32;
 use vortex_array::dtype::StructFields;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
@@ -344,6 +345,29 @@ fn get_item_reduces_through_select(
     assert_eq!(item.encoding_id(), expected.encoding_id());
     assert_eq!(item.dtype(), expected.dtype());
     assert_arrays_eq!(item, expected, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
+/// Reading a row of a selection reads only the selected fields, as batch execution does, so a
+/// fallible field that the selection drops cannot fail the read.
+#[rstest]
+#[case::include(FieldSelection::Include(FieldNames::from(["b"])))]
+#[case::exclude(FieldSelection::Exclude(FieldNames::from(["a"])))]
+fn select_scalar_skips_dropped_fields(#[case] selection: FieldSelection) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let div_zero = buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?;
+    let array = StructArray::from_fields(&[("a", div_zero), ("b", buffer![1i32, 2].into_array())])?
+        .into_array();
+    let selected = ScalarFnArray::try_new(Select.bind(selection), [array])?.into_array();
+
+    let expected = StructArray::from_fields(&[("b", buffer![1i32, 2].into_array())])?;
+    assert_arrays_eq!(selected.clone(), expected, &mut ctx);
+    assert_eq!(
+        selected.execute_scalar(1, &mut ctx)?,
+        expected.into_array().execute_scalar(1, &mut ctx)?
+    );
     Ok(())
 }
 
