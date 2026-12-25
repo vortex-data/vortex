@@ -24,8 +24,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [c7g, c8g]
-    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/family=${{ matrix.family }}.2xlarge/image=ubuntu24-full-arm64/spot=false/tag=binned-arm-${{ matrix.family }}
+        include:
+          - {family: c7g, image: ubuntu24-full-arm64, flags: ""}
+          - {family: c8g, image: ubuntu24-full-arm64, flags: ""}
+          - {family: c7i, image: ubuntu24-full-x64, flags: ""}
+          - {family: c7i, image: ubuntu24-full-x64, flags: "-C target-cpu=x86-64-v3"}
+    runs-on: runs-on=${{ github.run_id }}/region=us-east-1/family=${{ matrix.family }}.2xlarge/image=${{ matrix.image }}/spot=false/tag=binned-arm-${{ matrix.family }}${{ matrix.flags && '-v3' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
@@ -33,6 +37,8 @@ jobs:
           persist-credentials: false
       - name: Build
         shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.flags }}
         run: |
           set -Eeuo pipefail
           rustup toolchain install 1.100.0 --profile minimal
@@ -50,7 +56,7 @@ jobs:
           # for runs, four values at a time. e keeps the sorted path and uses an
           # `if` for more than 32 bins. f to h add no inlining, giving up on runs sooner and
           # no table copy, each on top of the last.
-          for v in v1 v8 e f g h; do build "$v" "$FIX" "$v"; done
+          for v in v1 final; do build "$v" "$FIX" "$v"; done
       - name: Run
         shell: bash
         run: |
@@ -58,15 +64,15 @@ jobs:
           lscpu | grep 'Model name'
           taskset -c 3 bin/v1 stats 2>&1 >/dev/null | sort -u
           mkdir out
-          for pass in 1 2 3 4 5; do
-            order="u3 v1 v8 e f g h"
-            if (( pass % 2 == 0 )); then order="h g f e v8 v1 u3"; fi
+          for pass in 1 2 3 4 5 6 7 8; do
+            order="u3 v1 final"
+            if (( pass % 2 == 0 )); then order="final v1 u3"; fi
             for v in $order; do taskset -c 3 "bin/$v" > "out/$v-$pass"; done
           done
           python3 - <<'P'
           from pathlib import Path
           from statistics import median
-          vs = ["u3", "v1", "v8", "e", "f", "g", "h"]
+          vs = ["u3", "v1", "final"]
           d = {v: [[l.split("\t") for l in p.read_text().splitlines()] for p in sorted(Path("out").glob(v + "-*"))] for v in vs}
           print("RESULT column block " + " ".join(vs))
           for i, row in enumerate(d["u3"][0]):
