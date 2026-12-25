@@ -1280,7 +1280,7 @@ mod tests {
     fn dictionary_miss_does_not_prune_an_updated_dynamic_filter() -> VortexResult<()> {
         block_on(|handle| async move {
             let session = session_with_handle(handle);
-            let (reader, _, _) = counting_dict_reader(&session).await?;
+            let (reader, ..) = counting_dict_reader(&session).await?;
             let bound = Arc::new(AtomicI32::new(15));
             let value = Arc::clone(&bound);
             let filter = dynamic(
