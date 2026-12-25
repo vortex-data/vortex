@@ -9,7 +9,7 @@ concurrency:
 
 on:
   pull_request:
-    types: [opened, reopened]
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -20,8 +20,9 @@ env:
   BASE_SHA: dbb05aa271ab9a0039d73f29cf0e5c204e2f35a1
   # binned just before spiraldb/binned#76.
   NOFIX_SHA: 74159ee
-  # The head of the binned 0.1.0-unstable.4 release pull request, which includes spiraldb/binned#76.
-  HEAD_BINNED_SHA: a6231cd44c0f6a47cccdb2b124d1ee4ac443429c1a941b46ecc39ce4221fbb90
+  # The head of the binned 0.1.0-unstable.4 release pull request, which includes
+  # spiraldb/binned#70, #71, #76, #77 and #80.
+  HEAD_BINNED_SHA: 76c41022ceaf3f9cfaa2d49b1e88bb0f1ae779b6a8ddb007db7a85bed38ef2e3
   FLAT_LAYOUT_INLINE_ARRAY_NODE: "1"
   DATASETS: "(?i)cmsprovider|food|taxi"
 
