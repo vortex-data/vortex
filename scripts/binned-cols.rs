@@ -17,11 +17,13 @@ fn main() {
     let ts: Vec<i64> = (0..N as i64).map(|i| 1_600_000_000 + i * 37 + r.random_range(0..2000i64)).collect();
     let mut start = 0u64;
     let runs: Vec<u64> = (0..N).map(|_| { if r.random_range(0..50u32) == 0 { let s = r.random_range(34..64u32); start = r.random::<u64>() >> s; } start + r.random_range(0..8u64) }).collect();
+    let mut swide = skew.clone(); swide.sort_unstable();
+    let big: Vec<u64> = (0..N).map(|_| { let s = r.random_range(0..54u32); r.random::<u64>() >> (63 - s) }).collect();
     let cols: Vec<(&str, Box<dyn Fn(usize) -> EncodedBinned>)> = vec![
         ("f64 price", Box::new(move |b| encode_f64_learned(&price, b))), ("f64 noise", Box::new(move |b| encode_f64_learned(&noise, b))),
         ("i64 clusters", Box::new(move |b| encode_i64_learned(&clust, b))), ("u64 skewed", Box::new(move |b| encode_u64_learned(&skew, b))),
         ("i64 5-value", Box::new(move |b| encode_i64_learned(&dict, b))), ("i64 sorted", Box::new(move |b| encode_i64_learned(&sorted, b))),
-        ("i64 timestamps", Box::new(move |b| encode_i64_learned(&ts, b))), ("u64 short runs", Box::new(move |b| encode_u64_learned(&runs, b))),
+        ("i64 timestamps", Box::new(move |b| encode_i64_learned(&ts, b))), ("u64 sorted wide", Box::new(move |b| encode_u64_learned(&swide, b))), ("u64 very wide", Box::new(move |b| encode_u64_learned(&big, b))), ("u64 short runs", Box::new(move |b| encode_u64_learned(&runs, b))),
     ];
     for (name, f) in &cols { for b in [2048, 8192] {
         let e = f(b); if std::env::args().nth(1).is_some() { eprintln!("{name} bins {} max_ebits {}", e.lowers.len(), e.max_ebits); }
