@@ -24,7 +24,6 @@ vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
-vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
@@ -38,9 +37,9 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-expr = { workspace = true }
-vortex-hegel = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-expr = { path = "../../vortex-expr", default-features = false }
+vortex-hegel = { path = "../../vortex-hegel" }
 
 [[bench]]
 name = "fsst_compress"

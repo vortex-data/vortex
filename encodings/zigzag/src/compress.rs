@@ -5,7 +5,6 @@ use vortex_array::ArrayView;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_buffer::BufferMut;
@@ -15,10 +14,10 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_panic;
-use zigzag::ZigZag as ExternalZigZag;
 
 use crate::ZigZag;
 use crate::ZigZagArray;
+use crate::codec::ZigZagInt;
 
 pub fn zigzag_encode(parray: ArrayView<'_, Primitive>) -> VortexResult<ZigZagArray> {
     let validity = parray.validity()?;
@@ -35,13 +34,7 @@ pub fn zigzag_encode(parray: ArrayView<'_, Primitive>) -> VortexResult<ZigZagArr
     ZigZag::try_new(encoded.into_array())
 }
 
-fn zigzag_encode_primitive<T: ExternalZigZag + NativePType>(
-    values: &[T],
-    validity: Validity,
-) -> PrimitiveArray
-where
-    <T as ExternalZigZag>::UInt: NativePType,
-{
+fn zigzag_encode_primitive<T: ZigZagInt>(values: &[T], validity: Validity) -> PrimitiveArray {
     let len = values.len();
     let mut out = BufferMut::<T::UInt>::with_capacity(len);
     values.map_into(&mut out.spare_capacity_mut()[..len], T::encode);
@@ -65,20 +58,13 @@ pub fn zigzag_decode(parray: PrimitiveArray) -> PrimitiveArray {
     }
 }
 
-fn zigzag_decode_primitive<T: ExternalZigZag + NativePType>(
-    parray: PrimitiveArray,
-) -> PrimitiveArray
-where
-    <T as ExternalZigZag>::UInt: NativePType,
-{
+fn zigzag_decode_primitive<T: ZigZagInt>(parray: PrimitiveArray) -> PrimitiveArray {
     let validity = parray
         .validity()
         .vortex_expect("zigzag validity should be derivable");
     let decoded = match parray.try_into_buffer_mut::<T::UInt>() {
         Ok(mut values) => {
-            values
-                .as_mut_slice()
-                .map_into_in_place(|value| T::decode(value).as_());
+            values.as_mut_slice().map_into_in_place(T::decode_bits);
 
             // SAFETY: `T` and `T::UInt` are same-width integers with identical alignment.
             // Every bit pattern is valid for both types.

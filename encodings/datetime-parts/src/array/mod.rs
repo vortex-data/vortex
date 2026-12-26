@@ -28,8 +28,7 @@ use vortex_array::require_child;
 use vortex_array::require_spine;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -93,7 +92,7 @@ impl VTable for DateTimeParts {
     type TypedArrayData = DateTimePartsData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ DateTimePartsSlots::DAYS }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.datetimeparts");
@@ -333,11 +332,5 @@ impl DateTimePartsData {
         }
 
         Ok(())
-    }
-}
-
-impl ValidityChild<DateTimeParts> for DateTimeParts {
-    fn validity_child(array: ArrayView<'_, DateTimeParts>) -> ArrayRef {
-        array.days().clone()
     }
 }

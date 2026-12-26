@@ -171,18 +171,6 @@ jobs:
             with:
               name: ${{ matrix.benchmark.id }}-binary
               path: target/release_debug/
-          - name: Setup Polar Signals
-            uses: polarsignals/gh-actions-ps-profiling@cd2cb45af81fbe1ca629c2ac479348207598160e  # v0.9.0
-            # Profiling is observability only, so a flaky agent download must not fail the benchmark.
-            continue-on-error: true
-            with:
-              polarsignals_cloud_token: ${{ secrets.POLAR_SIGNALS_API_KEY }}
-              labels: "branch=${{ github.ref_name }};gh_run_id=${{ github.run_id }};commit_sha=${{ needs.resolve.outputs.sha }};benchmark=${{ matrix.benchmark.id }}"
-              project_uuid: "e5d846e1-b54c-46e7-9174-8bf055a3af56"
-              job_name: "${{ matrix.benchmark.id }}"
-              profiling_frequency: 199
-              extra_args: "--debuginfo-strip=false"
-              parca_agent_version: "0.49.0"
           - name: Setup AWS CLI
             if: matrix.benchmark.remote_data_dir == null
             uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6

@@ -35,8 +35,7 @@ use vortex_array::require_patches;
 use vortex_array::require_spine;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -72,7 +71,7 @@ impl VTable for ALP {
     type TypedArrayData = ALPData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ ALPSlots::ENCODED }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.alp");
@@ -400,12 +399,6 @@ impl ALPArrayOwnedExt for Array<ALP> {
         let exponents = self.exponents();
         let encoded = self.encoded().clone();
         (encoded, exponents, patches)
-    }
-}
-
-impl ValidityChild<ALP> for ALP {
-    fn validity_child(array: ArrayView<'_, ALP>) -> ArrayRef {
-        array.encoded().clone()
     }
 }
 
