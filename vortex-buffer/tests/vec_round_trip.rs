@@ -6,6 +6,8 @@
 
 #[cfg(test)]
 mod tests {
+    use hegel::TestCase;
+    use hegel::generators as gs;
     use vortex_buffer::Buffer;
     use vortex_buffer::BufferMut;
     use vortex_error::VortexResult;
@@ -87,13 +89,47 @@ mod tests {
     }
 
     #[test]
-    fn buffers_vortex_allocated_are_copied_out() {
-        // Vortex lays out its own allocations for over-alignment, which a `Vec<u32>` cannot free.
-        let buffer = Buffer::<u32>::copy_from([1, 2, 3]);
+    fn buffers_that_grew_become_vecs_without_copying() -> VortexResult<()> {
+        let mut buffer = BufferMut::<u32>::with_capacity(1);
+        buffer.extend(0..1000);
         let ptr = buffer.as_ptr();
-        let values = buffer.into_vec();
-        assert_ne!(values.as_ptr(), ptr);
-        assert_eq!(values, [1, 2, 3]);
+
+        let values = buffer
+            .freeze()
+            .try_into_vec()
+            .map_err(|_| vortex_err!("a buffer that grew needs no padding for its alignment"))?;
+        assert_eq!(values.as_ptr(), ptr);
+        assert_eq!(values, (0..1000).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Wherever the memory came from and however it was cut, the values come out unchanged.
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn into_vec_agrees_with_a_vec(tc: TestCase) {
+        let mut expected = tc.draw(gs::vecs(gs::integers::<u32>()).max_size(300));
+        let extra = tc.draw(gs::vecs(gs::integers::<u32>()).max_size(300));
+        let mut buffer = if tc.draw(gs::booleans()) {
+            BufferMut::from(expected.clone())
+        } else {
+            BufferMut::copy_from(&expected)
+        };
+        buffer.extend_from_slice(&extra);
+        expected.extend_from_slice(&extra);
+
+        let end = tc.draw(gs::integers::<usize>().max_value(expected.len()));
+        let start = tc.draw(gs::integers::<usize>().max_value(end));
+        let buffer = buffer.freeze();
+        let slice = buffer.slice(start..end);
+        assert!(slice.alignment().is_ptr_aligned(slice.as_ptr()));
+        if tc.draw(gs::booleans()) {
+            drop(buffer);
+        }
+        let mut values = slice.into_vec();
+        assert_eq!(values, expected[start..end]);
+        // The `Vec` owns its memory for real: it can grow and free it.
+        values.extend_from_slice(&extra);
+        assert_eq!(values.len(), end - start + extra.len());
     }
 
     #[test]

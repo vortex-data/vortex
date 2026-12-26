@@ -7,8 +7,6 @@
 mod tests {
     use std::sync::Arc;
     use std::sync::OnceLock;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
 
     use vortex_buffer::Buffer;
     use vortex_buffer::BufferMut;
@@ -54,6 +52,11 @@ mod tests {
         }
     }
 
+    fn adopt_mut(owner: impl AsMut<[u32]> + Send + 'static) -> BufferMut<u32> {
+        // SAFETY: these tests only ever leave initialized `u32`s behind for the owner to read.
+        unsafe { BufferMut::from_owner(owner) }
+    }
+
     #[test]
     fn read_only_owners_live_as_long_as_the_last_buffer() -> VortexResult<()> {
         let (owner, record) = Recorder::new(vec![1, 2, 3, 4]);
@@ -80,7 +83,7 @@ mod tests {
         let (owner, record) = Recorder::new(vec![1, 2, 3]);
         let ptr = owner.values.as_ptr();
 
-        let mut buffer = BufferMut::from_owner(owner);
+        let mut buffer = adopt_mut(owner);
         assert_eq!(buffer.as_ptr(), ptr);
         assert_eq!(buffer.capacity(), 3);
         buffer[0] = 10;
@@ -101,7 +104,7 @@ mod tests {
     #[test]
     fn growing_past_an_owner_moves_out_and_releases_it() -> VortexResult<()> {
         let (owner, record) = Recorder::new(vec![1, 2, 3]);
-        let mut buffer = BufferMut::from_owner(owner);
+        let mut buffer = adopt_mut(owner);
 
         buffer.push(4);
         assert_eq!(buffer.as_slice(), &[1, 2, 3, 4]);
@@ -120,7 +123,7 @@ mod tests {
     fn adopted_memory_is_never_handed_out_as_a_vec() -> VortexResult<()> {
         let (owner, _released) = Recorder::new(vec![1, 2, 3]);
         let ptr = owner.values.as_ptr();
-        let Err(buffer) = BufferMut::from_owner(owner).try_into_vec() else {
+        let Err(buffer) = adopt_mut(owner).try_into_vec() else {
             vortex_bail!("only the owner may free its memory");
         };
         assert_eq!(buffer.as_ptr(), ptr);
@@ -141,7 +144,7 @@ mod tests {
     fn owners_holding_their_values_inline_stay_put() -> VortexResult<()> {
         // The buffer points into the owner itself, so the owner must never move once adopted.
         // Miri checks that nothing invalidates the pointer either.
-        let mut buffer = BufferMut::from_owner(Inline([1, 2, 3, 4]));
+        let mut buffer = adopt_mut(Inline([1, 2, 3, 4]));
         buffer[3] = 40;
         let frozen = buffer.freeze();
         let clone = frozen.clone();
@@ -159,7 +162,7 @@ mod tests {
     #[test]
     fn shrinking_leaves_an_owner_alone() -> VortexResult<()> {
         let (owner, record) = Recorder::new(vec![1, 2, 3, 4]);
-        let mut buffer = BufferMut::from_owner(owner);
+        let mut buffer = adopt_mut(owner);
         buffer.truncate(1);
         buffer.shrink_to_fit();
         assert_eq!(buffer.as_slice(), &[1]);
@@ -176,36 +179,29 @@ mod tests {
         assert_eq!(ro_record.get().cloned(), Some(vec![]));
 
         let (rw_owner, rw_record) = Recorder::new(vec![]);
-        let rw_buf = BufferMut::from_owner(rw_owner);
+        let rw_buf = adopt_mut(rw_owner);
         assert!(rw_buf.is_empty());
         assert_eq!(rw_record.get().cloned(), Some(vec![]));
     }
 
     #[test]
     fn panicking_owner_view_still_drops_owner() {
-        struct PanickingOwner {
-            armed: AtomicBool,
-            dropped: Arc<OnceLock<()>>,
-        }
+        struct PanickingOwner(Arc<OnceLock<()>>);
 
         impl AsRef<[u8]> for PanickingOwner {
             fn as_ref(&self) -> &[u8] {
-                assert!(!self.armed.swap(true, Ordering::Relaxed), "boom");
-                &[1]
+                panic!("boom")
             }
         }
 
         impl Drop for PanickingOwner {
             fn drop(&mut self) {
-                let _ = self.dropped.set(());
+                let _ = self.0.set(());
             }
         }
 
         let dropped = Arc::new(OnceLock::new());
-        let owner = PanickingOwner {
-            armed: AtomicBool::new(false),
-            dropped: Arc::clone(&dropped),
-        };
+        let owner = PanickingOwner(Arc::clone(&dropped));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(Buffer::from_owner(owner));
         }));

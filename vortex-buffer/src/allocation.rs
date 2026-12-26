@@ -311,18 +311,19 @@ impl Allocation {
             .unwrap_or_else(|_| unreachable!("Allocation always holds a valid layout"))
     }
 
-    /// Create a zero-sized allocation with a dangling pointer aligned to `ptr_alignment` and
-    /// byte-aligned growth layout.
-    pub(crate) fn empty(ptr_alignment: Alignment, allocator: BufferAllocatorRef) -> Self {
+    /// Create a zero-sized allocation with a dangling pointer aligned to `ptr_alignment`, which
+    /// grows into blocks aligned to `align`.
+    pub(crate) fn empty(
+        align: Alignment,
+        ptr_alignment: Alignment,
+        allocator: BufferAllocatorRef,
+    ) -> Self {
         let ptr = NonNull::new(std::ptr::without_provenance_mut(ptr_alignment.as_usize()))
             .vortex_expect("alignment is non-zero");
         Self {
             ptr,
             size: 0,
-            backing: AllocationBacking::Allocated {
-                align: Alignment::none(),
-                allocator,
-            },
+            backing: AllocationBacking::Allocated { align, allocator },
         }
     }
 
@@ -641,10 +642,8 @@ mod tests {
         let view = buffer.slice(0..2);
 
         assert_eq!(state.allocations.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            state.alignment.load(Ordering::Relaxed),
-            Alignment::of::<u8>().as_usize()
-        );
+        // The over-alignment comes from padding; the allocator is asked for `T`'s alignment only.
+        assert_eq!(state.alignment.load(Ordering::Relaxed), align_of::<u32>());
         drop(buffer);
         assert_eq!(state.deallocations.load(Ordering::Relaxed), 0);
         drop(view);
@@ -818,12 +817,12 @@ mod tests {
 
     #[rstest]
     fn shrink_to_fit_realigns_moved_blocks(
-        #[values(8, 64, 4096)] alignment: usize,
+        #[values(16, 64, 4096)] alignment: usize,
         #[values(1, 3, 1000)] len: u64,
     ) {
         let allocator = Arc::new(MovingAllocator::default());
         let alignment = Alignment::new(alignment);
-        // Growing from empty makes an allocation that is only byte aligned.
+        // Growing from empty makes an allocation that is only aligned to the element type.
         let mut buffer = BufferMut::<u64>::empty_aligned_in(
             alignment,
             BufferAllocatorRef::new(ArcAllocator(Arc::clone(&allocator))),

@@ -142,7 +142,7 @@ impl<T> BufferMut<T> {
             .checked_mul(size_of::<T>())
             .vortex_expect("buffer capacity overflow");
         if size == 0 {
-            let allocation = Allocation::empty(actual, allocator);
+            let allocation = Allocation::empty(Alignment::of::<T>(), actual, allocator);
             return Self {
                 ptr: allocation.ptr().cast(),
                 allocation,
@@ -153,10 +153,12 @@ impl<T> BufferMut<T> {
             };
         }
 
+        // Ask the allocator for no more than `T`'s alignment and reach the rest by padding. That
+        // keeps the block freeable as a `Vec<T>`; see `Allocation::can_into_vec`.
         let allocation_size = size
-            .checked_add(actual.as_usize() - 1)
+            .checked_add(actual.as_usize() - align_of::<T>())
             .vortex_expect("buffer capacity overflow");
-        let layout = Layout::from_size_align(allocation_size, 1)
+        let layout = Layout::from_size_align(allocation_size, align_of::<T>())
             .unwrap_or_else(|_| vortex_panic!("buffer capacity exceeds maximum allocation size"));
         let allocation = if zeroed {
             Allocation::allocate_zeroed(layout, allocator)
@@ -924,26 +926,32 @@ impl<T> BufferMut<T> {
     /// The buffer's capacity is the owner's values. Growing past them moves the data into memory
     /// the global allocator provides and releases the owner.
     ///
+    /// # Safety
+    ///
+    /// Dropping `owner` must not read the values, unless the caller makes sure that they are all
+    /// valid by then. Safe code can leave anything in their place: uninitialized memory through
+    /// [`spare_capacity_mut`](Self::spare_capacity_mut), or bytes that are not a valid `T` through
+    /// [`into_byte_buffer`](Self::into_byte_buffer). Owners that only free or unmap their memory,
+    /// such as `Box<[T]>` or a memory map, are always fine.
+    ///
     /// ```
     /// use vortex_buffer::BufferMut;
     ///
     /// let owner: Box<[u32]> = Box::new([1, 2, 3]);
-    /// let mut buffer = BufferMut::from_owner(owner);
+    /// // SAFETY: dropping a `Box<[u32]>` frees its memory without reading it.
+    /// let mut buffer = unsafe { BufferMut::from_owner(owner) };
     /// buffer[0] = 7;
     /// let ptr = buffer.as_ptr();
     /// let buffer = buffer.freeze().try_into_mut().expect("the sole handle can write again");
     /// assert_eq!(buffer.as_ptr(), ptr);
     /// assert_eq!(buffer.as_slice(), &[7, 2, 3]);
     /// ```
-    pub fn from_owner<O>(mut owner: O) -> Self
+    pub unsafe fn from_owner<O>(owner: O) -> Self
     where
         O: AsMut<[T]> + Send + 'static,
         T: Copy,
     {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
-        if owner.as_mut().is_empty() {
-            return Self::empty();
-        }
         let (owner, (ptr, length)) = Owner::new(owner, |owner| {
             let values = owner.as_mut();
             let length = values.len();
@@ -971,10 +979,11 @@ impl<T> BufferMut<T> {
     /// Hand the buffer over as a `Vec<T>` without copying, if its memory is exactly what a
     /// `Vec<T>` would free.
     ///
-    /// That holds for a buffer adopted from a `Vec<T>`, also after it has grown, but not in
-    /// general for one Vortex allocated itself: those are laid out for over-alignment, and a
-    /// `Vec<T>` can only free memory aligned to `T`. The data must also start at the front of its
-    /// memory. Use [`into_vec`](Self::into_vec) to copy when this fails.
+    /// That needs memory from the global allocator, laid out for `T`, with the data at its front.
+    /// It always holds for a buffer adopted from a `Vec<T>`, and for one with no more than `T`'s
+    /// alignment that has grown past its initial capacity. A buffer allocated with a capacity up
+    /// front is over-aligned, so it depends on whether the allocator returned an address that
+    /// needed no padding. Use [`into_vec`](Self::into_vec) to copy when this fails.
     ///
     /// ```
     /// use vortex_buffer::BufferMut;

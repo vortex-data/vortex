@@ -313,13 +313,13 @@ impl<T> Buffer<T> {
         O: AsRef<[T]> + Send + 'static,
     {
         const { assert!(size_of::<T>() != 0, "ZSTs are not supported") };
-        if owner.as_ref().is_empty() {
-            return Self::empty();
-        }
         let (owner, (ptr, length)) = Owner::new(owner, |owner| {
             let values = owner.as_ref();
             (NonNull::from(values).cast::<T>(), values.len())
         });
+        if length == 0 {
+            return Self::empty();
+        }
         Self {
             ptr,
             length,
@@ -768,44 +768,16 @@ impl<T> Buffer<T> {
     /// assert_eq!(values.as_ptr(), ptr);
     /// ```
     pub fn try_into_vec(self) -> Result<Vec<T>, Self> {
-        let Some(backing) = self.backing.as_deref() else {
-            debug_assert_eq!(self.length, 0);
-            return Ok(Vec::new());
-        };
-        let BufferBacking::Owned(allocation) = backing else {
-            return Err(self);
-        };
-        if allocation.size() == 0 {
-            debug_assert_eq!(self.length, 0);
-            return Ok(Vec::new());
-        }
-        if !allocation.can_into_vec(self.ptr) {
+        // Check before taking the backing apart, so that a buffer which cannot be handed over keeps
+        // it as it is.
+        if let Some(backing) = self.backing.as_deref()
+            && !matches!(backing, BufferBacking::Owned(allocation) if allocation.can_into_vec(self.ptr))
+        {
             return Err(self);
         }
-
-        let Self {
-            ptr,
-            length,
-            alignment,
-            backing,
-        } = self;
-        let Some(backing) = backing else {
-            unreachable!()
-        };
-        match Arc::try_unwrap(backing) {
-            Ok(BufferBacking::Owned(allocation)) => {
-                // SAFETY: `can_into_vec` verified layout/alignment/offset, and the first `length`
-                // elements at `ptr` are initialized.
-                Ok(unsafe { allocation.into_vec_unchecked(length) })
-            }
-            Ok(_) => unreachable!(),
-            Err(backing) => Err(Self {
-                ptr,
-                length,
-                alignment,
-                backing: Some(backing),
-            }),
-        }
+        self.try_into_mut()?
+            .try_into_vec()
+            .map_err(BufferMut::freeze)
     }
 
     /// Convert the buffer into a `Vec<T>`, without copying where [`try_into_vec`] can and with a
@@ -1441,14 +1413,14 @@ mod test {
 
     #[test]
     fn failed_try_into_vec_preserves_backing_arc() {
-        let buffer = Buffer::<u32>::copy_from([1, 2, 3]);
+        let buffer = Buffer::from(vec![1u32, 2, 3]).slice(1..);
         let Some(original_backing) = buffer.backing.as_ref() else {
             panic!("non-empty buffer has no backing")
         };
         let backing_ptr = Arc::as_ptr(original_backing);
 
         let Err(buffer) = buffer.try_into_vec() else {
-            panic!("over-aligned Vortex allocation cannot become a Vec")
+            panic!("a Vec has to start at the front of its memory")
         };
         let Some(new_backing) = buffer.backing.as_ref() else {
             panic!("buffer lost backing on failed try_into_vec")

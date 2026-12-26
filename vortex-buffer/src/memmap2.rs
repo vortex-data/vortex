@@ -16,7 +16,8 @@ impl From<Mmap> for ByteBuffer {
 impl From<MmapMut> for ByteBufferMut {
     /// Adopt a writable mapping without copying it, to write through in place.
     fn from(value: MmapMut) -> Self {
-        ByteBufferMut::from_owner(value)
+        // SAFETY: dropping the mapping unmaps it without reading it.
+        unsafe { ByteBufferMut::from_owner(value) }
     }
 }
 
