@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use parking_lot::Mutex;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -32,7 +31,6 @@ use vortex_session::VortexSession;
 
 use super::NodeState;
 use crate::CascadingCompressor;
-use crate::Compressor;
 use crate::PlanReuseOptions;
 use crate::builtins::IntDictScheme;
 use crate::scheme::Child;
@@ -143,7 +141,6 @@ impl Scheme for ConfigurableDictScheme {
     ) -> VortexResult<Encoded> {
         self.encodes.fetch_add(1, Ordering::Relaxed);
         let prev = ctx.state::<usize>().copied().unwrap_or(0);
-        let global_prev = ctx.global_state::<usize>().copied().unwrap_or(0);
         self.last_observed_state.store(prev, Ordering::Relaxed);
         let dict = dict_encode(data.array(), exec_ctx)?;
         let values_prim = dict.values().clone().execute::<PrimitiveArray>(exec_ctx)?;
@@ -163,8 +160,7 @@ impl Scheme for ConfigurableDictScheme {
                 Ok(DictArray::try_new(codes, values)?.into_array())
             },
         )
-        .with_state(prev + 1)
-        .with_global_state(global_prev + 1))
+        .with_state(prev + 1))
     }
 }
 
@@ -174,9 +170,7 @@ fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
     let compressor = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
     let input = low_cardinality(0, 8);
     let mut ctx = SESSION.create_execution_ctx();
-    let parent = CompressorContext::new()
-        .with_node(Arc::clone(&compressor.root))
-        .with_shared(Arc::clone(&compressor.shared));
+    let parent = CompressorContext::new().with_node(Arc::clone(&compressor.root));
     let child_node = compressor.root.child(IntDictScheme.id(), 0);
     let estimated = compressor.compress_child(
         &input,
@@ -187,19 +181,11 @@ fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
     )?;
     assert!(estimated.is::<Dict>());
     assert!(child_node.scheme_state(scheme.id()).is_none());
-    assert!(compressor.shared.scheme_state(scheme.id()).is_none());
     assert!(child_node.plan().is_none());
     let actual = compressor.compress_child(&input, &parent, IntDictScheme.id(), 0, &mut ctx)?;
     assert!(actual.is::<Dict>());
     assert_eq!(
         child_node
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
-    assert_eq!(
-        compressor
-            .shared
             .scheme_state(scheme.id())
             .and_then(|s| s.downcast_ref::<usize>().copied()),
         Some(1)
@@ -429,97 +415,11 @@ fn losing_callback_estimate_does_not_record_child_plans() -> VortexResult<()> {
 }
 
 #[test]
-fn periodic_scheme_uses_chunk_index_to_run_every_n_chunks() -> VortexResult<()> {
-    #[derive(Debug)]
-    struct PeriodicScheme {
-        period: u64,
-        seen_indices: Arc<Mutex<Vec<u64>>>,
-    }
-
-    impl Scheme for PeriodicScheme {
-        fn scheme_name(&self) -> &'static str {
-            "test.periodic"
-        }
-
-        fn matches(&self, canonical: &Canonical) -> bool {
-            IntDictScheme.matches(canonical)
-        }
-
-        fn produced_encodings(&self) -> Vec<ArrayId> {
-            vec![Dict.id()]
-        }
-
-        fn stats_options(&self) -> GenerateStatsOptions {
-            IntDictScheme.stats_options()
-        }
-
-        fn expected_compression_ratio(
-            &self,
-            _data: &ArrayAndStats,
-            ctx: CompressorContext,
-            _exec_ctx: &mut ExecutionCtx,
-        ) -> CompressionEstimate {
-            if ctx.cascade_history().is_empty() && ctx.chunk_index().is_multiple_of(self.period) {
-                self.seen_indices.lock().push(ctx.chunk_index());
-                CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
-            } else {
-                CompressionEstimate::Verdict(EstimateVerdict::Skip)
-            }
-        }
-
-        fn encode(
-            &self,
-            data: &ArrayAndStats,
-            ctx: &CompressorContext,
-            exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<Encoded> {
-            IntDictScheme.encode(data, ctx, exec_ctx)
-        }
-    }
-
-    let seen_indices = Arc::new(Mutex::new(Vec::new()));
-    let options = PlanReuseOptions::default().with_challenge_after(Some(0));
-    let compressor = CascadingCompressor::empty()
-        .with_scheme(PeriodicScheme {
-            period: 4,
-            seen_indices: Arc::clone(&seen_indices),
-        })
-        .with_scheme(IntDictScheme)
-        .with_plan_reuse(Some(options));
-
-    let mut ctx = SESSION.create_execution_ctx();
-    let input = low_cardinality(0, 8);
-    // Chunks 0..9: periodic scheme is due on chunk indices 0, 4, 8.
-    for _ in 0..9 {
-        let out = compressor.compress(&input, &mut ctx)?;
-        assert_arrays_eq!(out, input, &mut ctx);
-    }
-    assert_eq!(*seen_indices.lock(), vec![0, 4, 8]);
-    Ok(())
-}
-
-#[test]
 fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> {
-    /// Global-config-only scheme whose per-field generation state is owned by `NodeState` and
-    /// passed through `CompressorContext::state`, plus a stateful custom child compressor.
+    /// Scheme whose per-field generation state is owned by `NodeState` and passed through
+    /// `CompressorContext::state`.
     #[derive(Debug)]
-    struct FieldTrackingScheme {
-        child_comp: Arc<dyn Compressor>,
-    }
-
-    #[derive(Debug)]
-    struct CountingChildCompressor(Arc<AtomicUsize>);
-
-    impl Compressor for CountingChildCompressor {
-        fn compress(&self, array: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(array.clone())
-        }
-
-        fn fork(&self) -> Option<Arc<dyn Compressor>> {
-            Some(Arc::new(Self(Arc::new(AtomicUsize::new(0)))))
-        }
-    }
+    struct FieldTrackingScheme;
 
     impl Scheme for FieldTrackingScheme {
         fn scheme_name(&self) -> &'static str {
@@ -561,7 +461,7 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
             let padded_values = PrimitiveArray::from_iter(vals).into_array();
             let codes = dict.codes().clone();
             Ok(Encoded::new(
-                vec![Child::new(self, 1, codes).with_compressor(Arc::clone(&self.child_comp))],
+                vec![Child::new(self, 1, codes)],
                 vec![Child::new(self, 0, padded_values)],
                 |children, _| {
                     let [values] = children.kept()?;
@@ -573,10 +473,7 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
         }
     }
 
-    let root_child_calls = Arc::new(AtomicUsize::new(0));
-    let compressor = CascadingCompressor::new([FieldTrackingScheme {
-        child_comp: Arc::new(CountingChildCompressor(Arc::clone(&root_child_calls))),
-    }]);
+    let compressor = CascadingCompressor::new([FieldTrackingScheme]);
     let mut ctx = SESSION.create_execution_ctx();
 
     // Two sibling integer fields with different distinct counts (8 vs 16).
@@ -597,9 +494,6 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
     let s1 = out1.as_::<Struct>();
     assert_eq!(s1.unmasked_field(0).as_::<Dict>().values().len(), 9);
     assert_eq!(s1.unmasked_field(1).as_::<Dict>().values().len(), 17);
-
-    // The template child compressor's counter was never touched because each field forked its own.
-    assert_eq!(root_child_calls.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
@@ -630,176 +524,35 @@ fn concurrent_shared_compressor_is_thread_safe() -> VortexResult<()> {
 }
 
 #[test]
-fn write_scoped_global_state_shared_across_columns_and_isolated_across_writes() -> VortexResult<()>
-{
-    let scheme = Arc::new(ConfigurableDictScheme::new("test.write_global", 10.0, 0));
+fn fork_column_starts_with_empty_state() -> VortexResult<()> {
+    let scheme = Arc::new(ConfigurableDictScheme::new("test.fork", 10.0, 0));
     let template = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
     let mut ctx = SESSION.create_execution_ctx();
 
-    // Write 1: two columns forked from the same write share global state while keeping
-    // independent per-column node state.
-    let write1 = template.fork_fresh();
-    let col_a = write1.fork_column();
-    let col_b = write1.fork_column();
+    template.compress(&low_cardinality(0, 8), &mut ctx)?;
+    assert!(template.root.scheme_state(scheme.id()).is_some());
 
-    col_a.compress(&low_cardinality(0, 8), &mut ctx)?;
-    assert_eq!(
-        col_a
-            .root
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
-    assert!(col_b.root.scheme_state(scheme.id()).is_none());
-    assert_eq!(
-        write1
-            .shared
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
-
-    // Column B starts with its own per-column state (0 -> 1), while advancing the shared
-    // write-scoped global state (1 -> 2).
-    col_b.compress(&low_cardinality(100, 8), &mut ctx)?;
-    assert_eq!(
-        col_b
-            .root
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
-    assert_eq!(
-        write1
-            .shared
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(2)
-    );
-
-    // Write 2: a fresh write starts with completely empty global state and template is untouched.
-    let write2 = template.fork_fresh();
-    assert!(template.shared.scheme_state(scheme.id()).is_none());
-    assert!(write2.shared.scheme_state(scheme.id()).is_none());
-    write2
-        .fork_column()
-        .compress(&low_cardinality(200, 8), &mut ctx)?;
-    assert_eq!(
-        write2
-            .shared
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
-    assert_eq!(
-        write1
-            .shared
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(2)
-    );
+    let forked = template.fork_column();
+    assert!(forked.root.scheme_state(scheme.id()).is_none());
+    assert!(forked.root.plan().is_none());
+    assert_eq!(forked.plan_reuse(), template.plan_reuse());
     Ok(())
 }
 
 #[test]
-fn get_or_init_global_state_shares_concurrent_resource_per_write() -> VortexResult<()> {
-    #[derive(Debug, Default)]
-    struct SharedBudget(AtomicUsize);
-
-    #[derive(Debug)]
-    struct BudgetedScheme {
-        saw_none_in_stateless: Arc<AtomicUsize>,
+fn plan_reuse_options_validate_deviation() -> VortexResult<()> {
+    for invalid in [-0.01, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+        assert!(
+            PlanReuseOptions::default()
+                .with_max_ratio_deviation(invalid)
+                .is_err()
+        );
     }
 
-    impl Scheme for BudgetedScheme {
-        fn scheme_name(&self) -> &'static str {
-            "test.budgeted_global"
-        }
-
-        fn matches(&self, canonical: &Canonical) -> bool {
-            canonical.dtype().is_int()
-        }
-
-        fn produced_encodings(&self) -> Vec<ArrayId> {
-            vec![Dict.id()]
-        }
-
-        fn stats_options(&self) -> GenerateStatsOptions {
-            IntDictScheme.stats_options()
-        }
-
-        fn expected_compression_ratio(
-            &self,
-            _data: &ArrayAndStats,
-            _ctx: CompressorContext,
-            _exec_ctx: &mut ExecutionCtx,
-        ) -> CompressionEstimate {
-            CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
-        }
-
-        fn encode(
-            &self,
-            data: &ArrayAndStats,
-            ctx: &CompressorContext,
-            exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<Encoded> {
-            if let Some(budget) = ctx.get_or_init_global_state(SharedBudget::default) {
-                budget.0.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.saw_none_in_stateless.fetch_add(1, Ordering::Relaxed);
-            }
-            let dict = dict_encode(data.array(), exec_ctx)?;
-            let values = dict.values().clone();
-            let codes = dict.codes().clone();
-            Ok(Encoded::new(
-                Vec::new(),
-                vec![Child::new(self, 0, values), Child::new(self, 1, codes)],
-                |children, _| {
-                    let [values, codes] = children.kept()?;
-                    Ok(DictArray::try_new(codes, values)?.into_array())
-                },
-            ))
-        }
-    }
-
-    let stateless_hits = Arc::new(AtomicUsize::new(0));
-    let scheme = Arc::new(BudgetedScheme {
-        saw_none_in_stateless: Arc::clone(&stateless_hits),
-    });
-    let template = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
-    let mut ctx = SESSION.create_execution_ctx();
-
-    let write1 = template.fork_fresh();
-    write1
-        .fork_column()
-        .compress(&low_cardinality(0, 8), &mut ctx)?;
-    write1
-        .fork_column()
-        .compress(&low_cardinality(100, 8), &mut ctx)?;
-    let budget1 = write1
-        .shared
-        .scheme_state(scheme.id())
-        .and_then(|s| s.downcast::<SharedBudget>().ok())
-        .expect("shared budget should be initialized for write1");
-    assert_eq!(budget1.0.load(Ordering::Relaxed), 2);
-
-    // Separate write gets a fresh SharedBudget.
-    let write2 = template.fork_fresh();
-    write2
-        .fork_column()
-        .compress(&low_cardinality(200, 8), &mut ctx)?;
-    let budget2 = write2
-        .shared
-        .scheme_state(scheme.id())
-        .and_then(|s| s.downcast::<SharedBudget>().ok())
-        .expect("shared budget should be initialized for write2");
-    assert_eq!(budget2.0.load(Ordering::Relaxed), 1);
-    assert_eq!(budget1.0.load(Ordering::Relaxed), 2);
-
-    // Stateless mode (`plan_reuse = None`) does not attach a write scope.
-    let stateless = template.fork_fresh().with_plan_reuse(None);
-    stateless.compress(&low_cardinality(300, 8), &mut ctx)?;
-    assert_eq!(stateless_hits.load(Ordering::Relaxed), 1);
-    assert!(stateless.shared.scheme_state(scheme.id()).is_none());
+    let valid = PlanReuseOptions::default()
+        .with_max_ratio_deviation(0.25)?
+        .with_challenge_after(None);
+    assert_eq!(valid.max_ratio_deviation(), 0.25);
+    assert_eq!(valid.challenge_after(), None);
     Ok(())
 }

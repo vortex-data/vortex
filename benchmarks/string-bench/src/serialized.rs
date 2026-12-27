@@ -67,7 +67,7 @@ use crate::verify_canonicalized;
 fn default_string_scheme_ids() -> Vec<SchemeId> {
     vec![
         StringDictScheme.id(),
-        FSSTScheme::new().id(),
+        FSSTScheme.id(),
         OnPairScheme::default().id(),
         NullDominatedSparseScheme.id(),
     ]
@@ -79,7 +79,7 @@ impl Candidate {
     fn scheme(&self) -> Arc<dyn Scheme> {
         match self {
             Self::OnPair(config) => Arc::new(OnPairScheme::new(config.max_dict_bits)),
-            Self::Fsst => Arc::new(FSSTScheme::new()),
+            Self::Fsst => Arc::new(FSSTScheme),
         }
     }
 }

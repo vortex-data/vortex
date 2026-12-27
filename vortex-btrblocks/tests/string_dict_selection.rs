@@ -74,7 +74,7 @@ fn test_dict_compressed_with_more_values_than_sample(
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(StringDictScheme)
-        .with_new_scheme(FSSTScheme::new())
+        .with_new_scheme(FSSTScheme)
         .build();
     let compressed = compressor.compress(&array, &mut ctx)?;
 
@@ -97,7 +97,7 @@ fn test_unique_strings_with_common_prefix_not_dict_compressed() -> VortexResult<
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(StringDictScheme)
-        .with_new_scheme(FSSTScheme::new())
+        .with_new_scheme(FSSTScheme)
         .build()
         .compress(&array, &mut ctx)?;
 
@@ -120,7 +120,7 @@ fn test_sample_fallback_can_select_dict() -> VortexResult<()> {
     let array = VarBinViewArray::from_iter_str(values).into_array();
     let compressor = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(StringDictScheme)
-        .with_new_scheme(FSSTScheme::new())
+        .with_new_scheme(FSSTScheme)
         .build();
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = compressor.compress(&array, &mut ctx)?;
@@ -192,7 +192,7 @@ fn test_null_dominated_long_values_not_left_uncompressed() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = BtrBlocksCompressorBuilder::empty()
         .with_new_scheme(StringDictScheme)
-        .with_new_scheme(FSSTScheme::new())
+        .with_new_scheme(FSSTScheme)
         .with_new_scheme(NullDominatedSparseScheme)
         .build()
         .compress(&array, &mut ctx)?;

@@ -178,7 +178,7 @@ fn generate_gpu_array_with_len(
             let source = arbitrary_compressible_strings(u, DType::Utf8(nullability), len)?;
             let compressor = BtrBlocksCompressorBuilder::empty()
                 .only_cuda_compatible()
-                .with_new_scheme(FSSTScheme::new())
+                .with_new_scheme(FSSTScheme)
                 .build();
             Ok(compressor
                 .compress(&source, &mut ctx)

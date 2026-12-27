@@ -37,7 +37,6 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
-use crate::Compressor;
 use crate::compressor::leaf_validity_slot;
 use crate::scheme::CompressorContext;
 use crate::scheme::Scheme;
@@ -68,8 +67,6 @@ pub struct Child {
     pub kind: ChildKind,
     /// The child array.
     pub array: ArrayRef,
-    /// Optional compressor override chosen by the parent scheme for this child.
-    pub compressor: Option<Arc<dyn Compressor>>,
 }
 
 impl Child {
@@ -81,7 +78,6 @@ impl Child {
                 index,
             },
             array,
-            compressor: None,
         }
     }
 
@@ -90,17 +86,7 @@ impl Child {
         Self {
             kind: ChildKind::Validity,
             array: bitmap,
-            compressor: None,
         }
-    }
-
-    /// Overrides the [`Compressor`] used to compress this child.
-    ///
-    /// For example, a parent scheme that knows a child's shape (such as monotonic offsets) can
-    /// attach an [`OrderedCompressor`](crate::OrderedCompressor) to skip ratio estimation.
-    pub fn with_compressor(mut self, compressor: Arc<dyn Compressor>) -> Self {
-        self.compressor = Some(compressor);
-        self
     }
 }
 
@@ -167,17 +153,8 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
-/// Type-erased scheme state carried across chunks or across columns within a write.
+/// Type-erased scheme state carried across the chunks of a column.
 pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
-
-/// Pending per-node and write-scoped global state updates attached to an [`Encoded`] result.
-#[derive(Clone, Default)]
-pub(crate) struct StateUpdate {
-    /// Per-node state committed to the winning cascade node.
-    pub(crate) node: Option<SchemeState>,
-    /// Write-scoped global state committed to the shared write state.
-    pub(crate) global: Option<SchemeState>,
-}
 
 /// A scheme's encoding, with its children not compressed yet.
 ///
@@ -197,8 +174,8 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
-    /// Optional per-node and write-scoped global state committed only if this encoding wins.
-    state: StateUpdate,
+    /// Optional per-node state committed only if this encoding wins.
+    state: Option<SchemeState>,
 }
 
 impl Debug for Encoded {
@@ -224,7 +201,7 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
-            state: StateUpdate::default(),
+            state: None,
         }
     }
 
@@ -331,19 +308,7 @@ impl Encoded {
     /// [`CompressorContext::state`](crate::scheme::CompressorContext::state). Losing trials,
     /// rejected expansions, and losing drift challengers discard this payload automatically.
     pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
-        self.state.node = Some(Arc::new(state));
-        self
-    }
-
-    /// Attaches updated write-scoped global state for this scheme, committed only if this encoding
-    /// is accepted as the winner.
-    ///
-    /// Schemes read the previously committed value from any column in the same write via
-    /// [`CompressorContext::global_state`](crate::scheme::CompressorContext::global_state).
-    /// Losing trials, rejected expansions, and losing drift challengers discard this payload
-    /// automatically.
-    pub fn with_global_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
-        self.state.global = Some(Arc::new(state));
+        self.state = Some(Arc::new(state));
         self
     }
 
@@ -367,7 +332,7 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children, constructor, and optional updated state payloads.
+    /// Splits the encoding into its children, constructor, and optional state update.
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -375,7 +340,7 @@ impl Encoded {
         Vec<Child>,
         Option<Validity>,
         EncodedCtor,
-        StateUpdate,
+        Option<SchemeState>,
     ) {
         (
             self.compress,

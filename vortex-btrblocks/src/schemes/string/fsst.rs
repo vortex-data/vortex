@@ -3,7 +3,6 @@
 
 //! FSST (Fast Static Symbol Table) string compression.
 
-use std::fmt;
 use std::sync::Arc;
 
 use vortex_array::ArrayId;
@@ -40,47 +39,10 @@ use crate::Scheme;
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
 ///
-/// Use [`FSSTScheme::with_compressor`] to seed a global pre-trained symbol table up front.
 /// Per-column trained symbol tables are owned by the compressor and passed into [`Scheme::encode`]
 /// via [`CompressorContext::state`].
-pub struct FSSTScheme {
-    /// Optional global seed table used before a column learns its own table.
-    initial: Option<Arc<FsstCompressor>>,
-}
-
-impl fmt::Debug for FSSTScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FSSTScheme")
-            .field("has_initial", &self.initial.is_some())
-            .finish()
-    }
-}
-
-impl Default for FSSTScheme {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FSSTScheme {
-    /// Creates an FSST scheme with no pre-trained symbol table.
-    pub fn new() -> Self {
-        Self { initial: None }
-    }
-
-    /// Creates an FSST scheme seeded with a pre-trained symbol table from
-    /// [`fsst_train_compressor`].
-    pub fn with_compressor(compressor: FsstCompressor) -> Self {
-        Self::with_shared_compressor(Arc::new(compressor))
-    }
-
-    /// Like [`Self::with_compressor`], sharing an existing [`Arc`] without re-boxing it.
-    pub fn with_shared_compressor(compressor: Arc<FsstCompressor>) -> Self {
-        Self {
-            initial: Some(compressor),
-        }
-    }
-}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FSSTScheme;
 
 impl Scheme for FSSTScheme {
     fn scheme_name(&self) -> &'static str {
@@ -127,12 +89,10 @@ impl Scheme for FSSTScheme {
         let array = data.array();
         let learned = compress_ctx.state::<Arc<FsstCompressor>>();
 
-        // A replay reuses the learned table. Before a table is learned, the global seed is used if
-        // present. Fresh selection with a learned table trains a new one, which the compressor
+        // A replay reuses the learned table. Fresh selection trains a new one, which the compressor
         // publishes only on a win.
-        let (table, is_new) = match (learned, &self.initial) {
-            (Some(learned), _) if compress_ctx.is_replay() => (Arc::clone(learned), false),
-            (None, Some(initial)) => (Arc::clone(initial), true),
+        let (table, is_new) = match learned {
+            Some(learned) if compress_ctx.is_replay() => (Arc::clone(learned), false),
             _ => (Arc::new(fsst_train_compressor(array, exec_ctx)?), true),
         };
         let fsst = fsst_compress(array, &table, exec_ctx)?;

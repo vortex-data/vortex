@@ -13,7 +13,6 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::CascadingCompressor;
-use vortex_btrblocks::Compressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
@@ -34,25 +33,15 @@ use crate::sequence::SequentialStreamExt;
 ///
 /// Stateless plugins only implement [`Self::compress_chunk`]. Stateful plugins that reuse
 /// compression plans or trained scheme state across chunks of a column override [`Self::fork`] to
-/// instantiate an independent compressor per column, and optionally [`Self::fork_write`] to
-/// create a fresh write-scoped compressor whose global state is shared across columns of one
-/// write without leaking across writes.
+/// instantiate an independent compressor per column.
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
 
-    /// Creates an independent compressor instance for a single logical column, sharing any
-    /// write-scoped global state held by `self` while starting with fresh per-column state.
+    /// Creates a compressor with the same configuration and empty learned state, for a single
+    /// logical column of one write.
     ///
     /// Stateless plugins inherit the default (`None`), sharing `self` across all columns.
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        None
-    }
-
-    /// Creates a fresh write-scoped compressor instance for a new file or layout write, resetting
-    /// both write-scoped global state and per-column state.
-    ///
-    /// Plugins without write-scoped global state inherit the default (`None`).
-    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
         None
     }
 }
@@ -64,10 +53,6 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
         self.as_ref().fork()
-    }
-
-    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.as_ref().fork_write()
     }
 }
 
@@ -86,11 +71,9 @@ impl CompressorPlugin for CascadingCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork(self).map(into_plugin)
-    }
-
-    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork_write(self).map(into_plugin)
+        self.plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
     }
 }
 
@@ -100,40 +83,16 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork(self).map(into_plugin)
+        self.plan_reuse()
+            .is_some()
+            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
     }
-
-    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork_write(self).map(into_plugin)
-    }
-}
-
-impl CompressorPlugin for Arc<dyn Compressor> {
-    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        self.compress(chunk, ctx)
-    }
-
-    fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork(self).map(into_plugin)
-    }
-
-    fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork_write(self).map(into_plugin)
-    }
-}
-
-/// Wraps a shared [`Compressor`] as a plugin.
-fn into_plugin(compressor: Arc<dyn Compressor>) -> Arc<dyn CompressorPlugin> {
-    Arc::new(compressor)
 }
 
 /// Returns an instance of `plugin` that shares no learned state with it, or `plugin` itself when it
 /// is stateless.
 pub(crate) fn fork_isolated(plugin: &Arc<dyn CompressorPlugin>) -> Arc<dyn CompressorPlugin> {
-    plugin
-        .fork_write()
-        .or_else(|| plugin.fork())
-        .unwrap_or_else(|| Arc::clone(plugin))
+    plugin.fork().unwrap_or_else(|| Arc::clone(plugin))
 }
 
 /// A layout writer that compresses chunks.

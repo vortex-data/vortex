@@ -15,8 +15,6 @@ use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
-use super::VALIDITY_SCHEME_ID;
-use super::fork_isolated;
 use crate::CascadingCompressor;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
@@ -26,7 +24,7 @@ use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
 use crate::scheme::EncodedChildren;
 use crate::scheme::SchemeId;
-use crate::scheme::StateUpdate;
+use crate::scheme::SchemeState;
 
 impl CascadingCompressor {
     /// Compresses the children of an [`Encoded`] and builds its array from them.
@@ -54,15 +52,15 @@ impl CascadingCompressor {
             .map(|(array, _)| array)
     }
 
-    /// Like [`Self::compress_encoded`], also returning any pending per-node or write-scoped global
-    /// state updates attached to `encoded`.
+    /// Like [`Self::compress_encoded`], also returning any pending state update attached to
+    /// `encoded`.
     pub(crate) fn compress_encoded_with_state(
         &self,
         scheme: SchemeId,
         encoded: Encoded,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(ArrayRef, StateUpdate)> {
+    ) -> VortexResult<(ArrayRef, Option<SchemeState>)> {
         vortex_ensure!(
             !encoded.is_uses_compress(),
             "scheme {scheme} does not implement Scheme::encode, so it has no encoding to compress"
@@ -106,20 +104,6 @@ impl CascadingCompressor {
         let decision = self.child_decision(child.kind, &child.array, requested, compress_ctx);
         if decision == ChildDecision::Keep {
             return Ok(child.array);
-        }
-
-        if let Some(custom) = &child.compressor {
-            let (owner, index) = match child.kind {
-                ChildKind::Cascade { scheme, index } => (scheme, index),
-                ChildKind::Validity => (VALIDITY_SCHEME_ID, 0),
-            };
-
-            // Only a live node keeps the state a custom compressor learns. Estimates have no node.
-            let compressor = match compress_ctx.node() {
-                Some(node) => node.child_compressor(owner, index, custom),
-                None => fork_isolated(custom),
-            };
-            return compressor.compress(&child.array, exec_ctx);
         }
 
         match child.kind {

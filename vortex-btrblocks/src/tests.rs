@@ -80,7 +80,6 @@ use vortex_error::vortex_err;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::Delta;
 use vortex_fsst::FSST;
-use vortex_fsst::fsst_train_compressor;
 use vortex_onpair::DEFAULT_CONFIG;
 use vortex_onpair::OnPair;
 #[cfg(feature = "zstd")]
@@ -886,7 +885,7 @@ static ONPAIR: OnPairScheme = OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits);
 
 /// A string or binary scheme that stores its input's validity registers it, so it is compressed.
 #[rstest]
-#[case::fsst(FSSTScheme::new(), DType::Utf8(Nullability::Nullable))]
+#[case::fsst(FSSTScheme, DType::Utf8(Nullability::Nullable))]
 #[case::onpair(&ONPAIR as &'static dyn Scheme, DType::Utf8(Nullability::Nullable))]
 #[cfg_attr(
     feature = "zstd",
@@ -1157,7 +1156,7 @@ fn fsst_table_snapshot(array: &ArrayRef) -> (Vec<u64>, Vec<u8>) {
 #[test]
 fn test_fsst_reuses_trained_symbol_table() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let compressor = CascadingCompressor::new([FSSTScheme::new()]).with_plan_reuse(Some(
+    let compressor = CascadingCompressor::new([FSSTScheme]).with_plan_reuse(Some(
         PlanReuseOptions::default()
             .with_challenge_after(None)
             .with_max_ratio_deviation(0.5)?,
@@ -1182,39 +1181,9 @@ fn test_fsst_reuses_trained_symbol_table() -> VortexResult<()> {
 }
 
 #[test]
-fn test_fsst_uses_pretrained_table_on_first_chunk_and_one_shot() -> VortexResult<()> {
-    let mut ctx = SESSION.create_execution_ctx();
-    let seed_data = make_fsst_strings("https://pretrained.example.org/seed-table", 512);
-    let trained = fsst_train_compressor(&seed_data, &mut ctx)?;
-    let expected_symbols: Vec<u64> = trained.symbol_table().iter().map(|s| s.to_u64()).collect();
-    let expected_lengths = trained.symbol_lengths().to_vec();
-
-    // Stateful compressor uses the pretrained table immediately on chunk 0.
-    let stateful =
-        CascadingCompressor::new([FSSTScheme::with_shared_compressor(Arc::new(trained))]);
-    let chunk = make_fsst_strings("https://runtime.example.org/chunk", 512);
-    let out_stateful = stateful.compress(&chunk, &mut ctx)?;
-    assert_arrays_eq!(out_stateful, chunk, &mut ctx);
-    assert_eq!(
-        fsst_table_snapshot(&out_stateful),
-        (expected_symbols.clone(), expected_lengths.clone())
-    );
-
-    // Stateless one-shot compressor (`with_plan_reuse(None)`) also uses the pretrained table.
-    let stateless = stateful.fork_fresh().with_plan_reuse(None);
-    let out_stateless = stateless.compress(&chunk, &mut ctx)?;
-    assert_arrays_eq!(out_stateless, chunk, &mut ctx);
-    assert_eq!(
-        fsst_table_snapshot(&out_stateless),
-        (expected_symbols, expected_lengths)
-    );
-    Ok(())
-}
-
-#[test]
 fn test_fsst_retrains_on_drift_challenge() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let compressor = CascadingCompressor::new([FSSTScheme::new()]).with_plan_reuse(Some(
+    let compressor = CascadingCompressor::new([FSSTScheme]).with_plan_reuse(Some(
         PlanReuseOptions::default()
             .with_challenge_after(Some(0))
             .with_max_ratio_deviation(0.05)?,
@@ -1240,12 +1209,11 @@ fn test_fsst_retrains_on_drift_challenge() -> VortexResult<()> {
 
     // Disable further challenges on a fresh chunk with the same drifted vocabulary by checking
     // that the trained table was updated (with challenge_after=None on a second run).
-    let compressor_drift_only =
-        CascadingCompressor::new([FSSTScheme::new()]).with_plan_reuse(Some(
-            PlanReuseOptions::default()
-                .with_challenge_after(None)
-                .with_max_ratio_deviation(0.05)?,
-        ));
+    let compressor_drift_only = CascadingCompressor::new([FSSTScheme]).with_plan_reuse(Some(
+        PlanReuseOptions::default()
+            .with_challenge_after(None)
+            .with_max_ratio_deviation(0.05)?,
+    ));
     let out_a = compressor_drift_only.compress(&chunk0, &mut ctx)?;
     let out_b = compressor_drift_only.compress(&drifted, &mut ctx)?;
     let out_c = compressor_drift_only.compress(&drifted, &mut ctx)?;
@@ -1260,7 +1228,7 @@ fn test_fsst_retrains_on_drift_challenge() -> VortexResult<()> {
 #[test]
 fn test_fsst_struct_fields_keep_independent_symbol_tables() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let compressor = CascadingCompressor::new([FSSTScheme::new()]).with_plan_reuse(Some(
+    let compressor = CascadingCompressor::new([FSSTScheme]).with_plan_reuse(Some(
         PlanReuseOptions::default()
             .with_challenge_after(None)
             .with_max_ratio_deviation(0.5)?,

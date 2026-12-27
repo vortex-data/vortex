@@ -4,8 +4,6 @@
 //! Configuration options for adaptive cross-chunk plan reuse.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
@@ -13,8 +11,6 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
-use super::Compressor;
-use super::fork_isolated;
 use crate::scheme::SchemeId;
 use crate::scheme::SchemeState;
 
@@ -42,12 +38,6 @@ impl Default for PlanReuseOptions {
 }
 
 impl PlanReuseOptions {
-    /// Creates options with default thresholds (`max_ratio_deviation = 0.1`,
-    /// `challenge_after = Some(8)`).
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Sets the largest allowed reciprocal ratio deviation between a replayed ratio and the
     /// baseline ratio, in `[0.0, 1.0)`.
     ///
@@ -112,88 +102,30 @@ pub(crate) struct CachedPlan {
     pub(crate) replays: usize,
 }
 
-/// Write-scoped state shared across all columns and cascade nodes derived from the same
-/// compression write.
-///
-/// Unlike [`NodeState`], which is isolated per column and cascade position, `SharedState` is
-/// shared across sibling columns forked from the same write scope (via [`Compressor::fork`]) and
-/// reset when a new independent write starts (via [`Compressor::fork_write`]).
-#[derive(Debug, Default)]
-pub(crate) struct SharedState {
-    /// Per-scheme global state shared across all columns in this write.
-    scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
-}
-
-impl SharedState {
-    /// Creates an empty write-scoped shared state container.
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Returns the write-scoped global state stored for `scheme`, if any.
-    pub(crate) fn scheme_state(&self, scheme: SchemeId) -> Option<SchemeState> {
-        self.scheme_states.read().get(&scheme).cloned()
-    }
-
-    /// Stores updated write-scoped global state for `scheme`.
-    pub(crate) fn set_scheme_state(&self, scheme: SchemeId, state: SchemeState) {
-        self.scheme_states.write().insert(scheme, state);
-    }
-
-    /// Returns the write-scoped global state for `scheme` as `Arc<T>`, initializing it once with
-    /// `init` if absent.
-    ///
-    /// Returns `None` if an incompatible type is already stored for `scheme`.
-    pub(crate) fn get_or_init_scheme_state<T: Send + Sync + 'static>(
-        &self,
-        scheme: SchemeId,
-        init: impl FnOnce() -> T,
-    ) -> Option<Arc<T>> {
-        if let Some(existing) = self.scheme_states.read().get(&scheme) {
-            return Arc::clone(existing).downcast::<T>().ok();
-        }
-        let mut guard = self.scheme_states.write();
-        let entry = guard.entry(scheme).or_insert_with(|| Arc::new(init()));
-        Arc::clone(entry).downcast::<T>().ok()
-    }
-}
-
 /// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
 ///
 /// Each node owns its cached winning plan, per-scheme learned state (such as trained FSST symbol
-/// tables), lazily-created child nodes, and forked custom child compressors so sibling columns,
-/// struct fields, and cascade children stay isolated while sharing global [`Scheme`](crate::scheme::Scheme)
-/// instances. All locks are held only for brief metadata reads and swaps — never across encoding
+/// tables), and lazily-created child nodes, so sibling columns, struct fields, and cascade children
+/// stay isolated while sharing [`Scheme`](crate::scheme::Scheme) instances. All locks are held only for brief metadata reads and swaps — never across encoding
 /// or estimation.
 #[derive(Debug)]
 pub(crate) struct NodeState {
-    /// Number of chunks observed at this node.
-    chunks_seen: AtomicU64,
     /// Cached winning scheme and ratio baseline, if any.
     plan: RwLock<Option<CachedPlan>>,
     /// Per-scheme state committed by winning encodes at this node.
     scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
     /// Child node states keyed by `(owner_scheme_id, child_index)`.
     children: RwLock<FxHashMap<(SchemeId, usize), Arc<NodeState>>>,
-    /// Forked custom child compressors keyed by `(owner_scheme_id, child_index)`.
-    child_compressors: RwLock<FxHashMap<(SchemeId, usize), Arc<dyn Compressor>>>,
 }
 
 impl NodeState {
     /// Creates an empty per-node state container.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            chunks_seen: AtomicU64::new(0),
             plan: RwLock::new(None),
             scheme_states: RwLock::new(FxHashMap::default()),
             children: RwLock::new(FxHashMap::default()),
-            child_compressors: RwLock::new(FxHashMap::default()),
         })
-    }
-
-    /// Assigns the next zero-based chunk index at this node.
-    pub(crate) fn next_chunk_index(&self) -> u64 {
-        self.chunks_seen.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Snapshots the currently cached winning plan, if any.
@@ -270,21 +202,6 @@ impl NodeState {
         }
         let mut guard = self.children.write();
         Arc::clone(guard.entry(key).or_insert_with(NodeState::new))
-    }
-
-    /// Returns the forked custom child [`Compressor`] for `(owner, index)`, creating it lazily.
-    pub(crate) fn child_compressor(
-        &self,
-        owner: SchemeId,
-        index: usize,
-        template: &Arc<dyn Compressor>,
-    ) -> Arc<dyn Compressor> {
-        let key = (owner, index);
-        if let Some(existing) = self.child_compressors.read().get(&key) {
-            return Arc::clone(existing);
-        }
-        let mut guard = self.child_compressors.write();
-        Arc::clone(guard.entry(key).or_insert_with(|| fork_isolated(template)))
     }
 }
 

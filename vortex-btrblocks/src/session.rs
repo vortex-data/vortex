@@ -89,7 +89,7 @@ impl Default for CompressionSession {
             Arc::new(string::StringDictScheme),
             // Both string-fragmentation schemes are registered; the sample-based
             // selector keeps whichever is smaller per column.
-            Arc::new(string::FSSTScheme::new()),
+            Arc::new(string::FSSTScheme),
             Arc::new(string::OnPairScheme::new(DEFAULT_CONFIG.max_dict_bits)),
             Arc::new(string::NullDominatedSparseScheme),
             #[cfg(feature = "zstd")]
