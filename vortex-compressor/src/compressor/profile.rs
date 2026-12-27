@@ -145,6 +145,8 @@ impl CascadingCompressor {
     /// Returns the ratio at which `scheme` encodes `sample` with the trained `state`, without
     /// compressing the children, or `None` if `state` cannot represent the sample.
     ///
+    /// The ratio leaves out the trained table, whose size does not depend on how well it fits.
+    ///
     /// A trained table that no longer fits the data can make the output larger than the input. This
     /// finds out before the whole chunk is encoded.
     pub(super) fn trained_ratio(
@@ -161,7 +163,10 @@ impl CascadingCompressor {
         };
 
         let compressed = self.compress_encoded(scheme.id(), encoded, &sample_ctx, exec_ctx)?;
+        let after = compressed
+            .nbytes()
+            .saturating_sub(scheme.fixed_nbytes(&compressed));
         let before = exact_uncompressed_size(sample.data.array(), exec_ctx)?;
-        Ok(Some(super::compression_ratio(before, compressed.nbytes())))
+        Ok(Some(super::compression_ratio(before, after)))
     }
 }

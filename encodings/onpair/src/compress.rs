@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Train + compress entry points for the OnPair encoding.
+//! Train and compress entry points for the OnPair encoding.
 
 use onpair::Config;
+use onpair::Parser;
 use onpair::Rows;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
@@ -21,6 +22,7 @@ use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::AllOr;
+use vortex_mask::Mask;
 
 use crate::OnPair;
 use crate::OnPairData;
@@ -33,6 +35,43 @@ pub fn onpair_compress(
     config: Config,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    let parser = onpair_train_parser(array, config, ctx)?;
+    onpair_compress_with_parser(array, &parser, ctx)
+}
+
+/// Trains a dictionary on any [`ArrayRef`] whose canonical form is a string array.
+///
+/// The parser can compress other arrays with [`onpair_compress_with_parser`].
+pub fn onpair_train_parser(
+    array: &ArrayRef,
+    config: Config,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Parser> {
+    let array = array.clone().execute::<VarBinViewArray>(ctx)?;
+    let mask = array.validity()?.execute_mask(array.len(), ctx)?;
+    let (lengths, total_bytes) = row_lengths(&array, &mask);
+    let buffers = host_buffers(&array);
+
+    Ok(Parser::train_rows(
+        &ViewRows {
+            views: array.views(),
+            buffers: &buffers,
+            lengths: lengths.as_slice(),
+            total_bytes,
+        },
+        config,
+    ))
+}
+
+/// Compress any [`ArrayRef`] whose canonical form is a string array with a trained dictionary.
+///
+/// The dictionary can encode any string, but compresses strings unlike the ones it was trained on
+/// poorly. All-null inputs are returned as a [`ConstantArray`].
+pub fn onpair_compress_with_parser(
+    array: &ArrayRef,
+    parser: &Parser,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let array = array.clone().execute::<VarBinViewArray>(ctx)?;
     let len = array.len();
     let validity = array.validity()?;
@@ -42,46 +81,16 @@ pub fn onpair_compress(
         return Ok(ConstantArray::new(Scalar::null(array.dtype().clone()), len).into_array());
     }
 
-    let views = array.views();
-    let mut uncompressed_lengths: BufferMut<u32> = BufferMut::zeroed(len);
-    let buffers = array
-        .data_buffers()
-        .as_ref()
-        .iter()
-        .map(|b| b.as_host())
-        .collect::<Vec<_>>();
-
-    // Keep sums local to each arm: a shared callback accumulator can prevent
-    // vectorization of the all-valid loop.
-    let total_bytes = match mask.bit_buffer() {
-        AllOr::All => {
-            let mut total = 0;
-            for (view, length) in views.iter().zip(uncompressed_lengths.iter_mut()) {
-                *length = view.len();
-                total += *length as usize;
-            }
-            total
-        }
-        AllOr::None => unreachable!("all-null input handled above"),
-        AllOr::Some(validity) => {
-            let lengths = uncompressed_lengths.as_mut_slice();
-            let mut total = 0;
-            validity.for_each_set_index(|i| {
-                let length = views[i].len();
-                lengths[i] = length;
-                total += length as usize;
-            });
-            total
-        }
-    };
+    let (uncompressed_lengths, total_bytes) = row_lengths(&array, &mask);
+    let buffers = host_buffers(&array);
 
     let rows = ViewRows {
-        views,
+        views: array.views(),
         buffers: &buffers,
         lengths: uncompressed_lengths.as_slice(),
         total_bytes,
     };
-    let column = onpair::compress_rows::<_, u64>(&rows, config);
+    let column = parser.parse_rows::<_, u64>(&rows);
     let (dict, mut codes, row_offsets) = column.into_raw();
     // The library grows the codes from empty, so up to half of their allocation can be spare.
     // The buffer keeps that allocation, which `nbytes` does not count.
@@ -111,6 +120,46 @@ pub fn onpair_compress(
         validity,
     )?;
     Ok(encoded.into_array())
+}
+
+/// Returns the length of each row, which is zero for a null, and their sum.
+fn row_lengths(array: &VarBinViewArray, mask: &Mask) -> (BufferMut<u32>, usize) {
+    let views = array.views();
+    let mut uncompressed_lengths: BufferMut<u32> = BufferMut::zeroed(array.len());
+
+    // Keep sums local to each arm: a shared callback accumulator can prevent
+    // vectorization of the all-valid loop.
+    let total_bytes = match mask.bit_buffer() {
+        AllOr::All => {
+            let mut total = 0;
+            for (view, length) in views.iter().zip(uncompressed_lengths.iter_mut()) {
+                *length = view.len();
+                total += *length as usize;
+            }
+            total
+        }
+        AllOr::None => 0,
+        AllOr::Some(validity) => {
+            let lengths = uncompressed_lengths.as_mut_slice();
+            let mut total = 0;
+            validity.for_each_set_index(|i| {
+                let length = views[i].len();
+                lengths[i] = length;
+                total += length as usize;
+            });
+            total
+        }
+    };
+    (uncompressed_lengths, total_bytes)
+}
+
+fn host_buffers(array: &VarBinViewArray) -> Vec<&ByteBuffer> {
+    array
+        .data_buffers()
+        .as_ref()
+        .iter()
+        .map(|b| b.as_host())
+        .collect()
 }
 
 /// Reads inline and external values in place, treating null rows as empty.

@@ -49,6 +49,8 @@ use crate::OnPairArrayExt;
 use crate::OnPairArraySlotsExt;
 use crate::OnPairMetadata;
 use crate::compress::onpair_compress;
+use crate::compress::onpair_compress_with_parser;
+use crate::compress::onpair_train_parser;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -66,6 +68,26 @@ fn compress_onpair(
         .map_err(|array| {
             vortex_error::vortex_err!("expected OnPair array, got {}", array.encoding_id())
         })
+}
+
+#[test]
+fn trained_parser_compresses_other_strings() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let parser = onpair_train_parser(&sample_input().into_array(), DEFAULT_CONFIG, &mut ctx)?;
+
+    // None of these bytes but the first row's occur in the training data.
+    let unseen = VarBinViewArray::from_iter_nullable_str([
+        Some("https://www.example.com/other"),
+        None,
+        Some(""),
+        Some("ZÜRICH \u{1F980} #42"),
+    ])
+    .into_array();
+    let compressed = onpair_compress_with_parser(&unseen, &parser, &mut ctx)?;
+
+    assert!(compressed.is::<OnPair>());
+    assert_arrays_eq!(compressed, unseen, &mut ctx);
+    Ok(())
 }
 
 fn sample_input() -> VarBinArray {

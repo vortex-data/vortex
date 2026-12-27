@@ -20,14 +20,17 @@ use vortex_onpair::MaxDictBits;
 use vortex_onpair::OnPair;
 use vortex_onpair::OnPairArrayExt;
 use vortex_onpair::OnPairArraySlotsExt;
+use vortex_onpair::Parser;
 use vortex_onpair::Threshold;
-use vortex_onpair::onpair_compress;
+use vortex_onpair::onpair_compress_with_parser;
+use vortex_onpair::onpair_train_parser;
 
 use crate::ArrayAndStats;
 use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeState;
 
 /// The fraction of a sample's bytes that the trainer scans when estimating a compression ratio.
 ///
@@ -50,6 +53,8 @@ const SAMPLE_TRAINING_FRACTION: Threshold = match Threshold::new(0.5) {
 /// token codes of up to `max_dict_bits` bits stored as a u16 child, with
 /// offsets / uncompressed-lengths flowing through the cascading compressor
 /// like any other primitive children.
+///
+/// The dictionary is trained once and reused on later chunks of a column.
 ///
 /// Every dictionary budget shares one [`SchemeId`](crate::SchemeId), so a scheme built with
 /// [`OnPairScheme::new`] replaces the default one rather than competing with it.
@@ -125,21 +130,34 @@ impl Scheme for OnPairScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: dict offsets=0, codes=1, codes offsets=2, uncompressed lengths=3, each narrowed.
-    /// OnPair stores the input's validity, which is registered.
-    fn encode(
+    fn train(
         &self,
         data: &ArrayAndStats,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
+    ) -> VortexResult<Option<SchemeState>> {
         let mut config = self.config();
         if compress_ctx.is_sample() {
             config.threshold = SAMPLE_TRAINING_FRACTION;
         }
-        let encoded = onpair_compress(data.array(), config, exec_ctx)?;
+        let parser = onpair_train_parser(data.array(), config, exec_ctx)?;
+        Ok(Some(SchemeState::new(parser)))
+    }
+
+    /// Children: dict offsets=0, codes=1, codes offsets=2, uncompressed lengths=3, each narrowed.
+    /// OnPair stores the input's validity, which is registered.
+    ///
+    /// Any dictionary can encode any string.
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        _compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        let encoded = onpair_compress_with_parser(data.array(), state.get::<Parser>()?, exec_ctx)?;
         let Some(onpair_array) = encoded.as_opt::<OnPair>() else {
-            return Ok(Encoded::leaf(encoded));
+            return Ok(Some(Encoded::leaf(encoded)));
         };
 
         let children = [
@@ -155,7 +173,7 @@ impl Scheme for OnPairScheme {
 
         let dtype = onpair_array.dtype().clone();
         let onpair_data = onpair_array.data().clone();
-        Ok(Encoded::new(children, Vec::new(), move |children, _| {
+        let encoded = Encoded::new(children, Vec::new(), move |children, _| {
             let [dict_offsets, codes, codes_offsets, uncompressed_lengths] =
                 children.compressed()?;
             Ok(OnPair::try_new_with_data(
@@ -169,7 +187,8 @@ impl Scheme for OnPairScheme {
             )?
             .into_array())
         })
-        .with_validity(onpair_array.array_validity()))
+        .with_validity(onpair_array.array_validity());
+        Ok(Some(encoded))
     }
 }
 
@@ -185,3 +204,61 @@ fn narrow(child: &ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<ArrayRe
 // TODO(joe): re-apply Delta to the monotone `dict_offsets` / `codes_offsets` children once the
 // compressor can say whether a scheme is eligible for a given child; applying it by hand
 // bypassed the exclusion rules.
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::assert_arrays_eq;
+    use vortex_compressor::CascadingCompressor;
+    use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
+    use vortex_onpair::OnPair;
+    use vortex_session::VortexSession;
+
+    use super::OnPairScheme;
+
+    #[test]
+    fn chunks_reuse_the_dictionary_until_the_strings_change() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        vortex_aggregates::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let urls = |chunk: u64| {
+            VarBinViewArray::from_iter_str((0..4096).map(|row| {
+                let item = (chunk * 4096 + row) * 7919 % 100_003;
+                format!("https://shop.example.com/product/{item}?ref=home")
+            }))
+            .into_array()
+        };
+        let logs = VarBinViewArray::from_iter_str((0..4096u64).map(|row| {
+            let shard = row * 104_729 % 9973;
+            format!("WARN [replica {shard}] LAGGING BEHIND LEADER, RETRY SCHEDULED")
+        }))
+        .into_array();
+
+        let mut column = CascadingCompressor::empty()
+            .with_scheme(OnPairScheme::default())
+            .column(NonZeroU64::MIN)
+            .ok_or_else(|| vortex_err!("plan reuse is enabled"))?;
+        let mut dictionaries = Vec::new();
+        for chunk in [urls(0), urls(1), logs] {
+            let (compressed, outcome) = column.plan().compress(&chunk, &mut ctx)?;
+            column.observe(outcome);
+
+            let onpair = compressed
+                .as_opt::<OnPair>()
+                .ok_or_else(|| vortex_err!("expected OnPair"))?;
+            dictionaries.push(onpair.dict_bytes().to_vec());
+            assert_arrays_eq!(compressed, chunk, &mut ctx);
+        }
+
+        assert_eq!(dictionaries[0], dictionaries[1]);
+        assert_ne!(dictionaries[1], dictionaries[2]);
+        Ok(())
+    }
+}
