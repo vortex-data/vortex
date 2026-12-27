@@ -125,32 +125,17 @@ impl Scheme for FSSTScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let array = data.array();
-        let existing_trained = compress_ctx.state::<Arc<FsstCompressor>>();
+        let learned = compress_ctx.state::<Arc<FsstCompressor>>();
 
-        // Reuse the trained table on replay. On fresh selection (chunk 0, sampling, or one-shot)
-        // before any table has been learned, use the global initial seed if present. During a
-        // fresh drift challenge (`!is_replay && existing_trained.is_some()`), train a fresh table
-        // and return it via `Encoded::with_state` so the compressor publishes it only on a win.
-        let (fsst, next_state) = if compress_ctx.is_replay() {
-            if let Some(table) = existing_trained.or(self.initial.as_ref()) {
-                (fsst_compress(array, table, exec_ctx)?, None)
-            } else {
-                let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
-                let fsst = fsst_compress(array, &trained, exec_ctx)?;
-                (fsst, Some(trained))
-            }
-        } else if existing_trained.is_none()
-            && let Some(initial) = &self.initial
-        {
-            (
-                fsst_compress(array, initial, exec_ctx)?,
-                Some(Arc::clone(initial)),
-            )
-        } else {
-            let trained = Arc::new(fsst_train_compressor(array, exec_ctx)?);
-            let fsst = fsst_compress(array, &trained, exec_ctx)?;
-            (fsst, Some(trained))
+        // A replay reuses the learned table. Before a table is learned, the global seed is used if
+        // present. Fresh selection with a learned table trains a new one, which the compressor
+        // publishes only on a win.
+        let (table, is_new) = match (learned, &self.initial) {
+            (Some(learned), _) if compress_ctx.is_replay() => (Arc::clone(learned), false),
+            (None, Some(initial)) => (Arc::clone(initial), true),
+            _ => (Arc::new(fsst_train_compressor(array, exec_ctx)?), true),
         };
+        let fsst = fsst_compress(array, &table, exec_ctx)?;
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -195,7 +180,7 @@ impl Scheme for FSSTScheme {
             },
         )
         .with_validity(codes.validity()?);
-        if let Some(table) = next_state {
+        if is_new {
             encoded = encoded.with_state(table);
         }
         Ok(encoded)

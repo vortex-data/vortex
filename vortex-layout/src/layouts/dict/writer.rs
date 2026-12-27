@@ -63,6 +63,7 @@ use crate::LayoutWriterContext;
 use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
+use crate::layouts::compressed::fork_isolated;
 use crate::layouts::dict::DictLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -188,12 +189,8 @@ impl LayoutStrategy for DictStrategy {
             None => (None, None), // empty stream
             Some(sample) => {
                 let mut exec_ctx = session.create_execution_ctx();
-                let probe_compressor = self
-                    .probe_compressor
-                    .fork_write()
-                    .or_else(|| self.probe_compressor.fork())
-                    .unwrap_or_else(|| Arc::clone(&self.probe_compressor));
-                let compressed = probe_compressor.compress_chunk(&sample, &mut exec_ctx)?;
+                let compressed = fork_isolated(&self.probe_compressor)
+                    .compress_chunk(&sample, &mut exec_ctx)?;
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;

@@ -14,6 +14,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use super::Compressor;
+use super::fork_isolated;
 use crate::scheme::SchemeId;
 use crate::scheme::SchemeState;
 
@@ -222,6 +223,35 @@ impl NodeState {
         }
     }
 
+    /// Returns `true` if `winner` is due for a challenge after `limit` replays, and restarts its
+    /// replay count so that concurrent chunks keep replaying while the caller runs the challenge.
+    pub(crate) fn claim_challenge(
+        &self,
+        dtype: &DType,
+        winner: SchemeId,
+        limit: Option<usize>,
+    ) -> bool {
+        let Some(limit) = limit else {
+            return false;
+        };
+
+        let mut guard = self.plan.write();
+        match guard.as_mut() {
+            Some(plan)
+                if plan.winner == winner && plan.dtype == *dtype && plan.replays >= limit =>
+            {
+                plan.replays = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops the cached plan, so that later chunks run fresh selection without a replay attempt.
+    pub(crate) fn clear_plan(&self) {
+        *self.plan.write() = None;
+    }
+
     /// Publishes a newly selected (or re-baselined) winning plan at this node.
     pub(crate) fn record_winner(&self, dtype: DType, winner: SchemeId, baseline_ratio: f64) {
         *self.plan.write() = Some(CachedPlan {
@@ -254,12 +284,7 @@ impl NodeState {
             return Arc::clone(existing);
         }
         let mut guard = self.child_compressors.write();
-        Arc::clone(guard.entry(key).or_insert_with(|| {
-            template
-                .fork_write()
-                .or_else(|| template.fork())
-                .unwrap_or_else(|| Arc::clone(template))
-        }))
+        Arc::clone(guard.entry(key).or_insert_with(|| fork_isolated(template)))
     }
 }
 

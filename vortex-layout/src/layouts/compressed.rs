@@ -3,15 +3,13 @@
 
 use std::sync::Arc;
 
+use async_lock::Mutex as AsyncMutex;
 use async_stream::stream;
 use async_trait::async_trait;
-use futures::FutureExt as _;
 use futures::StreamExt as _;
-use futures::channel::oneshot;
-use futures::future::Shared;
 use futures::pin_mut;
+use futures::stream;
 use parking_lot::Mutex;
-use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
@@ -41,21 +39,38 @@ use crate::sequence::SequentialChunk;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
-type WriteMap = FxHashMap<usize, WriteCompressorEntry>;
-type SlotMap = FxHashMap<(usize, Vec<u64>, DType), Arc<ColumnCompressorSlot>>;
-
-/// Write-scoped compressor forked once per distinct template plugin within a single write.
-struct WriteCompressorEntry {
-    /// Pins the template `Arc` alive so its pointer identity cannot be reused during this write.
-    _template: Arc<dyn CompressorPlugin>,
-    /// Write-scoped compressor returned by [`CompressorPlugin::fork_write`], if any.
-    write_base: Option<Arc<dyn CompressorPlugin>>,
+/// The compressor of one logical column, with the gate through which its first chunk warms it up.
+#[derive(Clone)]
+struct ColumnCompressor {
+    compressor: Arc<dyn CompressorPlugin>,
+    /// Holds `true` once a chunk has been compressed. Stateless compressors have no gate.
+    warmed_up: Option<Arc<AsyncMutex<bool>>>,
 }
 
-#[derive(Default)]
-struct CompressionScopeInner {
-    write_compressors: RwLock<WriteMap>,
-    slots: RwLock<SlotMap>,
+impl ColumnCompressor {
+    /// Forks a column compressor from a write-scoped one, sharing the latter when it is stateless.
+    fn new(write: &Arc<dyn CompressorPlugin>) -> Self {
+        match write.fork() {
+            Some(compressor) => Self {
+                compressor,
+                warmed_up: Some(Arc::new(AsyncMutex::new(false))),
+            },
+            None => Self {
+                compressor: Arc::clone(write),
+                warmed_up: None,
+            },
+        }
+    }
+}
+
+/// The compressors that one write derived from a single template plugin.
+struct TemplateCompressors {
+    /// Keeps the template alive, so that its address identifies it for the whole write.
+    _template: Arc<dyn CompressorPlugin>,
+    /// Write-scoped compressor that the column compressors are forked from.
+    write: Arc<dyn CompressorPlugin>,
+    /// Column compressors by branch path and dtype.
+    columns: FxHashMap<(Vec<u64>, DType), ColumnCompressor>,
 }
 
 /// Write-scoped compression state shared by every strategy participating in a single layout or
@@ -69,7 +84,8 @@ struct CompressionScopeInner {
 /// dictionary runs) share one per-column compressor and chunk-0 warmup gate.
 #[derive(Clone, Default)]
 pub(crate) struct CompressionScope {
-    inner: Arc<CompressionScopeInner>,
+    /// Compressors by the address of their template.
+    templates: Arc<Mutex<FxHashMap<usize, TemplateCompressors>>>,
     path: Vec<u64>,
 }
 
@@ -81,134 +97,31 @@ impl CompressionScope {
 
     /// Derives a child scope for a deterministic logical sub-stream `branch`.
     pub(crate) fn child(&self, branch: u64) -> Self {
-        let mut path = Vec::with_capacity(self.path.len() + 1);
-        path.extend_from_slice(&self.path);
-        path.push(branch);
-        Self {
-            inner: Arc::clone(&self.inner),
-            path,
-        }
+        let mut child = self.clone();
+        child.path.push(branch);
+        child
     }
 
-    /// Returns the write-scoped compressor for `base`, creating it at most once per write.
-    fn write_base(
-        &self,
-        template_id: usize,
-        base: &Arc<dyn CompressorPlugin>,
-    ) -> Option<Arc<dyn CompressorPlugin>> {
-        if let Some(entry) = self.inner.write_compressors.read().get(&template_id) {
-            return entry.write_base.clone();
-        }
-        let mut map = self.inner.write_compressors.write();
-        let entry = map
+    /// Returns the column compressor for `(template, self.path, dtype)`, forking it on first use.
+    fn acquire(&self, dtype: &DType, template: &Arc<dyn CompressorPlugin>) -> ColumnCompressor {
+        let template_id = Arc::as_ptr(template).cast::<()>() as usize;
+        let mut templates = self.templates.lock();
+        let entry = templates
             .entry(template_id)
-            .or_insert_with(|| WriteCompressorEntry {
-                _template: Arc::clone(base),
-                write_base: base.fork_write(),
+            .or_insert_with(|| TemplateCompressors {
+                _template: Arc::clone(template),
+                write: template
+                    .fork_write()
+                    .unwrap_or_else(|| Arc::clone(template)),
+                columns: FxHashMap::default(),
             });
-        entry.write_base.clone()
-    }
+        let write = &entry.write;
 
-    /// Acquires the forked column compressor and warmup role for `(base, self.path, dtype)`.
-    ///
-    /// Returns `None` when `base` is stateless (neither `fork_write` nor `fork` returns `Some`).
-    fn acquire(
-        &self,
-        dtype: &DType,
-        base: &Arc<dyn CompressorPlugin>,
-    ) -> Option<(Arc<dyn CompressorPlugin>, WarmupRole)> {
-        let template_id = Arc::as_ptr(base).cast::<()>() as usize;
-        let key = (template_id, self.path.clone(), dtype.clone());
-        let slot = {
-            let slots = self.inner.slots.read();
-            slots.get(&key).cloned()
-        }
-        .unwrap_or_else(|| {
-            let write_base = self.write_base(template_id, base);
-            let mut slots = self.inner.slots.write();
-            Arc::clone(slots.entry(key).or_insert_with(|| {
-                let (compressor, needs_warmup) = match write_base.as_ref() {
-                    Some(wb) => match wb.fork() {
-                        Some(col) => (Some(col), true),
-                        None => (Some(Arc::clone(wb)), false),
-                    },
-                    None => match base.fork() {
-                        Some(col) => (Some(col), true),
-                        None => (None, false),
-                    },
-                };
-                Arc::new(ColumnCompressorSlot::new(compressor, needs_warmup))
-            }))
-        });
-        let compressor = slot.compressor.clone()?;
-        Some((compressor, slot.begin_warmup()))
-    }
-}
-
-/// Coordinates one-time chunk-0 warmup for a shared per-column compressor.
-enum WarmupState {
-    Unstarted,
-    InProgress(Shared<oneshot::Receiver<()>>),
-    Done,
-}
-
-/// Drops to mark chunk-0 warmup finished and wake any concurrent sibling runs.
-struct WarmupGuard {
-    state: Arc<Mutex<WarmupState>>,
-    tx: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for WarmupGuard {
-    fn drop(&mut self) {
-        *self.state.lock() = WarmupState::Done;
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-/// Role assigned to a `CompressingStrategy::write_stream` invocation for a stateful column.
-enum WarmupRole {
-    /// Compress chunk 0 before fanning out chunks `1..N`, releasing any `WarmupGuard` afterward.
-    Warm(Option<WarmupGuard>),
-    /// Wait for another run in the same scope to finish chunk-0 warmup before fanning out.
-    Wait(Shared<oneshot::Receiver<()>>),
-    /// Warmup already completed; stream immediately at full concurrency.
-    Ready,
-}
-
-/// Shared forked compressor and warmup gate for a single `(branch_path, dtype)` slot.
-struct ColumnCompressorSlot {
-    compressor: Option<Arc<dyn CompressorPlugin>>,
-    warmup: Arc<Mutex<WarmupState>>,
-}
-
-impl ColumnCompressorSlot {
-    fn new(compressor: Option<Arc<dyn CompressorPlugin>>, needs_warmup: bool) -> Self {
-        Self {
-            compressor,
-            warmup: Arc::new(Mutex::new(if needs_warmup {
-                WarmupState::Unstarted
-            } else {
-                WarmupState::Done
-            })),
-        }
-    }
-
-    fn begin_warmup(&self) -> WarmupRole {
-        let mut guard = self.warmup.lock();
-        match &*guard {
-            WarmupState::Unstarted => {
-                let (tx, rx) = oneshot::channel();
-                *guard = WarmupState::InProgress(rx.shared());
-                WarmupRole::Warm(Some(WarmupGuard {
-                    state: Arc::clone(&self.warmup),
-                    tx: Some(tx),
-                }))
-            }
-            WarmupState::InProgress(ready) => WarmupRole::Wait(ready.clone()),
-            WarmupState::Done => WarmupRole::Ready,
-        }
+        entry
+            .columns
+            .entry((self.path.clone(), dtype.clone()))
+            .or_insert_with(|| ColumnCompressor::new(write))
+            .clone()
     }
 }
 
@@ -268,15 +181,11 @@ impl CompressorPlugin for CascadingCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
 }
 
@@ -286,17 +195,11 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.0
-            .plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.0
-            .plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
 }
 
@@ -306,12 +209,26 @@ impl CompressorPlugin for Arc<dyn Compressor> {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork_write(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
+}
+
+/// Wraps a shared [`Compressor`] as a plugin.
+fn into_plugin(compressor: Arc<dyn Compressor>) -> Arc<dyn CompressorPlugin> {
+    Arc::new(compressor)
+}
+
+/// Returns an instance of `plugin` that shares no learned state with it, or `plugin` itself when it
+/// is stateless.
+pub(crate) fn fork_isolated(plugin: &Arc<dyn CompressorPlugin>) -> Arc<dyn CompressorPlugin> {
+    plugin
+        .fork_write()
+        .or_else(|| plugin.fork())
+        .unwrap_or_else(|| Arc::clone(plugin))
 }
 
 /// A layout writer that compresses chunks.
@@ -380,31 +297,29 @@ impl LayoutStrategy for CompressingStrategy {
         session: &VortexSession,
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
-        let stateful_column = if self.stateful {
+        let stateful = self.stateful;
+        let column = if stateful {
             ctx.compression_scope().acquire(&dtype, &self.compressor)
         } else {
-            None
+            ColumnCompressor {
+                compressor: Arc::clone(&self.compressor),
+                warmed_up: None,
+            }
         };
+        let compressor = column.compressor;
+        let warmed_up = column.warmed_up;
 
-        let (compressor, warmup) = match stateful_column {
-            Some((forked, warmup)) => (forked, Some(warmup)),
-            None => (Arc::clone(&self.compressor), None),
-        };
         let stats = Arc::clone(&self.stats);
         let session = session.clone();
         let compute_session = session.clone();
         let backpressure = ctx.backpressure().clone();
         let handle = session.handle();
 
-        let stateful = self.stateful;
         let spawn_chunk = move |chunk: VortexResult<SequentialChunk>| {
             let compressor = if stateful {
                 Arc::clone(&compressor)
             } else {
-                compressor
-                    .fork_write()
-                    .or_else(|| compressor.fork())
-                    .unwrap_or_else(|| Arc::clone(&compressor))
+                fork_isolated(&compressor)
             };
             let stats = Arc::clone(&stats);
             let session = compute_session.clone();
@@ -453,47 +368,38 @@ impl LayoutStrategy for CompressingStrategy {
         }
 
         let concurrency = self.concurrency;
-        let compressed_stream: SendableSequentialStream = match warmup {
-            None => SequentialStreamAdapter::new(
-                dtype,
-                stream
-                    .map(spawn_chunk)
-                    .buffered(concurrency)
-                    .map(finish_chunk),
-            )
-            .sendable(),
-            Some(warmup) => {
-                let output = stream! {
-                    let mut stream = stream;
-                    match warmup {
-                        WarmupRole::Warm(guard) => {
-                            let Some(first) = stream.next().await else {
-                                drop(guard);
-                                return;
-                            };
-                            let first_result = spawn_chunk(first).await;
-                            // Release any sibling run as soon as chunk 0 warms up the compressor.
-                            drop(guard);
-                            yield finish_chunk(first_result);
-                        }
-                        WarmupRole::Wait(ready) => {
-                            let _ = ready.await;
-                        }
-                        WarmupRole::Ready => {}
-                    }
+        let output = stream! {
+            let mut stream = stream;
+            let mut first = None;
 
-                    let rest = stream
-                        .map(spawn_chunk)
-                        .buffered(concurrency)
-                        .map(finish_chunk);
-                    pin_mut!(rest);
-                    while let Some(item) = rest.next().await {
-                        yield item;
-                    }
+            if let Some(warmed_up) = warmed_up {
+                // Take the chunk before the lock, so that sibling runs never wait for our input.
+                let Some(chunk) = stream.next().await else {
+                    return;
                 };
-                SequentialStreamAdapter::new(dtype, output).sendable()
+
+                let mut is_warm = warmed_up.lock().await;
+                if *is_warm {
+                    first = Some(chunk);
+                } else {
+                    let compressed = spawn_chunk(chunk).await;
+                    *is_warm = true;
+                    drop(is_warm);
+                    yield finish_chunk(compressed);
+                }
+            }
+
+            let rest = stream::iter(first)
+                .chain(stream)
+                .map(spawn_chunk)
+                .buffered(concurrency)
+                .map(finish_chunk);
+            pin_mut!(rest);
+            while let Some(chunk) = rest.next().await {
+                yield chunk;
             }
         };
+        let compressed_stream = SequentialStreamAdapter::new(dtype, output).sendable();
 
         self.child
             .write_stream(ctx, segment_sink, compressed_stream, eof, &session)
@@ -841,6 +747,53 @@ mod tests {
                 .await?;
             assert_eq!(forks.load(Ordering::Relaxed), 2);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunks_above_the_compressor_share_one_fork() -> VortexResult<()> {
+        struct CountForks(Arc<AtomicUsize>);
+
+        impl CompressorPlugin for CountForks {
+            fn compress_chunk(
+                &self,
+                chunk: &ArrayRef,
+                _ctx: &mut ExecutionCtx,
+            ) -> VortexResult<ArrayRef> {
+                Ok(chunk.clone())
+            }
+
+            fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::new(Self(Arc::clone(&self.0))))
+            }
+        }
+
+        let session = new_session().with_handle(TokioRuntime::current());
+        let forks = Arc::new(AtomicUsize::new(0));
+        let strategy = ChunkedLayoutStrategy::new(CompressingStrategy::new(
+            FlatLayoutStrategy::default(),
+            CountForks(Arc::clone(&forks)),
+        ));
+
+        let chunks = [
+            Buffer::from_iter(0..8u64).into_array(),
+            Buffer::from_iter(8..16u64).into_array(),
+        ];
+        let dtype = chunks[0].dtype().clone();
+        let input = ChunkedArray::try_new(chunks, dtype)?.into_array();
+        let (ptr, eof) = SequenceId::root().split();
+        strategy
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::new(TestSegments::default()),
+                input.to_array_stream().sequenced(ptr),
+                eof,
+                &session,
+            )
+            .await?;
+
+        assert_eq!(forks.load(Ordering::Relaxed), 1);
         Ok(())
     }
 

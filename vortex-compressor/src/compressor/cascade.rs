@@ -38,9 +38,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
-use super::NodeState;
 use super::ROOT_SCHEME_ID;
-use super::SharedState;
 use super::compression_ratio;
 use super::constant;
 use super::ratio_within;
@@ -57,7 +55,7 @@ use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 use crate::trace;
 
-/// A complete compressed output that a scheme produced while estimating its ratio.
+/// A complete compressed output of a scheme, with the state to commit if it wins.
 ///
 /// An estimate callback may store one in its [`ArrayAndStats`]. Its size is a measurement, while
 /// the winning scheme was picked on an estimate, so the compressor keeps the trial output
@@ -175,15 +173,8 @@ enum Selection {
 
 /// The outcome of [`CascadingCompressor::select_and_compress_fresh`].
 enum FreshOutcome {
-    /// A scheme produced an accepted compressed array.
-    Compressed {
-        /// The compressed output array.
-        array: ArrayRef,
-        /// The winning scheme's identifier.
-        winner_id: SchemeId,
-        /// Optional updated per-node and write-scoped global state to commit once accepted.
-        state: StateUpdate,
-    },
+    /// A scheme produced an accepted output, whose state is not committed yet.
+    Compressed(TrialOutput),
     /// No scheme beat the input.
     Unchanged {
         /// The original uncompressed array.
@@ -421,27 +412,10 @@ impl CascadingCompressor {
                 } else {
                     variant_array.core_storage().clone()
                 };
-                let (storage_compressor, storage_ctx) = match &self.variant_storage {
-                    Some(vs) => {
-                        let mut ctx = CompressorContext::new();
-                        if compress_ctx.is_sample() {
-                            ctx = ctx.with_sampling();
-                        } else if compress_ctx.is_trial() {
-                            ctx = ctx.with_trial();
-                        } else if compress_ctx.is_estimating() {
-                            ctx = ctx.with_estimating();
-                        } else if vs.plan_reuse.is_some() {
-                            ctx = ctx
-                                .with_node(Arc::clone(&vs.root))
-                                .with_shared(Arc::clone(&vs.shared));
-                        }
-                        (vs.as_ref(), ctx)
-                    }
-                    None => (self, compress_ctx.structural_child(ROOT_SCHEME_ID, 0)),
-                };
+                let storage_compressor = self.variant_storage.as_deref().unwrap_or(self);
                 let core_storage = storage_compressor.compress_physical_slots(
                     &core_storage,
-                    &storage_ctx,
+                    &compress_ctx.structural_child(ROOT_SCHEME_ID, 0),
                     exec_ctx,
                 )?;
                 let shredded = variant_array
@@ -511,7 +485,6 @@ impl CascadingCompressor {
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Selection> {
-        let node = compress_ctx.node().cloned();
         let mut eligible_schemes: Vec<&(dyn Scheme + 'static)> = self
             .schemes
             .iter()
@@ -563,108 +536,78 @@ impl CascadingCompressor {
             return Ok(Selection::Unchanged(array, None));
         }
 
-        if let (Some(options), Some(node)) = (self.plan_reuse, node.as_ref()) {
-            let chunk_index = node.next_chunk_index();
-            let compress_ctx = compress_ctx.with_chunk_index(chunk_index);
-            let array_dtype = array.dtype().clone();
-
-            if let Some(plan) = node.plan()
-                && plan.dtype == array_dtype
-                && let Some(&winner) = eligible_schemes.iter().find(|s| s.id() == plan.winner)
-                && let Ok(Some((replayed, replayed_state))) = self.try_replay_scheme(
-                    winner,
-                    &array,
-                    before_nbytes,
-                    default_scheme,
-                    &compress_ctx,
-                    exec_ctx,
-                )
-            {
-                let replayed_ratio = compression_ratio(before_nbytes, replayed.nbytes());
-                let challenge_due = options
-                    .challenge_after()
-                    .is_some_and(|limit| plan.replays >= limit);
-                if !challenge_due
-                    && ratio_within(
-                        replayed_ratio,
-                        plan.baseline_ratio,
-                        options.max_ratio_deviation(),
-                    )
-                {
-                    commit_state(node, compress_ctx.shared(), winner.id(), replayed_state);
-                    node.record_replay(&array_dtype, winner.id());
-                    return Ok(Selection::Compressed(replayed));
-                }
-
-                // Drift or scheduled challenge: run fresh selection and keep the smaller output.
-                if let FreshOutcome::Compressed {
-                    array: fresh,
-                    winner_id,
-                    state,
-                } = self.select_and_compress_fresh(
-                    &eligible_schemes,
-                    array,
-                    before_nbytes,
-                    default_scheme,
-                    compress_ctx.clone().with_replay(false),
-                    exec_ctx,
-                )? && fresh.nbytes() < replayed.nbytes()
-                {
-                    commit_state(node, compress_ctx.shared(), winner_id, state);
-                    node.record_winner(
-                        array_dtype,
-                        winner_id,
-                        compression_ratio(before_nbytes, fresh.nbytes()),
-                    );
-                    return Ok(Selection::Compressed(fresh));
-                }
-
-                commit_state(node, compress_ctx.shared(), winner.id(), replayed_state);
-                node.record_winner(array_dtype, winner.id(), replayed_ratio);
-                return Ok(Selection::Compressed(replayed));
-            }
-
-            let shared = compress_ctx.shared().cloned();
-            return match self.select_and_compress_fresh(
+        let Some((options, node)) = self.plan_reuse.zip(compress_ctx.node().cloned()) else {
+            let outcome = self.select_and_compress_fresh(
                 &eligible_schemes,
                 array,
                 before_nbytes,
                 default_scheme,
-                compress_ctx.with_replay(false),
+                compress_ctx,
                 exec_ctx,
-            )? {
-                FreshOutcome::Compressed {
-                    array,
-                    winner_id,
-                    state,
-                } => {
-                    commit_state(node, shared.as_ref(), winner_id, state);
-                    node.record_winner(
-                        array_dtype,
-                        winner_id,
-                        compression_ratio(before_nbytes, array.nbytes()),
-                    );
-                    Ok(Selection::Compressed(array))
-                }
+            )?;
+            return Ok(match outcome {
+                FreshOutcome::Compressed(output) => Selection::Compressed(output.array),
                 FreshOutcome::Unchanged { array, null_count } => {
-                    Ok(Selection::Unchanged(array, null_count))
+                    Selection::Unchanged(array, null_count)
                 }
-            };
+            });
+        };
+
+        let compress_ctx = compress_ctx.with_chunk_index(node.next_chunk_index());
+        let dtype = array.dtype().clone();
+        let mut replayed = None;
+
+        if let Some(plan) = node.plan()
+            && plan.dtype == dtype
+            && let Some(&winner) = eligible_schemes.iter().find(|s| s.id() == plan.winner)
+            && let Some(output) = self.try_replay_scheme(
+                winner,
+                &array,
+                before_nbytes,
+                default_scheme,
+                &compress_ctx,
+                exec_ctx,
+            )?
+        {
+            let ratio = compression_ratio(before_nbytes, output.array.nbytes());
+            if ratio_within(ratio, plan.baseline_ratio, options.max_ratio_deviation())
+                && !node.claim_challenge(&dtype, plan.winner, options.challenge_after())
+            {
+                compress_ctx.commit_state(output.scheme, output.state);
+                node.record_replay(&dtype, output.scheme);
+                return Ok(Selection::Compressed(output.array));
+            }
+            replayed = Some(output);
         }
 
-        match self.select_and_compress_fresh(
+        // There is no usable plan, its ratio drifted, or a challenge is due: run fresh selection
+        // and keep the smaller output.
+        let fresh = self.select_and_compress_fresh(
             &eligible_schemes,
             array,
             before_nbytes,
             default_scheme,
-            compress_ctx,
+            compress_ctx.clone(),
             exec_ctx,
-        )? {
-            FreshOutcome::Compressed { array, .. } => Ok(Selection::Compressed(array)),
-            FreshOutcome::Unchanged { array, null_count } => {
-                Ok(Selection::Unchanged(array, null_count))
+        )?;
+        let output = match (fresh, replayed) {
+            (FreshOutcome::Compressed(fresh), Some(replayed))
+                if fresh.array.nbytes() < replayed.array.nbytes() =>
+            {
+                fresh
             }
-        }
+            (_, Some(replayed)) => replayed,
+            (FreshOutcome::Compressed(fresh), None) => fresh,
+            (FreshOutcome::Unchanged { array, null_count }, None) => {
+                node.clear_plan();
+                return Ok(Selection::Unchanged(array, null_count));
+            }
+        };
+
+        let ratio = compression_ratio(before_nbytes, output.array.nbytes());
+        compress_ctx.commit_state(output.scheme, output.state);
+        node.record_winner(dtype, output.scheme, ratio);
+        Ok(Selection::Compressed(output.array))
     }
 
     /// Directly replays `scheme` without estimating sibling schemes, returning `Ok(None)` if
@@ -677,20 +620,14 @@ impl CascadingCompressor {
         default_scheme: Option<&(dyn Scheme + 'static)>,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(ArrayRef, StateUpdate)>> {
+    ) -> VortexResult<Option<TrialOutput>> {
         let opts = scheme.stats_options();
         let data = ArrayAndStats::new(array.clone(), opts);
-        let node_state = compress_ctx
-            .node()
-            .and_then(|node| node.scheme_state(scheme.id()));
-        let global_state = compress_ctx
-            .shared()
-            .and_then(|shared| shared.scheme_state(scheme.id()));
         let replay_ctx = compress_ctx
             .clone()
             .with_merged_stats_options(opts)
-            .with_replay(true)
-            .with_scheme_states(scheme.id(), node_state, global_state);
+            .with_replay()
+            .with_scheme(scheme.id());
 
         let usable = match scheme.expected_compression_ratio(&data, replay_ctx.clone(), exec_ctx) {
             CompressionEstimate::Verdict(EstimateVerdict::Skip) => false,
@@ -705,11 +642,14 @@ impl CascadingCompressor {
             return Ok(None);
         }
 
-        let (compressed, next_state) =
-            self.compress_with_scheme_state(scheme, &data, &replay_ctx, exec_ctx)?;
-        let accepted = compressed.nbytes() < before_nbytes
+        let (array, state) = self.compress_with_scheme_state(scheme, &data, &replay_ctx, exec_ctx)?;
+        let accepted = array.nbytes() < before_nbytes
             || default_scheme.is_some_and(|default| default.id() == scheme.id());
-        Ok(accepted.then_some((compressed, next_state)))
+        Ok(accepted.then(|| TrialOutput {
+            scheme: scheme.id(),
+            array,
+            state,
+        }))
     }
 
     /// Evaluates all `eligible_schemes` via ratio estimation/sampling and encodes with the winner.
@@ -747,22 +687,13 @@ impl CascadingCompressor {
         let winner_estimate = selected.estimate;
 
         let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let (compressed, state) = match selected.output {
-            Some(output) => (output.array, output.state),
+        let output = match selected.output {
+            Some(output) => output,
             None => {
-                let winner_node_state = compress_ctx
-                    .node()
-                    .and_then(|node| node.scheme_state(winner.id()));
-                let winner_global_state = compress_ctx
-                    .shared()
-                    .and_then(|shared| shared.scheme_state(winner.id()));
-                let winner_ctx = compress_ctx.clone().with_scheme_states(
-                    winner.id(),
-                    winner_node_state,
-                    winner_global_state,
-                );
+                let winner_ctx = compress_ctx.with_scheme(winner.id());
                 let error_ctx = trace::enabled_error_context(&winner_ctx);
-                self.compress_with_scheme_state(winner, &data, &winner_ctx, exec_ctx)
+                let (array, state) = self
+                    .compress_with_scheme_state(winner, &data, &winner_ctx, exec_ctx)
                     .inspect_err(|err| {
                         trace::scheme_compress_failed(
                             winner.id(),
@@ -770,23 +701,28 @@ impl CascadingCompressor {
                             error_ctx.as_ref(),
                             err,
                         );
-                    })?
+                    })?;
+                TrialOutput {
+                    scheme: winner.id(),
+                    array,
+                    state,
+                }
             }
         };
 
         // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
-        let (compressed, winner_id, state) = match data.get::<TrialOutput>() {
-            Some(trial) if trial.array.nbytes() < compressed.nbytes() => {
-                (trial.array.clone(), trial.scheme, trial.state.clone())
+        let output = match data.get::<TrialOutput>() {
+            Some(trial) if trial.array.nbytes() < output.array.nbytes() => {
+                TrialOutput::clone(&trial)
             }
-            _ => (compressed, winner.id(), state),
+            _ => output,
         };
 
-        let after_nbytes = compressed.nbytes();
+        let after_nbytes = output.array.nbytes();
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
-            || default_scheme.is_some_and(|default| winner_id == default.id());
+            || default_scheme.is_some_and(|default| output.scheme == default.id());
 
         trace::record_winner_compress_result(
             after_nbytes,
@@ -796,11 +732,7 @@ impl CascadingCompressor {
         );
 
         if accepted {
-            Ok(FreshOutcome::Compressed {
-                array: compressed,
-                winner_id,
-                state,
-            })
+            Ok(FreshOutcome::Compressed(output))
         } else {
             let null_count = data.cached_null_count();
             Ok(FreshOutcome::Unchanged {
@@ -913,23 +845,6 @@ impl CascadingCompressor {
             return Ok((array, StateUpdate::default()));
         }
         self.compress_encoded_with_state(scheme.id(), encoded, compress_ctx, exec_ctx)
-    }
-}
-
-/// Commits any winning per-node and write-scoped global state updates for `winner_id`.
-fn commit_state(
-    node: &NodeState,
-    shared: Option<&Arc<SharedState>>,
-    winner_id: SchemeId,
-    state: StateUpdate,
-) {
-    if let Some(node_state) = state.node {
-        node.set_scheme_state(winner_id, node_state);
-    }
-    if let Some(global_state) = state.global
-        && let Some(shared) = shared
-    {
-        shared.set_scheme_state(winner_id, global_state);
     }
 }
 

@@ -30,6 +30,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use super::NodeState;
 use crate::CascadingCompressor;
 use crate::Compressor;
 use crate::PlanReuseOptions;
@@ -37,6 +38,7 @@ use crate::builtins::IntDictScheme;
 use crate::scheme::Child;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
+use crate::scheme::DeferredEstimate;
 use crate::scheme::Encoded;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
@@ -302,6 +304,127 @@ fn challenges_on_ratio_drift_and_cadence_and_protects_losing_state() -> VortexRe
     assert_arrays_eq!(out, input, &mut ctx);
     assert_eq!(scheme_a.encodes.load(Ordering::Relaxed), a_encodes_before);
     assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn due_challenge_is_claimed_once() {
+    let node = NodeState::new();
+    let dtype = low_cardinality(0, 8).dtype().clone();
+    let winner = IntDictScheme.id();
+
+    node.record_winner(dtype.clone(), winner, 2.0);
+    for _ in 0..2 {
+        node.record_replay(&dtype, winner);
+    }
+
+    assert!(!node.claim_challenge(&dtype, winner, None));
+    assert!(!node.claim_challenge(&dtype, winner, Some(3)));
+    assert!(node.claim_challenge(&dtype, winner, Some(2)));
+    assert!(!node.claim_challenge(&dtype, winner, Some(2)));
+}
+
+#[test]
+fn replay_errors_reach_the_caller() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct FailingReplayScheme;
+
+    impl Scheme for FailingReplayScheme {
+        fn scheme_name(&self) -> &'static str {
+            "test.failing_replay"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            IntDictScheme.matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            vec![Dict.id()]
+        }
+
+        fn stats_options(&self) -> GenerateStatsOptions {
+            IntDictScheme.stats_options()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &ArrayAndStats,
+            _ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
+        }
+
+        fn encode(
+            &self,
+            data: &ArrayAndStats,
+            ctx: &CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Encoded> {
+            if ctx.is_replay() {
+                return Err(vortex_err!("replay failed"));
+            }
+            IntDictScheme.encode(data, ctx, exec_ctx)
+        }
+    }
+
+    let compressor = CascadingCompressor::new([FailingReplayScheme]);
+    let input = low_cardinality(0, 8);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let out = compressor.compress(&input, &mut ctx)?;
+    assert!(out.is::<Dict>());
+    assert!(compressor.compress(&input, &mut ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn losing_callback_estimate_does_not_record_child_plans() -> VortexResult<()> {
+    /// Compresses a child while it estimates its ratio, then loses.
+    #[derive(Debug)]
+    struct LosingCallbackScheme;
+
+    impl Scheme for LosingCallbackScheme {
+        fn scheme_name(&self) -> &'static str {
+            "test.losing_callback"
+        }
+
+        fn matches(&self, canonical: &Canonical) -> bool {
+            IntDictScheme.matches(canonical)
+        }
+
+        fn produced_encodings(&self) -> Vec<ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &ArrayAndStats,
+            _ctx: CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> CompressionEstimate {
+            let id = self.id();
+            CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+                move |compressor, data, _best_so_far, ctx, exec_ctx| {
+                    compressor.compress_child(data.array(), &ctx, id, 0, exec_ctx)?;
+                    Ok(EstimateVerdict::Skip)
+                },
+            )))
+        }
+    }
+
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ConfigurableDictScheme::new("test.winner", 10.0, 0))
+        .with_scheme(LosingCallbackScheme);
+    let input = low_cardinality(0, 8);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let out = compressor.compress(&input, &mut ctx)?;
+    assert_arrays_eq!(out, input, &mut ctx);
+    assert!(compressor.root.plan().is_some());
+
+    let child = compressor.root.child(LosingCallbackScheme.id(), 0);
+    assert!(child.plan().is_none());
     Ok(())
 }
 

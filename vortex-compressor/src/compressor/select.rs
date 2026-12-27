@@ -111,17 +111,7 @@ impl CascadingCompressor {
         let mut default: Option<&'a (dyn Scheme + 'static)> = None;
         let mut default_output: Option<TrialOutput> = None;
 
-        let scheme_ctx = |scheme: &dyn Scheme| {
-            let node_state = compress_ctx
-                .node()
-                .and_then(|node| node.scheme_state(scheme.id()));
-            let global_state = compress_ctx
-                .shared()
-                .and_then(|shared| shared.scheme_state(scheme.id()));
-            compress_ctx
-                .clone()
-                .with_scheme_states(scheme.id(), node_state, global_state)
-        };
+        let scheme_ctx = |scheme: &dyn Scheme| compress_ctx.clone().with_scheme(scheme.id());
 
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.
         {
@@ -190,7 +180,9 @@ impl CascadingCompressor {
                     }
                 }
                 DeferredEstimate::Callback(callback) => {
-                    match callback(self, data, threshold, scheme_ctx(scheme), exec_ctx)? {
+                    // The scheme can still lose, so its children must not record plans or state.
+                    let estimate_ctx = scheme_ctx(scheme).with_estimating();
+                    match callback(self, data, threshold, estimate_ctx, exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {
                             return Ok(Some(SelectedScheme {
