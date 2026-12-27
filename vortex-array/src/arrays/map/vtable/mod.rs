@@ -16,7 +16,7 @@ use crate::array::Array;
 use crate::array::ArrayId;
 use crate::array::ArrayView;
 use crate::array::VTable;
-use crate::array::ValidityVTableFromChild;
+use crate::array::ValidityFromSlot;
 use crate::array::with_empty_buffers;
 use crate::arrays::map::MapData;
 use crate::arrays::map::MapSlots;
@@ -30,7 +30,6 @@ use crate::match_each_map_builder;
 mod kernel;
 mod operations;
 mod plugin;
-mod validity;
 
 /// A [`Map`]-encoded Vortex array.
 pub type MapArray = Array<Map>;
@@ -50,7 +49,7 @@ impl VTable for Map {
     type TypedArrayData = MapData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ MapSlots::ENTRIES }>;
 
     fn id(&self) -> ArrayId {
         static ID: CachedId = CachedId::new("vortex.map");

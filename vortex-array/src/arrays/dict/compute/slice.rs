@@ -91,11 +91,7 @@ pub(super) fn slice_constant_code(
     let code = code.as_primitive().as_::<usize>();
     if let Some(code) = code {
         let values = array.values().slice(code..code + 1)?;
-        // Keep the codes' nullability so the result's dtype matches the original dict's dtype.
-        let codes = ConstantArray::new(
-            Scalar::primitive(0u8, array.codes().dtype().nullability()),
-            len,
-        );
+        let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
         Ok(Some(
             DictArray::new(codes.into_array(), values).into_array(),
         ))
@@ -116,16 +112,53 @@ mod tests {
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::Dict;
     use crate::arrays::DictArray;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::dict::DictArraySlotsExt;
     use crate::arrays::dict::compute::slice::ConstantArray;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+    use crate::optimizer::ArrayOptimizer;
     use crate::scalar::Scalar;
+    use crate::session::ArraySession;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn slice_preserves_wide_codes_for_fixed_size_lists() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty()
+            .with::<ArraySession>()
+            .create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            PrimitiveArray::from_iter(0..1024u32).into_array(),
+            512,
+            Validity::NonNullable,
+            2,
+        )?;
+        let codes = ConstantArray::new(Scalar::primitive(1u64, Nullable), 5);
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let sliced = dict.slice(1..3)?.optimize_ctx(&ctx)?;
+        let selected = sliced.as_::<Dict>();
+        assert_eq!(
+            selected.codes().dtype(),
+            &DType::Primitive(PType::U64, Nullable)
+        );
+        assert_eq!(selected.values().len(), 1);
+
+        let expected = FixedSizeListArray::try_new(
+            PrimitiveArray::from_iter((512..1024u32).cycle().take(1024)).into_array(),
+            512,
+            Validity::AllValid,
+            2,
+        )?;
+        assert_arrays_eq!(sliced, expected, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn slice_constant_valid_code() -> VortexResult<()> {

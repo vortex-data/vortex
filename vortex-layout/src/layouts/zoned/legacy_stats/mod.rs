@@ -43,9 +43,9 @@ use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
+use crate::layouts::zoned::ZoneMapSpec;
 use crate::layouts::zoned::present_aggregates;
 use crate::layouts::zoned::reader::ZonedReader;
-use crate::layouts::zoned::spec::ZoneMapSpec;
 use crate::lowering::LegacyStats as LegacyStatsPlanEncoding;
 use crate::lowering::slots_from_layout_slots;
 use crate::plan::physical::PlanRef;
@@ -213,6 +213,8 @@ impl LegacyStatsLayout {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
@@ -304,10 +306,9 @@ mod tests {
             let strategy = ZonedStrategy::new(
                 ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                 FlatLayoutStrategy::default(),
-                ZonedLayoutOptions {
-                    block_size: NonZeroUsize::new(3).vortex_expect("non zero"),
-                    ..Default::default()
-                },
+                ZonedLayoutOptions::with_one_default_zone(
+                    NonZeroU32::new(3).vortex_expect("non zero"),
+                ),
             );
             let ctx = LayoutWriterContext::from(ArrayContext::empty())
                 .with_allowed_layouts(HashSet::from_iter([LegacyStats.id()]));

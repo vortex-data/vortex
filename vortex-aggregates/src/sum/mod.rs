@@ -288,7 +288,7 @@ impl AggregateFnVTable for Sum {
 /// The accumulated sum, or the overflow state.
 pub struct SumPartial {
     /// The current accumulated state, or `None` if saturated (checked overflow).
-    current: Option<SumState>,
+    pub(crate) current: Option<SumState>,
 }
 
 /// The accumulated sum value.

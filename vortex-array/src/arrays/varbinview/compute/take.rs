@@ -9,6 +9,7 @@ use num_traits::AsPrimitive;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
@@ -44,6 +45,12 @@ impl TakeExecute for VarBinView {
         {
             return Ok(Some(taken));
         }
+
+        vortex_ensure!(
+            indices.dtype().is_int(),
+            "Invalid indices dtype: {}",
+            indices.dtype()
+        );
 
         let validity = array.validity()?.take(indices)?;
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
@@ -232,7 +239,9 @@ mod tests {
 
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::VarBinView;
     use crate::arrays::VarBinViewArray;
+    use crate::arrays::dict::TakeExecute;
     use crate::arrays::varbinview::compute::take::PrimitiveArray;
     use crate::compute::conformance::take::test_take_conformance;
     use crate::dtype::DType;
@@ -313,5 +322,14 @@ mod tests {
     #[case(VarBinViewArray::from_iter(["single"].map(Some), DType::Utf8(NonNullable)))]
     fn test_take_varbinview_conformance(#[case] array: VarBinViewArray) {
         test_take_conformance(&array.into_array(), &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn take_rejects_non_int_indices() {
+        let arr = VarBinViewArray::from_iter(["one", "two"].map(Some), DType::Utf8(NonNullable));
+        let indices = buffer![0.0f32, 1.0].into_array();
+        let mut ctx = SESSION.create_execution_ctx();
+        let err = <VarBinView as TakeExecute>::take(arr.as_view(), &indices, &mut ctx).unwrap_err();
+        assert!(err.to_string().contains("Invalid indices dtype"), "{err}");
     }
 }

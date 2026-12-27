@@ -188,6 +188,24 @@ fn try_new_ignores_forged_offsets_statistics(
 }
 
 #[test]
+fn try_new_rejects_empty_offsets() {
+    let mut ctx = SESSION.create_execution_ctx();
+    let offsets = Buffer::<i32>::empty().into_array();
+    let result = VarBinArray::try_new(
+        offsets,
+        Buffer::empty(),
+        DType::Binary(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    );
+
+    assert!(result.is_err_and(|err| {
+        err.to_string()
+            .contains("Offsets must have at least one element")
+    }));
+}
+
+#[test]
 fn try_new_replaces_forged_offsets_statistics_of_valid_utf8() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let offsets = buffer![0i32, 2, 4].into_array();

@@ -12,7 +12,6 @@ use crate::arrays::BoolArray;
 use crate::arrays::Filter;
 use crate::arrays::Masked;
 use crate::arrays::Slice;
-use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::filter::FilterReduceAdaptor;
 use crate::arrays::slice::SliceReduceAdaptor;
 use crate::optimizer::kernels::ArrayKernelsExt;
@@ -51,15 +50,9 @@ impl ArrayParentReduceRule<Bool> for BoolMaskedValidityRule {
             return Ok(None);
         }
 
-        let bit_buffer = array.to_bit_buffer();
-        // Merge the parent's validity mask into the child's validity
-        // TODO(joe): make this lazy
         let validity = array.validity()?.and(parent.validity()?)?;
-
-        // Safety:
-        // we know all elements are valid, the AND operation will fail if mismatched.
-        let array = unsafe { BoolArray::new_unchecked(bit_buffer, validity).into_array() };
-
-        Ok(Some(array))
+        Ok(Some(
+            BoolArray::with_validity(&array, validity)?.into_array(),
+        ))
     }
 }

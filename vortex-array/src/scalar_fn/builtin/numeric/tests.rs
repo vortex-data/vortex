@@ -54,6 +54,45 @@ fn test_scalar_subtract_unsigned() {
     assert_arrays_eq!(result, PrimitiveArray::from_iter([0u16, 1, 2]), &mut ctx);
 }
 
+#[rstest]
+#[case::add_overflow(NumericOperator::Add, i8::MAX, 1, 8, "overflow in checked add")]
+#[case::sub_overflow(NumericOperator::Sub, i8::MIN, 1, 4, "overflow in checked sub")]
+#[case::mul_overflow(NumericOperator::Mul, i8::MAX, 2, 12, "overflow in checked mul")]
+#[case::div_overflow(NumericOperator::Div, i8::MIN, -1, 3, "overflow in checked div")]
+#[case::div_by_zero(NumericOperator::Div, 1, 0, 3, "division by zero")]
+fn numeric_probe_checks_only_the_requested_row(
+    #[case] op: NumericOperator,
+    #[case] failing_lhs: i8,
+    #[case] failing_rhs: i8,
+    #[case] expected: i8,
+    #[case] error: &str,
+) -> VortexResult<()> {
+    let ctx = &mut SESSION.create_execution_ctx();
+    let lhs = buffer![6_i8, failing_lhs, failing_lhs].into_array();
+    let rhs = PrimitiveArray::from_option_iter([
+        Some(2_i8),        // The first row succeeds.
+        Some(failing_rhs), // Only the second row fails.
+        None,              // A null operand skips arithmetic.
+    ]);
+    let result = lhs.numeric(rhs.into_array(), op)?;
+    let mut probe = result.repeated_probe();
+
+    assert_eq!(probe.execute_scalar(0, ctx)?, Scalar::from(Some(expected)));
+    assert_eq!(result.execute_scalar(0, ctx)?, Scalar::from(Some(expected)));
+    assert!(probe.execute_scalar(2, ctx)?.is_null());
+    assert!(result.execute_scalar(2, ctx)?.is_null());
+
+    let repeated = probe.execute_scalar(1, ctx).unwrap_err();
+    let single = result.execute_scalar(1, ctx).unwrap_err();
+    let batch = result.execute::<PrimitiveArray>(ctx).unwrap_err();
+
+    for failure in [repeated, single, batch] {
+        assert!(failure.to_string().contains(error), "{failure}");
+    }
+
+    Ok(())
+}
+
 #[test]
 fn test_scalar_subtract_signed() {
     let mut ctx = SESSION.create_execution_ctx();
@@ -103,21 +142,23 @@ fn test_scalar_subtract_float_underflow_is_ok() {
 }
 
 #[test]
-fn test_float_divide_by_zero_is_ok() {
+fn test_float_divide_by_zero_is_ok() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let values = buffer![1.0f64, -1.0].into_array();
-    let result = values
-        .numeric(
-            ConstantArray::new(0.0f64, values.len()).into_array(),
-            NumericOperator::Div,
-        )
-        .unwrap();
+    let zeros = ConstantArray::new(0.0f64, values.len()).into_array();
+    let result = values.numeric(zeros, NumericOperator::Div)?;
+    let mut probe = result.repeated_probe();
 
-    assert_arrays_eq!(
-        result,
-        PrimitiveArray::from_iter([f64::INFINITY, f64::NEG_INFINITY]),
-        &mut ctx
-    );
+    let expected = [f64::INFINITY, f64::NEG_INFINITY];
+
+    for (index, value) in expected.into_iter().enumerate() {
+        assert_eq!(probe.execute_scalar(index, &mut ctx)?, Scalar::from(value));
+        assert_eq!(result.execute_scalar(index, &mut ctx)?, Scalar::from(value));
+    }
+
+    assert_arrays_eq!(result, PrimitiveArray::from_iter(expected), &mut ctx);
+
+    Ok(())
 }
 
 #[test]

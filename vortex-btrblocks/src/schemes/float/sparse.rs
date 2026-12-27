@@ -7,6 +7,9 @@ use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
+use vortex_array::arrays::Constant;
+use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
 use vortex_compressor::scheme::CompressionEstimate;
@@ -14,6 +17,7 @@ use vortex_compressor::scheme::DescendantExclusion;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexResult;
 use vortex_sparse::Sparse;
+use vortex_sparse::SparseExt as _;
 
 use crate::ArrayAndStats;
 use crate::CompressorContext;
@@ -24,12 +28,19 @@ use crate::schemes::encode_null_dominated_sparse;
 use crate::schemes::integer::IntRLEScheme;
 use crate::schemes::integer::RunEndScheme;
 use crate::schemes::integer::SparseScheme as IntSparseScheme;
+use crate::schemes::patches::encode_patched_constant;
 
 /// Sparse encoding for null-dominated float arrays.
 ///
 /// This is the same as the integer `SparseScheme`, but we only use this for null-dominated arrays.
+/// The valid values are stored as a Sparse array with a null fill, or as a
+/// `vortex.patched.float` array around a null constant, which [`refine`](Scheme::refine) picks
+/// when that ID is allowed.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct NullDominatedSparseScheme;
+
+#[derive(Debug)]
+struct PatchedNullDominatedSparseScheme;
 
 impl Scheme for NullDominatedSparseScheme {
     fn scheme_name(&self) -> &'static str {
@@ -42,6 +53,14 @@ impl Scheme for NullDominatedSparseScheme {
 
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![Sparse.id()]
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        if allowed(&float_patches_id()) {
+            &PatchedNullDominatedSparseScheme
+        } else {
+            self
+        }
     }
 
     /// Children: values=0, indices=1.
@@ -119,6 +138,55 @@ impl Scheme for NullDominatedSparseScheme {
     }
 }
 
+impl Scheme for PatchedNullDominatedSparseScheme {
+    fn scheme_name(&self) -> &'static str {
+        NullDominatedSparseScheme.scheme_name()
+    }
+    fn matches(&self, canonical: &Canonical) -> bool {
+        NullDominatedSparseScheme.matches(canonical)
+    }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        NullDominatedSparseScheme.refine(allowed)
+    }
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![float_patches_id(), Constant.id()]
+    }
+    fn num_children(&self) -> usize {
+        NullDominatedSparseScheme.num_children()
+    }
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        NullDominatedSparseScheme.descendant_exclusions()
+    }
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        NullDominatedSparseScheme.expected_compression_ratio(data, ctx, exec_ctx)
+    }
+    /// Children: values=0, indices=1, as for [`NullDominatedSparseScheme`].
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        let array = data.array();
+        let sparse = Sparse::encode(array, Some(Scalar::null(array.dtype().clone())), exec_ctx)?;
+        let Some(sparse) = sparse.as_opt::<Sparse>() else {
+            return Ok(Encoded::leaf(sparse));
+        };
+        encode_patched_constant(
+            &NullDominatedSparseScheme,
+            sparse.fill_scalar().clone(),
+            sparse.len(),
+            &sparse.patches(),
+            exec_ctx,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::FRAC_1_PI;
@@ -129,13 +197,19 @@ mod tests {
     use rand::SeedableRng;
     #[cfg(feature = "pco")]
     use rand::rngs::StdRng;
+    use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::patched::PatchedArraySlotsExt;
+    use vortex_array::arrays::patched::float_patches_id;
     use vortex_array::assert_arrays_eq;
     #[cfg(feature = "pco")]
     use vortex_compressor::CascadingCompressor;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_sparse::Sparse;
     use vortex_sparse::SparseExt as _;
 
@@ -150,8 +224,12 @@ mod tests {
     #[cfg(feature = "pco")]
     use crate::schemes::test_utils::PCO_SESSION;
 
-    #[test]
-    fn test_float_sparse_compresses_patch_values() -> VortexResult<()> {
+    /// The valid values are stored in a Sparse array, or in a Patched array around a null constant
+    /// when the float Patched ID is allowed.
+    #[rstest]
+    fn test_float_sparse_compresses_patch_values(
+        #[values(false, true)] patched: bool,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         // 95%-null non-ALP-encodable floats sharing upper mantissa bits: Sparse beats dense float
         // schemes and cascades its non-null patch values (e.g. via ALP-RD).
@@ -161,15 +239,25 @@ mod tests {
         )
         .into_array();
 
-        let compressed = BtrBlocksCompressorBuilder::from_session(&SESSION)
-            .unrestricted()
-            .build()
-            .compress(&input, &mut ctx)?;
-        let patches = compressed
-            .as_opt::<Sparse>()
-            .expect("expected Sparse")
-            .patches();
-        let patch_values = patches.values();
+        let mut builder = BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted();
+        if !patched {
+            builder.allowed.excluded.insert(float_patches_id());
+        }
+        let compressed = builder.build().compress(&input, &mut ctx)?;
+        let patch_values = if patched {
+            let patched = compressed
+                .as_opt::<Patched>()
+                .ok_or_else(|| vortex_err!("expected Patched, got {}", compressed.encoding_id()))?;
+            assert!(patched.inner().is::<Constant>());
+            patched.patch_values().clone()
+        } else {
+            compressed
+                .as_opt::<Sparse>()
+                .ok_or_else(|| vortex_err!("expected Sparse, got {}", compressed.encoding_id()))?
+                .patches()
+                .values()
+                .clone()
+        };
         assert!(!patch_values.is_canonical());
         assert!(patch_values.nbytes() < (patch_values.len() * size_of::<f64>() / 2) as u64);
         assert_arrays_eq!(compressed, input, &mut ctx);

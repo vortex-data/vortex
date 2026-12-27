@@ -11,6 +11,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 
+use crate::dtype::Claim;
 use crate::dtype::DType;
 use crate::dtype::NativePType;
 use crate::dtype::Nullability;
@@ -86,6 +87,14 @@ pub enum CompareOperator {
 }
 
 impl CompareOperator {
+    /// Returns the claim that both operands of this comparison must hold.
+    pub fn required_claim(self) -> Claim {
+        match self {
+            Self::Eq | Self::NotEq => Claim::Eq,
+            Self::Gt | Self::Gte | Self::Lt | Self::Lte => Claim::Ord,
+        }
+    }
+
     /// Return the logical inverse of this comparison operator.
     pub fn inverse(self) -> Self {
         match self {

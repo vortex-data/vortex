@@ -8,6 +8,8 @@ artifact matching both the Spark and Scala versions in the application:
 | `dev.vortex:vortex-spark-3.5_2.12` | 3.5.x          | 2.12  |
 | `dev.vortex:vortex-spark-3.5_2.13` | 3.5.x          | 2.13  |
 | `dev.vortex:vortex-spark-4.0_2.13` | 4.0.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.1_2.13` | 4.1.x to 4.3.x | 2.13  |
+| `dev.vortex:vortex-spark-4.2_2.13` | 4.2.x to 4.3.x | 2.13  |
 
 Use the `all` classifier JAR. It bundles the Vortex JNI bindings, native libraries for Linux
 (x86_64 and aarch64), macOS (aarch64), and Windows (x86_64), and relocated Arrow, Guava, and
@@ -242,6 +244,7 @@ own storage clients are not used by the Spark connector.
 | `vortex.session.provider`       | —          | Fully-qualified name of a `VortexSessionProvider` supplying a custom session on the driver and on every executor. |
 | `vortex.aggregatePushdown`      | `true`     | Answer `COUNT(*)` from file footers. |
 | `vortex.splitFiles`             | `true`     | Let Spark split a large file across tasks, as it does Parquet files. |
+| `vortex.read.ordered`           | `false`    | Preserve the file's stored row order within each Spark file split. Use `ORDER BY` to order query results across splits and files. |
 | `vortex.mergeSchema`            | `true`     | Merge every file's footer schema, rather than reading one footer. |
 | `vortex.stats.rowCount`         | `true`     | Read footer row counts for Spark statistics. |
 | `vortex.footerParallelism`      | `8`        | Maximum concurrent footer reads, for schema merging and statistics. |
@@ -285,3 +288,7 @@ executor creates the session one time and uses it for the life of the JVM.
 | `ArrayType`        | List                                  |
 | `StructType`       | Struct                                |
 | `MapType`          | Map                                   |
+| `VariantType`      | Variant (Spark 4.x)                   |
+
+The Spark 4 connectors read and write `VARIANT` columns (top-level and nested inside structs,
+arrays, and maps) using Vortex's Parquet Variant extension (`arrow.parquet.variant`).

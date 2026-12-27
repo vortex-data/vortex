@@ -12,7 +12,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -67,14 +67,7 @@ impl ArrayPlugin for ByteBool {
                 metadata.len()
             );
         }
-        let validity = if children.is_empty() {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 1 {
-            let validity = children.get(0, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("Expected 0 or 1 child, got {}", children.len());
-        };
+        let validity = deserialize_validity(children, 0, dtype.nullability(), len)?;
 
         if buffers.len() != 1 {
             vortex_bail!("Expected 1 buffer, got {}", buffers.len());

@@ -21,11 +21,12 @@ use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::arrays::varbinview::VarBinViewDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_decimal_value_type;
-use vortex::array::match_each_integer_ptype;
 use vortex::array::match_each_native_simd_ptype;
+use vortex::array::match_each_unsigned_integer_ptype;
 use vortex::dtype::DType;
 use vortex::dtype::NativeDecimalType;
 use vortex::dtype::NativePType;
+use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
@@ -68,6 +69,14 @@ impl CudaExecute for DictExecutor {
     }
 }
 
+/// Select the same-width unsigned kernel and its exclusive code bound. Negative signed codes
+/// (including garbage under nulls) must fail the bounds check even in a larger dictionary.
+fn dict_gather_params(codes: &PrimitiveArray, values_len: usize) -> (PType, u64) {
+    let ptype = codes.ptype();
+    let code_limit = ptype.max_value_as_u64().saturating_add(1);
+    (ptype.to_unsigned(), (values_len as u64).min(code_limit))
+}
+
 #[expect(clippy::cognitive_complexity)]
 async fn execute_dict_prim(dict: DictArray, ctx: &mut CudaExecutionCtx) -> VortexResult<Canonical> {
     let values = dict.values().clone();
@@ -81,12 +90,17 @@ async fn execute_dict_prim(dict: DictArray, ctx: &mut CudaExecutionCtx) -> Vorte
     let codes_prim = codes_canonical.into_primitive();
 
     let values_ptype = values_prim.ptype();
-    let codes_ptype = codes_prim.ptype();
+    let (codes_ptype, code_bound) = dict_gather_params(&codes_prim, values_prim.len());
 
-    // Dispatch based on both value type and code type
-    match_each_native_simd_ptype!(values_ptype, |V| {
-        match_each_integer_ptype!(codes_ptype, |I| {
-            execute_dict_prim_typed::<V, I>(values_prim, codes_prim, ctx).await
+    // f16 has no SIMD type, so its bits gather as u16.
+    let gather_ptype = if values_ptype == PType::F16 {
+        PType::U16
+    } else {
+        values_ptype
+    };
+    match_each_native_simd_ptype!(gather_ptype, |V| {
+        match_each_unsigned_integer_ptype!(codes_ptype, |I| {
+            execute_dict_prim_typed::<V, I>(values_prim, codes_prim, code_bound, ctx).await
         })
     })
 }
@@ -105,16 +119,17 @@ async fn execute_dict_bool(dict: DictArray, ctx: &mut CudaExecutionCtx) -> Vorte
         .execute_cuda(ctx)
         .await?
         .into_primitive();
-    let codes_ptype = codes.ptype();
+    let (codes_ptype, code_bound) = dict_gather_params(&codes, values.len());
 
-    match_each_integer_ptype!(codes_ptype, |I| {
-        execute_dict_bool_typed::<I>(values, codes, ctx).await
+    match_each_unsigned_integer_ptype!(codes_ptype, |I| {
+        execute_dict_bool_typed::<I>(values, codes, code_bound, ctx).await
     })
 }
 
 async fn execute_dict_bool_typed<I: DeviceRepr + NativePType>(
     values: BoolArray,
     codes: PrimitiveArray,
+    code_bound: u64,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical> {
     vortex_ensure!(!codes.is_empty(), "cannot CUDA-decode an empty dictionary");
@@ -143,7 +158,6 @@ async fn execute_dict_bool_typed<I: DeviceRepr + NativePType>(
     let values_view = values_device.cuda_view::<u8>()?;
     let codes_view = codes_device.cuda_view::<I>()?;
     let codes_len_u64 = codes_len as u64;
-    let values_len_u64 = values_len as u64;
     let values_offset_u64 = values_meta.offset() as u64;
 
     let codes_ptype = I::PTYPE.to_string();
@@ -152,7 +166,7 @@ async fn execute_dict_bool_typed<I: DeviceRepr + NativePType>(
         args.arg(&codes_view)
             .arg(&codes_len_u64)
             .arg(&values_view)
-            .arg(&values_len_u64)
+            .arg(&code_bound)
             .arg(&values_offset_u64)
             .arg(&mut output_slice);
     })?;
@@ -169,11 +183,11 @@ async fn execute_dict_bool_typed<I: DeviceRepr + NativePType>(
 async fn execute_dict_prim_typed<V: DeviceRepr + NativePType, I: DeviceRepr + NativePType>(
     values: PrimitiveArray,
     codes: PrimitiveArray,
+    code_bound: u64,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical> {
     assert!(!codes.is_empty());
     let codes_len = codes.len();
-    let values_len_u64 = values.len() as u64;
 
     let PrimitiveDataParts {
         ptype: value_ptype,
@@ -200,12 +214,12 @@ async fn execute_dict_prim_typed<V: DeviceRepr + NativePType, I: DeviceRepr + Na
 
     let codes_len_u64 = codes_len as u64;
 
-    let kernel_function = ctx.load_function("dict", &[value_ptype, I::PTYPE])?;
+    let kernel_function = ctx.load_function("dict", &[V::PTYPE, I::PTYPE])?;
     ctx.launch_kernel(&kernel_function, codes_len, |args| {
         args.arg(&codes_view)
             .arg(&codes_len_u64)
             .arg(&values_view)
-            .arg(&values_len_u64)
+            .arg(&code_bound)
             .arg(&mut output_slice);
     })?;
 
@@ -231,15 +245,16 @@ async fn execute_dict_decimal(
 
     // Execute codes to get them as primitives on the device
     let codes_prim = codes.execute_cuda(ctx).await?.into_primitive();
-    let codes_ptype = codes_prim.ptype();
 
     // For decimal values, execute recursively to handle any nested encodings
     let values_decimal = values.execute_cuda(ctx).await?.into_decimal();
     let decimal_type = values_decimal.values_type();
+    let (codes_ptype, code_bound) = dict_gather_params(&codes_prim, values_decimal.len());
 
     match_each_decimal_value_type!(decimal_type, |V| {
-        match_each_integer_ptype!(codes_ptype, |C| {
-            execute_dict_decimal_typed::<V, C>(values_decimal, codes_prim, dtype, ctx).await
+        match_each_unsigned_integer_ptype!(codes_ptype, |C| {
+            execute_dict_decimal_typed::<V, C>(values_decimal, codes_prim, code_bound, dtype, ctx)
+                .await
         })
     })
 }
@@ -251,13 +266,13 @@ async fn execute_dict_decimal_typed<
 >(
     values: DecimalArray,
     codes: PrimitiveArray,
+    code_bound: u64,
     output_dtype: DType,
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<Canonical> {
     assert!(!codes.is_empty());
     let codes_len = codes.len();
     let codes_len_u64 = codes_len as u64;
-    let values_len_u64 = values.len() as u64;
 
     let DecimalDataParts {
         values: values_buffer,
@@ -292,7 +307,7 @@ async fn execute_dict_decimal_typed<
         args.arg(&codes_view)
             .arg(&codes_len_u64)
             .arg(&values_view)
-            .arg(&values_len_u64)
+            .arg(&code_bound)
             .arg(&mut output_slice);
     })?;
 
@@ -321,10 +336,9 @@ async fn execute_dict_varbinview(
     let codes = dict.codes().clone();
 
     let codes_prim = codes.execute_cuda(ctx).await?.into_primitive();
-    let codes_ptype = codes_prim.ptype();
     let codes_len = codes_prim.len();
     let values_vbv = values.execute_cuda(ctx).await?.into_varbinview();
-    let values_len_u64 = values_vbv.len() as u64;
+    let (codes_ptype, code_bound) = dict_gather_params(&codes_prim, values_vbv.len());
 
     let VarBinViewDataParts {
         views: values_views_handle,
@@ -348,7 +362,7 @@ async fn execute_dict_varbinview(
 
     // Dispatch by code type, reusing the existing dict_i128_<code_type> kernel.
     // BinaryView is repr(C, align(16)) and 16 bytes — identical layout to i128.
-    match_each_integer_ptype!(codes_ptype, |C| {
+    match_each_unsigned_integer_ptype!(codes_ptype, |C| {
         let values_view = values_device.cuda_view::<i128>()?;
         let codes_view = codes_device.cuda_view::<C>()?;
 
@@ -361,7 +375,7 @@ async fn execute_dict_varbinview(
             args.arg(&codes_view);
             args.arg(&codes_len_u64);
             args.arg(&values_view);
-            args.arg(&values_len_u64);
+            args.arg(&code_bound);
             args.arg(&mut output_slice);
         })?;
     });
@@ -1384,6 +1398,57 @@ mod tests {
         let actual = gpu_dict_to_host(dict, &mut cuda_ctx).await?;
         assert_arrays_eq!(actual, expected, &mut ctx);
         Ok(())
+    }
+
+    #[crate::test]
+    async fn test_cuda_dict_primitive_i8_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let values = PrimitiveArray::from_iter(1..=256i32);
+        let validity: Validity = [true, false, false, true].into_iter().collect();
+        let codes = PrimitiveArray::new(Buffer::from(vec![i8::MAX, i8::MIN, -1, 0]), validity);
+        let codes = codes_on_device(codes, &mut cuda_ctx).await?;
+        let dict = DictArray::try_new(codes.into_array(), values.into_array())?;
+
+        let actual = DictExecutor
+            .execute(dict.into_array(), &mut cuda_ctx)
+            .await?;
+        let actual = cuda_primitive_to_host(actual.into_primitive())?;
+        // Both negative codes alias real entries as u8. Logical equality alone masks those reads.
+        assert_eq!(&actual.as_slice::<i32>()[1..3], &[0, 0]);
+        let expected = PrimitiveArray::from_option_iter([Some(128i32), None, None, Some(1)]);
+        assert_arrays_eq!(actual, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[crate::test]
+    async fn test_cuda_dict_bool_i16_codes() -> VortexResult<()> {
+        let values = BoolArray::from_iter([true, false, true]);
+        let (codes, sane) = garbage_under_nulls(
+            vec![1i16, 0, i16::MIN, 2, 1, i16::MAX, 0, 1, 2],
+            &[true, true, false, true, true, false, true, true, true],
+            0,
+        );
+        assert_gpu_matches_with_device_codes(codes, sane, values.into_array()).await
+    }
+
+    #[crate::test]
+    async fn test_cuda_dict_decimal_i32_codes() -> VortexResult<()> {
+        let values = DecimalArray::from_iter([-10i128, 20, 30], DecimalDType::new(38, 2));
+        let codes = PrimitiveArray::from_iter([2i32, 0, 1, 2]);
+        assert_gpu_matches_with_device_codes(codes.clone(), codes, values.into_array()).await
+    }
+
+    #[crate::test]
+    async fn test_cuda_dict_string_i64_codes() -> VortexResult<()> {
+        let values = VarBinViewArray::from_iter_nullable_str([
+            Some("a"),
+            Some("a string longer than twelve bytes"),
+            None,
+        ]);
+        let (codes, sane) =
+            garbage_under_nulls(vec![1i64, i64::MIN, 2, 0], &[true, false, true, true], 0);
+        assert_gpu_matches_with_device_codes(codes, sane, values.into_array()).await
     }
 
     #[crate::test]

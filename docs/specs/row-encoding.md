@@ -432,6 +432,13 @@ Nested structs and fixed-size lists apply the same rules recursively. Each nulla
 adds its own outer sentinel. Null parents canonicalize their child body before comparison can
 observe underlying child values.
 
+## Extension Values
+
+The encoder uses the storage representation of an extension value. This requires the extension
+type to claim `Ord` and the encoder to support its storage dtype. The claim guarantees that
+storage order agrees with logical order. These requirements also apply to extension values
+nested in structs, lists, fixed-size lists, and maps.
+
 ## Unsupported Types
 
 The current row encoder rejects types for which it does not define byte-sort semantics:
@@ -440,14 +447,9 @@ The current row encoder rejects types for which it does not define byte-sort sem
 | --- | --- |
 | `Variant` | No row encoding order is defined. |
 | `Union` | Values with different active variants have no defined order. |
-| `Extension` | The extension API does not declare whether logical ordering matches storage ordering. |
 
 The absence of these encodings is intentional. Adding one requires defining both the logical
 ordering and the exact byte representation that preserves that ordering.
-
-Extensions can be added once the extension API exposes an explicit contract declaring that
-logical ordering is identical to storage ordering. The row encoder must not infer that contract
-from the storage dtype alone.
 
 ## Size and Output Layout
 

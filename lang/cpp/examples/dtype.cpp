@@ -65,6 +65,9 @@ static void print_dtype(const DataType &dtype) {
     case Binary:
         std::cout << "binary";
         break;
+    case FixedSizeBinary:
+        std::cout << "fixed_size_binary(" << dtype.fixed_size_binary_width() << ")";
+        break;
     case Extension:
         std::cout << "extension";
         break;

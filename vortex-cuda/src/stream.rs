@@ -75,8 +75,7 @@ impl VortexCudaStream {
 
     /// Copies host data to the device.
     ///
-    /// Callers can reuse or free `data` on return. The device write is ordered on this stream
-    /// but may still be in flight; the driver can fall back to waiting for the copy.
+    /// Waits for the upload so callers can reuse or free `data` on return.
     ///
     /// The returned [`BufferHandle`] keeps the source byte length, while its
     /// CUDA allocation may include zeroed tail padding for consumers such as cuDF
@@ -290,16 +289,21 @@ mod tests {
             .new_stream()
             .map_err(VortexError::external)?;
 
-        // An exact padding multiple leaves the upload as the last device write.
-        let expected = [0x5a_u8; CUDF_VALIDITY_BUFFER_PADDING];
-        let mut source = expected;
-        let handle = ctx.copy_to_device(&source)?;
-        source.fill(0);
+        // Exact padding multiples leave the upload as the last device write. Exercise both
+        // small uploads and pageable buffers that extend past the first 64 KiB.
+        let padding = CUDF_VALIDITY_BUFFER_PADDING;
+        for len in [padding, (64 << 10) + padding, 4 << 20] {
+            let mut source = vec![0x5a_u8; len];
+            let handle = ctx.copy_to_device(&source)?;
+            source.fill(0);
 
-        reader
-            .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
-            .map_err(VortexError::external)?;
-        assert_eq!(source, expected);
+            reader
+                .memcpy_dtoh(&handle.cuda_view::<u8>()?, &mut source)
+                .map_err(VortexError::external)?;
+            for (i, byte) in source.into_iter().enumerate() {
+                assert_eq!(byte, 0x5a, "byte {i} of {len}");
+            }
+        }
         Ok(())
     }
 

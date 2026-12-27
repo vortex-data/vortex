@@ -92,10 +92,16 @@ pub enum BenchmarkDataset {
     Fineweb,
     #[serde(rename = "gharchive")]
     GhArchive,
+    #[serde(rename = "tsm-bench")]
+    TsmBench,
     #[serde(rename = "job")]
     Job,
+    #[serde(rename = "tsbs")]
+    Tsbs,
     #[serde(rename = "vortex")]
     VortexQueries,
+    #[serde(rename = "westermo")]
+    Westermo,
 }
 
 impl BenchmarkDataset {
@@ -113,8 +119,11 @@ impl BenchmarkDataset {
             BenchmarkDataset::PolarSignals { .. } => "polarsignals",
             BenchmarkDataset::Fineweb => "fineweb",
             BenchmarkDataset::GhArchive => "gharchive",
+            BenchmarkDataset::TsmBench => "tsm-bench",
             BenchmarkDataset::Job => "job",
+            BenchmarkDataset::Tsbs => "tsbs",
             BenchmarkDataset::VortexQueries => "vortex",
+            BenchmarkDataset::Westermo => "westermo",
         }
     }
 }
@@ -147,8 +156,11 @@ impl Display for BenchmarkDataset {
             }
             BenchmarkDataset::Fineweb => write!(f, "fineweb"),
             BenchmarkDataset::GhArchive => write!(f, "gharchive"),
+            BenchmarkDataset::TsmBench => write!(f, "tsm-bench"),
             BenchmarkDataset::Job => write!(f, "job"),
+            BenchmarkDataset::Tsbs => write!(f, "tsbs"),
             BenchmarkDataset::VortexQueries => write!(f, "vortex"),
+            BenchmarkDataset::Westermo => write!(f, "westermo"),
         }
     }
 }
@@ -208,9 +220,12 @@ impl BenchmarkDataset {
             BenchmarkDataset::PolarSignals { .. } => &["stacktraces"],
             BenchmarkDataset::Fineweb => &["fineweb"],
             BenchmarkDataset::GhArchive => &["events"],
+            BenchmarkDataset::TsmBench => &["d1"],
             BenchmarkDataset::Job => crate::job::TABLES,
+            BenchmarkDataset::Tsbs => &["cpu"],
             // See VortexBenchmark::table_specs
             BenchmarkDataset::VortexQueries => &[],
+            BenchmarkDataset::Westermo => &["samples"],
         }
     }
 }

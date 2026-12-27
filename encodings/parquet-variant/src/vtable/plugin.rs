@@ -17,8 +17,10 @@ use vortex_array::VTable;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity_child;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
@@ -100,18 +102,17 @@ impl ArrayPlugin for ParquetVariant {
         );
 
         let expected_children = 1 + proto.has_value as usize + has_typed_value as usize;
-        vortex_ensure!(
-            children.len() == expected_children || children.len() == expected_children + 1,
-            "Expected {} or {} children, got {}",
-            expected_children,
-            expected_children + 1,
-            children.len()
-        );
-
-        let (validity, mut child_idx) = if children.len() == expected_children {
-            (Validity::from(dtype.nullability()), 0)
-        } else {
-            (Validity::Array(children.get(0, &Validity::DTYPE, len)?), 1)
+        let (validity, mut child_idx) = match children.len().checked_sub(expected_children) {
+            Some(0) => (Validity::from(dtype.nullability()), 0),
+            Some(1) => (
+                deserialize_validity_child(children, 0, dtype.nullability(), len)?,
+                1,
+            ),
+            _ => vortex_bail!(
+                "Expected {expected_children} or {} children, got {}",
+                expected_children + 1,
+                children.len()
+            ),
         };
         let variant_metadata =
             children.get(child_idx, &DType::Binary(Nullability::NonNullable), len)?;

@@ -203,6 +203,19 @@ impl Array<Bool> {
         Ok(unsafe { Array::from_parts_unchecked(ArrayParts::new(Bool, dtype, len, data, slots)) })
     }
 
+    /// Replace the validity without reading or moving the packed values.
+    pub(crate) fn with_validity(
+        array: &impl TypedArrayRef<Bool>,
+        validity: Validity,
+    ) -> VortexResult<Self> {
+        Self::try_new_from_handle(
+            array.bits.clone(),
+            array.meta.offset(),
+            array.len(),
+            validity,
+        )
+    }
+
     /// Creates a new [`BoolArray`] without validation.
     ///
     /// # Safety

@@ -6,10 +6,9 @@ use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -26,26 +25,27 @@ use crate::SparseExt as _;
 pub(crate) struct SparseSumKernel;
 
 impl DynAggregateKernel for SparseSumKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
+    ) -> VortexResult<bool> {
+        let aggregate_fn = accumulator.aggregate_fn();
         if !aggregate_fn.is::<Sum>() && !aggregate_fn.is::<SumV2>() {
-            return Ok(None);
+            return Ok(false);
         }
 
         let Some(sparse) = batch.as_opt::<Sparse>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let patches = sparse.patches();
         let n_fill = sparse.len() - patches.num_patches();
 
-        // Build a fresh accumulator over the array dtype and fold in the fill and patch
+        // Build a fresh accumulator over the input dtype and fold in the fill and patch
         // contributions. This preserves each aggregate's partial state and semantics.
-        let mut acc = aggregate_fn.accumulator(batch.dtype())?;
+        let mut acc = aggregate_fn.accumulator(accumulator.input_dtype())?;
 
         if n_fill > 0 {
             let fill_array = ConstantArray::new(sparse.fill_scalar().clone(), n_fill).into_array();
@@ -56,7 +56,8 @@ impl DynAggregateKernel for SparseSumKernel {
             acc.accumulate(patches.values(), ctx)?;
         }
 
-        Ok(Some(acc.partial_scalar()?))
+        accumulator.merge_from(acc.as_mut())?;
+        Ok(true)
     }
 }
 
@@ -118,14 +119,10 @@ mod tests {
         else {
             vortex_bail!("Sparse SumV2 kernel is not registered");
         };
-        let Some(partial) =
-            kernel.aggregate(&aggregate, arr, &mut SESSION.create_execution_ctx())?
-        else {
-            vortex_bail!("Sparse SumV2 kernel declined the aggregate");
-        };
-
         let mut accumulator = Accumulator::try_new(SumV2, options, arr.dtype().clone())?;
-        accumulator.combine_partials(&partial)?;
+        if !kernel.try_accumulate(&mut accumulator, arr, &mut SESSION.create_execution_ctx())? {
+            vortex_bail!("Sparse SumV2 kernel declined the aggregate");
+        }
         accumulator.finish()
     }
 

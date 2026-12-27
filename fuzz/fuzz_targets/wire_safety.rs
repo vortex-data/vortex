@@ -10,9 +10,9 @@
 #![no_main]
 
 use std::io::Cursor;
-use std::sync::LazyLock;
 
 use arbitrary::Arbitrary;
+use arbitrary::Error::IncorrectFormat;
 use arbitrary::Unstructured;
 use libfuzzer_sys::Corpus;
 use libfuzzer_sys::fuzz_target;
@@ -31,90 +31,30 @@ use vortex::ipc::messages::EncoderMessage;
 use vortex::ipc::messages::MessageEncoder;
 use vortex::ipc::messages::SyncMessageReader;
 use vortex_array::Canonical;
-use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
-use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::dtype::StructFields;
 use vortex_array::proto::expr as pb_expr;
 use vortex_array::proto::scalar as pb_scalar;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
-use vortex_error::VortexExpect;
+use vortex_array::scalar::arbitrary::random_scalar;
 use vortex_fuzz::SESSION;
+use vortex_fuzz::array::arbitrary_array;
 
 /// Upper bound on rows executed from decoded IPC arrays to avoid slow or large canonicalization in
 /// fuzzing. `ArrayParts::decode` intentionally runs before this check so lazy deserializers still
 /// see untrusted large `row_count` values and exercise their length/overflow validation.
 const MAX_WIRE_ROWS: usize = 4096;
+/// Upper bound on rows in generated IPC seed arrays so encoding stays fast and compact.
+const MAX_SEED_IPC_ROWS: usize = 32;
 /// Upper bound on IPC messages drained from an untrusted stream.
 const MAX_IPC_STEPS: usize = 64;
 /// Upper bound on raw untrusted payload length generated via [`Arbitrary`].
 const MAX_RAW_PAYLOAD_LEN: usize = 4096;
 
-static SEED_IPC_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let array = PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array();
-    let mut encoder = MessageEncoder::new(SESSION.clone());
-    let mut bytes = Vec::new();
-    for buf in encoder
-        .encode(EncoderMessage::DType(array.dtype()))
-        .vortex_expect("seed IPC dtype must encode")
-    {
-        bytes.extend_from_slice(buf.as_ref());
-    }
-    for buf in encoder
-        .encode(EncoderMessage::Array(&array))
-        .vortex_expect("seed IPC array must encode")
-    {
-        bytes.extend_from_slice(buf.as_ref());
-    }
-    bytes
-});
-
-static SEED_EXPR_PROTO_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let expr = and(
-        gt(get_item("a", root()), lit(1i32)),
-        eq(get_item("b", root()), lit(2i32)),
-    );
-    expr.serialize_proto()
-        .vortex_expect("seed expression must serialize to proto")
-        .encode_to_vec()
-});
-
-static SEED_SCALAR_VALUE_DTYPE: LazyLock<DType> = LazyLock::new(|| {
-    DType::Struct(
-        StructFields::new(
-            FieldNames::from(["id", "label"]),
-            vec![
-                DType::Primitive(PType::I32, Nullability::NonNullable),
-                DType::Utf8(Nullability::NonNullable),
-            ],
-        ),
-        Nullability::Nullable,
-    )
-});
-
-static SEED_SCALAR_PROTO_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let scalar = Scalar::struct_(
-        SEED_SCALAR_VALUE_DTYPE.clone(),
-        vec![Scalar::from(42i32), Scalar::from("vortex")],
-    );
-    pb_scalar::Scalar::from(&scalar).encode_to_vec()
-});
-
-static SEED_SCALAR_VALUE_PROTO_BYTES: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let scalar = Scalar::struct_(
-        SEED_SCALAR_VALUE_DTYPE.clone(),
-        vec![Scalar::from(42i32), Scalar::from("vortex")],
-    );
-    pb_scalar::ScalarValue::from(scalar.value().vortex_expect("seed scalar is non-null"))
-        .encode_to_vec()
-});
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum WireTarget {
     /// `vortex-ipc` message readers.
     Ipc,
@@ -122,14 +62,19 @@ enum WireTarget {
     Expr,
     /// Protobuf `Scalar` decoding.
     Scalar,
-    /// Protobuf `ScalarValue` decoding.
-    ScalarValue,
+    /// Protobuf `ScalarValue` decoding against the accompanying [`DType`].
+    ScalarValue(DType),
 }
 
 impl<'a> Arbitrary<'a> for WireTarget {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        u.choose(&[Self::Ipc, Self::Expr, Self::Scalar, Self::ScalarValue])
-            .copied()
+        match u.int_in_range(0u8..=3)? {
+            0 => Ok(Self::Ipc),
+            1 => Ok(Self::Expr),
+            2 => Ok(Self::Scalar),
+            3 => Ok(Self::ScalarValue(u.arbitrary()?)),
+            _ => unreachable!("range 0..=3"),
+        }
     }
 }
 
@@ -143,21 +88,73 @@ impl<'a> Arbitrary<'a> for FuzzWireSafety {
     fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
         let target = WireTarget::arbitrary(u)?;
         let flip = bool::arbitrary(u)?;
+
         let payload = if flip {
-            let seed: &[u8] = match target {
-                WireTarget::Ipc => &SEED_IPC_BYTES,
-                WireTarget::Expr => &SEED_EXPR_PROTO_BYTES,
-                WireTarget::Scalar => &SEED_SCALAR_PROTO_BYTES,
-                WireTarget::ScalarValue => &SEED_SCALAR_VALUE_PROTO_BYTES,
-            };
-            mutate_seed(seed, u)?
+            let seed = seed_bytes(&target, u)?;
+            mutate_seed(&seed, u)?
         } else {
             let len = u.int_in_range(0usize..=MAX_RAW_PAYLOAD_LEN)?;
             let available = len.min(u.len());
             u.bytes(available)?.to_vec()
         };
+
         Ok(Self { target, payload })
     }
+}
+
+fn seed_bytes(target: &WireTarget, u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
+    match target {
+        WireTarget::Ipc => seed_ipc_bytes(u),
+        WireTarget::Expr => {
+            let dtype: DType = u.arbitrary()?;
+            let scalar = random_scalar(u, &dtype, &[])?;
+            let expr = and(
+                gt(get_item("a", root()), lit(scalar.clone())),
+                eq(get_item("b", root()), lit(scalar)),
+            );
+
+            Ok(expr
+                .serialize_proto()
+                .map_err(|_| IncorrectFormat)?
+                .encode_to_vec())
+        }
+        WireTarget::Scalar => {
+            let dtype: DType = u.arbitrary()?;
+            let scalar = random_scalar(u, &dtype, &[])?;
+
+            Ok(scalar
+                .to_proto()
+                .map_err(|_| IncorrectFormat)?
+                .encode_to_vec())
+        }
+        WireTarget::ScalarValue(dtype) => {
+            let scalar = random_scalar(u, dtype, &[])?;
+
+            Ok(ScalarValue::to_proto_bytes(scalar.value()))
+        }
+    }
+}
+
+fn seed_ipc_bytes(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
+    let array = arbitrary_array(u, 0..=MAX_SEED_IPC_ROWS)?;
+    let mut encoder = MessageEncoder::new(SESSION.clone());
+    let mut bytes = Vec::new();
+
+    for buf in encoder
+        .encode(EncoderMessage::DType(array.dtype()))
+        .map_err(|_| IncorrectFormat)?
+    {
+        bytes.extend_from_slice(buf.as_ref());
+    }
+
+    for buf in encoder
+        .encode(EncoderMessage::Array(&array))
+        .map_err(|_| IncorrectFormat)?
+    {
+        bytes.extend_from_slice(buf.as_ref());
+    }
+
+    Ok(bytes)
 }
 
 fn mutate_seed(seed: &[u8], u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<u8>> {
@@ -185,7 +182,7 @@ fn run_wire_safety(input: FuzzWireSafety) {
         WireTarget::Ipc => fuzz_ipc_bytes(&input.payload),
         WireTarget::Expr => fuzz_expr_proto_bytes(&input.payload),
         WireTarget::Scalar => fuzz_scalar_proto_bytes(&input.payload),
-        WireTarget::ScalarValue => fuzz_scalar_value_proto_bytes(&input.payload),
+        WireTarget::ScalarValue(dtype) => fuzz_scalar_value_proto_bytes(&input.payload, &dtype),
     }
 }
 
@@ -240,12 +237,8 @@ fn fuzz_scalar_proto_bytes(bytes: &[u8]) {
     }
 }
 
-fn fuzz_scalar_value_proto_bytes(bytes: &[u8]) {
-    drop(ScalarValue::from_proto_bytes(
-        bytes,
-        &SEED_SCALAR_VALUE_DTYPE,
-        &SESSION,
-    ));
+fn fuzz_scalar_value_proto_bytes(bytes: &[u8], dtype: &DType) {
+    drop(ScalarValue::from_proto_bytes(bytes, dtype, &SESSION));
 }
 
 fuzz_target!(|input: FuzzWireSafety| -> Corpus {

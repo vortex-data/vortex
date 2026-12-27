@@ -359,11 +359,22 @@ class Run:
                 # author joining the team list.
                 answered = (
                     item.author_team
+                    and not item.draft
                     and not (item.kind == "issue" and FUZZER_LABEL in item.labels)
                     and any(not e.team for e in item.events)
                 )
                 status = Status.ANSWERED if answered else Status.UNTRACKED
-                state = root.state = root.saved = replace(root.state, status=status)
+                state = replace(root.state, status=status)
+                if item.draft:
+                    # A teammate marking their PR ready doesn't count as new contributor activity.
+                    state = replace(
+                        state,
+                        verdict=None,
+                        verdict_context="",
+                        asked_at=0.0,
+                        pending_claude_note="",
+                    )
+                root.state = root.saved = state
                 self.slack.update(
                     root.thread.ts,
                     render.ended_card(item.number, status, item.title, item.url),

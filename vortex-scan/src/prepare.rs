@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
@@ -43,6 +44,7 @@ pub struct ScanBuilder {
     selection: Selection,
     row_offset: u64,
     skip_unselective_dynamic: bool,
+    prepare_io: Option<BoxFuture<'static, VortexResult<()>>>,
 }
 
 impl ScanBuilder {
@@ -58,6 +60,7 @@ impl ScanBuilder {
             selection: Selection::default(),
             row_offset: 0,
             skip_unselective_dynamic: false,
+            prepare_io: None,
         }
     }
 
@@ -117,6 +120,27 @@ impl ScanBuilder {
     pub fn with_row_offset(mut self, row_offset: u64) -> Self {
         self.row_offset = row_offset;
         self
+    }
+
+    /// Registers async I/O to run before [`prepare`](Self::prepare) lowers the plan, such as
+    /// fetching out-of-band layout schemas stored in segments.
+    pub fn with_prepare_io(mut self, io: BoxFuture<'static, VortexResult<()>>) -> Self {
+        self.prepare_io = Some(io);
+        self
+    }
+
+    /// Resolves any deferred metadata I/O registered via [`with_prepare_io`](Self::with_prepare_io).
+    pub async fn resolve_io(&mut self) -> VortexResult<()> {
+        if let Some(io) = self.prepare_io.take() {
+            io.await?;
+        }
+        Ok(())
+    }
+
+    /// Resolves any deferred metadata I/O and prepares the scan.
+    pub async fn prepare_async(mut self) -> VortexResult<PreparedScan> {
+        self.resolve_io().await?;
+        self.prepare()
     }
 
     /// Initializes the source plan and plans the filter and the projection, from the file's cache

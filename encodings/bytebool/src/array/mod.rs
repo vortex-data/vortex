@@ -287,6 +287,7 @@ mod tests {
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
     use vortex_array::session::ArraySessionExt;
+    use vortex_array::test_harness::assert_decode_rejects_non_nullable;
     use vortex_buffer::ByteBufferMut;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
@@ -357,6 +358,13 @@ mod tests {
             .unwrap();
 
         assert_arrays_eq!(decoded, array, &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn test_bytebool_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+        let array =
+            ByteBool::from_option_vec(vec![Some(true), None, Some(false), None]).into_array();
+        assert_decode_rejects_non_nullable(&array, &SESSION)
     }
 
     #[test]

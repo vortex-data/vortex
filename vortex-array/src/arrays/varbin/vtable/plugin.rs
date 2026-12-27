@@ -27,7 +27,7 @@ use crate::arrays::varbin::VarBinData;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
-use crate::validity::Validity;
+use crate::vtable::deserialize_validity;
 
 impl ArrayPlugin for VarBin {
     fn id(&self) -> ArrayId {
@@ -77,14 +77,7 @@ impl ArrayPlugin for VarBin {
         } = parts;
         let metadata = VarBinMetadata::decode(metadata)?;
         let offsets_ptype = metadata.get_offsets_ptype()?;
-        let validity = if children.len() == 1 {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 2 {
-            let validity = children.get(1, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("Expected 1 or 2 children, got {}", children.len());
-        };
+        let validity = deserialize_validity(children, 1, dtype.nullability(), len)?;
 
         let offsets = children.get(
             0,

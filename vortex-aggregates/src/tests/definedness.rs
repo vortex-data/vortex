@@ -14,6 +14,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::ExtensionStoragePushdown;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -35,6 +36,8 @@ use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::MapDType;
@@ -63,6 +66,8 @@ use crate::all_nan::AllNan;
 use crate::all_non_nan::AllNonNan;
 use crate::all_non_null::AllNonNull;
 use crate::all_null::AllNull;
+use crate::approx_distinct::ApproxDistinct;
+use crate::approx_distinct::ApproxDistinctOptions;
 use crate::bounded_max::BoundedMax;
 use crate::bounded_max::BoundedMaxOptions;
 use crate::bounded_min::BoundedMin;
@@ -78,7 +83,7 @@ use crate::max::Max;
 use crate::mean::Mean;
 use crate::min::Min;
 use crate::min_max::MinMax;
-use crate::min_max::minmax_compute_supported_dtype;
+use crate::min_max::supports_min_max;
 use crate::nan_count::NanCount;
 use crate::null_count::NullCount;
 use crate::sum::Sum;
@@ -95,9 +100,9 @@ fn ctx() -> ExecutionCtx {
     SESSION.create_execution_ctx()
 }
 
-/// Minimal u64-backed extension type for exercising `ExtensionStoragePushdown` with definedness.
+/// A u64-backed extension whose storage preserves equality.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct TestU64Ext;
+pub(crate) struct TestU64Ext;
 
 impl ExtVTable for TestU64Ext {
     type Metadata = PType;
@@ -129,6 +134,10 @@ impl ExtVTable for TestU64Ext {
         DType::Primitive(*metadata, Nullability::NonNullable)
     }
 
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Eq)
+    }
+
     fn validate_metadata(metadata: &Self::Metadata) -> VortexResult<()> {
         vortex_ensure!(matches!(metadata, PType::U64), "expected u64 storage");
         Ok(())
@@ -150,6 +159,15 @@ fn from_present(present: Mask) -> Definedness {
     Definedness::try_new(present.clone(), Mask::new_true(present.len())).expect("lengths match")
 }
 
+/// Whether `aggregate` reduces through `min_max`.
+fn needs_extrema(aggregate: &AggregateFnRef) -> bool {
+    aggregate.is::<Min>()
+        || aggregate.is::<Max>()
+        || aggregate.is::<MinMax>()
+        || aggregate.is::<BoundedMin>()
+        || aggregate.is::<BoundedMax>()
+}
+
 fn all_aggregates() -> Vec<AggregateFnRef> {
     let opts = NumericalAggregateOpts::default();
     let nans = NumericalAggregateOpts::include_nans();
@@ -160,6 +178,7 @@ fn all_aggregates() -> Vec<AggregateFnRef> {
         AllNonNan.bind(EmptyOptions),
         AllNonNull.bind(EmptyOptions),
         AllNull.bind(EmptyOptions),
+        ApproxDistinct.bind(ApproxDistinctOptions::default()),
         BoundedMax.bind(BoundedMaxOptions { max_bytes }),
         BoundedMin.bind(BoundedMinOptions { max_bytes }),
         Count.bind(opts),
@@ -541,8 +560,14 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
                 continue;
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
-            // MinMax declares list extrema for expression lowering ahead of kernel support.
-            if aggregate.id() == MinMax.id() && !minmax_compute_supported_dtype(stored) {
+
+            if needs_extrema(&aggregate) && !supports_min_max(stored) {
+                let mut acc = aggregate.accumulator(stored)?;
+                let err = acc
+                    .accumulate(batch, &mut ctx)
+                    .expect_err("no canonical list kernel");
+
+                assert!(err.to_string().contains("min_max kernel"), "{err}");
                 continue;
             }
 
@@ -673,13 +698,14 @@ fn only_fully_defined_batches_cache_statistics() -> VortexResult<()> {
 #[derive(Debug)]
 struct SentinelSumKernel;
 impl DynAggregateKernel for SentinelSumKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(Some(Scalar::primitive(42i64, Nullability::Nullable)))
+    ) -> VortexResult<bool> {
+        accumulator.combine_partials(&Scalar::primitive(42i64, Nullability::Nullable))?;
+        Ok(true)
     }
 }
 

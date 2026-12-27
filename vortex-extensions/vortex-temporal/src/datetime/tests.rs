@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Roundtrip tests for registered temporal DType metadata.
-//!
-//! These checks keep temporal extension registration covered across supported serializers.
+//! Storage claims and metadata round trips for temporal dtypes.
 
 use hegel::TestCase;
 #[cfg(feature = "serde")]
 use serde::de::DeserializeSeed;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::proto::dtype as pb;
 #[cfg(feature = "serde")]
@@ -21,6 +20,14 @@ use vortex_error::vortex_err;
 
 use crate::hegel::temporal_dtypes;
 use crate::tests::common::SESSION;
+
+#[vortex_hegel::test]
+fn temporal_types_claim_ord(tc: TestCase) {
+    let dtype = tc.draw(temporal_dtypes());
+
+    assert!(dtype.holds(Claim::Ord));
+    assert!(dtype.holds(Claim::Eq));
+}
 
 #[track_caller]
 fn assert_temporal_dtype_roundtrip(dtype: &DType) -> VortexResult<()> {

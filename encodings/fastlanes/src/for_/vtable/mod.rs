@@ -27,7 +27,7 @@ use vortex_array::require_spine;
 use vortex_array::scalar::Scalar;
 use vortex_array::smallvec::smallvec;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -53,7 +53,6 @@ mod kernels;
 mod operations;
 mod rules;
 mod slice;
-mod validity;
 
 /// A [`FoR`]-encoded Vortex array.
 pub type FoRArray = Array<FoR>;
@@ -80,7 +79,7 @@ impl VTable for FoR {
     type TypedArrayData = FoRData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ FoRSlots::ENCODED }>;
 
     fn id(&self) -> ArrayId {
         for_v2_id()

@@ -9,6 +9,8 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 
 use itertools::Itertools;
+pub use operations::ScalarFnProbe;
+pub use operations::ScalarFnProbeState;
 pub(crate) use validity::ScalarFnValidity;
 use validity::ValidityArray;
 use vortex_error::VortexResult;

@@ -8,6 +8,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 import dev.vortex.api.Expression;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.ArrowType;
 import dev.vortex.relocated.org.apache.arrow.vector.types.pojo.Field;
+import dev.vortex.spark.ArrowUtils;
+import dev.vortex.spark.SparkVariants;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -63,11 +65,13 @@ final class NestedSchemaPruning {
         private final StructType type;
         private final int[] slots;
         private final Shape[] children;
+        private final boolean[] readAsStruct;
 
-        private Shape(StructType type, int[] slots, Shape[] children) {
+        private Shape(StructType type, int[] slots, Shape[] children, boolean[] readAsStruct) {
             this.type = type;
             this.slots = slots;
             this.children = children;
+            this.readAsStruct = readAsStruct;
         }
 
         /** Lays out {@code columns}, the fields of a struct the scan returned, as the fields of {@link #type}. */
@@ -81,12 +85,19 @@ final class NestedSchemaPruning {
                     VortexArrowColumnVector struct = columns[slots[i]];
                     laidOut[i] =
                             struct.withFields(fields[i].dataType(), children[i].layout(struct.childColumns, rowCount));
+                } else if (readAsStruct[i]) {
+                    laidOut[i] = new VortexArrowColumnVector(columns[slots[i]].getValueVector(), fields[i].dataType());
                 } else {
                     laidOut[i] = columns[slots[i]];
                 }
             }
             return laidOut;
         }
+    }
+
+    private static boolean containsVariant(Field field) {
+        return SparkVariants.isVariant(field)
+                || field.getChildren().stream().anyMatch(NestedSchemaPruning::containsVariant);
     }
 
     /** A native projection, and the {@link Shape} of its result, or {@code null} if it reads as returned. */
@@ -128,6 +139,7 @@ final class NestedSchemaPruning {
         List<Expression> children = new ArrayList<>(fields.length);
         int[] slots = new int[fields.length];
         Shape[] shapes = new Shape[fields.length];
+        boolean[] readAsStruct = new boolean[fields.length];
         boolean reshaped = fields.length != file.size();
         boolean packed = false;
         boolean filled = false;
@@ -180,13 +192,17 @@ final class NestedSchemaPruning {
                 filled |= nested.shape() != null;
             } else {
                 // The scan returns this field as the file stores it, so the stored type must read as the type asked.
-                ReadTypes.check(fields[i].dataType(), fileField, path, caseSensitive, fileName);
+                DataType readType = fields[i].dataType();
+                ReadTypes.check(readType, fileField, path, caseSensitive, fileName);
+                readAsStruct[i] = containsVariant(fileField)
+                        && !ArrowUtils.fromArrowField(fileField).equals(readType);
+                filled |= readAsStruct[i];
             }
 
             names.add(fileField.getName());
             children.add(child);
         }
-        Shape shape = filled ? new Shape(read, slots, shapes) : null;
+        Shape shape = filled ? new Shape(read, slots, shapes, readAsStruct) : null;
         String[] fileNames = names.toArray(new String[0]);
         // `select` keeps the struct's own nulls, so use it when no child needs packing. An empty one loses them.
         if (!packed && !(nullable && names.isEmpty())) {

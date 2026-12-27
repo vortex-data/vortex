@@ -14,7 +14,7 @@
 //!
 //! [`ExtDType<V>`] provides typed access to a concrete [`ExtVTable`]. Its erased handle,
 //! [`ExtDTypeRef`], stores different extension types behind one interface. [`Matcher`] retrieves
-//! metadata for a known type, and [`ExtDTypePlugin`] reconstructs dtypes through the session
+//! metadata for a known type, and [`ExtPlugin`] reconstructs dtypes through the session
 //! registry.
 //!
 //! ## File layout convention

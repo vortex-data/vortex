@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_aggregates::min_max::MinMax;
-use vortex_aggregates::min_max::make_minmax_dtype;
+use vortex_aggregates::min_max::MinMaxPartial;
+use vortex_aggregates::min_max::MinMaxResult;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -25,25 +26,23 @@ use crate::eval;
 pub(crate) struct SequenceMinMaxKernel;
 
 impl DynAggregateKernel for SequenceMinMaxKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<MinMax>() {
-            return Ok(None);
-        }
-
-        let Some(seq) = batch.as_opt::<Sequence>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<MinMax>() else {
+            return Ok(false);
         };
 
-        let struct_dtype = make_minmax_dtype(batch.dtype());
+        let Some(seq) = batch.as_opt::<Sequence>() else {
+            return Ok(false);
+        };
 
         // Empty sequences shouldn't exist (try_new validates length), but handle gracefully.
         if seq.is_empty() {
-            return Ok(Some(Scalar::null(struct_dtype)));
+            return Ok(true);
         }
 
         let output_ptype = seq.dtype().as_ptype();
@@ -67,10 +66,12 @@ impl DynAggregateKernel for SequenceMinMaxKernel {
         let max_scalar =
             Scalar::try_new(non_nullable_dtype, Some(ScalarValue::Primitive(max_pvalue)))?;
 
-        Ok(Some(Scalar::struct_(
-            struct_dtype,
-            vec![min_scalar, max_scalar],
-        )))
+        let result = MinMaxResult {
+            min: min_scalar,
+            max: max_scalar,
+        };
+        acc.fold_partial(MinMaxPartial::from_result(acc.args(), Some(result))?)?;
+        Ok(true)
     }
 }
 

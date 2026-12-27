@@ -558,6 +558,7 @@ mod tests {
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::stats::Stat;
+    use vortex_array::test_harness::ordered_extension_dtype;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
@@ -592,23 +593,17 @@ mod tests {
     use crate::stats::session::StatsSessionExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
-    static F64_EXT_ID: CachedId = CachedId::new("test.f64_ext");
-    static NESTED_EXT_ID: CachedId = CachedId::new("test.nested_f64_ext");
-    static I32_EXT_ID: CachedId = CachedId::new("test.i32_ext");
 
     fn f64_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*F64_EXT_ID, vec![], DType::Primitive(PType::F64, n))
-            .vortex_expect("valid f64 ext dtype")
+        ordered_extension_dtype(DType::Primitive(PType::F64, n))
     }
 
     fn nested_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*NESTED_EXT_ID, vec![], DType::Extension(f64_ext(n)))
-            .vortex_expect("valid nested f64 ext dtype")
+        ordered_extension_dtype(DType::Extension(f64_ext(n)))
     }
 
     fn i32_ext(n: Nullability) -> ExtDTypeRef {
-        ForeignExtDType::from_parts(*I32_EXT_ID, vec![], DType::Primitive(PType::I32, n))
-            .vortex_expect("valid i32 ext dtype")
+        ordered_extension_dtype(DType::Primitive(PType::I32, n))
     }
 
     fn ext_f64(v: f64, n: Nullability) -> Scalar {
@@ -1027,6 +1022,28 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn pruning_skips_bounds_for_unordered_extension_columns() -> VortexResult<()> {
+        static ID: CachedId = CachedId::new("test.opaque");
+        let storage = DType::Utf8(NonNullable);
+        let ext = ForeignExtDType::from_parts(*ID, vec![], storage)?;
+        let column = BoundExpression::new_root(DType::Extension(ext));
+
+        assert!(super::min(&column, &SESSION).is_none());
+        assert!(super::max(&column, &SESSION).is_none());
+        assert!(super::null_count(&column, &SESSION).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_skips_unclaimed_literal_bounds() {
+        let literal = crate::bound::lit(Scalar::null(DType::Variant(Nullability::Nullable)));
+
+        assert!(super::min(&literal, &SESSION).is_none());
+        assert!(super::max(&literal, &SESSION).is_none());
+        assert!(super::null_count(&literal, &SESSION).is_some());
     }
 
     #[rstest]

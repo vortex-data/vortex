@@ -20,22 +20,24 @@ impl BoundExpression {
     ///
     /// Non-scalar nodes carry no rules, so they never simplify.
     fn simplify_node(&self) -> VortexResult<Option<BoundExpression>> {
-        match self {
-            BoundExpression::Scalar { scalar_fn, .. } => Ok(scalar_fn
-                .simplify_expression(&ExpressionReduceNode::new(self))?
-                .map(ExpressionReduceNode::into_expression)),
-            BoundExpression::Root { .. } => Ok(None),
-        }
+        let Some(scalar_fn) = self.as_scalar() else {
+            return Ok(None);
+        };
+
+        Ok(scalar_fn
+            .simplify_expression(&ExpressionReduceNode::new(self))?
+            .map(ExpressionReduceNode::into_expression))
     }
 
     /// Apply this node's own abstract reduction rule, if it has one.
     fn reduce_node(&self) -> VortexResult<Option<BoundExpression>> {
-        match self {
-            BoundExpression::Scalar { scalar_fn, .. } => Ok(scalar_fn
-                .reduce_expression(&ExpressionReduceNode::new(self))?
-                .map(ExpressionReduceNode::into_expression)),
-            BoundExpression::Root { .. } => Ok(None),
-        }
+        let Some(scalar_fn) = self.as_scalar() else {
+            return Ok(None);
+        };
+
+        Ok(scalar_fn
+            .reduce_expression(&ExpressionReduceNode::new(self))?
+            .map(ExpressionReduceNode::into_expression))
     }
 
     /// Try to optimize the root expression node only, returning None if no optimizations applied.

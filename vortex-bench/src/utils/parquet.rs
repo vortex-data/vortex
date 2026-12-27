@@ -197,9 +197,28 @@ pub fn is_zstd_file(path: &Path) -> anyhow::Result<bool> {
 /// the batches that a Parquet reader returns share their buffers, so an IPC file written from
 /// view arrays holds the same bytes many times. Arrow IPC sizes are of the plain types.
 pub fn plain_arrow_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReaderBuilder<File>> {
+    read_plain(path, false)
+}
+
+/// Parquet row groups may have different dictionaries. An IPC file cannot replace a dictionary
+/// between batches, so materialize its values when writing an uncompressed size comparison.
+pub fn ipc_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReaderBuilder<File>> {
+    read_plain(path, true)
+}
+
+fn read_plain(
+    path: &Path,
+    decode_dictionaries: bool,
+) -> anyhow::Result<ParquetRecordBatchReaderBuilder<File>> {
     let file = File::open(path)?;
     let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())?;
-    let schema = schema_without_views(metadata.schema());
+    let fields: Vec<_> = metadata
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| plain_field(field, decode_dictionaries))
+        .collect();
+    let schema = Schema::new_with_metadata(fields, metadata.schema().metadata().clone());
     if schema == **metadata.schema() {
         return Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
             file, metadata,
@@ -214,36 +233,23 @@ pub fn plain_arrow_reader(path: &Path) -> anyhow::Result<ParquetRecordBatchReade
     ))
 }
 
-fn schema_without_views(schema: &Schema) -> Schema {
-    Schema::new_with_metadata(
-        schema
-            .fields()
-            .iter()
-            .map(field_without_views)
-            .collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    )
-}
-
-fn field_without_views(field: &FieldRef) -> FieldRef {
-    Arc::new(Field::clone(field).with_data_type(type_without_views(field.data_type())))
-}
-
-fn type_without_views(data_type: &DataType) -> DataType {
-    match data_type {
+fn plain_field(field: &FieldRef, decode_dictionaries: bool) -> FieldRef {
+    let child = |f| plain_field(f, decode_dictionaries);
+    let dtype = match field.data_type() {
+        DataType::Dictionary(_, values) if decode_dictionaries => values.as_ref(),
+        dtype => dtype,
+    };
+    let plain = match dtype {
         DataType::Utf8View => DataType::Utf8,
         DataType::BinaryView => DataType::Binary,
-        DataType::List(field) => DataType::List(field_without_views(field)),
-        DataType::LargeList(field) => DataType::LargeList(field_without_views(field)),
-        DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(field_without_views(field), *size)
-        }
-        DataType::Struct(fields) => {
-            DataType::Struct(fields.iter().map(field_without_views).collect())
-        }
-        DataType::Map(field, sorted) => DataType::Map(field_without_views(field), *sorted),
+        DataType::List(field) => DataType::List(child(field)),
+        DataType::LargeList(field) => DataType::LargeList(child(field)),
+        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(child(field), *size),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(child).collect()),
+        DataType::Map(field, sorted) => DataType::Map(child(field), *sorted),
         other => other.clone(),
-    }
+    };
+    Arc::new(Field::clone(field).with_data_type(plain))
 }
 
 #[cfg(test)]

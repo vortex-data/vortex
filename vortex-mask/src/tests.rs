@@ -243,6 +243,19 @@ fn mask_limit(tc: TestCase) {
 }
 
 #[vortex_hegel::test]
+fn mask_sample_evenly(tc: TestCase) {
+    let (mask, bits) = draw_mask(&tc);
+    let rows = tc.draw(gs::integers::<usize>().max_value(bits.len() + 2));
+    let indices = model_indices(&bits);
+    let size = rows.min(indices.len());
+    let mut expected = vec![false; bits.len()];
+    for i in 0..size {
+        expected[indices[i * indices.len() / size]] = true;
+    }
+    assert_matches_model(&mask.sample_evenly(rows), &expected);
+}
+
+#[vortex_hegel::test]
 fn mask_bitops(tc: TestCase) {
     let len = draw_len(&tc);
     let (lhs, lhs_bits) = draw_mask_of_len(&tc, len);

@@ -162,6 +162,8 @@ mod tests {
     use crate::arrays::extension::ExtensionArrayExt;
     use crate::arrays::scalar_fn::ScalarFnArrayExt;
     use crate::assert_arrays_eq;
+    use crate::dtype::Claim;
+    use crate::dtype::Claims;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
@@ -208,6 +210,10 @@ mod tests {
 
         fn storage_dtype(_metadata: &Self::Metadata) -> DType {
             DType::Primitive(PType::I64, Nullability::NonNullable)
+        }
+
+        fn claims(_metadata: &Self::Metadata) -> Claims {
+            Claims::none().with(Claim::Ord)
         }
 
         fn unpack_native<'a>(

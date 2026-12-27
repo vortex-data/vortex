@@ -3,17 +3,16 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::dict::DictArrayExt;
 use vortex_array::arrays::dict::DictArraySlotsExt;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::min_max::MinMax;
-use crate::min_max::make_minmax_dtype;
+use crate::min_max::MinMaxPartial;
 use crate::min_max::min_max;
 
 /// Dict-specific min/max kernel.
@@ -24,37 +23,33 @@ use crate::min_max::min_max;
 pub(crate) struct DictMinMaxKernel;
 
 impl DynAggregateKernel for DictMinMaxKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<MinMax>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<MinMax>() else {
+            return Ok(false);
         };
 
         let Some(dict) = batch.as_opt::<Dict>() else {
-            return Ok(None);
+            return Ok(false);
         };
-
-        let struct_dtype = make_minmax_dtype(batch.dtype());
 
         let result = if dict.has_all_values_referenced() {
             // All values are referenced, compute min/max directly on the values array.
-            min_max(dict.values(), ctx, *options)?
+            min_max(dict.values(), ctx, *acc.args().options)?
         } else {
             // Filter to only referenced values, then compute min/max.
             let referenced_mask = dict.compute_referenced_values_mask(true, ctx)?;
             let mask = Mask::from(referenced_mask);
             let filtered_values = dict.values().filter(mask)?;
-            min_max(&filtered_values, ctx, *options)?
+            min_max(&filtered_values, ctx, *acc.args().options)?
         };
 
-        match result {
-            Some(r) => Ok(Some(Scalar::struct_(struct_dtype, vec![r.min, r.max]))),
-            None => Ok(Some(Scalar::null(struct_dtype))),
-        }
+        acc.fold_partial(MinMaxPartial::from_result(acc.args(), result)?)?;
+        Ok(true)
     }
 }
 

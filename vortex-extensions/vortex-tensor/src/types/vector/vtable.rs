@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use vortex_array::dtype::Claim;
+use vortex_array::dtype::Claims;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
@@ -62,6 +64,10 @@ impl ExtVTable for Vector {
         )
     }
 
+    fn claims(_metadata: &Self::Metadata) -> Claims {
+        Claims::none().with(Claim::Eq)
+    }
+
     fn unpack_native<'a>(
         _ext_dtype: &'a ExtDType<Self>,
         storage_value: &'a ScalarValue,
@@ -78,7 +84,7 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::dtype::extension::ExtDTypePlugin;
+    use vortex_array::dtype::extension::ExtPlugin;
 
     use crate::types::vector::Vector;
 

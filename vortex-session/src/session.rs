@@ -37,7 +37,9 @@ use std::hash::BuildHasherDefault;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::Weak;
 
+use arc_swap::ArcSwap;
 use arc_swap::Guard;
 use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
@@ -111,6 +113,23 @@ impl<V: VortexSessionVar> Debug for SessionGuard<'_, V> {
 /// clones. To build an *independent* session, start from [`VortexSession::empty`].
 #[derive(Clone)]
 pub struct VortexSession(SharedSessionVars);
+
+#[derive(Clone)]
+pub struct WeakVortexSession(Weak<ArcSwap<SessionVars>>);
+
+impl WeakVortexSession {
+    pub fn upgrade(&self) -> Option<VortexSession> {
+        self.0
+            .upgrade()
+            .map(|inner| VortexSession(ArcSwapMap { inner }))
+    }
+}
+
+impl VortexSession {
+    pub fn downgrade(&self) -> WeakVortexSession {
+        WeakVortexSession(Arc::downgrade(&self.0.inner))
+    }
+}
 
 impl Debug for VortexSession {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

@@ -97,6 +97,14 @@ impl PinnedHostBuffer {
     }
 }
 
+/// Finish stream-ordered allocation before timing a copy into an existing buffer.
+fn allocate_destination(stream: &Arc<CudaStream>, size: usize) -> CudaSlice<u8> {
+    // SAFETY: The copy overwrites every byte before the destination is read.
+    let dest = unsafe { stream.alloc::<u8>(size) }.expect("allocate device buffer");
+    stream.synchronize().expect("wait for device allocation");
+    dest
+}
+
 /// Enqueues the copy, runs any requested CPU work, then waits for the transfer.
 fn copy_to_and_wait(
     stream: &Arc<CudaStream>,
@@ -300,6 +308,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
     // Measures a synchronized host-to-device copy after both host source and device
     // destination have already been allocated and the source has been initialized.
     // This isolates copy throughput for each host allocation mode as much as possible.
+    // All H2D groups return both buffers so Criterion drops them after timing each iteration.
     let mut copy_group =
         c.benchmark_group("cuda/core_primitives/allocated_host_to_device_copy_and_sync");
 
@@ -317,12 +326,11 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                     Some(flags) => b.iter_batched(
                         || {
                             let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
-                            let dest = unsafe { stream.alloc::<u8>(size) }
-                                .expect("allocate device buffer");
-                            (source, dest)
+                            (source, allocate_destination(&stream, size))
                         },
                         |(source, mut dest)| {
                             copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),
@@ -330,12 +338,11 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                         || {
                             let mut source = vec![0u8; size];
                             source.fill(COPY_FILL_BYTE);
-                            let dest = unsafe { stream.alloc::<u8>(size) }
-                                .expect("allocate device buffer");
-                            (source, dest)
+                            (source, allocate_destination(&stream, size))
                         },
                         |(source, mut dest)| {
                             copy_to_and_wait(&stream, &source, &mut dest, None);
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),
@@ -367,9 +374,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                     Some(flags) => b.iter_batched(
                         || {
                             let source = PinnedHostBuffer::allocate_filled(&cuda_ctx, size, flags);
-                            let dest = unsafe { stream.alloc::<u8>(size) }
-                                .expect("allocate device buffer");
-                            (source, dest)
+                            (source, allocate_destination(&stream, size))
                         },
                         |(source, mut dest)| {
                             copy_to_and_wait(
@@ -378,6 +383,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                                 &mut dest,
                                 Some(CPU_WORK_DURATION),
                             );
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),
@@ -385,12 +391,11 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                         || {
                             let mut source = vec![0u8; size];
                             source.fill(COPY_FILL_BYTE);
-                            let dest = unsafe { stream.alloc::<u8>(size) }
-                                .expect("allocate device buffer");
-                            (source, dest)
+                            (source, allocate_destination(&stream, size))
                         },
                         |(source, mut dest)| {
                             copy_to_and_wait(&stream, &source, &mut dest, Some(CPU_WORK_DURATION));
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),
@@ -424,6 +429,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             copy_to_and_wait(&stream, source.as_slice(), &mut dest, None);
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),
@@ -437,6 +443,7 @@ fn benchmark_core_primitives(c: &mut Criterion) {
                             let mut dest = unsafe { stream.alloc::<u8>(size) }
                                 .expect("allocate device buffer");
                             copy_to_and_wait(&stream, &source, &mut dest, None);
+                            (source, dest)
                         },
                         BatchSize::PerIteration,
                     ),

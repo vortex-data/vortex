@@ -39,6 +39,9 @@ def assess(target, verdict=None) -> Any:
         (item(labels=["bug"]), Category.EXTERNAL_ISSUE),
         (item(), Category.EXTERNAL_ISSUE),
         (item(kind="pr"), Category.EXTERNAL_PR),
+        (item(kind="pr", draft=True), None),
+        (item(kind="pr", draft=True, events=[event(ago(hours=2), TEAMMATE, "review", "APPROVED")]), None),
+        (item(kind="pr", draft=True, author=TEAMMATE, events=[event(ago(hours=2))]), None),
         (item(author=TEAMMATE), None),
         (item(author=TEAMMATE, events=[event(ago(days=1))]), Category.EXTERNAL_COMMENT),
         (item(author=TEAMMATE, events=[event(ago(days=2)), event(ago(days=1), TEAMMATE)]), None),
@@ -101,27 +104,6 @@ def test_changes_requested_waits_on_the_contributor_until_they_act():
     assert (assess(pushed).owes, assess(pushed).owed_since) == (Owes.VORTEX, NOW - timedelta(days=1))
 
 
-def test_draft_pushes_are_work_in_progress():
-    pushes = [event(ago(days=2), kind="push"), event(ago(days=1), kind="push")]
-    draft = item(kind="pr", draft=True, created=ago(days=3), events=pushes)
-    assert (assess(draft).owes, assess(draft).owes_reason) == (Owes.CONTRIBUTOR, "draft in progress")
-    asked = item(kind="pr", draft=True, created=ago(days=3), events=[*pushes, event(ago(hours=2))])
-    assert assess(asked).owes is Owes.VORTEX
-
-
-def test_approval_does_not_make_a_draft_pr_merge_ready():
-    approved = item(
-        kind="pr",
-        draft=True,
-        created=ago(days=3),
-        events=[event(ago(hours=2), TEAMMATE, "review", "APPROVED")],
-    )
-    assessment = assess(approved)
-    assert assessment is not None
-    assert assessment.owes is Owes.CONTRIBUTOR
-    assert assessment.tier is Tier.NORMAL
-
-
 def test_wait_on_a_former_draft_starts_when_it_was_marked_ready():
     events = [event(ago(days=20), kind="push"), event(ago(days=2), kind="ready")]
     result = assess(item(kind="pr", created=ago(days=21), events=events))
@@ -132,18 +114,6 @@ def test_wait_on_a_former_draft_starts_when_it_was_marked_ready():
     ("target", "tier", "reason"),
     [
         (item(kind="pr", created=ago(days=2)), Tier.HIGH, "new PR, no team reply yet"),
-        # A draft is not ready for review, so it never reaches High, even when it is new. It also
-        # never drops to Low, however old it is.
-        (
-            item(kind="pr", draft=True, created=ago(days=2), events=[event(ago(days=1))]),
-            Tier.NORMAL,
-            "draft PR, contributor active 1d ago",
-        ),
-        (
-            item(kind="pr", draft=True, created=ago(days=200), events=[event(ago(days=90))]),
-            Tier.NORMAL,
-            "draft PR, contributor active 3mo ago",
-        ),
         # A ready PR stays High, however long it has been quiet.
         (
             item(kind="pr", created=ago(days=20), events=[event(ago(days=10), TEAMMATE), event(ago(days=3))]),

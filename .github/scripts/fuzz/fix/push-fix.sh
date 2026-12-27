@@ -11,7 +11,7 @@ branch="fuzzer-fix/issue-${ISSUE_NUMBER}"
 git checkout -b "$branch"
 
 pr_title="$(jq -r '(.title | strings // "") | gsub("^\\s+|\\s+$"; "")
-  | split("\n")[0] // ""' "$REVIEW_FILE" | tr -d '\r\n')"
+  | split("\n")[0] // ""' "$WORK_DIR/review.json" | tr -d '\r\n')"
 if [[ -z "$pr_title" ]]; then
   crash_desc="${ISSUE_TITLE#Fuzzing Crash: }"
   pr_title="Fix $crash_desc (#$ISSUE_NUMBER)"

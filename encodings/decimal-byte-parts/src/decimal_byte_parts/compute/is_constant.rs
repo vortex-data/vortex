@@ -6,9 +6,8 @@ use vortex_aggregates::is_constant::is_constant;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::DecimalByteParts;
@@ -23,22 +22,23 @@ use crate::decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 pub(crate) struct DecimalBytePartsIsConstantKernel;
 
 impl DynAggregateKernel for DecimalBytePartsIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() {
-            return Ok(None);
-        }
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
 
         let Some(array) = batch.as_opt::<DecimalByteParts>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let result = is_constant_parts(array, ctx)?;
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 

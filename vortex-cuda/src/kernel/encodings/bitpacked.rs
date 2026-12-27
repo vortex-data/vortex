@@ -48,6 +48,21 @@ use crate::kernel::patches::types::slice_device_patches;
 #[derive(Debug)]
 pub(crate) struct BitPackedExecutor;
 
+/// Whether every possible unpacked code fits the dictionary, even for arbitrary packed bytes.
+/// Patches can replace a code with a value outside the packed range.
+pub(crate) fn bitpacked_codes_fit_dictionary(codes: &ArrayRef, dictionary_len: u32) -> bool {
+    let Some(packed) = codes.as_opt::<BitPacked>() else {
+        return false;
+    };
+    let BitWidthsView::Global(width) = packed.bit_widths() else {
+        return false;
+    };
+    packed.patches().is_none()
+        && 1u32
+            .checked_shl(u32::from(width))
+            .is_some_and(|n| n <= dictionary_len)
+}
+
 /// Build the packed buffer view for decoding `Slice(BitPacked)`.
 ///
 /// Bit-unpack kernels decode full FastLanes chunks, so the packed buffer is
@@ -327,6 +342,30 @@ mod tests {
         Ok(())
     }
 
+    fn check_bitunpack<T: NativePType>(bit_width: u8, len: usize) -> VortexResult<()> {
+        let max = (1u64 << bit_width) - 1;
+        let high_bit = 1u64 << (bit_width - 1);
+        // A short ramp alone never reaches the high bits of wider values.
+        let values = (0u64..)
+            .flat_map(|i| [i, !i, i ^ high_bit])
+            .take(len)
+            .map(|v| T::from(v & max).vortex_expect("masked value fits the output type"));
+        let expected = PrimitiveArray::from_iter(values).into_array();
+        let mut ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?;
+        let packed = BitPacked::encode(&expected, bit_width, ctx.execution_ctx())?;
+        assert!(packed.patches().is_none());
+
+        let actual = block_on(async {
+            let decoded = BitPackedExecutor
+                .execute(packed.into_array(), &mut ctx)
+                .await?;
+            assert!(decoded.as_primitive().buffer_handle().is_on_device());
+            decoded.into_host(ctx.execution_ctx()).await
+        })?;
+        assert_arrays_eq!(actual, expected, ctx.execution_ctx());
+        Ok(())
+    }
+
     #[rstest]
     #[case::bw_1(1)]
     #[case::bw_2(2)]
@@ -337,34 +376,7 @@ mod tests {
     #[case::bw_7(7)]
     #[crate::test]
     fn test_cuda_bitunpack_u8(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-
-        let max_val = (1u8 << bit_width).saturating_sub(1);
-
-        let primitive_array = PrimitiveArray::new(
-            (0u16..1024)
-                .map(|i| u8::try_from(i % (max_val as u16 + 1)).vortex_expect(""))
-                .collect::<Buffer<_>>(),
-            NonNullable,
-        );
-
-        let bitpacked_array = BitPacked::encode(&primitive_array.into_array(), bit_width, &mut ctx)
-            .vortex_expect("operation should succeed in test");
-        let gpu_result = block_on(async {
-            BitPackedExecutor
-                .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
-                .await
-                .vortex_expect("GPU decompression failed")
-                .into_host(cuda_ctx.execution_ctx())
-                .await
-                .map(|a| a.into_array())
-        })?;
-
-        assert_arrays_eq!(bitpacked_array, gpu_result, &mut ctx);
-
-        Ok(())
+        check_bitunpack::<u8>(bit_width, 1024)
     }
 
     #[rstest]
@@ -385,34 +397,7 @@ mod tests {
     #[case::bw_15(15)]
     #[crate::test]
     fn test_cuda_bitunpack_u16(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-
-        let max_val = (1u16 << bit_width).saturating_sub(1);
-
-        let primitive_array = PrimitiveArray::new(
-            (0u16..1024)
-                .map(|i| i % (max_val + 1))
-                .collect::<Buffer<_>>(),
-            NonNullable,
-        );
-
-        let bitpacked_array = BitPacked::encode(&primitive_array.into_array(), bit_width, &mut ctx)
-            .vortex_expect("operation should succeed in test");
-        let gpu_result = block_on(async {
-            BitPackedExecutor
-                .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
-                .await
-                .vortex_expect("GPU decompression failed")
-                .into_host(cuda_ctx.execution_ctx())
-                .await
-                .map(|a| a.into_array())
-        })?;
-
-        assert_arrays_eq!(bitpacked_array, gpu_result, &mut ctx);
-
-        Ok(())
+        check_bitunpack::<u16>(bit_width, 1024)
     }
 
     #[rstest]
@@ -449,34 +434,7 @@ mod tests {
     #[case::bw_31(31)]
     #[crate::test]
     fn test_cuda_bitunpack_u32(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-
-        let max_val = (1u32 << bit_width).saturating_sub(1);
-
-        let primitive_array = PrimitiveArray::new(
-            (0u32..4096)
-                .map(|i| i % (max_val + 1))
-                .collect::<Buffer<_>>(),
-            NonNullable,
-        );
-
-        let bitpacked_array = BitPacked::encode(&primitive_array.into_array(), bit_width, &mut ctx)
-            .vortex_expect("operation should succeed in test");
-        let gpu_result = block_on(async {
-            BitPackedExecutor
-                .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
-                .await
-                .vortex_expect("GPU decompression failed")
-                .into_host(cuda_ctx.execution_ctx())
-                .await
-                .map(|a| a.into_array())
-        })?;
-
-        assert_arrays_eq!(bitpacked_array, gpu_result, &mut ctx);
-
-        Ok(())
+        check_bitunpack::<u32>(bit_width, 4096)
     }
 
     #[rstest]
@@ -545,34 +503,7 @@ mod tests {
     #[case::bw_63(63)]
     #[crate::test]
     fn test_cuda_bitunpack_u64(#[case] bit_width: u8) -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
-        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
-            .vortex_expect("failed to create execution context");
-
-        let max_val = (1u64 << bit_width).saturating_sub(1);
-
-        let primitive_array = PrimitiveArray::new(
-            (0u64..1024)
-                .map(|i| i % (max_val + 1))
-                .collect::<Buffer<_>>(),
-            NonNullable,
-        );
-
-        let bitpacked_array = BitPacked::encode(&primitive_array.into_array(), bit_width, &mut ctx)
-            .vortex_expect("operation should succeed in test");
-        let gpu_result = block_on(async {
-            BitPackedExecutor
-                .execute(bitpacked_array.clone().into_array(), &mut cuda_ctx)
-                .await
-                .vortex_expect("GPU decompression failed")
-                .into_host(cuda_ctx.execution_ctx())
-                .await
-                .map(|a| a.into_array())
-        })?;
-
-        assert_arrays_eq!(bitpacked_array, gpu_result, &mut ctx);
-
-        Ok(())
+        check_bitunpack::<u64>(bit_width, 1024)
     }
 
     #[rstest]

@@ -468,18 +468,22 @@ pub(super) fn check_field_round_trip(
 
 /// Checks an array at the top level and in every required container.
 ///
-/// The top-level array is also exported without a target field, so the exporter must infer the
-/// field. Containers with validity are checked with both parent nullabilities, including a masked
-/// second row when one exists. Empty arrays retain all placements, including dictionary and
-/// run-end fields.
+/// The top-level checks cover explicit and inferred exports and the import of an Arrow slice.
+/// Containers with validity are checked with both parent nullabilities, including a masked second
+/// row when one exists. Empty arrays retain all placements, including dictionary and run-end fields.
 #[track_caller]
 pub fn check_containers(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-    let values_field = ctx
-        .session()
-        .arrow()
-        .to_arrow_field("value", array.dtype())?;
-    check_field_round_trip(&array, &values_field, Some(&values_field), ctx)?;
+    let session = ctx.session().clone();
+    let arrow = session.arrow();
+    let values_field = arrow.to_arrow_field("value", array.dtype())?;
+
+    let exported = check_field_round_trip(&array, &values_field, Some(&values_field), ctx)?;
     check_field_round_trip(&array, &values_field, None, ctx)?;
+
+    let offset = array.len() / 2;
+    let expected = array.slice(offset..array.len())?;
+    let imported = arrow.from_arrow_array(exported.slice(offset, expected.len()), &values_field)?;
+    assert_arrays_eq!(imported, expected, ctx);
 
     check_nested_round_trips(array, &values_field, ctx)
 }

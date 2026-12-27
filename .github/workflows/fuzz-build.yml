@@ -2,7 +2,7 @@ name: Fuzz Build
 
 on:
   schedule:
-    - cron: "0 */3 * * *"  # every 3 hours; keep in sync with cycle_hours in the fuzz-*.yml callers
+    - cron: "0 */3 * * *"  # every 3 hours; keep in sync with CYCLE_HOURS in fuzz-run.yml
   workflow_dispatch: { }
   workflow_call:
     outputs:
@@ -44,7 +44,6 @@ jobs:
 
       - name: Set artifact name
         id: artifact
-        shell: bash
         run: echo "name=cpu-fuzzers-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
 
       - name: Upload fuzzers

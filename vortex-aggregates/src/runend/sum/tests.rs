@@ -24,7 +24,6 @@ use vortex_array::scalar::Scalar;
 use vortex_array::test_harness::trace::trace_op;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::buffer;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
@@ -49,11 +48,8 @@ fn check_sum(array: ArrayRef, options: NumericalAggregateOpts) -> VortexResult<(
         reference.accumulate(&decoded, &mut ctx)?;
         let expected = reference.finish()?;
 
-        let partial = RunEndSumKernel
-            .aggregate(&aggregate, &array, &mut ctx)?
-            .vortex_expect("The fixture has a primitive dtype supported by the run-end sum kernel");
         let mut direct = aggregate.accumulator(array.dtype())?;
-        direct.combine_partials(&partial)?;
+        assert!(RunEndSumKernel.try_accumulate(direct.as_mut(), &array, &mut ctx)?);
 
         let mut dispatched = aggregate.accumulator(array.dtype())?;
         dispatched.accumulate(&array, &mut ctx)?;
@@ -140,11 +136,8 @@ fn all_invalid_skips_decoding() -> VortexResult<()> {
         SumV2.bind(NumericalAggregateOpts::default()),
     ] {
         let traced = trace_op(|| -> VortexResult<()> {
-            assert!(
-                RunEndSumKernel
-                    .aggregate(&aggregate, &array, &mut ctx)?
-                    .is_some()
-            );
+            let mut acc = aggregate.accumulator(array.dtype())?;
+            assert!(RunEndSumKernel.try_accumulate(acc.as_mut(), &array, &mut ctx)?);
             Ok(())
         })?;
 
@@ -244,17 +237,18 @@ fn empty_arrays_and_clipped_runs(
 fn decimal_kernel_declines() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let values = DecimalArray::from_iter([100i64, 200], DecimalDType::new(10, 2)).into_array();
-    let array = RunEnd::try_new(buffer![2u64, 4].into_array(), values, &mut ctx)?.into_array();
+    let array =
+        RunEnd::try_new(buffer![2u64, 4].into_array(), values.clone(), &mut ctx)?.into_array();
 
     for aggregate in [
         Sum.bind(NumericalAggregateOpts::default()),
         SumV2.bind(NumericalAggregateOpts::default()),
     ] {
-        assert!(
-            RunEndSumKernel
-                .aggregate(&aggregate, &array, &mut ctx)?
-                .is_none()
-        );
+        let mut acc = aggregate.accumulator(array.dtype())?;
+        acc.accumulate(&values, &mut ctx)?;
+        let before = acc.partial_scalar()?;
+        assert!(!RunEndSumKernel.try_accumulate(acc.as_mut(), &array, &mut ctx)?);
+        assert_eq!(acc.partial_scalar()?, before);
     }
 
     Ok(())

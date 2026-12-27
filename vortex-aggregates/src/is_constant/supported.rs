@@ -9,30 +9,15 @@
 //!
 //! [`is_constant`]: super::is_constant
 
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
-use vortex_array::scalar_fn::builtin::compare::comparable;
 
 /// Whether [`is_constant`] can examine arrays of `dtype` without an error.
 ///
-/// Struct and extension checks call `is_constant` on their children. List, fixed-size list, and
-/// map checks instead compare their elements with [`Compare`], so they require [`comparable`]
-/// elements, keys, and values. Union and variant arrays have no constant check.
+/// [`DType::holds`] checks every child of a nested dtype. An extension can claim equality only
+/// when its storage also holds [`Claim::Eq`], so the writer can use the same check for both.
 ///
-/// [`Compare`]: vortex_array::scalar_fn::builtin::compare::Compare
 /// [`is_constant`]: super::is_constant
 pub fn supports_is_constant(dtype: &DType) -> bool {
-    match dtype {
-        DType::Null
-        | DType::Bool(_)
-        | DType::Primitive(..)
-        | DType::Decimal(..)
-        | DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::FixedSizeBinary(..) => true,
-        DType::List(element, _) | DType::FixedSizeList(element, ..) => comparable(element),
-        DType::Map(map, _) => comparable(&map.key_dtype()) && comparable(&map.value_dtype()),
-        DType::Struct(fields, _) => fields.fields().all(|f| supports_is_constant(&f)),
-        DType::Extension(ext) => supports_is_constant(ext.storage_dtype()),
-        DType::Union(..) | DType::Variant(_) => false,
-    }
+    dtype.holds(Claim::Eq)
 }

@@ -61,6 +61,7 @@ type Fills = Arc<Mutex<Vec<Range<usize>>>>;
 /// records the rows it was asked for, and separately those it wrote into the output.
 struct Counter {
     block_offset: usize,
+    output_block_len: usize,
     validity: Mask,
     direct: bool,
     fills: Fills,
@@ -78,9 +79,19 @@ fn counter_with_output(
     block_offset: usize,
     direct: bool,
 ) -> (Box<dyn BlockSource>, Fills, Fills) {
+    counter_with_output_len(validity, block_offset, BLOCK_LEN, direct)
+}
+
+fn counter_with_output_len(
+    validity: Mask,
+    block_offset: usize,
+    output_block_len: usize,
+    direct: bool,
+) -> (Box<dyn BlockSource>, Fills, Fills) {
     let (fills, outputs) = (Fills::default(), Fills::default());
     let source = Counter {
         block_offset,
+        output_block_len,
         validity,
         direct,
         fills: Arc::clone(&fills),
@@ -118,6 +129,10 @@ impl BlockSource for Counter {
         self.direct.then_some(self as &mut dyn OutputBlockSource)
     }
 
+    fn output_block_len(&self) -> usize {
+        self.output_block_len
+    }
+
     fn block_offset(&self) -> usize {
         self.block_offset
     }
@@ -128,8 +143,13 @@ impl OutputBlockSource for Counter {
         &mut self,
         rows: Range<usize>,
         mut output: BlockOut<'a>,
-        _validity: &mut BlockValidity<'_>,
+        validity: &mut BlockValidity<'_>,
     ) -> VortexResult<Written<'a>> {
+        // A direct fill can read the last row even when it spans several blocks.
+        assert_eq!(
+            validity.is_valid(rows.len() - 1),
+            self.validity.value(rows.end - 1)
+        );
         self.fills.lock().push(rows.clone());
         self.outputs.lock().push(rows.clone());
         let values = rows.map(i32::try_from).collect::<Result<Vec<_>, _>>()?;
@@ -371,8 +391,8 @@ fn validity_edits_match_row_by_row(tc: TestCase) {
 #[case::in_place_then_output(
     vec![(add::<i32>(true), PType::I32),
          (add::<i32>(true), PType::I32)],
-    "block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 copy i32->i32 scratch0 -> output"
+    "block_op 0 in_place i32->i32 output -> output
+block_op 1 in_place i32->i32 output -> output"
 )]
 #[case::width_change(
     vec![(add::<i32>(true), PType::I32),
@@ -386,9 +406,9 @@ block_op 2 copy i64->i64 scratch1 -> output"
     vec![(add::<i32>(true), PType::I32),
          (Box::new(ToFloat), PType::F32),
          (add::<f32>(true), PType::F32)],
-    "block_op 0 in_place i32->i32 scratch0 -> scratch0
-block_op 1 in_place i32->f32 scratch0 -> scratch0
-block_op 2 copy f32->f32 scratch0 -> output"
+    "block_op 0 in_place i32->i32 output -> output
+block_op 1 in_place i32->f32 output -> output
+block_op 2 in_place f32->f32 output -> output"
 )]
 #[case::lone_op_overwrites_output_with_a_type_of_its_width(
     vec![(Box::new(ToFloat) as Box<dyn BlockOp>, PType::F32)],
@@ -508,4 +528,51 @@ fn patches_set_values_and_validity() -> VortexResult<()> {
     }));
     assert_arrays_eq!(output, expected, &mut ctx);
     Ok(())
+}
+
+/// A sliced source fills native chunks while ops edit validity one block at a time.
+#[test]
+fn direct_output_preserves_validity_across_blocks() -> VortexResult<()> {
+    let len = 9_000;
+    let offset = 17;
+    let chunk_len = 4 * BLOCK_LEN;
+    let mask = Mask::from_buffer(BitBuffer::collect_bool(len, |i| !i.is_multiple_of(13)));
+    let (source, fills, outputs) = counter_with_output_len(mask, offset, chunk_len, true);
+    let ops: Vec<(Box<dyn BlockOp>, PType)> = vec![
+        (add::<i32>(true), PType::I32),
+        (Box::new(NullEvery(7)), PType::I32),
+        (Box::new(ToFloat), PType::F32),
+    ];
+    let (output, trace) = run(program(source, len, ops), Nullability::Nullable)?;
+    assert_eq!(*fills.lock(), *outputs.lock());
+    assert_eq!(
+        *outputs.lock(),
+        vec![
+            0..(chunk_len - offset),
+            (chunk_len - offset)..(2 * chunk_len - offset),
+            (2 * chunk_len - offset)..len
+        ]
+    );
+    assert_eq!(
+        trace,
+        "drive ops=3 len=9000
+block_op 0 in_place i32->i32 output -> output
+block_op 1 in_place i32->i32 output -> output
+block_op 2 in_place i32->f32 output -> output"
+    );
+    let expected = PrimitiveArray::from_option_iter(
+        (0..len).map(|r| (!r.is_multiple_of(13) && !r.is_multiple_of(7)).then_some((r + 1) as f32)),
+    );
+    assert_arrays_eq!(output, expected, &mut ctx());
+    Ok(())
+}
+
+#[test]
+fn direct_output_rejects_invalid_chunk_lengths() {
+    for chunk_len in [0, BLOCK_LEN + 1] {
+        let (source, fills, _) = counter_with_output_len(Mask::new_true(1), 0, chunk_len, true);
+        let result = run(program(source, 1, vec![]), Nullability::NonNullable);
+        assert!(result.is_err_and(|err| err.to_string().contains("BlockSource::output_block_len")));
+        assert!(fills.lock().is_empty());
+    }
 }

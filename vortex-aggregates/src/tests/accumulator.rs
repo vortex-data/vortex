@@ -10,7 +10,6 @@ use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
 use vortex_array::aggregate_fn::AccumulatorRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -18,11 +17,13 @@ use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stats::StatsProvider;
@@ -45,13 +46,14 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 #[derive(Debug)]
 struct SentinelSumPartialKernel;
 impl DynAggregateKernel for SentinelSumPartialKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(Some(Scalar::primitive(42.0f64, Nullability::Nullable)))
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        accumulator.accumulate(&buffer![42.0f64].into_array(), ctx)?;
+        Ok(true)
     }
 }
 
@@ -63,6 +65,31 @@ fn dict_of_seven() -> ArrayRef {
     DictArray::try_new(buffer![0u32].into_array(), buffer![7.0f64].into_array())
         .expect("valid dictionary")
         .into_array()
+}
+
+#[test]
+fn native_kernel_handles_initial_and_intermediate_encodings() -> VortexResult<()> {
+    let session = fresh_session();
+    session
+        .get::<AggregateFnSession>()
+        .register_aggregate_kernel(Dict.id(), Some(Sum.id()), &SentinelSumPartialKernel);
+    let mut ctx = session.create_execution_ctx();
+    let input = StructArray::from_fields(&[("x", dict_of_seven())])?;
+    let projection = GetItem::try_new(input.into_array(), "x")?.into_array();
+    let mut acc = Accumulator::try_new(
+        Sum,
+        NumericalAggregateOpts::default(),
+        projection.dtype().clone(),
+    )?;
+
+    acc.accumulate(&dict_of_seven(), &mut ctx)?;
+    acc.accumulate(&projection, &mut ctx)?;
+
+    assert_eq!(
+        acc.finish()?,
+        Scalar::primitive(84.0f64, Nullability::Nullable)
+    );
+    Ok(())
 }
 
 #[test]

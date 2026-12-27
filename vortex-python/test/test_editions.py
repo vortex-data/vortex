@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+import io
+
 import pyarrow as pa
 import pytest
 
@@ -8,6 +10,7 @@ import vortex as vx
 
 # Readers before the `vortex.zoned` layout, for example Vortex 0.73, can read this edition.
 OLD_READER_EDITION = "core2025.10.0"
+UNSTABLE_EDITION = "unstable"
 
 
 def table() -> pa.Table:
@@ -51,6 +54,37 @@ def test_write_with_edition_writes_legacy_zone_maps(tmp_path):
     assert vx.open(path).scan().read_all().to_arrow_table().to_pylist() == table().to_pylist()
 
 
+@pytest.mark.parametrize("use_options", [False, True])
+def test_write_combines_editions(tmp_path, use_options):
+    path = str(tmp_path / "mixed.vortex")
+    source = pa.table({"id": range(50_000), "elapsed": pa.array(range(50_000), type=pa.duration("us"))})
+    editions = [OLD_READER_EDITION, UNSTABLE_EDITION]
+
+    if use_options:
+        vx.io.VortexWriteOptions.compact().with_edition(editions).write(source, path)
+    else:
+        vx.io.write(source, path, edition=editions)
+
+    # The legacy layout requires the older core selection and duration requires unstable.
+    assert layout_ids(path) == {b"vortex.stats"}
+    assert vx.open(path).to_arrow().read_all().equals(source)
+    with pytest.raises(RuntimeError, match="vortex.duration not permitted"):
+        vx.io.write(source, path)
+
+
+def test_write_to_combines_editions():
+    source = pa.table({"elapsed": pa.array([1, None], type=pa.duration("us"))})
+    editions = (UNSTABLE_EDITION, "preview")
+    with io.BytesIO() as output:
+        vx.io.write_to(source, output, edition=editions)
+        assert vx.open_readable(output).to_arrow().read_all().equals(source)
+
+    options = vx.io.VortexWriteOptions.default().with_edition(editions[0])
+    with io.BytesIO() as output:
+        options.with_edition(editions[1]).write_to(source, output)
+        assert vx.open_readable(output).to_arrow().read_all().equals(source)
+
+
 def test_write_without_edition_uses_zoned_layout(tmp_path):
     path = str(tmp_path / "new.vortex")
 
@@ -76,6 +110,15 @@ def test_rejected_edition_write_leaves_target_untouched(tmp_path, existing):
         assert not path.exists()
 
 
-def test_unknown_edition_is_rejected():
-    with pytest.raises(ValueError, match="Unknown Vortex edition"):
-        vx.io.VortexWriteOptions.default().with_edition("core1999.01.0")
+def test_preview_keeps_default_core_formats(tmp_path):
+    path = str(tmp_path / "preview.vortex")
+
+    vx.io.write(table(), path, edition="preview")
+
+    assert b"vortex.zoned" in layout_ids(path)
+
+
+@pytest.mark.parametrize("edition", ["core1999.01.0", [UNSTABLE_EDITION, "core1999.01.0"]])
+def test_unknown_edition_is_rejected(edition):
+    with pytest.raises(ValueError, match=r"Unknown Vortex edition: core1999\.01\.0"):
+        vx.io.VortexWriteOptions.default().with_edition(edition)

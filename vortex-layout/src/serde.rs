@@ -131,7 +131,7 @@ impl VerifiedLayout {
                 self.layout_ctx.clone(),
                 layouts.clone(),
                 allow_unknown,
-                session.clone(),
+                session.downgrade(),
             )
         };
 

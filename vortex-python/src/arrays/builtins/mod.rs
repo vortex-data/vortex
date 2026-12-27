@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 pub(crate) use struct_::*;
 use vortex::array::arrays::Bool;
 use vortex::array::arrays::Extension;
+use vortex::array::arrays::FixedSizeBinary;
 use vortex::array::arrays::FixedSizeList;
 use vortex::array::arrays::List;
 use vortex::array::arrays::Null;
@@ -63,6 +64,14 @@ pub(crate) struct PyVarBinViewArray;
 
 impl EncodingSubclass for PyVarBinViewArray {
     type VTable = VarBinView;
+}
+
+/// An array with the `vortex.fixed_size_binary` encoding.
+#[pyclass(name = "FixedSizeBinaryArray", module = "vortex", extends=PyNativeArray, frozen)]
+pub(crate) struct PyFixedSizeBinaryArray;
+
+impl EncodingSubclass for PyFixedSizeBinaryArray {
+    type VTable = FixedSizeBinary;
 }
 
 /// Concrete class for arrays with `vortex.list` encoding.

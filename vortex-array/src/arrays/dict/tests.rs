@@ -8,6 +8,8 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::DictArray;
+use super::execute::take_canonical;
+use crate::CanonicalView;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
@@ -17,6 +19,7 @@ use crate::arrays::ListArray;
 use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinArray;
+use crate::arrays::VarBinViewArray;
 use crate::assert_arrays_eq;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
@@ -224,4 +227,21 @@ fn canonicalize_constant_null_code() -> VortexResult<()> {
         &mut ctx
     );
     Ok(())
+}
+
+#[test]
+fn take_canonical_varbinview_propagates_err() {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = VarBinViewArray::from_iter(
+        ["alpha", "beta"].map(Some),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let err = take_canonical(
+        CanonicalView::VarBinView(values.as_view()),
+        PrimitiveArray::from_iter([0.0f32]).as_view(),
+        false,
+        &mut ctx,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid indices dtype"), "{err}");
 }

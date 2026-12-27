@@ -19,6 +19,21 @@ Run CMake/CTest commands inside that shell. GPU AMI provisioning uses the same m
 lockfile. After changing dependencies, run `pixi lock --manifest-path vortex-cuda/pixi.toml`
 with Pixi 0.84.2.
 
+## Benchmark clocks
+
+`filter_cuda`, `offsets_cuda`, `arrow_binary_cuda`, `list_view_cuda`, `fsst_cuda`, and
+`onpair_cuda` keep their original Criterion IDs and kernel timing by default. To measure
+an entire operation, set `VORTEX_CUDA_BENCH_CLOCK` to `device_span` (elapsed time on the
+active stream, including idle gaps) or `wall_sync` (caller latency until output is ready).
+These modes have distinct benchmark IDs. Both start after fixture setup and stream drain,
+use the normal launch strategy, and stop before the caller releases the result. Transfers,
+allocations, and required host readbacks performed by the operation itself remain inside.
+For example:
+
+```sh
+VORTEX_CUDA_BENCH_CLOCK=wall_sync cargo bench -p vortex-cuda --bench offsets_cuda
+```
+
 ## Arrow Device export
 
 Key files:

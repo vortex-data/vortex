@@ -50,6 +50,7 @@ pub mod select;
 pub mod strpos;
 pub mod variant_get;
 pub mod variant_pack;
+pub mod variant_shred;
 pub mod zip;
 
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub fn initialize(session: &VortexSession) {
     like::initialize(session);
     list_contains::initialize(session);
     variant_get::initialize(session);
+    variant_shred::initialize(session);
     zip::initialize(session);
     pruning::initialize(session);
     session.register_scalar_fn(byte_length::ByteLength);

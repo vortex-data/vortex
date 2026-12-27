@@ -6,11 +6,11 @@
 #![expect(clippy::unwrap_used)]
 
 mod bench_config;
+mod operation_timing;
 mod timed_launch_strategy;
 
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::BenchmarkId;
@@ -41,7 +41,8 @@ use vortex_cuda_macros::cuda_not_available;
 use vortex_fsst::FSSTSymbolTable;
 use vortex_fsst::test_utils::make_fsst_clickbench_urls;
 
-use crate::timed_launch_strategy::TimedLaunchStrategy;
+use crate::operation_timing::Clock;
+use crate::operation_timing::OperationTimer;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -121,7 +122,8 @@ fn make_fixture(n: usize) -> FSSTBenchFixture {
 }
 
 fn benchmark_fsst_cuda_decompress(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda");
+    let clock = Clock::from_env();
+    let mut group = c.benchmark_group(clock.group("cuda"));
 
     for &(n, len_str) in BENCH_SIZES {
         let fixture = make_fixture(n);
@@ -132,19 +134,20 @@ fn benchmark_fsst_cuda_decompress(c: &mut Criterion) {
             &fixture.utf8,
             |b, fsst_array| {
                 b.iter_custom(|iters| {
-                    let timed = TimedLaunchStrategy::default();
-                    let timer = timed.timer();
-
-                    let mut cuda_ctx =
-                        CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
-                            .vortex_expect("failed to create execution context")
-                            .with_dispatch_mode(CudaDispatchMode::StandaloneOnly)
-                            .with_launch_strategy(Arc::new(timed));
-
+                    let cuda_ctx = CudaSession::create_execution_ctx(&vortex_cuda::cuda_session())
+                        .vortex_expect("failed to create execution context")
+                        .with_dispatch_mode(CudaDispatchMode::StandaloneOnly);
+                    let (timer, mut cuda_ctx) = OperationTimer::new(clock, cuda_ctx);
+                    let mut total = Duration::ZERO;
                     for _ in 0..iters {
-                        block_on(fsst_array.clone().execute_cuda(&mut cuda_ctx)).unwrap();
+                        let (duration, output) = timer.measure(&mut cuda_ctx, |ctx| {
+                            block_on(fsst_array.clone().execute_cuda(ctx))
+                                .vortex_expect("decompress FSST array")
+                        });
+                        total += duration;
+                        drop(output);
                     }
-                    Duration::from_nanos(timer.load(Ordering::Relaxed))
+                    total
                 });
             },
         );
@@ -173,22 +176,20 @@ fn benchmark_fsst_cuda_decompress(c: &mut Criterion) {
         ] {
             group.bench_with_input(BenchmarkId::new(name, len_str), array, |b, array| {
                 b.iter_custom(|iters| {
-                    let timed = TimedLaunchStrategy::default();
-                    let timer = timed.timer();
-
-                    let mut cuda_ctx = CudaSession::create_execution_ctx(session_for(layout))
+                    let cuda_ctx = CudaSession::create_execution_ctx(session_for(layout))
                         .vortex_expect("failed to create execution context")
-                        .with_dispatch_mode(CudaDispatchMode::StandaloneOnly)
-                        .with_launch_strategy(Arc::new(timed));
-
+                        .with_dispatch_mode(CudaDispatchMode::StandaloneOnly);
+                    let (timer, mut cuda_ctx) = OperationTimer::new(clock, cuda_ctx);
+                    let mut total = Duration::ZERO;
                     for _ in 0..iters {
-                        let mut exported =
-                            block_on((*array).clone().export_device_array(&mut cuda_ctx))
-                                .vortex_expect("export FSST device array");
+                        let (duration, mut exported) = timer.measure(&mut cuda_ctx, |ctx| {
+                            block_on((*array).clone().export_device_array(ctx))
+                                .vortex_expect("export FSST device array")
+                        });
+                        total += duration;
                         release_device_array(&mut exported);
                     }
-
-                    Duration::from_nanos(timer.load(Ordering::Relaxed))
+                    total
                 });
             });
         }

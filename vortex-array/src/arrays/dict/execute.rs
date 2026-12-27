@@ -58,7 +58,7 @@ pub(crate) fn take_canonical(
         CanonicalView::Bool(a) => Canonical::Bool(take_bool(a, codes, ctx)?),
         CanonicalView::Primitive(a) => Canonical::Primitive(take_primitive(a, codes, ctx)?),
         CanonicalView::Decimal(a) => Canonical::Decimal(take_decimal(a, codes, ctx)?),
-        CanonicalView::VarBinView(a) => Canonical::VarBinView(take_varbinview(a, codes, ctx)),
+        CanonicalView::VarBinView(a) => Canonical::VarBinView(take_varbinview(a, codes, ctx)?),
         CanonicalView::FixedSizeBinary(a) => {
             Canonical::FixedSizeBinary(take_fixed_size_binary(a, codes, ctx)?)
         }
@@ -137,13 +137,12 @@ fn take_varbinview(
     array: ArrayView<'_, VarBinView>,
     codes: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
-) -> VarBinViewArray {
+) -> VortexResult<VarBinViewArray> {
     let codes_ref = codes.array();
-    <VarBinView as TakeExecute>::take(array, codes_ref, ctx)
-        .vortex_expect("take varbinview array")
+    Ok(<VarBinView as TakeExecute>::take(array, codes_ref, ctx)?
         .vortex_expect("take varbinview should not return None")
         .as_::<VarBinView>()
-        .into_owned()
+        .into_owned())
 }
 
 fn take_listview(

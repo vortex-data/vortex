@@ -77,10 +77,10 @@ impl QueryResultRef {
     pub fn column_type(&self, col_idx: usize) -> LogicalType {
         let dtype = unsafe { cpp::duckdb_column_type(self.as_ptr(), col_idx as u64) };
         if dtype == DUCKDB_TYPE::DUCKDB_TYPE_DECIMAL {
-            let lt = unsafe { cpp::duckdb_column_logical_type(self.as_ptr(), col_idx as u64) };
+            let mut lt = unsafe { cpp::duckdb_column_logical_type(self.as_ptr(), col_idx as u64) };
             let precision = unsafe { cpp::duckdb_decimal_width(lt) };
             let scale = unsafe { cpp::duckdb_decimal_scale(lt) };
-
+            unsafe { cpp::duckdb_destroy_logical_type(&raw mut lt) };
             LogicalType::decimal_type(precision, scale).vortex_expect("valid decimal")
         } else {
             LogicalType::new(dtype)

@@ -38,6 +38,7 @@ pub use import_nullability::level_validity;
 mod iter;
 mod null_buffer;
 mod options;
+mod ordered_dictionary;
 mod run_end_import;
 
 mod scalar;

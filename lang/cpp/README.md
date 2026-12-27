@@ -148,7 +148,7 @@ Set the nightly explicitly when reusing a stable build tree. To instrument Rust'
 install `rust-src` for that nightly and add `-DVORTEX_SANITIZE_RUST_STD=ON` alongside a Rust sanitizer.
 
 Flags instrument Vortex, targets linking it, and Cargo's native library dependencies—not Cargo's
-build tools or FetchContent dependencies. CUDA device code, the CUB helper, and nvCOMP are excluded.
+build tools or FetchContent dependencies. CUDA device code and nvCOMP are excluded.
 
 ### Coverage
 
@@ -168,7 +168,7 @@ Coverage instrumentation stays off Cargo's build tools.
 Requires Linux, a CUDA toolkit (`CUDAToolkit_ROOT` if needed), and libclang.
 The build downloads the pinned CUDA 12 nvCOMP SDK if uncached.
 
-`CMAKE_CUDA_ARCHITECTURES` controls both Vortex kernels and CUB. For example:
+`CMAKE_CUDA_ARCHITECTURES` selects the architectures for Vortex kernels. For example:
 
 ```sh
 cmake -S lang/cpp -B build/cpp-cuda -DVORTEX_ENABLE_CUDA=ON \
@@ -195,8 +195,7 @@ This does not retarget the prebuilt nvCOMP SDK.
 
 - Kernel sources are generated in the checkout. Compiled kernels live in Cargo's build directory
   and are embedded in the archive as fat binaries.
-- CMake does not stage CUDA dependency libraries. `libvortex_cub.so` must remain at its Cargo build path
-  or beside the executable. `libnvcomp.so` is loaded from its original Cargo build path.
+- CMake does not stage `libnvcomp.so`; it is loaded from its original Cargo build path.
 - CUDA operations require a compatible NVIDIA driver and an accessible GPU.
 
 End-to-end cuDF integration, GCC 14, Conda compiler wrappers, and glibc 2.28 remain unvalidated.

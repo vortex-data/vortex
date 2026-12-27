@@ -12,22 +12,21 @@ use vortex::array::arrays::ConstantArray;
 use vortex::array::arrays::PrimitiveArray;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
-use vortex::array::match_each_integer_ptype;
-use vortex::array::validity::Validity;
+use vortex::buffer::Alignment;
 use vortex::dtype::DType;
-use vortex::dtype::NativePType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
 use vortex::encodings::datetime_parts::DateTimeParts;
 use vortex::encodings::datetime_parts::DateTimePartsArraySlotsExt;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
+use vortex::error::vortex_ensure;
+use vortex::error::vortex_ensure_eq;
 use vortex::error::vortex_err;
 use vortex::extension::datetime::TimeUnit;
 use vortex::extension::datetime::Timestamp;
 use vortex::scalar::Scalar;
 use vortex::temporal::arrays::TemporalArray;
-use vortex_cuda_driver::DeviceRepr;
 use vortex_cuda_driver::PushKernelArg;
 
 use crate::CudaBufferExt;
@@ -55,8 +54,7 @@ impl CudaExecute for DateTimePartsExecutor {
             .try_downcast::<DateTimeParts>()
             .map_err(|_| vortex_err!("Expected DateTimePartsArray"))?;
 
-        // Extract the temporal metadata from the dtype
-        let DType::Extension(ext) = array.dtype().clone() else {
+        let DType::Extension(ext) = array.dtype() else {
             vortex_bail!("DateTimePartsArray dtype must be an Extension type")
         };
 
@@ -88,7 +86,7 @@ impl CudaExecute for DateTimePartsExecutor {
             ));
         }
 
-        let divisor: i64 = match options.unit {
+        let divisor = match time_unit {
             TimeUnit::Nanoseconds => 1_000_000_000,
             TimeUnit::Microseconds => 1_000_000,
             TimeUnit::Milliseconds => 1_000,
@@ -98,88 +96,69 @@ impl CudaExecute for DateTimePartsExecutor {
             }
         };
 
-        let days_canonical = array.days().clone().execute_cuda(ctx).await?;
-        let seconds_canonical = array.seconds().clone().execute_cuda(ctx).await?;
-        let subseconds_canonical = array.subseconds().clone().execute_cuda(ctx).await?;
-
-        let days_prim = days_canonical.into_primitive();
-
-        // TODO(0ax1): Figure out how to handle constant arrays in CUDA kernels.
-        let seconds_prim = seconds_canonical.into_primitive();
-        let subseconds_prim = subseconds_canonical.into_primitive();
-
-        let days_ptype = days_prim.ptype();
-        let seconds_ptype = seconds_prim.ptype();
-        let subseconds_ptype = subseconds_prim.ptype();
-
-        match_each_integer_ptype!(days_ptype, |DaysT| {
-            match_each_integer_ptype!(seconds_ptype, |SecondsT| {
-                match_each_integer_ptype!(subseconds_ptype, |SubsecondsT| {
-                    decode_datetimeparts_typed::<DaysT, SecondsT, SubsecondsT>(
-                        days_prim,
-                        seconds_prim,
-                        subseconds_prim,
-                        divisor,
-                        time_unit,
-                        time_zone,
-                        validity,
-                        ctx,
-                    )
-                    .await
-                })
-            })
-        })
+        let days = array.days().clone().execute_cuda(ctx).await?;
+        let seconds = array.seconds().clone().execute_cuda(ctx).await?;
+        let subseconds = array.subseconds().clone().execute_cuda(ctx).await?;
+        let output = launch_datetimeparts(
+            days.into_primitive(),
+            seconds.into_primitive(),
+            subseconds.into_primitive(),
+            output_len,
+            divisor,
+            ctx,
+        )?;
+        let storage = PrimitiveArray::from_buffer_handle(output, PType::I64, validity);
+        Ok(Canonical::Extension(
+            TemporalArray::new_timestamp(storage.into_array(), time_unit, time_zone).into(),
+        ))
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn decode_datetimeparts_typed<DaysT, SecondsT, SubsecondsT>(
+fn component_on_device(
+    component: PrimitiveArray,
+    len: usize,
+    ctx: &CudaExecutionCtx,
+) -> VortexResult<(PType, BufferHandle)> {
+    let PrimitiveDataParts { ptype, buffer, .. } = component.into_data_parts();
+    vortex_ensure!(
+        ptype.is_int(),
+        "Expected an integer DateTimeParts component, got {ptype}"
+    );
+    let width = ptype.byte_width();
+    let expected_bytes = len.checked_mul(width).ok_or_else(|| {
+        vortex_err!("DateTimeParts buffer size overflow for {len} {ptype} values")
+    })?;
+    vortex_ensure_eq!(buffer.len(), expected_bytes);
+
+    let device = ctx.ensure_on_device(buffer)?;
+    vortex_ensure!(
+        device.is_ptr_aligned(Alignment::new(width)),
+        "Misaligned DateTimeParts buffer for {ptype}"
+    );
+    Ok((ptype, device))
+}
+
+fn launch_datetimeparts(
     days: PrimitiveArray,
     seconds: PrimitiveArray,
     subseconds: PrimitiveArray,
+    output_len: usize,
     divisor: i64,
-    time_unit: TimeUnit,
-    time_zone: Option<Arc<str>>,
-    validity: Validity,
     ctx: &mut CudaExecutionCtx,
-) -> VortexResult<Canonical>
-where
-    DaysT: NativePType + DeviceRepr,
-    SecondsT: NativePType + DeviceRepr,
-    SubsecondsT: NativePType + DeviceRepr,
-{
-    let output_len = days.len();
+) -> VortexResult<BufferHandle> {
+    let (days_ptype, days) = component_on_device(days, output_len, ctx)?;
+    let (seconds_ptype, seconds) = component_on_device(seconds, output_len, ctx)?;
+    let (subseconds_ptype, subseconds) = component_on_device(subseconds, output_len, ctx)?;
 
-    let PrimitiveDataParts {
-        buffer: days_buffer,
-        ..
-    } = days.into_data_parts();
-    let PrimitiveDataParts {
-        buffer: seconds_buffer,
-        ..
-    } = seconds.into_data_parts();
-    let PrimitiveDataParts {
-        buffer: subseconds_buffer,
-        ..
-    } = subseconds.into_data_parts();
-
-    // Move buffers to device if not already there
-    let days_device = ctx.ensure_on_device(days_buffer)?;
-    let seconds_device = ctx.ensure_on_device(seconds_buffer)?;
-    let subseconds_device = ctx.ensure_on_device(subseconds_buffer)?;
-
-    // Allocate output buffer
-    let mut output_slice = ctx.device_alloc::<i64>(output_len)?;
-
-    let days_view = days_device.cuda_view::<DaysT>()?;
-    let seconds_view = seconds_device.cuda_view::<SecondsT>()?;
-    let subseconds_view = subseconds_device.cuda_view::<SubsecondsT>()?;
-
+    // The kernel specialization determines how to read each pointer. Byte views keep reads tracked.
     let cuda_function = ctx.load_function(
         "date_time_parts",
-        &[DaysT::PTYPE, SecondsT::PTYPE, SubsecondsT::PTYPE],
+        &[days_ptype, seconds_ptype, subseconds_ptype],
     )?;
-
+    let days_view = days.cuda_view::<u8>()?;
+    let seconds_view = seconds.cuda_view::<u8>()?;
+    let subseconds_view = subseconds.cuda_view::<u8>()?;
+    let mut output_slice = ctx.device_alloc::<i64>(output_len)?;
     let array_len_u64 = output_len as u64;
 
     ctx.launch_kernel(&cuda_function, output_len, |args| {
@@ -192,12 +171,7 @@ where
     })?;
 
     let output_device = CudaDeviceBuffer::new(output_slice)?;
-    let output_buffer = BufferHandle::new_device(Arc::new(output_device));
-    let output_primitive = PrimitiveArray::from_buffer_handle(output_buffer, PType::I64, validity);
-
-    Ok(Canonical::Extension(
-        TemporalArray::new_timestamp(output_primitive.into_array(), time_unit, time_zone).into(),
-    ))
+    Ok(BufferHandle::new_device(Arc::new(output_device)))
 }
 
 #[cfg(test)]

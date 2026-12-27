@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::LazyLock;
+
 use hegel::TestCase;
 use hegel::generators as gs;
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
+use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
@@ -23,6 +26,18 @@ use crate::patches::Patches;
 use crate::scalar_fn::builtin::compare::CompareKernel;
 use crate::scalar_fn::builtin::operators::CompareOperator;
 
+static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+static BASES: LazyLock<[(Vec<Option<i32>>, ArrayRef); 2]> = LazyLock::new(|| {
+    [1024, 65536].map(|boundary| {
+        let rows: Vec<_> = (0..boundary + 1025)
+            .map(|i| (i % 5 != 0).then_some(i % 11))
+            .collect();
+        let base = PrimitiveArray::from_option_iter(rows.iter().copied()).into_array();
+        (rows, base)
+    })
+});
+
 struct Fixture {
     array: PatchedArray,
     expected: Vec<Option<i32>>,
@@ -30,8 +45,9 @@ struct Fixture {
 }
 
 fn fixture(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<Fixture> {
-    let boundary = if tc.draw(gs::booleans()) { 65536 } else { 1024 };
-    let len = boundary + 1025;
+    let (mut rows, base) = BASES[usize::from(tc.draw(gs::booleans()))].clone();
+    let len = rows.len();
+    let boundary = len - 1025;
     let pivot = tc.draw(gs::integers::<usize>().max_value(len - 1));
     let mut positions = tc.draw(gs::vecs(gs::integers::<usize>().max_value(len - 1)).max_size(30));
     positions.extend([
@@ -47,10 +63,6 @@ fn fixture(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<Fixture> {
     ]);
     positions.sort_unstable();
     positions.dedup();
-    let mut rows: Vec<_> = (0..len)
-        .map(|i| (i % 5 != 0).then_some(i32::try_from(i % 11).unwrap()))
-        .collect();
-    let base = PrimitiveArray::from_option_iter(rows.iter().copied()).into_array();
     let values: Vec<_> = positions
         .iter()
         .enumerate()
@@ -99,7 +111,7 @@ fn fixture(tc: &TestCase, ctx: &mut ExecutionCtx) -> VortexResult<Fixture> {
 
 #[vortex_hegel::test]
 fn nested_slice(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
     assert_arrays_eq!(
         f.array,
@@ -124,7 +136,7 @@ fn nested_slice(tc: TestCase) {
 
 #[vortex_hegel::test]
 fn scalar_lookup(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
     let dense = PrimitiveArray::from_option_iter(f.expected.iter().copied());
     for row in [
@@ -141,7 +153,7 @@ fn scalar_lookup(tc: TestCase) {
 
 #[vortex_hegel::test]
 fn replacement_validity(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let f = fixture(&tc, &mut ctx).unwrap();
     assert_eq!(
         f.array
@@ -155,7 +167,7 @@ fn replacement_validity(tc: TestCase) {
 
 #[vortex_hegel::test]
 fn take(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let Fixture {
         array,
         expected,
@@ -189,7 +201,7 @@ fn take(tc: TestCase) {
 
 #[vortex_hegel::test]
 fn filter(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let Fixture {
         array, expected, ..
     } = fixture(&tc, &mut ctx).unwrap();
@@ -207,7 +219,7 @@ fn filter(tc: TestCase) {
 
 #[vortex_hegel::test]
 fn compare(tc: TestCase) {
-    let mut ctx = VortexSession::empty().create_execution_ctx();
+    let mut ctx = SESSION.create_execution_ctx();
     let Fixture {
         array, expected, ..
     } = fixture(&tc, &mut ctx).unwrap();

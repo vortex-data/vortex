@@ -35,6 +35,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 
+use crate::layouts::variant::contains_variant;
 use crate::layouts::zoned::MAX_IS_TRUNCATED;
 use crate::layouts::zoned::MIN_IS_TRUNCATED;
 
@@ -54,14 +55,12 @@ pub(crate) struct LegacyStatsAccumulator {
 
 impl LegacyStatsAccumulator {
     pub(crate) fn new(dtype: &DType) -> Self {
-        if matches!(dtype, DType::Variant(_)) {
-            return Self {
-                builders: Vec::new(),
-                length: 0,
-            };
-        }
-
-        let builders = LEGACY_ZONE_STATS
+        let stats = if contains_variant(dtype) {
+            &[Stat::NullCount][..]
+        } else {
+            LEGACY_ZONE_STATS
+        };
+        let builders = stats
             .iter()
             .filter_map(|&stat| {
                 stat.dtype(dtype)

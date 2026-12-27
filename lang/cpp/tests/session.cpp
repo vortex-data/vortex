@@ -30,7 +30,8 @@ TEST_CASE("Session enables a named edition", "[session]") {
     const std::string_view text = VX_EDITION_CORE_2025_10_0 " suffix";
     REQUIRE_NOTHROW(session.enable_edition(text.substr(0, text.find(' '))));
     REQUIRE_NOTHROW(session.enable_edition(VX_EDITION_DEFAULT_CORE));
-    REQUIRE_NOTHROW(session.enable_edition(VX_EDITION_DEFAULT_PREVIEW));
+    REQUIRE_NOTHROW(session.enable_edition(VX_EDITION_PREVIEW));
+    REQUIRE_NOTHROW(session.enable_edition(VX_EDITION_UNSTABLE));
     REQUIRE_THROWS_AS(session.enable_edition("unknown-edition"), VortexException);
 }
 } // namespace

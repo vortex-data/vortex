@@ -79,11 +79,11 @@ forbids, or a custom strategy can choose an unsupported layout. The
 selection.
 
 [Draft editions](versioning/editions.md#draft-editions) have no frozen compatibility guarantee,
-and their members can change or be removed. The
-[unstable edition](versioning/editions.md#unstable), `UNSTABLE`, is a draft that never
-freezes, so the wire contracts of its members can also change under existing IDs. It accepts
-plugin-defined members. Readers need matching implementations for those formats. Custom wire formats
-written with edition checks disabled also fall outside the guarantee.
+and their members can change or be removed. Two drafts never freeze.
+[`preview`](versioning/editions.md#preview) holds settled wire contracts for broader testing.
+[`unstable`](versioning/editions.md#unstable) accepts experimental formats from Vortex and plugins.
+Their wire contracts can change under existing IDs, so readers need matching implementations.
+Custom wire formats written with edition checks disabled also fall outside the guarantee.
 
 ## Upgrades
 

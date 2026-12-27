@@ -86,7 +86,7 @@ impl Scheme for ALPScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: encoded ints=0, which carry the validity; patches, kept, from 1 on.
+    /// Children: encoded ints=0, which carry the validity; patches from 1 on.
     fn encode(
         &self,
         data: &ArrayAndStats,
@@ -108,7 +108,7 @@ impl ALPScheme {
         let alp_stats = alp_encoded.as_array().statistics().to_owned();
         let exponents = alp_encoded.exponents();
 
-        let (patches, keep) = KeptPatches::new(
+        let (patches, children) = KeptPatches::new(
             self,
             1,
             data.array(),
@@ -116,18 +116,16 @@ impl ALPScheme {
             patched,
             exec_ctx,
         )?;
-        Ok(Encoded::new(
-            vec![Child::new(self, 0, alp_encoded.encoded().clone())],
-            keep,
-            move |children, _| {
-                let [encoded] = children.compressed()?;
-                let array = patches.build(children, |patches| {
-                    Ok(ALP::new(encoded, exponents, patches).into_array())
-                })?;
-                array.statistics().set_all(alp_stats);
-                Ok(array)
-            },
-        ))
+        let mut compress = vec![Child::new(self, 0, alp_encoded.encoded().clone())];
+        compress.extend(children.compress);
+        Ok(Encoded::new(compress, children.keep, move |children, _| {
+            let [encoded] = children.compressed()?;
+            let array = patches.build(children, |patches| {
+                Ok(ALP::new(encoded, exponents, patches).into_array())
+            })?;
+            array.statistics().set_all(alp_stats);
+            Ok(array)
+        }))
     }
 }
 
@@ -144,8 +142,9 @@ impl Scheme for PatchedALPScheme {
     fn produced_encodings(&self) -> Vec<ArrayId> {
         vec![ALP.id(), float_patches_id()]
     }
+    /// Children: encoded_ints=0, patch values=1.
     fn num_children(&self) -> usize {
-        ALPScheme.num_children()
+        2
     }
     fn expected_compression_ratio(
         &self,

@@ -164,11 +164,13 @@ fn layout_to_json(session: &VortexSession, layout: LayoutRef) -> VortexResult<La
         })
         .collect::<VortexResult<Vec<_>>>()?;
 
+    // The ID and the metadata are those the file stores for the layout.
+    let serialized = session.layout_serialize(layout.as_ref())?;
     Ok(LayoutTreeNode {
-        encoding: layout.encoding_id().to_string(),
+        encoding: serialized.serialized_id.to_string(),
         dtype: layout.dtype().to_string(),
         row_count: layout.row_count(),
-        metadata_bytes: session.layout_serialize(layout.as_ref())?.metadata.len(),
+        metadata_bytes: serialized.metadata.len(),
         segment_ids: layout.segment_ids().iter().map(|s| **s).collect(),
         children: children_json,
     })

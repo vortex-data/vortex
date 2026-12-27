@@ -186,8 +186,14 @@ impl PlanParentReduceRule<Eval> for EvalEvalRule {
                 changed: true,
             })
         })?;
-        // We want to fold repeated expressions like ($.a).b -> $.a.b.
-        let expr = expr.into_inner().optimize()?;
+        // We want to fold repeated expressions like ($.a).b -> $.a.b, wherever they are in the
+        // expression: under a comparison, say, in a filter. Keep the parent's declared dtype when
+        // optimization narrows nullability.
+        let expr = expr.into_inner();
+        let expr = match expr.try_optimize_recursive()? {
+            Some(optimized) if optimized.dtype() == parent.dtype() => optimized,
+            _ => expr,
+        };
         let plan = EvalPlan::try_new(expr, child.child_plan()?)?;
         Ok(Some(plan.into_plan()))
     }

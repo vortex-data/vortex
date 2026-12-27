@@ -15,6 +15,7 @@ use vortex_array::dtype::FieldName;
 use vortex_array::expr::display::DisplayTreeExpr;
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -167,6 +168,9 @@ impl Expression {
                 scalar_fn,
                 children,
             } => {
+                scalar_fn
+                    .signature()
+                    .validate_literals(children, Self::is::<Literal>)?;
                 let dtypes: Vec<_> = children
                     .iter()
                     .map(|c| c.return_dtype(scope))

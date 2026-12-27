@@ -23,11 +23,10 @@ use vortex_functions::select::Select;
 ///
 /// # Annotation Rules
 ///
-/// - **[`Select`]**: Returns the included field names if the child is [`BoundExpression::Root`].
-/// - **[`GetItem`] on the root**: Returns `[field_name]` if the child is [`BoundExpression::Root`].
-/// - **[`BoundExpression::Root`]**: Returns all field names from `scope` (conservative
-///   over-approximation).
-/// - **Everything else**: Returns empty (annotations aggregate from children automatically).
+/// - [`Select`] on the scope root returns the included field names.
+/// - [`GetItem`] on the scope root returns `[field_name]`.
+/// - The scope root returns all field names from `scope` (conservative over-approximation).
+/// - Other nodes contribute only the annotations from their children.
 ///
 /// # Example
 ///

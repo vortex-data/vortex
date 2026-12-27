@@ -3,15 +3,12 @@
 
 //! CUDA executor for OnPair decompression.
 //!
-//! Decoding runs entirely on the GPU. A sliced array keeps its whole `codes`
-//! child, so the lightweight prefix sweep covers the retained stream, while
-//! the dictionary gather/scatter and output allocation cover only the visible
-//! token window:
+//! A slice retains its whole `codes` child. The GPU counts decoded bytes across that
+//! stream to locate the slice, but allocates and writes bytes only for the visible window:
 //!
-//! 1. `onpair_batch_offsets` (in the CUB shim) regenerates the per-batch
-//!    output offsets (`chunk_offsets`) the decode kernel positions its writes
-//!    with: one fused sweep reduces every 128-token batch's decoded size and
-//!    exclusive-scans the sizes in-kernel via decoupled look-back.
+//! 1. `onpair_batch_offsets` computes the byte offset preceding each 128-token
+//!    batch, followed by the total decoded size. The decode kernel uses these
+//!    offsets (`chunk_offsets`) to position its writes.
 //! 2. `onpair_window_offsets` reads this array's token window from the
 //!    device-resident `codes_offsets` child — the offsets are nondecreasing,
 //!    so the window's min and max are its first and last elements — and
@@ -83,19 +80,17 @@ use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::arrow::I32Offsets;
 use crate::arrow::i32_offsets_from_lengths;
-use crate::cub::onpair_batch_offsets;
 use crate::executor::CudaArrayExt;
 use crate::executor::CudaExecute;
 use crate::executor::CudaExecutionCtx;
 use crate::kernel::checked_grid_dim_x;
 use crate::kernel::encodings::DecodedVarBin;
+use crate::onpair_offsets::TOKENS_PER_BATCH;
+use crate::onpair_offsets::onpair_batch_offsets;
 
 // The kernels fix the dictionary row stride at 16 bytes (two `uint2` reads).
 const _: () = assert!(MAX_TOKEN_SIZE == 16);
 
-/// Tokens per decode batch: one decode-kernel warp emits 128 tokens (4 per
-/// thread). Must match `ONPAIR_TOKENS_PER_BATCH` in `cub/kernels/onpair.cu`.
-const TOKENS_PER_BATCH: usize = 128;
 /// Threads per block for the warp-per-batch kernels (16 warps).
 const BLOCK_THREADS: u32 = 512;
 const WARPS_PER_BLOCK: usize = (BLOCK_THREADS / 32) as usize;
@@ -377,8 +372,7 @@ async fn decode_window<C>(
 where
     C: NativePType + DeviceRepr + Send + Sync + 'static,
 {
-    // Corruption flag raised by the batch-sizes kernel for a code outside the
-    // dictionary; checked before the unchecked decode kernel is allowed to run.
+    // Check for out-of-range codes before allowing the decode kernel to index the dictionary.
     let mut status = ctx.device_alloc::<u32>(1)?;
     ctx.stream()
         .memset_zeros(&mut status)
@@ -393,10 +387,8 @@ where
     let padded_view = dict.dict_padded.cuda_view::<u8>()?;
     let lens_view = dict.lens.cuda_view::<u8>()?;
 
-    // The readback scratch: the fused window-offsets kernel writes the token
-    // window into slots 0..2, the byte window into slots 2..4, and packs the
-    // sweep's outputs — the decoded heap size and the corruption status flag
-    // — into slots 4..6, so one readback gates the decode kernel.
+    // The window-offsets kernel packs the token bounds, byte bounds, total decoded size,
+    // and status into one buffer so a single readback gates the decode kernel.
     let mut scratch = ctx.device_alloc::<u64>(6)?;
 
     // Token and byte bounds of this array's rows, resolved on device by one
@@ -541,10 +533,10 @@ struct StagedCodes {
     num_tokens: usize,
 }
 
-/// Stage this array's device-decompressed codes and regenerate the decode
-/// kernel's per-batch output offsets from them and the staged dictionary in
-/// one fused sweep (see [`onpair_batch_offsets`]). The caller has validated
-/// that the codes are u8 or u16; the sweep reads them at their native width.
+/// Stage the codes at their native width and compute each batch's decoded byte offset.
+///
+/// Offsets are relative to the retained stream, not the slice. An invalid code anywhere
+/// in that stream raises `status`, which the caller checks before decoding.
 async fn stage_codes(
     codes: PrimitiveArray,
     dict: &StagedDict,
@@ -559,14 +551,12 @@ async fn stage_codes(
     } = codes.into_data_parts();
     let codes_dev = ctx.ensure_on_device(codes_buffer)?;
 
-    let num_batches = num_tokens.div_ceil(TOKENS_PER_BATCH);
     let chunk_offsets = onpair_batch_offsets(
         &codes_dev,
         code_width,
         &dict.lens,
         dict.dict_size,
         num_tokens,
-        num_batches,
         status,
         ctx,
     )?;

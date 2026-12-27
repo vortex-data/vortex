@@ -9,6 +9,7 @@
   },
   "vortex-aggregates": {
     "accumulator_construction": 2,
+    "aggregate_approx_distinct": 9,
     "aggregate_definedness": 6,
     "aggregate_grouped": 18,
     "aggregate_max": 15,
@@ -76,7 +77,7 @@
     "take_primitive": 25,
     "take_struct": 3,
     "take_varbin": 1,
-    "validity_is_valid": 4,
+    "validity_is_valid": 6,
     "varbinview_compact": 4,
     "varbinview_fill_null": 2,
     "varbinview_try_new": 6,
@@ -84,7 +85,8 @@
     "widen_decimal": 9
   },
   "vortex-arrow": {
-    "to_arrow": 137
+    "null_buffer": 2,
+    "to_arrow": 145
   },
   "vortex-buffer": {
     "allocation": 35,
@@ -107,7 +109,7 @@
     "lane_kernels": 7
   },
   "vortex-datafusion": {
-    "nested_schema": 2
+    "nested_schema": 4
   },
   "vortex-datetime-parts": {
     "date_time_parts_decode": 3,
@@ -172,7 +174,7 @@
     "zip_dtypes": 9
   },
   "vortex-layout": {
-    "aggregate_partial_merge": 3,
+    "aggregate_partial_merge": 4,
     "bloom_filter": 8,
     "flat_filter": 1,
     "layout_serde": 4,
@@ -192,11 +194,15 @@
   },
   "vortex-parquet-variant": {
     "parquet_variant_extract": 6,
-    "parquet_variant_probe": 12
+    "parquet_variant_probe": 12,
+    "parquet_variant_shredding": 3
   },
   "vortex-pco": {
     "pco_decode": 1,
     "scalar": 4
+  },
+  "vortex-pivco": {
+    "pivco": 4
   },
   "vortex-row": {
     "row_encode": 5
@@ -230,5 +236,9 @@
   },
   "vortex-zigzag": {
     "zigzag_decode": 1
+  },
+  "vortex-zstd": {
+    "filter_zstd": 2,
+    "take_zstd": 2
   }
 }

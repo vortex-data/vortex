@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Corrupt files and check reading them doesn't leak or OOM. Panicking while
+//! reading a corrupted file is allowed. We rely on some invariants like List
+//! offsets being sorted, and it's too expensive to check these for every file.
+
 use std::cell::Cell;
 use std::env;
 use std::fmt;
 use std::fs;
+use std::panic;
+use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::Once;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
 use flatbuffers::root;
+use libfuzzer_sys::Corpus;
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::Xoshiro256PlusPlus;
@@ -29,7 +37,6 @@ use crate::SESSION;
 use crate::array::arbitrary_array;
 use crate::file::WriteSettings;
 use crate::file::has_duplicate_field_names;
-use crate::file::report_on_panic;
 
 const MAX_CORRUPTIONS: usize = 8;
 const CORRUPTION_SETS: usize = 1024;
@@ -54,7 +61,7 @@ enum Region {
     Footer,
 }
 
-impl fmt::Debug for Region {
+impl fmt::Display for Region {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DataSegment(index) => write!(f, "data_segment[{index}]"),
@@ -79,7 +86,7 @@ enum Corruption {
     },
 }
 
-impl fmt::Debug for Corruption {
+impl fmt::Display for Corruption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FooterSegmentSpec { index, field } => {
@@ -90,7 +97,7 @@ impl fmt::Debug for Corruption {
                 };
                 write!(f, "footer.segments[{index}].{name} = {value}")
             }
-            Self::Bytes { region, byte, .. } => write!(f, "{region:?} ^= {byte:#04x}"),
+            Self::Bytes { region, byte, .. } => write!(f, "{region} ^= {byte:#04x}"),
         }
     }
 }
@@ -149,31 +156,50 @@ impl<'a> Arbitrary<'a> for FuzzFileCorruption {
 }
 
 thread_local! {
-    static CURRENT_SET: Cell<[Option<(usize, Corruption)>; MAX_CORRUPTIONS]> =
-        const { Cell::new([None; MAX_CORRUPTIONS]) };
+    static READING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this is an artifact replay
+static HAS_ARTIFACT: LazyLock<bool> = LazyLock::new(|| {
+    env::args()
+        .skip(1)
+        .any(|arg| !arg.starts_with('-') && Path::new(&arg).is_file())
+});
+
+// This ignores debug_assert as well
+fn ignore_panics() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let abort = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !READING.get() || info.location().is_none() {
+                abort(info);
+            }
+        }));
+    });
 }
 
 pub type ReadCorrupted = fn(&mut ExecutionCtx, Vec<u8>) -> VortexResult<()>;
 
-pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> VortexResult<bool> {
+pub fn run_file_corruption(fuzz: FuzzFileCorruption, read: ReadCorrupted) -> Corpus {
     let FuzzFileCorruption {
         array,
         seed,
         write_settings,
     } = fuzz;
     if has_duplicate_field_names(array.dtype()) {
-        return Ok(false);
+        return Corpus::Reject;
     }
 
     let mut file = Vec::new();
     write_settings
         .write_options()
         .blocking(&*RUNTIME)
-        .write(&mut file, array.to_array_iterator())?;
+        .write(&mut file, array.to_array_iterator())
+        .vortex_expect("writing file");
 
     let targets = Targets::new(&file).vortex_expect("written file has a footer");
-    read_corruption_sets(&file, &targets, u64::from(seed), read);
-    Ok(true)
+    read_corruption_sets(&file, &targets, u64::from(seed), read)
 }
 
 static FILES: LazyLock<Vec<(Vec<u8>, Targets)>> = LazyLock::new(|| {
@@ -195,35 +221,30 @@ static FILES: LazyLock<Vec<(Vec<u8>, Targets)>> = LazyLock::new(|| {
         .collect()
 });
 
-pub fn run_prepared_corruption(data: &[u8], read: ReadCorrupted) {
+pub fn run_prepared_corruption(data: &[u8], read: ReadCorrupted) -> Corpus {
     // This is a hack to unblock fuzzer. Inputs like this, including empty
     // data, make fuzzer immediately crash with an OOM which is a genuine bug
     // but doesn't help discover other errors. Remove when this is fixed:
     // https://github.com/vortex-data/vortex/issues/12173
     // https://github.com/vortex-data/vortex/issues/12244
     if data.len() <= size_of::<u16>() {
-        return;
+        return Corpus::Keep;
     }
     let (selector, seed): (u16, u64) = Unstructured::new(data).arbitrary().unwrap_or_default();
     let (file, targets) = &FILES[usize::from(selector) % FILES.len()];
-    read_corruption_sets(file, targets, seed, read);
+    read_corruption_sets(file, targets, seed, read)
 }
 
-fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCorrupted) {
-    report_on_panic(|| {
-        for (position, corruption) in CURRENT_SET.get().into_iter().flatten() {
-            eprintln!("corruption {position} {corruption:?}");
-        }
-    });
-
+fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCorrupted) -> Corpus {
+    ignore_panics();
+    let mut verdict = Corpus::Keep;
     // Technically this approach makes fuzzer mutator useless as any seed
     // change implies completely different corruptions. However, in this
     // fuzzer we don't actually care about composing corruptions. We do care
     // about speed. Seed + rng compared to a seed-only corruption solution
     // finds roughly 3x more errors during same fuzzing time
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let mut ctx = SESSION.create_execution_ctx();
-    for _ in 0..CORRUPTION_SETS {
+    for set in 0..CORRUPTION_SETS {
         let mut entropy = [0u8; SET_ENTROPY_BYTES];
         rng.fill(&mut entropy);
         let mut u = Unstructured::new(&entropy);
@@ -234,10 +255,26 @@ fn read_corruption_sets(file: &[u8], targets: &Targets, seed: u64, read: ReadCor
             let corruption = u.arbitrary().ok();
             *slot = corruption.and_then(|corruption| targets.apply(&mut corrupted, corruption));
         }
-        CURRENT_SET.set(applied);
-        read(&mut ctx, corrupted).ok();
+        if *HAS_ARTIFACT {
+            eprintln!("corruption set {set}");
+            for (position, corruption) in applied.into_iter().flatten() {
+                eprintln!("  {position} {corruption}");
+            }
+        }
+        // Panicking while reading a corrupted file is fine. You can't always
+        // error gracefully, remove such inputs from corpus
+        READING.set(true);
+        let panicked = panic::catch_unwind(|| {
+            let mut ctx = SESSION.create_execution_ctx();
+            read(&mut ctx, corrupted).ok();
+        })
+        .is_err();
+        READING.set(false);
+        if panicked {
+            verdict = Corpus::Reject;
+        }
     }
-    CURRENT_SET.set([None; MAX_CORRUPTIONS]);
+    verdict
 }
 
 fn postscript(file: &[u8]) -> Option<fb::Postscript<'_>> {

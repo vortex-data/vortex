@@ -10,13 +10,12 @@ use vortex_aggregates::is_constant::primitive::is_constant_slice;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::BitPacked;
@@ -28,21 +27,24 @@ use crate::unpack_iter::BitPacked as BitPackedUnpack;
 pub(crate) struct BitPackedIsConstantKernel;
 
 impl DynAggregateKernel for BitPackedIsConstantKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<IsConstant>() || batch.is_empty() {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsConstant>() else {
+            return Ok(false);
+        };
+        if batch.is_empty() {
+            return Ok(false);
         }
 
         let Some(array) = batch.as_opt::<BitPacked>() else {
-            return Ok(None);
+            return Ok(false);
         };
         if !array.bit_widths().is_global() {
-            return Ok(None);
+            return Ok(false);
         }
 
         let result = if batch.all_invalid(ctx)? {
@@ -55,7 +57,8 @@ impl DynAggregateKernel for BitPackedIsConstantKernel {
             })
         };
 
-        Ok(Some(IsConstant::make_partial(batch, result, ctx)?))
+        acc.fold_partial(IsConstant::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 
@@ -222,12 +225,10 @@ mod tests {
     fn kernel(array: &ArrayRef) -> VortexResult<Option<bool>> {
         let mut ctx = SESSION.create_execution_ctx();
         let aggregate = IsConstant.bind(EmptyOptions);
-        let Some(partial) = BitPackedIsConstantKernel.aggregate(&aggregate, array, &mut ctx)?
-        else {
-            return Ok(None);
-        };
         let mut accumulator = aggregate.accumulator(array.dtype())?;
-        accumulator.combine_partials(&partial)?;
+        if !BitPackedIsConstantKernel.try_accumulate(accumulator.as_mut(), array, &mut ctx)? {
+            return Ok(None);
+        }
         Ok(accumulator.finish()?.as_bool().value())
     }
 

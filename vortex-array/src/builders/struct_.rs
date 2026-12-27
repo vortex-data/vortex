@@ -203,6 +203,17 @@ impl ArrayBuilder for StructBuilder {
         self.nulls.append_n_nulls(n);
     }
 
+    fn append_defaults(&mut self, n: usize) {
+        if self.dtype.is_nullable() {
+            self.append_nulls(n);
+        } else {
+            self.builders
+                .iter_mut()
+                .for_each(|builder| builder.append_defaults(n));
+            self.nulls.append_n_non_nulls(n);
+        }
+    }
+
     fn append_scalar(&mut self, scalar: &Scalar) -> VortexResult<()> {
         vortex_ensure_eq!(
             scalar.dtype(),

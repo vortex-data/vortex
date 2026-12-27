@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! Comparisons against a changing scalar and version tracking for dynamic expressions.
+//!
+//! A query can tighten a bound as it reads rows. The bound's dtype stays fixed, so binding
+//! can check the operator's claim before the first value arrives.
+
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::slice;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -32,7 +38,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
-use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_expr::BoundExpression;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::NodeVisitor;
@@ -42,9 +48,10 @@ use vortex_session::registry::CachedId;
 use crate::dynamic_expression::DynamicExpression;
 use crate::dynamic_expression::DynamicExpressionSource;
 
-/// A dynamic comparison expression can be used to capture a comparison to a value that can change
-/// during the execution of a query, such as when a compute engine pushes down an ORDER BY + LIMIT
-/// operation and is able to progressively tighten the bounds of the filter.
+/// Compares each row with a scalar that can change during a query.
+///
+/// For example, `ORDER BY price LIMIT 10` can lower the maximum price as it finds cheaper rows.
+/// Until the first bound arrives, every row gets the [default](DynamicComparisonExpr::default).
 #[derive(Clone)]
 pub struct DynamicComparison;
 
@@ -91,16 +98,14 @@ impl ScalarFnVTable for DynamicComparison {
         arg_dtypes: &[DType],
     ) -> VortexResult<DType> {
         let lhs = &arg_dtypes[0];
-        if !dynamic.rhs.dtype.eq_ignore_nullability(lhs) {
-            vortex_bail!(
-                "Incompatible dtypes for dynamic comparison: expected {} (ignore nullability) but got {}",
-                &dynamic.rhs.dtype,
-                lhs
-            );
-        }
-        Ok(DType::Bool(
-            lhs.nullability() | dynamic.rhs.dtype.nullability(),
-        ))
+        let rhs = dynamic.dtype();
+        vortex_ensure!(
+            rhs.eq_ignore_nullability(lhs),
+            "Incompatible dtypes for dynamic comparison: expected {rhs} (ignore nullability) but got {lhs}"
+        );
+        lhs.require_claim(dynamic.operator.required_claim(), dynamic.operator)?;
+
+        Ok(DType::Bool(lhs.nullability() | rhs.nullability()))
     }
 
     fn supports(
@@ -125,40 +130,35 @@ impl ScalarFnVTable for DynamicComparison {
 
     fn execute(
         &self,
-        data: &Self::Options,
+        dynamic: &Self::Options,
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if let Some(scalar) = data.rhs.scalar() {
-            let lhs = args.get(0)?;
-            let rhs = ConstantArray::new(scalar, args.row_count()).into_array();
+        let lhs = args.get(0)?;
+        let dtype = self.return_dtype(dynamic, slice::from_ref(lhs.dtype()))?;
+        let Some(scalar) = dynamic.rhs.scalar() else {
+            let default = Scalar::bool(dynamic.default, dtype.nullability());
+            return Ok(ConstantArray::new(default, args.row_count()).into_array());
+        };
 
-            let delegate_args = VecExecutionArgs::new(vec![lhs, rhs], args.row_count());
-            return Compare
-                .bind(CompareOptions::new(data.operator, data.compare_mode))
-                .execute(&delegate_args, ctx);
-        }
-        let ret_dtype =
-            DType::Bool(args.get(0)?.dtype().nullability() | data.rhs.dtype.nullability());
-
-        Ok(ConstantArray::new(
-            Scalar::try_new(ret_dtype, Some(data.default.into()))?,
-            args.row_count(),
-        )
-        .into_array())
+        let rhs = ConstantArray::new(scalar, args.row_count()).into_array();
+        let operands = VecExecutionArgs::new(vec![lhs, rhs], args.row_count());
+        Compare
+            .bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode))
+            .execute(&operands, ctx)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
         false
     }
 
-    /// A dynamic comparison is a comparison, or a constant while it has no value to compare
-    /// against, and neither can fail.
+    /// Binding checks the comparison even if the first batch uses the default.
     fn is_infallible(&self, _options: &Self::Options) -> bool {
         true
     }
 }
 
+/// The operator, shared source of scalar values, and default for a [`DynamicComparison`].
 #[derive(Clone, Debug)]
 pub struct DynamicComparisonExpr {
     pub(crate) operator: CompareOperator,
@@ -208,6 +208,11 @@ impl DynamicComparisonExpr {
         }
     }
 
+    /// Reads the current bound, or returns `None` while the comparison uses its default.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source returns a value incompatible with [`Self::dtype`].
     pub fn scalar(&self) -> Option<Scalar> {
         (self.rhs.value)().map(|v| {
             Scalar::try_new(self.rhs.dtype.clone(), Some(v))
@@ -392,6 +397,7 @@ mod tests {
 
     use super::*;
     use crate::expr::dynamic;
+    use crate::tests::opaque_scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
@@ -402,6 +408,38 @@ mod tests {
 
         session
     });
+
+    #[test]
+    fn test_dynamic_comparison_requires_claim_at_binding() -> VortexResult<()> {
+        let value = opaque_scalar(1i32)?;
+        let dtype = value.dtype();
+        let expr = dynamic(CompareOperator::Lt, || None, dtype.clone(), true, root());
+
+        let error = expr
+            .bind(dtype)
+            .expect_err("dynamic comparison requires a claim even without a bound");
+        let expected = format!("< requires the Ord claim, but {dtype} does not hold it");
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_dynamic_comparison_checks_claim_before_returning_default() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let value = opaque_scalar(1i64)?;
+        let dtype = value.dtype().clone();
+        let expected = format!("< requires the Ord claim, but {dtype} does not hold it");
+        let args = VecExecutionArgs::new(vec![ConstantArray::new(value, 1).into_array()], 1);
+        let expr = dynamic(CompareOperator::Lt, || None, dtype, true, root());
+
+        let error = DynamicComparison
+            .execute(expr.as_::<DynamicComparison>(), &args, &mut ctx)
+            .expect_err("a dynamic comparison requires Ord even without a bound");
+        assert_eq!(error.to_string().lines().next(), Some(expected.as_str()));
+
+        Ok(())
+    }
 
     #[test]
     fn is_not_strict() {

@@ -5,14 +5,11 @@ use vortex_aggregates::nan_count::NanCount;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::Accumulator;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable as _;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -27,18 +24,18 @@ use crate::SparseExt as _;
 pub(crate) struct SparseNanCountKernel;
 
 impl DynAggregateKernel for SparseNanCountKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<NanCount>() {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        if !accumulator.aggregate_fn().is::<NanCount>() {
+            return Ok(false);
         }
 
         let Some(sparse) = batch.as_opt::<Sparse>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         // NaN count is only defined for floating-point dtypes.
@@ -46,12 +43,14 @@ impl DynAggregateKernel for SparseNanCountKernel {
             .return_dtype(&EmptyOptions, batch.dtype())
             .is_none()
         {
-            return Ok(None);
+            return Ok(false);
         }
 
         let patches = sparse.patches();
 
-        let mut acc = Accumulator::try_new(NanCount, EmptyOptions, batch.dtype().clone())?;
+        let mut acc = accumulator
+            .aggregate_fn()
+            .accumulator(accumulator.input_dtype())?;
 
         let n_fill = sparse.len() - patches.num_patches();
         if n_fill > 0 {
@@ -64,7 +63,8 @@ impl DynAggregateKernel for SparseNanCountKernel {
             acc.accumulate(patches.values(), ctx)?;
         }
 
-        Ok(Some(acc.partial_scalar()?))
+        accumulator.merge_from(acc.as_mut())?;
+        Ok(true)
     }
 }
 

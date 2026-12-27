@@ -103,7 +103,7 @@ jobs:
           command: >-
             cargo build --profile ci --locked --all-features --all-targets
             --target x86_64-unknown-linux-gnu
-            -p vortex-cuda -p vortex-cuda-ffi -p vortex-cub -p vortex-nvcomp
+            -p vortex-cuda -p vortex-cuda-ffi -p vortex-nvcomp
             -p gpu-scan-cli -p vortex-test-e2e-cuda -p vortex-python-cuda
       - name: Rust Tests
         env:
@@ -114,7 +114,6 @@ jobs:
             --locked \
             -p vortex-cuda \
             -p vortex-cuda-ffi \
-            -p vortex-cub \
             -p vortex-nvcomp \
             -p gpu-scan-cli \
             -p vortex-test-e2e-cuda \
@@ -135,7 +134,6 @@ jobs:
             --locked \
             -p vortex-cuda \
             -p vortex-cuda-ffi \
-            -p vortex-cub \
             -p vortex-nvcomp \
             -p gpu-scan-cli \
             -p vortex-test-e2e-cuda \
@@ -164,7 +162,6 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             -p vortex-cuda \
             -p vortex-cuda-ffi \
-            -p vortex-cub \
             -p vortex-nvcomp \
             -p gpu-scan-cli \
             -p vortex-test-e2e-cuda \

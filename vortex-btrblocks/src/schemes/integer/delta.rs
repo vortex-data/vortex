@@ -26,6 +26,8 @@ use vortex_error::VortexResult;
 use vortex_fastlanes::Delta;
 use vortex_fastlanes::FL_CHUNK_SIZE;
 
+use super::delta_stats::SAMPLE_CHUNKS;
+use super::delta_stats::delta_stats;
 use crate::ArrayAndStats;
 use crate::Child;
 use crate::CompressorContext;
@@ -73,9 +75,6 @@ const DELTA_PENALTY: f64 = 0.95;
 
 /// Minimum length before Delta is worth considering (one FastLanes chunk).
 const MIN_DELTA_LEN: usize = 1024;
-
-/// Number of whole FastLanes chunks Delta's estimate delta-encodes, instead of the whole array.
-const SAMPLE_CHUNKS: u32 = 4;
 
 /// Penalized compression ratio for `len` values of `full_width` bits whose transposed residuals
 /// need `delta_bits` bits each.
@@ -163,28 +162,28 @@ impl Scheme for DeltaScheme {
                     return Ok(EstimateVerdict::Skip);
                 }
 
-                // Delta encodes each FastLanes chunk on its own, with fresh bases, so whole
-                // aligned chunks have the same residuals as those rows in the full encode (except
-                // where leading nulls are filled from the previous chunk). A sample can miss rare
-                // outliers, such as a series restarting, but the cascade under Delta patches
-                // those rather than widening every residual for them. Inside another scheme's
-                // sample the array is already small, so measure it whole.
-                let sampled = if ctx.is_sample() {
-                    None
+                let span = if !ctx.is_sample()
+                    && let Some(stats) = delta_stats(data)
+                {
+                    stats.lane_span
                 } else {
-                    sample_aligned_chunks(data.array(), FL_CHUNK_SIZE, SAMPLE_CHUNKS)
-                };
-                let primitive = sampled
-                    .unwrap_or_else(|| data.array().clone())
-                    .execute::<PrimitiveArray>(exec_ctx)?;
+                    // Sample whole chunks to preserve lane bases. Inside another scheme's
+                    // sample the array is already small, so measure it whole.
+                    let sampled = if ctx.is_sample() {
+                        None
+                    } else {
+                        sample_aligned_chunks(data.array(), FL_CHUNK_SIZE, SAMPLE_CHUNKS)
+                    };
+                    let primitive = sampled
+                        .unwrap_or_else(|| data.array().clone())
+                        .execute::<PrimitiveArray>(exec_ctx)?;
 
-                // Measure the actual FastLanes transposed-delta span. This is the lane-stride
-                // difference that gets bit-packed, not the lag-1 difference (which the transpose
-                // makes optimistic), so it is what truly drives the compressed size.
-                let (_bases, deltas) = vortex_fastlanes::delta_compress(&primitive, exec_ctx)?;
-                let delta_stats =
-                    ArrayAndStats::new(deltas.into_array(), GenerateStatsOptions::default());
-                let span = delta_stats.integer_stats(exec_ctx).erased().max_minus_min();
+                    // Narrow types and null filling need the native transposed residuals.
+                    let (_bases, deltas) = vortex_fastlanes::delta_compress(&primitive, exec_ctx)?;
+                    let residuals =
+                        ArrayAndStats::new(deltas.into_array(), GenerateStatsOptions::default());
+                    residuals.integer_stats(exec_ctx).erased().max_minus_min()
+                };
 
                 // Bits needed to FoR-pack the residuals. A zero span means all sampled residuals
                 // are identical (e.g. piecewise-constant chunks), so `deltas` collapses to a

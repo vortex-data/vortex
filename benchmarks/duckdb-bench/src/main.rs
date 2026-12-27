@@ -8,7 +8,6 @@ use clap::value_parser;
 use duckdb_bench::DuckClient;
 use mimalloc::MiMalloc;
 use tokio::runtime::Runtime;
-use vortex::metrics::tracing::set_global_labels;
 use vortex_bench::BenchmarkArg;
 use vortex_bench::CompactionStrategy;
 use vortex_bench::Engine;
@@ -188,7 +187,6 @@ fn main() -> anyhow::Result<()> {
         args.hide_progress_bar,
     )?;
 
-    let benchmark_name = benchmark.dataset().to_string();
     let mut duckdb_init_sql = Vec::new();
     if benchmark.data_url().scheme() == "s3" {
         duckdb_init_sql.extend(S3_HTTP_INIT_SQL.map(String::from));
@@ -222,14 +220,7 @@ fn main() -> anyhow::Result<()> {
 
             Ok(ctx)
         },
-        |ctx, query_idx, format, query| {
-            set_global_labels(vec![
-                ("engine", "duckdb".to_string()),
-                ("format", format.to_string()),
-                ("benchmark_name", benchmark_name.clone()),
-                ("query_idx", query_idx.to_string()),
-            ]);
-
+        |ctx, _query_idx, _format, query| {
             // Make sure to reopen the duckdb connection between iterations
             if !args.reuse {
                 ctx.reopen()?;

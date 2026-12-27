@@ -430,6 +430,30 @@ fn struct_nested_nullable_fields() -> VortexResult<()> {
 // ─── List ────────────────────────────────────────────────────────────────────
 
 #[test]
+fn single_view_compares_only_its_elements() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let elements = buffer![9i32, 1, 2, 1, 2, 8].into_array();
+    let mut view = |offset: u32, size: u32| {
+        ListViewArray::try_new(
+            elements.clone(),
+            buffer![offset].into_array(),
+            buffer![size].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )
+        .map(IntoArray::into_array)
+    };
+    let lhs = view(1, 2)?;
+    let equal = view(3, 2)?;
+    let shorter = view(3, 1)?;
+    let different = view(4, 2)?;
+    assert!(all_non_distinct(&lhs, &equal, &mut ctx)?);
+    assert!(!all_non_distinct(&lhs, &shorter, &mut ctx)?);
+    assert!(!all_non_distinct(&lhs, &different, &mut ctx)?);
+    Ok(())
+}
+
+#[test]
 fn list_identical() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let elements = buffer![1i32, 2, 3, 4].into_array();
@@ -556,6 +580,24 @@ fn list_different_offset_dtypes() -> VortexResult<()> {
 }
 
 // ─── FixedSizeList ───────────────────────────────────────────────────────────
+
+#[test]
+fn fixed_size_lists_of_nulls_require_matching_validity() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let lists = |validity| {
+        FixedSizeListArray::try_new(NullArray::new(200_000).into_array(), 100_000, validity, 2)
+            .map(IntoArray::into_array)
+    };
+    let lhs = lists(Validity::AllValid)?;
+    assert!(all_non_distinct(
+        &lhs,
+        &lists(Validity::AllValid)?,
+        &mut ctx
+    )?);
+    let rhs = lists(Validity::from_iter([true, false]))?;
+    assert!(!all_non_distinct(&lhs, &rhs, &mut ctx)?);
+    Ok(())
+}
 
 #[test]
 fn fixed_size_list_identical() -> VortexResult<()> {

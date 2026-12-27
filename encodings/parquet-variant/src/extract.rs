@@ -609,6 +609,25 @@ impl<'a, 'm> FieldCache<'a, 'm> {
     }
 }
 
+/// Visit only the root field names. Descending into the values would impose the
+/// Arrow decoder's nesting limit on writes that do not need to decode them.
+pub(crate) fn visit_object_keys(
+    metadata: &[u8],
+    value: &[u8],
+    mut visit: impl FnMut(&str),
+) -> Option<()> {
+    let Some(object) = Object::new(value)? else {
+        return Some(());
+    };
+    let dictionary = Metadata::new(metadata)?;
+    for bytes in object.ids.chunks_exact(object.id_size) {
+        let id = read_uint(bytes, object.id_size)?;
+        let name = utf8(dictionary.name(id)?)?;
+        visit(name);
+    }
+    Some(())
+}
+
 /// Returns the indices in `active` whose `value` is an object holding a field in `names`, calling
 /// `fallback` only when a row's bytes cannot be probed in place.
 pub(crate) fn find_object_field_conflicts(

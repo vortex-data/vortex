@@ -7,6 +7,8 @@
 //! masked and stored Variant children. Lengths include zero, which covers empty Variants and empty
 //! containers with Variant children.
 
+use std::sync::LazyLock;
+
 use hegel::TestCase;
 use hegel::generators as gs;
 use parquet_variant::Variant as PqVariant;
@@ -21,6 +23,12 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::ParquetVariant;
+
+static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty();
+    crate::initialize(&session);
+    session
+});
 
 #[derive(Clone, Copy, Debug)]
 enum Row {
@@ -63,10 +71,8 @@ fn draw_array(tc: &TestCase, session: &VortexSession) -> VortexResult<ArrayRef> 
 
 #[track_caller]
 fn check_variant_round_trip(tc: &TestCase) -> VortexResult<()> {
-    let session = VortexSession::empty();
-    crate::initialize(&session);
-    let mut ctx = session.create_execution_ctx();
-    let array = draw_array(tc, &session)?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let array = draw_array(tc, &SESSION)?;
 
     let empty = array.slice(0..0)?;
     check_containers(empty, &mut ctx)?;

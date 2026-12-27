@@ -16,7 +16,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesData;
 use vortex_array::patches::PatchesMetadata;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -79,29 +79,13 @@ pub(super) fn deserialize(
     }
     let packed = buffers[0].clone();
 
-    let load_validity = |child_idx: usize| {
-        if children.len() == child_idx {
-            Ok(Validity::from(dtype.nullability()))
-        } else if children.len() == child_idx + 1 {
-            let validity = children.get(child_idx, &Validity::DTYPE, len)?;
-            Ok(Validity::Array(validity))
-        } else {
-            vortex_bail!(
-                "Expected {} or {} children, got {}",
-                child_idx,
-                child_idx + 1,
-                children.len()
-            );
-        }
-    };
-
     let validity_idx = match &metadata.patches {
         None => 0,
         Some(patches_meta) if patches_meta.chunk_offsets_dtype()?.is_some() => 3,
         Some(_) => 2,
     };
 
-    let validity = load_validity(validity_idx)?;
+    let validity = deserialize_validity(children, validity_idx, dtype.nullability(), len)?;
 
     let patches = metadata
         .patches

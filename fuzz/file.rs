@@ -2,26 +2,21 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::num::NonZeroU16;
-use std::panic;
 use std::sync::Arc;
-use std::sync::Once;
 
 use arbitrary::Arbitrary;
 use arbitrary::Unstructured;
-use vortex::expr::Expression;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_array::ArrayRef;
-use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::CompressionSessionExt;
 use vortex_btrblocks::SchemeExt;
-use vortex_expr::arbitrary::filter_expr;
-use vortex_expr::arbitrary::projection_expr;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
+use vortex_parquet_variant::InferredShredding;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -40,6 +35,7 @@ pub struct WriteSettings {
     pub data_block_target_bytes: Option<NonZeroU16>,
     pub max_variable_length_statistics_size: u16,
     pub unrestricted: bool,
+    pub variant_shredding: bool,
 }
 
 impl<'a> Arbitrary<'a> for WriteSettings {
@@ -61,6 +57,7 @@ impl<'a> Arbitrary<'a> for WriteSettings {
             data_block_target_bytes: NonZeroU16::new(second as u16),
             max_variable_length_statistics_size: (second >> 16) as u16 & 0x3ff,
             unrestricted: second & 1 << 26 != 0,
+            variant_shredding: second & 1 << 27 != 0,
         })
     }
 }
@@ -88,7 +85,7 @@ impl WriteSettings {
             .with_max_variable_length_statistics_size(usize::from(
                 self.max_variable_length_statistics_size,
             ));
-        let strategy = WriteStrategyBuilder::from_session(&SESSION)
+        let mut strategy = WriteStrategyBuilder::from_session(&SESSION)
             .with_row_block_size(usize::from(self.row_block_size))
             .with_data_block_target_bytes(
                 self.data_block_target_bytes
@@ -96,9 +93,11 @@ impl WriteSettings {
             )
             .with_dict_max_bytes(usize::from(self.dict_max_bytes))
             .with_flat_strategy(Arc::new(flat))
-            .with_btrblocks_builder(compressor)
-            .build();
-        let mut options = SESSION.write_options().with_strategy(strategy);
+            .with_btrblocks_builder(compressor);
+        if self.variant_shredding {
+            strategy = strategy.with_variant_shredding(InferredShredding::default());
+        }
+        let mut options = SESSION.write_options().with_strategy(strategy.build());
         if self.disable_editions || self.unrestricted {
             options = options.disable_editions();
         }
@@ -109,44 +108,12 @@ impl WriteSettings {
     }
 }
 
-#[derive(Debug)]
-pub struct FuzzFileAction {
-    pub array: ArrayRef,
-    pub projection_expr: Option<Expression>,
-    pub filter_expr: Option<Expression>,
-    pub write_settings: WriteSettings,
-}
-
-impl<'a> Arbitrary<'a> for FuzzFileAction {
-    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
-        let (array, write_settings) = file_input(u)?;
-        let dtype = array.dtype().clone();
-        Ok(FuzzFileAction {
-            projection_expr: projection_expr(u, &dtype)?,
-            filter_expr: filter_expr(u, &array, &mut SESSION.create_execution_ctx())?,
-            array,
-            write_settings,
-        })
-    }
-}
-
 pub fn file_input(u: &mut Unstructured<'_>) -> arbitrary::Result<(ArrayRef, WriteSettings)> {
     let array = arbitrary_array(u, 0..=FUZZ_FILE_ARRAY_MAX_LEN)?;
     let mut write_settings = WriteSettings::arbitrary(u)?;
     write_settings.disable_editions = false;
     write_settings.unrestricted = false;
     Ok((array, write_settings))
-}
-
-pub fn report_on_panic(report: fn()) {
-    static HOOK: Once = Once::new();
-    HOOK.call_once(|| {
-        let previous = panic::take_hook();
-        panic::set_hook(Box::new(move |info| {
-            report();
-            previous(info);
-        }));
-    });
 }
 
 pub fn has_duplicate_field_names(dtype: &DType) -> bool {

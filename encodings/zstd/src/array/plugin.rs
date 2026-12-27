@@ -15,7 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::smallvec::smallvec;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -80,14 +80,7 @@ impl ArrayPlugin for Zstd {
             ..
         } = parts;
         let metadata = ZstdMetadata::decode(metadata)?;
-        let validity = if children.is_empty() {
-            Validity::from(dtype.nullability())
-        } else if children.len() == 1 {
-            let validity = children.get(0, &Validity::DTYPE, len)?;
-            Validity::Array(validity)
-        } else {
-            vortex_bail!("ZstdArray expected 0 or 1 child, got {}", children.len());
-        };
+        let validity = deserialize_validity(children, 0, dtype.nullability(), len)?;
 
         let (dictionary_buffer, compressed_buffers) = if metadata.dictionary_size == 0 {
             // no dictionary

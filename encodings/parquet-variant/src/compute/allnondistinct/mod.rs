@@ -10,7 +10,7 @@ use parquet_variant::Variant as PqVariant;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::RepeatedArrayProbe;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::fns::all_non_distinct::AllNonDistinct;
 use vortex_array::aggregate_fn::fns::all_non_distinct::all_non_distinct;
 use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
@@ -19,8 +19,6 @@ use vortex_array::arrays::Struct;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
@@ -34,150 +32,158 @@ use crate::ParquetVariantArraySlotsExt;
 pub struct AllNonDistinctParquetVariant;
 
 impl DynAggregateKernel for AllNonDistinctParquetVariant {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        if !aggregate_fn.is::<AllNonDistinct>() {
-            return Ok(None);
-        }
-
-        let Some(batch) = batch.as_opt::<Struct>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<AllNonDistinct>() else {
+            return Ok(false);
         };
-        if batch.is_empty() {
-            return Ok(Some(Scalar::bool(true, Nullability::NonNullable)));
-        }
-
-        let lhs_arr = batch.unmasked_field(0);
-        let rhs_arr = batch.unmasked_field(1);
-        let (Some(lhs), Some(rhs)) = (
-            lhs_arr.as_opt::<ParquetVariant>(),
-            rhs_arr.as_opt::<ParquetVariant>(),
-        ) else {
-            return Ok(None);
+        let Some(equal) = compare_batch(batch, ctx)? else {
+            return Ok(false);
         };
 
-        let batch_validity = batch.validity()?;
-        let lhs_validity = lhs.validity()?;
-        let rhs_validity = rhs.validity()?;
-        let active_mask = if batch_validity.definitely_no_nulls()
-            && lhs_validity.definitely_no_nulls()
-            && rhs_validity.definitely_no_nulls()
-        {
-            None
-        } else {
-            let batch_mask = batch_validity.execute_mask(batch.len(), ctx)?;
-            if batch_mask.true_count() == 0 {
-                return Ok(Some(Scalar::bool(true, Nullability::NonNullable)));
-            }
-
-            let lhs_mask = &batch_mask & &lhs_validity.execute_mask(lhs.len(), ctx)?;
-            let rhs_mask = &batch_mask & &rhs_validity.execute_mask(rhs.len(), ctx)?;
-            if lhs_mask != rhs_mask {
-                return Ok(Some(Scalar::bool(false, Nullability::NonNullable)));
-            }
-            if lhs_mask.true_count() == 0 {
-                return Ok(Some(Scalar::bool(true, Nullability::NonNullable)));
-            }
-            (lhs_mask.true_count() < batch.len()).then_some(lhs_mask)
-        };
-
-        // Mismatched layouts fall back to scalar decoding because `Canonical::Variant` drops
-        // raw-only nested wrappers.
-        let typed_pair = match (lhs.typed_value(), rhs.typed_value()) {
-            (Some(lhs_typed), Some(rhs_typed)) if lhs_typed.dtype() == rhs_typed.dtype() => {
-                Some((lhs_typed, rhs_typed))
-            }
-            (None, None) => None,
-            _ => {
-                let equal = compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?;
-                return Ok(Some(Scalar::bool(equal, Nullability::NonNullable)));
-            }
-        };
-
-        let value_pair = match (lhs.value(), rhs.value()) {
-            (Some(lhs_value), Some(rhs_value)) if lhs_value.dtype() == rhs_value.dtype() => {
-                Some((lhs_value, rhs_value))
-            }
-            (None, None) => None,
-            _ => {
-                let equal = compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?;
-                return Ok(Some(Scalar::bool(equal, Nullability::NonNullable)));
-            }
-        };
-
-        let filter_child = |child: &ArrayRef| -> VortexResult<ArrayRef> {
-            match &active_mask {
-                Some(mask) => child.filter(mask.clone()),
-                None => Ok(child.clone()),
-            }
-        };
-
-        // Metadata dictionaries only affect decoding when raw `value` bytes exist at the root or
-        // may exist inside nested shredded struct/list wrappers. Fully shredded leaf values do not
-        // read `metadata` and can always use bulk child comparison.
-        let needs_metadata = value_pair.is_some()
-            || typed_pair.is_some_and(|(lhs_typed, _)| {
-                matches!(lhs_typed.dtype(), DType::Struct(..) | DType::List(..))
-            });
-
-        let filtered_metadata = if needs_metadata {
-            let lhs_metadata = filter_child(lhs.metadata())?;
-            let rhs_metadata = filter_child(rhs.metadata())?;
-            if !all_non_distinct(&lhs_metadata, &rhs_metadata, ctx)? {
-                let equal = match (typed_pair, value_pair) {
-                    (None, Some((lhs_val, rhs_val))) => compare_unshredded_variants(
-                        &lhs_metadata,
-                        &rhs_metadata,
-                        &filter_child(lhs_val)?,
-                        &filter_child(rhs_val)?,
-                        ctx,
-                    )?,
-                    _ => compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?,
-                };
-                return Ok(Some(Scalar::bool(equal, Nullability::NonNullable)));
-            }
-            Some((lhs_metadata, rhs_metadata))
-        } else {
-            None
-        };
-
-        if let Some((lhs_typed, rhs_typed)) = typed_pair {
-            let lhs_typed = filter_child(lhs_typed)?;
-            let rhs_typed = filter_child(rhs_typed)?;
-            if !all_non_distinct(&lhs_typed, &rhs_typed, ctx)? {
-                let equal = if needs_metadata {
-                    compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?
-                } else {
-                    false
-                };
-                return Ok(Some(Scalar::bool(equal, Nullability::NonNullable)));
-            }
-        }
-
-        if let Some((lhs_value, rhs_value)) = value_pair {
-            let lhs_value = filter_child(lhs_value)?;
-            let rhs_value = filter_child(rhs_value)?;
-            if !all_non_distinct(&lhs_value, &rhs_value, ctx)? {
-                let equal = match (typed_pair, &filtered_metadata) {
-                    (None, Some((lhs_metadata, rhs_metadata))) => compare_unshredded_variants(
-                        lhs_metadata,
-                        rhs_metadata,
-                        &lhs_value,
-                        &rhs_value,
-                        ctx,
-                    )?,
-                    _ => compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?,
-                };
-                return Ok(Some(Scalar::bool(equal, Nullability::NonNullable)));
-            }
-        }
-
-        Ok(Some(Scalar::bool(true, Nullability::NonNullable)))
+        acc.fold_partial(equal.into())?;
+        Ok(true)
     }
+}
+
+fn compare_batch(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
+    let Some(batch) = batch.as_opt::<Struct>() else {
+        return Ok(None);
+    };
+    if batch.is_empty() {
+        return Ok(Some(true));
+    }
+
+    let lhs_arr = batch.unmasked_field(0);
+    let rhs_arr = batch.unmasked_field(1);
+    let (Some(lhs), Some(rhs)) = (
+        lhs_arr.as_opt::<ParquetVariant>(),
+        rhs_arr.as_opt::<ParquetVariant>(),
+    ) else {
+        return Ok(None);
+    };
+
+    let batch_validity = batch.validity()?;
+    let lhs_validity = lhs.validity()?;
+    let rhs_validity = rhs.validity()?;
+    let active_mask = if batch_validity.definitely_no_nulls()
+        && lhs_validity.definitely_no_nulls()
+        && rhs_validity.definitely_no_nulls()
+    {
+        None
+    } else {
+        let batch_mask = batch_validity.execute_mask(batch.len(), ctx)?;
+        if batch_mask.true_count() == 0 {
+            return Ok(Some(true));
+        }
+
+        let lhs_mask = &batch_mask & &lhs_validity.execute_mask(lhs.len(), ctx)?;
+        let rhs_mask = &batch_mask & &rhs_validity.execute_mask(rhs.len(), ctx)?;
+        if lhs_mask != rhs_mask {
+            return Ok(Some(false));
+        }
+        if lhs_mask.true_count() == 0 {
+            return Ok(Some(true));
+        }
+        (lhs_mask.true_count() < batch.len()).then_some(lhs_mask)
+    };
+
+    // Mismatched layouts fall back to scalar decoding because `Canonical::Variant` drops
+    // raw-only nested wrappers.
+    let typed_pair = match (lhs.typed_value(), rhs.typed_value()) {
+        (Some(lhs_typed), Some(rhs_typed)) if lhs_typed.dtype() == rhs_typed.dtype() => {
+            Some((lhs_typed, rhs_typed))
+        }
+        (None, None) => None,
+        _ => {
+            let equal = compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?;
+            return Ok(Some(equal));
+        }
+    };
+
+    let value_pair = match (lhs.value(), rhs.value()) {
+        (Some(lhs_value), Some(rhs_value)) if lhs_value.dtype() == rhs_value.dtype() => {
+            Some((lhs_value, rhs_value))
+        }
+        (None, None) => None,
+        _ => {
+            let equal = compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?;
+            return Ok(Some(equal));
+        }
+    };
+
+    let filter_child = |child: &ArrayRef| -> VortexResult<ArrayRef> {
+        match &active_mask {
+            Some(mask) => child.filter(mask.clone()),
+            None => Ok(child.clone()),
+        }
+    };
+
+    // Metadata dictionaries only affect decoding when raw `value` bytes exist at the root or
+    // may exist inside nested shredded struct/list wrappers. Fully shredded leaf values do not
+    // read `metadata` and can always use bulk child comparison.
+    let needs_metadata = value_pair.is_some()
+        || typed_pair.is_some_and(|(lhs_typed, _)| {
+            matches!(lhs_typed.dtype(), DType::Struct(..) | DType::List(..))
+        });
+
+    let filtered_metadata = if needs_metadata {
+        let lhs_metadata = filter_child(lhs.metadata())?;
+        let rhs_metadata = filter_child(rhs.metadata())?;
+        if !all_non_distinct(&lhs_metadata, &rhs_metadata, ctx)? {
+            let equal = match (typed_pair, value_pair) {
+                (None, Some((lhs_val, rhs_val))) => compare_unshredded_variants(
+                    &lhs_metadata,
+                    &rhs_metadata,
+                    &filter_child(lhs_val)?,
+                    &filter_child(rhs_val)?,
+                    ctx,
+                )?,
+                _ => compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?,
+            };
+            return Ok(Some(equal));
+        }
+        Some((lhs_metadata, rhs_metadata))
+    } else {
+        None
+    };
+
+    if let Some((lhs_typed, rhs_typed)) = typed_pair {
+        let lhs_typed = filter_child(lhs_typed)?;
+        let rhs_typed = filter_child(rhs_typed)?;
+        if !all_non_distinct(&lhs_typed, &rhs_typed, ctx)? {
+            let equal = if needs_metadata {
+                compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?
+            } else {
+                false
+            };
+            return Ok(Some(equal));
+        }
+    }
+
+    if let Some((lhs_value, rhs_value)) = value_pair {
+        let lhs_value = filter_child(lhs_value)?;
+        let rhs_value = filter_child(rhs_value)?;
+        if !all_non_distinct(&lhs_value, &rhs_value, ctx)? {
+            let equal = match (typed_pair, &filtered_metadata) {
+                (None, Some((lhs_metadata, rhs_metadata))) => compare_unshredded_variants(
+                    lhs_metadata,
+                    rhs_metadata,
+                    &lhs_value,
+                    &rhs_value,
+                    ctx,
+                )?,
+                _ => compare_active_scalars(lhs_arr, rhs_arr, active_mask.as_ref(), ctx)?,
+            };
+            return Ok(Some(equal));
+        }
+    }
+
+    Ok(Some(true))
 }
 
 /// Compare unshredded `ParquetVariant` rows by decoding raw `(metadata, value)` bytes directly

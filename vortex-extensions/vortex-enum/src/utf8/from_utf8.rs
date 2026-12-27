@@ -15,6 +15,7 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
 use vortex_array::dtype::extension::ExtDType;
 use vortex_array::dtype::extension::ExtDTypeRef;
 use vortex_array::dtype::extension::ExtVTable;
@@ -92,8 +93,12 @@ impl ScalarFnVTable for Utf8ToEnum {
         utf8_to_enum_dtype(metadata, &inputs[0]).map(DType::Extension)
     }
 
-    fn supports(&self, _: SupportsFn<'_>, _: &Self::Options, args: &[DType]) -> bool {
-        matches!(args, [DType::Utf8(_)])
+    fn supports(&self, _: SupportsFn<'_>, metadata: &Self::Options, args: &[DType]) -> bool {
+        if metadata.is_empty() {
+            matches!(args, [DType::Utf8(Nullability::Nullable)])
+        } else {
+            matches!(args, [DType::Utf8(_)])
+        }
     }
 
     fn execute(

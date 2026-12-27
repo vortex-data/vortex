@@ -105,15 +105,14 @@ impl PyScalar {
     /// returned.
     pub fn init(py: Python, scalar: Scalar) -> PyResult<Bound<PyScalar>> {
         match scalar.dtype() {
-            DType::FixedSizeBinary(..) => Err(PyValueError::new_err(
-                "FixedSizeBinary scalars are not supported in Python yet",
-            )),
             DType::Null => Self::with_subclass(py, scalar, PyNullScalar),
             DType::Bool(_) => Self::with_subclass(py, scalar, PyBoolScalar),
             DType::Primitive(..) => Self::with_subclass(py, scalar, PyPrimitiveScalar),
             DType::Decimal(..) => Self::with_subclass(py, scalar, PyDecimalScalar),
             DType::Utf8(..) => Self::with_subclass(py, scalar, PyUtf8Scalar),
-            DType::Binary(..) => Self::with_subclass(py, scalar, PyBinaryScalar),
+            DType::Binary(..) | DType::FixedSizeBinary(..) => {
+                Self::with_subclass(py, scalar, PyBinaryScalar)
+            }
             DType::List(..) | DType::FixedSizeList(..) => {
                 // We represent both lists and fixed-size lists with `PyListScalar` since the notion
                 // of "fixed-size" only applies to full arrays, not scalars.

@@ -16,6 +16,7 @@ version = { workspace = true }
 itertools = { workspace = true }
 num-traits = { workspace = true }
 prost = { workspace = true }
+twox-hash = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
@@ -34,8 +35,14 @@ hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-hegel = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-hegel = { path = "../vortex-hegel" }
+
+[[bench]]
+name = "aggregate_approx_distinct"
+harness = false
 
 [[bench]]
 name = "aggregate_definedness"

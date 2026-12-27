@@ -31,6 +31,7 @@ use crate::duckdb::LogicalType;
 use crate::duckdb::TableFilterClass;
 use crate::duckdb::TableFilterRef;
 use crate::duckdb::TableFilterSetRef;
+use crate::table_function::BindState;
 use crate::table_function::ColumnAggregate;
 
 // See MultiFileReader for constants
@@ -221,34 +222,44 @@ pub(crate) fn is_optional_table_filter(filter: &TableFilterRef) -> bool {
 
 impl Filter {
     /// Creates a table filter expression, row selection, and row range from the table filter set,
-    /// column metadata, additional filter expressions, and the top-level DType.
+    /// scan columns, and bind state.
     pub fn new(
         table_filter_set: Option<&TableFilterSetRef>,
         column_ids: &[u64],
-        column_fields: &[DuckdbField],
-        additional_filters: &[Expression],
-        dtype: &DType,
+        bind_data: &BindState,
     ) -> VortexResult<Self> {
         let mut has_non_optional_filter = false;
-
         let mut table_filter_exprs = Vec::new();
-        if let Some(filter) = table_filter_set {
-            for (idx, ex) in filter.into_iter().filter(|(idx, _)| {
-                let idx_u: usize = idx.as_();
-                !is_virtual_column(column_ids[idx_u])
-            }) {
-                has_non_optional_filter |= !is_optional_table_filter(ex);
 
-                let idx_u: usize = idx.as_();
-                let col_idx: usize = column_ids[idx_u].as_();
-                let name = &column_fields.get(col_idx).vortex_expect("exists").name;
-                if let Some(expr) = try_from_table_filter(ex, &col(name.as_str()), dtype)? {
+        if let Some(filters) = table_filter_set {
+            for (scan_index, filter) in filters {
+                let scan_index: usize = scan_index.as_();
+                let column_id = column_ids[scan_index];
+                if is_virtual_column(column_id) {
+                    continue;
+                }
+
+                // DuckDB moves declined filters above the scan. A join or Top-N can add a runtime
+                // filter later, but the operator still applies the condition even when DuckDB
+                // omits the optional flag on a join filter.
+                let column_id: usize = column_id.as_();
+                if !bind_data.supports_pushdown_type(column_id) {
+                    continue;
+                }
+
+                has_non_optional_filter |= !is_optional_table_filter(filter);
+                let field = bind_data
+                    .columns
+                    .get(column_id)
+                    .vortex_expect("DuckDB bound the filter to a scan column");
+                let column = col(field.name.as_str());
+                if let Some(expr) = try_from_table_filter(filter, &column, &bind_data.dtype)? {
                     push_filter_expr(&mut table_filter_exprs, &expr);
                 }
             }
         }
 
-        for expr in additional_filters {
+        for expr in &bind_data.filters {
             push_filter_expr(&mut table_filter_exprs, expr);
         }
 
@@ -264,7 +275,7 @@ impl Filter {
         };
 
         let filter = and_collect(table_filter_exprs)
-            .map(|expr| expr.bind(dtype)?.optimize_recursive())
+            .map(|expr| expr.bind(&bind_data.dtype)?.optimize_recursive())
             .transpose()?;
 
         let out = Self {

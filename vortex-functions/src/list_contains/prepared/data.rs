@@ -15,6 +15,7 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::listview::ListViewArraySlotsExt;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnRef;
@@ -32,6 +33,7 @@ use crate::list_contains::MembershipOptions;
 use crate::list_contains::haystack::ArrayHaystack;
 use crate::list_contains::normalize::FloatNormalization;
 use crate::list_contains::normalize::Side;
+use crate::list_contains::validate_needle;
 
 /// The options of a [`PreparedSet`]: the list that every row holds, and its set.
 ///
@@ -84,6 +86,9 @@ impl ElementSet {
 
 impl PreparedSetData {
     /// Prepares the non-null list scalar `list` as a set.
+    ///
+    /// Preparation records the list. The first lookup checks [`Claim::Eq`] before building the
+    /// haystack so that a prepared list can still be read as a literal.
     ///
     /// # Errors
     ///
@@ -142,8 +147,12 @@ impl PreparedSetData {
     ///
     /// # Errors
     ///
-    /// Fails when the elements cannot be executed into the haystack.
+    /// Returns an error if the element dtype lacks [`Claim::Eq`] or building the haystack fails.
     pub fn elements(&self, ctx: &mut ExecutionCtx) -> VortexResult<&ArrayRef> {
+        // Unlike a lookup, this path has no needle to validate.
+        self.element_dtype()
+            .require_claim(Claim::Eq, "list_contains")?;
+
         Ok(&self
             .element_set(FloatNormalization::default(), ctx)?
             .elements)
@@ -202,7 +211,8 @@ impl PreparedSetData {
     ///
     /// # Errors
     ///
-    /// Fails when the needles do not have the dtype of the list's elements.
+    /// Returns an error if the element dtype lacks [`Claim::Eq`], the needle dtype differs
+    /// ignoring nullability, or the lookup fails.
     pub fn contains(
         &self,
         needles: &ArrayRef,
@@ -226,7 +236,7 @@ impl PreparedSetData {
     ///
     /// # Errors
     ///
-    /// Fails when the needle does not have the dtype of the list's elements.
+    /// Returns the same errors as [`Self::contains`].
     pub fn contains_scalar(
         &self,
         needle: &Scalar,
@@ -249,8 +259,8 @@ impl PreparedSetData {
     ///
     /// # Errors
     ///
-    /// Fails when `needle_dtype` is not the dtype of the list's elements, or when
-    /// `needle_validity` does not have one row per bit.
+    /// Returns an error if the element dtype lacks [`Claim::Eq`], `needle_dtype` differs ignoring
+    /// nullability, or `needle_validity` does not have one row per bit.
     pub fn result_from_bits(
         &self,
         bits: BitBuffer,
@@ -279,15 +289,7 @@ impl PreparedSetData {
 
     /// Fails when needles of `needle_dtype` cannot be elements of the list.
     fn check_needle_dtype(&self, needle_dtype: &DType) -> VortexResult<()> {
-        let element_dtype = self.element_dtype();
-        if !element_dtype.eq_ignore_nullability(needle_dtype) {
-            vortex_bail!(
-                "Element type {} of list does not match search value {}",
-                element_dtype,
-                needle_dtype,
-            );
-        }
-        Ok(())
+        validate_needle(self.element_dtype(), needle_dtype, "list_contains")
     }
 }
 

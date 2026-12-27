@@ -16,6 +16,8 @@ use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::BitBufferMut;
@@ -25,6 +27,10 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_expr::BoundExpression;
+use vortex_expr::get_item;
+use vortex_expr::lit;
+use vortex_expr::or;
+use vortex_expr::root;
 use vortex_expr::stats::stat_fn::StatFn;
 use vortex_expr::traversal::NodeExt;
 use vortex_expr::traversal::Transformed;
@@ -40,7 +46,10 @@ use crate::execution::operators::WholeSource;
 use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Compiler;
 use crate::execution::zone_map::ZoneMap;
+use crate::execution::zone_map::ZoneMapSpec;
 use crate::plan::Eval;
+use crate::plan::EvalPlan;
+use crate::plan::PackPlan;
 use crate::plan::Plan;
 use crate::plan::PlanId;
 use crate::plan::PlanParts;
@@ -51,7 +60,6 @@ use crate::plan::optimizer::PlanParentReduceRule;
 use crate::plan::optimizer::PlanReduceRule;
 
 const DATA: usize = 0;
-const ZONES: usize = 1;
 
 #[derive(Clone, Debug)]
 struct ZonedPruningState {
@@ -64,19 +72,23 @@ struct ZonedPruningState {
 
 /// Which zones a pruning expression proves can be pruned, shared by every execution of a plan.
 ///
-/// The zone table is read once and kept. An expression with dynamic comparisons, such as a top-N
-/// bound an engine tightens during the scan, is proven again over the kept zones whenever one of
-/// them changes, as the default scan's zoned reader does.
+/// The expression is bound to the fields of the zone table when the plan is built, so nothing is
+/// bound again here. The zone table is read once and kept. An expression with dynamic comparisons,
+/// such as a top-N bound an engine tightens during the scan, is proven again over the kept zones
+/// whenever one of them changes, as the default scan's zoned reader does.
 pub(crate) struct PrunedZones {
+    /// The pruning expression with its statistics bound to the fields of the zone table.
+    lowered: BoundExpression,
     updates: Option<DynamicExprUpdates>,
     /// The zones, and the pruned zones as of an update version.
     state: RwLock<Option<(ZoneMap, u64, Mask)>>,
 }
 
 impl PrunedZones {
-    fn new(expression: &BoundExpression) -> Self {
+    fn new(lowered: BoundExpression) -> Self {
         Self {
-            updates: DynamicExprUpdates::new(expression),
+            updates: DynamicExprUpdates::new(&lowered),
+            lowered,
             state: RwLock::new(None),
         }
     }
@@ -87,11 +99,7 @@ impl PrunedZones {
 
     /// The pruned zones, proven again if a dynamic comparison changed, or `None` before any
     /// execution read the zones.
-    pub(crate) fn get(
-        &self,
-        expression: &BoundExpression,
-        session: &VortexSession,
-    ) -> VortexResult<Option<Mask>> {
+    pub(crate) fn get(&self, session: &VortexSession) -> VortexResult<Option<Mask>> {
         let version = self.version();
         {
             let state = self.state.read();
@@ -106,21 +114,16 @@ impl PrunedZones {
             return Ok(None);
         };
         if *proven < version {
-            *pruned = zones.prune(expression, session)?;
+            *pruned = zones.prune_lowered(&self.lowered, session)?;
             *proven = version;
         }
         Ok(Some(pruned.clone()))
     }
 
-    /// Proves `expression` over `zones` and keeps both, unless another execution did first.
-    pub(crate) fn init(
-        &self,
-        zones: ZoneMap,
-        expression: &BoundExpression,
-        session: &VortexSession,
-    ) -> VortexResult<Mask> {
+    /// Proves the expression over `zones` and keeps them, unless another execution did first.
+    pub(crate) fn init(&self, zones: ZoneMap, session: &VortexSession) -> VortexResult<Mask> {
         let version = self.version();
-        let pruned = zones.prune(expression, session)?;
+        let pruned = zones.prune_lowered(&self.lowered, session)?;
         let mut state = self.state.write();
         if state.is_none() {
             *state = Some((zones, version, pruned.clone()));
@@ -141,17 +144,19 @@ impl fmt::Debug for PrunedZones {
 /// Zoned-plan-specific data.
 #[derive(Clone, Debug)]
 pub struct ZonedData {
-    zone_len: u64,
-    /// The aggregate functions whose results the zone table stores, in field order.
-    aggregate_fns: Arc<[AggregateFnRef]>,
+    /// The zone maps in slot order: the table of zone map `i` is slot `i + 1`. A pruning plan has
+    /// one.
+    zone_maps: Arc<[ZoneMapSpec]>,
     pruning: Option<ZonedPruningState>,
 }
 
 /// Reads data alongside the zone statistics summarising it.
 ///
-/// Its zone table stores aggregate states supplied by the source adapter. An expression containing abstract statistic functions can rewrite it into a
-/// pruning plan whose data slot is absent, retaining only the zone-statistics child; a plan that
-/// reads the data is optimized to its data child alone. Its slots are always `[data, zones]`.
+/// The table of each of its zone maps stores aggregate states supplied by the source adapter, for
+/// zones of its own length. An expression containing abstract statistic functions rewrites it into
+/// one pruning plan for each zone map that stores a statistic the expression reads. A pruning plan
+/// has no data slot and retains only that zone map. A plan that reads the data is optimized to
+/// its data child alone. Its slots are `[data, zones...]`, one for each zone map.
 #[derive(Clone, Debug)]
 pub struct Zoned;
 
@@ -159,13 +164,29 @@ pub struct Zoned;
 pub type ZonedPlan = Plan<Zoned>;
 
 impl ZonedPlan {
-    /// Pairs data and statistics slots with their zone length and aggregate functions.
+    /// Pairs a data slot and one statistics slot for each of `zone_maps` with the description of
+    /// each zone map.
+    ///
+    /// Fails unless `slots` holds the data slot followed by exactly one slot for each zone map.
     pub fn from_slots(
         dtype: DType,
         row_count: u64,
         slots: PlanSlots,
-        zone_len: u64,
-        aggregate_fns: Arc<[AggregateFnRef]>,
+        zone_maps: Arc<[ZoneMapSpec]>,
+    ) -> VortexResult<Self> {
+        slots.check_len("Zoned", 1 + zone_maps.len())?;
+        vortex_ensure!(
+            slots.iter().all(Option::is_some),
+            "Zoned plan needs its data child and every zones child"
+        );
+        Ok(Self::with_zone_maps(dtype, row_count, slots, zone_maps))
+    }
+
+    fn with_zone_maps(
+        dtype: DType,
+        row_count: u64,
+        slots: PlanSlots,
+        zone_maps: Arc<[ZoneMapSpec]>,
     ) -> Self {
         PlanParts {
             vtable: Zoned,
@@ -173,8 +194,7 @@ impl ZonedPlan {
             row_count,
             slots,
             data: ZonedData {
-                zone_len,
-                aggregate_fns,
+                zone_maps,
                 pruning: None,
             },
         }
@@ -186,28 +206,18 @@ impl ZonedPlan {
     pub fn new(
         data: PlanRef,
         zones: PlanRef,
-        zone_len: u64,
+        zone_len: usize,
         aggregate_fns: Arc<[AggregateFnRef]>,
     ) -> Self {
         let dtype = data.dtype().clone();
         let row_count = data.row_count();
-        Self::from_slots(
-            dtype,
-            row_count,
-            [data, zones].into(),
-            zone_len,
-            aggregate_fns,
-        )
+        let zone_map = ZoneMapSpec::new(&dtype, zone_len, aggregate_fns);
+        Self::with_zone_maps(dtype, row_count, [data, zones].into(), [zone_map].into())
     }
 
-    /// Returns the number of rows each zone summarises.
-    pub fn zone_len(&self) -> u64 {
-        self.data().zone_len
-    }
-
-    /// Returns the aggregate functions whose results the zone table stores.
-    pub fn aggregate_fns(&self) -> &Arc<[AggregateFnRef]> {
-        &self.data().aggregate_fns
+    /// Returns the zone maps in slot order. A pruning plan has one.
+    pub fn zone_maps(&self) -> &[ZoneMapSpec] {
+        &self.data().zone_maps
     }
 
     /// Returns the dtype of the column the zones summarise, when this is a pruning plan.
@@ -231,9 +241,9 @@ impl ZonedPlan {
         self.slot(DATA)
     }
 
-    /// Returns the plan producing the zone statistics.
-    pub fn zones_plan(&self) -> VortexResult<PlanRef> {
-        self.slot_required(ZONES)
+    /// Returns the plan producing the table of zone map `zone_map`.
+    pub fn zones_plan(&self, zone_map: usize) -> VortexResult<PlanRef> {
+        self.slot_required(zone_map + 1)
     }
 
     /// Returns whether this plan represents a zone-backed pruning proof.
@@ -246,23 +256,33 @@ impl ZonedPlan {
         self.data().pruning.as_ref().map(|state| &state.expression)
     }
 
-    fn with_pruning(&self, expression: BoundExpression) -> VortexResult<Option<Self>> {
-        if self.data().zone_len == 0 || self.is_pruning() {
+    /// The pruning plan that proves `expression` over zone map `idx` of this data plan, with the
+    /// statistics that `expression` reads bound to the fields of the zone table.
+    ///
+    /// Returns `None` if that zone map proves nothing: it is not readable, or it stores no
+    /// statistic that `expression` reads, so its table is never read.
+    fn with_pruning(&self, idx: usize, expression: &BoundExpression) -> VortexResult<Option<Self>> {
+        let zone_map = &self.data().zone_maps[idx];
+        if !zone_map.is_readable() {
             return Ok(None);
         }
-        let mut data = self.data().clone();
-        data.pruning = Some(ZonedPruningState {
-            expression: expression.clone(),
-            column_dtype: self.dtype().clone(),
-            pruned_zones: Arc::new(PrunedZones::new(&expression)),
-        });
+        let Some(lowered) = zone_map.try_lower_stats(self.dtype(), expression.clone())? else {
+            return Ok(None);
+        };
         Ok(Some(
             PlanParts {
                 vtable: Zoned,
                 dtype: expression.dtype().clone(),
                 row_count: self.row_count(),
-                slots: [None, self.slots()[ZONES].clone()].into_iter().collect(),
-                data,
+                slots: [None, self.slots()[idx + 1].clone()].into_iter().collect(),
+                data: ZonedData {
+                    zone_maps: [zone_map.clone()].into(),
+                    pruning: Some(ZonedPruningState {
+                        expression: expression.clone(),
+                        column_dtype: self.dtype().clone(),
+                        pruned_zones: Arc::new(PrunedZones::new(lowered)),
+                    }),
+                },
             }
             .into_typed(),
         ))
@@ -294,8 +314,8 @@ impl PlanVTable for Zoned {
         slots: &PlanSlots,
         data: &mut Self::PlanData,
     ) -> VortexResult<()> {
-        slots.check_len("Zoned", ZONES + 1)?;
-        if slots[ZONES].is_none() {
+        slots.check_len("Zoned", 1 + data.zone_maps.len())?;
+        if slots.iter().skip(1).any(Option::is_none) {
             vortex_bail!("Zoned plan has no zones child");
         }
         if plan.is_pruning() {
@@ -304,7 +324,7 @@ impl PlanVTable for Zoned {
             }
             // New zones may prove different zones, so the proof of the old ones is not kept.
             if let Some(state) = &mut data.pruning {
-                state.pruned_zones = Arc::new(PrunedZones::new(&state.expression));
+                state.pruned_zones = Arc::new(PrunedZones::new(state.pruned_zones.lowered.clone()));
             }
             return Ok(());
         }
@@ -316,10 +336,11 @@ impl PlanVTable for Zoned {
         Ok(())
     }
 
-    fn slot_name(_plan: &Plan<Self>, slot: usize) -> Cow<'_, str> {
+    fn slot_name(plan: &Plan<Self>, slot: usize) -> Cow<'_, str> {
         match slot {
             DATA => Cow::Borrowed("data"),
-            ZONES => Cow::Borrowed("zones"),
+            1 if plan.zone_maps().len() == 1 => Cow::Borrowed("zones"),
+            _ if slot <= plan.zone_maps().len() => Cow::Owned(format!("zones_{}", slot - 1)),
             _ => Cow::Owned(format!("slot[{slot}]")),
         }
     }
@@ -342,15 +363,12 @@ impl PlanVTable for Zoned {
         if mask.all_false() {
             return Ok(None);
         }
-        let expression = plan
-            .pruning_expression()
-            .ok_or_else(|| vortex_err!("Zoned pruning plan has no expression"))?;
-        if let Some(pruned) = pruned_zones(plan)?.get(expression, compiler.session())? {
+        if let Some(pruned) = pruned_zones(plan)?.get(compiler.session())? {
             return Ok(Some(Chain::new(OnceSource::new(expand_zones(
                 plan, &rows, mask, &pruned,
             )?))));
         }
-        let zones = plan.zones_plan()?;
+        let zones = plan.zones_plan(0)?;
         let count = usize::try_from(zones.row_count())?;
         let Some(chain) = compiler.compile(&zones, 0..zones.row_count(), &Mask::new_true(count))?
         else {
@@ -366,6 +384,14 @@ impl PlanVTable for Zoned {
     }
 }
 
+/// The zone map of a pruning `plan`.
+fn pruning_zone_map(plan: &ZonedPlan) -> VortexResult<&ZoneMapSpec> {
+    match plan.zone_maps() {
+        [zone_map] if plan.is_pruning() => Ok(zone_map),
+        _ => vortex_bail!("Zone pruning needs a pruning plan"),
+    }
+}
+
 /// The per-zone results kept on a pruning `plan`.
 fn pruned_zones(plan: &ZonedPlan) -> VortexResult<&Arc<PrunedZones>> {
     plan.pruned_zones()
@@ -376,19 +402,18 @@ fn pruned_zones(plan: &ZonedPlan) -> VortexResult<&Arc<PrunedZones>> {
 /// zone, keeping both on the plan.
 fn prune_zones(plan: &ZonedPlan, session: &VortexSession, table: ArrayRef) -> VortexResult<Mask> {
     let table = table.execute::<StructArray>(&mut session.create_execution_ctx())?;
-    let (Some(expression), Some(column_dtype)) =
-        (plan.pruning_expression(), plan.pruning_column_dtype())
-    else {
+    let Some(column_dtype) = plan.pruning_column_dtype() else {
         vortex_bail!("Zone pruning needs a pruning plan");
     };
-    let zone_map = ZoneMap::try_new(
+    let zone_map = pruning_zone_map(plan)?;
+    let zones = ZoneMap::try_new(
         column_dtype.clone(),
         table,
-        Arc::clone(plan.aggregate_fns()),
-        plan.zone_len(),
+        Arc::clone(zone_map.aggregate_fns()),
+        zone_map.zone_len() as u64,
         plan.row_count(),
     )?;
-    pruned_zones(plan)?.init(zone_map, expression, session)
+    pruned_zones(plan)?.init(zones, session)
 }
 
 /// Expands the per-zone result to one value per row of `rows` that `mask` selects.
@@ -401,7 +426,7 @@ fn expand_zones(
     mask: &Mask,
     pruned: &Mask,
 ) -> VortexResult<ArrayRef> {
-    let zone_len = plan.zone_len();
+    let zone_len = pruning_zone_map(plan)?.zone_len() as u64;
     let start_zone = usize::try_from(rows.start / zone_len)?;
     let end_zone = usize::try_from(rows.end.div_ceil(zone_len))?;
     vortex_ensure!(
@@ -438,7 +463,20 @@ fn expand_zones(
     array.filter(mask.clone())
 }
 
-/// Rewrites an abstract statistic expression over a zoned plan into its pruning state.
+/// Rewrites an abstract statistic expression over a zoned plan into a pruning plan for each zone
+/// map that stores a statistic the expression reads. A row is pruned if any of them prunes it.
+///
+/// If no zone map does, the zones prove nothing about the expression, and it becomes a constant
+/// that reads nothing: unknown, as the expression is over a zone map that stores none of its
+/// statistics. It must not stay unresolved: an expression over several columns is only run when
+/// every column's part of it is answered from metadata, so one unresolved part would stop the
+/// parts of the other columns from pruning.
+///
+/// Each zone map evaluates the whole expression on its own, and a statistic it does not store is
+/// unknown to it. So an expression that needs statistics of two zone maps at once, such as
+/// `min == c and max == c` with the minimum in one and the maximum in the other, prunes nothing:
+/// the statistics a predicate reads together, as the minimum and maximum are, belong in one zone
+/// map.
 #[derive(Debug)]
 pub(crate) struct ExpressionZonedRule;
 
@@ -452,13 +490,44 @@ impl PlanParentReduceRule<Zoned> for ExpressionZonedRule {
         _child_idx: usize,
         _session: &VortexSession,
     ) -> VortexResult<Option<PlanRef>> {
-        if !is_zone_pruning(parent)? {
+        if child.is_pruning() || !is_zone_pruning(parent)? {
             return Ok(None);
         }
-        Ok(child
-            .with_pruning(parent.expression().clone())?
-            .map(Plan::into_plan))
+        let pruning = (0..child.zone_maps().len())
+            .filter_map(|idx| child.with_pruning(idx, parent.expression()).transpose())
+            .map(|pruning| pruning.map(Plan::into_plan))
+            .collect::<VortexResult<_>>()?;
+        any_of(pruning, parent.dtype(), parent.row_count()).map(Some)
     }
+}
+
+/// A plan that is true on the rows where any of `plans` is, each a boolean plan of `dtype` over
+/// `row_count` rows.
+///
+/// Without plans it reads nothing and is unknown on every row: null, so that an expression which
+/// negates it stays unknown too, or false if `dtype` has no null.
+fn any_of(mut plans: Vec<PlanRef>, dtype: &DType, row_count: u64) -> VortexResult<PlanRef> {
+    if plans.len() == 1
+        && let Some(plan) = plans.pop()
+    {
+        return Ok(plan);
+    }
+    let names: Vec<_> = (0..plans.len()).map(|idx| idx.to_string()).collect();
+    let fields = StructFields::from_iter(names.iter().map(|name| (name.as_str(), dtype.clone())));
+    let any = names
+        .iter()
+        .map(|name| get_item(name.as_str(), root()))
+        .reduce(or)
+        .unwrap_or_else(|| {
+            if dtype.is_nullable() {
+                lit(Scalar::null(dtype.clone()))
+            } else {
+                lit(false)
+            }
+        })
+        .bind(&DType::Struct(fields.clone(), Nullability::NonNullable))?;
+    let pack = PackPlan::try_new(fields, Nullability::NonNullable, row_count, plans, None)?;
+    Ok(EvalPlan::try_new(any, pack.into_plan())?.into_plan())
 }
 
 /// Checks whether `expression` contains a [`StatFn`] node and whether any `root()` appears

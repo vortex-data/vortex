@@ -5,12 +5,9 @@ use vortex_aggregates::min_max::MinMax;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
-use vortex_array::aggregate_fn::Accumulator;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -25,23 +22,25 @@ use crate::SparseExt as _;
 pub(crate) struct SparseMinMaxKernel;
 
 impl DynAggregateKernel for SparseMinMaxKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<MinMax>() else {
-            return Ok(None);
-        };
+    ) -> VortexResult<bool> {
+        if !accumulator.aggregate_fn().is::<MinMax>() {
+            return Ok(false);
+        }
 
         let Some(sparse) = batch.as_opt::<Sparse>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         let patches = sparse.patches();
 
-        let mut acc = Accumulator::try_new(MinMax, *options, batch.dtype().clone())?;
+        let mut acc = accumulator
+            .aggregate_fn()
+            .accumulator(accumulator.input_dtype())?;
 
         if !patches.values().is_empty() {
             acc.accumulate(patches.values(), ctx)?;
@@ -54,7 +53,8 @@ impl DynAggregateKernel for SparseMinMaxKernel {
             acc.accumulate(&fill_array, ctx)?;
         }
 
-        Ok(Some(acc.partial_scalar()?))
+        accumulator.merge_from(acc.as_mut())?;
+        Ok(true)
     }
 }
 

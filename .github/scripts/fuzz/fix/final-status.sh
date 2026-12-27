@@ -44,7 +44,7 @@ The crash input \`$CRASH_FILE\` no longer crashes the \`$TARGET\` fuzz target at
 commit.
 
 \`\`\`bash
-cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=none $TARGET \\
+cargo +$NIGHTLY_TOOLCHAIN fuzz run --dev --sanitizer=$SANITIZER $TARGET \\
   <crash file> -- -runs=1 -rss_limit_mb=$RSS_LIMIT_MB \\
   --corruption-files=fuzz/corruption_files
 \`\`\`
@@ -87,12 +87,18 @@ elif [ "$CLAUDE_OUTCOME" = failure ] && [ "$HAS_CHANGES" != true ]; then
 elif [ "$CLAUDE_OUTCOME" = success ] && [ "$CRASH_REPRODUCED" = true ] &&
   [ "$HAS_CHANGES" = false ]; then
   state="no fix"
-  detail="The session changed no code. Its comment on this issue explains why"
-  detail+=" a person needs to fix the crash."
+  detail="The session changed no code. Its summary below explains why a person"
+  detail+=" needs to fix the crash."
 else
   state="failed"
   fix_state=retry
   detail="A step of the run failed. The run log has the cause."
+fi
+
+summary="$WORK_DIR/comment.md"
+if [ -n "$CLAUDE_OUTCOME" ] && [ "$CLAUDE_OUTCOME" != skipped ] &&
+  [ ! -s "$summary" ]; then
+  echo "::warning::Claude wrote no summary for issue #$ISSUE_NUMBER."
 fi
 
 {
@@ -100,7 +106,11 @@ fi
   echo
   echo "$detail"
   echo
-  echo "$RUN_LINK · started $STARTED_AT ·" \
+  if [ -s "$summary" ]; then
+    head -c 60000 "$summary" | sed 's/<!--//g'
+    echo
+  fi
+  echo "[Run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT]($RUN_URL) ·" \
     "finished $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
   echo "<!-- fuzzer-fix-state: $fix_state -->"

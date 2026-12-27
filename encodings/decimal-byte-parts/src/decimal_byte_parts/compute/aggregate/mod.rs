@@ -12,12 +12,15 @@ use vortex_aggregates::is_sorted::is_strict_sorted;
 use vortex_aggregates::max::Max;
 use vortex_aggregates::min::Min;
 use vortex_aggregates::min_max::MinMax;
+use vortex_aggregates::min_max::MinMaxPartial;
+use vortex_aggregates::min_max::MinMaxResult;
 use vortex_aggregates::min_max::min_max;
 use vortex_aggregates::sum::Sum;
 use vortex_aggregates::sum::sum;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::WidenArray;
@@ -39,50 +42,66 @@ use crate::decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 pub(crate) struct DecimalBytePartsAggregateKernel;
 
 impl DynAggregateKernel for DecimalBytePartsAggregateKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
+    ) -> VortexResult<bool> {
         let Some(array) = batch.as_opt::<DecimalByteParts>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
         if !array.lower_parts().is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
-        if let Some(options) = aggregate_fn.as_opt::<IsSorted>() {
-            return Ok(Some(is_sorted_partial(
-                batch,
-                array.msp(),
-                options.strict,
-                ctx,
-            )?));
+        let msp = array.msp();
+        if let Some(acc) = accumulator.downcast_mut::<IsSorted>() {
+            let sorted = if acc.args().options.strict {
+                is_strict_sorted(msp, ctx)?
+            } else {
+                is_sorted(msp, ctx)?
+            };
+            acc.fold_partial(IsSorted::make_partial(batch, sorted, ctx)?)?;
+            return Ok(true);
         }
 
+        let aggregate_fn = accumulator.aggregate_fn();
         if aggregate_fn.is::<Sum>() {
-            return sum_partial(aggregate_fn, batch, array.msp(), ctx);
+            let Some(partial) = sum_partial(aggregate_fn, batch, msp, ctx)? else {
+                return Ok(false);
+            };
+            accumulator.combine_partials(&partial)?;
+            return Ok(true);
         }
 
-        extrema_partial(aggregate_fn, batch, array.msp(), ctx)
+        let options = aggregate_fn
+            .as_opt::<MinMax>()
+            .or_else(|| aggregate_fn.as_opt::<Min>())
+            .or_else(|| aggregate_fn.as_opt::<Max>());
+        let Some(options) = options else {
+            return Ok(false);
+        };
+        let Some(extrema) = min_max(msp, ctx, *options)? else {
+            return Ok(true);
+        };
+
+        let element_dtype = batch.dtype().as_nonnullable();
+        let min = relabel(&extrema.min, &element_dtype)?;
+        let max = relabel(&extrema.max, &element_dtype)?;
+        if let Some(acc) = accumulator.downcast_mut::<MinMax>() {
+            let result = MinMaxResult { min, max };
+            acc.fold_partial(MinMaxPartial::from_result(acc.args(), Some(result))?)?;
+        } else if accumulator.aggregate_fn().is::<Min>() {
+            accumulator.combine_partials(&min.into_nullable())?;
+        } else if accumulator.aggregate_fn().is::<Max>() {
+            accumulator.combine_partials(&max.into_nullable())?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
-}
-
-fn is_sorted_partial(
-    batch: &ArrayRef,
-    msp: &ArrayRef,
-    strict: bool,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Scalar> {
-    let sorted = if strict {
-        is_strict_sorted(msp, ctx)?
-    } else {
-        is_sorted(msp, ctx)?
-    };
-
-    IsSorted::make_partial(batch, sorted, strict, ctx)
 }
 
 /// Returns `None` to decline, so the accumulator falls back to decoding the batch.
@@ -141,42 +160,6 @@ fn sum_msp_i128(msp: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<i128> {
         }
         total
     }))
-}
-
-/// Returns `None` to decline, so the accumulator falls back to decoding the batch.
-fn extrema_partial(
-    aggregate_fn: &AggregateFnRef,
-    batch: &ArrayRef,
-    msp: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<Scalar>> {
-    let options = aggregate_fn
-        .as_opt::<MinMax>()
-        .or_else(|| aggregate_fn.as_opt::<Min>())
-        .or_else(|| aggregate_fn.as_opt::<Max>());
-    let Some(options) = options else {
-        return Ok(None);
-    };
-
-    let dtype = aggregate_fn
-        .state_dtype(batch.dtype())
-        .vortex_expect("extrema aggregates accept the DBP decimal dtype");
-    let Some(extrema) = min_max(msp, ctx, *options)? else {
-        return Ok(Some(Scalar::null(dtype)));
-    };
-
-    let element_dtype = batch.dtype().as_nonnullable();
-    let min = relabel(&extrema.min, &element_dtype)?;
-    let max = relabel(&extrema.max, &element_dtype)?;
-    let partial = if aggregate_fn.is::<MinMax>() {
-        Scalar::struct_(dtype, vec![min, max])
-    } else if aggregate_fn.is::<Min>() {
-        min.into_nullable()
-    } else {
-        max.into_nullable()
-    };
-
-    Ok(Some(partial))
 }
 
 /// Preserves the unscaled integer value, unlike an integer-to-decimal scalar cast.

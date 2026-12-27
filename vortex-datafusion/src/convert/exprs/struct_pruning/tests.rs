@@ -117,10 +117,13 @@ fn run_raw_projection(
 #[case::leaf(&["s.inner.label"], "pack(s: pack(inner: $.s.inner{label}))")]
 #[case::two_leaves(&["s.inner.label", "s.x"], "pack(s: pack(inner: $.s.inner{label}, x: $.s.x))")]
 #[case::whole_children(&["s.x", "s.y"], "pack(s: $.s{x, y})")]
-#[case::every_child(&["s.inner", "s.x", "s.y"], "pack(s: $.s)")]
-#[case::every_leaf(&["s.inner.label", "s.inner.other", "s.x", "s.y"], "pack(s: $.s)")]
+#[case::every_child(&["s.inner", "s.x", "s.y"], "pack(s: $.s{inner, x, y})")]
+#[case::every_leaf(
+    &["s.inner.label", "s.inner.other", "s.x", "s.y"],
+    "pack(s: pack(inner: $.s.inner{label, other}, x: $.s.x, y: $.s.y))"
+)]
 #[case::bare_and_field(&["s", "s.x"], "pack(s: $.s)")]
-#[case::two_structs(&["s.x", "t.a"], "pack(s: $.s{x}, t: $.t)")]
+#[case::two_structs(&["s.x", "t.a"], "pack(s: $.s{x}, t: $.t{a})")]
 #[case::extension(&["ext.a"], "pack(ext: $.ext)")]
 #[case::duplicate_names(&["dup.b"], "pack(dup: $.dup)")]
 #[case::map(&["m.key"], "pack(m: $.m)")]
@@ -180,6 +183,15 @@ fn test_raw_projection_edge_cases() -> DFResult<()> {
             .expr
             .to_string(),
         "__vortex_row_index@1"
+    );
+
+    // A column whose index names another field resolves by name.
+    let stale: Arc<dyn PhysicalExpr> = Arc::new(df_expr::Column::new("t", 0));
+    assert_eq!(
+        column_uses([&stale], &SCHEMA)?
+            .into_keys()
+            .collect::<Vec<_>>(),
+        vec![SCHEMA.index_of("t")?]
     );
 
     // Out-of-bounds column index is rejected.

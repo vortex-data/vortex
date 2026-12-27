@@ -7,13 +7,16 @@ use vortex::array::arrays::decimal::DecimalDataParts;
 use vortex::dtype::NativeDecimalType;
 use vortex::error::VortexResult;
 use vortex::mask::Mask;
-use vortex_cub::filter::CubFilterable;
-use vortex_cuda_driver::DeviceRepr;
 
 use crate::CudaExecutionCtx;
-use crate::kernel::filter::filter_sized;
+use crate::filter::FilterElement;
+use crate::kernel::filter::filter_fixed_width;
 
-pub(super) async fn filter_decimal<D: NativeDecimalType + DeviceRepr + CubFilterable>(
+/// Filters a decimal array without rescaling its values.
+///
+/// Only the selected integer payloads and validity change; the output retains the original
+/// precision, scale, and storage width.
+pub(super) fn filter_decimal<D: NativeDecimalType + FilterElement>(
     array: DecimalArray,
     mask: Mask,
     ctx: &mut CudaExecutionCtx,
@@ -26,7 +29,7 @@ pub(super) async fn filter_decimal<D: NativeDecimalType + DeviceRepr + CubFilter
     } = array.into_data_parts();
 
     let filtered_validity = validity.filter(&mask)?;
-    let filtered_values = filter_sized::<D>(values, mask, ctx).await?;
+    let filtered_values = filter_fixed_width::<D>(values, mask, ctx)?;
 
     Ok(Canonical::Decimal(
         DecimalArray::try_new_handle_from_trusted_values(
@@ -75,8 +78,8 @@ mod tests {
     )]
     #[case::i64_large(
         DecimalType::I64,
-        DecimalArray::from_iter(0..1000i64, DecimalDType::new(18, 5)),
-        Mask::from_iter((0..1000).map(|i| i % 3 == 0))
+        DecimalArray::from_iter(0..2050i64, DecimalDType::new(18, 5)),
+        Mask::from_iter((0..2050).map(|i| i % 3 == 0))
     )]
     #[case::i8_all_true(
         DecimalType::I8,
@@ -107,11 +110,6 @@ mod tests {
         DecimalType::I256,
         DecimalArray::from_iter([1, 2, 3, 4, 5].map(i256::from_i128), DecimalDType::new(76, 5)),
         Mask::from_iter([false, true, false, true, false])
-    )]
-    #[case::i32_multiblock(
-        DecimalType::I32,
-        DecimalArray::from_iter(0..2050i32, DecimalDType::new(9, 5)),
-        Mask::from_iter((0..2050).map(|i| i % 7 == 0))
     )]
     #[crate::test]
     async fn test_gpu_filter_decimal(

@@ -23,6 +23,7 @@ use crate::arrays::Struct;
 use crate::arrays::struct_::array::struct_slots_with_capacity;
 use crate::dtype::DType;
 use crate::validity::Validity;
+use crate::vtable::deserialize_validity_child;
 
 impl ArrayPlugin for Struct {
     fn id(&self) -> ArrayId {
@@ -73,18 +74,19 @@ impl ArrayPlugin for Struct {
             vortex_bail!("Expected struct dtype, found {:?}", dtype)
         };
 
-        let (validity, non_data_children) = if children.len() == struct_dtype.nfields() {
-            (Validity::from(*nullability), 0_usize)
-        } else if children.len() == struct_dtype.nfields() + 1 {
-            let validity = children.get(0, &Validity::DTYPE, len)?;
-            (Validity::Array(validity), 1_usize)
-        } else {
-            vortex_bail!(
+        let (validity, non_data_children) = match children.len().checked_sub(struct_dtype.nfields())
+        {
+            Some(0) => (Validity::from(*nullability), 0_usize),
+            Some(1) => (
+                deserialize_validity_child(children, 0, *nullability, len)?,
+                1_usize,
+            ),
+            _ => vortex_bail!(
                 "Expected {} or {} children, found {}",
                 struct_dtype.nfields(),
                 struct_dtype.nfields() + 1,
                 children.len()
-            );
+            ),
         };
 
         let mut slots = struct_slots_with_capacity(&validity, len, struct_dtype.nfields());

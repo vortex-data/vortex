@@ -93,11 +93,14 @@ class Benchmark(Enum):
     FINEWEB = "fineweb"
     GHARCHIVE = "gh-archive"
     JOB = "job"
+    TSBS = "tsbs"
+    TSM_BENCH = "tsm-bench"
     POLARSIGNALS = "polarsignals"
     PUBLIC_BI = "public-bi"
     STATPOPGEN = "statpopgen"
     SPATIALBENCH = "spatialbench"
     VORTEX_QUERIES = "vortex"
+    WESTERMO = "westermo"
 
 
 # Engine to supported formats mapping.

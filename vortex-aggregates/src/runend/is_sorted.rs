@@ -3,11 +3,10 @@
 
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::kernels::DynAggregateKernel;
 use vortex_array::arrays::runend::RunEnd;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
-use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 
 use super::active_physical_range;
@@ -24,31 +23,32 @@ use crate::is_sorted::is_strict_sorted;
 pub(crate) struct RunEndIsSortedKernel;
 
 impl DynAggregateKernel for RunEndIsSortedKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        let Some(options) = aggregate_fn.as_opt::<IsSorted>() else {
-            return Ok(None);
+    ) -> VortexResult<bool> {
+        let Some(acc) = accumulator.downcast_mut::<IsSorted>() else {
+            return Ok(false);
         };
 
         let Some(array) = batch.as_opt::<RunEnd>() else {
-            return Ok(None);
+            return Ok(false);
         };
 
+        let strict = acc.args().options.strict;
         let result = if batch.len() <= 1 {
             true
         } else {
             let active_range = active_physical_range(array, ctx)?;
-            if options.strict && active_range.len() < batch.len() {
+            if strict && active_range.len() < batch.len() {
                 false
-            } else if !options.strict && active_range.len() <= 1 {
+            } else if !strict && active_range.len() <= 1 {
                 true
             } else {
                 let sliced_values = array.values().slice(active_range)?;
-                if options.strict {
+                if strict {
                     is_strict_sorted(&sliced_values, ctx)?
                 } else {
                     is_sorted(&sliced_values, ctx)?
@@ -56,12 +56,8 @@ impl DynAggregateKernel for RunEndIsSortedKernel {
             }
         };
 
-        Ok(Some(IsSorted::make_partial(
-            batch,
-            result,
-            options.strict,
-            ctx,
-        )?))
+        acc.fold_partial(IsSorted::make_partial(batch, result, ctx)?)?;
+        Ok(true)
     }
 }
 

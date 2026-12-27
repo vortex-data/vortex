@@ -35,6 +35,10 @@ To run a test only for DuckDB or DataFusion, place test in `slt/duckdb` or
 `slt/datafusion`. To run a query inside test only for DuckDB or DataFusion,
 place `onlyif duckdb` or `onlyif datafusion` before query.
 
+Place DataFusion tests that need the preview edition in
+`slt/datafusion/preview` and those that need the unstable edition in
+`slt/datafusion/unstable`.
+
 To match output by regex in DuckDB, use `<REGEX>:pattern` or `<!REGEX>:pattern`
 in query result.
 

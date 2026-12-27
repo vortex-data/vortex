@@ -69,6 +69,7 @@ pub mod stats;
 
 mod compressor;
 pub use compressor::CascadingCompressor;
+pub use compressor::aligned_chunk_slices;
 pub use compressor::sample_aligned_chunks;
 
 mod trace;

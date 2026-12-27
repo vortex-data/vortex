@@ -111,9 +111,10 @@ impl ScanDriver {
         builder: impl Into<ScanBuilder>,
         map_fn: impl Fn(ArrayRef) -> VortexResult<A> + Send + Sync + 'static,
     ) -> BoxStream<'static, VortexResult<A>> {
-        let builder = builder.into();
+        let mut builder = builder.into();
         let handle = self.handle.clone();
         stream::once(async move {
+            builder.resolve_io().await?;
             handle
                 .spawn_cpu(move || {
                     let scan = builder.prepare()?;

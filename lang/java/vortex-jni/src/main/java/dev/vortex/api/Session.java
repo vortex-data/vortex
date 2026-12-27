@@ -46,6 +46,19 @@ public final class Session {
         }
     }
 
+    /**
+     * Enable several editions for subsequent writers. The last name in each family wins. An unknown name throws a
+     * {@link RuntimeException} and leaves the session unchanged. Use {@link VortexWriter.Builder#editions} to select
+     * editions for a single writer.
+     */
+    public void enableEditions(String... editions) {
+        try {
+            NativeSession.enableEditions(pointer, editions);
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
     /** Internal: returns the native pointer. Do not free directly. */
     public long nativePointer() {
         return pointer;

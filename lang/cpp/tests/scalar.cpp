@@ -109,6 +109,17 @@ TEST_CASE("Invalid scalar getter", "[scalar]") {
     REQUIRE_THROWS_AS(scalar.get<double>(), VortexException);
 }
 
+TEST_CASE("Fixed-size binary scalar", "[scalar]") {
+    const std::byte bytes[] = {std::byte {0xff}, std::byte {0}, std::byte {4}};
+    const Scalar value = scalar::fixed_size_binary(bytes, dtype::Nullable);
+    const DataType type = value.dtype();
+    REQUIRE(type.variant() == DataTypeVariant::FixedSizeBinary);
+    REQUIRE(type.nullable());
+    REQUIRE(type.fixed_size_binary_width() == 3);
+    REQUIRE(std::ranges::equal(value.get<BinaryView>(), bytes));
+    REQUIRE_THROWS_AS(dtype::binary().fixed_size_binary_width(), VortexException);
+}
+
 TEST_CASE("Primitive getters", "[scalar]") {
     REQUIRE(of<uint64_t>(1ULL << 40).get<uint64_t>() == (1ULL << 40));
     REQUIRE(of<int32_t>(-7).get<int32_t>() == -7);

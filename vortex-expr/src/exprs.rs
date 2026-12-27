@@ -679,7 +679,10 @@ pub fn bound_cast(child: BoundExpression, target: DType) -> BoundExpression {
 
 // ---- FillNull ----
 
-/// Creates an expression that replaces null values with a fill value.
+/// Replaces null values in `child` with a literal.
+///
+/// Binding requires `fill_value` to be a literal with the same base dtype as `child`.
+/// A null literal leaves the input unchanged.
 ///
 /// ```rust
 /// # use vortex_expr::{fill_null, root, lit};
@@ -689,11 +692,15 @@ pub fn fill_null(child: Expression, fill_value: Expression) -> Expression {
     FillNull.new_expr(EmptyOptions, [child, fill_value])
 }
 
-/// Creates a bound expression that replaces null values with a fill value.
+/// Creates a bound expression that replaces null values with a literal.
+///
+/// # Panics
+///
+/// Panics if `fill_value` is not a literal or the dtypes are incompatible.
 pub fn bound_fill_null(child: BoundExpression, fill_value: BoundExpression) -> BoundExpression {
     FillNull
         .try_new_bound_expr(EmptyOptions, [child, fill_value])
-        .vortex_expect("fill-null expressions require compatible child and fill dtypes")
+        .vortex_expect("fill_null requires a literal fill value with a compatible dtype")
 }
 
 // ---- IsNotNull ----

@@ -29,7 +29,8 @@
 //! the `#[cfg(test)]` module of each edition definition.
 //!
 //! The first-party edition declarations live in this crate. The public `vortex` crate
-//! re-exports them and registers and enables them on the default session. See the published spec at
+//! re-exports them and registers them on the default session, which enables only the default
+//! `core` edition. See the published spec at
 //! <https://docs.vortex.dev/specs/versioning.html>.
 
 pub mod declarations;
@@ -45,6 +46,7 @@ use std::fmt::Formatter;
 
 pub use declarations::EDITION_DECLARATIONS;
 pub use declarations::EDITION_FAMILIES;
+pub use declarations::preview::PREVIEW;
 pub use declarations::unstable::UNSTABLE;
 pub use session::EditionSession;
 pub use session::EditionSessionExt;
@@ -53,74 +55,100 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_session::registry::Id;
 
-/// The identifier of an edition, e.g. `core2026.07.0`.
+/// The identifier of a dated edition such as `core2026.08.3` or a rolling edition such as `preview`.
 ///
-/// The `family` names an independently versioned, additive group of members (`core` is the set
-/// available to the default writer). For `core`, the date components record when the edition
-/// freezes; that date is prospective while the edition is still a draft. Dates order editions
-/// chronologically *within* a family; there is no ordering across families.
+/// Dated editions inherit the members of earlier editions in the same family. A rolling
+/// edition uses the family name alone because it is the only edition in its family.
+///
+/// [`Ord`] sorts identifiers by family, then by date and revision. Use
+/// [`Self::is_at_or_before`] to determine whether an edition inherits a member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EditionId {
     /// The edition family, e.g. `core`.
     pub family: &'static str,
+    /// The edition's position within its family, or `None` for a rolling edition.
+    pub date: Option<EditionDate>,
+}
+
+/// The date and revision that order editions within a family.
+///
+/// For `core`, the date records when the edition freezes and is prospective for a draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EditionDate {
     /// Year in the edition date. For `core`, this is the freeze year.
     pub year: u16,
     /// Month in the edition date. For `core`, this is the freeze month.
     pub month: u8,
-    /// Distinguishes editions with the same family, year, and month; normally `0`.
+    /// Distinguishes editions with the same family, year, and month. Normally `0`.
     pub version: u8,
 }
 
 impl EditionId {
-    /// Create an edition identifier. Validated by [`EditionId::validate`], which
-    /// [`test_harness::validate_edition`] exercises
-    /// per edition in unit tests.
+    /// Create an identifier for a dated edition.
     pub const fn new(family: &'static str, year: u16, month: u8, version: u8) -> Self {
         Self {
             family,
-            year,
-            month,
-            version,
+            date: Some(EditionDate {
+                year,
+                month,
+                version,
+            }),
         }
     }
 
-    /// Returns true if `self` is the same edition as `other` or an earlier edition of the
-    /// same family. Editions of different families are never ordered.
-    pub fn is_at_or_before(&self, other: &EditionId) -> bool {
-        self.family == other.family
-            && (self.year, self.month, self.version) <= (other.year, other.month, other.version)
+    /// Create an identifier for the only edition in a rolling family.
+    pub const fn undated(family: &'static str) -> Self {
+        Self { family, date: None }
     }
 
-    /// Validate the identifier's form: a non-empty lowercase family, a four-digit year,
-    /// and a month in 01-12. Checked for every declared edition by
-    /// [`EditionSession::validate`] and per edition by
-    /// [`test_harness::validate_edition`].
+    /// Returns true if `self` is the same edition as `other` or an earlier edition of the
+    /// same family. An undated edition matches only itself.
+    pub fn is_at_or_before(&self, other: &EditionId) -> bool {
+        if self.family != other.family {
+            return false;
+        }
+
+        match (self.date, other.date) {
+            (Some(date), Some(other_date)) => date <= other_date,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Validate the family name and, for a dated edition, the year and month.
     pub fn validate(&self) -> VortexResult<()> {
         if self.family.is_empty() || !self.family.chars().all(|c| c.is_ascii_lowercase()) {
             vortex_bail!("edition {self} must have a non-empty lowercase family, e.g. `core`");
         }
-        if !(1000..=9999).contains(&self.year) {
+
+        let Some(date) = self.date else {
+            return Ok(());
+        };
+
+        if !(1000..=9999).contains(&date.year) {
             vortex_bail!("edition {self} must have a four-digit year");
         }
-        if !(1..=12).contains(&self.month) {
+        if !(1..=12).contains(&date.month) {
             vortex_bail!("edition {self} must have a month in 01-12");
         }
+
         Ok(())
     }
 }
 
 impl Display for EditionId {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}{}.{:02}.{}",
-            self.family, self.year, self.month, self.version
-        )
+        f.write_str(self.family)?;
+        if let Some(date) = self.date {
+            write!(f, "{}.{:02}.{}", date.year, date.month, date.version)?;
+        }
+
+        Ok(())
     }
 }
 
-/// A family of editions: an independently versioned, additive group of members, registered
-/// with [`EditionSession::declare_family`].
+/// A family of dated editions or a single rolling edition, registered with
+/// [`EditionSession::declare_family`].
 ///
 /// Every [`EditionId`] names one. Declaring the family is what makes the name real:
 /// [`EditionSession::validate`] rejects an edition whose family was never declared, so a typo
@@ -199,9 +227,8 @@ impl Display for ComponentKind {
 pub struct Edition {
     /// The edition identifier. For a `core` edition, its date records when it freezes.
     pub id: EditionId,
-    /// Whether this edition becomes immutable when it freezes. An edition that is not immutable,
-    /// such as [`UNSTABLE`], never freezes and stays a draft, so its members can always change or
-    /// be removed.
+    /// Whether this edition can freeze. Rolling editions such as [`PREVIEW`] and [`UNSTABLE`]
+    /// must set this to `false` because they remain drafts.
     pub immutable: bool,
     /// The minimum version of the edition family's [`EditionFamily::origin`] whose reader
     /// supports every member of this edition. Always `None` for an edition that never freezes.

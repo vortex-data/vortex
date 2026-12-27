@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import sys
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -441,15 +442,14 @@ def array(
         return Array.from_arrow(pyarrow.array(obj))
     if isinstance(obj, range):
         return Array.from_range(obj)
-    try:
-        import pandas
-
-        if isinstance(obj, pandas.DataFrame):
-            return Array.from_arrow(pyarrow.Table.from_pandas(obj))
-    except ImportError:
-        # if we cannot import pandas, it cannot be a pandas DataFrame
-        assert isinstance(obj, pyarrow.Array | pyarrow.ChunkedArray | pyarrow.Table)
-    return Array.from_arrow(obj)
+    if isinstance(obj, pyarrow.Array | pyarrow.ChunkedArray | pyarrow.Table):
+        return Array.from_arrow(obj)
+    # An object can only be a pandas DataFrame if pandas is already imported, so look it up in
+    # sys.modules rather than attempting an import, which is slow when pandas is not installed.
+    pandas = sys.modules.get("pandas")
+    if pandas is not None and isinstance(obj, pandas.DataFrame):
+        return Array.from_arrow(pyarrow.Table.from_pandas(obj))
+    raise ValueError("Cannot convert object to Vortex array")
 
 
 class PyArray(Array, metaclass=abc.ABCMeta):

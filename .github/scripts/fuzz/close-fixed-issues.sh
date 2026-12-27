@@ -9,10 +9,6 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 close() {
-  if [ "${DRY_RUN:-}" = true ]; then
-    echo "dry run"
-    return
-  fi
   gh issue close "$1" --reason completed --comment "$2" > /dev/null
   echo closed
 }

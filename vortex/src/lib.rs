@@ -320,6 +320,12 @@ pub mod encodings {
         pub use vortex_alp::*;
     }
 
+    /// Numeric encoding with learned or implicit power-of-two bins.
+    pub mod binned {
+        #[doc(no_inline)]
+        pub use vortex_binned::*;
+    }
+
     /// Byte-per-value boolean encoding.
     pub mod bytebool {
         #[doc(no_inline)]
@@ -373,6 +379,12 @@ pub mod encodings {
     pub mod pco {
         #[doc(no_inline)]
         pub use vortex_pco::*;
+    }
+
+    /// PIVCO-Huffman wavelet-tree byte encoding for `u8` columns (`unstable` edition).
+    pub mod pivco {
+        #[doc(no_inline)]
+        pub use vortex_pivco::*;
     }
 
     /// Arrow-compatible run-end encoding.
@@ -454,7 +466,7 @@ impl VortexSessionDefault for VortexSession {
             // when constructed. `Instant` is unsupported on `wasm32` and panics with "time not
             // implemented on this platform". Multi-file scanning is not available on wasm anyway, so
             // only register this session variable on non-wasm targets.
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "multi"))]
             let session = session.with::<file::multi::MultiFileSession>();
             // Default encodings are registered everywhere (if the `files` feature is enabled).
             file::register_default_encodings(&session);

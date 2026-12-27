@@ -24,12 +24,16 @@ use crate::ArrayRef;
 use crate::ArrayVTable;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::arrays::Bool;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
 use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
+use crate::arrays::Dict;
 use crate::arrays::DictArray;
 use crate::arrays::Primitive;
+use crate::arrays::PrimitiveArray;
+use crate::arrays::RunEnd;
 use crate::arrays::SliceArray;
 use crate::arrays::StructArray;
 use crate::arrays::Widen;
@@ -63,6 +67,30 @@ fn serialize_blob(
     }
 
     Ok(blob.freeze())
+}
+
+/// Serializes `array` via [`ArrayRef::serialize_with_fallback`] with `allowed` wire IDs and
+/// decodes it again. Returns the decoded array, interned wire IDs, and raw serialized array.
+fn fallback_round_trip(
+    array: &ArrayRef,
+    allowed: &[ArrayId],
+) -> VortexResult<(ArrayRef, Vec<ArrayId>, SerializedArray)> {
+    let ctx = ArrayContext::empty().with_allowed_ids(allowed.iter().copied().collect());
+    let mut blob = ByteBufferMut::empty();
+    for buffer in array.serialize_with_fallback(&ctx, &SESSION, &SerializeOptions::default())? {
+        blob.extend_from_slice(buffer.as_ref());
+    }
+
+    let serialized = SerializedArray::try_from(blob.freeze())?;
+    let ids = ctx.to_ids();
+    let decoded = serialized.decode(
+        array.dtype(),
+        array.len(),
+        &ReadContext::new(ids.clone()),
+        &SESSION,
+    )?;
+
+    Ok((decoded, ids, serialized))
 }
 
 /// Returns a `Widen` of the logical dtype `logical` over `values`, with the nullability of
@@ -369,6 +397,156 @@ fn serialization_does_not_execute_validity() -> VortexResult<()> {
     let error = serialize_blob(&widen, &ArrayContext::empty(), &SESSION)
         .expect_err("serialization requires a ready, serializable Decimal leaf");
     assert!(error.to_string().contains("vortex.slice"));
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_dict_fallback_pushes_widen_into_values() -> VortexResult<()> {
+    let dict = DictArray::try_new(
+        buffer![2u8, 0, 1, 2].into_array(),
+        DecimalArray::from_option_iter([Some(-5i32), None, Some(8)], DecimalDType::new(9, 2))
+            .into_array(),
+    )?
+    .into_array();
+    let widen = widen_over(
+        dict,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::Nullable),
+    )?;
+
+    let (decoded, ids, _) = fallback_round_trip(
+        &widen,
+        &[
+            ArrayVTable::id(&Dict),
+            ArrayVTable::id(&Primitive),
+            ArrayVTable::id(&Decimal),
+            ArrayVTable::id(&Bool),
+        ],
+    )?;
+    assert!(!ids.contains(&ArrayVTable::id(&Widen)));
+    assert_eq!(decoded.encoding_id(), ArrayVTable::id(&Dict));
+    assert_arrays_eq!(decoded, widen, &mut SESSION.create_execution_ctx());
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_runend_fallback_pushes_widen_into_values() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let runend = RunEnd::try_new(
+        buffer![2u32, 5].into_array(),
+        DecimalArray::from_iter([10i32, -20], DecimalDType::new(9, 2)).into_array(),
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let widen = widen_over(
+        runend,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::NonNullable),
+    )?;
+
+    let (decoded, ids, _) = fallback_round_trip(
+        &widen,
+        &[
+            ArrayVTable::id(&RunEnd),
+            ArrayVTable::id(&Primitive),
+            ArrayVTable::id(&Decimal),
+        ],
+    )?;
+    assert!(!ids.contains(&ArrayVTable::id(&Widen)));
+    assert_eq!(decoded.encoding_id(), ArrayVTable::id(&RunEnd));
+    assert_arrays_eq!(decoded, widen, &mut exec_ctx);
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_runend_fallback_executes_when_runend_disallowed() -> VortexResult<()> {
+    let mut exec_ctx = SESSION.create_execution_ctx();
+    let runend = RunEnd::try_new(
+        buffer![2u32, 5].into_array(),
+        DecimalArray::from_iter([10i32, -20], DecimalDType::new(9, 2)).into_array(),
+        &mut exec_ctx,
+    )?
+    .into_array();
+    let widen = widen_over(
+        runend,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::NonNullable),
+    )?;
+
+    let (decoded, ids, serialized) = fallback_round_trip(&widen, &[ArrayVTable::id(&Decimal)])?;
+    assert_eq!(ids, vec![ArrayVTable::id(&Decimal)]);
+    assert_eq!(serialized.buffer(0)?.len(), widen.len() * size_of::<i32>());
+    assert_arrays_eq!(decoded, widen, &mut exec_ctx);
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_over_slice_fallback_executes_lazy_child() -> VortexResult<()> {
+    let sliced = SliceArray::new(
+        DecimalArray::from_iter([1i32, 2, 3, 4], DecimalDType::new(9, 2)).into_array(),
+        1..3,
+    )
+    .into_array();
+    let widen = widen_over(
+        sliced,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::NonNullable),
+    )?;
+
+    let (decoded, ids, serialized) = fallback_round_trip(&widen, &[ArrayVTable::id(&Decimal)])?;
+    assert_eq!(ids, vec![ArrayVTable::id(&Decimal)]);
+    assert_eq!(serialized.buffer(0)?.len(), widen.len() * size_of::<i32>());
+    assert_arrays_eq!(decoded, widen, &mut SESSION.create_execution_ctx());
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_dict_fallback_executes_when_dict_codes_disallowed() -> VortexResult<()> {
+    let dict = DictArray::try_new(
+        buffer![1u8, 0, 1].into_array(),
+        DecimalArray::from_iter([-5i32, 8], DecimalDType::new(9, 2)).into_array(),
+    )?
+    .into_array();
+    let widen = widen_over(
+        dict,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::NonNullable),
+    )?;
+
+    let (decoded, ids, serialized) =
+        fallback_round_trip(&widen, &[ArrayVTable::id(&Dict), ArrayVTable::id(&Decimal)])?;
+    assert_eq!(ids, vec![ArrayVTable::id(&Decimal)]);
+    assert_eq!(serialized.buffer(0)?.len(), widen.len() * size_of::<i32>());
+    assert_arrays_eq!(decoded, widen, &mut SESSION.create_execution_ctx());
+
+    Ok(())
+}
+
+#[test]
+fn widen_decimal_dict_fallback_preserves_nullable_codes_and_non_nullable_values() -> VortexResult<()>
+{
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_option_iter([Some(1u8), None, Some(0)]).into_array(),
+        DecimalArray::from_iter([-5i32, 8], DecimalDType::new(9, 2)).into_array(),
+    )?
+    .into_array();
+    let widen = widen_over(
+        dict,
+        DType::Decimal(DecimalDType::new(38, 2), Nullability::Nullable),
+    )?;
+
+    let (decoded, ids, _) = fallback_round_trip(
+        &widen,
+        &[
+            ArrayVTable::id(&Dict),
+            ArrayVTable::id(&Primitive),
+            ArrayVTable::id(&Decimal),
+            ArrayVTable::id(&Bool),
+        ],
+    )?;
+    assert!(!ids.contains(&ArrayVTable::id(&Widen)));
+    assert_eq!(decoded.encoding_id(), ArrayVTable::id(&Dict));
+    assert_arrays_eq!(decoded, widen, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }

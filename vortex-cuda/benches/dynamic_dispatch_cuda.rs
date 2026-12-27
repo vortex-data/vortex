@@ -313,8 +313,12 @@ fn bench_runend_with(c: &mut Criterion, num_runs: usize, name: &str) {
     for (len, len_str) in BENCH_SIZES {
         group.throughput(Throughput::Bytes((len * size_of::<u32>()) as u64));
 
+        assert!(num_runs > 0 && num_runs <= *len);
         let run_len = *len / num_runs;
-        let ends: Vec<u32> = (1..=num_runs).map(|i| (i * run_len) as u32).collect();
+        let longer_runs = *len % num_runs;
+        let ends: Vec<u32> = (1..=num_runs)
+            .map(|i| u32::try_from(i * run_len + i.min(longer_runs)).expect("run end fits in u32"))
+            .collect();
         let values: Vec<u32> = (0..num_runs).map(|i| (i * 7 + 42) as u32).collect();
 
         let mut ctx = SESSION.create_execution_ctx();
@@ -322,6 +326,7 @@ fn bench_runend_with(c: &mut Criterion, num_runs: usize, name: &str) {
         let values_arr = PrimitiveArray::new(Buffer::from(values), NonNullable).into_array();
         let re = RunEnd::new(ends_arr, values_arr, &mut ctx);
         let array = re.into_array();
+        assert_eq!(array.len(), *len);
 
         group.bench_with_input(BenchmarkId::new(name, len_str), len, |b, &n| {
             let mut cuda_ctx =

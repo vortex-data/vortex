@@ -15,13 +15,13 @@ use crate::dtype::PType;
 
 #[array_slots(PiecewiseSequence)]
 pub struct PiecewiseSequenceSlots {
-    /// The inclusive start index of each sequential piece.
+    /// The first value of each piece.
     #[slot(0)]
     pub starts: ArrayRef,
     /// The length of each sequential piece.
     #[slot(1)]
     pub lengths: ArrayRef,
-    /// The distance between consecutive indices in each piece.
+    /// The step between consecutive values in each piece.
     #[slot(2)]
     pub multipliers: ArrayRef,
 }
@@ -46,6 +46,25 @@ impl Array<PiecewiseSequence> {
         Array::try_from_parts(ArrayParts::new(
             PiecewiseSequence,
             PType::U64.into(),
+            len,
+            EmptyArrayData,
+            smallvec![Some(starts), Some(lengths), Some(multipliers)],
+        ))
+    }
+
+    /// Constructs non-nullable i64 sequences with signed starts and steps and u64 lengths.
+    ///
+    /// Each piece expands to `start + j * step` modulo 2^64. Lengths must be positive and
+    /// sum to `len`, which is checked on execution.
+    pub fn try_new_i64(
+        starts: ArrayRef,
+        lengths: ArrayRef,
+        multipliers: ArrayRef,
+        len: usize,
+    ) -> VortexResult<Self> {
+        Array::try_from_parts(ArrayParts::new(
+            PiecewiseSequence,
+            PType::I64.into(),
             len,
             EmptyArrayData,
             smallvec![Some(starts), Some(lengths), Some(multipliers)],

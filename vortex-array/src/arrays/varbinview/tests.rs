@@ -5,16 +5,21 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::ArrayContext;
+use crate::ArrayDeserialization;
+use crate::ArrayPlugin;
+use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::VarBinView;
@@ -22,6 +27,7 @@ use crate::arrays::VarBinViewArray;
 use crate::arrays::varbinview::BinaryView;
 use crate::arrays::varbinview::VarBinViewData;
 use crate::assert_arrays_eq;
+use crate::buffer::BufferHandle;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::scalar::Scalar;
@@ -156,6 +162,34 @@ pub fn deserialize_null_views() -> VortexResult<()> {
     Ok(())
 }
 
+/// The views buffer alignment comes from untrusted wire metadata and must be checked before the
+/// buffer is reinterpreted as [`BinaryView`]s.
+#[test]
+pub fn deserialize_rejects_underaligned_views() -> VortexResult<()> {
+    let views = ByteBuffer::copy_from_aligned([0u8; 17], Alignment::of::<BinaryView>())
+        .slice_unaligned(1..17);
+    let buffers = [BufferHandle::new_host(views)];
+    let children: [ArrayRef; 0] = [];
+    let Err(error) = VarBinView.deserialize(
+        ArrayDeserialization::new(
+            ArrayPlugin::id(&VarBinView),
+            &DType::Utf8(Nullability::NonNullable),
+            1,
+            &[],
+            &buffers,
+            &children,
+        ),
+        &SESSION,
+    ) else {
+        vortex_bail!("expected VarBinView::deserialize to reject underaligned views buffer");
+    };
+    assert!(
+        error.to_string().contains("must be aligned to 16"),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// Validates `views` into a single data buffer as nullable UTF-8.
 fn validate_utf8_views(
     buffer: &[u8],
@@ -173,6 +207,29 @@ fn validate_utf8_views(
 /// Makes a view of `buffer[start..end]` at buffer index 0.
 fn view_of(buffer: &[u8], start: usize, end: usize) -> BinaryView {
     BinaryView::make_view(&buffer[start..end], 0, u32::try_from(start).unwrap())
+}
+
+#[test]
+fn execute_scalar_from_overaligned_data_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let first = "https://vortex.dev/items/000000";
+    let second = "https://vortex.dev/items/000001";
+    let data = [first, second].concat();
+    let bytes = ByteBuffer::copy_from_aligned(data.as_bytes(), Alignment::HOST_COPY);
+    let views = Buffer::copy_from([
+        view_of(&bytes, 0, first.len()),
+        view_of(&bytes, first.len(), bytes.len()),
+    ]);
+    let array = VarBinViewArray::try_new(
+        views,
+        Arc::new([bytes]),
+        DType::Utf8(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )?;
+
+    assert_eq!(array.execute_scalar(1, &mut ctx)?, Scalar::from(second));
+    Ok(())
 }
 
 #[test]

@@ -3,7 +3,6 @@
 
 //! CUDA executor for ZSTD decompression using nvcomp.
 
-use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,7 +30,6 @@ use vortex::encodings::zstd::try_reconstruct_views;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
-use vortex::mask::AllOr;
 use vortex_cuda_driver::CudaSlice;
 use vortex_cuda_driver::DevicePtrMut;
 use vortex_nvcomp::sys::nvcompStatus_t;
@@ -214,9 +212,9 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
 
     let slice_len = slice_stop - slice_start;
     let sliced_validity = validity.slice(slice_start..slice_stop)?;
-    let sliced_mask = sliced_validity.execute_mask(slice_len, ctx.execution_ctx())?;
-
-    let valid_count = sliced_mask.true_count();
+    let valid_count = sliced_validity
+        .execute_mask(slice_len, ctx.execution_ctx())?
+        .true_count();
     if valid_count == 0 {
         return Ok(Canonical::VarBinView(VarBinViewArray::try_new(
             BufferMut::<BinaryView>::zeroed(slice_len).freeze(),
@@ -232,6 +230,20 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
             "Zstd array has no compressed frames but {valid_count} of {slice_len} rows are non-null"
         );
     }
+
+    if valid_count != slice_len {
+        vortex_bail!("CUDA ZSTD decompression does not yet support arrays with nulls");
+    }
+
+    // Zstd omits nulls from the frames, including those before an all-valid slice.
+    let value_start = if slice_start == 0 || validity.definitely_no_nulls() {
+        slice_start
+    } else {
+        validity
+            .slice(0..slice_start)?
+            .execute_mask(slice_start, ctx.execution_ctx())?
+            .true_count()
+    };
 
     let mut exec = zstd_kernel_prepare(frames, &metadata, ctx).await?;
 
@@ -296,39 +308,19 @@ async fn decode_zstd(array: ZstdArray, ctx: &mut CudaExecutionCtx) -> VortexResu
     )
     .await?;
 
-    // Unconditionally copy back to the host as Zstd arrays are fully
-    // self-contained. They neither have any parent or child encodings.
-    //
-    // TODO(0ax1): Don't copy back to host once VarBinView supports buffer handles.
+    // View reconstruction reads the length-prefixed values on the host.
     let host_buffer = CudaDeviceBuffer::new(exec.device_output)?
         .copy_to_host(Alignment::new(1))?
         .await?;
 
-    let slice_value_indices = validity
-        .execute_mask(n_rows, ctx.execution_ctx())?
-        .valid_counts_for_indices(&[slice_start, slice_stop]);
-    let slice_value_idx_start = slice_value_indices[0];
-    let slice_value_idx_stop = slice_value_indices[1];
+    let (buffers, all_views) = try_reconstruct_views(&host_buffer, 0, MAX_BUFFER_LEN)?;
+    let sliced_views = slice_views(&all_views, value_start..value_start + slice_len)?;
 
-    match sliced_mask.indices() {
-        AllOr::All => {
-            let (buffers, all_views) = try_reconstruct_views(&host_buffer, 0, MAX_BUFFER_LEN)?;
-            let sliced_views =
-                slice_views(&all_views, slice_value_idx_start..slice_value_idx_stop)?;
-
-            Ok(Canonical::VarBinView(unsafe {
-                VarBinViewArray::new_unchecked(
-                    sliced_views,
-                    Arc::from(buffers),
-                    dtype,
-                    sliced_validity,
-                )
-            }))
-        }
-        _ => {
-            vortex_bail!("CUDA ZSTD decompression does not yet support arrays with nulls")
-        }
-    }
+    // SAFETY: The reconstructed views reference these buffers and preserve the input's
+    // Binary/Utf8 data. The all-valid slice has exactly one view per row.
+    Ok(Canonical::VarBinView(unsafe {
+        VarBinViewArray::new_unchecked(sliced_views, Arc::from(buffers), dtype, sliced_validity)
+    }))
 }
 
 #[cfg(test)]
@@ -346,9 +338,12 @@ mod tests {
     use vortex::error::VortexResult;
     use vortex::session::VortexSession;
     use vortex_array::VortexSessionExecute;
+    use vortex_cuda_driver::sys::CUevent_flags;
 
     use super::*;
     use crate::CanonicalCudaExt;
+    use crate::CudaKernelEvents;
+    use crate::LaunchStrategy;
     use crate::executor::CudaArrayExt;
     use crate::session::CudaSession;
 
@@ -452,14 +447,51 @@ mod tests {
         Ok(())
     }
 
-    /// Zstd with nullable data — the GPU kernel does not yet support nulls,
-    /// so `execute_cuda` should gracefully fall back to CPU and produce
-    /// correct results instead of panicking.
     #[crate::test]
-    async fn test_cuda_zstd_nullable_falls_back_to_cpu() -> VortexResult<()> {
+    async fn test_cuda_zstd_valid_slice_after_nulls() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())
             .vortex_expect("failed to create execution context");
+
+        let input = VarBinViewArray::from_iter_nullable_str([
+            None,
+            Some("before"),
+            None,
+            Some("first"),
+            Some("second value across frames"),
+            Some("after"),
+        ]);
+        let zstd = Zstd::from_var_bin_view_without_dict(&input, 3, 2, cuda_ctx.execution_ctx())?;
+        let sliced = zstd.slice(3..5)?.optimize_ctx(cuda_ctx.execution_ctx())?;
+
+        let result = ZstdExecutor.execute(sliced, &mut cuda_ctx).await?;
+        assert_arrays_eq!(
+            result.into_array(),
+            input.into_array().slice(3..5)?,
+            &mut ctx
+        );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct NoLaunch;
+
+    impl LaunchStrategy for NoLaunch {
+        fn event_flags(&self) -> Option<CUevent_flags> {
+            // `launch_external` requests flags before calling nvCOMP, even without timing.
+            panic!("mixed-null Zstd should fall back before launching nvCOMP")
+        }
+
+        fn on_complete(&self, _: &CudaKernelEvents, _: usize) -> VortexResult<()> {
+            unreachable!("no kernel should have launched")
+        }
+    }
+
+    #[crate::test]
+    async fn test_cuda_zstd_nullable_falls_back_to_cpu() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut cuda_ctx = CudaSession::create_execution_ctx(&crate::cuda_session())?
+            .with_launch_strategy(Arc::new(NoLaunch));
 
         let strings = VarBinViewArray::from_iter_nullable_str([
             Some("hello"),
@@ -471,18 +503,25 @@ mod tests {
         ]);
 
         let zstd_array =
-            Zstd::from_var_bin_view(&strings, 3, 0, cuda_ctx.execution_ctx())?.into_array();
+            Zstd::from_var_bin_view_without_dict(&strings, 3, 0, cuda_ctx.execution_ctx())?
+                .into_array();
+        let mixed = zstd_array
+            .slice(1..5)?
+            .optimize_ctx(cuda_ctx.execution_ctx())?;
+        let err = ZstdExecutor
+            .execute(mixed, &mut cuda_ctx)
+            .await
+            .expect_err("the GPU executor should reject a mixed-null slice");
+        assert!(err.to_string().contains("arrays with nulls"), "{err}");
 
-        // execute_cuda should fall back to CPU and still produce the correct result.
-        let gpu_result = zstd_array
-            .clone()
+        let result = zstd_array
             .execute_cuda(&mut cuda_ctx)
             .await?
             .into_host(cuda_ctx.execution_ctx())
             .await?
             .into_array();
 
-        assert_arrays_eq!(gpu_result, strings, &mut ctx);
+        assert_arrays_eq!(result, strings, &mut ctx);
         Ok(())
     }
 

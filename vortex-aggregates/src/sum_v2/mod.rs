@@ -28,7 +28,6 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
-use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
@@ -83,41 +82,6 @@ pub fn sum_v2(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Scalar> 
 /// any NaN value poisons the sum to NaN.
 #[derive(Clone, Copy, Debug)]
 pub struct SumV2;
-
-impl SumV2 {
-    /// Build an encoding kernel's partial from a widened primitive sum.
-    ///
-    /// `sum` must have dtype `u64`, `i64`, or `f64`. A null sum records overflow and overrides
-    /// `is_empty`. Set `is_empty` only when there were no valid inputs. Valid NaNs make the input
-    /// non-empty even when skipped. The returned struct and its fields are non-null.
-    pub fn partial_from_sum(sum: Scalar, is_empty: bool) -> VortexResult<Scalar> {
-        vortex_ensure!(
-            matches!(
-                sum.dtype(),
-                DType::Primitive(PType::U64 | PType::I64 | PType::F64, _)
-            ),
-            "Expected a widened primitive sum, got {}",
-            sum.dtype(),
-        );
-
-        let sum_dtype = sum.dtype().as_nonnullable();
-        let is_overflow = sum.is_null();
-        let sum = if is_overflow {
-            Scalar::zero_value(&sum_dtype)
-        } else {
-            sum.cast(&sum_dtype)?
-        };
-
-        Ok(Scalar::struct_(
-            sum_v2_partial_dtype(sum_dtype),
-            vec![
-                sum,
-                Scalar::bool(is_overflow, Nullability::NonNullable),
-                Scalar::bool(is_empty && !is_overflow, Nullability::NonNullable),
-            ],
-        ))
-    }
-}
 
 impl AggregateFnVTable for SumV2 {
     type Options = NumericalAggregateOpts;
@@ -369,6 +333,17 @@ pub struct SumV2Partial {
 }
 
 impl SumV2Partial {
+    /// A checked reduction returns `None` on overflow, even if it saw valid inputs.
+    pub(crate) fn from_sum(sum: Option<SumState>, is_empty: bool, return_dtype: &DType) -> Self {
+        let is_overflow = sum.is_none();
+
+        Self {
+            sum: sum.unwrap_or_else(|| make_zero_state(return_dtype)),
+            is_overflow,
+            is_empty: is_empty && !is_overflow,
+        }
+    }
+
     /// The state of a group with no accumulated values.
     fn empty(return_dtype: &DType) -> Self {
         Self {

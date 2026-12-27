@@ -26,6 +26,7 @@ use vortex_array::patches::PatchesMetadata;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::check_metadata;
 use vortex_array::validity::Validity;
 use vortex_buffer::ByteBuffer;
@@ -127,6 +128,14 @@ fn v1_rejects_non_primitive_dtype() -> VortexResult<()> {
     );
     assert!(result.is_err());
     Ok(())
+}
+
+#[test]
+fn v1_rejects_validity_child_on_non_nullable_dtype() -> VortexResult<()> {
+    let values = PrimitiveArray::from_option_iter([Some(0u32), None, Some(2)]).into_array();
+    let array =
+        BitPackedData::encode(&values, 2, &mut PLUGIN_SESSION.create_execution_ctx())?.into_array();
+    assert_decode_rejects_non_nullable(&array, &PLUGIN_SESSION)
 }
 
 /// Values whose 1024-value blocks need 2 to 6 bits.

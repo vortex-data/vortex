@@ -18,7 +18,9 @@ use vortex_utils::debug_with::DebugWith;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
+use crate::arrays::scalar_fn::ScalarFnProbe;
 use crate::dtype::DType;
+use crate::scalar::Scalar;
 use crate::scalar_fn::ArrayReduceNode;
 use crate::scalar_fn::ExecutionArgs;
 use crate::scalar_fn::ExpressionReduceNode;
@@ -147,6 +149,10 @@ impl ScalarFnRef {
         node: &ArrayReduceNode<'a>,
     ) -> VortexResult<ReduceNodeValidity<ArrayReduceNode<'a>>> {
         self.0.validity_array(node)
+    }
+
+    pub(crate) fn probe_scalar(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<Scalar> {
+        self.0.probe_scalar(args)
     }
 
     /// Execute the expression given the input arguments.

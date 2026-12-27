@@ -91,7 +91,11 @@ pub fn sample_aligned_chunks(
 
 /// Returns the deterministic ranges [`sample_aligned_chunks`] slices, or `None` when the array
 /// has no more than `chunk_count` full chunks.
-fn aligned_chunk_slices(
+///
+/// # Panics
+///
+/// Panics if `chunk_len` or `chunk_count` is zero.
+pub fn aligned_chunk_slices(
     length: usize,
     chunk_len: usize,
     chunk_count: u32,

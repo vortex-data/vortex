@@ -378,27 +378,19 @@ fn kmp_byte_transitions(needle: &[u8]) -> Vec<u8> {
     let accept = n_states - 1;
     let failure = kmp_failure_table(needle);
 
+    // Row `s` equals the row of its failure state, except that the next
+    // needle byte advances to `s + 1`. Row 0 falls back to itself (all zeros).
     let mut table = vec![0u8; n_states as usize * 256];
-    for state in 0..n_states {
-        for byte in 0..256usize {
-            if state == accept {
-                table[state as usize * 256 + byte] = accept;
-                continue;
-            }
-            let mut s = state;
-            loop {
-                if byte == usize::from(needle[usize::from(s)]) {
-                    s += 1;
-                    break;
-                }
-                if s == 0 {
-                    break;
-                }
-                s = failure[usize::from(s) - 1];
-            }
-            table[state as usize * 256 + byte] = s;
+    for state in 0..usize::from(accept) {
+        if state > 0 {
+            let fallback = usize::from(failure[state - 1]) * 256;
+            table.copy_within(fallback..fallback + 256, state * 256);
         }
+        table[state * 256 + usize::from(needle[state])] =
+            u8::try_from(state + 1).vortex_expect("kmp_byte_transitions: state fits in u8");
     }
+    let accept_row = usize::from(accept) * 256;
+    table[accept_row..].fill(accept);
     table
 }
 

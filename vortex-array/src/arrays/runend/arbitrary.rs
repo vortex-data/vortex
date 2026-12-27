@@ -20,6 +20,7 @@ use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::UnsignedPType;
+use crate::scalar::arbitrary::ExtScalarGen;
 use crate::validity::Validity;
 
 /// A wrapper type to implement `Arbitrary` for `RunEndArray`.
@@ -32,7 +33,7 @@ impl<'a> Arbitrary<'a> for ArbitraryRunEndArray {
         let ptype: PType = u.arbitrary()?;
         let nullability: Nullability = u.arbitrary()?;
         let dtype = DType::Primitive(ptype, nullability);
-        Self::with_dtype(u, &dtype)
+        Self::with_dtype(u, &dtype, &[])
     }
 }
 
@@ -40,7 +41,11 @@ impl ArbitraryRunEndArray {
     /// Generate an arbitrary RunEndArray with the given dtype for values.
     ///
     /// The dtype must be a primitive or boolean type.
-    pub fn with_dtype(u: &mut Unstructured, dtype: &DType) -> Result<Self> {
+    pub fn with_dtype(
+        u: &mut Unstructured,
+        dtype: &DType,
+        ext_generators: &[ExtScalarGen],
+    ) -> Result<Self> {
         // Number of runs (values/ends pairs)
         let num_runs = u.int_in_range(0..=20)?;
 
@@ -55,6 +60,7 @@ impl ArbitraryRunEndArray {
                 &ArbitraryArrayConfig {
                     dtype: dtype.clone(),
                     len: 0..=0,
+                    ext_generators,
                 },
             )?
             .0;
@@ -68,6 +74,7 @@ impl ArbitraryRunEndArray {
             &ArbitraryArrayConfig {
                 dtype: dtype.clone(),
                 len: num_runs..=num_runs,
+                ext_generators,
             },
         )?
         .0;

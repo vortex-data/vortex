@@ -708,6 +708,22 @@ impl Mask {
         }
     }
 
+    /// Keep up to `rows` evenly spaced true values, starting with the first.
+    /// Spacing is measured among true values, so gaps in the mask do not bias the sample.
+    pub fn sample_evenly(self, rows: usize) -> Self {
+        let count = self.true_count();
+        if count <= rows {
+            return self;
+        }
+        if rows == 0 {
+            return Self::new_false(self.len());
+        }
+
+        // Widen before multiplying so even large masks have exact ranks.
+        let ranks = (0..rows).map(|i| ((i as u128 * count as u128) / rows as u128) as usize);
+        self.intersect_by_rank(&Self::from_indices(count, ranks))
+    }
+
     /// Limit the mask to the first `limit` true values
     pub fn limit(self, limit: usize) -> Self {
         // Early return optimization: if we're asking for more true values than the total

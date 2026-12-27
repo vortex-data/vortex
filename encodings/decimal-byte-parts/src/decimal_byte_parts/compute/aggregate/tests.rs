@@ -51,8 +51,9 @@ fn check(array: &ArrayRef, aggregate: AggregateFnRef, served: bool) -> VortexRes
         .aggregate_fns()
         .find_aggregate_kernel(array.encoding_id(), aggregate.id())
         .expect("initialize registers every aggregate exercised by check");
-    let partial = kernel.aggregate(&aggregate, array, &mut ctx)?;
-    assert_eq!(partial.is_some(), served, "{aggregate}");
+    let mut direct = aggregate.accumulator(array.dtype())?;
+    let handled = kernel.try_accumulate(direct.as_mut(), array, &mut ctx)?;
+    assert_eq!(handled, served, "{aggregate}");
 
     let decoded = array
         .clone()
@@ -61,15 +62,13 @@ fn check(array: &ArrayRef, aggregate: AggregateFnRef, served: bool) -> VortexRes
     let mut reference = aggregate.accumulator(decoded.dtype())?;
     reference.accumulate(&decoded, &mut ctx)?;
     let expected = reference.finish()?;
-    if let Some(partial) = partial {
+    if handled {
         assert_eq!(
-            partial.dtype(),
+            direct.partial_scalar()?.dtype(),
             &aggregate
                 .state_dtype(array.dtype())
                 .expect("decimal state dtype")
         );
-        let mut direct = aggregate.accumulator(array.dtype())?;
-        direct.combine_partials(&partial)?;
         assert_eq!(direct.finish()?, expected, "direct {aggregate}");
     }
 
@@ -233,8 +232,9 @@ fn test_extrema_precision(#[case] value: i8) -> VortexResult<()> {
         .into_array();
     let options = NumericalAggregateOpts::default();
     for aggregate in [MinMax.bind(options), Min.bind(options), Max.bind(options)] {
+        let mut direct = aggregate.accumulator(array.dtype())?;
         let error = DecimalBytePartsAggregateKernel
-            .aggregate(&aggregate, &array, &mut ctx)
+            .try_accumulate(direct.as_mut(), &array, &mut ctx)
             .unwrap_err();
         assert!(error.to_string().contains("does not fit in precision"));
         let mut reference = aggregate.accumulator(decoded.dtype())?;
@@ -252,11 +252,8 @@ fn test_unsupported_decline(#[case] aggregate: AggregateFnRef) -> VortexResult<(
     let mut ctx = session.create_execution_ctx();
     let array = DecimalByteParts::try_new(buffer![1i16, -2].into_array(), DecimalDType::new(3, 2))?
         .into_array();
-    assert!(
-        DecimalBytePartsAggregateKernel
-            .aggregate(&aggregate, &array, &mut ctx)?
-            .is_none()
-    );
+    let mut direct = aggregate.accumulator(array.dtype())?;
+    assert!(!DecimalBytePartsAggregateKernel.try_accumulate(direct.as_mut(), &array, &mut ctx)?);
     let decoded = array
         .clone()
         .execute::<DecimalArray>(&mut ctx)?

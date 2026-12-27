@@ -97,7 +97,7 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::dtype::extension::ExtDTypePlugin;
+    use crate::dtype::extension::ExtPlugin;
     use crate::dtype::extension::ExtVTable;
 
     #[test]

@@ -81,7 +81,7 @@ impl StatsRewriteRule for SpatialContainsPrune {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -114,6 +114,7 @@ mod tests {
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::repartition::RepartitionStrategy;
     use vortex_layout::layouts::repartition::RepartitionWriterOptions;
+    use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
     use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
     use vortex_layout::layouts::zoned::writer::ZonedStrategy;
     use vortex_layout::layouts::zoned::zone_map::ZoneMap;
@@ -357,16 +358,18 @@ mod tests {
                 Some((10.0, 10.0)),
                 Some((11.0, 11.0)),
             ])?;
+            let zone_len = NonZeroU32::new(2).vortex_expect("non-zero zone size");
+            let zoned = if record_bounds {
+                let bounds = ZoneMapOptions::new(zone_len, [GeometryAabb.bind(AggregateOptions)]);
+                ZonedLayoutOptions::default().with_default_zone_maps([bounds])
+            } else {
+                ZonedLayoutOptions::with_one_default_zone(zone_len)
+            };
             let strategy = RepartitionStrategy::new(
                 ZonedStrategy::new(
                     ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
                     FlatLayoutStrategy::default(),
-                    ZonedLayoutOptions {
-                        block_size: NonZeroUsize::new(2).vortex_expect("non-zero zone size"),
-                        aggregate_fns: record_bounds
-                            .then(|| Arc::from([GeometryAabb.bind(AggregateOptions)])),
-                        ..Default::default()
-                    },
+                    zoned,
                 ),
                 RepartitionWriterOptions {
                     block_size_minimum: 0,

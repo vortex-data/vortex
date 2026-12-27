@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -19,6 +20,7 @@ use vortex_bench::compress::CompressedData;
 use vortex_bench::compress::Compressor;
 use vortex_bench::compress::Uncompressed;
 use vortex_bench::compress::read_projection;
+use vortex_bench::utils::parquet::ipc_reader;
 
 /// Uncompressed Arrow IPC file baseline.
 pub struct ArrowIpcCompressor;
@@ -30,7 +32,10 @@ impl Compressor for ArrowIpcCompressor {
     }
 
     async fn load(&self, parquet_path: &Path) -> anyhow::Result<Uncompressed> {
-        Uncompressed::read_arrow(parquet_path)
+        let reader = ipc_reader(parquet_path)?;
+        let schema = Arc::clone(reader.schema());
+        let batches = reader.build()?.collect::<Result<Vec<_>, _>>()?;
+        Ok(Uncompressed::Arrow { schema, batches })
     }
 
     async fn compress(&self, input: &Uncompressed) -> anyhow::Result<Compressed> {

@@ -31,6 +31,7 @@ use arrow_schema::Field;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use arrow_schema::SchemaRef;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use datafusion_common::Result as DFResult;
 use datafusion_common::tree_node::TreeNode;
@@ -39,13 +40,15 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_plan::expressions as df_expr;
-use itertools::Itertools;
+use vortex::dtype::DType;
 use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability;
+use vortex::dtype::StructFields;
 use vortex::expr::Expression;
 use vortex::expr::get_item;
 use vortex::expr::pack;
 use vortex::expr::select;
+use vortex_utils::aliases::hash_set::HashSet;
 
 use super::column_field;
 
@@ -56,8 +59,9 @@ pub(super) enum FieldUse {
     Whole,
     /// The expressions read only these children of a struct field, keyed by child index.
     ///
-    /// Only a field that [`struct_children`] accepts has child uses. The map is never empty, and it
-    /// never holds a whole use for every child.
+    /// Only a field that [`struct_children`] accepts has child uses. The map is never empty. It can
+    /// hold a whole use for every child, because a schema narrowed by [`ReadColumns`] lists fewer
+    /// children than the file stores, so the scan must still select them.
     Children(BTreeMap<usize, FieldUse>),
 }
 
@@ -74,10 +78,7 @@ impl FieldUse {
             return Self::Whole;
         };
 
-        Self::of_children(
-            children,
-            BTreeMap::from([(child_idx, Self::of_path(child, rest))]),
-        )
+        Self::Children(BTreeMap::from([(child_idx, Self::of_path(child, rest))]))
     }
 
     /// The use of `field` by the expressions that use it as `self` and as `other`.
@@ -85,7 +86,7 @@ impl FieldUse {
     /// A field that either side reads whole is read whole.
     fn merge(self, other: Self, field: &Field) -> Self {
         let (Self::Children(mut child_uses), Self::Children(other_child_uses), Some(children)) =
-            (self, other, struct_children(field))
+            (self, other, read_children(field))
         else {
             return Self::Whole;
         };
@@ -96,20 +97,6 @@ impl FieldUse {
                 None => other_use,
             };
             child_uses.insert(child_idx, child_use);
-        }
-
-        Self::of_children(children, child_uses)
-    }
-
-    /// The use of a struct with `children` that reads `child_uses`, which is the whole struct when
-    /// they read every child whole.
-    fn of_children(children: &Fields, child_uses: BTreeMap<usize, FieldUse>) -> Self {
-        let reads_every_child = child_uses.len() == children.len()
-            && child_uses
-                .values()
-                .all(|child_use| *child_use == Self::Whole);
-        if reads_every_child {
-            return Self::Whole;
         }
 
         Self::Children(child_uses)
@@ -127,13 +114,13 @@ pub(super) fn column_uses<'a>(
 ) -> DFResult<BTreeMap<usize, FieldUse>> {
     let mut uses = BTreeMap::<usize, FieldUse>::new();
     let mut record = |column: &df_expr::Column, path: &[&str]| -> DFResult<()> {
-        let field = column_field(column, schema)?;
+        let (column_idx, field) = resolve_column(column, schema)?;
         let path_use = FieldUse::of_path(field, path);
-        let column_use = match uses.remove(&column.index()) {
+        let column_use = match uses.remove(&column_idx) {
             Some(column_use) => column_use.merge(path_use, field),
             None => path_use,
         };
-        uses.insert(column.index(), column_use);
+        uses.insert(column_idx, column_use);
 
         Ok(())
     };
@@ -158,6 +145,24 @@ pub(super) fn column_uses<'a>(
     Ok(uses)
 }
 
+/// The index and field of `column` in `schema`. A column whose index names another field, as in an
+/// expression planned against an older schema, resolves by name, as DataFusion's expression
+/// adapter does.
+fn resolve_column<'a>(
+    column: &df_expr::Column,
+    schema: &'a Schema,
+) -> DFResult<(usize, &'a Field)> {
+    let slot = schema.fields().get(column.index());
+    if slot.is_some_and(|field| field.name() == column.name()) {
+        return Ok((column.index(), column_field(column, schema)?));
+    }
+    if let Ok(column_idx) = schema.index_of(column.name()) {
+        return Ok((column_idx, schema.field(column_idx)));
+    }
+
+    Ok((column.index(), column_field(column, schema)?))
+}
+
 /// Narrow `read`, the Vortex read of `field`, to the children that `field_use` keeps.
 ///
 /// Returns the narrowed read and its Arrow field. The field keeps its name, nullability, and
@@ -175,8 +180,7 @@ pub(super) fn prune_read(
     field: &FieldRef,
     field_use: &FieldUse,
 ) -> (Expression, FieldRef) {
-    let (FieldUse::Children(child_uses), Some(children)) = (field_use, struct_children(field))
-    else {
+    let (FieldUse::Children(child_uses), Some(children)) = (field_use, read_children(field)) else {
         return (read, Arc::clone(field));
     };
 
@@ -209,6 +213,107 @@ pub(super) fn prune_read(
         .with_data_type(DataType::Struct(child_fields.into()));
 
     (pruned_read, Arc::new(pruned_field))
+}
+
+/// The columns of a file schema that a scan reads, narrowed to the children it reads.
+///
+/// The scan checks only these parts of each file against the table, so a column or child that the
+/// query never reads can differ from the table without failing the scan. It also keeps most of the
+/// check's cost from growing with the width of the table, though resolving each `get_field` path
+/// still scans the names of its struct's children.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReadColumns {
+    schema: SchemaRef,
+    columns: Vec<(FieldRef, FieldUse)>,
+}
+
+impl ReadColumns {
+    /// The parts of `file_schema` that `exprs` read. `exprs` reference columns of `table_schema`,
+    /// which is `file_schema` followed by the partition columns.
+    pub(crate) fn try_new<'a>(
+        exprs: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>,
+        table_schema: &Schema,
+        file_schema: &Schema,
+    ) -> DFResult<Self> {
+        let columns = column_uses(exprs, table_schema)?
+            .into_iter()
+            .filter_map(|(column_idx, column_use)| {
+                let field = file_schema.fields().get(column_idx)?;
+                Some((Arc::clone(field), column_use))
+            })
+            .collect::<Vec<_>>();
+        let fields = columns
+            .iter()
+            .map(|(field, column_use)| prune_field(field, column_use))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            file_schema.metadata().clone(),
+        ));
+
+        Ok(Self { schema, columns })
+    }
+
+    /// The file schema narrowed to the read columns and children.
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Narrow `dtype`, the struct dtype a file stores, to the read columns and children it has.
+    pub(crate) fn prune_dtype(&self, dtype: &DType) -> DType {
+        let DType::Struct(stored, nullability) = dtype else {
+            return dtype.clone();
+        };
+        let mut read = self
+            .columns
+            .iter()
+            .map(|(field, column_use)| (field.as_ref(), column_use));
+
+        DType::Struct(prune_stored(stored, &mut read), *nullability)
+    }
+}
+
+/// `field` narrowed to the children that `field_use` reads.
+fn prune_field(field: &FieldRef, field_use: &FieldUse) -> FieldRef {
+    let (FieldUse::Children(child_uses), Some(children)) = (field_use, read_children(field)) else {
+        return Arc::clone(field);
+    };
+    let children = child_uses
+        .iter()
+        .map(|(&child_idx, child_use)| prune_field(&children[child_idx], child_use))
+        .collect::<Fields>();
+
+    Arc::new(
+        field
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Struct(children)),
+    )
+}
+
+/// The children of `stored` that `read` names, each narrowed to the children its use reads.
+fn prune_stored<'a>(
+    stored: &StructFields,
+    read: &mut dyn Iterator<Item = (&'a Field, &'a FieldUse)>,
+) -> StructFields {
+    StructFields::from_iter(read.filter_map(|(field, field_use)| {
+        let stored_idx = stored.find(field.name())?;
+        let stored_dtype = stored.field_by_index(stored_idx)?;
+        let dtype = match (field_use, read_children(field), &stored_dtype) {
+            (
+                FieldUse::Children(child_uses),
+                Some(children),
+                DType::Struct(stored_children, nullability),
+            ) => {
+                let mut read = child_uses
+                    .iter()
+                    .map(|(&child_idx, child_use)| (children[child_idx].as_ref(), child_use));
+                DType::Struct(prune_stored(stored_children, &mut read), *nullability)
+            }
+            _ => stored_dtype,
+        };
+        Some((field.name().as_str(), dtype))
+    }))
 }
 
 /// The column and child names that `expr` reads, if `expr` is a `get_field` call on a column with
@@ -248,11 +353,20 @@ fn struct_children(field: &Field) -> Option<&Fields> {
         return None;
     };
 
+    let mut names = HashSet::with_capacity(children.len());
     children
         .iter()
-        .map(|child| child.name())
-        .all_unique()
+        .all(|child| names.insert(child.name().as_str()))
         .then_some(children)
+}
+
+/// The children of `field`, which has child uses, so [`struct_children`] already accepted it when
+/// [`FieldUse::of_path`] found the path. Checking again would hash every child name once more.
+fn read_children(field: &Field) -> Option<&Fields> {
+    match field.data_type() {
+        DataType::Struct(children) => Some(children),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -13,7 +13,6 @@ rust-version = { workspace = true }
 version = { workspace = true }
 
 [dependencies]
-arrow-buffer = { workspace = true }
 itertools = { workspace = true }
 memchr = { workspace = true }
 num-traits = { workspace = true }
@@ -43,13 +42,16 @@ insta = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = [
+vortex-array = { path = "../vortex-array", default-features = false, features = [
     "_test-harness",
     "_test-harness-hegel",
     "table-display",
 ] }
-vortex-hegel = { workspace = true }
-vortex-temporal = { workspace = true }
+vortex-hegel = { path = "../vortex-hegel" }
+vortex-json = { path = "../vortex-extensions/vortex-json", default-features = false }
+vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
+vortex-tensor = { path = "../vortex-extensions/vortex-tensor", default-features = false }
+vortex-uuid = { path = "../vortex-extensions/vortex-uuid", default-features = false }
 
 [[bench]]
 name = "bool_zip"

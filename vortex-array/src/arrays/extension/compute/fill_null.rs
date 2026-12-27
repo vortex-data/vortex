@@ -61,6 +61,7 @@ mod tests {
     use crate::EmptyMetadata;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
+    use crate::arrays::DictArray;
     use crate::arrays::ExtensionArray;
     use crate::arrays::PrimitiveArray;
     use crate::assert_arrays_eq;
@@ -72,6 +73,21 @@ mod tests {
     use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn test_fill_opaque_dictionary_nulls() -> VortexResult<()> {
+        let dtype = ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::NonNullable)?.erased();
+        let values = ExtensionArray::new(dtype.clone(), buffer![10i64, 30].into_array());
+        let codes = PrimitiveArray::from_option_iter([Some(1u8), None, Some(0)]);
+        let input = DictArray::try_new(codes.into_array(), values.into_array())?;
+        let fill = Scalar::extension_ref(dtype.clone(), Scalar::from(99i64));
+
+        let result = input.into_array().fill_null(fill)?;
+        let expected = ExtensionArray::new(dtype, buffer![30i64, 99, 10].into_array());
+        assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+
+        Ok(())
+    }
 
     /// Null extension values take the fill values, and the result has the fill's nullability.
     #[rstest]

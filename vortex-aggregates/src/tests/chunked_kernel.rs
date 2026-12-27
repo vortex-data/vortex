@@ -15,12 +15,16 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::scalar::Scalar;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProviderExt;
 use vortex_buffer::Buffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::sum::Sum;
+use crate::sum_v2::SumV2;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
@@ -127,9 +131,38 @@ fn sum_chunked_empty_chunks() -> VortexResult<()> {
 #[test]
 fn sum_chunked_all_empty() -> VortexResult<()> {
     let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
-    let chunked = ChunkedArray::try_new(vec![], dtype)?;
-    let result = run_sum(&chunked.into_array())?;
+    let chunked = ChunkedArray::try_new(vec![], dtype)?.into_array();
+    let result = run_sum(&chunked)?;
     assert_eq!(result.as_primitive().typed_value::<i64>(), Some(0));
+    assert_eq!(
+        chunked.statistics().get_as::<i64>(Stat::Sum),
+        Precision::exact(0i64)
+    );
+    Ok(())
+}
+
+#[test]
+fn nullable_sum_merges_non_nullable_chunks_as_one_batch() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
+    let mut acc = Accumulator::try_new(
+        SumV2,
+        NumericalAggregateOpts::default(),
+        dtype.as_nullable(),
+    )?;
+    let batch = ChunkedArray::try_new(
+        vec![buffer![1i64].into_array(), buffer![-1i64].into_array()],
+        dtype,
+    )?;
+
+    // Adding the first chunk directly to the running sum would overflow.
+    acc.accumulate(&buffer![i64::MAX].into_array(), &mut ctx)?;
+    acc.accumulate(&batch.into_array(), &mut ctx)?;
+
+    assert_eq!(
+        acc.finish()?,
+        Scalar::primitive(i64::MAX, Nullability::Nullable)
+    );
     Ok(())
 }
 

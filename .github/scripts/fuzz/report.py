@@ -6,13 +6,16 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 from jinja2 import Environment
 
 REPO = os.environ["GH_REPO"]
-TARGET = os.environ["FUZZ_TARGET"]
+TARGET = os.environ.get("FUZZ_TARGET")
+LABEL = "fuzzer" if TARGET else "hegel-bug"
 SKIPPED_PATHS = ("/", "vortex-error/", "vortex-buffer/")
 FRAME = re.compile(
     r"^\s+\d+: (?P<rust>.+)\n\s+at \./(?P<rust_path>[^:\n]+):(?P<rust_line>\d+)"
@@ -27,6 +30,11 @@ PANIC = re.compile(
     re.S,
 )
 SANITIZER = re.compile(r"ERROR: ()(\w+: [^\n]+)")
+STACKS = [
+    re.compile(r"^stack backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
+    re.compile(r"^Backtrace:\n((?:[ \t]+[^\n]+\n?)+)", re.M),
+    re.compile(r"((?:^[ \t]*#\d+ 0x[^\n]+\n?)+)", re.M),
+]
 HARNESS = re.compile(r"^Running: [^\n]*\n(.*?)^(?:thread |=+$|==\d+==)", re.M | re.S)
 META = re.compile(r"<!-- fuzz (\{.*\}) -->")
 SEEN = "<!-- fuzzer-recurrence-tracker -->"
@@ -57,6 +65,12 @@ def first_frame(log: str) -> tuple[str, str, str] | None:
     return None
 
 
+def stack_trace(log: str) -> str:
+    stacks = (pattern.search(log) for pattern in STACKS)
+    found = next((stack for stack in stacks if stack), None)
+    return found[1].rstrip()[:MESSAGE_LIMIT] if found else ""
+
+
 def read_crash(log: str, file: str) -> dict[str, str] | None:
     message = PANIC.search(log) or SANITIZER.search(log)
     frame = first_frame(log)
@@ -66,6 +80,12 @@ def read_crash(log: str, file: str) -> dict[str, str] | None:
     harness = HARNESS.search(log)
     if not frame:
         key = location = f"{TARGET}:{kind}"
+        if message and message[1].startswith(SKIPPED_PATHS):
+            summary = message[2].strip().split("\n")[0][:200]
+            key = f"{TARGET}:{re.sub(r'0x[0-9a-f]+|[0-9]+', 'N', summary)}"
+        elif message and message[1]:
+            location = message[1]
+            key = f"{TARGET}:{location.rsplit(':', 1)[0]}"
     else:
         path, function, line = frame
         location = f"{path}:{line}"
@@ -80,8 +100,34 @@ def read_crash(log: str, file: str) -> dict[str, str] | None:
         "location": location,
         "title": frame[1] if frame else kind,
         "message": message[2].strip()[:MESSAGE_LIMIT] if message else kind,
+        "stack": stack_trace(log),
         "harness": harness[1].strip()[:MESSAGE_LIMIT] if harness else "",
     }
+
+
+def read_crashes() -> Iterator[dict[str, str]]:
+    for log in sorted(Path("logs/fuzz_repro").glob("*.log")):
+        crash = read_crash(log.read_text(errors="replace"), log.stem)
+        if crash is not None:
+            yield crash
+
+
+def read_failures() -> Iterator[dict[str, str]]:
+    for case in ElementTree.parse("logs/junit.xml").iter("testcase"):
+        failure = case.find("failure")
+        if failure is None:
+            continue
+        package, test = case.get("classname"), case.get("name")
+        log = case.findtext("system-err") or failure.get("message") or ""
+        panic = PANIC.search(log)
+        yield {
+            "file": test,
+            "key": f"{package}:{test}",
+            "location": panic[1] if panic else package,
+            "title": test,
+            "target": package,
+            "message": log.strip()[-MESSAGE_LIMIT:],
+        }
 
 
 def read_meta(body: str) -> dict | None:
@@ -122,14 +168,15 @@ def fix_attempt_due(existing: list[dict]) -> bool:
 
 
 def render(crash: dict[str, str]) -> str:
-    artifact = os.environ["ARTIFACT_URL"].split("/")
+    target = crash.get("target", TARGET)
     meta = {
         "key": crash["key"],
-        "target": TARGET,
+        "target": target,
         "file": crash["file"],
-        "run": int(artifact[7]),
-        "artifact": int(artifact[9]),
+        "run": int(os.environ["GITHUB_RUN_ID"]),
     }
+    if TARGET:
+        meta["artifact"] = int(os.environ["ARTIFACT_URL"].split("/")[9])
     template = Path(__file__).with_name("new-issue.md").read_text()
     environment = Environment(keep_trailing_newline=True, trim_blocks=True, lstrip_blocks=True)
     return environment.from_string(template).render(
@@ -138,8 +185,8 @@ def render(crash: dict[str, str]) -> str:
         repo=f"https://github.com/{REPO}",
         slug=REPO,
         run=meta["run"],
-        target=TARGET,
-        name=os.environ.get("FUZZ_NAME") or TARGET,
+        target=target,
+        hegel=not TARGET,
         branch=os.environ["BRANCH"],
         commit=os.environ["COMMIT"],
         rss_limit_mb=2048 if crash["file"].startswith("oom-") else 0,
@@ -149,14 +196,15 @@ def render(crash: dict[str, str]) -> str:
 def create_issue(crash: dict[str, str]) -> int:
     body = Path("issue-body.md")
     body.write_text(render(crash))
-    title = f"Fuzzing Crash: {crash['title']} in {TARGET}"
-    url = gh(f"issue create -l bug,fuzzer -F {body} -t", title)
+    kind = "Fuzzing Crash" if TARGET else "Hegel Failure"
+    title = f"{kind}: {crash['title']} in {crash.get('target', TARGET)}"
+    url = gh(f"issue create -l bug,{LABEL} -F {body} -t", title)
     print(f"Created {url.strip()}")
     return int(url.strip().rstrip("/").split("/")[-1])
 
 
 def main() -> int:
-    listed = gh("issue list -l fuzzer -s open -L 500 --json number,body")
+    listed = gh(f"issue list -l {LABEL} -s open -L 500 --json number,body")
     issues: dict[str, int] = {}
     for issue in json.loads(listed):
         meta = read_meta(issue["body"])
@@ -165,10 +213,7 @@ def main() -> int:
 
     status = 0
     fix_issue = None
-    for log in sorted(Path("logs/fuzz_repro").glob("*.log")):
-        crash = read_crash(log.read_text(errors="replace"), log.stem)
-        if crash is None:
-            continue
+    for crash in read_crashes() if TARGET else read_failures():
         try:
             issue = issues.get(crash["key"])
             if issue is None:
@@ -179,7 +224,8 @@ def main() -> int:
                 count_recurrence(issue, existing)
                 due = fix_attempt_due(existing)
         except subprocess.CalledProcessError as error:
-            print(f"::warning::Failed to report {log.stem}: {error.stderr}")
+            warning = f"::warning::Failed to report {crash['file']}"
+            print(f"{warning}: {error.stderr}")
             status = 1
             continue
         if due and fix_issue is None:

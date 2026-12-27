@@ -9,6 +9,7 @@ import java.io.Serializable;
 import java.util.Locale;
 import java.util.Objects;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.spark.SerializableWritable;
 import org.apache.spark.SparkContext;
 import org.apache.spark.broadcast.Broadcast;
 import scala.reflect.ClassTag;
@@ -59,7 +60,7 @@ public final class VortexIo implements Serializable {
     private final SerializableHadoopConf conf;
 
     /** The configuration broadcast to every executor once, or null when this instance carries {@link #conf}. */
-    private final Broadcast<SerializableHadoopConf> broadcastConf;
+    private final Broadcast<SerializableWritable<Configuration>> broadcastConf;
 
     private final ReadSettings settings;
 
@@ -89,8 +90,13 @@ public final class VortexIo implements Serializable {
     public static VortexIo broadcast(VortexOptions options, Configuration hadoopConf, SparkContext context) {
         ReadSettings settings = ReadSettings.parse(options);
         Objects.requireNonNull(hadoopConf, "hadoopConf");
-        ClassTag<SerializableHadoopConf> tag = ClassTag$.MODULE$.apply(SerializableHadoopConf.class);
-        return new VortexIo(null, context.broadcast(new SerializableHadoopConf(hadoopConf), tag), settings);
+        ClassTag<SerializableWritable<Configuration>> tag = ClassTag$.MODULE$.apply(SerializableWritable.class);
+        return new VortexIo(null, context.broadcast(broadcastValue(hadoopConf), tag), settings);
+    }
+
+    static SerializableWritable<Configuration> broadcastValue(Configuration hadoopConf) {
+        // Spark registers SerializableWritable with Kryo's Java serializer, preserving the Hadoop configuration.
+        return new SerializableWritable<>(hadoopConf);
     }
 
     /** Hadoop I/O over a default configuration, for callers that have no Spark session to draw one from. */
@@ -99,7 +105,9 @@ public final class VortexIo implements Serializable {
     }
 
     private VortexIo(
-            SerializableHadoopConf conf, Broadcast<SerializableHadoopConf> broadcastConf, ReadSettings settings) {
+            SerializableHadoopConf conf,
+            Broadcast<SerializableWritable<Configuration>> broadcastConf,
+            ReadSettings settings) {
         this.conf = conf;
         this.broadcastConf = broadcastConf;
         this.settings = settings;

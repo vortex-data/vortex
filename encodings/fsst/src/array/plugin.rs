@@ -17,7 +17,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::validity::Validity;
+use vortex_array::vtable::deserialize_validity;
 use vortex_array::vtable::validity_to_child;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -142,14 +142,7 @@ impl ArrayPlugin for FSST {
                 len + 1,
             )?;
 
-            let codes_validity = if children.len() == 2 {
-                Validity::from(dtype.nullability())
-            } else if children.len() == 3 {
-                let validity = children.get(2, &Validity::DTYPE, len)?;
-                Validity::Array(validity)
-            } else {
-                vortex_bail!("Expected 2 or 3 children, got {}", children.len());
-            };
+            let codes_validity = deserialize_validity(children, 2, dtype.nullability(), len)?;
 
             FSSTData::validate_parts(
                 symbols.as_slice(),

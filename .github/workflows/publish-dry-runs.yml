@@ -30,11 +30,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            runner: amd64-medium
+            runner: amd64-ci-small
             image: ubuntu26-full-x64-pre-v2
             tag: check-java-publish-build-amd64
           - target: aarch64-unknown-linux-gnu
-            runner: arm64-medium
+            runner: arm64-medium/cpu=4/ram=16
             image: ubuntu26-full-arm64-pre-v2
             tag: check-java-publish-build-arm64
     runs-on: >-

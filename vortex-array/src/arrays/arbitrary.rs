@@ -19,7 +19,6 @@ use crate::ArrayRef;
 use crate::IntoArray;
 use crate::arrays::BoolArray;
 use crate::arrays::ChunkedArray;
-use crate::arrays::ExtensionArray;
 use crate::arrays::FixedSizeBinaryArray;
 use crate::arrays::NullArray;
 use crate::arrays::Primitive;
@@ -31,9 +30,11 @@ use crate::arrays::VarBinViewArray;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::builders::ArrayBuilder;
 use crate::builders::DecimalBuilder;
+use crate::builders::ExtensionBuilder;
 use crate::builders::FixedSizeListBuilder;
 use crate::builders::ListViewBuilder;
 use crate::builders::MapBuilder;
+use crate::builders::VariantBuilder;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
 use crate::dtype::MapDType;
@@ -43,6 +44,7 @@ use crate::dtype::OffsetBuilderPType;
 use crate::dtype::PType;
 use crate::dtype::UnionVariants;
 use crate::scalar::Scalar;
+use crate::scalar::arbitrary::ExtScalarGen;
 use crate::scalar::arbitrary::random_scalar;
 use crate::validity::Validity;
 
@@ -58,30 +60,52 @@ pub trait ArbitraryWith<'a, C>: Sized {
 
 /// Configuration for arbitrary array generation.
 #[derive(Clone, Debug)]
-pub struct ArbitraryArrayConfig {
+pub struct ArbitraryArrayConfig<'g> {
     /// Dtype of the generated array.
     pub dtype: DType,
     /// Inclusive range for the total array length.
     pub len: RangeInclusive<usize>,
+    /// Extension scalar generators
+    pub ext_generators: &'g [ExtScalarGen],
 }
 
-impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig> for ArbitraryArray {
+impl Default for ArbitraryArrayConfig<'_> {
+    fn default() -> Self {
+        Self {
+            dtype: DType::Null,
+            len: 0..=0,
+            ext_generators: &[],
+        }
+    }
+}
+
+impl<'a> ArbitraryWith<'a, ArbitraryArrayConfig<'_>> for ArbitraryArray {
     fn arbitrary_with_config(
         u: &mut Unstructured<'a>,
-        config: &ArbitraryArrayConfig,
+        config: &ArbitraryArrayConfig<'_>,
     ) -> Result<Self> {
         if config.len.is_empty() {
             return Err(IncorrectFormat);
         }
 
-        // When the input runs out, every value reads as zero. Rows past the remaining input
-        // bytes are therefore not controlled by the input, so they only make each run slower.
+        // Wide values can exhaust the input before we finish a chunk. For variable-width and
+        // zero-width values, keep the row count bounded by the number of input bytes.
+        let bytes_per_row = config.dtype.element_size().unwrap_or(1).max(1);
+        let input_rows = u.len() / bytes_per_row;
+
         let min_len = *config.len.start();
-        let max_len = (*config.len.end()).min(u.len()).max(min_len);
+        let max_len = input_rows.clamp(min_len, *config.len.end());
         let len = u.int_in_range(min_len..=max_len)?;
 
-        random_array(u, &config.dtype, Some(len)).map(ArbitraryArray)
+        random_array(u, &config.dtype, len, config).map(ArbitraryArray)
     }
+}
+
+fn row_input(u: &Unstructured) -> Result<()> {
+    if u.is_empty() {
+        return Err(NotEnoughData);
+    }
+    Ok(())
 }
 
 fn split_number_into_parts(n: usize, parts: usize) -> Vec<usize> {
@@ -93,18 +117,20 @@ fn split_number_into_parts(n: usize, parts: usize) -> Vec<usize> {
 }
 
 /// Creates a random array with a random number of chunks.
-fn random_array(u: &mut Unstructured, dtype: &DType, len: Option<usize>) -> Result<ArrayRef> {
+fn random_array(
+    u: &mut Unstructured,
+    dtype: &DType,
+    len: usize,
+    config: &ArbitraryArrayConfig<'_>,
+) -> Result<ArrayRef> {
     let num_chunks = if contains_union(dtype) {
         1
     } else {
         u.int_in_range(1..=3)?
     };
-    let chunk_lens = len.map(|l| split_number_into_parts(l, num_chunks));
-    let mut chunks = (0..num_chunks)
-        .map(|i| {
-            let chunk_len = chunk_lens.as_ref().map(|c| c[i]);
-            random_array_chunk(u, dtype, chunk_len)
-        })
+    let mut chunks = split_number_into_parts(len, num_chunks)
+        .into_iter()
+        .map(|chunk_len| random_array_chunk(u, dtype, chunk_len, config))
         .collect::<Result<Vec<_>>>()?;
 
     if chunks.len() == 1 {
@@ -121,18 +147,14 @@ fn random_array(u: &mut Unstructured, dtype: &DType, len: Option<usize>) -> Resu
 fn random_array_chunk(
     u: &mut Unstructured<'_>,
     dtype: &DType,
-    chunk_len: Option<usize>,
+    chunk_len: usize,
+    config: &ArbitraryArrayConfig<'_>,
 ) -> Result<ArrayRef> {
     match dtype {
         DType::FixedSizeBinary(byte_width, n) => {
             random_fixed_size_binary(u, *byte_width, *n, chunk_len)
         }
-        DType::Null => Ok(NullArray::new(
-            chunk_len
-                .map(Ok)
-                .unwrap_or_else(|| u.int_in_range(0..=100))?,
-        )
-        .into_array()),
+        DType::Null => Ok(NullArray::new(chunk_len).into_array()),
         DType::Bool(n) => random_bool(u, *n, chunk_len),
         DType::Primitive(ptype, n) => match ptype {
             PType::U8 => random_primitive::<u8>(u, *n, chunk_len),
@@ -154,14 +176,14 @@ fn random_array_chunk(
             PType::F64 => random_primitive::<f64>(u, *n, chunk_len),
         },
         d @ DType::Decimal(decimal, n) => {
-            let elem_len = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
             let mut builder = DecimalBuilder::new_in(
                 *decimal,
                 *n,
                 vortex_buffer::BufferAllocatorRef::static_ref(),
             );
-            for _ in 0..elem_len {
-                let scalar = random_scalar(u, d)?;
+            for _ in 0..chunk_len {
+                row_input(u)?;
+                let scalar = random_scalar(u, d, config.ext_generators)?;
                 builder
                     .append_scalar(&scalar)
                     .vortex_expect("random scalar has the builder's decimal dtype");
@@ -170,51 +192,51 @@ fn random_array_chunk(
         }
         DType::Utf8(n) => random_string(u, *n, chunk_len),
         DType::Binary(n) => random_bytes(u, *n, chunk_len),
-        DType::List(elem_dtype, null) => random_list(u, elem_dtype, *null, chunk_len),
-        DType::FixedSizeList(elem_dtype, list_size, null) => {
-            random_fixed_size_list(u, elem_dtype, *list_size, *null, chunk_len)
+        DType::List(elem_dtype, null) => {
+            random_list(u, elem_dtype, *null, chunk_len, config.ext_generators)
         }
-        DType::Map(map_dtype, nullability) => {
-            random_map(u, map_dtype.clone(), *nullability, chunk_len)
-        }
+        DType::FixedSizeList(elem_dtype, list_size, null) => random_fixed_size_list(
+            u,
+            elem_dtype,
+            *list_size,
+            *null,
+            chunk_len,
+            config.ext_generators,
+        ),
+        DType::Map(map_dtype, nullability) => random_map(
+            u,
+            map_dtype.clone(),
+            *nullability,
+            chunk_len,
+            config.ext_generators,
+        ),
         DType::Struct(sdt, n) => {
-            let first_array = sdt
+            let children = sdt
                 .fields()
-                .next()
-                .map(|d| random_array(u, &d, chunk_len))
-                .transpose()?;
-            let resolved_len = first_array
-                .as_ref()
-                .map(|a| a.len())
-                .or(chunk_len)
-                .map(Ok)
-                .unwrap_or_else(|| u.int_in_range(0..=100))?;
-            let children = first_array
-                .into_iter()
-                .map(Ok)
-                .chain(
-                    sdt.fields()
-                        .skip(1)
-                        .map(|d| random_array(u, &d, Some(resolved_len))),
-                )
+                .map(|d| random_array(u, &d, chunk_len, config))
                 .collect::<Result<Vec<_>>>()?;
             Ok(StructArray::try_new(
                 sdt.names().clone(),
                 children,
-                resolved_len,
-                random_validity(u, *n, resolved_len)?,
+                chunk_len,
+                random_validity(u, *n, chunk_len)?,
             )
             .vortex_expect("operation should succeed in arbitrary impl")
             .into_array())
         }
-        DType::Union(variants, n) => random_union(u, variants, *n, chunk_len),
-        DType::Extension(ext_dtype) => {
-            let storage = random_array_chunk(u, ext_dtype.storage_dtype(), chunk_len)?;
-            ExtensionArray::try_new(ext_dtype.clone(), storage)
-                .map(IntoArray::into_array)
-                .map_err(|_| IncorrectFormat)
+        DType::Union(variants, n) => random_union(u, variants, *n, chunk_len, config),
+        dtype @ DType::Extension(ext_dtype) => {
+            let allocator = vortex_buffer::BufferAllocatorRef::static_ref();
+            let mut builder =
+                ExtensionBuilder::with_capacity_in(ext_dtype.clone(), chunk_len, allocator);
+            for _ in 0..chunk_len {
+                row_input(u)?;
+                let scalar = random_scalar(u, dtype, config.ext_generators)?;
+                builder.append_scalar(&scalar).vortex_expect("append");
+            }
+            Ok(builder.finish())
         }
-        DType::Variant(_) => Err(IncorrectFormat),
+        DType::Variant(n) => random_variant(u, *n, chunk_len, config),
     }
 }
 
@@ -235,11 +257,14 @@ fn random_union(
     u: &mut Unstructured,
     variants: &UnionVariants,
     nullability: Nullability,
-    chunk_len: Option<usize>,
+    len: usize,
+    config: &ArbitraryArrayConfig<'_>,
 ) -> Result<ArrayRef> {
-    let len = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
     let type_ids = (0..len)
-        .map(|_| u.choose(variants.type_ids()).copied())
+        .map(|_| {
+            row_input(u)?;
+            u.choose(variants.type_ids()).copied()
+        })
         .collect::<Result<Buffer<u8>>>()?;
     let type_ids = PrimitiveArray::new(type_ids, random_validity(u, nullability, len)?);
     let children = (0..variants.len())
@@ -247,7 +272,7 @@ fn random_union(
             let dtype = variants
                 .variant_by_index(index)
                 .vortex_expect("variant index");
-            random_array_chunk(u, &dtype, Some(len))
+            random_array_chunk(u, &dtype, len, config)
         })
         .collect::<Result<Vec<_>>>()?;
     let array = UnionArray::try_new(type_ids.into_array(), variants.clone(), children)
@@ -256,13 +281,32 @@ fn random_union(
     Ok(array)
 }
 
+fn random_variant(
+    u: &mut Unstructured,
+    nullability: Nullability,
+    len: usize,
+    config: &ArbitraryArrayConfig<'_>,
+) -> Result<ArrayRef> {
+    let dtype = DType::Variant(nullability);
+    let mut builder = VariantBuilder::new(nullability);
+    for _ in 0..len {
+        row_input(u)?;
+        let row = random_scalar(u, &dtype, config.ext_generators)?;
+        builder
+            .append_n_scalars(&row, 1)
+            .vortex_expect("scalar append");
+    }
+    let variant = builder.finish_into_variant().vortex_expect("builder");
+    Ok(variant.into_array())
+}
+
 fn random_map(
     u: &mut Unstructured,
     map_dtype: MapDType,
     nullability: Nullability,
-    chunk_len: Option<usize>,
+    array_length: usize,
+    ext_generators: &[ExtScalarGen],
 ) -> Result<ArrayRef> {
-    let array_length = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
     let key_dtype = map_dtype.key_dtype();
     let value_dtype = map_dtype.value_dtype();
     let dtype = DType::Map(map_dtype.clone(), nullability);
@@ -274,14 +318,15 @@ fn random_map(
     );
 
     for _ in 0..array_length {
+        row_input(u)?;
         if nullability == Nullability::Nullable && u.arbitrary::<bool>()? {
             builder.append_null();
         } else {
             let entry_count = u.int_in_range(0..=20)?;
             let entries = (0..entry_count)
                 .map(|_| {
-                    let key = random_scalar(u, &key_dtype)?;
-                    let value = random_scalar(u, &value_dtype)?;
+                    let key = random_scalar(u, &key_dtype, ext_generators)?;
+                    let value = random_scalar(u, &value_dtype, ext_generators)?;
                     Ok((key, value))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -296,18 +341,14 @@ fn random_map(
     Ok(builder.finish_into_map().into_array())
 }
 
-/// Creates a random fixed-size list array.
-///
-/// If the `chunk_len` is specified, the length of the array will be equal to the chunk length.
 fn random_fixed_size_list(
     u: &mut Unstructured,
     elem_dtype: &Arc<DType>,
     list_size: u32,
     null: Nullability,
-    chunk_len: Option<usize>,
+    array_length: usize,
+    ext_generators: &[ExtScalarGen],
 ) -> Result<ArrayRef> {
-    let array_length = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
-
     let mut builder = FixedSizeListBuilder::with_capacity_in(
         Arc::clone(elem_dtype),
         list_size,
@@ -317,11 +358,13 @@ fn random_fixed_size_list(
     );
 
     for _ in 0..array_length {
+        row_input(u)?;
         if null == Nullability::Nullable && u.arbitrary::<bool>()? {
             builder.append_null();
         } else {
+            let scalar = random_list_scalar(u, elem_dtype, list_size, null, ext_generators)?;
             builder
-                .append_value(random_list_scalar(u, elem_dtype, list_size, null)?.as_list())
+                .append_value(scalar.as_list())
                 .vortex_expect("can append value");
         }
     }
@@ -329,32 +372,41 @@ fn random_fixed_size_list(
     Ok(builder.finish())
 }
 
-/// Creates a random list array.
-///
-/// If the `chunk_len` is specified, the length of the array will be equal to the chunk length.
 fn random_list(
     u: &mut Unstructured,
     elem_dtype: &Arc<DType>,
     null: Nullability,
-    chunk_len: Option<usize>,
+    array_length: usize,
+    ext_generators: &[ExtScalarGen],
 ) -> Result<ArrayRef> {
-    let array_length = chunk_len.unwrap_or(u.int_in_range(0..=20)?);
     // Worst-case total elements: each list can have up to 20 elements.
     let max_total_elements = array_length as u64 * 20;
 
     match u.int_in_range(0..=3)? {
         0 if i32::max_value_as_u64() >= max_total_elements => {
-            random_list_with_offset_type::<i32>(u, elem_dtype, null, array_length)
+            random_list_with_offset_type::<i32>(u, elem_dtype, null, array_length, ext_generators)
         }
         1 if u32::max_value_as_u64() >= max_total_elements => {
-            random_list_with_offset_type::<u32>(u, elem_dtype, null, array_length)
+            random_list_with_offset_type::<u32>(u, elem_dtype, null, array_length, ext_generators)
         }
         // i64 and u64 always fit; also the fallback for when narrower types don't.
         _ => {
             if u.arbitrary::<bool>()? {
-                random_list_with_offset_type::<i64>(u, elem_dtype, null, array_length)
+                random_list_with_offset_type::<i64>(
+                    u,
+                    elem_dtype,
+                    null,
+                    array_length,
+                    ext_generators,
+                )
             } else {
-                random_list_with_offset_type::<u64>(u, elem_dtype, null, array_length)
+                random_list_with_offset_type::<u64>(
+                    u,
+                    elem_dtype,
+                    null,
+                    array_length,
+                    ext_generators,
+                )
             }
         }
     }
@@ -366,6 +418,7 @@ fn random_list_with_offset_type<O: OffsetBuilderPType>(
     elem_dtype: &Arc<DType>,
     null: Nullability,
     array_length: usize,
+    ext_generators: &[ExtScalarGen],
 ) -> Result<ArrayRef> {
     let mut builder = ListViewBuilder::<O, O>::with_capacity_in(
         Arc::clone(elem_dtype),
@@ -375,12 +428,15 @@ fn random_list_with_offset_type<O: OffsetBuilderPType>(
     );
 
     for _ in 0..array_length {
+        row_input(u)?;
         if null == Nullability::Nullable && u.arbitrary::<bool>()? {
             builder.append_null();
         } else {
             let list_size = u.int_in_range(0..=20)?;
             builder
-                .append_value(random_list_scalar(u, elem_dtype, list_size, null)?.as_list())
+                .append_value(
+                    random_list_scalar(u, elem_dtype, list_size, null, ext_generators)?.as_list(),
+                )
                 .vortex_expect("can append value");
         }
     }
@@ -394,18 +450,15 @@ fn random_list_scalar(
     elem_dtype: &Arc<DType>,
     list_size: u32,
     null: Nullability,
+    ext_generators: &[ExtScalarGen],
 ) -> Result<Scalar> {
     let elems = (0..list_size)
-        .map(|_| random_scalar(u, elem_dtype))
+        .map(|_| random_scalar(u, elem_dtype, ext_generators))
         .collect::<Result<Vec<_>>>()?;
     Ok(Scalar::list(Arc::clone(elem_dtype), elems, null))
 }
 
-fn random_string(
-    u: &mut Unstructured,
-    nullability: Nullability,
-    len: Option<usize>,
-) -> Result<ArrayRef> {
+fn random_string(u: &mut Unstructured, nullability: Nullability, len: usize) -> Result<ArrayRef> {
     match nullability {
         Nullability::NonNullable => {
             let v = arbitrary_vec_of_len::<String>(u, len)?;
@@ -426,11 +479,7 @@ fn random_string(
     }
 }
 
-fn random_bytes(
-    u: &mut Unstructured,
-    nullability: Nullability,
-    len: Option<usize>,
-) -> Result<ArrayRef> {
+fn random_bytes(u: &mut Unstructured, nullability: Nullability, len: usize) -> Result<ArrayRef> {
     match nullability {
         Nullability::NonNullable => {
             let v = arbitrary_vec_of_len::<Vec<u8>>(u, len)?;
@@ -454,7 +503,7 @@ fn random_bytes(
 fn random_primitive<'a, T: Arbitrary<'a> + NativePType>(
     u: &mut Unstructured<'a>,
     nullability: Nullability,
-    len: Option<usize>,
+    len: usize,
 ) -> Result<ArrayRef> {
     let v = arbitrary_vec_of_len::<T>(u, len)?;
     let validity = random_validity(u, nullability, v.len())?;
@@ -465,9 +514,8 @@ fn random_fixed_size_binary(
     u: &mut Unstructured,
     byte_width: u32,
     nullability: Nullability,
-    len: Option<usize>,
+    len: usize,
 ) -> Result<ArrayRef> {
-    let len = len.map(Ok).unwrap_or_else(|| u.int_in_range(0..=100))?;
     let values_len = len.checked_mul(byte_width as usize).ok_or(NotEnoughData)?;
     let values = ByteBuffer::copy_from(u.bytes(values_len)?);
     let validity = random_validity(u, nullability, len)?;
@@ -478,11 +526,7 @@ fn random_fixed_size_binary(
     )
 }
 
-fn random_bool(
-    u: &mut Unstructured,
-    nullability: Nullability,
-    len: Option<usize>,
-) -> Result<ArrayRef> {
+fn random_bool(u: &mut Unstructured, nullability: Nullability, len: usize) -> Result<ArrayRef> {
     let v = arbitrary_vec_of_len(u, len)?;
     let validity = random_validity(u, nullability, v.len())?;
     Ok(BoolArray::new(BitBuffer::from(v), validity).into_array())
@@ -498,7 +542,7 @@ pub fn random_validity(
         Nullability::Nullable => Ok(match u.int_in_range(0..=2)? {
             0 => Validity::AllValid,
             1 => Validity::AllInvalid,
-            2 => Validity::from_iter(arbitrary_vec_of_len::<bool>(u, Some(len))?),
+            2 => Validity::from_iter(arbitrary_vec_of_len::<bool>(u, len)?),
             _ => unreachable!(),
         }),
     }
@@ -506,8 +550,11 @@ pub fn random_validity(
 
 fn arbitrary_vec_of_len<'a, T: Arbitrary<'a>>(
     u: &mut Unstructured<'a>,
-    len: Option<usize>,
+    len: usize,
 ) -> Result<Vec<T>> {
-    len.map(|l| (0..l).map(|_| T::arbitrary(u)).collect::<Result<Vec<_>>>())
-        .unwrap_or_else(|| Vec::<T>::arbitrary(u))
+    let row = |_| {
+        row_input(u)?;
+        T::arbitrary(u)
+    };
+    (0..len).map(row).collect()
 }

@@ -1238,10 +1238,8 @@ impl CudaStream {
         finished
     }
 
-    /// Uploads host data that is ready to read now, without retaining `source` after return.
-    ///
-    /// The destination write is stream-ordered. Drivers without the source-lifetime guarantee
-    /// use [`Self::memcpy_htod`] and wait for completion instead.
+    /// Copies a borrowed slice to the device. For nonzero transfers, waits for the copy and
+    /// earlier work on this stream so `source` can be reused or freed on return.
     ///
     /// # Panics
     ///
@@ -1252,19 +1250,13 @@ impl CudaStream {
         target: &mut Target,
     ) -> Result<(), DriverError> {
         assert!(target.len() >= source.len());
-        let bytes = size_of_val(source);
-        if bytes == 0 {
+        if size_of_val(source) == 0 {
             assert_same_context(self, target.stream());
             return Ok(());
         }
-        let Some(copy) = sys::borrowed_htod_copy() else {
-            return self.memcpy_htod(source, target);
-        };
-        self.with_upload_target(target, |pointer| {
-            // SAFETY: The host slice is readable now; DURING_API_CALL bounds all source reads
-            // to its borrow. The checked destination write is ordered on our non-default stream.
-            unsafe { copy.enqueue(pointer, source.as_ptr().cast(), bytes, self.cu_stream()) }
-        })
+        // On R580, cuMemcpyBatchAsync can still read a pageable source after returning even
+        // with DURING_API_CALL. Wait for the copy before the caller can end the borrow.
+        self.memcpy_htod(source, target)
     }
 
     /// Enqueues a copy from `source` into `target` on this stream.
@@ -1284,7 +1276,8 @@ impl CudaStream {
     ) -> Result<(), DriverError> {
         // The copied slice, not `HostSlice::len`, bounds the copy.
         assert!(target.len() >= source.len());
-        self.with_upload_target(target, |pointer| {
+        let (pointer, record) = target.device_ptr_mut(self)?;
+        let result = self.bind().and_then(|()| {
             // SAFETY: The target holds at least `size_of_val(source)` bytes, ordered for writing.
             unsafe {
                 sys::cuMemcpyHtoDAsync_v2(
@@ -1294,16 +1287,8 @@ impl CudaStream {
                     self.cu_stream(),
                 )
             }
-        })
-    }
-
-    fn with_upload_target<T, Target: DevicePtrMut<T>>(
-        self: &Arc<Self>,
-        target: &mut Target,
-        enqueue: impl FnOnce(sys::CUdeviceptr) -> sys::CUresult,
-    ) -> Result<(), DriverError> {
-        let (pointer, record) = target.device_ptr_mut(self)?;
-        let result = self.bind().and_then(|()| enqueue(pointer).result());
+            .result()
+        });
         let finished = record.finish();
         result.inspect_err(|_| {
             if let Err(error) = finished {

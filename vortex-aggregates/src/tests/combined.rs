@@ -11,7 +11,6 @@ use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::Accumulator;
 use vortex_array::aggregate_fn::AccumulatorRef;
-use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTable;
 use vortex_array::aggregate_fn::DynAccumulator;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
@@ -52,27 +51,28 @@ fn dict_of_seven() -> ArrayRef {
 #[derive(Debug)]
 struct SentinelMeanPartialKernel;
 impl DynAggregateKernel for SentinelMeanPartialKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(Some(sentinel_partial()))
+    ) -> VortexResult<bool> {
+        accumulator.combine_partials(&sentinel_partial())?;
+        Ok(true)
     }
 }
 
-/// Returns `Ok(None)` => kernel declined, dispatch falls through.
+/// Declines every batch.
 #[derive(Debug)]
 struct DeclineKernel;
 impl DynAggregateKernel for DeclineKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        _accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(None)
+    ) -> VortexResult<bool> {
+        Ok(false)
     }
 }
 
@@ -80,13 +80,14 @@ impl DynAggregateKernel for DeclineKernel {
 #[derive(Debug)]
 struct SentinelSumPartialKernel;
 impl DynAggregateKernel for SentinelSumPartialKernel {
-    fn aggregate(
+    fn try_accumulate(
         &self,
-        _aggregate_fn: &AggregateFnRef,
+        accumulator: &mut dyn DynAccumulator,
         _batch: &ArrayRef,
         _ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<Scalar>> {
-        Ok(Some(Scalar::primitive(42.0f64, Nullability::Nullable)))
+    ) -> VortexResult<bool> {
+        accumulator.combine_partials(&Scalar::primitive(42.0f64, Nullability::Nullable))?;
+        Ok(true)
     }
 }
 
@@ -176,7 +177,7 @@ fn execution_ctx_snapshots_aggregate_kernels_on_first_use() -> VortexResult<()> 
     Ok(())
 }
 
-/// Kernel returns `Ok(None)` => dispatch falls through to `Combined::try_accumulate`'s
+/// When a kernel declines, dispatch falls through to `Combined::try_accumulate`'s
 /// natural fan-out. The natural partial is `{sum: 7.0, count: 1}`.
 #[test]
 fn fallback_when_kernel_declines() -> VortexResult<()> {

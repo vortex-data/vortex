@@ -12,11 +12,11 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_session::registry::Id;
 
-use crate::dtype::extension::ExtDTypePluginRef;
-use crate::dtype::extension::ExtVTable;
+use crate::dtype::extension::ExtPlugin;
+use crate::dtype::extension::ExtPluginRef;
 
 /// Registry for extension dtypes.
-pub type ExtDTypeRegistry = ArcSwapMap<Id, ExtDTypePluginRef>;
+pub type ExtDTypeRegistry = ArcSwapMap<Id, ExtPluginRef>;
 
 /// Session for managing extension dtypes.
 #[derive(Clone, Debug, Default)]
@@ -35,10 +35,10 @@ impl SessionVar for DTypeSession {
 }
 
 impl DTypeSession {
-    /// Register an extension DType with the Vortex session.
-    pub fn register<V: ExtVTable>(&self, vtable: V) {
+    /// Register an extension DType plugin with the Vortex session.
+    pub fn register<P: ExtPlugin>(&self, plugin: P) {
         self.registry
-            .insert(vtable.id(), Arc::new(vtable) as ExtDTypePluginRef);
+            .insert(plugin.id(), Arc::new(plugin) as ExtPluginRef);
     }
 
     /// Return the registry of extension dtypes.
