@@ -26,7 +26,6 @@ pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
 pub(crate) use encoded::SchemeState;
-pub(crate) use encoded::StateUpdate;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -125,13 +124,8 @@ impl fmt::Display for SchemeId {
 /// compressed output harder to reproduce and compare.
 ///
 /// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold
-/// only immutable configuration or pre-trained seeds (such as a pre-trained symbol table).
-/// Mutable per-write global state (shared across columns of one write) and per-column /
-/// per-iteration state are owned by the compressor and accessed via
-/// [`CompressorContext::global_state`](crate::scheme::CompressorContext::global_state),
-/// [`CompressorContext::get_or_init_global_state`](crate::scheme::CompressorContext::get_or_init_global_state),
-/// [`CompressorContext::state`](crate::scheme::CompressorContext::state),
-/// [`Encoded::with_global_state`](crate::scheme::Encoded::with_global_state), and
+/// only immutable configuration. Per-column state is owned by the compressor and accessed via
+/// [`CompressorContext::state`](crate::scheme::CompressorContext::state) and
 /// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
 ///
 /// [`scheme_name`]: Scheme::scheme_name
@@ -142,7 +136,7 @@ impl fmt::Display for SchemeId {
 /// [`stats_options`]: Scheme::stats_options
 /// [`descendant_exclusions`]: Scheme::descendant_exclusions
 /// [`ancestor_exclusions`]: Scheme::ancestor_exclusions
-pub trait Scheme: AsDynScheme + Debug + Send + Sync {
+pub trait Scheme: Debug + Send + Sync {
     /// The globally unique name for this scheme (e.g. `"vortex.int.bitpacking"`).
     fn scheme_name(&self) -> &'static str;
 
@@ -343,21 +337,6 @@ pub trait SchemeExt: Scheme {
 }
 
 impl<T: Scheme + ?Sized> SchemeExt for T {}
-
-/// Upcast of a [`Scheme`] implementor to `&dyn Scheme`.
-///
-/// This trait is automatically implemented for every sized type that implements [`Scheme`]. It
-/// lets default methods such as [`refine`](Scheme::refine) return `self` as a trait object.
-pub trait AsDynScheme {
-    /// Returns `self` as a `&dyn Scheme`.
-    fn as_dyn(&self) -> &dyn Scheme;
-}
-
-impl<T: Scheme> AsDynScheme for T {
-    fn as_dyn(&self) -> &dyn Scheme {
-        self
-    }
-}
 
 /// Converts a scheme value, static reference, or shared [`Arc`] into an `Arc<dyn Scheme>`.
 pub trait IntoScheme {

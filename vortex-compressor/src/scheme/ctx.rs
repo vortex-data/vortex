@@ -10,10 +10,8 @@ use vortex_error::VortexExpect;
 
 use crate::compressor::NodeState;
 use crate::compressor::ROOT_SCHEME_ID;
-use crate::compressor::SharedState;
 use crate::scheme::SchemeId;
 use crate::scheme::SchemeState;
-use crate::scheme::StateUpdate;
 use crate::stats::GenerateStatsOptions;
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
@@ -39,20 +37,8 @@ pub struct CompressorContext {
     /// Whether this call is replaying the node's previously winning scheme.
     is_replay: bool,
 
-    /// Zero-based chunk index observed at the current node.
-    chunk_index: u64,
-
-    /// Identifier of the scheme currently being evaluated, if any.
-    scheme_id: Option<SchemeId>,
-
     /// Per-node state previously committed by the scheme currently being evaluated, if any.
     scheme_state: Option<SchemeState>,
-
-    /// Write-scoped global state previously committed for the scheme currently being evaluated.
-    global_scheme_state: Option<SchemeState>,
-
-    /// Write-scoped shared state handle for stateful compression, absent in stateless mode.
-    shared: Option<Arc<SharedState>>,
 
     /// Per-node state handle for stateful compression, absent during trials or stateless mode.
     node: Option<Arc<NodeState>>,
@@ -83,11 +69,7 @@ impl CompressorContext {
             is_trial: false,
             is_estimating: false,
             is_replay: false,
-            chunk_index: 0,
-            scheme_id: None,
             scheme_state: None,
-            global_scheme_state: None,
-            shared: None,
             node: None,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
@@ -128,48 +110,12 @@ impl CompressorContext {
         self.is_replay
     }
 
-    /// Zero-based chunk index at this cascade node (`0` for stateless one-shot compression).
-    ///
-    /// Schemes that evaluate periodically (for example once every 60 chunks) can check this in
-    /// [`Scheme::expected_compression_ratio`](crate::scheme::Scheme::expected_compression_ratio).
-    pub fn chunk_index(&self) -> u64 {
-        self.chunk_index
-    }
-
     /// Borrows the per-node state previously committed by the current scheme via
     /// [`Encoded::with_state`](crate::scheme::Encoded::with_state), if present and of type `T`.
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.scheme_state
             .as_ref()
             .and_then(|state| state.downcast_ref::<T>())
-    }
-
-    /// Borrows the write-scoped global state previously stored for the current scheme via
-    /// [`Encoded::with_global_state`](crate::scheme::Encoded::with_global_state) or
-    /// [`Self::get_or_init_global_state`], if present and of type `T`.
-    ///
-    /// Unlike [`Self::state`], which is isolated per column and cascade node, global state is
-    /// shared across all columns within the same write scope and reset when a new write starts.
-    pub fn global_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.global_scheme_state
-            .as_ref()
-            .and_then(|state| state.downcast_ref::<T>())
-    }
-
-    /// Returns the write-scoped global state for the current scheme as an [`Arc<T>`],
-    /// initializing it once per write with `init` if absent.
-    ///
-    /// Use this for concurrent write-scoped resources shared across columns (such as a shared
-    /// dictionary pool, memory/sampling budget, or cross-column counters). Returns `None` when
-    /// running in stateless mode (no write scope attached) or when an incompatible type is already
-    /// stored for this scheme.
-    pub fn get_or_init_global_state<T: Send + Sync + 'static>(
-        &self,
-        init: impl FnOnce() -> T,
-    ) -> Option<Arc<T>> {
-        let shared = self.shared.as_ref()?;
-        let scheme_id = self.scheme_id?;
-        shared.get_or_init_scheme_state(scheme_id, init)
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -223,52 +169,25 @@ impl CompressorContext {
         self.node.as_ref()
     }
 
-    /// Attaches the write-scoped shared state handle.
-    pub(crate) fn with_shared(mut self, shared: Arc<SharedState>) -> Self {
-        self.shared = Some(shared);
-        self
-    }
-
-    /// Borrows the write-scoped shared state handle, if any.
-    pub(crate) fn shared(&self) -> Option<&Arc<SharedState>> {
-        self.shared.as_ref()
-    }
-
     /// Returns a context marked as replaying a scheme without fresh selection.
     pub(crate) fn with_replay(mut self) -> Self {
         self.is_replay = true;
         self
     }
 
-    /// Sets the chunk index for this cascade node.
-    pub(crate) fn with_chunk_index(mut self, chunk_index: u64) -> Self {
-        self.chunk_index = chunk_index;
-        self
-    }
-
-    /// Attaches the scheme being evaluated, with the per-node and write-scoped global state it
-    /// committed earlier.
+    /// Attaches the per-node state that the scheme being evaluated committed earlier.
     pub(crate) fn with_scheme(mut self, scheme_id: SchemeId) -> Self {
-        self.scheme_id = Some(scheme_id);
         self.scheme_state = self
             .node
             .as_ref()
             .and_then(|node| node.scheme_state(scheme_id));
-        self.global_scheme_state = self
-            .shared
-            .as_ref()
-            .and_then(|shared| shared.scheme_state(scheme_id));
         self
     }
 
-    /// Commits the state updates of the winning `scheme_id` to this node and write scope.
-    pub(crate) fn commit_state(&self, scheme_id: SchemeId, state: StateUpdate) {
-        if let (Some(node), Some(state)) = (&self.node, state.node) {
+    /// Commits the state update of the winning `scheme_id`, if any, to this node.
+    pub(crate) fn commit_state(&self, scheme_id: SchemeId, state: Option<SchemeState>) {
+        if let (Some(node), Some(state)) = (&self.node, state) {
             node.set_scheme_state(scheme_id, state);
-        }
-
-        if let (Some(shared), Some(state)) = (&self.shared, state.global) {
-            shared.set_scheme_state(scheme_id, state);
         }
     }
 
@@ -297,15 +216,12 @@ impl CompressorContext {
     }
 
     /// Returns a fresh root context for a structural child (such as a struct field or list
-    /// element), preserving sampling/trial mode and write-scoped shared state while descending
-    /// into the child's [`NodeState`].
+    /// element), preserving sampling/trial mode while descending into the child's [`NodeState`].
     pub(crate) fn structural_child(&self, owner: SchemeId, index: usize) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
             is_estimating: self.is_estimating,
-            chunk_index: self.chunk_index,
-            shared: self.shared.clone(),
             node: self.node.as_ref().map(|node| node.child(owner, index)),
             ..Self::new()
         }
@@ -331,9 +247,7 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.is_replay = false;
-        self.scheme_id = None;
         self.scheme_state = None;
-        self.global_scheme_state = None;
         self.node = self.node.as_ref().map(|node| node.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self

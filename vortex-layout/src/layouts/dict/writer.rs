@@ -249,7 +249,7 @@ impl LayoutStrategy for DictStrategy {
                 let codes_eof = eof.split_off();
                 // Runs of one column share deterministic branches (0 = codes, 1 = values)
                 // within the write's CompressionScope so run 1 reuses run 0's per-column
-                // compressor while sharing write-scoped global state across columns.
+                // compressor.
                 let ctx2 = ctx
                     .clone()
                     .with_child_scope()

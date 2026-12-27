@@ -151,7 +151,7 @@ impl Scheme for NullDominatedSparseScheme {
 
                 // Fixed tables (such as an FSST symbol table or OnPair dictionary) are paid once
                 // across all valid values rather than scaling with the subsample ratio.
-                let fixed = FSSTScheme::default()
+                let fixed = FSSTScheme
                     .fixed_nbytes(&compressed_sample)
                     .max(OnPairScheme::default().fixed_nbytes(&compressed_sample))
                     .min(sample_after);

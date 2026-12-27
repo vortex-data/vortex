@@ -232,14 +232,11 @@ impl BtrBlocksCompressorBuilder {
     /// Adds a compression scheme not registered on the session.
     ///
     /// This allows encoding crates outside of `vortex-btrblocks` to register their own schemes
-    /// with the compressor, or callers to pass a configured stateful scheme such as
-    /// [`FSSTScheme::with_compressor`].
+    /// with the compressor, or callers to pass a configured scheme.
     ///
     /// # Panics
     ///
     /// Panics if a scheme with the same [`SchemeId`] is already present.
-    ///
-    /// [`FSSTScheme::with_compressor`]: crate::schemes::string::FSSTScheme::with_compressor
     pub fn with_new_scheme(mut self, scheme: impl IntoScheme) -> Self {
         let scheme = scheme.into_scheme();
         assert!(
@@ -440,8 +437,8 @@ mod tests {
         LazyLock::new(|| VortexSession::empty().with::<CompressionSession>());
 
     #[rstest]
-    #[case::fsst_missing_codes(string::FSSTScheme::new(), vec![FSST.id()], false)]
-    #[case::fsst_with_codes(string::FSSTScheme::new(), vec![FSST.id(), VarBin.id()], true)]
+    #[case::fsst_missing_codes(string::FSSTScheme, vec![FSST.id()], false)]
+    #[case::fsst_with_codes(string::FSSTScheme, vec![FSST.id(), VarBin.id()], true)]
     #[case::decimal_v1_id(DECIMAL_V1, vec![decimal_byte_parts_v1_id()], true)]
     #[case::decimal_both_ids(DECIMAL_V2, vec![decimal_byte_parts_v1_id(), DecimalByteParts.id()], true)]
     #[case::bitpacking_without_patches(integer::BITPACKING_V1, vec![bitpacked_v1_id()], false)]
@@ -956,7 +953,7 @@ mod tests {
             .only_cuda_compatible();
         let has = |id: SchemeId| cuda.allowed_schemes().iter().any(|s| s.id() == id);
         assert!(!has(binary::VarBinScheme.id()));
-        assert!(has(string::FSSTScheme::new().id()));
+        assert!(has(string::FSSTScheme.id()));
 
         // 1,023 fixed-width random binary values fit in one compression sample and yield 1,024
         // offsets so `DeltaScheme` compresses them during sampling (whereas `SequenceScheme` skips

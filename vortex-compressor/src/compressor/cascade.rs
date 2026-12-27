@@ -50,7 +50,7 @@ use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
-use crate::scheme::StateUpdate;
+use crate::scheme::SchemeState;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 use crate::trace;
@@ -66,8 +66,8 @@ pub(crate) struct TrialOutput {
     pub(crate) scheme: SchemeId,
     /// The compressed array.
     pub(crate) array: ArrayRef,
-    /// Optional updated per-node and write-scoped global state returned if this trial output wins.
-    pub(crate) state: StateUpdate,
+    /// Optional state update, committed if this trial output wins.
+    pub(crate) state: Option<SchemeState>,
 }
 
 impl fmt::Debug for TrialOutput {
@@ -192,10 +192,6 @@ impl CascadingCompressor {
     /// # Errors
     ///
     /// Returns an error if canonicalization or compression fails.
-    #[expect(
-        clippy::same_name_method,
-        reason = "inherent method so callers do not need Compressor in scope"
-    )]
     pub fn compress(
         &self,
         array: &ArrayRef,
@@ -211,13 +207,11 @@ impl CascadingCompressor {
         mut compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if self.plan_reuse.is_some() && !compress_ctx.is_estimating() {
-            if compress_ctx.node().is_none() {
-                compress_ctx = compress_ctx.with_node(Arc::clone(&self.root));
-            }
-            if compress_ctx.shared().is_none() {
-                compress_ctx = compress_ctx.with_shared(Arc::clone(&self.shared));
-            }
+        if self.plan_reuse.is_some()
+            && !compress_ctx.is_estimating()
+            && compress_ctx.node().is_none()
+        {
+            compress_ctx = compress_ctx.with_node(Arc::clone(&self.root));
         }
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
@@ -553,7 +547,6 @@ impl CascadingCompressor {
             });
         };
 
-        let compress_ctx = compress_ctx.with_chunk_index(node.next_chunk_index());
         let dtype = array.dtype().clone();
         let mut replayed = None;
 
@@ -823,16 +816,15 @@ impl CascadingCompressor {
             .map(|(array, _)| array)
     }
 
-    /// Compresses `data` with `scheme` and returns any pending per-node or write-scoped global
-    /// state updates attached via [`Encoded::with_state`](crate::scheme::Encoded::with_state) or
-    /// [`Encoded::with_global_state`](crate::scheme::Encoded::with_global_state).
+    /// Compresses `data` with `scheme` and returns any pending state update attached via
+    /// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
     pub(crate) fn compress_with_scheme_state(
         &self,
         scheme: &dyn Scheme,
         data: &ArrayAndStats,
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(ArrayRef, StateUpdate)> {
+    ) -> VortexResult<(ArrayRef, Option<SchemeState>)> {
         if let Some(trial) = data.get::<TrialOutput>()
             && trial.scheme == scheme.id()
         {
@@ -843,7 +835,7 @@ impl CascadingCompressor {
             // The scheme compresses its children, and any validity it stores, itself.
             #[expect(deprecated, reason = "the fallback for schemes not yet on `encode`")]
             let array = scheme.compress(self, data, compress_ctx.clone(), exec_ctx)?;
-            return Ok((array, StateUpdate::default()));
+            return Ok((array, None));
         }
         self.compress_encoded_with_state(scheme.id(), encoded, compress_ctx, exec_ctx)
     }
