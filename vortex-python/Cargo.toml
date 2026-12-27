@@ -72,4 +72,4 @@ rstest = { workspace = true }
 vortex-array = { path = "../vortex-array", features = ["_test-harness"] }
 # Maturin 1.15 only packages resolved dependencies, but Cargo also needs the manifest
 # of vortex-file's disabled optional tensor dependency when loading an sdist.
-vortex-tensor = { workspace = true }
+vortex-tensor = { path = "../vortex-extensions/vortex-tensor", default-features = false }

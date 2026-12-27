@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::array::ArrayView;
@@ -14,6 +15,10 @@ use crate::validity::Validity;
 /// into the encoding so it can expose either a constant validity state or a row-aligned boolean
 /// child array.
 pub trait ValidityVTable<V: VTable> {
+    /// A required child whose nullness matches the parent at every row, if any.
+    /// A boolean mask stores validity in its values and does not qualify.
+    const INHERIT_VALIDITY_FROM: Option<usize> = None;
+
     /// Returns the [`Validity`] of the array.
     ///
     /// ## Pre-conditions
@@ -25,6 +30,22 @@ pub trait ValidityVTable<V: VTable> {
     /// If this returns [`Validity::Array`], the child array must have the same length as `array`
     /// and non-nullable boolean dtype.
     fn validity(array: ArrayView<'_, V>) -> VortexResult<Validity>;
+}
+
+/// Inherit validity from a required, row-aligned child at a fixed slot.
+pub struct ValidityFromSlot<const SLOT: usize>;
+
+impl<V: VTable, const SLOT: usize> ValidityVTable<V> for ValidityFromSlot<SLOT> {
+    const INHERIT_VALIDITY_FROM: Option<usize> = Some(SLOT);
+
+    fn validity(array: ArrayView<'_, V>) -> VortexResult<Validity> {
+        array
+            .slots()
+            .get(SLOT)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| vortex_err!("Missing validity source at slot {SLOT}"))?
+            .validity()
+    }
 }
 
 /// An implementation of the [`ValidityVTable`] for arrays that delegate validity entirely

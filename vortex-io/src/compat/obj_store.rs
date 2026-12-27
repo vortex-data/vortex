@@ -7,6 +7,8 @@ use std::ops::Range;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::CopyOptions;
 use object_store::GetOptions;
@@ -24,8 +26,6 @@ use object_store::RenameOptions;
 use object_store::Result;
 use object_store::UploadPart;
 use object_store::path::Path;
-use smol::future::FutureExt;
-use smol::stream::StreamExt;
 
 use crate::compat::Compat;
 

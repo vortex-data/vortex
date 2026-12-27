@@ -26,10 +26,10 @@ impl BloomPartial {
     /// Will panic if the scalar is invalid.
     ///
     /// For example, `Scalar(Primitive(I32(54)))` is hashed as `hash(54)`.
-    fn hash_scalar(&self, scalar: &Scalar) -> VortexResult<u64> {
+    fn hash_scalar(scalar: &Scalar) -> VortexResult<u64> {
         Ok(match scalar.dtype() {
-            DType::Extension(_) => self.hash_scalar(&scalar.as_extension().to_storage_scalar())?,
-            DType::Bool(_) => self.hash([u8::from(
+            DType::Extension(_) => Self::hash_scalar(&scalar.as_extension().to_storage_scalar())?,
+            DType::Bool(_) => Self::hash([u8::from(
                 scalar
                     .as_bool()
                     .value()
@@ -42,7 +42,7 @@ impl BloomPartial {
                             .as_primitive()
                             .typed_value::<T>()
                             .vortex_expect("non-null primitive value");
-                        self.hash(value.to_le_bytes())
+                        Self::hash(value.to_le_bytes())
                     })
                 }
                 _ => match_each_integer_ptype!(ptype, |T| {
@@ -50,7 +50,7 @@ impl BloomPartial {
                         .as_primitive()
                         .typed_value::<T>()
                         .vortex_expect("non-null primitive value");
-                    self.hash(value.to_le_bytes())
+                    Self::hash(value.to_le_bytes())
                 }),
             },
             DType::Utf8(_) => {
@@ -58,14 +58,14 @@ impl BloomPartial {
                     .as_utf8()
                     .value()
                     .vortex_expect("non-null utf8 value");
-                self.hash(buffer.as_bytes())
+                Self::hash(buffer.as_bytes())
             }
             DType::Binary(_) => {
                 let buffer = scalar
                     .as_binary()
                     .value()
                     .vortex_expect("non-null binary value");
-                self.hash(buffer.as_slice())
+                Self::hash(buffer.as_slice())
             }
             other => {
                 return Err(vortex_err!(
@@ -88,7 +88,7 @@ impl BloomPartial {
             return Ok(false);
         }
 
-        let hash = self.hash_scalar(scalar)?;
+        let hash = Self::hash_scalar(scalar)?;
         Ok(self.find_hash(hash))
     }
 
@@ -101,8 +101,8 @@ impl BloomPartial {
             return Ok(());
         }
 
-        let hash = self.hash_scalar(scalar)?;
-        self.add_hash(hash);
+        let hash = Self::hash_scalar(scalar)?;
+        Self::add_hash(self.blocks_mut(), hash);
 
         Ok(())
     }
@@ -115,15 +115,12 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
 
-    use crate::layouts::zoned::aggregates::bloom_filter::BloomOptions;
     use crate::layouts::zoned::aggregates::bloom_filter::BloomPartial;
 
     #[should_panic(expected = "non-null boolean value")]
     #[test]
     fn hash_invalid_scalar_panics() {
-        let bloom = BloomPartial::from(&BloomOptions::default());
-        bloom
-            .hash_scalar(&Scalar::null(DType::Bool(Nullability::Nullable)))
+        BloomPartial::hash_scalar(&Scalar::null(DType::Bool(Nullability::Nullable)))
             .expect("to panic");
     }
 }
