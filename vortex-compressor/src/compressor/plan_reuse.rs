@@ -11,6 +11,8 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
+use super::profile::SampleShape;
+use super::select::Quote;
 use crate::scheme::SchemeId;
 use crate::scheme::SchemeState;
 
@@ -18,14 +20,23 @@ use crate::scheme::SchemeState;
 ///
 /// When enabled, each cascade node remembers its winning scheme and baseline compression ratio,
 /// replaying that scheme directly on subsequent chunks until the achieved ratio drifts beyond
-/// `max_ratio_deviation` or `challenge_after` replays have elapsed.
+/// `max_ratio_deviation` or the data in a sample looks different.
+///
+/// A scheme that lost rests for `challenge_after` chunks. It then competes with the winner again,
+/// and rests twice as long each time it loses, up to `max_rest`. A narrow loss does not lengthen the
+/// rest. A scheme can ask for a longer rest with [`EstimateVerdict::SkipFor`]. When the data changes,
+/// every scheme competes again.
+///
+/// [`EstimateVerdict::SkipFor`]: crate::scheme::EstimateVerdict::SkipFor
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanReuseOptions {
     /// Allowed reciprocal ratio deviation in `[0.0, 1.0)`.
     max_ratio_deviation: f64,
-    /// Number of replays before challenging with a fresh selection, or `None` to challenge only on
-    /// ratio drift.
+    /// Number of chunks that a scheme rests after its first loss, or `None` to try it again only
+    /// when the data changes.
     challenge_after: Option<usize>,
+    /// The longest rest that repeated losses lead to, in chunks.
+    max_rest: usize,
 }
 
 impl Default for PlanReuseOptions {
@@ -33,6 +44,7 @@ impl Default for PlanReuseOptions {
         Self {
             max_ratio_deviation: 0.1,
             challenge_after: Some(8),
+            max_rest: 64,
         }
     }
 }
@@ -55,12 +67,23 @@ impl PlanReuseOptions {
         Ok(self)
     }
 
-    /// Sets the number of replays before challenging the active plan with a fresh selection, or
-    /// `None` to challenge only on ratio drift. `Some(0)` challenges on every chunk while still
+    /// Sets the number of chunks that a scheme rests after its first loss, or `None` to try it again
+    /// only when the data changes. `Some(0)` tries every scheme on every chunk while still
     /// attempting replay.
     pub fn with_challenge_after(mut self, replays: Option<usize>) -> Self {
         self.challenge_after = replays;
         self
+    }
+
+    /// Sets the longest rest that repeated losses lead to, in chunks.
+    pub fn with_max_rest(mut self, chunks: usize) -> Self {
+        self.max_rest = chunks;
+        self
+    }
+
+    /// Returns the longest rest that repeated losses lead to, in chunks.
+    pub fn max_rest(&self) -> usize {
+        self.max_rest
     }
 
     /// Returns the configured maximum reciprocal ratio deviation.
@@ -89,19 +112,34 @@ pub(crate) fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
     }
 }
 
+/// A scheme that achieves at least this share of the winner's ratio lost narrowly.
+const NARROW_LOSS: f64 = 0.9;
+
 /// Last winning scheme and baseline ratio recorded at a single cascade node.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPlan {
     /// Logical dtype this plan was selected for.
     pub(crate) dtype: DType,
-    /// Scheme that last won at this node.
-    pub(crate) winner: SchemeId,
+    /// Scheme that last won at this node, or `None` if no scheme beat the input.
+    pub(crate) winner: Option<SchemeId>,
     /// Baseline compression ratio (`before_nbytes / after_nbytes`).
     pub(crate) baseline_ratio: f64,
     /// State the winner was encoded with, if it [trains](crate::scheme::Scheme::train).
     pub(crate) state: Option<SchemeState>,
-    /// Position of the first chunk that challenges the plan, or `None` to never challenge it.
-    challenge_at: Option<u64>,
+    /// The ratio at which `state` encodes a sample of the chunk it was selected for.
+    pub(crate) trained_ratio: Option<f64>,
+    /// The shape of the chunk that the plan was selected for.
+    pub(crate) shape: SampleShape,
+}
+
+/// A scheme that lost and is left out of selection for a while.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    /// Position of the first chunk that tries the scheme again, or `None` to wait for a change of
+    /// the data.
+    until: Option<u64>,
+    /// The length of the rest in chunks.
+    chunks: u64,
 }
 
 /// Identifies a child node by the scheme that owns it and the child's index.
@@ -116,6 +154,8 @@ type NodeKey = (SchemeId, usize);
 pub(crate) struct NodeState {
     /// Cached winning scheme and ratio baseline, if any.
     plan: Option<CachedPlan>,
+    /// The schemes that lost.
+    resting: FxHashMap<SchemeId, Rest>,
     /// Child node states.
     children: FxHashMap<NodeKey, Arc<NodeState>>,
 }
@@ -162,35 +202,72 @@ impl NodeState {
                 dtype,
                 winner,
                 state,
+                trained_ratio,
             } => {
                 if let Some(plan) = &mut self.plan
-                    && plan.winner == winner
+                    && plan.winner == Some(winner)
                     && plan.dtype == dtype
                 {
                     plan.state = Some(state);
+                    plan.trained_ratio = trained_ratio;
                 }
             }
             NodeEvent::Selected {
-                dtype,
-                winner,
-                ratio,
-                state,
+                plan,
+                quotes,
+                is_full,
             } => {
-                // Chunks before `next` are already planned, so none of them can run the challenge.
-                let challenge_at = options
-                    .challenge_after
-                    .map(|replays| (position + replays as u64 + 1).max(next));
+                if is_full {
+                    self.resting.clear();
+                }
+                for quote in quotes {
+                    self.rest(quote, &plan, position, next, options);
+                }
+                if let Some(winner) = plan.winner {
+                    self.resting.remove(&winner);
+                }
 
-                self.plan = Some(CachedPlan {
-                    dtype,
-                    winner,
-                    baseline_ratio: ratio,
-                    state,
-                    challenge_at,
-                });
+                // Without rechecks, nothing would ever replace a plan that keeps the input.
+                let is_kept = plan.winner.is_some() || options.challenge_after.is_some();
+                self.plan = is_kept.then_some(plan);
             }
-            NodeEvent::Cleared => self.plan = None,
         }
+    }
+
+    /// Lets the scheme of `quote` rest after `plan` won against it on the chunk at `position`.
+    fn rest(
+        &mut self,
+        quote: Quote,
+        plan: &CachedPlan,
+        position: u64,
+        next: u64,
+        options: PlanReuseOptions,
+    ) {
+        let requested = quote.skip_for.map(|chunks| u64::from(chunks.get()));
+        let base = requested.or_else(|| options.challenge_after.map(|chunks| chunks as u64));
+        let Some(base) = base else {
+            let rest = Rest {
+                until: None,
+                chunks: 0,
+            };
+            self.resting.insert(quote.scheme, rest);
+            return;
+        };
+
+        let is_narrow = quote
+            .ratio
+            .is_some_and(|ratio| ratio >= plan.baseline_ratio * NARROW_LOSS);
+        let chunks = match self.resting.get(&quote.scheme) {
+            Some(previous) if !is_narrow => {
+                let longest = base.max(options.max_rest as u64);
+                (previous.chunks * 2).clamp(base, longest)
+            }
+            _ => base,
+        };
+
+        // Chunks before `next` are already planned, so none of them can try the scheme again.
+        let until = Some((position + chunks + 1).max(next));
+        self.resting.insert(quote.scheme, Rest { until, chunks });
     }
 }
 
@@ -205,20 +282,18 @@ pub(crate) enum NodeEvent {
         winner: SchemeId,
         /// The state that replaces the saved one.
         state: SchemeState,
+        /// The ratio at which `state` encodes a sample of the chunk.
+        trained_ratio: Option<f64>,
     },
-    /// A selection picked `winner`, which may be the scheme that was replayed before.
+    /// A selection picked `plan`, whose winner may be the scheme that was replayed before.
     Selected {
-        /// Dtype the node compressed.
-        dtype: DType,
-        /// The scheme that produced the accepted output.
-        winner: SchemeId,
-        /// The ratio that `winner` achieved on the whole chunk.
-        ratio: f64,
-        /// The state that `winner` encoded with, if it trains.
-        state: Option<SchemeState>,
+        /// The plan for later chunks.
+        plan: CachedPlan,
+        /// What the candidates answered, including the winner.
+        quotes: Vec<Quote>,
+        /// Whether every eligible scheme competed, instead of only those whose rest was over.
+        is_full: bool,
     },
-    /// No scheme beat the input, so later chunks select without a replay attempt.
-    Cleared,
 }
 
 /// Where a chunk stands in its column.
@@ -261,13 +336,15 @@ impl NodeVisit {
         self.state.plan.as_ref()
     }
 
-    /// Returns whether this chunk has to challenge `plan`.
+    /// Returns whether this chunk has to try `scheme`, which lost before, again.
     ///
-    /// The chunks after a challenge are planned before its outcome is visible. They keep replaying,
-    /// and only one chunk in each lag window runs the challenge.
-    pub(crate) fn is_challenge_due(&self, plan: &CachedPlan) -> bool {
-        plan.challenge_at.is_some_and(|at| {
-            self.clock.position >= at && (self.clock.position - at).is_multiple_of(self.clock.lag)
+    /// The chunks after such a chunk are planned before its outcome is visible. They keep replaying,
+    /// and only one chunk in each lag window tries the scheme.
+    pub(crate) fn is_due(&self, scheme: SchemeId) -> bool {
+        let rest = self.state.resting.get(&scheme);
+        rest.and_then(|rest| rest.until).is_some_and(|until| {
+            self.clock.position >= until
+                && (self.clock.position - until).is_multiple_of(self.clock.lag)
         })
     }
 

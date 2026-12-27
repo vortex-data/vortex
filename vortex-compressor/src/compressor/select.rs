@@ -3,6 +3,8 @@
 
 //! Scheme selection: estimating each eligible scheme and choosing the winner.
 
+use std::num::NonZeroU32;
+
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
@@ -17,6 +19,7 @@ use crate::scheme::EstimateScore;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
+use crate::scheme::SchemeId;
 use crate::stats::ArrayAndStats;
 use crate::trace;
 
@@ -50,6 +53,37 @@ pub(super) struct SelectedScheme<'a> {
     pub(super) output: Option<TrialOutput>,
 }
 
+/// What a candidate answered in a selection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Quote {
+    /// The candidate.
+    pub(super) scheme: SchemeId,
+    /// The estimated ratio, or `None` if the candidate skipped or has no finite estimate.
+    pub(super) ratio: Option<f64>,
+    /// How many chunks the candidate asked to be left out.
+    pub(super) skip_for: Option<NonZeroU32>,
+}
+
+impl Quote {
+    /// The quote of a candidate that did not give a ratio.
+    fn skipped(scheme: SchemeId, skip_for: Option<NonZeroU32>) -> Self {
+        Self {
+            scheme,
+            ratio: None,
+            skip_for,
+        }
+    }
+
+    /// The quote of a candidate that was estimated.
+    fn scored(scheme: SchemeId, score: EstimateScore) -> Self {
+        Self {
+            scheme,
+            ratio: score.finite_ratio(),
+            skip_for: None,
+        }
+    }
+}
+
 /// Returns `true` if `score` beats the current best estimate.
 fn is_better_score(
     score: EstimateScore,
@@ -68,7 +102,7 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(&'a (dyn Scheme + 'static), WinnerEstimate)>> {
         Ok(self
-            .choose_best_scheme_with_output(schemes, data, compress_ctx, exec_ctx)?
+            .choose_best_scheme_with_output(schemes, data, compress_ctx, &mut Vec::new(), exec_ctx)?
             .map(|selected| (selected.scheme, selected.estimate)))
     }
 
@@ -90,6 +124,8 @@ impl CascadingCompressor {
     /// [`EstimateScore`] as an early-exit hint so it can return [`EstimateVerdict::Skip`] without
     /// doing expensive work when it cannot beat the threshold.
     ///
+    /// Every candidate's answer is added to `quotes`.
+    ///
     /// Ties are broken by evaluation order: immediate verdicts, then samples, then the default, then
     /// callbacks, each in registration order.
     ///
@@ -99,6 +135,7 @@ impl CascadingCompressor {
         schemes: &[&'a (dyn Scheme + 'static)],
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
+        quotes: &mut Vec<Quote>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<SelectedScheme<'a>>> {
         let mut best: Option<(
@@ -116,12 +153,18 @@ impl CascadingCompressor {
             let _verdict_pass = trace::verdict_pass_span().entered();
             for &scheme in schemes {
                 match scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx) {
-                    CompressionEstimate::Verdict(EstimateVerdict::Skip) => {}
+                    CompressionEstimate::Verdict(EstimateVerdict::Skip) => {
+                        quotes.push(Quote::skipped(scheme.id(), None));
+                    }
+                    CompressionEstimate::Verdict(EstimateVerdict::SkipFor { chunks }) => {
+                        quotes.push(Quote::skipped(scheme.id(), Some(chunks)));
+                    }
                     CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse) => {
                         default.get_or_insert(scheme);
                     }
                     CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => {
                         let score = EstimateScore::FiniteCompression(ratio);
+                        quotes.push(Quote::scored(scheme.id(), score));
 
                         if is_better_score(score, best.as_ref()) {
                             best = Some((scheme, score, None));
@@ -168,6 +211,7 @@ impl CascadingCompressor {
                     };
                     let (score, output) =
                         estimate_with_sampling(self, scheme, data, trial_ctx, exec_ctx)?;
+                    quotes.push(Quote::scored(scheme.id(), score));
                     let output = output.filter(|_| !is_default || compress_ctx.is_trial());
                     if is_default {
                         default_output = output.clone();
@@ -181,7 +225,12 @@ impl CascadingCompressor {
                     // The scheme can still lose, so its children must not record plans.
                     let estimate_ctx = compress_ctx.clone().with_estimating();
                     match callback(self, data, threshold, estimate_ctx, exec_ctx)? {
-                        EstimateVerdict::Skip => {}
+                        EstimateVerdict::Skip => {
+                            quotes.push(Quote::skipped(scheme.id(), None));
+                        }
+                        EstimateVerdict::SkipFor { chunks } => {
+                            quotes.push(Quote::skipped(scheme.id(), Some(chunks)));
+                        }
                         EstimateVerdict::AlwaysUse => {
                             return Ok(Some(SelectedScheme {
                                 scheme,
@@ -191,6 +240,7 @@ impl CascadingCompressor {
                         }
                         EstimateVerdict::Ratio(ratio) => {
                             let score = EstimateScore::FiniteCompression(ratio);
+                            quotes.push(Quote::scored(scheme.id(), score));
 
                             if is_better_score(score, best.as_ref()) {
                                 best = Some((scheme, score, None));

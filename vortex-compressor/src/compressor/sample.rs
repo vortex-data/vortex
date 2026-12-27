@@ -302,7 +302,7 @@ const MIN_SAMPLE_CHUNKS: usize = 8;
 /// would encode together, and the sample is cut from far fewer slices, which matters when slicing
 /// is costly, as for an array with compressed validity. Shorter arrays take short runs from
 /// across the array.
-fn sample_rows(array: &ArrayRef) -> ArrayRef {
+pub(super) fn sample_rows(array: &ArrayRef) -> ArrayRef {
     let sample_count = sample_count_approx_one_percent(array.len());
     let chunk_count = sample_count as usize * SAMPLE_SIZE as usize / SAMPLE_CHUNK_LEN;
     if chunk_count >= MIN_SAMPLE_CHUNKS {

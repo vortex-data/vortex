@@ -4,6 +4,7 @@
 //! Compression ratio estimation types returned by schemes.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
@@ -59,6 +60,16 @@ pub enum CompressionEstimate {
 pub enum EstimateVerdict {
     /// Do not use this scheme for this array.
     Skip,
+
+    /// Do not use this scheme for this array, nor try it on the next `chunks` chunks of the column.
+    ///
+    /// A scheme returns this when it cannot win and finding that out was expensive. The compressor
+    /// tries it again earlier if the data changes. Without cross-chunk
+    /// [plan reuse](crate::PlanReuseOptions) this is the same as [`Skip`](Self::Skip).
+    SkipFor {
+        /// The number of chunks to leave the scheme out.
+        chunks: NonZeroU32,
+    },
 
     /// Use this scheme unless another scheme is estimated to compress better.
     ///
