@@ -22,10 +22,8 @@
 //! [`Scheme`]: crate::scheme::Scheme
 //! [`Scheme::encode`]: crate::scheme::Scheme::encode
 
-use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
-use std::sync::Arc;
 
 use vortex_array::ArrayRef;
 use vortex_array::ArraySlots;
@@ -153,9 +151,6 @@ fn take<const N: usize>(arrays: &mut Vec<ArrayRef>, what: &str) -> VortexResult<
 pub type EncodedCtor =
     Box<dyn FnOnce(&mut EncodedChildren, &mut ExecutionCtx) -> VortexResult<ArrayRef>>;
 
-/// Type-erased scheme state carried across the chunks of a column.
-pub(crate) type SchemeState = Arc<dyn Any + Send + Sync>;
-
 /// A scheme's encoding, with its children not compressed yet.
 ///
 /// The compressor compresses every child in [`compress`](Self::compress) and the bitmap in
@@ -174,8 +169,6 @@ pub struct Encoded {
     /// Set by the default [`Scheme::encode`]: the scheme does not implement `encode`, so the
     /// compressor calls the deprecated [`Scheme::compress`] instead.
     uses_compress: bool,
-    /// Optional per-node state committed only if this encoding wins.
-    state: Option<SchemeState>,
 }
 
 impl Debug for Encoded {
@@ -201,7 +194,6 @@ impl Encoded {
             validity: None,
             ctor: Box::new(ctor),
             uses_compress: false,
-            state: None,
         }
     }
 
@@ -267,10 +259,7 @@ impl Encoded {
     /// children, then calls `wrap` with its output and the children that remain: the outer ones.
     ///
     /// The outer encoding registers no validity of its own: the result keeps this encoding's,
-    /// which [`with_validity`](Self::with_validity) on the result would replace. Any [`with_state`]
-    /// payload attached to the inner encoding is preserved.
-    ///
-    /// [`with_state`]: Self::with_state
+    /// which [`with_validity`](Self::with_validity) on the result would replace.
     pub fn wrap(
         self,
         compress: Vec<Child>,
@@ -284,7 +273,6 @@ impl Encoded {
             validity,
             ctor,
             uses_compress,
-            state,
         } = self;
         inner_compress.extend(compress);
         inner_keep.extend(keep);
@@ -297,19 +285,7 @@ impl Encoded {
                 wrap(inner, children, exec_ctx)
             }),
             uses_compress,
-            state,
         }
-    }
-
-    /// Attaches updated per-node state for this scheme, committed only if this encoding is
-    /// accepted as the winner at the current node.
-    ///
-    /// Schemes read the previously committed value on later chunks via
-    /// [`CompressorContext::state`](crate::scheme::CompressorContext::state). Losing trials,
-    /// rejected expansions, and losing drift challengers discard this payload automatically.
-    pub fn with_state<T: Send + Sync + 'static>(mut self, state: T) -> Self {
-        self.state = Some(Arc::new(state));
-        self
     }
 
     /// Registers the encoding's validity. Its bitmap, if any, is compressed.
@@ -332,23 +308,9 @@ impl Encoded {
         self.uses_compress
     }
 
-    /// Splits the encoding into its children, constructor, and optional state update.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<Child>,
-        Vec<Child>,
-        Option<Validity>,
-        EncodedCtor,
-        Option<SchemeState>,
-    ) {
-        (
-            self.compress,
-            self.keep,
-            self.validity,
-            self.ctor,
-            self.state,
-        )
+    /// Splits the encoding into its children and constructor.
+    pub(crate) fn into_parts(self) -> (Vec<Child>, Vec<Child>, Option<Validity>, EncodedCtor) {
+        (self.compress, self.keep, self.validity, self.ctor)
     }
 }
 

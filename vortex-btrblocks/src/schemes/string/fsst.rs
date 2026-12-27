@@ -3,8 +3,6 @@
 
 //! FSST (Fast Static Symbol Table) string compression.
 
-use std::sync::Arc;
-
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -31,6 +29,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeState;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -39,8 +38,7 @@ use crate::Scheme;
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
 ///
-/// Per-column trained symbol tables are owned by the compressor and passed into [`Scheme::encode`]
-/// via [`CompressorContext::state`].
+/// The symbol table is trained once and reused on later chunks of a column.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FSSTScheme;
 
@@ -78,24 +76,29 @@ impl Scheme for FSSTScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: uncompressed lengths=0, codes offsets=1. The codes store the input's validity,
-    /// which is registered.
-    fn encode(
+    fn train(
         &self,
         data: &ArrayAndStats,
-        compress_ctx: &CompressorContext,
+        _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        let array = data.array();
-        let learned = compress_ctx.state::<Arc<FsstCompressor>>();
+    ) -> VortexResult<Option<SchemeState>> {
+        let table = fsst_train_compressor(data.array(), exec_ctx)?;
+        Ok(Some(SchemeState::new(table)))
+    }
 
-        // A replay reuses the learned table. Fresh selection trains a new one, which the compressor
-        // publishes only on a win.
-        let (table, is_new) = match learned {
-            Some(learned) if compress_ctx.is_replay() => (Arc::clone(learned), false),
-            _ => (Arc::new(fsst_train_compressor(array, exec_ctx)?), true),
-        };
-        let fsst = fsst_compress(array, &table, exec_ctx)?;
+    /// Children: uncompressed lengths=0, codes offsets=1. The codes store the input's validity,
+    /// which is registered.
+    ///
+    /// Any table can encode any string: FSST escapes the bytes that have no symbol.
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        _compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        let table = state.get::<FsstCompressor>()?;
+        let fsst = fsst_compress(data.array(), table, exec_ctx)?;
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -114,7 +117,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        let mut encoded = Encoded::new(
+        let encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -140,9 +143,6 @@ impl Scheme for FSSTScheme {
             },
         )
         .with_validity(codes.validity()?);
-        if is_new {
-            encoded = encoded.with_state(table);
-        }
-        Ok(encoded)
+        Ok(Some(encoded))
     }
 }

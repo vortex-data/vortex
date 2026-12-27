@@ -11,7 +11,6 @@ use vortex_error::VortexExpect;
 use crate::compressor::NodeState;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
-use crate::scheme::SchemeState;
 use crate::stats::GenerateStatsOptions;
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
@@ -33,12 +32,6 @@ pub struct CompressorContext {
     /// Whether this call is running inside speculative estimation (including whole-input trials
     /// whose output may still lose to another scheme).
     is_estimating: bool,
-
-    /// Whether this call is replaying the node's previously winning scheme.
-    is_replay: bool,
-
-    /// Per-node state previously committed by the scheme currently being evaluated, if any.
-    scheme_state: Option<SchemeState>,
 
     /// Per-node state handle for stateful compression, absent during trials or stateless mode.
     node: Option<Arc<NodeState>>,
@@ -68,8 +61,6 @@ impl CompressorContext {
             is_sample: false,
             is_trial: false,
             is_estimating: false,
-            is_replay: false,
-            scheme_state: None,
             node: None,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
@@ -100,22 +91,6 @@ impl CompressorContext {
     /// whole-input estimate that has not yet won selection).
     pub(crate) fn is_estimating(&self) -> bool {
         self.is_trial || self.is_estimating
-    }
-
-    /// Whether this call is replaying the node's previously winning scheme.
-    ///
-    /// Stateful schemes (such as FSST) reuse their cached state when `is_replay()` is `true` and
-    /// train fresh when challenged with `is_replay() == false`.
-    pub fn is_replay(&self) -> bool {
-        self.is_replay
-    }
-
-    /// Borrows the per-node state previously committed by the current scheme via
-    /// [`Encoded::with_state`](crate::scheme::Encoded::with_state), if present and of type `T`.
-    pub fn state<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.scheme_state
-            .as_ref()
-            .and_then(|state| state.downcast_ref::<T>())
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -169,28 +144,6 @@ impl CompressorContext {
         self.node.as_ref()
     }
 
-    /// Returns a context marked as replaying a scheme without fresh selection.
-    pub(crate) fn with_replay(mut self) -> Self {
-        self.is_replay = true;
-        self
-    }
-
-    /// Attaches the per-node state that the scheme being evaluated committed earlier.
-    pub(crate) fn with_scheme(mut self, scheme_id: SchemeId) -> Self {
-        self.scheme_state = self
-            .node
-            .as_ref()
-            .and_then(|node| node.scheme_state(scheme_id));
-        self
-    }
-
-    /// Commits the state update of the winning `scheme_id`, if any, to this node.
-    pub(crate) fn commit_state(&self, scheme_id: SchemeId, state: Option<SchemeState>) {
-        if let (Some(node), Some(state)) = (&self.node, state) {
-            node.set_scheme_state(scheme_id, state);
-        }
-    }
-
     /// Returns a context marked as compressing a subsample, which is also a trial.
     pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
@@ -201,15 +154,14 @@ impl CompressorContext {
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
         self.is_estimating = true;
-        self.is_replay = false;
         self.node = None;
         self
     }
 
     /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
     pub(crate) fn with_estimating(mut self) -> Self {
-        // The parent can retain its own state update. Its children must not
-        // record winners or advance live plans before that choice is made.
+        // The scheme can still lose, so its children must not record winners or advance live
+        // plans before that choice is made.
         self.node = None;
         self.is_estimating = true;
         self
@@ -246,8 +198,6 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
-        self.is_replay = false;
-        self.scheme_state = None;
         self.node = self.node.as_ref().map(|node| node.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self
