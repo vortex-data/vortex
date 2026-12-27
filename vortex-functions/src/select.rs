@@ -12,11 +12,13 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Filter;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::ScalarFnArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::filter::FilterArraySlotsExt;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::scalar_fn::ExactScalarFn;
@@ -62,6 +64,7 @@ pub(crate) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Select, Struct, const { &StructSelectRule });
     kernels.register_reduce_parent_rule(Select, Masked, const { &MaskedSelectRule });
+    kernels.register_reduce_parent_rule(Select, Filter, const { &FilterSelectRule });
 }
 
 /// Projects a struct array onto the selected fields, so the other fields are never read.
@@ -106,6 +109,27 @@ impl ArrayParentReduceRule<Masked> for MaskedSelectRule {
         Ok(Some(
             unsafe { MaskedArray::new_unchecked(selected, child.masked_validity()) }.into_array(),
         ))
+    }
+}
+
+/// Pushes field selection beneath a [`Filter`] wrapper, matching `FilterGetItemRule` so dropped
+/// fields are never read when probing filtered structs.
+#[derive(Debug)]
+struct FilterSelectRule;
+
+impl ArrayParentReduceRule<Filter> for FilterSelectRule {
+    type Parent = ExactScalarFn<Select>;
+
+    fn reduce_parent(
+        &self,
+        child: ArrayView<'_, Filter>,
+        parent: ScalarFnArrayView<'_, Select>,
+        _child_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let selected =
+            ScalarFnArray::try_new(Select.bind(parent.options.clone()), [child.child().clone()])?
+                .into_array();
+        Ok(Some(selected.filter(child.filter_mask().clone())?))
     }
 }
 
