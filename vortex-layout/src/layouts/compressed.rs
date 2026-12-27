@@ -10,7 +10,6 @@ use futures::lock::Mutex as AsyncMutex;
 use futures::pin_mut;
 use futures::stream;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_aggregates::uncompressed_size_in_bytes::uncompressed_size_in_bytes;
 use vortex_array::ArrayRef;
@@ -26,6 +25,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::LayoutRef;
@@ -70,7 +70,7 @@ struct TemplateCompressors {
     /// Write-scoped compressor that the column compressors are forked from.
     write: Arc<dyn CompressorPlugin>,
     /// Column compressors by branch path and dtype.
-    columns: FxHashMap<(Vec<u64>, DType), ColumnCompressor>,
+    columns: HashMap<(Vec<u64>, DType), ColumnCompressor>,
 }
 
 /// Write-scoped compression state shared by every strategy participating in a single layout or
@@ -85,7 +85,7 @@ struct TemplateCompressors {
 #[derive(Clone, Default)]
 pub(crate) struct CompressionScope {
     /// Compressors by the address of their template.
-    templates: Arc<Mutex<FxHashMap<usize, TemplateCompressors>>>,
+    templates: Arc<Mutex<HashMap<usize, TemplateCompressors>>>,
     path: Vec<u64>,
 }
 
@@ -113,7 +113,7 @@ impl CompressionScope {
                 write: template
                     .fork_write()
                     .unwrap_or_else(|| Arc::clone(template)),
-                columns: FxHashMap::default(),
+                columns: HashMap::default(),
             });
         let write = &entry.write;
 
