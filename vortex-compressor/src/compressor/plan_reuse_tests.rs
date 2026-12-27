@@ -41,6 +41,7 @@ use crate::scheme::Encoded;
 use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
+use crate::scheme::SchemeState;
 use crate::stats::ArrayAndStats;
 use crate::stats::GenerateStatsOptions;
 
@@ -83,14 +84,17 @@ impl Scheme for CountingSkipScheme {
     }
 }
 
-/// Dict-backed test scheme with controllable estimate, padding width, and per-node state tracking.
+/// Dict-backed test scheme with controllable estimate and padding width.
+///
+/// Its state is the number of times it had trained, so that a test can tell which one was used.
 #[derive(Debug)]
 struct ConfigurableDictScheme {
     name: &'static str,
     ratio: f64,
     padding_width: Arc<AtomicUsize>,
     active: Arc<AtomicBool>,
-    last_observed_state: Arc<AtomicUsize>,
+    trains: Arc<AtomicUsize>,
+    last_state: Arc<AtomicUsize>,
     encodes: Arc<AtomicUsize>,
 }
 
@@ -101,7 +105,8 @@ impl ConfigurableDictScheme {
             ratio,
             padding_width: Arc::new(AtomicUsize::new(padding)),
             active: Arc::new(AtomicBool::new(true)),
-            last_observed_state: Arc::new(AtomicUsize::new(0)),
+            trains: Arc::new(AtomicUsize::new(0)),
+            last_state: Arc::new(AtomicUsize::new(0)),
             encodes: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -133,15 +138,26 @@ impl Scheme for ConfigurableDictScheme {
         }
     }
 
-    fn encode(
+    fn train(
+        &self,
+        _data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<SchemeState>> {
+        let trained = self.trains.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Some(SchemeState::new(trained)))
+    }
+
+    fn encode_with(
         &self,
         data: &ArrayAndStats,
-        ctx: &CompressorContext,
+        state: &SchemeState,
+        _ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
+    ) -> VortexResult<Option<Encoded>> {
         self.encodes.fetch_add(1, Ordering::Relaxed);
-        let prev = ctx.state::<usize>().copied().unwrap_or(0);
-        self.last_observed_state.store(prev, Ordering::Relaxed);
+        self.last_state
+            .store(*state.get::<usize>()?, Ordering::Relaxed);
         let dict = dict_encode(data.array(), exec_ctx)?;
         let values_prim = dict.values().clone().execute::<PrimitiveArray>(exec_ctx)?;
         let mut vals = values_prim.as_slice::<i64>().to_vec();
@@ -149,7 +165,7 @@ impl Scheme for ConfigurableDictScheme {
         vals.resize(target_len, 0);
         let padded_values = PrimitiveArray::from_iter(vals).into_array();
         let codes = dict.codes().clone();
-        Ok(Encoded::new(
+        Ok(Some(Encoded::new(
             Vec::new(),
             vec![
                 Child::new(self, 0, padded_values),
@@ -159,13 +175,12 @@ impl Scheme for ConfigurableDictScheme {
                 let [values, codes] = children.kept()?;
                 Ok(DictArray::try_new(codes, values)?.into_array())
             },
-        )
-        .with_state(prev + 1))
+        )))
     }
 }
 
 #[test]
-fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
+fn whole_input_estimate_does_not_record_child_plan() -> VortexResult<()> {
     let scheme = Arc::new(ConfigurableDictScheme::new("test.child", 10.0, 0));
     let compressor = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
     let input = low_cardinality(0, 8);
@@ -180,16 +195,11 @@ fn whole_input_estimate_does_not_commit_child_state() -> VortexResult<()> {
         &mut ctx,
     )?;
     assert!(estimated.is::<Dict>());
-    assert!(child_node.scheme_state(scheme.id()).is_none());
     assert!(child_node.plan().is_none());
     let actual = compressor.compress_child(&input, &parent, IntDictScheme.id(), 0, &mut ctx)?;
     assert!(actual.is::<Dict>());
-    assert_eq!(
-        child_node
-            .scheme_state(scheme.id())
-            .and_then(|s| s.downcast_ref::<usize>().copied()),
-        Some(1)
-    );
+    let state = child_node.plan().and_then(|plan| plan.state);
+    assert!(state.is_some());
     Ok(())
 }
 
@@ -248,48 +258,45 @@ fn challenges_on_ratio_drift_and_cadence_and_protects_losing_state() -> VortexRe
         .with_plan_reuse(Some(options));
     let mut ctx = SESSION.create_execution_ctx();
 
-    // Chunk 0: fresh selection picks A (observes 0, commits 1).
+    // Chunk 0: fresh selection trains and picks A.
     let input = low_cardinality(0, 8);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert_eq!(scheme_a.last_observed_state.load(Ordering::Relaxed), 0);
+    assert_eq!(scheme_a.trains.load(Ordering::Relaxed), 1);
     assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 0);
 
-    // Chunks 1 and 2: replay A directly (observes 1 then 2, commits 2 then 3).
+    // Chunks 1 and 2: replay A with the state from chunk 0.
     scheme_b.active.store(true, Ordering::Relaxed);
-    for expected_prev in [1usize, 2] {
+    for _ in 0..2 {
         let out = compressor.compress(&input, &mut ctx)?;
         assert_arrays_eq!(out, input, &mut ctx);
-        assert_eq!(
-            scheme_a.last_observed_state.load(Ordering::Relaxed),
-            expected_prev
-        );
+        assert_eq!(scheme_a.last_state.load(Ordering::Relaxed), 1);
     }
+    assert_eq!(scheme_a.trains.load(Ordering::Relaxed), 1);
     assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 0);
 
     // Chunk 3: challenge_after == 2 fires. B is chosen by fresh estimate (20.0 > 10.0) and
-    // encoded, but its padded output is LARGER than A's replayed output — so A keeps the win
-    // (committing 4) and B's proposed state must NOT be committed!
+    // encoded, but its padded output is larger than A's replayed output, so A keeps the win.
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert_eq!(scheme_b.encodes.load(Ordering::Relaxed), 1);
-    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 0);
-    assert_eq!(scheme_a.last_observed_state.load(Ordering::Relaxed), 3);
+    assert_eq!(scheme_a.last_state.load(Ordering::Relaxed), 1);
+    assert_eq!(scheme_b.last_state.load(Ordering::Relaxed), 1);
 
-    // Now make A bloat (ratio drift) and B compact so drift triggers fresh selection and B wins.
-    // Because B's losing challenge on chunk 3 was NOT committed, B still observes state 0 here.
+    // Now make A bloat (ratio drift) and B compact, so that drift triggers fresh selection. B does
+    // not reuse the state of its lost challenge: it trains again, and wins.
     scheme_a.padding_width.store(1500, Ordering::Relaxed);
     scheme_b.padding_width.store(0, Ordering::Relaxed);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 0);
+    assert_eq!(scheme_b.last_state.load(Ordering::Relaxed), 2);
 
-    // Next chunk replays B directly without encoding A, and B observes its committed state (1).
+    // The next chunk replays B with its winning state, without encoding A.
     let a_encodes_before = scheme_a.encodes.load(Ordering::Relaxed);
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
     assert_eq!(scheme_a.encodes.load(Ordering::Relaxed), a_encodes_before);
-    assert_eq!(scheme_b.last_observed_state.load(Ordering::Relaxed), 1);
+    assert_eq!(scheme_b.last_state.load(Ordering::Relaxed), 2);
+    assert_eq!(scheme_b.trains.load(Ordering::Relaxed), 2);
     Ok(())
 }
 
@@ -299,9 +306,9 @@ fn due_challenge_is_claimed_once() {
     let dtype = low_cardinality(0, 8).dtype().clone();
     let winner = IntDictScheme.id();
 
-    node.record_winner(dtype.clone(), winner, 2.0);
+    node.record_winner(dtype.clone(), winner, 2.0, None);
     for _ in 0..2 {
-        node.record_replay(&dtype, winner);
+        node.record_replay(&dtype, winner, None);
     }
 
     assert!(!node.claim_challenge(&dtype, winner, None));
@@ -312,8 +319,9 @@ fn due_challenge_is_claimed_once() {
 
 #[test]
 fn replay_errors_reach_the_caller() -> VortexResult<()> {
+    /// Fails only on its second encode, which is the replay.
     #[derive(Debug)]
-    struct FailingReplayScheme;
+    struct FailingReplayScheme(AtomicUsize);
 
     impl Scheme for FailingReplayScheme {
         fn scheme_name(&self) -> &'static str {
@@ -335,9 +343,13 @@ fn replay_errors_reach_the_caller() -> VortexResult<()> {
         fn expected_compression_ratio(
             &self,
             _data: &ArrayAndStats,
-            _ctx: CompressorContext,
+            ctx: CompressorContext,
             _exec_ctx: &mut ExecutionCtx,
         ) -> CompressionEstimate {
+            // The children use the same dtype, and must not count.
+            if !ctx.cascade_history().is_empty() {
+                return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+            }
             CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
         }
 
@@ -347,14 +359,14 @@ fn replay_errors_reach_the_caller() -> VortexResult<()> {
             ctx: &CompressorContext,
             exec_ctx: &mut ExecutionCtx,
         ) -> VortexResult<Encoded> {
-            if ctx.is_replay() {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
                 return Err(vortex_err!("replay failed"));
             }
             IntDictScheme.encode(data, ctx, exec_ctx)
         }
     }
 
-    let compressor = CascadingCompressor::new([FailingReplayScheme]);
+    let compressor = CascadingCompressor::new([FailingReplayScheme(AtomicUsize::new(0))]);
     let input = low_cardinality(0, 8);
     let mut ctx = SESSION.create_execution_ctx();
 
@@ -414,10 +426,126 @@ fn losing_callback_estimate_does_not_record_child_plans() -> VortexResult<()> {
     Ok(())
 }
 
+/// Dictionary scheme that learns the largest value of a chunk, and cannot encode larger ones.
+#[derive(Debug)]
+struct BoundedScheme {
+    /// Subtracted from the learned bound, so that the scheme cannot encode its own training data.
+    shrink: i64,
+    trains: Arc<AtomicUsize>,
+}
+
+impl Scheme for BoundedScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.bounded"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        IntDictScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![Dict.id()]
+    }
+
+    fn stats_options(&self) -> GenerateStatsOptions {
+        IntDictScheme.stats_options()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        // The children use the same dtype, and must not count.
+        if !ctx.cascade_history().is_empty() {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(10.0))
+    }
+
+    fn train(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<SchemeState>> {
+        self.trains.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(SchemeState::new(
+            largest(data.array(), exec_ctx)? - self.shrink,
+        )))
+    }
+
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        if largest(data.array(), exec_ctx)? > *state.get::<i64>()? {
+            return Ok(None);
+        }
+        IntDictScheme.encode(data, ctx, exec_ctx).map(Some)
+    }
+}
+
+fn largest(array: &ArrayRef, exec_ctx: &mut ExecutionCtx) -> VortexResult<i64> {
+    let array = array.clone().execute::<PrimitiveArray>(exec_ctx)?;
+    array
+        .as_slice::<i64>()
+        .iter()
+        .copied()
+        .max()
+        .ok_or_else(|| vortex_err!("the chunk is empty"))
+}
+
+#[test]
+fn state_that_does_not_cover_a_chunk_is_trained_again() -> VortexResult<()> {
+    let trains = Arc::new(AtomicUsize::new(0));
+    let sibling_estimates = Arc::new(AtomicUsize::new(0));
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(BoundedScheme {
+            shrink: 0,
+            trains: Arc::clone(&trains),
+        })
+        .with_scheme(CountingSkipScheme {
+            estimates: Arc::clone(&sibling_estimates),
+        });
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // The state from the first chunk covers the second one, but not the third. The state from the
+    // third chunk replaces it, and covers the fourth.
+    for (offset, expected_trains) in [(100, 1), (0, 1), (200, 2), (150, 2)] {
+        let input = low_cardinality(offset, 8);
+        let out = compressor.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(out, input, &mut ctx);
+        assert_eq!(trains.load(Ordering::Relaxed), expected_trains);
+    }
+
+    // Training again keeps the plan: only the first chunk ran a selection.
+    assert_eq!(sibling_estimates.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn scheme_that_cannot_encode_its_training_data_is_an_error() {
+    let compressor = CascadingCompressor::new([BoundedScheme {
+        shrink: 1,
+        trains: Arc::new(AtomicUsize::new(0)),
+    }]);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    assert!(
+        compressor
+            .compress(&low_cardinality(0, 8), &mut ctx)
+            .is_err()
+    );
+}
+
 #[test]
 fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> {
-    /// Scheme whose per-field generation state is owned by `NodeState` and passed through
-    /// `CompressorContext::state`.
+    /// Pads its dictionary to a length that it learns from the first chunk.
     #[derive(Debug)]
     struct FieldTrackingScheme;
 
@@ -447,20 +575,30 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
             CompressionEstimate::Verdict(EstimateVerdict::Ratio(4.0))
         }
 
-        fn encode(
+        fn train(
             &self,
             data: &ArrayAndStats,
-            ctx: &CompressorContext,
+            _ctx: &CompressorContext,
             exec_ctx: &mut ExecutionCtx,
-        ) -> VortexResult<Encoded> {
+        ) -> VortexResult<Option<SchemeState>> {
+            let distinct = dict_encode(data.array(), exec_ctx)?.values().len();
+            Ok(Some(SchemeState::new(2 * distinct)))
+        }
+
+        fn encode_with(
+            &self,
+            data: &ArrayAndStats,
+            state: &SchemeState,
+            _ctx: &CompressorContext,
+            exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<Option<Encoded>> {
             let dict = dict_encode(data.array(), exec_ctx)?;
             let values_prim = dict.values().clone().execute::<PrimitiveArray>(exec_ctx)?;
             let mut vals = values_prim.as_slice::<i64>().to_vec();
-            let generation = ctx.state::<usize>().copied().unwrap_or(0);
-            vals.resize(vals.len() + generation, 0);
+            vals.resize(*state.get::<usize>()?, 0);
             let padded_values = PrimitiveArray::from_iter(vals).into_array();
             let codes = dict.codes().clone();
-            Ok(Encoded::new(
+            Ok(Some(Encoded::new(
                 vec![Child::new(self, 1, codes)],
                 vec![Child::new(self, 0, padded_values)],
                 |children, _| {
@@ -468,8 +606,7 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
                     let [codes] = children.compressed()?;
                     Ok(DictArray::try_new(codes, values)?.into_array())
                 },
-            )
-            .with_state(generation + 1))
+            )))
         }
     }
 
@@ -485,15 +622,20 @@ fn struct_sibling_fields_keep_independent_state_and_plans() -> VortexResult<()> 
     let out0 = compressor.compress(&chunk0, &mut ctx)?;
     assert_arrays_eq!(out0, chunk0, &mut ctx);
     let s0 = out0.as_::<Struct>();
-    assert_eq!(s0.unmasked_field(0).as_::<Dict>().values().len(), 8);
-    assert_eq!(s0.unmasked_field(1).as_::<Dict>().values().len(), 16);
+    assert_eq!(s0.unmasked_field(0).as_::<Dict>().values().len(), 16);
+    assert_eq!(s0.unmasked_field(1).as_::<Dict>().values().len(), 32);
 
-    // On chunk 1 each field advances its OWN generation independently (gen 0 -> gen 1),
-    // never bumping the sibling's counter.
-    let out1 = compressor.compress(&chunk0, &mut ctx)?;
+    // Chunk 1 has half as many distinct values, but each field reuses the length it learned.
+    let chunk1 = StructArray::from_fields(&[
+        ("a", low_cardinality(0, 4)),
+        ("b", low_cardinality(1000, 8)),
+    ])?
+    .into_array();
+    let out1 = compressor.compress(&chunk1, &mut ctx)?;
+    assert_arrays_eq!(out1, chunk1, &mut ctx);
     let s1 = out1.as_::<Struct>();
-    assert_eq!(s1.unmasked_field(0).as_::<Dict>().values().len(), 9);
-    assert_eq!(s1.unmasked_field(1).as_::<Dict>().values().len(), 17);
+    assert_eq!(s1.unmasked_field(0).as_::<Dict>().values().len(), 16);
+    assert_eq!(s1.unmasked_field(1).as_::<Dict>().values().len(), 32);
     Ok(())
 }
 
@@ -530,10 +672,9 @@ fn fork_column_starts_with_empty_state() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
 
     template.compress(&low_cardinality(0, 8), &mut ctx)?;
-    assert!(template.root.scheme_state(scheme.id()).is_some());
+    assert!(template.root.plan().is_some());
 
     let forked = template.fork_column();
-    assert!(forked.root.scheme_state(scheme.id()).is_none());
     assert!(forked.root.plan().is_none());
     assert_eq!(forked.plan_reuse(), template.plan_reuse());
     Ok(())

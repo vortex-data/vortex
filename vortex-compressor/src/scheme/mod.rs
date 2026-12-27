@@ -11,6 +11,7 @@ pub use ctx::MAX_CASCADE;
 mod encoded;
 pub(crate) mod estimate;
 mod exclusion;
+mod state;
 use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -25,7 +26,6 @@ pub use encoded::ChildRequest;
 pub use encoded::Encoded;
 pub use encoded::EncodedChildren;
 pub use encoded::EncodedCtor;
-pub(crate) use encoded::SchemeState;
 pub use estimate::CompressionEstimate;
 pub use estimate::DeferredEstimate;
 pub use estimate::EstimateFn;
@@ -35,6 +35,8 @@ pub use exclusion::AncestorExclusion;
 pub use exclusion::AncestorScope;
 pub use exclusion::ChildSelection;
 pub use exclusion::DescendantExclusion;
+pub use state::SchemeState;
+pub(crate) use state::train_and_encode;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -123,10 +125,9 @@ impl fmt::Display for SchemeId {
 /// compressor uses scheme order for deterministic tie-breaking, so non-deterministic estimates make
 /// compressed output harder to reproduce and compare.
 ///
-/// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold
-/// only immutable configuration. Per-column state is owned by the compressor and accessed via
-/// [`CompressorContext::state`](crate::scheme::CompressorContext::state) and
-/// [`Encoded::with_state`](crate::scheme::Encoded::with_state).
+/// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold only
+/// immutable configuration. A scheme that learns from the data, such as one with a symbol table,
+/// implements [`train`](Scheme::train), and the compressor keeps what it learned.
 ///
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
@@ -268,19 +269,66 @@ pub trait Scheme: Debug + Send + Sync {
     /// leave it uncompressed, and register the encoding's own validity with
     /// [`Encoded::with_validity`].
     ///
-    /// Every scheme should implement this. The default makes the compressor call the deprecated
-    /// [`compress`](Self::compress) instead, so that schemes written before `encode` keep working.
+    /// Every scheme should implement this, except one that implements [`train`](Self::train), for
+    /// which the default trains and encodes. For any other scheme the default makes the compressor
+    /// call the deprecated [`compress`](Self::compress) instead, so that schemes written before
+    /// `encode` keep working.
     ///
     /// # Errors
     ///
     /// Returns an error if encoding fails.
     fn encode(
         &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        Ok(
+            match train_and_encode(self, data, compress_ctx, exec_ctx)? {
+                Some((encoded, _)) => encoded,
+                None => Encoded::uses_compress(),
+            },
+        )
+    }
+
+    /// Learns state from `data`, which may be a sample, or returns `None` if this scheme has none.
+    ///
+    /// A scheme with a symbol table, a dictionary, or learned bins implements this and
+    /// [`encode_with`](Self::encode_with) instead of [`encode`](Self::encode). It only says how to
+    /// train and how to encode. The compressor decides when to reuse the state: it keeps the state
+    /// of the scheme that wins at a cascade position, and replays it on later chunks of the column
+    /// until the compression ratio drifts or a challenge is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if training fails.
+    fn train(
+        &self,
         _data: &ArrayAndStats,
         _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        Ok(Encoded::uses_compress())
+    ) -> VortexResult<Option<SchemeState>> {
+        Ok(None)
+    }
+
+    /// Encodes the array with `state` from [`train`](Self::train), leaving its children for the
+    /// compressor as [`encode`](Self::encode) does.
+    ///
+    /// `state` may come from an earlier chunk with the same dtype. Returns `None` if it cannot
+    /// represent `data`, for example because it has no code for one of the values. The compressor
+    /// then trains again on `data`. State trained on `data` itself must be able to encode it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding fails.
+    fn encode_with(
+        &self,
+        _data: &ArrayAndStats,
+        _state: &SchemeState,
+        _compress_ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        Ok(None)
     }
 
     /// Compresses the array using this scheme, compressing its children itself.
@@ -434,6 +482,25 @@ impl Scheme for StaticScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         self.0.encode(data, compress_ctx, exec_ctx)
+    }
+
+    fn train(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<SchemeState>> {
+        self.0.train(data, compress_ctx, exec_ctx)
+    }
+
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        self.0.encode_with(data, state, compress_ctx, exec_ctx)
     }
 
     #[expect(deprecated, reason = "forwards deprecated compress fallback")]

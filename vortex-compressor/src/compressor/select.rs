@@ -111,13 +111,11 @@ impl CascadingCompressor {
         let mut default: Option<&'a (dyn Scheme + 'static)> = None;
         let mut default_output: Option<TrialOutput> = None;
 
-        let scheme_ctx = |scheme: &dyn Scheme| compress_ctx.clone().with_scheme(scheme.id());
-
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.
         {
             let _verdict_pass = trace::verdict_pass_span().entered();
             for &scheme in schemes {
-                match scheme.expected_compression_ratio(data, scheme_ctx(scheme), exec_ctx) {
+                match scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx) {
                     CompressionEstimate::Verdict(EstimateVerdict::Skip) => {}
                     CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse) => {
                         default.get_or_insert(scheme);
@@ -164,9 +162,9 @@ impl CascadingCompressor {
                     // output is then only the real one when this selection is itself a trial.
                     let is_default = default.is_some_and(|d| d.id() == scheme.id());
                     let trial_ctx = if is_default {
-                        scheme_ctx(scheme).with_trial()
+                        compress_ctx.clone().with_trial()
                     } else {
-                        scheme_ctx(scheme)
+                        compress_ctx.clone()
                     };
                     let (score, output) =
                         estimate_with_sampling(self, scheme, data, trial_ctx, exec_ctx)?;
@@ -180,8 +178,8 @@ impl CascadingCompressor {
                     }
                 }
                 DeferredEstimate::Callback(callback) => {
-                    // The scheme can still lose, so its children must not record plans or state.
-                    let estimate_ctx = scheme_ctx(scheme).with_estimating();
+                    // The scheme can still lose, so its children must not record plans.
+                    let estimate_ctx = compress_ctx.clone().with_estimating();
                     match callback(self, data, threshold, estimate_ctx, exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {

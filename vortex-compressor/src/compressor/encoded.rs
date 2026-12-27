@@ -24,7 +24,6 @@ use crate::scheme::CompressorContext;
 use crate::scheme::Encoded;
 use crate::scheme::EncodedChildren;
 use crate::scheme::SchemeId;
-use crate::scheme::SchemeState;
 
 impl CascadingCompressor {
     /// Compresses the children of an [`Encoded`] and builds its array from them.
@@ -48,24 +47,11 @@ impl CascadingCompressor {
         compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.compress_encoded_with_state(scheme, encoded, compress_ctx, exec_ctx)
-            .map(|(array, _)| array)
-    }
-
-    /// Like [`Self::compress_encoded`], also returning any pending state update attached to
-    /// `encoded`.
-    pub(crate) fn compress_encoded_with_state(
-        &self,
-        scheme: SchemeId,
-        encoded: Encoded,
-        compress_ctx: &CompressorContext,
-        exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<(ArrayRef, Option<SchemeState>)> {
         vortex_ensure!(
             !encoded.is_uses_compress(),
             "scheme {scheme} does not implement Scheme::encode, so it has no encoding to compress"
         );
-        let (compress, keep, validity, ctor, state) = encoded.into_parts();
+        let (compress, keep, validity, ctor) = encoded.into_parts();
 
         let compressed = compress
             .into_iter()
@@ -89,7 +75,7 @@ impl CascadingCompressor {
         #[cfg(debug_assertions)]
         registered.check(scheme, &array)?;
 
-        Ok((array, state))
+        Ok(array)
     }
 
     /// Compresses or keeps a registered child, as the scheme requested unless the policy

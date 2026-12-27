@@ -98,22 +98,22 @@ pub(crate) struct CachedPlan {
     pub(crate) winner: SchemeId,
     /// Baseline compression ratio (`before_nbytes / after_nbytes`).
     pub(crate) baseline_ratio: f64,
+    /// State the winner was encoded with, if it [trains](crate::scheme::Scheme::train).
+    pub(crate) state: Option<SchemeState>,
     /// Consecutive replays accepted since the last baseline update.
     pub(crate) replays: usize,
 }
 
 /// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
 ///
-/// Each node owns its cached winning plan, per-scheme learned state (such as trained FSST symbol
-/// tables), and lazily-created child nodes, so sibling columns, struct fields, and cascade children
-/// stay isolated while sharing [`Scheme`](crate::scheme::Scheme) instances. All locks are held only for brief metadata reads and swaps — never across encoding
-/// or estimation.
+/// Each node owns its cached winning plan, with the state the winner learned (such as a trained
+/// FSST symbol table), and lazily-created child nodes. Sibling columns, struct fields, and cascade
+/// children therefore stay isolated while sharing [`Scheme`](crate::scheme::Scheme) instances. All
+/// locks are held only for brief metadata reads and swaps, never across encoding or estimation.
 #[derive(Debug)]
 pub(crate) struct NodeState {
     /// Cached winning scheme and ratio baseline, if any.
     plan: RwLock<Option<CachedPlan>>,
-    /// Per-scheme state committed by winning encodes at this node.
-    scheme_states: RwLock<FxHashMap<SchemeId, SchemeState>>,
     /// Child node states keyed by `(owner_scheme_id, child_index)`.
     children: RwLock<FxHashMap<(SchemeId, usize), Arc<NodeState>>>,
 }
@@ -123,7 +123,6 @@ impl NodeState {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             plan: RwLock::new(None),
-            scheme_states: RwLock::new(FxHashMap::default()),
             children: RwLock::new(FxHashMap::default()),
         })
     }
@@ -133,25 +132,27 @@ impl NodeState {
         self.plan.read().clone()
     }
 
-    /// Returns the per-node state previously committed by `scheme`, if any.
-    pub(crate) fn scheme_state(&self, scheme: SchemeId) -> Option<SchemeState> {
-        self.scheme_states.read().get(&scheme).cloned()
-    }
-
-    /// Commits updated per-node state for `scheme`.
-    pub(crate) fn set_scheme_state(&self, scheme: SchemeId, state: SchemeState) {
-        self.scheme_states.write().insert(scheme, state);
-    }
-
     /// Records an accepted replay of `winner`, incrementing its consecutive replay count if
     /// `winner` is still the active plan for `dtype`.
-    pub(crate) fn record_replay(&self, dtype: &DType, winner: SchemeId) {
+    ///
+    /// `retrained` replaces the plan's state when the replay could not use it. It is `None`
+    /// otherwise, so that a slow replay cannot undo a newer state.
+    pub(crate) fn record_replay(
+        &self,
+        dtype: &DType,
+        winner: SchemeId,
+        retrained: Option<SchemeState>,
+    ) {
         let mut guard = self.plan.write();
         if let Some(plan) = guard.as_mut()
             && plan.winner == winner
             && plan.dtype == *dtype
         {
             plan.replays = plan.replays.saturating_add(1);
+
+            if retrained.is_some() {
+                plan.state = retrained;
+            }
         }
     }
 
@@ -185,11 +186,18 @@ impl NodeState {
     }
 
     /// Publishes a newly selected (or re-baselined) winning plan at this node.
-    pub(crate) fn record_winner(&self, dtype: DType, winner: SchemeId, baseline_ratio: f64) {
+    pub(crate) fn record_winner(
+        &self,
+        dtype: DType,
+        winner: SchemeId,
+        baseline_ratio: f64,
+        state: Option<SchemeState>,
+    ) {
         *self.plan.write() = Some(CachedPlan {
             dtype,
             winner,
             baseline_ratio,
+            state,
             replays: 0,
         });
     }
