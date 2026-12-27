@@ -18,16 +18,21 @@ use arrow_schema::Metadata;
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use rstest::rstest;
+use vortex_array::Canonical;
+use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::dtype::extension::ExtDType;
-use vortex_array::dtype::extension::ExtDTypePlugin;
+use vortex_array::dtype::extension::ExtPlugin;
 use vortex_array::dtype::extension::ExtVTable;
 use vortex_array::scalar::PValue;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
@@ -216,7 +221,7 @@ fn values_follow_the_parquet_rules(
     }
 }
 
-/// Storage values unpack by the column's field order and must follow the value rules.
+/// Storage values unpack by the column's field order, which applies the value rules.
 #[test]
 fn unpacks_storage_values() -> VortexResult<()> {
     let metadata = FileRefMetadata::try_new([
@@ -250,9 +255,18 @@ fn unpacks_storage_values() -> VortexResult<()> {
         unpacked.to_string(),
         r#"{uri: "s3://bucket/key", offset: 4, size: 8}"#
     );
+
+    // An invalid reference is a valid scalar, but does not unpack.
+    let invalid = storage(None, Some(4));
+    ext_dtype.validate_scalar_value(&invalid)?;
     assert_err_contains(
-        ext_dtype.validate_scalar_value(&storage(None, Some(4))),
+        FileRef::unpack_native(&ext_dtype, &invalid),
         "must set uri or inline",
+    );
+    // Storage of the wrong shape is not a valid scalar either.
+    assert_err_contains(
+        ext_dtype.validate_scalar_value(&ScalarValue::Tuple(vec![])),
+        "field count mismatch",
     );
     Ok(())
 }
@@ -447,4 +461,19 @@ fn initialize_joins_the_unstable_edition_once() {
         .map(|inclusion| inclusion.component_id)
         .collect::<Vec<_>>();
     assert_eq!(members, [ExtVTable::id(&FileRef)]);
+}
+
+/// A null row of a struct still needs a placeholder for its non-nullable file reference field,
+/// although no storage default is a valid file reference.
+#[test]
+fn null_parents_of_non_nullable_references_canonicalize() -> VortexResult<()> {
+    let reference = file_ref_dtype(&FileRefField::ALL, Nullability::NonNullable)?;
+    let parent = DType::struct_([("file", reference)], Nullability::Nullable);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    let array = ConstantArray::new(Scalar::null(parent.clone()), 2).into_array();
+    let canonical = array.clone().execute::<Canonical>(&mut ctx)?.into_array();
+    assert_eq!(canonical.dtype(), &parent);
+    assert_arrays_eq!(canonical, array, &mut ctx);
+    Ok(())
 }

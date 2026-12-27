@@ -28,4 +28,6 @@ vortex-session = { workspace = true }
 [dev-dependencies]
 arrow-buffer = { workspace = true }
 rstest = { workspace = true }
-vortex-arrow = { workspace = true, features = ["_test-harness"] }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false, features = [
+    "_test-harness",
+] }

@@ -20,7 +20,7 @@ use vortex_error::vortex_err;
 ///
 /// The names and meanings follow the Parquet FILE logical type. Every field is nullable, and a
 /// column defines only the fields it uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileRefField {
     /// An RFC 3986 URI reference, absolute or relative, that locates the external bytes.
     Uri,
@@ -111,22 +111,9 @@ impl FileRefMetadata {
         Ok(Self { fields })
     }
 
-    /// Metadata that defines every field, in the order that the Parquet FILE logical type lists
-    /// them.
-    pub fn all() -> Self {
-        Self {
-            fields: FileRefField::ALL.into(),
-        }
-    }
-
     /// The defined fields, in storage order.
     pub fn fields(&self) -> &[FileRefField] {
         &self.fields
-    }
-
-    /// The storage position of `field`, if the column defines it.
-    pub fn position(&self, field: FileRefField) -> Option<usize> {
-        self.fields.iter().position(|defined| *defined == field)
     }
 
     /// Reads the defined fields from the names of a struct storage dtype.

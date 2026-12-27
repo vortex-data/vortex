@@ -30,10 +30,13 @@
 //! is empty.
 //!
 //! The Arrow canonical extension type is not yet ratified, so [`initialize`] adds the
-//! `vortex.file_ref` dtype to the [`UNSTABLE`] edition, which has no
-//! compatibility guarantee. A session writes the dtype only after enabling that edition.
+//! `vortex.file_ref` dtype to the [`UNSTABLE`] edition, which has no compatibility guarantee. A
+//! session writes the dtype only after enabling that edition.
 //!
-//! [Parquet FILE logical type]: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md
+//! Arrays and scalars may hold values that break the rules of the logical type. Unpacking a value
+//! as a [`FileRefValue`] checks them.
+//!
+//! [Parquet FILE logical type]: https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#file
 
 mod arrow;
 mod dtype;
@@ -60,8 +63,8 @@ pub struct FileRef;
 /// Register file reference support with a session.
 ///
 /// This registers the `vortex.file_ref` extension dtype, its Arrow import and export as the
-/// canonical `arrow.parquet.file` extension type, and its membership of the
-/// [`UNSTABLE`] edition. It does not enable that edition.
+/// canonical `arrow.parquet.file` extension type, and its membership of the [`UNSTABLE`] edition.
+/// It does not enable that edition.
 pub fn initialize(session: &VortexSession) {
     session.dtypes().register(FileRef);
     session.arrow().register_extension(FileRef);

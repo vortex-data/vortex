@@ -150,49 +150,70 @@ impl ExtVTable for FileRef {
         metadata.storage_dtype()
     }
 
+    /// Checks the storage fields but not [`FileRefValue::validate`].
+    ///
+    /// Vortex fills rows under a null parent with the storage default, which is never a valid file
+    /// reference, and the Parquet spec lets readers tolerate invalid references. The rules apply
+    /// when a value is unpacked.
+    fn validate_scalar_value(
+        ext_dtype: &ExtDType<Self>,
+        storage_value: &ScalarValue,
+    ) -> VortexResult<()> {
+        read_fields(ext_dtype, storage_value).map(|_| ())
+    }
+
     fn unpack_native<'a>(
         ext_dtype: &'a ExtDType<Self>,
         storage_value: &'a ScalarValue,
     ) -> VortexResult<Self::NativeValue<'a>> {
-        let ScalarValue::Tuple(values) = storage_value else {
-            vortex_bail!("file reference storage scalar must be a struct, got {storage_value}");
-        };
-        let fields = ext_dtype.metadata().fields();
-        vortex_ensure_eq!(
-            values.len(),
-            fields.len(),
-            "file reference storage scalar field count mismatch"
-        );
-
-        let mut value = FileRefValue::default();
-        for (&field, field_value) in fields.iter().zip(values) {
-            let Some(field_value) = field_value else {
-                continue;
-            };
-            match (field, field_value) {
-                (FileRefField::Uri, ScalarValue::Utf8(v)) => value.uri = Some(v.as_str()),
-                (FileRefField::Offset, ScalarValue::Primitive(PValue::I64(v))) => {
-                    value.offset = Some(*v);
-                }
-                (FileRefField::Size, ScalarValue::Primitive(PValue::I64(v))) => {
-                    value.size = Some(*v);
-                }
-                (FileRefField::ContentType, ScalarValue::Utf8(v)) => {
-                    value.content_type = Some(v.as_str());
-                }
-                (FileRefField::Checksum, ScalarValue::Utf8(v)) => {
-                    value.checksum = Some(v.as_str());
-                }
-                (FileRefField::Inline, ScalarValue::Binary(v)) => {
-                    value.inline = Some(v.as_slice());
-                }
-                (field, other) => vortex_bail!(
-                    "file reference field {field} must be {}, got {other}",
-                    field.dtype()
-                ),
-            }
-        }
+        let value = read_fields(ext_dtype, storage_value)?;
         value.validate()?;
         Ok(value)
     }
+}
+
+/// Reads the fields of a storage scalar without applying the rules of [`FileRefValue::validate`].
+fn read_fields<'a>(
+    ext_dtype: &ExtDType<FileRef>,
+    storage_value: &'a ScalarValue,
+) -> VortexResult<FileRefValue<'a>> {
+    let ScalarValue::Tuple(values) = storage_value else {
+        vortex_bail!("file reference storage scalar must be a struct, got {storage_value}");
+    };
+    let fields = ext_dtype.metadata().fields();
+    vortex_ensure_eq!(
+        values.len(),
+        fields.len(),
+        "file reference storage scalar field count mismatch"
+    );
+
+    let mut value = FileRefValue::default();
+    for (&field, field_value) in fields.iter().zip(values) {
+        let Some(field_value) = field_value else {
+            continue;
+        };
+        match (field, field_value) {
+            (FileRefField::Uri, ScalarValue::Utf8(v)) => value.uri = Some(v.as_str()),
+            (FileRefField::Offset, ScalarValue::Primitive(PValue::I64(v))) => {
+                value.offset = Some(*v);
+            }
+            (FileRefField::Size, ScalarValue::Primitive(PValue::I64(v))) => {
+                value.size = Some(*v);
+            }
+            (FileRefField::ContentType, ScalarValue::Utf8(v)) => {
+                value.content_type = Some(v.as_str());
+            }
+            (FileRefField::Checksum, ScalarValue::Utf8(v)) => {
+                value.checksum = Some(v.as_str());
+            }
+            (FileRefField::Inline, ScalarValue::Binary(v)) => {
+                value.inline = Some(v.as_slice());
+            }
+            (field, other) => vortex_bail!(
+                "file reference field {field} must be {}, got {other}",
+                field.dtype()
+            ),
+        }
+    }
+    Ok(value)
 }
