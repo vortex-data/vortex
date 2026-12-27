@@ -17,6 +17,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use twox_hash::XxHash3_64;
+use vortex_array::dtype::ToBytes;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexError;
@@ -182,8 +183,21 @@ impl BloomPartial {
     where
         T: AsRef<[u8]>,
     {
-        let hash = self.hash(value);
-        self.add_hash(hash);
+        let hash = Self::hash(value);
+        Self::add_hash(self.blocks_mut(), hash);
+    }
+
+    /// Insert a run of valid primitives, checking whether the blocks need thawing just once.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn insert_slice<T: ToBytes>(&mut self, values: &[T]) {
+        if values.is_empty() {
+            return;
+        }
+        let blocks = self.blocks_mut();
+        for value in values {
+            Self::add_hash(blocks, Self::hash(value.to_le_bytes()));
+        }
     }
 
     /// Returns `true` if `value` might be present in the filter.
@@ -197,7 +211,7 @@ impl BloomPartial {
     where
         T: AsRef<[u8]>,
     {
-        let hash = self.hash(value);
+        let hash = Self::hash(value);
         self.find_hash(hash)
     }
 
@@ -207,7 +221,7 @@ impl BloomPartial {
     /// the upper 32 bits select the block and the lower 32 bits determine the bit
     /// positions within that block.
     #[inline]
-    fn hash<T>(&self, value: T) -> u64
+    fn hash<T>(value: T) -> u64
     where
         T: AsRef<[u8]>,
     {
@@ -229,13 +243,11 @@ impl BloomPartial {
     /// Inlined so the insert loops here and in other crates see straight through to the block
     /// write; a call into this method costs more instructions than the write itself.
     #[inline]
-    fn add_hash(&mut self, hash: u64) {
+    fn add_hash(blocks: &mut [Block], hash: u64) {
         // 1. Use the lower 32 bits to construct a mask.
         let mask = Self::make_mask(Self::lower_hash_bits(hash));
 
-        // 2. Use the upper 32 bits from the hash value to select a block. The blocks are fetched
-        //    once, so an insert checks whether the partial is thawed exactly once.
-        let blocks = self.blocks_mut();
+        // 2. Use the upper 32 bits of the hash to select a block.
         let block = &mut blocks[Self::block_index(hash, blocks.len())];
 
         // 3. Apply the mask to the block selected in step 2.
@@ -386,7 +398,7 @@ mod tests {
             NonZeroU32::new(256).expect("valid non-zero"),
             hash_fn,
         ));
-        assert_eq!(bloom_filter.hash(b"vortex"), expected);
+        assert_eq!(BloomPartial::hash(b"vortex"), expected);
 
         // Additional check
         bloom_filter.insert(b"vortex");

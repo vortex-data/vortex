@@ -16,6 +16,7 @@ use vortex_btrblocks::SchemeExt;
 use vortex_file::VortexWriteOptions;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_file::WriteStrategyBuilder;
+use vortex_parquet_variant::InferredShredding;
 use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
 
@@ -34,6 +35,7 @@ pub struct WriteSettings {
     pub data_block_target_bytes: Option<NonZeroU16>,
     pub max_variable_length_statistics_size: u16,
     pub unrestricted: bool,
+    pub variant_shredding: bool,
 }
 
 impl<'a> Arbitrary<'a> for WriteSettings {
@@ -55,6 +57,7 @@ impl<'a> Arbitrary<'a> for WriteSettings {
             data_block_target_bytes: NonZeroU16::new(second as u16),
             max_variable_length_statistics_size: (second >> 16) as u16 & 0x3ff,
             unrestricted: second & 1 << 26 != 0,
+            variant_shredding: second & 1 << 27 != 0,
         })
     }
 }
@@ -82,7 +85,7 @@ impl WriteSettings {
             .with_max_variable_length_statistics_size(usize::from(
                 self.max_variable_length_statistics_size,
             ));
-        let strategy = WriteStrategyBuilder::from_session(&SESSION)
+        let mut strategy = WriteStrategyBuilder::from_session(&SESSION)
             .with_row_block_size(usize::from(self.row_block_size))
             .with_data_block_target_bytes(
                 self.data_block_target_bytes
@@ -90,9 +93,11 @@ impl WriteSettings {
             )
             .with_dict_max_bytes(usize::from(self.dict_max_bytes))
             .with_flat_strategy(Arc::new(flat))
-            .with_btrblocks_builder(compressor)
-            .build();
-        let mut options = SESSION.write_options().with_strategy(strategy);
+            .with_btrblocks_builder(compressor);
+        if self.variant_shredding {
+            strategy = strategy.with_variant_shredding(InferredShredding::default());
+        }
+        let mut options = SESSION.write_options().with_strategy(strategy.build());
         if self.disable_editions || self.unrestricted {
             options = options.disable_editions();
         }

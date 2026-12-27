@@ -16,6 +16,7 @@ use vortex_mask::Mask;
 
 use crate::ZigZag;
 use crate::array::ZigZagArraySlotsExt;
+use crate::codec::ZigZagInt;
 
 impl FilterReduce for ZigZag {
     fn filter(array: ArrayView<'_, Self>, mask: &Mask) -> VortexResult<Option<ArrayRef>> {
@@ -43,7 +44,7 @@ impl MaskReduce for ZigZag {
 }
 
 pub(crate) trait ZigZagEncoded {
-    type Int: zigzag::ZigZag;
+    type Int: ZigZagInt;
 }
 
 impl ZigZagEncoded for u8 {

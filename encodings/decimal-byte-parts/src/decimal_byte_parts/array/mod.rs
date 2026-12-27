@@ -32,8 +32,7 @@ use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -167,7 +166,7 @@ impl VTable for DecimalByteParts {
     type TypedArrayData = DecimalBytePartsData;
 
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ DecimalBytePartsSlots::MSP }>;
 
     fn id(&self) -> ArrayId {
         decimal_byte_parts_v2_id()
@@ -368,12 +367,6 @@ impl OperationsVTable<DecimalByteParts> for DecimalByteParts {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
-    }
-}
-
-impl ValidityChild<DecimalByteParts> for DecimalByteParts {
-    fn validity_child(array: ArrayView<'_, DecimalByteParts>) -> ArrayRef {
-        array.msp().clone()
     }
 }
 

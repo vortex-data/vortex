@@ -44,7 +44,7 @@ where
 
 macro_rules! test_cases {
     (index_type => $IDX:ty, value_types => $($VAL:ty),+) => {
-        paste::paste! {
+        pastey::paste! {
             $(
                 #[test]
                 #[allow(clippy::cast_possible_truncation)]

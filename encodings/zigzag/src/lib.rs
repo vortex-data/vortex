@@ -7,6 +7,7 @@ use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 mod array;
+mod codec;
 mod compress;
 mod compute;
 mod kernel;

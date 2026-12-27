@@ -147,6 +147,7 @@ impl<W: VortexWrite> VortexWrite for &mut W {
     }
 }
 
+#[cfg(feature = "smol")]
 impl VortexWrite for async_fs::File {
     async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
         AsyncWriteExt::write_all(self, buffer.as_slice()).await?;
