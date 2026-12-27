@@ -95,6 +95,14 @@ impl LayoutWriterContext {
         child
     }
 
+    /// Derives a context for run `run` of a stream that is split into consecutive runs, counted from
+    /// zero. The runs share a branch, and each later run starts from what the first run learned.
+    pub(crate) fn with_compression_run(&self, run: u64) -> Self {
+        let mut child = self.clone();
+        child.compression_scope = child.compression_scope.with_run(run);
+        child
+    }
+
     pub(crate) fn compression_scope(&self) -> &CompressionScope {
         &self.compression_scope
     }

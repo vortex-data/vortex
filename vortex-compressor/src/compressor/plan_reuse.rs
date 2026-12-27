@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
@@ -100,116 +100,226 @@ pub(crate) struct CachedPlan {
     pub(crate) baseline_ratio: f64,
     /// State the winner was encoded with, if it [trains](crate::scheme::Scheme::train).
     pub(crate) state: Option<SchemeState>,
-    /// Consecutive replays accepted since the last baseline update.
-    pub(crate) replays: usize,
+    /// Position of the first chunk that challenges the plan, or `None` to never challenge it.
+    challenge_at: Option<u64>,
 }
 
-/// Interior-mutable per-node state inside a stateful [`CascadingCompressor`](crate::CascadingCompressor).
+/// Identifies a child node by the scheme that owns it and the child's index.
+type NodeKey = (SchemeId, usize);
+
+/// What a column learned at one cascade node, with the nodes below it.
 ///
-/// Each node owns its cached winning plan, with the state the winner learned (such as a trained
-/// FSST symbol table), and lazily-created child nodes. Sibling columns, struct fields, and cascade
-/// children therefore stay isolated while sharing [`Scheme`](crate::scheme::Scheme) instances. All
-/// locks are held only for brief metadata reads and swaps, never across encoding or estimation.
-#[derive(Debug)]
+/// A chunk reads an immutable snapshot of this tree and reports [`NodeEvent`]s. Only
+/// [`ColumnState::observe`] changes the tree, so the choices for a chunk depend on which outcomes
+/// were observed before it was planned, and never on how chunks were scheduled.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct NodeState {
     /// Cached winning scheme and ratio baseline, if any.
-    plan: RwLock<Option<CachedPlan>>,
-    /// Child node states keyed by `(owner_scheme_id, child_index)`.
-    children: RwLock<FxHashMap<(SchemeId, usize), Arc<NodeState>>>,
+    plan: Option<CachedPlan>,
+    /// Child node states.
+    children: FxHashMap<NodeKey, Arc<NodeState>>,
 }
 
 impl NodeState {
-    /// Creates an empty per-node state container.
-    pub(crate) fn new() -> Arc<Self> {
+    /// Returns the winning plan, if any.
+    #[cfg(test)]
+    pub(crate) fn plan(&self) -> Option<&CachedPlan> {
+        self.plan.as_ref()
+    }
+
+    /// Returns the child state for `(owner, index)`, if a chunk has reported one.
+    #[cfg(test)]
+    pub(crate) fn child(&self, owner: SchemeId, index: usize) -> Option<&Arc<NodeState>> {
+        self.children.get(&(owner, index))
+    }
+
+    /// Applies what one chunk reported at this node and below it. `next` is the position of the
+    /// next chunk to plan.
+    fn observe(self: &mut Arc<Self>, visit: &NodeVisit, next: u64, options: PlanReuseOptions) {
+        let events = std::mem::take(&mut *visit.events.lock());
+        let children = std::mem::take(&mut *visit.children.lock());
+        if events.is_empty() && children.is_empty() {
+            return;
+        }
+
+        let node = Arc::make_mut(self);
+        for event in events {
+            node.apply(event, visit.clock.position, next, options);
+        }
+
+        for (key, child) in children {
+            node.children
+                .entry(key)
+                .or_default()
+                .observe(&child, next, options);
+        }
+    }
+
+    /// Applies one event of the chunk at `position`.
+    fn apply(&mut self, event: NodeEvent, position: u64, next: u64, options: PlanReuseOptions) {
+        match event {
+            NodeEvent::Retrained {
+                dtype,
+                winner,
+                state,
+            } => {
+                if let Some(plan) = &mut self.plan
+                    && plan.winner == winner
+                    && plan.dtype == dtype
+                {
+                    plan.state = Some(state);
+                }
+            }
+            NodeEvent::Selected {
+                dtype,
+                winner,
+                ratio,
+                state,
+            } => {
+                // Chunks before `next` are already planned, so none of them can run the challenge.
+                let challenge_at = options
+                    .challenge_after
+                    .map(|replays| (position + replays as u64 + 1).max(next));
+
+                self.plan = Some(CachedPlan {
+                    dtype,
+                    winner,
+                    baseline_ratio: ratio,
+                    state,
+                    challenge_at,
+                });
+            }
+            NodeEvent::Cleared => self.plan = None,
+        }
+    }
+}
+
+/// What a chunk decided at a node, reported for later chunks of the column.
+#[derive(Debug)]
+pub(crate) enum NodeEvent {
+    /// A replay of `winner` had to train again, because the saved state did not cover the chunk.
+    Retrained {
+        /// Dtype the node compressed.
+        dtype: DType,
+        /// The replayed scheme.
+        winner: SchemeId,
+        /// The state that replaces the saved one.
+        state: SchemeState,
+    },
+    /// A selection picked `winner`, which may be the scheme that was replayed before.
+    Selected {
+        /// Dtype the node compressed.
+        dtype: DType,
+        /// The scheme that produced the accepted output.
+        winner: SchemeId,
+        /// The ratio that `winner` achieved on the whole chunk.
+        ratio: f64,
+        /// The state that `winner` encoded with, if it trains.
+        state: Option<SchemeState>,
+    },
+    /// No scheme beat the input, so later chunks select without a replay attempt.
+    Cleared,
+}
+
+/// Where a chunk stands in its column.
+#[derive(Debug, Clone, Copy)]
+struct ChunkClock {
+    /// The position of the chunk among the chunks of its column.
+    position: u64,
+    /// The outcome of a chunk is visible to the chunk this many positions later.
+    lag: u64,
+}
+
+/// One chunk's view of a node: the state it reads, and the events it reports.
+///
+/// The locks are private to one chunk, so they are never contended.
+#[derive(Debug)]
+pub(crate) struct NodeVisit {
+    /// The state when the chunk was planned.
+    state: Arc<NodeState>,
+    /// The position of the chunk.
+    clock: ChunkClock,
+    /// What the chunk decided at this node.
+    events: Mutex<Vec<NodeEvent>>,
+    /// The visits of the nodes below this one.
+    children: Mutex<FxHashMap<NodeKey, Arc<NodeVisit>>>,
+}
+
+impl NodeVisit {
+    /// Creates a visit that has reported nothing.
+    fn new(state: Arc<NodeState>, clock: ChunkClock) -> Arc<Self> {
         Arc::new(Self {
-            plan: RwLock::new(None),
-            children: RwLock::new(FxHashMap::default()),
+            state,
+            clock,
+            events: Mutex::new(Vec::new()),
+            children: Mutex::new(FxHashMap::default()),
         })
     }
 
-    /// Snapshots the currently cached winning plan, if any.
-    pub(crate) fn plan(&self) -> Option<CachedPlan> {
-        self.plan.read().clone()
+    /// Returns the plan that was active when the chunk was planned, if any.
+    pub(crate) fn plan(&self) -> Option<&CachedPlan> {
+        self.state.plan.as_ref()
     }
 
-    /// Records an accepted replay of `winner`, incrementing its consecutive replay count if
-    /// `winner` is still the active plan for `dtype`.
+    /// Returns whether this chunk has to challenge `plan`.
     ///
-    /// `retrained` replaces the plan's state when the replay could not use it. It is `None`
-    /// otherwise, so that a slow replay cannot undo a newer state.
-    pub(crate) fn record_replay(
-        &self,
-        dtype: &DType,
-        winner: SchemeId,
-        retrained: Option<SchemeState>,
-    ) {
-        let mut guard = self.plan.write();
-        if let Some(plan) = guard.as_mut()
-            && plan.winner == winner
-            && plan.dtype == *dtype
-        {
-            plan.replays = plan.replays.saturating_add(1);
-
-            if retrained.is_some() {
-                plan.state = retrained;
-            }
-        }
+    /// The chunks after a challenge are planned before its outcome is visible. They keep replaying,
+    /// and only one chunk in each lag window runs the challenge.
+    pub(crate) fn is_challenge_due(&self, plan: &CachedPlan) -> bool {
+        plan.challenge_at.is_some_and(|at| {
+            self.clock.position >= at && (self.clock.position - at).is_multiple_of(self.clock.lag)
+        })
     }
 
-    /// Returns `true` if `winner` is due for a challenge after `limit` replays, and restarts its
-    /// replay count so that concurrent chunks keep replaying while the caller runs the challenge.
-    pub(crate) fn claim_challenge(
-        &self,
-        dtype: &DType,
-        winner: SchemeId,
-        limit: Option<usize>,
-    ) -> bool {
-        let Some(limit) = limit else {
-            return false;
-        };
-
-        let mut guard = self.plan.write();
-        match guard.as_mut() {
-            Some(plan)
-                if plan.winner == winner && plan.dtype == *dtype && plan.replays >= limit =>
-            {
-                plan.replays = 0;
-                true
-            }
-            _ => false,
-        }
+    /// Reports `event` to later chunks.
+    pub(crate) fn report(&self, event: NodeEvent) {
+        self.events.lock().push(event);
     }
 
-    /// Drops the cached plan, so that later chunks run fresh selection without a replay attempt.
-    pub(crate) fn clear_plan(&self) {
-        *self.plan.write() = None;
-    }
-
-    /// Publishes a newly selected (or re-baselined) winning plan at this node.
-    pub(crate) fn record_winner(
-        &self,
-        dtype: DType,
-        winner: SchemeId,
-        baseline_ratio: f64,
-        state: Option<SchemeState>,
-    ) {
-        *self.plan.write() = Some(CachedPlan {
-            dtype,
-            winner,
-            baseline_ratio,
-            state,
-            replays: 0,
-        });
-    }
-
-    /// Returns the child [`NodeState`] for `(owner, index)`, creating it lazily.
-    pub(crate) fn child(&self, owner: SchemeId, index: usize) -> Arc<NodeState> {
+    /// Returns the visit of the child node `(owner, index)`, creating it lazily.
+    pub(crate) fn child(&self, owner: SchemeId, index: usize) -> Arc<NodeVisit> {
         let key = (owner, index);
-        if let Some(existing) = self.children.read().get(&key) {
-            return Arc::clone(existing);
-        }
-        let mut guard = self.children.write();
-        Arc::clone(guard.entry(key).or_insert_with(NodeState::new))
+        Arc::clone(self.children.lock().entry(key).or_insert_with(|| {
+            let state = self.state.children.get(&key).cloned().unwrap_or_default();
+            NodeVisit::new(state, self.clock)
+        }))
+    }
+}
+
+/// The state of one column: the root node, and how many of its chunks were planned.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnState {
+    /// The state at the root of the cascade.
+    root: Arc<NodeState>,
+    /// The position of the next chunk to plan.
+    next: u64,
+}
+
+impl ColumnState {
+    /// Returns the state at the root of the cascade.
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> &Arc<NodeState> {
+        &self.root
+    }
+
+    /// Returns how many chunks were planned.
+    pub(super) fn planned(&self) -> u64 {
+        self.next
+    }
+
+    /// Plans the next chunk against a snapshot of the current state.
+    pub(crate) fn plan(&mut self, lag: u64) -> Arc<NodeVisit> {
+        let clock = ChunkClock {
+            position: self.next,
+            lag,
+        };
+        self.next += 1;
+        NodeVisit::new(Arc::clone(&self.root), clock)
+    }
+
+    /// Applies what the chunk of `visit` reported.
+    pub(crate) fn observe(&mut self, visit: &NodeVisit, options: PlanReuseOptions) {
+        self.root.observe(visit, self.next, options);
     }
 }
 

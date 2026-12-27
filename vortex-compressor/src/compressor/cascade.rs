@@ -38,6 +38,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
+use super::NodeEvent;
 use super::ROOT_SCHEME_ID;
 use super::compression_ratio;
 use super::constant;
@@ -190,6 +191,9 @@ impl CascadingCompressor {
     ///
     /// First canonicalizes and compacts the array, then applies optimal compression schemes.
     ///
+    /// With plan reuse, a call learns from the calls that returned before it started. Use
+    /// [`column`](Self::column) to compress chunks concurrently with reproducible output.
+    ///
     /// # Errors
     ///
     /// Returns an error if canonicalization or compression fails.
@@ -198,22 +202,24 @@ impl CascadingCompressor {
         array: &ArrayRef,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        self.compress_with_ctx(array, CompressorContext::new(), exec_ctx)
+        let Some(options) = self.plan_reuse else {
+            return self.compress_with_ctx(array, CompressorContext::new(), exec_ctx);
+        };
+
+        let visit = self.column.lock().plan(1);
+        let compress_ctx = CompressorContext::new().with_node(Arc::clone(&visit));
+        let compressed = self.compress_with_ctx(array, compress_ctx, exec_ctx)?;
+        self.column.lock().observe(&visit, options);
+        Ok(compressed)
     }
 
     /// Compresses `array` starting from `compress_ctx`.
     pub(super) fn compress_with_ctx(
         &self,
         array: &ArrayRef,
-        mut compress_ctx: CompressorContext,
+        compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        if self.plan_reuse.is_some()
-            && !compress_ctx.is_estimating()
-            && compress_ctx.node().is_none()
-        {
-            compress_ctx = compress_ctx.with_node(Arc::clone(&self.root));
-        }
         let before_nbytes = exact_uncompressed_size(array, exec_ctx)?;
         let span = trace::compress_span(array.len(), array.dtype(), before_nbytes);
         let _enter = span.enter();
@@ -561,12 +567,18 @@ impl CascadingCompressor {
         {
             let ratio = compression_ratio(before_nbytes, output.array.nbytes());
             if ratio_within(ratio, plan.baseline_ratio, options.max_ratio_deviation())
-                && !node.claim_challenge(&dtype, plan.winner, options.challenge_after())
+                && !node.is_challenge_due(plan)
             {
                 let retrained = output
                     .state
                     .filter(|state| !plan.state.as_ref().is_some_and(|saved| saved.ptr_eq(state)));
-                node.record_replay(&dtype, output.scheme, retrained);
+                if let Some(state) = retrained {
+                    node.report(NodeEvent::Retrained {
+                        dtype,
+                        winner: output.scheme,
+                        state,
+                    });
+                }
                 return Ok(Selection::Compressed(output.array));
             }
             replayed = Some(output);
@@ -591,13 +603,18 @@ impl CascadingCompressor {
             (_, Some(replayed)) => replayed,
             (FreshOutcome::Compressed(fresh), None) => fresh,
             (FreshOutcome::Unchanged { array, null_count }, None) => {
-                node.clear_plan();
+                node.report(NodeEvent::Cleared);
                 return Ok(Selection::Unchanged(array, null_count));
             }
         };
 
         let ratio = compression_ratio(before_nbytes, output.array.nbytes());
-        node.record_winner(dtype, output.scheme, ratio, output.state);
+        node.report(NodeEvent::Selected {
+            dtype,
+            winner: output.scheme,
+            ratio,
+            state: output.state,
+        });
         Ok(Selection::Compressed(output.array))
     }
 

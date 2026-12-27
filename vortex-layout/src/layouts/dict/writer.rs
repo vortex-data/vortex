@@ -236,6 +236,7 @@ impl LayoutStrategy for DictStrategy {
         let dtype2 = dtype.clone();
         let child_layouts = stream! {
             pin_mut!(runs);
+            let mut run_index = 0;
 
             while let Some(run) = runs.next().await {
                 let (codes_stream, values_fut) = match run {
@@ -248,9 +249,11 @@ impl LayoutStrategy for DictStrategy {
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
                 // Runs of one column share deterministic branches (0 = codes, 1 = values)
-                // within the write's CompressionScope so run 1 reuses run 0's per-column
-                // compressor.
-                let ctx2 = ctx
+                // within the write's CompressionScope, so that later runs start from what run 0
+                // learned.
+                let run_ctx = ctx.with_compression_run(run_index);
+                run_index += 1;
+                let ctx2 = run_ctx
                     .clone()
                     .with_child_scope()
                     .with_compression_branch(0);
@@ -271,8 +274,7 @@ impl LayoutStrategy for DictStrategy {
 
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
-                let ctx2 = ctx
-                    .clone()
+                let ctx2 = run_ctx
                     .with_child_scope()
                     .with_compression_branch(1);
                 let segment_sink2 = Arc::clone(&segment_sink);
