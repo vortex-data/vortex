@@ -32,12 +32,20 @@ tempfile = { workspace = true }
 # So the registry's key resolution can be tested end to end against a real file open, which is
 # where the key reaches the store.
 tokio = { workspace = true, features = ["rt", "macros"] }
-vortex-array = { workspace = true }
-vortex-error = { workspace = true, features = ["object_store"] }
-vortex-file = { workspace = true, features = ["object_store", "tokio"] }
-vortex-io = { workspace = true, features = ["object_store", "tokio"] }
-vortex-layout = { workspace = true }
-vortex-session = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false }
+vortex-error = { path = "../vortex-error", default-features = false, features = [
+    "object_store",
+] }
+vortex-file = { path = "../vortex-file", default-features = false, features = [
+    "object_store",
+    "tokio",
+] }
+vortex-io = { path = "../vortex-io", default-features = false, features = [
+    "object_store",
+    "tokio",
+] }
+vortex-layout = { path = "../vortex-layout", default-features = false }
+vortex-session = { path = "../vortex-session", default-features = false }
 
 [features]
 default = []

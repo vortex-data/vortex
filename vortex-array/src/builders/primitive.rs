@@ -9,6 +9,7 @@ use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -16,6 +17,7 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::filter::append_filtered_slice;
 use crate::builders::ArrayBuilder;
 use crate::builders::DEFAULT_BUILDER_CAPACITY;
 use crate::builders::LazyBitBufferBuilder;
@@ -160,6 +162,17 @@ impl<T: NativePType> PrimitiveBuilder<T> {
     pub fn extend_with_iterator(&mut self, iter: impl IntoIterator<Item = T>, mask: &Mask) {
         self.values.extend(iter);
         self.nulls.append_validity_mask(mask);
+    }
+
+    pub(crate) fn append_filtered(
+        &mut self,
+        values: &[T],
+        selection: &MaskValues,
+        validity: &Mask,
+    ) {
+        debug_assert_eq!(selection.true_count(), validity.len());
+        append_filtered_slice(values, selection, &mut self.values);
+        self.nulls.append_validity_mask(validity);
     }
 
     pub(crate) fn append_primitive_array(

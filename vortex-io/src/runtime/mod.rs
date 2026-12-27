@@ -27,14 +27,15 @@ pub use handle::*;
 mod platform;
 pub mod single;
 
-// Runtimes that need threads, and so are unavailable on WebAssembly.
-#[cfg(not(target_arch = "wasm32"))]
+// Smol-backed runtimes that need threads, and so are unavailable on WebAssembly or when the
+// `smol` feature is disabled.
+#[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
 mod blocking_pool;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
 pub mod current;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
 mod pool;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
 mod smol;
 
 #[cfg(feature = "tokio")]

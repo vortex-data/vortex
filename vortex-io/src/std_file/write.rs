@@ -64,13 +64,13 @@ mod tests {
 
     use super::*;
     use crate::runtime::BlockingRuntime;
-    use crate::runtime::current::CurrentThreadRuntime;
+    use crate::runtime::single::SingleThreadRuntime;
 
     #[test]
     fn test_write_file() -> VortexResult<()> {
         let directory = tempdir()?;
         let path = directory.path().join("write.vortex");
-        let runtime = CurrentThreadRuntime::new();
+        let runtime = SingleThreadRuntime::default();
         runtime.block_on(async {
             let mut writer = FileWrite::create(&path, runtime.handle()).await?;
             writer.write_all(vec![1, 2, 3]).await?;

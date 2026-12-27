@@ -22,7 +22,9 @@ workspace = true
 
 [dependencies]
 libloading = { workspace = true }
-vortex-cuda-macros = { workspace = true }
+
+[dev-dependencies]
+vortex-cuda-macros = { path = "../macros" }
 
 [build-dependencies]
 bindgen = { workspace = true }

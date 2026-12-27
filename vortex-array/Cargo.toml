@@ -37,12 +37,11 @@ goldenfile = { workspace = true, optional = true }
 half = { workspace = true, features = ["num-traits"] }
 hegeltest = { workspace = true, optional = true }
 humansize = { workspace = true }
-inventory = { workspace = true }
 itertools = { workspace = true }
 num-traits = { workspace = true }
 num_enum = { workspace = true }
 parking_lot = { workspace = true }
-paste = { workspace = true }
+pastey = { workspace = true }
 pin-project-lite = { workspace = true }
 primitive-types = { workspace = true, optional = true, features = [
     "arbitrary",
@@ -64,7 +63,7 @@ tracing = { workspace = true }
 vortex-array-macros = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-compute = { workspace = true }
-vortex-error = { workspace = true, features = ["flatbuffers"] }
+vortex-error = { workspace = true, features = ["flatbuffers", "prost"] }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 vortex-utils = { workspace = true, features = ["dyn-traits"] }
@@ -97,10 +96,9 @@ vortex-array = { path = ".", features = [
     "table-display",
     "unstable_row_fns",
 ] }
-vortex-bench-support = { workspace = true }
-# Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
+vortex-bench-support = { path = "../benchmarks/bench-support" }
 vortex-functions = { path = "../vortex-functions" }
-vortex-hegel = { workspace = true }
+vortex-hegel = { path = "../vortex-hegel" }
 
 [[bench]]
 name = "array_drop"

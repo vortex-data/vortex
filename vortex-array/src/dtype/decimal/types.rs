@@ -7,7 +7,7 @@ use std::panic::RefUnwindSafe;
 
 use num_traits::ConstOne;
 use num_traits::ConstZero;
-use paste::paste;
+use pastey::paste;
 use vortex_error::VortexError;
 use vortex_error::vortex_bail;
 
@@ -174,12 +174,12 @@ macro_rules! impl_decimal {
 
                 #[inline]
                 fn downcast<V: DecimalTypeDowncast>(visitor: V) -> V::Output<Self> {
-                    paste::paste! { visitor.[<into_ $T>]() }
+                    pastey::paste! { visitor.[<into_ $T>]() }
                 }
 
                 #[inline]
                 fn upcast<V: DecimalTypeUpcast>(input: V::Input<Self>) -> V {
-                    paste::paste! { V::[<from_ $T>](input) }
+                    pastey::paste! { V::[<from_ $T>](input) }
                 }
             }
         }
