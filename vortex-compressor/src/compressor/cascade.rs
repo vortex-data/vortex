@@ -642,7 +642,8 @@ impl CascadingCompressor {
             return Ok(None);
         }
 
-        let (array, state) = self.compress_with_scheme_state(scheme, &data, &replay_ctx, exec_ctx)?;
+        let (array, state) =
+            self.compress_with_scheme_state(scheme, &data, &replay_ctx, exec_ctx)?;
         let accepted = array.nbytes() < before_nbytes
             || default_scheme.is_some_and(|default| default.id() == scheme.id());
         Ok(accepted.then(|| TrialOutput {
