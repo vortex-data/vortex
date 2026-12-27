@@ -33,7 +33,9 @@ pub struct CompressorContext {
     /// whose output may still lose to another scheme).
     is_estimating: bool,
 
-    /// This chunk's visit of the current node for stateful compression, absent during trials or stateless mode.
+    /// This chunk's visit of the current node for stateful compression, absent in stateless mode.
+    ///
+    /// Speculative estimation only reads the results of contests from it.
     node: Option<Arc<NodeVisit>>,
 
     /// Remaining cascade depth allowed.
@@ -133,9 +135,18 @@ impl CompressorContext {
         self
     }
 
-    /// Borrows the chunk's visit of the node at this cascade position, if any.
+    /// Borrows the chunk's visit of the node at this cascade position, if this compression can
+    /// replay and record plans there.
+    ///
+    /// Speculative estimation cannot: the scheme can still lose, so its children must not record
+    /// winners before that choice is made.
     pub(crate) fn node(&self) -> Option<&Arc<NodeVisit>> {
-        self.node.as_ref()
+        self.node.as_ref().filter(|_| !self.is_estimating)
+    }
+
+    /// Returns the winner of the contest `index` at this cascade position, if it is settled.
+    pub(crate) fn contest_winner(&self, index: usize) -> Option<SchemeId> {
+        self.node.as_ref()?.contest_winner(index)
     }
 
     /// Returns a context marked as compressing a subsample, which is also a trial.
@@ -148,15 +159,11 @@ impl CompressorContext {
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
         self.is_estimating = true;
-        self.node = None;
         self
     }
 
     /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
     pub(crate) fn with_estimating(mut self) -> Self {
-        // The scheme can still lose, so its children must not record winners or advance live
-        // plans before that choice is made.
-        self.node = None;
         self.is_estimating = true;
         self
     }

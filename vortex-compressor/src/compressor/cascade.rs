@@ -40,10 +40,12 @@ use vortex_error::vortex_err;
 use super::CachedPlan;
 use super::CascadingCompressor;
 use super::NodeEvent;
+use super::NodeVisit;
 use super::PlanReuseOptions;
 use super::ROOT_SCHEME_ID;
 use super::compression_ratio;
 use super::constant;
+use super::contest::ContestRound;
 use super::profile::ChunkSample;
 use super::ratio_within;
 use super::select::Quote;
@@ -496,6 +498,7 @@ impl CascadingCompressor {
             .map(Arc::as_ref)
             .filter(|s| s.matches(&canonical) && !self.is_excluded(*s, &compress_ctx))
             .collect();
+        self.remove_contest_losers(&mut eligible_schemes, &compress_ctx);
         if let Some(default) = default_scheme {
             eligible_schemes.push(default);
         }
@@ -563,6 +566,12 @@ impl CascadingCompressor {
         let sample = ChunkSample::new(&array, exec_ctx)?;
         let find = |id: SchemeId| eligible_schemes.iter().copied().find(|s| s.id() == id);
 
+        let open_contests = self.open_contests(&eligible_schemes, &node);
+        let open_entrants: Vec<SchemeId> = open_contests
+            .iter()
+            .flat_map(|(_, entrants)| entrants.iter().copied())
+            .collect();
+
         let mut candidates = eligible_schemes.clone();
         let mut is_full = true;
         let mut replayed = None;
@@ -571,7 +580,10 @@ impl CascadingCompressor {
             && plan.dtype == dtype
             && !plan.shape.is_shifted(&sample.shape())
         {
-            let is_due = |scheme: &&(dyn Scheme + 'static)| node.is_due(scheme.id());
+            // The entrants of an open contest do not rest, so that it is settled soon.
+            let is_due = |scheme: &&(dyn Scheme + 'static)| {
+                node.is_due(scheme.id()) || open_entrants.contains(&scheme.id())
+            };
 
             match plan.winner {
                 None => {
@@ -647,6 +659,13 @@ impl CascadingCompressor {
             &mut quotes,
             exec_ctx,
         )?;
+        for (index, entrants) in open_contests {
+            let bytes = sample.valid_nbytes(exec_ctx)?;
+            if let Some(round) = ContestRound::new(entrants, &quotes, bytes) {
+                node.report(NodeEvent::Contested { index, round });
+            }
+        }
+
         let output = match (fresh, replayed) {
             (FreshOutcome::Compressed(fresh), Some(replayed))
                 if fresh.array.nbytes() < replayed.array.nbytes() =>
@@ -693,6 +712,43 @@ impl CascadingCompressor {
             is_full,
         });
         Ok(Selection::Compressed(output.array))
+    }
+
+    /// Removes the schemes that lost a settled contest at this node.
+    ///
+    /// This also holds for trials, because their output can be kept.
+    fn remove_contest_losers(
+        &self,
+        schemes: &mut Vec<&(dyn Scheme + 'static)>,
+        compress_ctx: &CompressorContext,
+    ) {
+        for (index, entrants) in self.contests.iter().enumerate() {
+            if let Some(winner) = compress_ctx.contest_winner(index)
+                && schemes.iter().any(|s| s.id() == winner)
+            {
+                schemes.retain(|s| s.id() == winner || !entrants.contains(&s.id()));
+            }
+        }
+    }
+
+    /// Returns the contests, with their index, that are not settled at `node` and whose entrants
+    /// are all in `eligible`.
+    fn open_contests(
+        &self,
+        eligible: &[&(dyn Scheme + 'static)],
+        node: &NodeVisit,
+    ) -> Vec<(usize, &[SchemeId])> {
+        self.contests
+            .iter()
+            .enumerate()
+            .filter(|(index, entrants)| {
+                node.contest_winner(*index).is_none()
+                    && entrants
+                        .iter()
+                        .all(|id| eligible.iter().any(|s| s.id() == *id))
+            })
+            .map(|(index, entrants)| (index, entrants.as_ref()))
+            .collect()
     }
 
     /// Returns whether the state that `scheme` learned for `plan` still encodes `sample` about as

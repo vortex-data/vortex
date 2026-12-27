@@ -45,7 +45,7 @@ enum CompressorConfig {
     /// A [`BtrBlocksCompressorBuilder`] that [`WriteStrategyBuilder::build`] will finalize.
     /// `IntDictScheme` is automatically excluded when compressing dictionary codes to prevent
     /// recursive dictionary encoding.
-    BtrBlocks(BtrBlocksCompressorBuilder),
+    BtrBlocks(Box<BtrBlocksCompressorBuilder>),
     /// An opaque compressor used as-is for both data and stats compression.
     Opaque(Arc<dyn CompressorPlugin>),
 }
@@ -79,7 +79,8 @@ impl CompressorConfig {
     /// compressor is used as-is for both.
     fn into_compressors(self, plan_reuse: PlanReuseOverride) -> Compressors {
         match self {
-            CompressorConfig::BtrBlocks(mut builder) => {
+            CompressorConfig::BtrBlocks(builder) => {
+                let mut builder = *builder;
                 match plan_reuse {
                     PlanReuseOverride::Inherit => {}
                     PlanReuseOverride::Disabled => {
@@ -173,8 +174,8 @@ impl WriteStrategyBuilder {
     pub fn from_session(session: &VortexSession) -> Self {
         Self {
             variant_shredding: None,
-            compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
-                session,
+            compressor: CompressorConfig::BtrBlocks(Box::new(
+                BtrBlocksCompressorBuilder::from_session(session),
             )),
             row_block_size: 8192,
             data_block_target_bytes: Some(ONE_MEG),
@@ -330,7 +331,7 @@ impl WriteStrategyBuilder {
     /// The builder produces two compressors: one for data and one for stats.
     /// An explicitly built compressor is used as configured.
     pub fn with_btrblocks_builder(mut self, builder: BtrBlocksCompressorBuilder) -> Self {
-        self.compressor = CompressorConfig::BtrBlocks(builder);
+        self.compressor = CompressorConfig::BtrBlocks(Box::new(builder));
         self
     }
 

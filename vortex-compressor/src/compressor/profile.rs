@@ -135,6 +135,12 @@ impl ChunkSample {
         Ok(Self { data, shape })
     }
 
+    /// Returns the uncompressed size of the valid rows of the sample.
+    pub(super) fn valid_nbytes(&self, exec_ctx: &mut ExecutionCtx) -> VortexResult<f64> {
+        let nbytes = exact_uncompressed_size(self.data.array(), exec_ctx)?;
+        Ok(nbytes as f64 * (1.0 - self.shape.nulls))
+    }
+
     /// Returns the shape of the sample.
     pub(super) fn shape(&self) -> SampleShape {
         self.shape
