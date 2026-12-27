@@ -51,10 +51,12 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "fs"] }
 url = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-hegel = { workspace = true }
-vortex-json = { workspace = true }
-vortex-tensor = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-hegel = { path = "../vortex-hegel" }
+vortex-json = { path = "../vortex-extensions/vortex-json", default-features = false }
+vortex-tensor = { path = "../vortex-extensions/vortex-tensor", default-features = false }
 
 [lints]
 workspace = true

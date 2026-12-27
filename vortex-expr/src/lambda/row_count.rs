@@ -32,14 +32,10 @@ use vortex_session::registry::CachedId;
 /// should prefer boolean `all_null` and `all_non_null` aggregates instead of
 /// depending on this scope-level placeholder.
 ///
-/// This expression *MUST* be replaced with a concrete array before evaluation.
-/// Currently, the rewrite only happens in the context of stats pruning.
-///
-/// `RowCount` is emitted while building pruning predicates that need a
-/// scope-level value which is not stored as a regular stats column, such as the
-/// row count of the current file or zone. The layer that owns that scope must
-/// replace each placeholder with a concrete array via [`substitute_row_count`]
-/// before evaluation.
+/// The reader must resolve this placeholder before evaluation. File pruning binds a
+/// literal through [`StatBinder::bind_row_count`](crate::stats::bind::StatBinder::bind_row_count).
+/// Zone maps use [`substitute_row_count`] after applying the proof to the stats table,
+/// since the final zone may have fewer rows than the others.
 ///
 /// Calling [`ScalarFnVTable::execute`] directly returns an error because this
 /// node is only a marker in a lazy expression tree.

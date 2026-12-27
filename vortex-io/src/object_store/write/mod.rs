@@ -19,7 +19,7 @@ use vortex_error::VortexResult;
 
 use crate::IoBuf;
 use crate::VortexWrite;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
 use crate::compat::Compat;
 
 /// Adapter type to write data through an [`ObjectStore`] instance.
@@ -175,7 +175,7 @@ impl ObjectStoreWrite {
 }
 
 fn spawn_detached_cleanup(fut: impl Future<Output = ()> + Send + 'static) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "smol"))]
     {
         smol::spawn(Compat::new(fut)).detach();
     }
@@ -185,7 +185,10 @@ fn spawn_detached_cleanup(fut: impl Future<Output = ()> + Send + 'static) {
         wasm_bindgen_futures::spawn_local(fut);
     }
 
-    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-bindgen")))]
+    #[cfg(not(any(
+        all(not(target_arch = "wasm32"), feature = "smol"),
+        all(target_arch = "wasm32", feature = "wasm-bindgen")
+    )))]
     {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(fut);

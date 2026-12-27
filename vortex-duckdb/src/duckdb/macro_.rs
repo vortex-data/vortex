@@ -36,7 +36,7 @@ macro_rules! duckdb_try {
 macro_rules! lifetime_wrapper {
     // Main form: generates owned $Name + opaque ${Name}Ref.
     ($(#[$meta:meta])* $Name:ident, $ffi_type:ty, $destructor:expr) => {
-        paste::paste! {
+        pastey::paste! {
             // --- Opaque pointee (never constructed, used as &${Name}Ref / &mut ${Name}Ref) ---
 
             $(#[$meta])*

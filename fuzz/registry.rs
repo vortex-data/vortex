@@ -241,6 +241,7 @@ mod builtin {
         r.add_type(8, new_list);
         r.add_type(8, new_fixed_size_list);
         r.add_type(6, new_map);
+        r.add_type(6, new_variant);
         r.add_rule(30, not);
         r.add_rule(15, logic);
         r.add_rule(20, numeric);
@@ -315,6 +316,10 @@ mod builtin {
         let key = key.unwrap_or(MASK);
         let value = REGISTRY.dtype(u, depth)?;
         DType::map(key, value, false, u.arbitrary()?).map_err(|_| IncorrectFormat)
+    }
+
+    fn new_variant(u: &mut Unstructured<'_>, _: usize) -> AResult<DType> {
+        Ok(DType::Variant(u.arbitrary()?))
     }
 
     fn not(pool: &[DType]) -> Vec<Call> {

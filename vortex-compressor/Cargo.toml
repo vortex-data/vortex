@@ -30,9 +30,11 @@ vortex-utils = { workspace = true }
 divan = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-session = { workspace = true }
-vortex-temporal = { workspace = true }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
+vortex-session = { path = "../vortex-session", default-features = false }
+vortex-temporal = { path = "../vortex-extensions/vortex-temporal", default-features = false }
 
 [lints]
 workspace = true

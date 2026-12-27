@@ -77,7 +77,7 @@
     "take_primitive": 25,
     "take_struct": 3,
     "take_varbin": 1,
-    "validity_is_valid": 4,
+    "validity_is_valid": 6,
     "varbinview_compact": 4,
     "varbinview_fill_null": 2,
     "varbinview_try_new": 6,
@@ -174,7 +174,7 @@
     "zip_dtypes": 9
   },
   "vortex-layout": {
-    "aggregate_partial_merge": 3,
+    "aggregate_partial_merge": 4,
     "bloom_filter": 8,
     "flat_filter": 1,
     "layout_serde": 4,

@@ -38,7 +38,6 @@ vortex = { workspace = true, features = ["zstd"] }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-cuda-driver = { workspace = true, features = ["f16", "i256"] }
-vortex-cuda-macros = { workspace = true }
 vortex-error = { workspace = true, features = ["object_store"] }
 vortex-nvcomp = { path = "nvcomp" }
 vortex-onpair = { workspace = true }
@@ -53,9 +52,14 @@ mimalloc = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 vortex-cuda = { path = ".", features = ["_test-harness"] }
-vortex-fsst = { workspace = true, features = ["_test-harness"] }
+vortex-cuda-macros = { path = "./macros" }
+vortex-fsst = { path = "../encodings/fsst", default-features = false, features = [
+    "_test-harness",
+] }
 
 [build-dependencies]
 bindgen = { workspace = true }
