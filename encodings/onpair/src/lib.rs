@@ -29,6 +29,7 @@ pub use onpair::DictionaryView;
 pub use onpair::Error as OnPairError;
 pub use onpair::MAX_TOKEN_SIZE;
 pub use onpair::MaxDictBits;
+pub use onpair::Parser;
 pub use onpair::Threshold;
 use vortex_aggregates::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::ArrayVTable;
