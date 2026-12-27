@@ -13,6 +13,7 @@ use crate::compressor::ROOT_SCHEME_ID;
 use crate::compressor::SharedState;
 use crate::scheme::SchemeId;
 use crate::scheme::SchemeState;
+use crate::scheme::StateUpdate;
 use crate::stats::GenerateStatsOptions;
 
 // TODO(connor): Why is this 3??? This doesn't seem smart or adaptive.
@@ -233,9 +234,9 @@ impl CompressorContext {
         self.shared.as_ref()
     }
 
-    /// Returns a context marked as replaying or running fresh selection.
-    pub(crate) fn with_replay(mut self, is_replay: bool) -> Self {
-        self.is_replay = is_replay;
+    /// Returns a context marked as replaying a scheme without fresh selection.
+    pub(crate) fn with_replay(mut self) -> Self {
+        self.is_replay = true;
         self
     }
 
@@ -245,18 +246,30 @@ impl CompressorContext {
         self
     }
 
-    /// Attaches the current scheme's identity along with its previously committed per-node and
-    /// write-scoped global state.
-    pub(crate) fn with_scheme_states(
-        mut self,
-        scheme_id: SchemeId,
-        node_state: Option<SchemeState>,
-        global_state: Option<SchemeState>,
-    ) -> Self {
+    /// Attaches the scheme being evaluated, with the per-node and write-scoped global state it
+    /// committed earlier.
+    pub(crate) fn with_scheme(mut self, scheme_id: SchemeId) -> Self {
         self.scheme_id = Some(scheme_id);
-        self.scheme_state = node_state;
-        self.global_scheme_state = global_state;
+        self.scheme_state = self
+            .node
+            .as_ref()
+            .and_then(|node| node.scheme_state(scheme_id));
+        self.global_scheme_state = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.scheme_state(scheme_id));
         self
+    }
+
+    /// Commits the state updates of the winning `scheme_id` to this node and write scope.
+    pub(crate) fn commit_state(&self, scheme_id: SchemeId, state: StateUpdate) {
+        if let (Some(node), Some(state)) = (&self.node, state.node) {
+            node.set_scheme_state(scheme_id, state);
+        }
+
+        if let (Some(shared), Some(state)) = (&self.shared, state.global) {
+            shared.set_scheme_state(scheme_id, state);
+        }
     }
 
     /// Returns a context marked as compressing a subsample, which is also a trial.

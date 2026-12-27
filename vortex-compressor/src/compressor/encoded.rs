@@ -16,6 +16,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
 use super::VALIDITY_SCHEME_ID;
+use super::fork_isolated;
 use crate::CascadingCompressor;
 use crate::scheme::Child;
 use crate::scheme::ChildDecision;
@@ -103,52 +104,31 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let decision = self.child_decision(child.kind, &child.array, requested, compress_ctx);
-        match (decision, child.kind) {
-            (ChildDecision::Keep, _) => Ok(child.array),
-            (ChildDecision::Compress, ChildKind::Cascade { scheme, index }) => {
-                if let Some(custom) = child.compressor {
-                    let compressor = if compress_ctx.is_estimating() {
-                        custom
-                            .fork_write()
-                            .or_else(|| custom.fork())
-                            .unwrap_or(custom)
-                    } else {
-                        match compress_ctx.node() {
-                            Some(node) => node.child_compressor(scheme, index, &custom),
-                            None => custom
-                                .fork_write()
-                                .or_else(|| custom.fork())
-                                .unwrap_or(custom),
-                        }
-                    };
-                    compressor.compress(&child.array, exec_ctx)
-                } else {
-                    self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
-                }
+        if decision == ChildDecision::Keep {
+            return Ok(child.array);
+        }
+
+        if let Some(custom) = &child.compressor {
+            let (owner, index) = match child.kind {
+                ChildKind::Cascade { scheme, index } => (scheme, index),
+                ChildKind::Validity => (VALIDITY_SCHEME_ID, 0),
+            };
+
+            // Only a live node keeps the state a custom compressor learns. Estimates have no node.
+            let compressor = match compress_ctx.node() {
+                Some(node) => node.child_compressor(owner, index, custom),
+                None => fork_isolated(custom),
+            };
+            return compressor.compress(&child.array, exec_ctx);
+        }
+
+        match child.kind {
+            ChildKind::Cascade { scheme, index } => {
+                self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
             }
-            (ChildDecision::Compress, ChildKind::Validity) => {
-                if let Some(custom) = child.compressor {
-                    let compressor = if compress_ctx.is_estimating() {
-                        custom
-                            .fork_write()
-                            .or_else(|| custom.fork())
-                            .unwrap_or(custom)
-                    } else {
-                        match compress_ctx.node() {
-                            Some(node) => node.child_compressor(VALIDITY_SCHEME_ID, 0, &custom),
-                            None => custom
-                                .fork_write()
-                                .or_else(|| custom.fork())
-                                .unwrap_or(custom),
-                        }
-                    };
-                    compressor.compress(&child.array, exec_ctx)
-                } else {
-                    Ok(self
-                        .compress_bitmap(&child.array, compress_ctx, exec_ctx)?
-                        .unwrap_or(child.array))
-                }
-            }
+            ChildKind::Validity => Ok(self
+                .compress_bitmap(&child.array, compress_ctx, exec_ctx)?
+                .unwrap_or(child.array)),
         }
     }
 

@@ -86,15 +86,11 @@ impl CompressorPlugin for CascadingCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
 }
 
@@ -104,17 +100,11 @@ impl CompressorPlugin for BtrBlocksCompressor {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.0
-            .plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_column()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        self.0
-            .plan_reuse()
-            .is_some()
-            .then(|| Arc::new(self.fork_fresh()) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
 }
 
@@ -124,12 +114,26 @@ impl CompressorPlugin for Arc<dyn Compressor> {
     }
 
     fn fork(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+        Compressor::fork(self).map(into_plugin)
     }
 
     fn fork_write(&self) -> Option<Arc<dyn CompressorPlugin>> {
-        Compressor::fork_write(self).map(|forked| Arc::new(forked) as Arc<dyn CompressorPlugin>)
+        Compressor::fork_write(self).map(into_plugin)
     }
+}
+
+/// Wraps a shared [`Compressor`] as a plugin.
+fn into_plugin(compressor: Arc<dyn Compressor>) -> Arc<dyn CompressorPlugin> {
+    Arc::new(compressor)
+}
+
+/// Returns an instance of `plugin` that shares no learned state with it, or `plugin` itself when it
+/// is stateless.
+pub(crate) fn fork_isolated(plugin: &Arc<dyn CompressorPlugin>) -> Arc<dyn CompressorPlugin> {
+    plugin
+        .fork_write()
+        .or_else(|| plugin.fork())
+        .unwrap_or_else(|| Arc::clone(plugin))
 }
 
 /// A layout writer that compresses chunks.
@@ -199,14 +203,11 @@ impl LayoutStrategy for CompressingStrategy {
     ) -> VortexResult<LayoutRef> {
         let dtype = stream.dtype().clone();
         let stateful = self.stateful;
-        let column = stateful
-            .then(|| {
-                self.compressor
-                    .fork_write()
-                    .or_else(|| self.compressor.fork())
-            })
-            .flatten();
-        let compressor = column.unwrap_or_else(|| Arc::clone(&self.compressor));
+        let compressor = if stateful {
+            fork_isolated(&self.compressor)
+        } else {
+            Arc::clone(&self.compressor)
+        };
         let stats = Arc::clone(&self.stats);
         let session = session.clone();
         let compute_session = session.clone();
@@ -218,10 +219,7 @@ impl LayoutStrategy for CompressingStrategy {
                 let compressor = if stateful {
                     Arc::clone(&compressor)
                 } else {
-                    compressor
-                        .fork_write()
-                        .or_else(|| compressor.fork())
-                        .unwrap_or_else(|| Arc::clone(&compressor))
+                    fork_isolated(&compressor)
                 };
                 let stats = Arc::clone(&stats);
                 let session = compute_session.clone();

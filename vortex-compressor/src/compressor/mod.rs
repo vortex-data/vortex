@@ -90,6 +90,15 @@ impl Compressor for Arc<dyn Compressor> {
     }
 }
 
+/// Returns an instance of `compressor` that shares no learned state with it, or `compressor` itself
+/// when it is stateless.
+pub(crate) fn fork_isolated(compressor: &Arc<dyn Compressor>) -> Arc<dyn Compressor> {
+    compressor
+        .fork_write()
+        .or_else(|| compressor.fork())
+        .unwrap_or_else(|| Arc::clone(compressor))
+}
+
 /// Synthetic scheme ID used for the compressor's own root-level cascading.
 pub(crate) const ROOT_SCHEME_ID: SchemeId = SchemeId {
     name: "vortex.compressor.root",
@@ -248,6 +257,7 @@ impl CascadingCompressor {
         self.child_policy = Some(policy);
         self
     }
+
     /// Configures whether the compressor may emit built-in constant arrays (`vortex.constant`).
     pub fn with_allow_constant(mut self, allow: bool) -> Self {
         self.allow_constant = allow;
