@@ -136,10 +136,10 @@ When the user wants Python tests, run the targeted suite with:
 uv run --all-packages pytest <changed-python-tests>
 ```
 
-For Python docstrings, `docs/api/python/`, or Sphinx configuration changes, follow
-`docs/AGENTS.md`; the contributor guide documents clean Sphinx builds and doctests. All verification
-remains the user's choice. The Rust commands above cover PyO3 files when scoped to the affected
-binding crate (`-p vortex-python` or `-p vortex-python-cuda`).
+For Python docstrings, `docs/api/python/`, or Sphinx configuration changes, follow the
+[documentation workflow](CONTRIBUTING.md#documentation) in the contributor guide, which documents
+clean Sphinx builds and doctests. All verification remains the user's choice. The Rust commands
+above cover PyO3 files when scoped to the affected binding crate (`-p vortex-python` or `-p vortex-python-cuda`).
 
 `git diff --check` is available for checking patch whitespace.
 

@@ -72,8 +72,8 @@ Do not wait for a deep code read before showing benchmark comparisons or first s
    with the orchestrator or directly:
 
    ```bash
-   cargo build -p datafusion-bench --profile release_debug --features unstable_encodings
-   cargo build -p duckdb-bench --profile release_debug --features unstable_encodings
+   cargo build -p datafusion-bench --profile release_debug
+   cargo build -p duckdb-bench --profile release_debug
    cargo build -p lance-bench --profile release_debug
    ```
 
@@ -112,7 +112,7 @@ Source: `benchmarks/datafusion-bench/src/main.rs`.
 
 Supported diagnostics:
 
-- `--formats parquet,vortex,vortex-compact,lance,arrow`;
+- `--formats parquet,vortex,vortex-compact` (use `lance-bench` for Lance);
 - `--queries 6`, `--exclude-queries 1,2`, `--iterations N`, `--display-format gh-json`;
 - `--hide-progress-bar`, `-o /private/tmp/out.jsonl`, `--ingest-jsonl /private/tmp/out.ingest.jsonl`;
 - `--verbose`, `--tracing`, `--track-memory`, `--runner NAME`, `--opt key=value`;
