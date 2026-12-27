@@ -37,12 +37,16 @@ use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
+use super::CachedPlan;
 use super::CascadingCompressor;
 use super::NodeEvent;
+use super::PlanReuseOptions;
 use super::ROOT_SCHEME_ID;
 use super::compression_ratio;
 use super::constant;
+use super::profile::ChunkSample;
 use super::ratio_within;
+use super::select::Quote;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -544,6 +548,7 @@ impl CascadingCompressor {
                 before_nbytes,
                 default_scheme,
                 compress_ctx,
+                &mut Vec::new(),
                 exec_ctx,
             )?;
             return Ok(match outcome {
@@ -555,43 +560,91 @@ impl CascadingCompressor {
         };
 
         let dtype = array.dtype().clone();
+        let sample = ChunkSample::new(&array, exec_ctx)?;
+        let find = |id: SchemeId| eligible_schemes.iter().copied().find(|s| s.id() == id);
+
+        let mut candidates = eligible_schemes.clone();
+        let mut is_full = true;
         let mut replayed = None;
 
         if let Some(plan) = node.plan()
             && plan.dtype == dtype
-            && let Some(&winner) = eligible_schemes.iter().find(|s| s.id() == plan.winner)
-            && let Some(output) =
-                self.try_replay_scheme(winner, plan.state.clone(), &array, &compress_ctx, exec_ctx)?
-            && (output.array.nbytes() < before_nbytes
-                || default_scheme.is_some_and(|default| default.id() == output.scheme))
+            && !plan.shape.is_shifted(&sample.shape())
         {
-            let ratio = compression_ratio(before_nbytes, output.array.nbytes());
-            if ratio_within(ratio, plan.baseline_ratio, options.max_ratio_deviation())
-                && !node.is_challenge_due(plan)
-            {
-                let retrained = output
-                    .state
-                    .filter(|state| !plan.state.as_ref().is_some_and(|saved| saved.ptr_eq(state)));
-                if let Some(state) = retrained {
-                    node.report(NodeEvent::Retrained {
-                        dtype,
-                        winner: output.scheme,
-                        state,
-                    });
+            let is_due = |scheme: &&(dyn Scheme + 'static)| node.is_due(scheme.id());
+
+            match plan.winner {
+                None => {
+                    candidates.retain(is_due);
+                    if candidates.is_empty() {
+                        return Ok(Selection::Unchanged(array, None));
+                    }
+                    is_full = false;
                 }
-                return Ok(Selection::Compressed(output.array));
+                Some(winner) => {
+                    if let Some(scheme) = find(winner)
+                        && self.is_state_fresh(
+                            scheme,
+                            plan,
+                            &sample,
+                            options,
+                            &compress_ctx,
+                            exec_ctx,
+                        )?
+                        && let Some(output) = self.try_replay_scheme(
+                            scheme,
+                            plan.state.clone(),
+                            &array,
+                            &compress_ctx,
+                            exec_ctx,
+                        )?
+                        && (output.array.nbytes() < before_nbytes
+                            || default_scheme.is_some_and(|default| default.id() == output.scheme))
+                    {
+                        let ratio = compression_ratio(before_nbytes, output.array.nbytes());
+                        if ratio_within(ratio, plan.baseline_ratio, options.max_ratio_deviation()) {
+                            candidates.retain(|s| s.id() == winner || is_due(s));
+                            is_full = false;
+                        }
+
+                        // Only the winner is left when no other scheme is due.
+                        if !is_full && candidates.len() == 1 {
+                            let retrained = output.state.filter(|state| {
+                                !plan.state.as_ref().is_some_and(|saved| saved.ptr_eq(state))
+                            });
+                            if let Some(state) = retrained {
+                                let trained_ratio = self.trained_ratio(
+                                    scheme,
+                                    &state,
+                                    &sample,
+                                    &compress_ctx,
+                                    exec_ctx,
+                                )?;
+                                node.report(NodeEvent::Retrained {
+                                    dtype,
+                                    winner,
+                                    state,
+                                    trained_ratio,
+                                });
+                            }
+                            return Ok(Selection::Compressed(output.array));
+                        }
+                        replayed = Some(output);
+                    }
+                }
             }
-            replayed = Some(output);
         }
 
-        // There is no usable plan, its ratio drifted, or a challenge is due: run fresh selection
-        // and keep the smaller output.
+        // There is no usable plan, the data changed, or the rest of a scheme is over: select among
+        // the candidates and keep the smaller output.
+        let mut quotes = Vec::new();
         let fresh = self.select_and_compress_fresh(
-            &eligible_schemes,
+            &candidates,
             array,
             before_nbytes,
             default_scheme,
-            compress_ctx,
+            compress_ctx.clone(),
+            &mut quotes,
             exec_ctx,
         )?;
         let output = match (fresh, replayed) {
@@ -603,19 +656,63 @@ impl CascadingCompressor {
             (_, Some(replayed)) => replayed,
             (FreshOutcome::Compressed(fresh), None) => fresh,
             (FreshOutcome::Unchanged { array, null_count }, None) => {
-                node.report(NodeEvent::Cleared);
+                let plan = CachedPlan {
+                    dtype,
+                    winner: None,
+                    baseline_ratio: 1.0,
+                    state: None,
+                    trained_ratio: None,
+                    shape: sample.shape(),
+                };
+                node.report(NodeEvent::Selected {
+                    plan,
+                    quotes,
+                    is_full,
+                });
                 return Ok(Selection::Unchanged(array, null_count));
             }
         };
 
-        let ratio = compression_ratio(before_nbytes, output.array.nbytes());
-        node.report(NodeEvent::Selected {
+        let trained_ratio = match (find(output.scheme), &output.state) {
+            (Some(scheme), Some(state)) => {
+                self.trained_ratio(scheme, state, &sample, &compress_ctx, exec_ctx)?
+            }
+            _ => None,
+        };
+        let plan = CachedPlan {
             dtype,
-            winner: output.scheme,
-            ratio,
+            winner: Some(output.scheme),
+            baseline_ratio: compression_ratio(before_nbytes, output.array.nbytes()),
             state: output.state,
+            trained_ratio,
+            shape: sample.shape(),
+        };
+        node.report(NodeEvent::Selected {
+            plan,
+            quotes,
+            is_full,
         });
         Ok(Selection::Compressed(output.array))
+    }
+
+    /// Returns whether the state that `scheme` learned for `plan` still encodes `sample` about as
+    /// well as the data it was selected for. A state that cannot represent the sample counts as
+    /// fresh, because the replay then trains again.
+    fn is_state_fresh(
+        &self,
+        scheme: &dyn Scheme,
+        plan: &CachedPlan,
+        sample: &ChunkSample,
+        options: PlanReuseOptions,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let Some((state, baseline)) = plan.state.as_ref().zip(plan.trained_ratio) else {
+            return Ok(true);
+        };
+
+        let ratio = self.trained_ratio(scheme, state, sample, compress_ctx, exec_ctx)?;
+        Ok(ratio.is_none_or(|ratio| ratio >= baseline * (1.0 - options.max_ratio_deviation())))
     }
 
     /// Directly replays `scheme` with its `saved` state, without estimating sibling schemes. The
@@ -634,12 +731,14 @@ impl CascadingCompressor {
         let replay_ctx = compress_ctx.clone().with_merged_stats_options(opts);
 
         let usable = match scheme.expected_compression_ratio(&data, replay_ctx.clone(), exec_ctx) {
-            CompressionEstimate::Verdict(EstimateVerdict::Skip) => false,
+            CompressionEstimate::Verdict(
+                EstimateVerdict::Skip | EstimateVerdict::SkipFor { .. },
+            ) => false,
             CompressionEstimate::Verdict(_)
             | CompressionEstimate::Deferred(DeferredEstimate::Sample) => true,
             CompressionEstimate::Deferred(DeferredEstimate::Callback(callback)) => !matches!(
                 callback(self, &data, None, replay_ctx.clone(), exec_ctx)?,
-                EstimateVerdict::Skip
+                EstimateVerdict::Skip | EstimateVerdict::SkipFor { .. }
             ),
         };
         if !usable {
@@ -656,6 +755,8 @@ impl CascadingCompressor {
     }
 
     /// Evaluates all `eligible_schemes` via ratio estimation/sampling and encodes with the winner.
+    /// Adds what each of them answered to `quotes`.
+    #[expect(clippy::too_many_arguments, reason = "the state of one selection")]
     fn select_and_compress_fresh(
         &self,
         eligible_schemes: &[&(dyn Scheme + 'static)],
@@ -663,6 +764,7 @@ impl CascadingCompressor {
         before_nbytes: u64,
         default_scheme: Option<&(dyn Scheme + 'static)>,
         compress_ctx: CompressorContext,
+        quotes: &mut Vec<Quote>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<FreshOutcome> {
         let merged_opts = eligible_schemes
@@ -677,6 +779,7 @@ impl CascadingCompressor {
             eligible_schemes,
             &data,
             compress_ctx.clone(),
+            quotes,
             exec_ctx,
         )?
         else {

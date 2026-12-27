@@ -31,6 +31,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use super::dictionary_encoded;
 use crate::builtins::IntDictScheme;
+use crate::builtins::RULED_OUT_BY_DISTINCT_COUNT;
 use crate::scheme::ChildSelection;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
@@ -111,7 +112,7 @@ impl Scheme for DecimalDictScheme {
 
         // If > 50% of the values are distinct, skip dictionary scheme.
         if distinct_values_count > stats.value_count() / 2 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+            return CompressionEstimate::Verdict(RULED_OUT_BY_DISTINCT_COUNT);
         }
 
         // Ignore nulls encoding for the estimate. We only focus on values, at their stored width,

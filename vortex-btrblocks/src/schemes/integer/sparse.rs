@@ -18,6 +18,7 @@ use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::IntDictScheme;
+use vortex_compressor::builtins::RULED_OUT_BY_DISTINCT_COUNT;
 use vortex_compressor::builtins::StringDictScheme;
 use vortex_compressor::scheme::AncestorExclusion;
 use vortex_compressor::scheme::ChildSelection;
@@ -151,7 +152,7 @@ impl Scheme for SparseScheme {
         // See if the most frequent value accounts for >= 90% of the set values.
         let freq = most_frequent_count as f64 / value_count as f64;
         if freq < 0.9 {
-            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+            return CompressionEstimate::Verdict(RULED_OUT_BY_DISTINCT_COUNT);
         }
 
         // When nulls outnumber the most frequent non-null value, `encode` uses a null fill and

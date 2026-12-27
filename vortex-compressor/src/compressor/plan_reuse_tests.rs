@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -9,6 +10,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use parking_lot::Mutex;
+use rstest::rstest;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -31,8 +34,11 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use super::CachedPlan;
 use super::ColumnState;
 use super::NodeEvent;
+use super::Quote;
+use super::SampleShape;
 use crate::CascadingCompressor;
 use crate::ChunkPlan;
 use crate::PlanReuseOptions;
@@ -315,31 +321,130 @@ fn challenges_on_ratio_drift_and_cadence_and_protects_losing_state() -> VortexRe
 }
 
 #[test]
-fn one_chunk_per_lag_window_challenges() {
+fn one_chunk_per_lag_window_rechecks_a_scheme() {
     const LAG: u64 = 4;
     let options = PlanReuseOptions::default().with_challenge_after(Some(2));
+    let loser = IntDictScheme.id();
     let mut column = ColumnState::default();
 
     let first = column.plan(LAG);
     first.report(NodeEvent::Selected {
-        dtype: low_cardinality(0, 8).dtype().clone(),
-        winner: IntDictScheme.id(),
-        ratio: 2.0,
-        state: None,
+        plan: CachedPlan {
+            dtype: low_cardinality(0, 8).dtype().clone(),
+            winner: None,
+            baseline_ratio: 1.0,
+            state: None,
+            trained_ratio: None,
+            shape: SampleShape::default(),
+        },
+        quotes: vec![Quote {
+            scheme: loser,
+            ratio: None,
+            skip_for: None,
+        }],
+        is_full: true,
     });
     column.observe(&first, options);
 
-    // Chunks 1 and 2 replay, and chunk 3 challenges. No outcome is observed, as if the challenge
-    // were still running, so the next chunk to challenge is one lag later.
-    let due: Vec<bool> = (1..9)
-        .map(|_| {
-            let visit = column.plan(LAG);
-            visit
-                .plan()
-                .is_some_and(|plan| visit.is_challenge_due(plan))
-        })
-        .collect();
+    // The scheme rests for chunks 1 and 2, and chunk 3 tries it. No outcome is observed, as if
+    // chunk 3 were still running, so the next chunk to try it is one lag later.
+    let due: Vec<bool> = (1..9).map(|_| column.plan(LAG).is_due(loser)).collect();
     assert_eq!(due, [false, false, true, false, false, false, true, false]);
+}
+
+/// Never wins, and records the chunks on which it was tried.
+#[derive(Debug)]
+struct RecordingLoser {
+    skip_for: Option<NonZeroU32>,
+    chunk: Arc<AtomicUsize>,
+    tried: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Scheme for RecordingLoser {
+    fn scheme_name(&self) -> &'static str {
+        "test.recording_loser"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        IntDictScheme.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if ctx.cascade_history().is_empty() {
+            self.tried.lock().push(self.chunk.load(Ordering::Relaxed));
+        }
+        CompressionEstimate::Verdict(match self.skip_for {
+            Some(chunks) => EstimateVerdict::SkipFor { chunks },
+            None => EstimateVerdict::Skip,
+        })
+    }
+}
+
+/// Compresses `chunks` in order and returns the ones on which a [`RecordingLoser`] was tried.
+fn tried_chunks(
+    skip_for: Option<NonZeroU32>,
+    options: PlanReuseOptions,
+    chunks: impl IntoIterator<Item = ArrayRef>,
+) -> VortexResult<Vec<usize>> {
+    let chunk = Arc::new(AtomicUsize::new(0));
+    let tried = Arc::new(Mutex::new(Vec::new()));
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(ConfigurableDictScheme::new("test.winner", 10.0, 0))
+        .with_scheme(RecordingLoser {
+            skip_for,
+            chunk: Arc::clone(&chunk),
+            tried: Arc::clone(&tried),
+        })
+        .with_plan_reuse(Some(options));
+    let mut ctx = SESSION.create_execution_ctx();
+
+    for (index, input) in chunks.into_iter().enumerate() {
+        chunk.store(index, Ordering::Relaxed);
+        let out = compressor.compress(&input, &mut ctx)?;
+        assert_arrays_eq!(out, input, &mut ctx);
+    }
+    let tried = tried.lock().clone();
+    Ok(tried)
+}
+
+#[rstest]
+// The rest doubles from 2 chunks up to 8.
+#[case::default_delay(None, vec![0, 3, 8, 17, 26])]
+// The scheme asked for more than the configured longest rest.
+#[case::requested_delay(NonZeroU32::new(12), vec![0, 13, 26])]
+fn losing_scheme_rests_between_tries(
+    #[case] skip_for: Option<NonZeroU32>,
+    #[case] expected: Vec<usize>,
+) -> VortexResult<()> {
+    let options = PlanReuseOptions::default()
+        .with_challenge_after(Some(2))
+        .with_max_rest(8);
+    let chunks = (0..30).map(|_| low_cardinality(0, 8));
+
+    assert_eq!(tried_chunks(skip_for, options, chunks)?, expected);
+    Ok(())
+}
+
+#[test]
+fn change_of_the_data_ends_the_rest() -> VortexResult<()> {
+    let options = PlanReuseOptions::default()
+        .with_challenge_after(None)
+        .with_max_ratio_deviation(0.99)?;
+    // The ratio stays within the allowed deviation, so only the shape of a sample can tell that
+    // chunk 5 differs.
+    let chunks = (0..10).map(|i| low_cardinality(0, if i < 5 { 8 } else { 1024 }));
+
+    assert_eq!(tried_chunks(None, options, chunks)?, [0, 5]);
+    Ok(())
 }
 
 #[test]
