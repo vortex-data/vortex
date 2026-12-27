@@ -82,6 +82,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::RecursiveCanonical;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
@@ -94,6 +95,7 @@ mod tests {
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
+    use vortex_buffer::BitBuffer;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
@@ -214,6 +216,27 @@ mod tests {
 
         assert!(zipped.execute_scalar(0, &mut ctx).is_err());
         assert!(zipped.execute::<RecursiveCanonical>(&mut ctx).is_err());
+        Ok(())
+    }
+
+    /// A struct without fields has no field zip to execute the mask, but the mask still
+    /// executes, as it does for a zip of any other encoding, so an error in it is not hidden.
+    #[test]
+    fn test_zip_no_fields_executes_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // The validity is an array, so the cast fails when it executes, not when it is optimized.
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let failing_mask = BoolArray::new(BitBuffer::from_iter([true]), validity)
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let no_fields =
+            || StructArray::new(FieldNames::default(), vec![], 1, Validity::NonNullable);
+
+        let result = failing_mask
+            .zip(no_fields().into_array(), no_fields().into_array())?
+            .execute::<ArrayRef>(&mut ctx);
+
+        assert!(result.is_err(), "expected the failing mask to fail the zip");
         Ok(())
     }
 }
