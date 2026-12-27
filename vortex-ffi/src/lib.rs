@@ -71,7 +71,7 @@ static POOL: LazyLock<CurrentThreadWorkerPool> = LazyLock::new(|| RUNTIME.new_po
 #[macro_export]
 macro_rules! box_wrapper {
     ($(#[$meta:meta])* $T:ty, $ffi_ident:ident) => {
-        paste::paste! {
+        pastey::paste! {
             $(#[$meta])*
             pub struct $ffi_ident($T);
 

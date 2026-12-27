@@ -17,10 +17,11 @@ name: Triage sync
 #   with ANTHROPIC_ORGANIZATION_ID and ANTHROPIC_SERVICE_ACCOUNT_ID
 
 on:
-  schedule:
-    # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
-    # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
-    - cron: "2-59/5 7-23 * * 1-5"
+  # Uncomment the schedule to resume triage after the two-week break.
+  # schedule:
+  # Every 5 minutes on weekdays, off the busy top of the hour. These UTC hours cover 08:00 London
+  # to 19:00 New York in both summer and winter time, and the bot skips the runs outside that span.
+  #   - cron: "2-59/5 7-23 * * 1-5"
   workflow_dispatch:
     inputs:
       pings:

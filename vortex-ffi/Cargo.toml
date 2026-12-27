@@ -25,7 +25,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 object_store = { workspace = true }
-paste = { workspace = true }
+pastey = { workspace = true }
 roaring = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
@@ -40,7 +40,9 @@ vortex-arrow = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 
 [build-dependencies]
 cbindgen = { workspace = true }
