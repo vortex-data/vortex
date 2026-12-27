@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use async_lock::Mutex as AsyncMutex;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt as _;
+use futures::lock::Mutex as AsyncMutex;
 use futures::pin_mut;
 use futures::stream;
 use parking_lot::Mutex;
