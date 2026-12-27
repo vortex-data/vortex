@@ -6,6 +6,7 @@
 mod cascade;
 mod column;
 mod constant;
+mod contest;
 mod encoded;
 mod plan_reuse;
 mod profile;
@@ -90,6 +91,9 @@ pub struct CascadingCompressor {
     /// Cross-chunk plan reuse configuration, or `None` to select schemes independently per chunk.
     plan_reuse: Option<PlanReuseOptions>,
 
+    /// Groups of schemes of which a column keeps only one.
+    contests: Vec<Arc<[SchemeId]>>,
+
     /// Whether built-in constant encoding (`vortex.constant`) is allowed.
     allow_constant: bool,
 
@@ -129,6 +133,7 @@ impl CascadingCompressor {
             root_exclusions,
             child_policy: None,
             plan_reuse: Some(PlanReuseOptions::default()),
+            contests: Vec::new(),
             allow_constant: true,
             allow_masked: true,
             variant_storage: None,
@@ -145,6 +150,20 @@ impl CascadingCompressor {
     /// `None` is passed.
     pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
         self.plan_reuse = options;
+        self
+    }
+
+    /// Lets a column keep only one of `entrants`.
+    ///
+    /// The entrants compete on the first chunks. Once the samples hold enough data, the one with
+    /// the smallest output wins, and the others are not used for the rest of the column, even if the
+    /// data changes. Other schemes compete with the winner as usual.
+    ///
+    /// Each stream of a column, such as the values of its dictionary, has its own contest. Chunks
+    /// that are compressed before the contest is settled can use any entrant. Without
+    /// [plan reuse](Self::with_plan_reuse), contests have no effect.
+    pub fn with_contest(mut self, entrants: impl IntoIterator<Item = SchemeId>) -> Self {
+        self.contests.push(entrants.into_iter().collect());
         self
     }
 

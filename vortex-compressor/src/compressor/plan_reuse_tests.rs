@@ -434,6 +434,38 @@ fn losing_scheme_rests_between_tries(
     Ok(())
 }
 
+#[rstest]
+// The samples of two chunks are not enough to settle the contest, so the runner-up is still there.
+#[case::open(2, true)]
+#[case::settled(4, false)]
+fn settled_contest_drops_the_losers(
+    #[case] chunks: usize,
+    #[case] loser_is_used: bool,
+) -> VortexResult<()> {
+    let winner = ConfigurableDictScheme::new("test.winner", 10.0, 0);
+    let loser = ConfigurableDictScheme::new("test.loser", 5.0, 0);
+    let is_winner_active = Arc::clone(&winner.active);
+    let loser_encodes = Arc::clone(&loser.encodes);
+    let compressor = CascadingCompressor::empty()
+        .with_contest([winner.id(), loser.id()])
+        .with_scheme(winner)
+        .with_scheme(loser);
+    let mut ctx = SESSION.create_execution_ctx();
+
+    for _ in 0..chunks {
+        compressor.compress(&low_cardinality(0, 8), &mut ctx)?;
+    }
+    assert_eq!(loser_encodes.load(Ordering::Relaxed), 0);
+
+    // The data changes, so every scheme competes again, and the winner no longer applies.
+    is_winner_active.store(false, Ordering::Relaxed);
+    let input = low_cardinality(0, 1024);
+    let out = compressor.compress(&input, &mut ctx)?;
+    assert_arrays_eq!(out, input, &mut ctx);
+    assert_eq!(loser_encodes.load(Ordering::Relaxed) > 0, loser_is_used);
+    Ok(())
+}
+
 #[test]
 fn change_of_the_data_ends_the_rest() -> VortexResult<()> {
     let options = PlanReuseOptions::default()

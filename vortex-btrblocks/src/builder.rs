@@ -199,6 +199,7 @@ pub struct BtrBlocksCompressorBuilder {
     mode: CompressionMode,
     child_policy: Option<Arc<dyn ChildPolicy>>,
     plan_reuse: Option<PlanReuseOptions>,
+    contests: Vec<Vec<SchemeId>>,
 }
 
 impl BtrBlocksCompressorBuilder {
@@ -212,6 +213,10 @@ impl BtrBlocksCompressorBuilder {
             mode: CompressionMode::Default,
             child_policy: None,
             plan_reuse: Some(PlanReuseOptions::default()),
+            contests: vec![vec![
+                string::OnPairScheme::default().id(),
+                string::FSSTScheme.id(),
+            ]],
         }
     }
 
@@ -226,6 +231,7 @@ impl BtrBlocksCompressorBuilder {
             mode: CompressionMode::All,
             child_policy: None,
             plan_reuse: Some(PlanReuseOptions::default()),
+            contests: Vec::new(),
         }
     }
 
@@ -306,6 +312,13 @@ impl BtrBlocksCompressorBuilder {
         self
     }
 
+    /// Replaces the [contests](CascadingCompressor::with_contest), each a group of schemes of which
+    /// a column keeps only one. By default, a column keeps either OnPair or FSST.
+    pub fn with_contests(mut self, contests: impl IntoIterator<Item = Vec<SchemeId>>) -> Self {
+        self.contests = contests.into_iter().collect();
+        self
+    }
+
     /// Builds the configured [`BtrBlocksCompressor`] from the schemes that its preset does not
     /// exclude and whose produced serialized IDs are all allowed.
     pub fn build(self) -> BtrBlocksCompressor {
@@ -315,7 +328,12 @@ impl BtrBlocksCompressorBuilder {
 
         // The child policy, plan reuse, and built-in allowlist apply to Variant storage too.
         let configure = |compressor: CascadingCompressor| {
-            let compressor = compressor
+            let compressor = self
+                .contests
+                .iter()
+                .fold(compressor, |compressor, contest| {
+                    compressor.with_contest(contest.iter().copied())
+                })
                 .with_allow_constant(allow_constant)
                 .with_allow_masked(allow_masked)
                 .with_plan_reuse(self.plan_reuse);

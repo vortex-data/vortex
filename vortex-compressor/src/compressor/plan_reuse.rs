@@ -11,6 +11,8 @@ use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 
+use super::contest::Contest;
+use super::contest::ContestRound;
 use super::profile::SampleShape;
 use super::select::Quote;
 use crate::scheme::SchemeId;
@@ -156,6 +158,8 @@ pub(crate) struct NodeState {
     plan: Option<CachedPlan>,
     /// The schemes that lost.
     resting: FxHashMap<SchemeId, Rest>,
+    /// The contests that had a round here, by their index in the compressor.
+    contests: FxHashMap<usize, Contest>,
     /// Child node states.
     children: FxHashMap<NodeKey, Arc<NodeState>>,
 }
@@ -176,18 +180,19 @@ impl NodeState {
     /// Applies what one chunk reported at this node and below it. `next` is the position of the
     /// next chunk to plan.
     fn observe(self: &mut Arc<Self>, visit: &NodeVisit, next: u64, options: PlanReuseOptions) {
-        let events = std::mem::take(&mut *visit.events.lock());
-        let children = std::mem::take(&mut *visit.children.lock());
-        if events.is_empty() && children.is_empty() {
+        if visit.is_silent() {
             return;
         }
+
+        let events = std::mem::take(&mut *visit.events.lock());
+        let children = std::mem::take(&mut *visit.children.lock());
 
         let node = Arc::make_mut(self);
         for event in events {
             node.apply(event, visit.clock.position, next, options);
         }
 
-        for (key, child) in children {
+        for (key, child) in children.into_iter().filter(|(_, child)| !child.is_silent()) {
             node.children
                 .entry(key)
                 .or_default()
@@ -212,11 +217,27 @@ impl NodeState {
                     plan.trained_ratio = trained_ratio;
                 }
             }
+            NodeEvent::Contested { index, round } => {
+                self.contests.entry(index).or_default().observe(&round);
+            }
             NodeEvent::Selected {
                 plan,
                 quotes,
                 is_full,
             } => {
+                let replaced = self.plan.as_ref().and_then(|plan| plan.winner);
+                if is_full
+                    && replaced.is_some()
+                    && replaced == plan.winner
+                    && self.contests.values().any(|c| c.winner() == replaced)
+                {
+                    tracing::debug!(
+                        winner = ?replaced,
+                        position,
+                        "the data changed after a contest was settled",
+                    );
+                }
+
                 if is_full {
                     self.resting.clear();
                 }
@@ -285,6 +306,13 @@ pub(crate) enum NodeEvent {
         /// The ratio at which `state` encodes a sample of the chunk.
         trained_ratio: Option<f64>,
     },
+    /// The entrants of the contest `index` competed.
+    Contested {
+        /// The index of the contest in the compressor.
+        index: usize,
+        /// How they did.
+        round: ContestRound,
+    },
     /// A selection picked `plan`, whose winner may be the scheme that was replayed before.
     Selected {
         /// The plan for later chunks.
@@ -336,6 +364,11 @@ impl NodeVisit {
         self.state.plan.as_ref()
     }
 
+    /// Returns the winner of the contest `index`, if it was settled when the chunk was planned.
+    pub(crate) fn contest_winner(&self, index: usize) -> Option<SchemeId> {
+        self.state.contests.get(&index).and_then(Contest::winner)
+    }
+
     /// Returns whether this chunk has to try `scheme`, which lost before, again.
     ///
     /// The chunks after such a chunk are planned before its outcome is visible. They keep replaying,
@@ -346,6 +379,11 @@ impl NodeVisit {
             self.clock.position >= until
                 && (self.clock.position - until).is_multiple_of(self.clock.lag)
         })
+    }
+
+    /// Returns whether nothing was reported at this node or below it. Trials only read.
+    fn is_silent(&self) -> bool {
+        self.events.lock().is_empty() && self.children.lock().values().all(|c| c.is_silent())
     }
 
     /// Reports `event` to later chunks.
