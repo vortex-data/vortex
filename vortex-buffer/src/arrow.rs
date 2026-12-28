@@ -7,6 +7,7 @@ use vortex_error::vortex_panic;
 
 use crate::Alignment;
 use crate::Buffer;
+use crate::BufferBacking;
 use crate::ByteBuffer;
 
 impl<T: ArrowNativeType> Buffer<T> {
@@ -69,11 +70,19 @@ impl<T: ArrowNativeType> Buffer<T> {
 impl ByteBuffer {
     /// Converts the buffer zero-copy into a `arrow_buffer::Buffer`.
     pub fn into_arrow_buffer(self) -> arrow_buffer::Buffer {
-        if let Some(crate::BufferBacking::Arrow(arrow)) = self.backing.as_deref() {
+        let Some(backing) = self.backing else {
+            return arrow_buffer::Buffer::from(self.into_bytes());
+        };
+        if let BufferBacking::Arrow(arrow) = &*backing {
             let offset = self.ptr.addr().get() - arrow.as_ptr().addr();
             return arrow.slice_with_length(offset, self.length);
         }
-        arrow_buffer::Buffer::from(self.into_bytes())
+
+        // SAFETY: ptr and length describe this byte slice. Arrow retains its backing, which
+        // keeps the bytes live and prevents mutable access until the last view is dropped.
+        unsafe {
+            arrow_buffer::Buffer::from_custom_allocation(self.ptr, self.length, backing.owner)
+        }
     }
 
     /// Convert an Arrow scalar buffer into a Vortex scalar buffer.
@@ -99,9 +108,13 @@ impl ByteBuffer {
 mod test {
     use arrow_buffer::Buffer as ArrowBuffer;
     use arrow_buffer::ScalarBuffer;
+    use bytes::Bytes;
+    use hegel::TestCase;
+    use hegel::generators as gs;
 
     use crate::Alignment;
     use crate::Buffer;
+    use crate::ByteBuffer;
     use crate::buffer;
 
     #[test]
@@ -110,6 +123,78 @@ mod test {
         let arrow: ArrowBuffer = buf.clone().into_arrow_buffer();
         assert_eq!(arrow.as_ref(), buf.as_slice(), "Buffer values differ");
         assert_eq!(arrow.as_ptr(), buf.as_ptr(), "Conversion not zero-copy")
+    }
+
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn arrow_export_preserves_slices(tc: TestCase) {
+        // A type with drop glue exercises the external Vec owner without any padding bytes.
+        #[repr(transparent)]
+        struct DropByte(u8);
+        impl Drop for DropByte {
+            fn drop(&mut self) {}
+        }
+
+        let bytes = tc.draw(gs::binary());
+        let start = tc.draw(gs::integers::<usize>().max_value(bytes.len()));
+        let end = tc.draw(
+            gs::integers::<usize>()
+                .min_value(start)
+                .max_value(bytes.len()),
+        );
+        let offset = tc.draw(gs::integers::<usize>().max_value(end - start));
+        for buf in [
+            ByteBuffer::from(bytes.clone()),
+            ByteBuffer::from(Bytes::from(bytes.clone())),
+            ByteBuffer::from_arrow_buffer(ArrowBuffer::from_vec(bytes.clone()), Alignment::none()),
+            Buffer::from(bytes.iter().copied().map(DropByte).collect::<Vec<_>>())
+                .into_byte_buffer(),
+        ] {
+            let ptr = buf.as_ptr().wrapping_add(start);
+            let slice = buf.slice(start..end);
+            drop(buf);
+            let arrow = slice.into_arrow_buffer();
+            assert_eq!(arrow.as_ref(), &bytes[start..end]);
+            if start < end {
+                assert_eq!(arrow.as_ptr(), ptr);
+            }
+            let tail = arrow.slice(offset);
+            drop(arrow);
+            let round_trip =
+                ByteBuffer::from_arrow_buffer(tail, Alignment::none()).into_arrow_buffer();
+            assert_eq!(round_trip.as_ref(), &bytes[start + offset..end]);
+            if start + offset < end {
+                assert_eq!(round_trip.as_ptr(), ptr.wrapping_add(offset));
+            }
+        }
+    }
+
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn arrow_export_prevents_mutation_until_last_drop(tc: TestCase) {
+        let values = tc.draw(gs::vecs(gs::integers::<u128>()).min_size(1));
+        let mut buf = Buffer::from(values.clone());
+        let start = tc.draw(gs::integers::<usize>().max_value(values.len() - 1));
+        let arrow = buf.slice(start..).into_arrow_scalar_buffer();
+        let other = buf
+            .clone()
+            .into_arrow_scalar_buffer()
+            .slice(start, values.len() - start);
+        assert_eq!(arrow.as_ptr(), buf.as_ptr().wrapping_add(start));
+        let last = if tc.draw(gs::booleans()) {
+            drop(other);
+            arrow
+        } else {
+            drop(arrow);
+            other
+        };
+        assert!(buf.try_as_mut_slice().is_none());
+        let Err(buf) = buf.try_into_mut() else {
+            panic!("Arrow still owns a view");
+        };
+        assert_eq!(last.as_ref(), &values[start..]);
+        drop(last);
+        assert_eq!(buf.try_into_mut().unwrap().as_slice(), values);
     }
 
     #[test]

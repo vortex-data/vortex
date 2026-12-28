@@ -409,6 +409,10 @@ mod tests {
     use allocator_api2::alloc::AllocError;
     use allocator_api2::alloc::Allocator;
     use allocator_api2::alloc::Global;
+    #[cfg(feature = "arrow")]
+    use hegel::TestCase;
+    #[cfg(feature = "arrow")]
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -486,6 +490,29 @@ mod tests {
         drop(buffer);
         assert_eq!(state.deallocations.load(Ordering::Relaxed), 0);
         drop(view);
+        assert_eq!(state.deallocations.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "arrow")]
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn arrow_export_releases_allocation_once(tc: TestCase) {
+        let bytes = tc.draw(gs::binary().min_size(1));
+        let start = tc.draw(gs::integers::<usize>().max_value(bytes.len() - 1));
+        let allocator = TrackingAllocator::default();
+        let state = Arc::clone(&allocator.state);
+        let buf = BufferAllocatorRef::new(allocator)
+            .copy_from(&bytes)
+            .freeze();
+        let view = buf.slice(start..).into_arrow_buffer();
+        let tail = view.slice(tc.draw(gs::integers::<usize>().max_value(view.len())));
+        let mut views = vec![view.clone(), view, tail, buf.into_arrow_buffer()];
+        assert_eq!(state.allocations.load(Ordering::Relaxed), 1);
+        while !views.is_empty() {
+            assert_eq!(state.deallocations.load(Ordering::Relaxed), 0);
+            let next = tc.draw(gs::integers::<usize>().max_value(views.len() - 1));
+            drop(views.swap_remove(next));
+        }
         assert_eq!(state.deallocations.load(Ordering::Relaxed), 1);
     }
 
