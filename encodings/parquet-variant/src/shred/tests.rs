@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::StringArray;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
+use parquet_variant::Variant as PqVariant;
+use parquet_variant::VariantBuilder;
 use parquet_variant::VariantMetadata;
 use parquet_variant_compute::json_to_variant;
 use rstest::rstest;
@@ -21,6 +23,7 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ChunkedArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::MaskedArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -36,6 +39,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_arrow::ArrowSessionExt;
 use vortex_arrow::ExecuteArrowExt;
@@ -49,6 +53,7 @@ use vortex_functions::variant_shred::VariantShred;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_session::VortexSession;
 
+use super::prepare_unshredding;
 use super::shred;
 use crate::InferredShredding;
 use crate::ParquetVariant;
@@ -411,6 +416,48 @@ fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()
     assert_eq!(shredded_names(dropped.clone())?, ["kind"]);
     assert!(ArrayRef::ptr_eq(&kind, &typed_field(&dropped, "kind")?));
     assert_arrays_eq!(shred_into(dropped, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn constant_metadata_preserves_projection_and_row_specific_names() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dictionary = |names: &[&str]| {
+        let mut builder = VariantBuilder::new().with_field_names(names.iter().copied());
+        builder.append_value(PqVariant::Null);
+        builder.finish().0
+    };
+    let x_only = dictionary(&["x"]);
+    let both = dictionary(&["x", "y"]);
+    let field = |values| {
+        let values = VarBinViewArray::from_iter_nullable_str(values);
+        StructArray::try_from_iter([("typed_value", values)])
+    };
+    let x = field([Some("a"), Some("b")])?;
+    let y = field([None, Some("c")])?;
+    let projected = StructArray::try_from_iter([("x", x.clone())])?;
+    let typed = StructArray::try_from_iter([("x", x), ("y", y)])?.into_array();
+
+    // Project x for unshredding into residual bytes. The caller keeps y typed,
+    // so y still needs a dictionary entry on row 1, where it is present,
+    // but must not be added to row 0's dictionary.
+    for bytes in [&both, &x_only] {
+        let scalar = Scalar::binary(bytes.clone(), Nullability::NonNullable);
+        let metadata = ConstantArray::new(scalar, 2);
+        let input = ParquetVariant::try_new(
+            Validity::NonNullable,
+            metadata.into_array(),
+            None,
+            Some(typed.clone()),
+        )?;
+        let result = prepare_unshredding(input.as_view(), Some(&["x".into()]), &mut ctx)?;
+        let actual = result
+            .typed_value()
+            .ok_or_else(|| vortex_err!("missing projection"))?;
+        assert_arrays_eq!(actual, projected, &mut ctx);
+        let expected = VarBinViewArray::from_iter_bin([bytes, &both]);
+        assert_arrays_eq!(result.metadata(), expected, &mut ctx);
+    }
     Ok(())
 }
 
