@@ -198,6 +198,7 @@ impl ScalarFnVTable for FillNull {
             return Ok(FillNull::try_new(input, fill_value)?.into_array());
         };
 
+        let fill_scalar = &cast_fill(input.dtype(), fill_scalar)?;
         match columnar {
             ColumnarView::Canonical(canonical) => fill_null_canonical(canonical, fill_scalar, ctx),
             ColumnarView::Constant(constant) => fill_null_constant(constant, fill_scalar),
@@ -359,15 +360,23 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::FillNull;
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ConstantArray;
+    use crate::arrays::PrimitiveArray;
+    use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::FieldNames;
+    use crate::dtype::Nullability;
     use crate::dtype::Nullability::NonNullable;
     use crate::dtype::Nullability::Nullable;
     use crate::dtype::PType;
+    use crate::scalar::Scalar;
+    use crate::validity::Validity;
 
     /// The expression optimizer simplifies `fill_null(x, fill)` to `x` when `x` is non-nullable,
     /// so execution must not evaluate a fill that would fail, or an unoptimized scan errors where
@@ -384,6 +393,50 @@ mod tests {
 
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
         Ok(())
+    }
+
+    /// A fill can differ from the input in nested nullability. The result keeps the input's
+    /// nested dtype and takes only the outer nullability of the fill.
+    #[rstest]
+    #[case::all_null(true)]
+    #[case::all_valid(false)]
+    fn fill_keeps_input_nested_nullability(#[case] all_null: bool) -> VortexResult<()> {
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let field = PrimitiveArray::from_option_iter([Some(1i32), Some(1)]).into_array();
+        let input = if all_null {
+            ConstantArray::new(Scalar::null(struct_i32(Nullable, Nullable)), 2).into_array()
+        } else {
+            StructArray::try_new(
+                FieldNames::from(["a"]),
+                vec![field.clone()],
+                2,
+                Validity::AllValid,
+            )?
+            .into_array()
+        };
+        let fill = Scalar::struct_(
+            struct_i32(NonNullable, NonNullable),
+            vec![Scalar::from(1i32)],
+        );
+        let fill = ConstantArray::new(fill, input.len()).into_array();
+
+        let result = FillNull::try_new(input, fill)?
+            .into_array()
+            .execute::<ArrayRef>(&mut ctx)?;
+
+        let expected = StructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![field],
+            2,
+            Validity::NonNullable,
+        )?;
+        assert_eq!(result.dtype(), &struct_i32(Nullable, NonNullable));
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    fn struct_i32(field: Nullability, nullability: Nullability) -> DType {
+        DType::struct_([("a", DType::Primitive(PType::I32, field))], nullability)
     }
 
     #[rstest]

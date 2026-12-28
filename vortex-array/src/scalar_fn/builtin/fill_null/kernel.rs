@@ -35,8 +35,9 @@ use crate::validity::Validity;
 ///
 /// # Preconditions
 ///
-/// The fill value is guaranteed to be non-null. The array is guaranteed to have mixed
-/// validity (neither all-valid nor all-invalid).
+/// The fill value is guaranteed to be non-null and to have the array's dtype, apart from its outer
+/// nullability. The array is guaranteed to have mixed validity (neither all-valid nor
+/// all-invalid).
 pub trait FillNullReduce: VTable {
     fn fill_null(array: ArrayView<'_, Self>, fill_value: &Scalar)
     -> VortexResult<Option<ArrayRef>>;
@@ -49,8 +50,9 @@ pub trait FillNullReduce: VTable {
 ///
 /// # Preconditions
 ///
-/// The fill value is guaranteed to be non-null. The array is guaranteed to have mixed
-/// validity (neither all-valid nor all-invalid).
+/// The fill value is guaranteed to be non-null and to have the array's dtype, apart from its outer
+/// nullability. The array is guaranteed to have mixed validity (neither all-valid nor
+/// all-invalid).
 pub trait FillNullKernel: VTable {
     fn fill_null(
         array: ArrayView<'_, Self>,
@@ -110,17 +112,26 @@ pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Opti
 
     // If the array has no nulls, fill_null is a no-op (just cast for nullability).
     if matches!(array.validity()?, Validity::AllValid) {
-        return array.clone().cast(fill_value.dtype().clone()).map(Some);
+        let dtype = FillNullExpr::output_dtype(array.dtype(), fill_value.dtype())?;
+        return array.clone().cast(dtype).map(Some);
     }
 
     // If all values are null, replace the entire array with the fill value.
     if array.validity()?.definitely_all_null() {
         return Ok(Some(
-            ConstantArray::new(fill_value.clone(), array.len()).into_array(),
+            ConstantArray::new(cast_fill(array.dtype(), fill_value)?, array.len()).into_array(),
         ));
     }
 
     Ok(None)
+}
+
+/// Casts a fill for nulls of `input` to the dtype that fill_null returns.
+///
+/// A fill can differ from `input` in nested nullability, but fill_null returns `input`'s dtype
+/// with only the outer nullability of the fill.
+pub(super) fn cast_fill(input: &DType, fill_value: &Scalar) -> VortexResult<Scalar> {
+    fill_value.cast(&FillNullExpr::output_dtype(input, fill_value.dtype())?)
 }
 
 /// Fill null on a [`ConstantArray`] by replacing null scalars with the fill value,
@@ -168,6 +179,7 @@ where
         if let Some(result) = short_circuit(&arr, fill_value)? {
             return Ok(Some(result));
         }
+        let fill_value = &cast_fill(arr.dtype(), fill_value)?;
         <V as FillNullReduce>::fill_null(array, fill_value)
     }
 }
@@ -204,6 +216,7 @@ where
         if let Some(result) = short_circuit(&arr, fill_value)? {
             return Ok(Some(result));
         }
+        let fill_value = &cast_fill(arr.dtype(), fill_value)?;
         <V as FillNullKernel>::fill_null(array, fill_value, ctx)
     }
 
