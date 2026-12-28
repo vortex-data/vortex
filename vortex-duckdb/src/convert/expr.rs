@@ -102,7 +102,7 @@ fn from_bound_str(value: &ExpressionRef) -> Option<String> {
     }
 }
 
-/// The constant pattern of a `contains`/`prefix`/`suffix` call over a string.
+/// The constant pattern of a string matcher, including DuckDB's prefix and suffix aliases.
 fn string_matcher_pattern(children: &[&ExpressionRef]) -> Option<String> {
     match children {
         [value, pattern]
@@ -368,7 +368,7 @@ fn try_from_bound_function(
             };
             Like.new_expr(opts, [string, lit(escape_like(&pattern, &['\\']))])
         }
-        matchers @ ("contains" | "prefix" | "suffix") => {
+        matchers @ ("contains" | "prefix" | "starts_with" | "suffix" | "ends_with") => {
             let children: Vec<_> = func.children().collect();
             let Some(pattern) = string_matcher_pattern(&children) else {
                 return Ok(None);
@@ -379,8 +379,8 @@ fn try_from_bound_function(
             let pattern = escape_like(&pattern, &['%', '_', '\\']);
             let pattern = match matchers {
                 "contains" => format!("%{pattern}%"),
-                "prefix" => format!("{pattern}%"),
-                "suffix" => format!("%{pattern}"),
+                "prefix" | "starts_with" => format!("{pattern}%"),
+                "suffix" | "ends_with" => format!("%{pattern}"),
                 _ => unreachable!(),
             };
             Like.new_expr(LikeOptions::default(), [value, lit(pattern)])
@@ -521,7 +521,9 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
                 "~~" | "!~~" => children.len() == 2 && from_bound_str(children[1]).is_some(),
                 "strlen" => true,
                 "struct_extract" => children.len() == 2 && from_bound_str(children[1]).is_some(),
-                "contains" | "prefix" | "suffix" => string_matcher_pattern(&children).is_some(),
+                "contains" | "prefix" | "starts_with" | "suffix" | "ends_with" => {
+                    string_matcher_pattern(&children).is_some()
+                }
                 "array_length" => children.len() == 1,
                 "len" | "length" => is_supported_length_alias(&func),
                 // Spatial functions are absent on purpose: they push only via
