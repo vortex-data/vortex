@@ -74,6 +74,7 @@ pub(crate) struct SharedBacking {
 }
 
 impl SharedBacking {
+    #[inline]
     fn new(backing: BufferBacking) -> Self {
         Self {
             owner: Arc::new(AssertUnwindSafe(backing)),
