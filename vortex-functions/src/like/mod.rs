@@ -10,6 +10,8 @@ use std::fmt::Formatter;
 
 pub use kernel::*;
 use pattern::LikePattern;
+use memchr::memchr;
+use memchr::memmem::Finder;
 use prost::Message;
 use vortex_array::AnyColumnar;
 use vortex_array::ArrayRef;
@@ -42,6 +44,7 @@ use vortex_array::session::SessionRegisterExt;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
@@ -306,6 +309,9 @@ pub(crate) fn execute_like(
     Ok(BoolArray::new(bits.freeze(), validity).into_array())
 }
 
+// A 16-byte SIMD search needs extra bytes for the second byte of a search pair.
+const SHORT_HAYSTACK_LEN: u32 = 16;
+
 /// Evaluate `pattern` against every element of `haystack`.
 ///
 /// The equality, prefix, and suffix patterns exploit the view layout: a view stores the value
@@ -398,6 +404,9 @@ fn eval_pattern(
             },
             allocator.clone(),
         ),
+        LikePattern::Contains(finder, needle_len) if use_short_contains(haystack, *needle_len) => {
+            eval_contains(haystack, finder, *needle_len, negated, allocator)
+        }
         LikePattern::Contains(finder, needle_len) => BitBuffer::collect_bool_in(
             len,
             |i| {
@@ -414,6 +423,75 @@ fn eval_pattern(
             allocator.clone(),
         ),
     }
+}
+
+/// Finder can fall back to a rolling hash on rows too short for SIMD. Sample the first
+/// 16 views to avoid adding a per-row branch to batches of long strings. Missing a
+/// short row in the sample only affects which search algorithm we use.
+fn use_short_contains(haystack: &ResolvedViews<'_>, needle_len: usize) -> bool {
+    (1..=8).contains(&needle_len)
+        && haystack
+            .views()
+            .iter()
+            .take(16)
+            .any(|view| view.len() <= SHORT_HAYSTACK_LEN)
+}
+
+/// Like DuckDB's FindStrInStr, specialize comparisons for needles up to eight bytes.
+/// A constant LIKE pattern lets us dispatch once per batch. For multi-byte needles
+/// we compare fixed-width windows directly on short rows, skipping DuckDB's initial
+/// memchr probe. Longer rows still use Finder's SIMD search when available.
+///
+/// See <https://github.com/duckdb/duckdb/blob/v2.0.0/src/function/scalar/string/contains.cpp#L132-L163>.
+fn eval_contains(
+    haystack: &ResolvedViews<'_>,
+    finder: &Finder<'_>,
+    needle_len: usize,
+    negated: bool,
+    allocator: &BufferAllocatorRef,
+) -> BitBuffer {
+    let eval = match needle_len {
+        1 => eval_contains_short::<1>,
+        2 => eval_contains_short::<2>,
+        3 => eval_contains_short::<3>,
+        4 => eval_contains_short::<4>,
+        5 => eval_contains_short::<5>,
+        6 => eval_contains_short::<6>,
+        7 => eval_contains_short::<7>,
+        8 => eval_contains_short::<8>,
+        _ => unreachable!("use_short_contains limits the needle to 1..=8 bytes"),
+    };
+    eval(haystack, finder, negated, allocator)
+}
+
+fn eval_contains_short<const N: usize>(
+    haystack: &ResolvedViews<'_>,
+    finder: &Finder<'_>,
+    negated: bool,
+    allocator: &BufferAllocatorRef,
+) -> BitBuffer {
+    let needle = finder
+        .needle()
+        .first_chunk::<N>()
+        .vortex_expect("dispatched by needle length");
+    BitBuffer::collect_bool_in(
+        haystack.len(),
+        |i| {
+            let len = haystack.views()[i].len() as usize;
+            let matched = len >= N && {
+                let bytes = haystack.bytes(i);
+                if N == 1 {
+                    memchr(needle[0], bytes).is_some()
+                } else if len <= SHORT_HAYSTACK_LEN as usize {
+                    bytes.array_windows::<N>().any(|w| w == needle)
+                } else {
+                    finder.find(bytes).is_some()
+                }
+            };
+            matched != negated
+        },
+        allocator.clone(),
+    )
 }
 
 /// Whether every value in `haystack` is ASCII. Validity is not consulted.
@@ -529,6 +607,42 @@ mod tests {
             LikeOptions::default(),
         );
         assert_arrays_eq!(result, BoolArray::from_iter(expected), &mut ctx);
+    }
+
+    #[test]
+    fn contains_matches_literal_search() -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let rows = [
+            Some(""),
+            Some("aaaaaaaaaaaa"),
+            Some("aaaab"),
+            Some("aabaaaaab"),
+            Some("é你好abc"),
+            Some("0123456789abcdef"),
+            Some("0123456789abcdefg"),
+            Some("longer than a view, ending in aaaab"),
+            Some("a_b%"),
+            None,
+        ];
+        let array = VarBinViewArray::from_iter_nullable_str(rows).into_array();
+        for needle in [
+            "a", "ab", "aaa", "aaab", "aaaab", "你好", "你好a", "89abcdef", "89abcdefg", "a_b%",
+        ] {
+            let escaped = needle.replace('_', r"\_").replace('%', r"\%");
+            let pattern = ConstantArray::new(format!("%{escaped}%"), rows.len()).into_array();
+            for negated in [false, true] {
+                let options = LikeOptions {
+                    negated,
+                    case_insensitive: false,
+                };
+                let actual = Like::try_new(array.clone(), pattern.clone(), options)?.into_array();
+                let expected = BoolArray::from_iter(
+                    rows.map(|row| row.map(|s| s.contains(needle) != negated)),
+                );
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
+        }
+        Ok(())
     }
 
     #[test]
