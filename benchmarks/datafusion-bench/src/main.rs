@@ -157,17 +157,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if matches!(args.benchmark, BenchmarkArg::PolarSignals)
-        && filtered_queries.iter().any(|(idx, _)| *idx == 13)
-    {
-        anyhow::ensure!(
-            !scan_api
-                && args
-                    .formats
-                    .iter()
-                    .all(|format| matches!(format, Format::OnDiskVortex | Format::VortexCompact)),
-            "PolarSignals Q13 requires Vortex through the file integration; exclude Q13 for other targets"
-        );
+    for (query_idx, _) in &filtered_queries {
+        benchmark.validate_query_targets(*query_idx, &args.formats, scan_api)?;
     }
 
     require_prepared_data(&*benchmark, &args.formats)?;

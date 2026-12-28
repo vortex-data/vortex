@@ -26,6 +26,7 @@ use crate::utils::parquet::prepare_parquet_dir;
 use crate::workspace_root;
 
 const FILE_NAME: &str = "stacktraces";
+const RUN_END_QUERY: usize = 13;
 
 /// Benchmark modeled on PolarSignals profiling data to exercise scan-layer
 /// performance (projection + filter pushdown) on deeply nested schemas.
@@ -83,6 +84,25 @@ impl Benchmark for PolarSignalsBenchmark {
             .map(str::to_string)
             .enumerate()
             .collect())
+    }
+
+    fn validate_query_targets(
+        &self,
+        query_idx: usize,
+        formats: &[Format],
+        scan_api: bool,
+    ) -> Result<()> {
+        if query_idx == RUN_END_QUERY {
+            anyhow::ensure!(
+                !scan_api
+                    && formats.iter().all(|format| matches!(
+                        format,
+                        Format::OnDiskVortex | Format::VortexCompact
+                    )),
+                "PolarSignals Q13 requires Vortex through the file integration; exclude Q13 for other targets"
+            );
+        }
+        Ok(())
     }
 
     async fn generate_base_data(&self) -> Result<()> {
@@ -148,7 +168,7 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn expected_row_count(&self, query_idx: usize) -> Option<usize> {
-        (query_idx == 13).then_some(self.n_rows)
+        (query_idx == RUN_END_QUERY).then_some(self.n_rows)
     }
 
     #[expect(clippy::expect_used)]

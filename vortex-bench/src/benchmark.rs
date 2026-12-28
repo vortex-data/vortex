@@ -35,6 +35,16 @@ pub trait Benchmark: Send + Sync {
     /// Get all available queries for this benchmark
     fn queries(&self) -> anyhow::Result<Vec<(usize, String)>>;
 
+    /// Reject targets that cannot run the selected query as intended.
+    fn validate_query_targets(
+        &self,
+        _query_idx: usize,
+        _formats: &[Format],
+        _scan_api: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// SQL an `engine` must run before this benchmark's queries (e.g. loading engine
     /// extensions). Runners replay these after every (re)open. Default: none.
     fn engine_init_sql(&self, _engine: Engine) -> Vec<String> {
