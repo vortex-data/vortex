@@ -74,7 +74,6 @@ impl<A: 'static + Send> ScanPlan<A> {
         if self.limit.is_some() {
             vortex_bail!("Split futures do not support row limits; use a scan stream or iterator");
         }
-        check_row_range(self.row_range.as_ref(), self.layout_reader.row_count())?;
 
         let ctx = self.task_context();
         let mut masks = self.split_masks().peekable();
@@ -90,7 +89,6 @@ impl<A: 'static + Send> ScanPlan<A> {
     ///
     /// The stream ends after yielding its first error.
     pub(crate) fn into_stream(self) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
-        check_row_range(self.row_range.as_ref(), self.layout_reader.row_count())?;
         let concurrency = self.concurrency.splits_in_flight();
         let handle = self.session.handle();
         let ordered = self.ordered;

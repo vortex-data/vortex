@@ -325,8 +325,9 @@ class VortexFile:
     ) -> RepeatedScan:
         """Prepare a scan of the Vortex file for repeated reads, returning a :class:`vortex.RepeatedScan`.
 
-        .. deprecated::
-            Use :meth:`VortexFile.scan` or :meth:`VortexFile.to_arrow` with ``row_range`` instead.
+        .. warning::
+            Deprecated and will be removed in a future release. Use :meth:`VortexFile.scan` or
+            :meth:`VortexFile.to_arrow` with ``row_range`` instead.
 
         Parameters
         ----------

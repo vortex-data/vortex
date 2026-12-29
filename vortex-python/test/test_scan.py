@@ -109,3 +109,12 @@ def test_scanner_property_dataset_schema(vxfile: vx.VortexFile) -> None:
     assert vxfile.to_dataset().scanner().dataset_schema == pa.schema(
         [("index", pa.int64()), ("string", pa.string_view()), ("bool", pa.bool_()), ("float", pa.float64())]
     )
+
+
+def test_scan_and_to_arrow_indices_intersect_row_range(vxfile: vx.VortexFile) -> None:
+    indices = vx.array([0, 2, 4, 6, 8])
+    expected = [2, 4]
+    scan_rows = vxfile.scan(["index"], indices=indices, row_range=(2, 6)).read_all().to_arrow_table()
+    assert scan_rows.column("index").to_pylist() == expected
+    arrow_rows = vxfile.to_arrow(["index"], indices=indices, row_range=(2, 6)).read_all()
+    assert arrow_rows.column("index").to_pylist() == expected
