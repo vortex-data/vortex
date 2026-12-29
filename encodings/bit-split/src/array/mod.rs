@@ -25,10 +25,13 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::Widen;
 use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
 use vortex_array::require_child;
 use vortex_array::require_spine;
 use vortex_array::scalar::Scalar;
@@ -44,6 +47,11 @@ use vortex_error::vortex_panic;
 
 use crate::BitSplitLayout;
 use crate::bit_split_id;
+use crate::decimal::assemble_decimal;
+use crate::decimal::assemble_decimal_scalar;
+use crate::decimal::decimal_lower_u64;
+use crate::decimal::decimal_msp_i64;
+use crate::layout::MAX_DECIMAL_LOWER_PARTS;
 use crate::layout::part_ptype;
 use crate::layout::ptype_bit_width;
 use crate::layout::rotate_right_u64;
@@ -83,13 +91,9 @@ impl BitSplitData {
         dtype: &DType,
         len: usize,
     ) -> VortexResult<()> {
-        let DType::Primitive(ptype, nullability) = dtype else {
-            vortex_bail!("bit_split requires a primitive dtype, got {dtype}");
-        };
-
-        // Re-validate the layout against the array's ptype in case of mismatched construction.
-        let expected_layout = BitSplitLayout::try_new(
-            *ptype,
+        // Re-validate the layout against the array's dtype in case of mismatched construction.
+        let expected_layout = BitSplitLayout::try_new_for_dtype(
+            dtype,
             self.layout.rotate_left(),
             self.layout.part_bit_widths(),
         )?;
@@ -103,7 +107,13 @@ impl BitSplitData {
         );
 
         let widths = self.layout.part_bit_widths();
-        let expected_first = DType::Primitive(part_ptype(widths[0])?, *nullability);
+        let expected_first = match dtype {
+            DType::Primitive(_, nullability) => {
+                DType::Primitive(part_ptype(widths[0])?, *nullability)
+            }
+            DType::Decimal(_, nullability) => DType::Primitive(PType::I64, *nullability),
+            _ => vortex_bail!("bit_split requires a primitive or wide decimal dtype, got {dtype}"),
+        };
         vortex_ensure_eq!(
             first_part.dtype(),
             &expected_first,
@@ -113,7 +123,17 @@ impl BitSplitData {
 
         for (offset, part) in remaining_parts.enumerate() {
             let idx = offset + 1;
-            let expected = DType::Primitive(part_ptype(widths[idx])?, Nullability::NonNullable);
+            let expected = match dtype {
+                DType::Primitive(..) => {
+                    DType::Primitive(part_ptype(widths[idx])?, Nullability::NonNullable)
+                }
+                DType::Decimal(..) => DType::Primitive(PType::U64, Nullability::NonNullable),
+                _ => {
+                    vortex_bail!(
+                        "bit_split requires a primitive or wide decimal dtype, got {dtype}"
+                    )
+                }
+            };
             vortex_ensure_eq!(
                 part.dtype(),
                 &expected,
@@ -152,17 +172,37 @@ impl BitSplit {
     /// Construct a [`BitSplitArray`] from pre-split child arrays, ordered most significant first.
     ///
     /// Slot 0 must carry `dtype.nullability()` and every subsequent slot must be non-nullable.
-    /// Each slot's ptype must equal [`part_ptype`] for its width.
+    /// For primitive dtypes, each slot's ptype must equal [`part_ptype`] for its width. For wide
+    /// decimal dtypes, slot 0 must be signed `i64` (optionally wrapped in
+    /// [`Widen`](vortex_array::arrays::Widen)) and every subsequent slot must be non-nullable `u64`.
     pub fn try_new(
         dtype: DType,
         rotate_left: u8,
         part_bit_widths: impl AsRef<[u8]>,
         parts: Vec<ArrayRef>,
     ) -> VortexResult<BitSplitArray> {
-        let DType::Primitive(ptype, _) = dtype else {
-            vortex_bail!("bit_split requires a primitive dtype, got {dtype}");
-        };
-        let layout = BitSplitLayout::try_new(ptype, rotate_left, part_bit_widths)?;
+        let layout = BitSplitLayout::try_new_for_dtype(&dtype, rotate_left, part_bit_widths)?;
+        Self::try_new_with_layout(dtype, layout, parts)
+    }
+
+    /// Construct a wide decimal [`BitSplitArray`] from a signed `i64` MSP (optionally narrowed via
+    /// [`Widen`](vortex_array::arrays::Widen)) and one to three non-nullable `u64` lower parts,
+    /// ordered most significant first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `decimal_dtype` does not support lower parts, if `lower_parts` is empty
+    /// or exceeds the precision bound, or if any part's dtype or length is invalid.
+    pub fn try_new_decimal(
+        msp: ArrayRef,
+        lower_parts: Vec<ArrayRef>,
+        decimal_dtype: DecimalDType,
+    ) -> VortexResult<BitSplitArray> {
+        let layout = BitSplitLayout::try_new_decimal(decimal_dtype, lower_parts.len())?;
+        let dtype = DType::Decimal(decimal_dtype, msp.dtype().nullability());
+        let mut parts = Vec::with_capacity(1 + lower_parts.len());
+        parts.push(msp);
+        parts.extend(lower_parts);
         Self::try_new_with_layout(dtype, layout, parts)
     }
 
@@ -371,6 +411,26 @@ impl VTable for BitSplit {
                 BitSplitSlots::REMAINING_PARTS_OFFSET + idx => AnyColumnar
             );
         }
+
+        if let DType::Decimal(decimal_dtype, _) = *array.dtype() {
+            if !array.first_part().is::<Widen>() {
+                // Keep a Widen MSP intact so `assemble_decimal` can read its narrow child directly
+                // without an intermediate widening copy.
+                array = require_child!(
+                    array,
+                    array.first_part(),
+                    BitSplitSlots::FIRST_PART => Primitive
+                );
+            }
+            let assembled = assemble_decimal(
+                array.first_part(),
+                array.remaining_parts().iter(),
+                decimal_dtype,
+                ctx,
+            )?;
+            return Ok(ExecutionResult::done(assembled.into_array()));
+        }
+
         // Request first_part last as the spine so encoded first parts (e.g. BitPacked, FoR) fuse
         // through BitSplit and any outer block op (e.g. Patched) in L1-resident blocks.
         let array =
@@ -424,6 +484,20 @@ impl OperationsVTable<BitSplit> for BitSplit {
             .execute_scalar(index, ctx)?;
         if first_scalar.is_null() {
             return Ok(Scalar::null(array.dtype().clone()));
+        }
+
+        if let DType::Decimal(decimal_dtype, nullability) = *array.dtype() {
+            let msp = decimal_msp_i64(&first_scalar);
+            let lower_count = array.layout().part_count() - 1;
+            let mut lower = [0u64; MAX_DECIMAL_LOWER_PARTS];
+            for (idx, word) in lower.iter_mut().take(lower_count).enumerate() {
+                let scalar = state
+                    .slot(BitSplitSlots::REMAINING_PARTS_OFFSET + idx)?
+                    .vortex_expect("validated BitSplit remaining_parts slot")
+                    .execute_scalar(index, ctx)?;
+                *word = decimal_lower_u64(&scalar);
+            }
+            return assemble_decimal_scalar(msp, &lower[..lower_count], decimal_dtype, nullability);
         }
 
         let layout = array.layout();

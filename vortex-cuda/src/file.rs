@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use vortex::array::memory::MemorySessionExt;
+use vortex::array::session::ArraySessionExt;
+use vortex::encodings::alp::ALPRD;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::file::VortexFile;
@@ -71,6 +73,9 @@ impl CudaOpenOptions {
     pub async fn open_path(self, path: impl AsRef<Path>) -> VortexResult<VortexFile> {
         let path = path.as_ref().to_owned();
         register_cuda_layout(self.inner.session());
+        // Opt out of the default `vortex.alprd` -> `BitSplit` read conversion so CUDA executes
+        // stored ALP-RD segments through `ALPRDExecutor`.
+        self.inner.session().arrays().register(ALPRD);
 
         let file = File::open(&path)?;
         let control_source = FileReadAt::from_file(

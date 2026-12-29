@@ -4,11 +4,15 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::dict::TakeReduce;
+use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_error::VortexResult;
 
 use crate::BitSplit;
 use crate::BitSplitArrayExt;
+use crate::BitSplitArraySlotsExt;
 
 impl TakeReduce for BitSplit {
     fn take(array: ArrayView<'_, Self>, indices: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
@@ -18,10 +22,31 @@ impl TakeReduce for BitSplit {
             return Ok(None);
         }
 
-        array
-            .map_parts(|part| part.take(indices.clone()))
+        let first = take_first_part(array.first_part(), indices)?;
+        let mut parts = Vec::with_capacity(array.part_count());
+        parts.push(first);
+        for part in array.remaining_parts().iter() {
+            parts.push(part.take(indices.clone())?);
+        }
+        let dtype = array
+            .dtype()
+            .with_nullability(parts[0].dtype().nullability());
+        BitSplit::try_new_with_layout(dtype, array.layout().clone(), parts)
             .map(|taken| Some(taken.into_array()))
     }
+}
+
+/// Takes `first_part` at `indices`, keeping a narrowed decimal [`Widen`] at the top of slot 0 so
+/// execution and serialization still see the narrow stored child.
+fn take_first_part(first_part: &ArrayRef, indices: &ArrayRef) -> VortexResult<ArrayRef> {
+    let Some(widen) = first_part.as_opt::<Widen>() else {
+        return first_part.take(indices.clone());
+    };
+    let values = widen.values().take(indices.clone())?;
+    let dtype = first_part
+        .dtype()
+        .with_nullability(values.dtype().nullability());
+    Ok(WidenArray::try_new(values, dtype)?.into_array())
 }
 
 #[cfg(test)]

@@ -32,6 +32,9 @@ use vortex_array::serde::SerializeOptions;
 use vortex_array::serde::SerializedArray;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::validity::Validity;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::BitSplitArraySlotsExt;
+use vortex_bit_split::bit_split_id;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::decimal::DecimalDictScheme;
@@ -48,6 +51,8 @@ use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EDITION_FAMILIES;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
+use vortex_edition::PREVIEW;
+use vortex_edition::UNSTABLE;
 use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -58,17 +63,71 @@ static DECIMAL_V2: DecimalScheme = DecimalScheme::v2();
 static FOR_V1: FoRScheme = FoRScheme::v1();
 static BITPACKING_V1: BitPackingScheme = BitPackingScheme::v1();
 
-/// Registers the decimal and fastlanes encodings, and enables no editions.
+/// Registers the decimal, bit-split, and fastlanes encodings, and enables no editions.
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty();
     vortex_decimal_byte_parts::initialize(&session);
+    vortex_bit_split::initialize(&session);
     vortex_fastlanes::initialize(&session);
     // The unrestricted builders store bit-packing patches in Patched arrays.
     session.arrays().register(Patched);
     session
 });
 
-/// Like [`SESSION`], with the latest core edition enabled: it allows decimal v1 but not v2.
+/// Registers decimal and fastlanes encodings without `vortex.bit_split`, for verifying the
+/// `preview` (`v2`) refinement tier independently.
+static PREVIEW_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty().with::<EditionSession>();
+    for family in EDITION_FAMILIES {
+        session
+            .editions()
+            .declare_family(family)
+            .expect("first-party edition family");
+    }
+    for declaration in EDITION_DECLARATIONS {
+        session
+            .register_edition(declaration)
+            .expect("first-party edition");
+    }
+    session
+        .enable_edition(CORE_2026_08_3)
+        .expect("core edition is registered");
+    session
+        .enable_edition(PREVIEW)
+        .expect("preview edition is registered");
+    vortex_decimal_byte_parts::initialize(&session);
+    vortex_bit_split::initialize(&session);
+    vortex_fastlanes::initialize(&session);
+    session
+});
+
+/// Enables `CORE + UNSTABLE` so wide decimals refine to `vortex.bit_split`.
+static UNSTABLE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::empty().with::<EditionSession>();
+    for family in EDITION_FAMILIES {
+        session
+            .editions()
+            .declare_family(family)
+            .expect("first-party edition family");
+    }
+    for declaration in EDITION_DECLARATIONS {
+        session
+            .register_edition(declaration)
+            .expect("first-party edition");
+    }
+    session
+        .enable_edition(CORE_2026_08_3)
+        .expect("core edition is registered");
+    session
+        .enable_edition(UNSTABLE)
+        .expect("unstable edition is registered");
+    vortex_decimal_byte_parts::initialize(&session);
+    vortex_bit_split::initialize(&session);
+    vortex_fastlanes::initialize(&session);
+    session
+});
+
+/// Like [`SESSION`], with the latest core edition enabled: it allows decimal v1 only.
 static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty().with::<EditionSession>();
     for family in EDITION_FAMILIES {
@@ -86,6 +145,7 @@ static CORE_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         .enable_edition(CORE_2026_08_3)
         .expect("core edition is registered");
     vortex_decimal_byte_parts::initialize(&session);
+    vortex_bit_split::initialize(&session);
     vortex_fastlanes::initialize(&session);
     session
 });
@@ -97,8 +157,10 @@ enum Expected {
     Canonical,
     /// Single-part arrays only: wide decimals stay canonical.
     V1,
-    /// Wide decimals split into multi-part arrays.
+    /// Wide decimals split into multi-part `vortex.decimal_byte_parts.v2` arrays.
     V2,
+    /// Wide decimals split into `vortex.bit_split` arrays while single-part decimals keep v1.
+    BitSplit,
 }
 
 fn decimal_array(wide: bool) -> ArrayRef {
@@ -122,10 +184,14 @@ fn assert_decimal_output(
     let mut ctx = SESSION.create_execution_ctx();
     let compressed = builder.build().compress(&array, &mut ctx)?;
     if let Some(expected_id) = expected_id {
-        assert!(compressed.is::<DecimalByteParts>());
+        if expected_id == bit_split_id() {
+            assert!(compressed.is::<BitSplit>());
+        } else {
+            assert!(compressed.is::<DecimalByteParts>());
+        }
         let serialized = SESSION
             .array_serialize(&compressed)?
-            .ok_or_else(|| vortex_err!("expected serializable decimal byte parts"))?;
+            .ok_or_else(|| vortex_err!("expected serializable decimal encoding"))?;
         assert_eq!(serialized.serialized_id, expected_id);
     } else {
         assert!(compressed.is::<Decimal>());
@@ -170,13 +236,15 @@ fn serde_round_trip(array: &ArrayRef) -> VortexResult<ArrayRef> {
 #[rstest]
 #[case::no_editions(|| BtrBlocksCompressorBuilder::from_session(&SESSION), Expected::Canonical)]
 #[case::core_edition(|| BtrBlocksCompressorBuilder::from_session(&CORE_SESSION), Expected::V1)]
+#[case::preview_edition(|| BtrBlocksCompressorBuilder::from_session(&PREVIEW_SESSION), Expected::V2)]
+#[case::unstable_edition(|| BtrBlocksCompressorBuilder::from_session(&UNSTABLE_SESSION), Expected::BitSplit)]
 #[case::editions_disabled(
     || BtrBlocksCompressorBuilder::from_session(&SESSION).disable_editions(),
-    Expected::V2
+    Expected::BitSplit
 )]
 #[case::unrestricted(
     || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted(),
-    Expected::V2
+    Expected::BitSplit
 )]
 #[case::cuda(
     || BtrBlocksCompressorBuilder::from_session(&SESSION).unrestricted().only_cuda_compatible(),
@@ -189,9 +257,12 @@ fn decimal_scheme_follows_allowed_ids(
 ) -> VortexResult<()> {
     let expected_id = match expected {
         Expected::Canonical => None,
-        Expected::V1 | Expected::V2 if !wide => Some(decimal_byte_parts_v1_id()),
+        Expected::V1 | Expected::V2 | Expected::BitSplit if !wide => {
+            Some(decimal_byte_parts_v1_id())
+        }
         Expected::V1 => None,
         Expected::V2 => Some(decimal_byte_parts_v2_id()),
+        Expected::BitSplit => Some(bit_split_id()),
     };
     assert_decimal_output(builder(), wide, expected_id)
 }
@@ -253,16 +324,19 @@ fn wide_decimal_parts_roundtrip(
     }
     let compressed = builder.build().compress(&array, &mut ctx)?;
     let parts = compressed
-        .as_opt::<DecimalByteParts>()
-        .ok_or_else(|| vortex_err!("expected decimal byte parts"))?;
-    assert_eq!(parts.lower_parts().len(), lower_part_count);
+        .as_opt::<BitSplit>()
+        .ok_or_else(|| vortex_err!("expected BitSplit for unrestricted wide decimal"))?;
+    assert_eq!(parts.remaining_parts().len(), lower_part_count);
     let msp = parts
-        .msp()
+        .first_part()
         .as_opt::<Widen>()
         .ok_or_else(|| vortex_err!("expected a Widen MSP"))?;
     assert_eq!(!msp.values().is_canonical(), compress_children);
     assert_eq!(
-        parts.lower_parts().iter().all(|part| !part.is_canonical()),
+        parts
+            .remaining_parts()
+            .iter()
+            .all(|part| !part.is_canonical()),
         compress_children
     );
 
@@ -328,7 +402,7 @@ fn decimal_scheme_part_shapes(
     #[values(false, true)] v2: bool,
 ) -> VortexResult<()> {
     let builder = if v2 {
-        BtrBlocksCompressorBuilder::from_session(&SESSION).disable_editions()
+        BtrBlocksCompressorBuilder::from_session(&PREVIEW_SESSION)
     } else {
         BtrBlocksCompressorBuilder::from_session(&CORE_SESSION)
     };

@@ -32,6 +32,8 @@ use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::serde::SerializeOptions;
 use vortex_array::session::ArraySessionExt;
 use vortex_array::validity::Validity;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::BitSplitArraySlotsExt;
 use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
@@ -208,15 +210,25 @@ fn serde_round_trip(#[case] array: VortexResult<DecimalBytePartsArray>) -> Vorte
 
     let decoded = serialize_and_decode(&array, &session)?;
 
-    assert_eq!(
+    let decoded_lower_dtypes: Vec<_> = if lower_part_count == 0 {
         decoded
             .as_opt::<DecimalByteParts>()
-            .vortex_expect("byte parts array")
+            .vortex_expect("v1 decodes to DecimalByteParts")
             .lower_parts()
             .iter()
             .map(|part| part.dtype().clone())
-            .collect::<Vec<_>>(),
-        lower_part_dtypes,
+            .collect()
+    } else {
+        decoded
+            .as_opt::<BitSplit>()
+            .vortex_expect("v2 decodes to BitSplit")
+            .remaining_parts()
+            .iter()
+            .map(|part| part.dtype().clone())
+            .collect()
+    };
+    assert_eq!(
+        decoded_lower_dtypes, lower_part_dtypes,
         "lower-part dtypes and order must survive serde"
     );
 
@@ -410,7 +422,7 @@ fn v2_ignores_trailing_children_and_node_buffers() -> VortexResult<()> {
         &metadata,
         vec![msp(), lower_part()],
     )?;
-    assert_eq!(actual.as_::<DecimalByteParts>().lower_parts().len(), 1);
+    assert_eq!(actual.as_::<BitSplit>().remaining_parts().len(), 1);
     assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
     Ok(())
 }

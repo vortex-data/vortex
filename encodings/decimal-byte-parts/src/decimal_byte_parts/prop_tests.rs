@@ -23,6 +23,8 @@ use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::i256;
 use vortex_array::validity::Validity;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::BitSplitArraySlotsExt;
 use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -337,15 +339,24 @@ fn test_encoded_parts_match_oracle_and_ops(tc: TestCase) {
     let encoded_ref = encoded.into_array();
     let oracle_ref = oracle.clone().into_array();
 
-    // Verify wire metadata preserves the exact lower-part count across v1 (0) and v2 (1..=3).
+    // Verify wire metadata preserves the exact lower-part count across v1 (0 -> DecimalByteParts)
+    // and v2 (1..=3 -> BitSplit).
     let serde_decoded = serialize_and_decode(&encoded_ref, ctx.session()).vortex_expect("serde");
-    assert_eq!(
+    let decoded_lower_parts = if expected_lower_parts == 0 {
         serde_decoded
             .as_opt::<DecimalByteParts>()
-            .vortex_expect("decoded DecimalByteParts")
+            .vortex_expect("v1 decodes to DecimalByteParts")
             .lower_parts()
-            .len(),
-        expected_lower_parts,
+            .len()
+    } else {
+        serde_decoded
+            .as_opt::<BitSplit>()
+            .vortex_expect("v2 decodes to BitSplit")
+            .remaining_parts()
+            .len()
+    };
+    assert_eq!(
+        decoded_lower_parts, expected_lower_parts,
         "serde must preserve lower-part count"
     );
 

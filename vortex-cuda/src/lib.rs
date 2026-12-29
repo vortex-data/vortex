@@ -87,6 +87,8 @@ use vortex::array::arrays::List;
 use vortex::array::arrays::Masked;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Widen;
+#[cfg(any(test, feature = "_test-harness"))]
+use vortex::array::session::ArraySessionExt;
 use vortex::encodings::alp::ALP;
 use vortex::encodings::alp::ALPRD;
 use vortex::encodings::datetime_parts::DateTimeParts;
@@ -164,6 +166,8 @@ pub fn initialize_cuda(session: &CudaSession) {
 pub fn cuda_session() -> vortex::session::VortexSession {
     let session = vortex::session::VortexSession::empty().with::<CudaSession>();
     vortex::file::register_default_encodings(&session);
+    // Keep `vortex.alprd` deserializing into `ALPRD` so CUDA executes it via `ALPRDExecutor`.
+    session.arrays().register(ALPRD);
     session
 }
 

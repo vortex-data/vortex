@@ -19,6 +19,7 @@ use vortex_array::arrays::decimal::copy_to_canonical_width;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::match_each_signed_integer_ptype;
+use vortex_bit_split::bit_split_id;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
@@ -116,17 +117,20 @@ impl ArrayPlugin for DecimalBytePartsPlugin {
         parts: ArrayDeserialization<'_>,
         session: &VortexSession,
     ) -> VortexResult<ArrayRef> {
-        let array = if parts.serialized_id == decimal_byte_parts_v1_id() {
-            v1::deserialize(parts, session)?
+        if parts.serialized_id == decimal_byte_parts_v1_id() {
+            Ok(v1::deserialize(parts, session)?.into_array())
         } else if parts.serialized_id == decimal_byte_parts_v2_id() {
-            v2::deserialize(parts, session)?
+            v2::deserialize(parts, session)
         } else {
             vortex_bail!(
                 "DecimalByteParts plugin does not recognize serialized ID {}",
                 parts.serialized_id
             )
-        };
-        Ok(array.into_array())
+        }
+    }
+
+    fn is_supported_encoding(&self, id: &ArrayId) -> bool {
+        *id == VTable::id(&DecimalByteParts) || *id == bit_split_id()
     }
 }
 

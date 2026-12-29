@@ -598,12 +598,21 @@ mod tests {
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::patched::PatchedArrayExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::NativePType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::serde::SerializeOptions;
     use vortex_array::serde::SerializedArray;
+    use vortex_array::session::ArraySessionExt;
     use vortex_array::validity::Validity;
+    use vortex_bit_split::BitSplit;
+    use vortex_bit_split::BitSplitArraySlotsExt;
     use vortex_buffer::Buffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::VortexResult;
@@ -705,16 +714,41 @@ mod tests {
         for buffer in serialized {
             bytes.extend_from_slice(buffer.as_ref());
         }
-        let decoded = SerializedArray::try_from(bytes.freeze())?.decode(
+        let decoded = SerializedArray::try_from(bytes.clone().freeze())?.decode(
             encoded.dtype(),
             encoded.len(),
             &ReadContext::new(context.to_ids()),
             &SESSION,
         )?;
 
-        let decoded_rd = decoded.as_::<ALPRD>();
-        assert_eq!(chunk_offsets(&decoded_rd.into_owned())?, expected_offsets);
+        // Default plugin reads `vortex.alprd` into `BitSplit(Patched(Dict, patches), right)` and
+        // preserves chunk offsets on the `Patched` child.
+        let decoded_split = decoded.as_::<BitSplit>();
+        let patched = decoded_split.first_part().as_::<Patched>();
+        let decoded_offsets = patched
+            .patch_chunk_offsets()
+            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
+        assert_arrays_eq!(
+            decoded_offsets,
+            PrimitiveArray::from_iter(expected_offsets.clone()),
+            &mut SESSION.create_execution_ctx()
+        );
         assert_arrays_eq!(decoded, array, &mut SESSION.create_execution_ctx());
+
+        // Opting out by registering `ALPRD` keeps the in-memory `ALPRD` representation.
+        let opt_out = VortexSession::empty();
+        crate::initialize(&opt_out);
+        vortex_fastlanes::initialize(&opt_out);
+        opt_out.arrays().register(ALPRD);
+        let decoded_legacy = SerializedArray::try_from(bytes.freeze())?.decode(
+            encoded.dtype(),
+            encoded.len(),
+            &ReadContext::new(context.to_ids()),
+            &opt_out,
+        )?;
+        let decoded_rd = decoded_legacy.as_::<ALPRD>();
+        assert_eq!(chunk_offsets(&decoded_rd.into_owned())?, expected_offsets);
+        assert_arrays_eq!(decoded_legacy, array, &mut opt_out.create_execution_ctx());
         Ok(())
     }
 

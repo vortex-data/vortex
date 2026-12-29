@@ -52,6 +52,7 @@ use crate::alp_rd::alp_rd_decode_primitive;
 use crate::alp_rd::check_left_parts_codes;
 
 mod plugin;
+pub use plugin::ALPRDToBitSplitPlugin;
 
 /// A [`ALPRD`]-encoded Vortex array.
 pub type ALPRDArray = Array<ALPRD>;
@@ -510,15 +511,19 @@ mod test {
     use vortex_array::dtype::NativePType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::patches::Patches;
     use vortex_array::patches::PatchesMetadata;
     use vortex_array::test_harness::check_metadata;
+    use vortex_array::validity::Validity;
     use vortex_array::vtable::VTable;
+    use vortex_bit_split::BitSplit;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use super::ALPRD;
     use super::ALPRDMetadata;
+    use super::ALPRDToBitSplitPlugin;
     use crate::ALPRDFloat;
     use crate::RDEncoderExt;
     use crate::alp_rd;
@@ -758,6 +763,78 @@ mod test {
             PrimitiveArray::from_iter([f32::from_bits(20u32 << 16)]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    /// `ALPRDToBitSplitPlugin` reads `vortex.alprd` into `BitSplit`, including the `f32`
+    /// `right_bit_width == 16` case (`u32` -> `u16` right part), narrow `left_bit_width <= 8`
+    /// dictionaries (`u8`), out-of-dictionary codes in null slots, and untrusted patches at null
+    /// rows (which must stay null, matching `ALPRD`).
+    #[rstest]
+    #[case::f32_right_bw_16(16, vec![10, 20], false)]
+    #[case::f32_left_bw_8_with_null_patch(24, vec![10, 20], true)]
+    fn test_alprd_to_bit_split_plugin_preserves_semantics(
+        #[case] right_bit_width: u8,
+        #[case] dict: Vec<u16>,
+        #[case] patch_null_row: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::F32, Nullability::Nullable);
+        // Row 1 is null and holds out-of-dict code 7; when `patch_null_row` is set, row 1 is also
+        // patched to confirm `ALPRDToBitSplitPlugin` keeps null rows null.
+        let left_parts = PrimitiveArray::new(
+            buffer![1u16, 7, 0],
+            Validity::from_iter([true, false, true]),
+        )
+        .into_array();
+        let right_parts = buffer![5u32, 99, 12].into_array();
+        let patches = if patch_null_row {
+            Some(Patches::new(
+                3,
+                0,
+                buffer![1u32, 2].into_array(),
+                buffer![30u16, 40].into_array(),
+                None,
+                &mut ctx,
+            )?)
+        } else {
+            Some(Patches::new(
+                3,
+                0,
+                buffer![2u32].into_array(),
+                buffer![40u16].into_array(),
+                None,
+                &mut ctx,
+            )?)
+        };
+
+        let alprd = ALPRD::try_new(
+            dtype.clone(),
+            left_parts,
+            vortex_buffer::Buffer::from(dict),
+            right_parts,
+            right_bit_width,
+            patches,
+        )?
+        .into_array();
+        let serialized = ArrayPlugin::serialize(&ALPRDToBitSplitPlugin, &alprd, &SESSION)?
+            .expect("ALPRDToBitSplitPlugin must serialize ALPRD");
+        assert_eq!(serialized.serialized_id, VTable::id(&ALPRD));
+
+        let decoded = ArrayPlugin::deserialize(
+            &ALPRDToBitSplitPlugin,
+            ArrayDeserialization::new(
+                serialized.serialized_id,
+                &dtype,
+                3,
+                &serialized.metadata,
+                &[],
+                &serialized.children,
+            ),
+            &SESSION,
+        )?;
+        assert!(decoded.is::<BitSplit>());
+        assert_arrays_eq!(decoded, alprd, &mut ctx);
         Ok(())
     }
 }

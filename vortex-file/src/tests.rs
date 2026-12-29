@@ -88,6 +88,8 @@ use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::BitSplitArraySlotsExt;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::string::StringDictScheme;
@@ -95,8 +97,6 @@ use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
-use vortex_decimal_byte_parts::DecimalByteParts;
-use vortex_decimal_byte_parts::DecimalBytePartsArraySlotsExt;
 use vortex_edition::EDITION_DECLARATIONS;
 use vortex_edition::EditionSession;
 use vortex_edition::EditionSessionExt;
@@ -221,13 +221,13 @@ async fn test_eof_values() {
 #[rstest]
 #[case::default(
     BtrBlocksCompressorBuilder::from_session(&SESSION),
-    if cfg!(feature = "zstd") { 70_228 } else { 70_164 }
+    if cfg!(feature = "zstd") { 70_260 } else { 70_196 }
 )]
 #[cfg_attr(
     feature = "zstd",
     case::compact(
         BtrBlocksCompressorBuilder::from_session(&SESSION).with_compact(),
-        55_324
+        55_356
     )
 )]
 #[tokio::test]
@@ -622,12 +622,12 @@ async fn decimal_writer_uses_default_or_session_restrictions(
             .into_array_stream()?
             .read_all()
             .await?;
-        let uses_v2 = actual.depth_first_traversal().any(|array| {
+        let uses_split_decimal = actual.depth_first_traversal().any(|array| {
             array
-                .as_opt::<DecimalByteParts>()
-                .is_some_and(|parts| !parts.lower_parts().is_empty())
+                .as_opt::<BitSplit>()
+                .is_some_and(|split| split.dtype().is_decimal())
         });
-        assert_eq!(uses_v2, disable_editions && !custom_strategy);
+        assert_eq!(uses_split_decimal, disable_editions && !custom_strategy);
         assert_arrays_eq!(array, actual, &mut session.create_execution_ctx());
     }
     Ok(())
@@ -720,11 +720,12 @@ async fn rejected_decimal_keeps_nested_int_dict() -> VortexResult<()> {
         .read_all()
         .await?;
     let has_dict_msp = actual.depth_first_traversal().any(|array| {
-        array.as_opt::<DecimalByteParts>().is_some_and(|parts| {
-            parts
-                .msp()
-                .as_opt::<Widen>()
-                .is_some_and(|msp| msp.values().is::<Dict>())
+        array.as_opt::<BitSplit>().is_some_and(|split| {
+            split.dtype().is_decimal()
+                && split
+                    .first_part()
+                    .as_opt::<Widen>()
+                    .is_some_and(|msp| msp.values().is::<Dict>())
         })
     });
     assert!(

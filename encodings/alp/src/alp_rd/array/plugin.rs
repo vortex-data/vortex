@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! [`ArrayPlugin`] implementation for [`ALPRD`].
+//! [`ArrayPlugin`] implementations for the `vortex.alprd` wire format.
+//!
+//! [`ALPRD`] reads and writes the `vortex.alprd` wire format directly. [`ALPRDToBitSplitPlugin`]
+//! writes in-memory [`ALPRD`] arrays under `vortex.alprd` and deserializes `vortex.alprd` wire
+//! payloads into the unified [`BitSplit`] representation (`Dict` + optional `Patched` left part
+//! and bit-split right part), while enforcing the exact `vortex.alprd` wire contract. Callers
+//! that require in-memory [`ALPRD`] (such as CUDA) opt out by registering [`ALPRD`] for the same
+//! wire ID.
 
 use itertools::Itertools;
 use prost::Message;
@@ -15,11 +22,21 @@ use vortex_array::ArraySerialization;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::DictArray;
+use vortex_array::arrays::Patched;
+use vortex_array::arrays::PrimitiveArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::patches::Patches;
+use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::validity::Validity;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::bit_split_id;
+use vortex_bit_split::part_ptype;
 use vortex_buffer::Buffer;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -28,8 +45,10 @@ use vortex_session::VortexSession;
 
 use super::ALPRD;
 use super::ALPRDArrayExt;
+use super::ALPRDArrayOwnedExt;
 use super::ALPRDArraySlotsExt;
 use super::ALPRDData;
+use super::ALPRDDataParts;
 use super::ALPRDMetadata;
 
 impl ArrayPlugin for ALPRD {
@@ -170,4 +189,124 @@ impl ArrayPlugin for ALPRD {
         ))?
         .into_array())
     }
+}
+
+/// Plugin for `vortex.alprd` that preserves `vortex.alprd` serialization and deserializes stored
+/// `vortex.alprd` arrays into [`BitSplit`].
+#[derive(Clone, Debug)]
+pub struct ALPRDToBitSplitPlugin;
+
+impl ArrayPlugin for ALPRDToBitSplitPlugin {
+    fn id(&self) -> ArrayId {
+        VTable::id(&ALPRD)
+    }
+
+    fn serialize(
+        &self,
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<Option<ArraySerialization>> {
+        ArrayPlugin::serialize(&ALPRD, array, session)
+    }
+
+    fn deserialize(
+        &self,
+        parts: ArrayDeserialization<'_>,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        let alprd = ArrayPlugin::deserialize(&ALPRD, parts, session)?.downcast::<ALPRD>();
+        alprd_to_bit_split(alprd, session)
+    }
+
+    fn is_supported_encoding(&self, id: &ArrayId) -> bool {
+        *id == bit_split_id()
+    }
+}
+
+/// Converts a validated [`ALPRD`] array into the equivalent [`BitSplit`] tree:
+///
+/// - slot 0: `Dict(left_parts, dict_values)` narrowed to `part_ptype(left_bit_width)`, wrapped in
+///   `Patched` when exceptions exist (with outer validity masking on nullable inputs so legacy
+///   patches at null rows remain null, matching [`ALPRD`]).
+/// - slot 1: `right_parts` (lazily cast from `u32` to `u16` only when `f32` has
+///   `right_bit_width == 16`).
+fn alprd_to_bit_split(alprd: Array<ALPRD>, session: &VortexSession) -> VortexResult<ArrayRef> {
+    let dtype = alprd.dtype().clone();
+    let right_bit_width = alprd.right_bit_width();
+    let ALPRDDataParts {
+        left_parts,
+        left_parts_patches,
+        left_parts_dictionary,
+        right_parts,
+    } = ALPRDArrayOwnedExt::into_data_parts(alprd);
+
+    let float_bits = match dtype.as_ptype() {
+        PType::F32 => 32u8,
+        PType::F64 => 64u8,
+        other => vortex_bail!("Expected f32 or f64 dtype, got {other}"),
+    };
+    let left_bit_width = float_bits - right_bit_width;
+    let left_ptype = part_ptype(left_bit_width)?;
+    let right_ptype = part_ptype(right_bit_width)?;
+
+    let dict_values = match left_ptype {
+        PType::U8 => {
+            let narrowed: Buffer<u8> = left_parts_dictionary
+                .iter()
+                .map(|&entry| {
+                    u8::try_from(entry)
+                        .vortex_expect("validated ALP-RD dictionary entry fits in u8")
+                })
+                .collect();
+            PrimitiveArray::new(narrowed, Validity::NonNullable).into_array()
+        }
+        PType::U16 => {
+            PrimitiveArray::new(left_parts_dictionary, Validity::NonNullable).into_array()
+        }
+        other => {
+            vortex_bail!("ALP-RD left part width {left_bit_width} mapped to unexpected {other}")
+        }
+    };
+
+    let left_validity = left_parts.validity()?;
+    let left_dict = DictArray::try_new(left_parts, dict_values)?.into_array();
+
+    let left_part = match left_parts_patches {
+        None => left_dict,
+        Some(_) if matches!(left_validity, Validity::AllInvalid) => left_dict,
+        Some(patches) => {
+            let patches = if left_ptype == PType::U16 {
+                patches
+            } else {
+                patches.map_values(|values| {
+                    values.cast(DType::Primitive(left_ptype, Nullability::NonNullable))
+                })?
+            };
+            let mut ctx = session.create_execution_ctx();
+            let patched =
+                Patched::from_array_and_patches(left_dict, &patches, &mut ctx)?.into_array();
+            // `Patched` replaces both value and validity, whereas `ALPRD` keeps `left_parts`'s
+            // validity unchanged even if an untrusted wire file patches a null row. Re-masking
+            // preserves exact `ALPRD` null semantics without eagerly executing `left_parts`.
+            if let Validity::Array(valid_mask) = left_validity {
+                MaskFn::try_new(patched, valid_mask)?.into_array()
+            } else {
+                patched
+            }
+        }
+    };
+
+    let right_part = if right_parts.dtype().as_ptype() == right_ptype {
+        right_parts
+    } else {
+        right_parts.cast(DType::Primitive(right_ptype, Nullability::NonNullable))?
+    };
+
+    Ok(BitSplit::try_new(
+        dtype,
+        0,
+        [left_bit_width, right_bit_width],
+        vec![left_part, right_part],
+    )?
+    .into_array())
 }

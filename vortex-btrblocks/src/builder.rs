@@ -12,6 +12,7 @@ use vortex_array::arrays::Masked;
 use vortex_array::arrays::patched::bool_patches_id;
 use vortex_array::arrays::patched::float_patches_id;
 use vortex_array::arrays::patched::integer_patches_id;
+use vortex_bit_split::bit_split_id;
 use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
 use vortex_fastlanes::bitpacked_v2_id;
 use vortex_fastlanes::for_v2_id;
@@ -145,10 +146,12 @@ impl CompressionMode {
     fn excluded_encodings(self) -> Vec<ArrayId> {
         match self {
             Self::All | Self::Default | Self::Compact => Vec::new(),
-            // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references,
-            // BitPacked arrays with per-block bit widths and Patched arrays have no CUDA decode
-            // kernel. Without Patched, patches stay inside the encodings, which CUDA decodes.
+            // Multi-part DecimalByteParts arrays, BitSplit arrays, FoR arrays with per-chunk
+            // references, BitPacked arrays with per-block bit widths and Patched arrays have no
+            // CUDA decode kernel. Without BitSplit and Patched, ALP-RD and patches stay in the
+            // legacy encodings, which CUDA decodes.
             Self::Cuda => vec![
+                bit_split_id(),
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
                 bitpacked_v2_id(),
@@ -829,6 +832,83 @@ mod tests {
                 refined.produced_encodings().contains(&patches_id),
                 unstable,
                 "{scheme:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// ALP-RD and wide decimals refine to `vortex.bit_split` when `UNSTABLE` is enabled, keep
+    /// `vortex.alprd` / `v1` / `v2` under `CORE` and `PREVIEW`, and stay off `vortex.bit_split` in
+    /// the CUDA preset.
+    #[rstest]
+    #[case::core(false, false)]
+    #[case::preview(true, false)]
+    #[case::unstable(false, true)]
+    #[case::preview_and_unstable(true, true)]
+    fn bit_split_schemes_follow_editions(
+        #[case] preview: bool,
+        #[case] unstable: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_fastlanes::initialize(&session);
+        vortex_alp::initialize(&session);
+        vortex_decimal_byte_parts::initialize(&session);
+        vortex_bit_split::initialize(&session);
+        session.arrays().register(Patched);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        if preview {
+            session.enable_edition(PREVIEW)?;
+        }
+        if unstable {
+            session.enable_edition(UNSTABLE)?;
+        }
+
+        let builder = BtrBlocksCompressorBuilder::from_session(&session);
+        let schemes = builder.allowed_schemes();
+
+        let alprd = schemes
+            .iter()
+            .find(|s| s.id() == float::ALPRDScheme.id())
+            .ok_or_else(|| vortex_err!("ALPRDScheme was dropped"))?;
+        assert_eq!(
+            alprd.produced_encodings().contains(&bit_split_id()),
+            unstable
+        );
+        assert_eq!(
+            alprd.produced_encodings().contains(&vortex_alp::ALPRD.id()),
+            !unstable
+        );
+
+        let decimal = schemes
+            .iter()
+            .find(|s| s.id() == DECIMAL_V1.id())
+            .ok_or_else(|| vortex_err!("DecimalScheme was dropped"))?;
+        assert_eq!(
+            decimal.produced_encodings().contains(&bit_split_id()),
+            unstable
+        );
+        assert_eq!(
+            decimal
+                .produced_encodings()
+                .contains(&decimal_byte_parts_v2_id()),
+            preview && !unstable
+        );
+
+        let cuda_schemes = builder.only_cuda_compatible().allowed_schemes();
+        for id in [float::ALPRDScheme.id(), DECIMAL_V1.id()] {
+            let scheme = cuda_schemes
+                .iter()
+                .find(|s| s.id() == id)
+                .ok_or_else(|| vortex_err!("{id:?} was dropped in CUDA preset"))?;
+            assert!(
+                !scheme.produced_encodings().contains(&bit_split_id()),
+                "CUDA preset must not emit bit_split for {id:?}"
             );
         }
         Ok(())

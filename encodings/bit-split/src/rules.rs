@@ -13,6 +13,7 @@ use vortex_array::arrays::Slice;
 use vortex_array::arrays::dict::TakeReduceAdaptor;
 use vortex_array::arrays::filter::FilterReduceAdaptor;
 use vortex_array::arrays::slice::SliceReduceAdaptor;
+use vortex_array::dtype::DType;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::optimizer::rules::ArrayReduceRule;
 use vortex_array::optimizer::rules::ReduceRuleSet;
@@ -27,6 +28,10 @@ use vortex_session::VortexSession;
 use crate::BitSplit;
 use crate::BitSplitArrayExt;
 use crate::BitSplitArraySlotsExt;
+use crate::decimal::assemble_decimal_scalar;
+use crate::decimal::decimal_lower_u64;
+use crate::decimal::decimal_msp_i64;
+use crate::layout::MAX_DECIMAL_LOWER_PARTS;
 use crate::layout::ptype_bit_width;
 use crate::layout::rotate_right_u64;
 use crate::split::bits_to_pvalue;
@@ -58,6 +63,22 @@ impl ArrayReduceRule<BitSplit> for BitSplitConstantRule {
         let remaining = array.remaining_parts();
         if !remaining.iter().all(|part| part.is::<Constant>()) {
             return Ok(None);
+        }
+
+        if let DType::Decimal(decimal_dtype, nullability) = *array.dtype() {
+            let msp = decimal_msp_i64(first_const.scalar());
+            let mut lower = [0u64; MAX_DECIMAL_LOWER_PARTS];
+            for (word, part) in lower.iter_mut().zip(remaining.iter()) {
+                *word = decimal_lower_u64(part.as_::<Constant>().scalar());
+            }
+            // Defer out-of-precision constants to execution rather than erroring inside the
+            // optimizer.
+            let Ok(scalar) =
+                assemble_decimal_scalar(msp, &lower[..remaining.len()], decimal_dtype, nullability)
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(ConstantArray::new(scalar, array.len()).into_array()));
         }
 
         let layout = array.layout();

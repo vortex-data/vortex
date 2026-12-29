@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use num_traits::ToPrimitive;
 use smallvec::SmallVec;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
@@ -10,6 +11,10 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
+use vortex_array::dtype::ToI256;
+use vortex_array::dtype::i256;
+use vortex_array::match_each_decimal_value;
+use vortex_array::scalar::DecimalValue;
 use vortex_array::scalar::PValue;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::compare::CompareKernel;
@@ -17,12 +22,15 @@ use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::BitSplit;
 use crate::BitSplitArrayExt;
 use crate::BitSplitArraySlotsExt;
+use crate::layout::DECIMAL_PART_BITS;
 use crate::layout::INLINE_PARTS;
+use crate::layout::MAX_DECIMAL_LOWER_PARTS;
 use crate::layout::low_bit_mask_u64;
 use crate::layout::part_ptype;
 use crate::layout::ptype_bit_width;
@@ -40,6 +48,16 @@ impl CompareKernel for BitSplit {
         let Some(rhs_const) = rhs.as_constant() else {
             return Ok(None);
         };
+
+        if lhs.dtype().is_decimal() {
+            let Some(rhs_decimal) = rhs_const.as_decimal_opt().and_then(|d| d.decimal_value())
+            else {
+                return Ok(None);
+            };
+            let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
+            return compare_decimal_constant(lhs, rhs_decimal, operator, nullability).map(Some);
+        }
+
         let Some(rhs_pvalue) = rhs_const.as_primitive_opt().and_then(|p| p.pvalue()) else {
             return Ok(None);
         };
@@ -101,6 +119,99 @@ impl CompareKernel for BitSplit {
 
         let answer = combine_part(lhs.first_part(), &rhs_parts[0], operator, answer)?;
         with_validity(answer, lhs.validity()?, nullability).map(Some)
+    }
+}
+
+/// Compares a wide decimal split into signed `i64` MSP + `u64` lower parts against a constant.
+///
+/// The MSP is the signed high word and the lower parts are unsigned 64-bit words, so value order
+/// is the lexicographic order of the parts.
+fn compare_decimal_constant(
+    lhs: ArrayView<'_, BitSplit>,
+    rhs_decimal: DecimalValue,
+    operator: CompareOperator,
+    nullability: Nullability,
+) -> VortexResult<ArrayRef> {
+    let remaining = lhs.remaining_parts();
+    let constant = match_each_decimal_value!(rhs_decimal, |value| {
+        value
+            .to_i256()
+            .vortex_expect("every DecimalValue fits in i256")
+    });
+
+    let split = match split_decimal_constant(constant, remaining.len()) {
+        Ok(split) => split,
+        Err(sign) => {
+            let answer =
+                ConstantArray::new(unconvertible_value(sign, operator, nullability), lhs.len());
+            return with_validity(answer.into_array(), lhs.validity()?, nullability);
+        }
+    };
+
+    let last = remaining.len() - 1;
+    let mut answer = compare_part(&remaining[last], &Scalar::from(split.words[last]), operator)?;
+    for rev_idx in (0..last).rev() {
+        answer = combine_part(
+            &remaining[rev_idx],
+            &Scalar::from(split.words[rev_idx]),
+            operator,
+            answer,
+        )?;
+    }
+    let msp_scalar = Scalar::primitive(split.msp, nullability);
+    let answer = combine_part(lhs.first_part(), &msp_scalar, operator, answer)?;
+
+    // Only slot 0 is nullable; restore validity after Kleene combination with non-nullable parts.
+    with_validity(answer, lhs.validity()?, nullability)
+}
+
+#[derive(Clone, Copy)]
+enum OverflowSign {
+    Positive,
+    Negative,
+}
+
+struct SplitDecimalConstant {
+    msp: i64,
+    words: SmallVec<[u64; MAX_DECIMAL_LOWER_PARTS]>,
+}
+
+fn split_decimal_constant(
+    constant: i256,
+    lower_parts: usize,
+) -> Result<SplitDecimalConstant, OverflowSign> {
+    let sign = if constant > i256::from(0i64) {
+        OverflowSign::Positive
+    } else {
+        OverflowSign::Negative
+    };
+    let shifted = |bits: usize| constant >> i256::from(bits as i64);
+    let part_bits = usize::from(DECIMAL_PART_BITS);
+
+    let msp = shifted(part_bits * lower_parts).to_i64().ok_or(sign)?;
+    let words = (0..lower_parts)
+        .map(|index| {
+            let (low, _) = shifted(part_bits * (lower_parts - 1 - index)).to_parts();
+            u64::try_from(low & 0xFFFF_FFFF_FFFF_FFFF).vortex_expect("masked to 64 bits")
+        })
+        .collect();
+    Ok(SplitDecimalConstant { msp, words })
+}
+
+fn unconvertible_value(
+    sign: OverflowSign,
+    operator: CompareOperator,
+    nullability: Nullability,
+) -> Scalar {
+    match operator {
+        CompareOperator::Eq => Scalar::bool(false, nullability),
+        CompareOperator::NotEq => Scalar::bool(true, nullability),
+        CompareOperator::Gt | CompareOperator::Gte => {
+            Scalar::bool(matches!(sign, OverflowSign::Negative), nullability)
+        }
+        CompareOperator::Lt | CompareOperator::Lte => {
+            Scalar::bool(matches!(sign, OverflowSign::Positive), nullability)
+        }
     }
 }
 
@@ -176,14 +287,21 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::i256;
+    use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::compare::CompareKernel;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
@@ -294,6 +412,56 @@ mod tests {
             )?
             .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_compare_wide_decimal_all_ops_and_overflow() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(76, 2);
+        let validity = Validity::from_iter([true, false, true, true, true]);
+        // Only 1 lower part on i256, so constants beyond i128 exercise unconvertible overflow.
+        let msp = PrimitiveArray::new(buffer![-1i64, 0, 0, 1, 1], validity.clone()).into_array();
+        let lower = buffer![u64::MAX, 99, 5, 0, 1].into_array();
+        let encoded = BitSplit::try_new_decimal(msp, vec![lower], dtype)?;
+        let baseline = DecimalArray::new(
+            Buffer::from(vec![
+                i256::from_i128(-1),
+                i256::ZERO,
+                i256::from_i128(5),
+                i256::from_i128(1i128 << 64),
+                i256::from_i128((1i128 << 64) + 1),
+            ]),
+            dtype,
+            validity,
+            &mut ctx,
+        );
+
+        let pivots = [
+            DecimalValue::I256(i256::from_parts(0, -(1i128 << 100))),
+            DecimalValue::I256(i256::from_i128(-1)),
+            DecimalValue::I256(i256::from_i128(5)),
+            DecimalValue::I256(i256::from_i128(1i128 << 64)),
+            DecimalValue::I256(i256::from_parts(0, 1i128 << 100)),
+        ];
+        for pivot in pivots {
+            let rhs = ConstantArray::new(
+                Scalar::decimal(pivot, dtype, Nullability::NonNullable),
+                baseline.len(),
+            )
+            .into_array();
+            for op in ALL_OPS {
+                let actual =
+                    <BitSplit as CompareKernel>::compare(encoded.as_view(), &rhs, op, &mut ctx)?
+                        .expect("wide decimal compare must engage");
+                let expected = baseline.clone().into_array().compare(
+                    rhs.clone(),
+                    op,
+                    CompareMode::TOTAL_ORDER,
+                )?;
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
+        }
         Ok(())
     }
 }

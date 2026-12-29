@@ -11,6 +11,8 @@ use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::dtype::DecimalType;
+use vortex_bit_split::BitSplit;
+use vortex_bit_split::bit_split_id;
 pub use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
@@ -33,6 +35,7 @@ use crate::Scheme;
 enum DecimalSchemeMode {
     V1,
     V2,
+    BitSplit,
 }
 
 /// The decimal scheme that only produces v1-compatible DBP arrays (does not compress wide
@@ -43,16 +46,21 @@ pub(crate) static DECIMAL_V1: DecimalScheme = DecimalScheme::v1();
 /// decimals).
 pub(crate) static DECIMAL_V2: DecimalScheme = DecimalScheme::v2();
 
+/// The decimal scheme that produces v1 DBP arrays for single-part decimals and `vortex.bit_split`
+/// arrays for wide decimals.
+pub(crate) static DECIMAL_BIT_SPLIT: DecimalScheme = DecimalScheme::bit_split();
+
 /// Compression scheme for decimal arrays via byte-part decomposition.
 ///
 /// Uses the [part layout](vortex_decimal_byte_parts) and wraps each MSP whose valid values fit a
 /// narrower integer in an integer [`WidenArray`], including MSPs next to lower parts.
 ///
 /// The v1 mode leaves an array canonical when a valid value needs lower parts. Single-part
-/// arrays serialize as v1 in either mode, while arrays with lower parts serialize as v2.
+/// arrays serialize as v1 in every mode. Multi-part wide decimals serialize as `vortex.bit_split`
+/// in bit-split mode and as `vortex.decimal_byte_parts.v2` in v2 mode.
 ///
-/// The default uses v1. [`refine`](Scheme::refine) picks v2 when the v2 ID is allowed and v1
-/// otherwise.
+/// The default uses v1. [`refine`](Scheme::refine) picks `vortex.bit_split` when that ID is
+/// allowed, v2 when the v2 ID is allowed, and v1 otherwise.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct DecimalScheme {
     mode: DecimalSchemeMode,
@@ -68,10 +76,19 @@ impl DecimalScheme {
         }
     }
 
-    /// Creates a decimal scheme configured for v2, allowing splitting of wide decimals.
+    /// Creates a decimal scheme configured for v2, allowing splitting of wide decimals under
+    /// `vortex.decimal_byte_parts.v2`.
     pub const fn v2() -> Self {
         Self {
             mode: DecimalSchemeMode::V2,
+        }
+    }
+
+    /// Creates a decimal scheme configured to emit `vortex.bit_split` for wide decimals and
+    /// `vortex.decimal_byte_parts` (v1) for single-part decimals.
+    pub const fn bit_split() -> Self {
+        Self {
+            mode: DecimalSchemeMode::BitSplit,
         }
     }
 }
@@ -97,22 +114,25 @@ impl Scheme for DecimalScheme {
             DecimalSchemeMode::V2 => {
                 vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()]
             }
+            DecimalSchemeMode::BitSplit => vec![decimal_byte_parts_v1_id(), bit_split_id()],
         }
     }
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&decimal_byte_parts_v2_id()) {
+        if allowed(&bit_split_id()) {
+            &DECIMAL_BIT_SPLIT
+        } else if allowed(&decimal_byte_parts_v2_id()) {
             &DECIMAL_V2
         } else {
             &DECIMAL_V1
         }
     }
 
-    /// Children: msp=0, then up to three lower parts in v2 mode.
+    /// Children: msp=0, then up to three lower parts in multi-part modes.
     fn num_children(&self) -> usize {
         match self.mode {
             DecimalSchemeMode::V1 => 1,
-            DecimalSchemeMode::V2 => 4,
+            DecimalSchemeMode::V2 | DecimalSchemeMode::BitSplit => 4,
         }
     }
 
@@ -186,6 +206,7 @@ impl Scheme for DecimalScheme {
         );
 
         let decimal_dtype = decimal.decimal_dtype();
+        let mode = self.mode;
         Ok(Encoded::new(children, Vec::new(), move |children, _| {
             let [msp] = children.compressed()?;
             let msp = WidenArray::from_stored_integer(msp, logical_dtype)?;
@@ -193,8 +214,13 @@ impl Scheme for DecimalScheme {
             let lower_parts = (0..num_lower_parts)
                 .map(|_| children.compressed::<1>().map(|[part]| part))
                 .collect::<VortexResult<Vec<_>>>()?;
-            DecimalByteParts::try_new_with_lower_parts(msp, lower_parts, decimal_dtype)
-                .map(IntoArray::into_array)
+            if !lower_parts.is_empty() && mode == DecimalSchemeMode::BitSplit {
+                BitSplit::try_new_decimal(msp, lower_parts, decimal_dtype)
+                    .map(IntoArray::into_array)
+            } else {
+                DecimalByteParts::try_new_with_lower_parts(msp, lower_parts, decimal_dtype)
+                    .map(IntoArray::into_array)
+            }
         }))
     }
 }
@@ -218,12 +244,14 @@ mod tests {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::validity::Validity;
+    use vortex_bit_split::bit_split_id;
     use vortex_buffer::Buffer;
     use vortex_compressor::CascadingCompressor;
     use vortex_decimal_byte_parts::decimal_byte_parts_v1_id;
     use vortex_decimal_byte_parts::decimal_byte_parts_v2_id;
     use vortex_error::VortexResult;
 
+    use super::DECIMAL_BIT_SPLIT;
     use super::DECIMAL_V1;
     use super::DECIMAL_V2;
     use super::DecimalDictScheme;
@@ -269,29 +297,29 @@ mod tests {
         Ok(())
     }
 
-    /// Both variants refine to v2 exactly when the v2 ID is allowed.
+    /// All variants refine to `bit_split` when `bit_split` is allowed, else `v2` when `v2` is
+    /// allowed, else `v1`.
     #[rstest]
-    #[case::neither(false, false, false)]
-    #[case::v1(true, false, false)]
-    #[case::v2_only(false, true, true)]
-    #[case::both(true, true, true)]
-    fn refine_picks_v2_when_v2_id_is_allowed(
+    #[case::neither(false, false, false, vec![decimal_byte_parts_v1_id()])]
+    #[case::v1(true, false, false, vec![decimal_byte_parts_v1_id()])]
+    #[case::v2_only(false, true, false, vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()])]
+    #[case::v1_and_v2(true, true, false, vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()])]
+    #[case::bit_split(true, false, true, vec![decimal_byte_parts_v1_id(), bit_split_id()])]
+    #[case::all(true, true, true, vec![decimal_byte_parts_v1_id(), bit_split_id()])]
+    fn refine_picks_widest_allowed_mode(
         #[case] allow_v1: bool,
         #[case] allow_v2: bool,
-        #[case] expect_v2: bool,
-        #[values(&DECIMAL_V1, &DECIMAL_V2)] scheme: &'static dyn Scheme,
+        #[case] allow_bit_split: bool,
+        #[case] expected: Vec<ArrayId>,
+        #[values(&DECIMAL_V1, &DECIMAL_V2, &DECIMAL_BIT_SPLIT)] scheme: &'static dyn Scheme,
     ) {
         let allowed = |id: &ArrayId| {
             (allow_v1 && *id == decimal_byte_parts_v1_id())
                 || (allow_v2 && *id == decimal_byte_parts_v2_id())
+                || (allow_bit_split && *id == bit_split_id())
         };
         let refined = scheme.refine(&allowed);
         assert_eq!(refined.id(), scheme.id());
-        let expected = if expect_v2 {
-            vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()]
-        } else {
-            vec![decimal_byte_parts_v1_id()]
-        };
         assert_eq!(refined.produced_encodings(), expected);
     }
 }

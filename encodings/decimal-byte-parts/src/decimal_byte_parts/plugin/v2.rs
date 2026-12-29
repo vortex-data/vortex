@@ -20,15 +20,15 @@
 //! metadata field that changes the decoded values needs a new ID.
 
 use prost::Message as _;
-use vortex_array::Array;
 use vortex_array::ArrayDeserialization;
-use vortex_array::ArrayParts;
+use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
-use vortex_array::ArraySlots;
 use vortex_array::ArrayView;
+use vortex_array::IntoArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::PType;
+use vortex_bit_split::BitSplit;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -37,9 +37,7 @@ use vortex_session::VortexSession;
 
 use super::decimal_byte_parts_v2_id;
 use crate::DecimalByteParts;
-use crate::DecimalBytePartsArray;
 use crate::DecimalBytePartsArraySlotsExt;
-use crate::DecimalBytePartsData;
 use crate::decimal_byte_parts::LOWER_PART_DTYPE;
 use crate::decimal_byte_parts::MAX_LOWER_PARTS;
 
@@ -85,7 +83,7 @@ pub(super) fn serialize(
 pub(super) fn deserialize(
     parts: ArrayDeserialization<'_>,
     session: &VortexSession,
-) -> VortexResult<DecimalBytePartsArray> {
+) -> VortexResult<ArrayRef> {
     // NB: Node buffers and children after the declared ones are optional extensions, so they are
     // ignored. See the module documentation.
     let metadata = DecimalBytePartsV2Metadata::decode(parts.metadata)?;
@@ -119,25 +117,18 @@ pub(super) fn deserialize(
     );
     let msp_dtype = DType::Primitive(msp_ptype, parts.dtype.nullability());
 
-    let mut slots = ArraySlots::with_capacity(declared_child_count);
     let msp = parts.children.get(0, &msp_dtype, parts.len)?;
-    slots.push(Some(super::read_msp(msp, decimal_dtype, session)?));
+    let msp = super::read_msp(msp, decimal_dtype, session)?;
+    let mut lower_parts = Vec::with_capacity(lower_part_count);
     for (idx, raw_ptype) in metadata.lower_part_ptypes.into_iter().enumerate() {
         let ptype = PType::try_from(raw_ptype).map_err(|_| {
             vortex_err!("lower part {idx} must have a valid PType, got {raw_ptype}")
         })?;
         vortex_ensure_eq!(ptype, PType::U64, "lower part {idx} ptype");
-        slots.push(Some(parts.children.get(
-            1 + idx,
-            &LOWER_PART_DTYPE,
-            parts.len,
-        )?));
+        lower_parts.push(parts.children.get(1 + idx, &LOWER_PART_DTYPE, parts.len)?);
     }
-    Array::try_from_parts(ArrayParts::new(
-        DecimalByteParts,
-        parts.dtype.clone(),
-        parts.len,
-        DecimalBytePartsData,
-        slots,
-    ))
+
+    // Multi-part v2 arrays decode into the unified `BitSplit` in-memory representation while
+    // preserving the exact v2 wire contract validated above.
+    Ok(BitSplit::try_new_decimal(msp, lower_parts, decimal_dtype)?.into_array())
 }

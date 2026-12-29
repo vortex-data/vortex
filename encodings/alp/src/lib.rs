@@ -115,7 +115,7 @@ pub(crate) fn sample_valid_values<T: Copy>(
 /// Initialize ALP encoding in the given session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(ALP, ALP);
-    session.register_array(ALPRD, ALPRD);
+    session.register_array(ALPRDToBitSplitPlugin, ALPRD);
     alp::initialize(session);
     alp_rd::initialize(session);
 

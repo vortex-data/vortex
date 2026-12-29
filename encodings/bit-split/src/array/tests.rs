@@ -9,15 +9,20 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
+use vortex_array::dtype::i256;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::patches::Patches;
 use vortex_array::scalar::Scalar;
@@ -359,6 +364,86 @@ fn test_execution_paths_valid_and_invalid() -> VortexResult<()> {
         },
         ExpectedOutcome::Error,
         &mut ctx,
+    );
+    Ok(())
+}
+
+#[test]
+fn test_decimal_i128_i256_widen_take_and_constant_fold() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // Nullable i128 with narrowed Widen MSP and take keeping Widen at the top of slot 0.
+    let dtype_128 = DecimalDType::new(38, 2);
+    let validity = Validity::from_iter([true, false, true, true]);
+    let narrow_msp = PrimitiveArray::new(buffer![-1i8, 0, 1, 2], validity.clone()).into_array();
+    let widen_msp = WidenArray::try_new(
+        narrow_msp,
+        DType::Primitive(PType::I64, Nullability::Nullable),
+    )?
+    .into_array();
+    let lower = buffer![u64::MAX, 42, 7, 0].into_array();
+    let dec128 = BitSplit::try_new_decimal(widen_msp, vec![lower], dtype_128)?.into_array();
+
+    let expected_128 = DecimalArray::new(
+        Buffer::from(vec![
+            (-1i128 << 64) | i128::from(u64::MAX),
+            0,
+            (1i128 << 64) | 7,
+            2i128 << 64,
+        ]),
+        dtype_128,
+        validity,
+        &mut ctx,
+    );
+    assert_arrays_eq!(dec128, expected_128, &mut ctx);
+    for row in 0..4 {
+        assert_eq!(
+            dec128.execute_scalar(row, &mut ctx)?,
+            expected_128.execute_scalar(row, &mut ctx)?
+        );
+    }
+
+    let indices = buffer![3u32, 0, 2, 1].into_array();
+    let taken = dec128.take(indices.clone())?.optimize_ctx(&SESSION)?;
+    assert!(taken.is::<BitSplit>());
+    assert!(taken.as_::<BitSplit>().first_part().is::<Widen>());
+    assert_arrays_eq!(taken, expected_128.into_array().take(indices)?, &mut ctx);
+
+    // Sign-extended i256 with only 1 lower part + Constant lower part.
+    let dtype_256 = DecimalDType::new(76, 0);
+    let msp_256 = buffer![-2i64, 0, 3].into_array();
+    let const_lower = ConstantArray::new(99u64, 3).into_array();
+    let dec256 = BitSplit::try_new_decimal(msp_256, vec![const_lower], dtype_256)?.into_array();
+    let expected_256 = DecimalArray::new(
+        Buffer::from(vec![
+            i256::from_i128((-2i128 << 64) | 99),
+            i256::from_i128(99),
+            i256::from_i128((3i128 << 64) | 99),
+        ]),
+        dtype_256,
+        Validity::NonNullable,
+        &mut ctx,
+    );
+    assert_arrays_eq!(dec256, expected_256, &mut ctx);
+
+    // All-constant wide decimal folds via BitSplitConstantRule.
+    let const_dec = BitSplit::try_new_decimal(
+        ConstantArray::new(1i64, 4).into_array(),
+        vec![ConstantArray::new(5u64, 4).into_array()],
+        dtype_128,
+    )?
+    .into_array()
+    .optimize_ctx(&SESSION)?;
+    assert!(const_dec.is::<Constant>());
+    assert_arrays_eq!(
+        const_dec,
+        DecimalArray::new(
+            Buffer::from(vec![(1i128 << 64) | 5; 4]),
+            dtype_128,
+            Validity::NonNullable,
+            &mut ctx,
+        ),
+        &mut ctx
     );
     Ok(())
 }
