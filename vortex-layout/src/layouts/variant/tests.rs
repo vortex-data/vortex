@@ -1012,3 +1012,57 @@ async fn schema_drift_triggers_resample_and_splits_runs() -> VortexResult<()> {
     assert_arrays_eq!(actual, input, &mut ctx);
     Ok(())
 }
+
+#[test]
+fn lazy_variant_reader_retries_after_transient_dtype_error() -> VortexResult<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use crate::segments::SegmentFuture;
+    use crate::segments::SegmentId;
+
+    struct FailOnceDtypeSegment {
+        inner: Arc<dyn SegmentSource>,
+        target: SegmentId,
+        failed: AtomicBool,
+    }
+
+    impl SegmentSource for FailOnceDtypeSegment {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.target && !self.failed.swap(true, Ordering::SeqCst) {
+                return async { Err(vortex_err!("transient dtype segment read error")) }.boxed();
+            }
+            self.inner.request(id)
+        }
+    }
+
+    let core = ConstantArray::new(Scalar::variant(Scalar::from(42i32)), 2).into_array();
+    let shredded = PrimitiveArray::from_option_iter([Some(42i32), Some(42)]).into_array();
+    let expected = VariantArray::try_new(core, Some(shredded))?.into_array();
+    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let strategy = VariantStrategy::new(
+        Arc::new(StructStrategy::new(Arc::clone(&flat), Arc::clone(&flat))),
+        flat,
+    );
+    let (segments, decoded) = write_and_reload(expected.clone(), &strategy)?;
+    let dtype_segment = decoded.as_::<Variant>().shredded_dtype_segment();
+
+    let source: Arc<dyn SegmentSource> = Arc::new(FailOnceDtypeSegment {
+        inner: Arc::new(segments),
+        target: dtype_segment,
+        failed: AtomicBool::new(false),
+    });
+    let reader = decoded.new_reader("".into(), source, &SESSION, &Default::default())?;
+    let root_expr = root().bind(reader.dtype())?;
+
+    // First evaluation fails transiently when reading the shredded dtype segment.
+    let first = reader.projection_evaluation(&(0..2), &root_expr, MaskFuture::new_true(2))?;
+    assert!(block_on(|_| first).is_err());
+
+    // Subsequent evaluation on the same cached reader retries and succeeds.
+    let second = reader.projection_evaluation(&(0..2), &root_expr, MaskFuture::new_true(2))?;
+    let out = block_on(|_| second)?;
+    let mut ctx = SESSION.create_execution_ctx();
+    assert_arrays_eq!(out, expected, &mut ctx);
+    Ok(())
+}

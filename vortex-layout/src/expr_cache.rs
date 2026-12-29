@@ -76,6 +76,32 @@ impl<V> WeakExprCache<V> {
             .clone()
     }
 
+    /// Returns the cached value for `expr`, inserting the `Ok` result of `init()` on a miss.
+    ///
+    /// Errors from `init` are not cached.
+    pub fn try_get_or_insert_with<E>(
+        &self,
+        expr: &BoundExpression,
+        init: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E>
+    where
+        V: Clone,
+    {
+        if let Some(entry) = self.map.get(expr as &dyn ExactKey) {
+            return Ok(entry.value().clone());
+        }
+
+        self.maybe_evict();
+        match self.map.entry(WeakBoundExprKey::new(expr)) {
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => {
+                let value = init()?;
+                entry.insert(value.clone());
+                Ok(value)
+            }
+        }
+    }
+
     /// Returns the cached value for `expr` if present and accepted by `is_valid`, otherwise
     /// builds a replacement with `init()` outside the shard lock and inserts or replaces the
     /// entry if it is still absent or invalid.

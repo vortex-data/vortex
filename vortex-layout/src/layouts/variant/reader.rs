@@ -31,6 +31,7 @@ use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::RowSplits;
 use crate::SplitRange;
+use crate::layouts::SharedFutureSlot;
 use crate::layouts::columnar::ColumnarReader;
 use crate::segments::SegmentSource;
 
@@ -43,7 +44,8 @@ struct VariantReaderInner {
     session: VortexSession,
     ctx: LayoutReaderContext,
     /// Shared future that fetches the shredded dtype segment once and builds the columnar reader.
-    reader_fut: OnceLock<SharedColumnarReader>,
+    /// Retries automatically if a previous attempt failed with a transient error.
+    reader_fut: SharedFutureSlot<Arc<ColumnarReader>>,
     /// Populated once the columnar reader has been constructed, for synchronous fast paths.
     ready_reader: OnceLock<Arc<ColumnarReader>>,
     /// Lazily constructed reader for the core child, used by `register_splits` before the
@@ -53,39 +55,37 @@ struct VariantReaderInner {
 
 impl VariantReaderInner {
     fn reader_future(self: &Arc<Self>) -> SharedColumnarReader {
-        self.reader_fut
-            .get_or_init(|| {
-                let layout = self.layout.clone();
-                let name = Arc::clone(&self.name);
-                let segment_source = Arc::clone(&self.segment_source);
-                let session = self.session.clone();
-                let ctx = self.ctx.clone();
-                // Weak reference avoids an `Arc` cycle (`reader_fut` -> future -> `self`)
-                // if a scan is cancelled while the dtype segment read is pending.
-                let weak = Arc::downgrade(self);
-                async move {
-                    let storage_dtype = layout
-                        .load_storage_dtype(segment_source.as_ref(), &session)
-                        .await?;
-                    let reader = Arc::new(ColumnarReader::try_new(
-                        &layout,
-                        storage_dtype,
-                        Some(layout.data().projection()?),
-                        name,
-                        segment_source,
-                        &session,
-                        &ctx,
-                    )?);
-                    if let Some(inner) = weak.upgrade() {
-                        let _ready = inner.ready_reader.get_or_init(|| Arc::clone(&reader));
-                    }
-                    Ok(reader)
+        self.reader_fut.get_or_init(|| {
+            let layout = self.layout.clone();
+            let name = Arc::clone(&self.name);
+            let segment_source = Arc::clone(&self.segment_source);
+            let session = self.session.clone();
+            let ctx = self.ctx.clone();
+            // Weak reference avoids an `Arc` cycle (`reader_fut` -> future -> `self`)
+            // if a scan is cancelled while the dtype segment read is pending.
+            let weak = Arc::downgrade(self);
+            async move {
+                let storage_dtype = layout
+                    .load_storage_dtype(segment_source.as_ref(), &session)
+                    .await?;
+                let reader = Arc::new(ColumnarReader::try_new(
+                    &layout,
+                    storage_dtype,
+                    Some(layout.data().projection()?),
+                    name,
+                    segment_source,
+                    &session,
+                    &ctx,
+                )?);
+                if let Some(inner) = weak.upgrade() {
+                    let _ready = inner.ready_reader.get_or_init(|| Arc::clone(&reader));
                 }
-                .map(|res| res.map_err(Arc::new))
-                .boxed()
-                .shared()
-            })
-            .clone()
+                Ok(reader)
+            }
+            .map(|res| res.map_err(Arc::new))
+            .boxed()
+            .shared()
+        })
     }
 
     fn core_reader(&self) -> VortexResult<&LayoutReaderRef> {
@@ -127,7 +127,7 @@ impl VariantReader {
                 segment_source,
                 session,
                 ctx,
-                reader_fut: OnceLock::new(),
+                reader_fut: SharedFutureSlot::new(),
                 ready_reader: OnceLock::new(),
                 core_reader: OnceLock::new(),
             }),

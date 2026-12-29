@@ -62,11 +62,11 @@ pub struct VortexFile {
     usage: Option<Arc<ScanUsage>>,
 }
 
-/// What repeated V2 scans of a file share: its segment locations, read from the footer once, and
-/// the plan state derived from them.
+/// What repeated V2 scans of a file share: its segment locations, computed lazily on first V2
+/// scan, and the plan state derived from them.
 #[derive(Clone)]
 struct FileScanCache {
-    locations: Arc<[SegmentLocation]>,
+    locations: Arc<OnceLock<Arc<[SegmentLocation]>>>,
     plans: ScanCache,
 }
 
@@ -121,7 +121,7 @@ impl VortexFile {
     /// [`scan_file`](Self::scan_file) will share its segment locations and a [`ScanCache`].
     pub fn with_caching(self) -> Self {
         let scan_cache = FileScanCache {
-            locations: self.footer.segment_locations(),
+            locations: Arc::new(OnceLock::new()),
             plans: ScanCache::default(),
         };
         Self {
@@ -281,7 +281,14 @@ impl VortexFile {
     /// With [caching](Self::with_caching), every returned [`ScanFile`] shares one [`ScanCache`].
     pub fn scan_file(&self) -> ScanFile {
         let (locations, cache) = match &self.scan_cache {
-            Some(cache) => (Arc::clone(&cache.locations), Some(cache.plans.clone())),
+            Some(cache) => (
+                Arc::clone(
+                    cache
+                        .locations
+                        .get_or_init(|| self.footer.segment_locations()),
+                ),
+                Some(cache.plans.clone()),
+            ),
             None => (self.footer.segment_locations(), None),
         };
         ScanFile {
