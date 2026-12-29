@@ -303,26 +303,7 @@ impl Block<'_> {
         let words =
             unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u32>(), dst.len()) };
         self.unpack_u32(words);
-        let tz = d.tz;
-        if tz == 0 {
-            for q in words {
-                let u = *q;
-                let mask = (((u ^ (1u32 << 31)) as i32) >> 31) as u32 | (1u32 << 31);
-                *q = u ^ mask;
-            }
-        } else {
-            let width_mask = u32::MAX >> tz;
-            let top_bit = 1u32 << (31 - tz);
-            for q in words {
-                let u = *q;
-                let mask = if (u & top_bit) == 0 {
-                    width_mask
-                } else {
-                    top_bit
-                };
-                *q = (u ^ mask) << tz;
-            }
-        }
+        unorder_f32_inplace(words, d.tz);
     }
 
     pub(super) fn unpack_f16(&self, dst: &mut [f16]) {
@@ -332,9 +313,37 @@ impl Block<'_> {
         let words =
             unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), dst.len()) };
         self.unpack_u16(words);
-        let tz = d.tz;
-        let width_mask = u16::MAX >> tz;
-        let top_bit = 1u16 << (15 - tz);
+        unorder_f16_inplace(words, d.tz);
+    }
+}
+
+#[inline]
+fn unorder_f32_inplace(words: &mut [u32], tz: u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F support was checked at runtime.
+            return unsafe { avx512::unorder_f32_inplace(words, tz) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was checked at runtime.
+            return unsafe { avx2::unorder_f32_inplace(words, tz) };
+        }
+    }
+    unorder_f32_scalar(words, tz);
+}
+
+#[inline]
+fn unorder_f32_scalar(words: &mut [u32], tz: u8) {
+    if tz == 0 {
+        for q in words {
+            let u = *q;
+            let mask = (((u ^ (1u32 << 31)) as i32) >> 31) as u32 | (1u32 << 31);
+            *q = u ^ mask;
+        }
+    } else {
+        let width_mask = u32::MAX >> tz;
+        let top_bit = 1u32 << (31 - tz);
         for q in words {
             let u = *q;
             let mask = if (u & top_bit) == 0 {
@@ -348,7 +357,53 @@ impl Block<'_> {
 }
 
 #[inline]
+fn unorder_f16_inplace(words: &mut [u16], tz: u8) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: AVX-512F and AVX-512BW support were checked at runtime.
+            return unsafe { avx512::unorder_f16_inplace(words, tz) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was checked at runtime.
+            return unsafe { avx2::unorder_f16_inplace(words, tz) };
+        }
+    }
+    unorder_f16_scalar(words, tz);
+}
+
+#[inline]
+fn unorder_f16_scalar(words: &mut [u16], tz: u8) {
+    let width_mask = u16::MAX >> tz;
+    let top_bit = 1u16 << (15 - tz);
+    for q in words {
+        let u = *q;
+        let mask = if (u & top_bit) == 0 {
+            width_mask
+        } else {
+            top_bit
+        };
+        *q = (u ^ mask) << tz;
+    }
+}
+
+#[inline]
 fn max_id(ids: &[u8]) -> u8 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: AVX-512F and AVX-512BW support were checked at runtime.
+            return unsafe { avx512::max_id(ids) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was checked at runtime.
+            return unsafe { avx2::max_id(ids) };
+        }
+    }
     ids.iter().copied().fold(0u8, u8::max)
 }
 
@@ -363,10 +418,9 @@ fn lane_bits_pow2(ids: &[u8]) -> ([u64; 4], u8) {
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
         {
-            // SAFETY: AVX-512 F, BW, and VBMI were checked at runtime.
-            return unsafe { avx512_vbmi::lane_bits_pow2(ids) };
+            // SAFETY: AVX-512F and AVX-512BW were checked at runtime.
+            return unsafe { avx512::lane_bits_pow2(ids) };
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support was checked at runtime.
@@ -394,12 +448,17 @@ fn lane_bits_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8) {
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
         {
-            // SAFETY: AVX-512 F, BW, and VBMI were checked at runtime.
-            return unsafe { avx512_vbmi::lane_bits_table(ids, eb, bins) };
+            if std::arch::is_x86_feature_detected!("avx512vbmi") {
+                // SAFETY: AVX-512 F, BW, and VBMI were checked at runtime.
+                return unsafe { avx512::lane_bits_table_vbmi(ids, eb, bins) };
+            }
+            if bins <= 64 {
+                // SAFETY: AVX-512 F and BW were checked at runtime; callers reject `max >= bins`.
+                return unsafe { avx512::lane_bits_table_bw(ids, eb, bins) };
+            }
         }
-        if bins <= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 support was checked at runtime; callers reject any returned `max >= bins`.
             return unsafe { avx2::lane_bits_table(ids, eb, bins) };
         }
@@ -561,11 +620,19 @@ mod neon {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-mod avx512_vbmi {
+mod avx512 {
     use std::arch::x86_64::__m512i;
+    use std::arch::x86_64::_mm_cvtsi32_si128;
+    use std::arch::x86_64::_mm_cvtsi128_si32;
+    use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_max_epu8;
     use std::arch::x86_64::_mm_setr_epi8;
+    use std::arch::x86_64::_mm_srli_si128;
     use std::arch::x86_64::_mm512_add_epi32;
+    use std::arch::x86_64::_mm512_and_si512;
     use std::arch::x86_64::_mm512_broadcast_i32x4;
+    use std::arch::x86_64::_mm512_castsi512_si128;
+    use std::arch::x86_64::_mm512_extracti32x4_epi32;
     use std::arch::x86_64::_mm512_loadu_si512;
     use std::arch::x86_64::_mm512_madd_epi16;
     use std::arch::x86_64::_mm512_maddubs_epi16;
@@ -576,17 +643,132 @@ mod avx512_vbmi {
     use std::arch::x86_64::_mm512_permutexvar_epi8;
     use std::arch::x86_64::_mm512_set1_epi8;
     use std::arch::x86_64::_mm512_set1_epi16;
+    use std::arch::x86_64::_mm512_set1_epi32;
     use std::arch::x86_64::_mm512_setzero_si512;
     use std::arch::x86_64::_mm512_shuffle_epi8;
+    use std::arch::x86_64::_mm512_sll_epi16;
+    use std::arch::x86_64::_mm512_sll_epi32;
+    use std::arch::x86_64::_mm512_slli_epi16;
+    use std::arch::x86_64::_mm512_srai_epi16;
+    use std::arch::x86_64::_mm512_srai_epi32;
     use std::arch::x86_64::_mm512_storeu_si512;
     use std::arch::x86_64::_mm512_subs_epu8;
+    use std::arch::x86_64::_mm512_ternarylogic_epi32;
 
     use super::lane_bits_scalar;
+    use super::unorder_f16_scalar;
+    use super::unorder_f32_scalar;
 
     const FLUSH_CHUNKS: usize = 65_536;
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[target_feature(enable = "avx512f")]
+    fn hmax_u8(v: __m512i) -> u8 {
+        let m0 = _mm_max_epu8(_mm512_castsi512_si128(v), _mm512_extracti32x4_epi32::<1>(v));
+        let m1 = _mm_max_epu8(
+            _mm512_extracti32x4_epi32::<2>(v),
+            _mm512_extracti32x4_epi32::<3>(v),
+        );
+        let m = _mm_max_epu8(m0, m1);
+        let m = _mm_max_epu8(m, _mm_srli_si128::<8>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<4>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<2>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<1>(m));
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            _mm_cvtsi128_si32(m) as u8
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn unorder_f32_inplace(words: &mut [u32], tz: u8) {
+        let (chunks, tail) = words.as_chunks_mut::<16>();
+        let sign = _mm512_set1_epi32(i32::MIN);
+        // SAFETY: AVX-512F is enabled and each chunk holds 16 `u32`s (64 bytes).
+        unsafe {
+            if tz == 0 {
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm512_loadu_si512(p);
+                    let out =
+                        _mm512_ternarylogic_epi32::<0x4B>(u, _mm512_srai_epi32::<31>(u), sign);
+                    _mm512_storeu_si512(p, out);
+                }
+            } else {
+                let shift = _mm_cvtsi32_si128(i32::from(tz));
+                #[expect(clippy::cast_possible_wrap)]
+                let shifted_mask = _mm512_set1_epi32((u32::MAX << tz) as i32);
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm512_loadu_si512(p);
+                    let shifted = _mm512_sll_epi32(u, shift);
+                    let out = _mm512_and_si512(
+                        _mm512_ternarylogic_epi32::<0x4B>(
+                            shifted,
+                            _mm512_srai_epi32::<31>(shifted),
+                            sign,
+                        ),
+                        shifted_mask,
+                    );
+                    _mm512_storeu_si512(p, out);
+                }
+            }
+        }
+        unorder_f32_scalar(tail, tz);
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn unorder_f16_inplace(words: &mut [u16], tz: u8) {
+        let (chunks, tail) = words.as_chunks_mut::<32>();
+        let sign = _mm512_set1_epi16(i16::MIN);
+        // SAFETY: AVX-512F and AVX-512BW are enabled and each chunk holds 32 `u16`s (64 bytes).
+        unsafe {
+            if tz == 0 {
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm512_loadu_si512(p);
+                    let out =
+                        _mm512_ternarylogic_epi32::<0x4B>(u, _mm512_srai_epi16::<15>(u), sign);
+                    _mm512_storeu_si512(p, out);
+                }
+            } else {
+                let shift = _mm_cvtsi32_si128(i32::from(tz));
+                #[expect(clippy::cast_possible_wrap)]
+                let shifted_mask = _mm512_set1_epi16((u16::MAX << tz) as i16);
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm512_loadu_si512(p);
+                    let shifted = _mm512_sll_epi16(u, shift);
+                    let out = _mm512_and_si512(
+                        _mm512_ternarylogic_epi32::<0x4B>(
+                            shifted,
+                            _mm512_srai_epi16::<15>(shifted),
+                            sign,
+                        ),
+                        shifted_mask,
+                    );
+                    _mm512_storeu_si512(p, out);
+                }
+            }
+        }
+        unorder_f16_scalar(tail, tz);
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn max_id(ids: &[u8]) -> u8 {
+        let (chunks, tail) = ids.as_chunks::<64>();
+        let mut max_v = _mm512_setzero_si512();
+        // SAFETY: AVX-512F and AVX-512BW are enabled and each chunk holds 64 bytes.
+        unsafe {
+            for chunk in chunks {
+                max_v = _mm512_max_epu8(max_v, _mm512_loadu_si512(chunk.as_ptr().cast()));
+            }
+        }
+        tail.iter().copied().fold(hmax_u8(max_v), u8::max)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn sum_lanes_64(
         ids: &[u8],
         mut map_chunk: impl FnMut(__m512i) -> __m512i,
@@ -594,7 +776,7 @@ mod avx512_vbmi {
     ) -> ([u64; 4], u8) {
         let (chunks, rest) = ids.as_chunks::<64>();
         let mut totals = [0u64; 4];
-        // SAFETY: AVX-512 F, BW, and VBMI are enabled; each chunk has 64 bytes.
+        // SAFETY: AVX-512 F and BW are enabled; each chunk has 64 bytes.
         let mut max = unsafe {
             let lane_shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
                 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
@@ -622,9 +804,7 @@ mod avx512_vbmi {
                         + u64::from(out[lane + 12]);
                 }
             }
-            let mut max_buf = [0u8; 64];
-            _mm512_storeu_si512(max_buf.as_mut_ptr().cast(), max_v);
-            max_buf.into_iter().fold(0u8, u8::max)
+            hmax_u8(max_v)
         };
         if !rest.is_empty() {
             let (tail, tail_max) = lane_bits_scalar(rest, scalar_width);
@@ -636,10 +816,10 @@ mod avx512_vbmi {
         (totals, max)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub(super) unsafe fn lane_bits_pow2(ids: &[u8]) -> ([u64; 4], u8) {
         let ones = _mm512_set1_epi8(1);
-        // SAFETY: AVX-512 F, BW, and VBMI are enabled.
+        // SAFETY: AVX-512 F and BW are enabled.
         unsafe {
             sum_lanes_64(
                 ids,
@@ -649,8 +829,65 @@ mod avx512_vbmi {
         }
     }
 
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn lane_bits_table_bw(
+        ids: &[u8],
+        eb: &[u8; 256],
+        bins: usize,
+    ) -> ([u64; 4], u8) {
+        let p = eb.as_ptr();
+        // SAFETY: AVX-512 F and BW are enabled, `eb` has 256 bytes, and `bins <= 64`.
+        unsafe {
+            let t0 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast()));
+            if bins <= 16 {
+                sum_lanes_64(
+                    ids,
+                    |v| _mm512_shuffle_epi8(t0, v),
+                    |id| eb[usize::from(id)],
+                )
+            } else if bins <= 32 {
+                let t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(16).cast()));
+                sum_lanes_64(
+                    ids,
+                    |v| {
+                        let bit4 = _mm512_movepi8_mask(_mm512_slli_epi16::<3>(v));
+                        _mm512_mask_blend_epi8(
+                            bit4,
+                            _mm512_shuffle_epi8(t0, v),
+                            _mm512_shuffle_epi8(t1, v),
+                        )
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            } else {
+                let t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(16).cast()));
+                let t2 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(32).cast()));
+                let t3 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(48).cast()));
+                sum_lanes_64(
+                    ids,
+                    |v| {
+                        let bit4 = _mm512_movepi8_mask(_mm512_slli_epi16::<3>(v));
+                        let bit5 = _mm512_movepi8_mask(_mm512_slli_epi16::<2>(v));
+                        let v01 = _mm512_mask_blend_epi8(
+                            bit4,
+                            _mm512_shuffle_epi8(t0, v),
+                            _mm512_shuffle_epi8(t1, v),
+                        );
+                        let v23 = _mm512_mask_blend_epi8(
+                            bit4,
+                            _mm512_shuffle_epi8(t2, v),
+                            _mm512_shuffle_epi8(t3, v),
+                        );
+                        _mm512_mask_blend_epi8(bit5, v01, v23)
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    pub(super) unsafe fn lane_bits_table(
+    pub(super) unsafe fn lane_bits_table_vbmi(
         ids: &[u8],
         eb: &[u8; 256],
         bins: usize,
@@ -693,26 +930,152 @@ mod avx512_vbmi {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2 {
     use std::arch::x86_64::__m256i;
+    use std::arch::x86_64::_mm_cvtsi32_si128;
+    use std::arch::x86_64::_mm_cvtsi128_si32;
     use std::arch::x86_64::_mm_loadu_si128;
+    use std::arch::x86_64::_mm_max_epu8;
+    use std::arch::x86_64::_mm_srli_si128;
     use std::arch::x86_64::_mm256_add_epi32;
+    use std::arch::x86_64::_mm256_and_si256;
     use std::arch::x86_64::_mm256_blendv_epi8;
     use std::arch::x86_64::_mm256_broadcastsi128_si256;
+    use std::arch::x86_64::_mm256_castsi256_si128;
+    use std::arch::x86_64::_mm256_extracti128_si256;
     use std::arch::x86_64::_mm256_loadu_si256;
     use std::arch::x86_64::_mm256_madd_epi16;
     use std::arch::x86_64::_mm256_maddubs_epi16;
     use std::arch::x86_64::_mm256_max_epu8;
     use std::arch::x86_64::_mm256_set1_epi8;
     use std::arch::x86_64::_mm256_set1_epi16;
+    use std::arch::x86_64::_mm256_set1_epi32;
     use std::arch::x86_64::_mm256_setr_epi8;
     use std::arch::x86_64::_mm256_setzero_si256;
     use std::arch::x86_64::_mm256_shuffle_epi8;
+    use std::arch::x86_64::_mm256_sll_epi16;
+    use std::arch::x86_64::_mm256_sll_epi32;
     use std::arch::x86_64::_mm256_slli_epi16;
+    use std::arch::x86_64::_mm256_srai_epi16;
+    use std::arch::x86_64::_mm256_srai_epi32;
+    use std::arch::x86_64::_mm256_srli_epi16;
+    use std::arch::x86_64::_mm256_srli_epi32;
     use std::arch::x86_64::_mm256_storeu_si256;
     use std::arch::x86_64::_mm256_subs_epu8;
+    use std::arch::x86_64::_mm256_xor_si256;
 
     use super::lane_bits_scalar;
+    use super::unorder_f16_scalar;
+    use super::unorder_f32_scalar;
 
     const FLUSH_CHUNKS: usize = 65_536;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn hmax_u8(v: __m256i) -> u8 {
+        let m = _mm_max_epu8(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<8>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<4>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<2>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<1>(m));
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            _mm_cvtsi128_si32(m) as u8
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn unorder_f32_inplace(words: &mut [u32], tz: u8) {
+        let (chunks, tail) = words.as_chunks_mut::<8>();
+        let sign = _mm256_set1_epi32(i32::MIN);
+        // SAFETY: AVX2 is enabled and each chunk holds 8 `u32`s (32 bytes).
+        unsafe {
+            if tz == 0 {
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm256_loadu_si256(p);
+                    let flipped = _mm256_xor_si256(u, sign);
+                    let neg = _mm256_srai_epi32::<31>(flipped);
+                    let out = _mm256_xor_si256(flipped, _mm256_srli_epi32::<1>(neg));
+                    _mm256_storeu_si256(p, out);
+                }
+            } else {
+                let shift = _mm_cvtsi32_si128(i32::from(tz));
+                #[expect(clippy::cast_possible_wrap)]
+                let low_mask = _mm256_set1_epi32(((u32::MAX << tz) & 0x7fff_ffff) as i32);
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm256_loadu_si256(p);
+                    let shifted = _mm256_sll_epi32(u, shift);
+                    let flipped = _mm256_xor_si256(shifted, sign);
+                    let neg = _mm256_srai_epi32::<31>(flipped);
+                    let out = _mm256_xor_si256(flipped, _mm256_and_si256(neg, low_mask));
+                    _mm256_storeu_si256(p, out);
+                }
+            }
+        }
+        unorder_f32_scalar(tail, tz);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn unorder_f16_inplace(words: &mut [u16], tz: u8) {
+        let (chunks, tail) = words.as_chunks_mut::<16>();
+        let sign = _mm256_set1_epi16(i16::MIN);
+        // SAFETY: AVX2 is enabled and each chunk holds 16 `u16`s (32 bytes).
+        unsafe {
+            if tz == 0 {
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm256_loadu_si256(p);
+                    let flipped = _mm256_xor_si256(u, sign);
+                    let neg = _mm256_srai_epi16::<15>(flipped);
+                    let out = _mm256_xor_si256(flipped, _mm256_srli_epi16::<1>(neg));
+                    _mm256_storeu_si256(p, out);
+                }
+            } else {
+                let shift = _mm_cvtsi32_si128(i32::from(tz));
+                #[expect(clippy::cast_possible_wrap)]
+                let low_mask = _mm256_set1_epi16(((u16::MAX << tz) & 0x7fff) as i16);
+                for chunk in chunks {
+                    let p = chunk.as_mut_ptr().cast();
+                    let u = _mm256_loadu_si256(p);
+                    let shifted = _mm256_sll_epi16(u, shift);
+                    let flipped = _mm256_xor_si256(shifted, sign);
+                    let neg = _mm256_srai_epi16::<15>(flipped);
+                    let out = _mm256_xor_si256(flipped, _mm256_and_si256(neg, low_mask));
+                    _mm256_storeu_si256(p, out);
+                }
+            }
+        }
+        unorder_f16_scalar(tail, tz);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_id(ids: &[u8]) -> u8 {
+        let (chunks, tail) = ids.as_chunks::<32>();
+        let mut max_v = _mm256_setzero_si256();
+        // SAFETY: AVX2 is enabled and each chunk holds 32 bytes.
+        unsafe {
+            for chunk in chunks {
+                max_v = _mm256_max_epu8(max_v, _mm256_loadu_si256(chunk.as_ptr().cast()));
+            }
+        }
+        tail.iter().copied().fold(hmax_u8(max_v), u8::max)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn lookup_64(t: &[__m256i; 4], v: __m256i, bit4: __m256i, bit5: __m256i) -> __m256i {
+        let v01 = _mm256_blendv_epi8(
+            _mm256_shuffle_epi8(t[0], v),
+            _mm256_shuffle_epi8(t[1], v),
+            bit4,
+        );
+        let v23 = _mm256_blendv_epi8(
+            _mm256_shuffle_epi8(t[2], v),
+            _mm256_shuffle_epi8(t[3], v),
+            bit4,
+        );
+        _mm256_blendv_epi8(v01, v23, bit5)
+    }
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -749,9 +1112,7 @@ mod avx2 {
                     totals[lane] += u64::from(out[lane]) + u64::from(out[lane + 4]);
                 }
             }
-            let mut max_buf = [0u8; 32];
-            _mm256_storeu_si256(max_buf.as_mut_ptr().cast(), max_v);
-            max_buf.into_iter().fold(0u8, u8::max)
+            hmax_u8(max_v)
         };
         if !rest.is_empty() {
             let (tail, tail_max) = lane_bits_scalar(rest, scalar_width);
@@ -785,7 +1146,9 @@ mod avx2 {
         let p = eb.as_ptr();
         // SAFETY: AVX2 is enabled, `eb` has 256 bytes, and out-of-range IDs are caught via `max`.
         unsafe {
-            let t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast()));
+            let load16 =
+                |off: usize| _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(off).cast()));
+            let t0 = load16(0);
             if bins <= 16 {
                 sum_lanes_32(
                     ids,
@@ -793,7 +1156,7 @@ mod avx2 {
                     |id| eb[usize::from(id)],
                 )
             } else if bins <= 32 {
-                let t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(16).cast()));
+                let t1 = load16(16);
                 sum_lanes_32(
                     ids,
                     |v| {
@@ -803,26 +1166,54 @@ mod avx2 {
                     },
                     |id| eb[usize::from(id)],
                 )
-            } else {
-                let t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(16).cast()));
-                let t2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(32).cast()));
-                let t3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(48).cast()));
+            } else if bins <= 64 {
+                let t = [t0, load16(16), load16(32), load16(48)];
+                sum_lanes_32(
+                    ids,
+                    |v| lookup_64(&t, v, _mm256_slli_epi16::<3>(v), _mm256_slli_epi16::<2>(v)),
+                    |id| eb[usize::from(id)],
+                )
+            } else if bins <= 128 {
+                let lo = [t0, load16(16), load16(32), load16(48)];
+                let hi = [load16(64), load16(80), load16(96), load16(112)];
                 sum_lanes_32(
                     ids,
                     |v| {
                         let bit4 = _mm256_slli_epi16::<3>(v);
                         let bit5 = _mm256_slli_epi16::<2>(v);
-                        let v01 = _mm256_blendv_epi8(
-                            _mm256_shuffle_epi8(t0, v),
-                            _mm256_shuffle_epi8(t1, v),
-                            bit4,
+                        let bit6 = _mm256_slli_epi16::<1>(v);
+                        _mm256_blendv_epi8(
+                            lookup_64(&lo, v, bit4, bit5),
+                            lookup_64(&hi, v, bit4, bit5),
+                            bit6,
+                        )
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            } else {
+                let g0 = [t0, load16(16), load16(32), load16(48)];
+                let g1 = [load16(64), load16(80), load16(96), load16(112)];
+                let g2 = [load16(128), load16(144), load16(160), load16(176)];
+                let g3 = [load16(192), load16(208), load16(224), load16(240)];
+                let mask7 = _mm256_set1_epi8(0x7f);
+                sum_lanes_32(
+                    ids,
+                    |v| {
+                        let v7 = _mm256_and_si256(v, mask7);
+                        let bit4 = _mm256_slli_epi16::<3>(v7);
+                        let bit5 = _mm256_slli_epi16::<2>(v7);
+                        let bit6 = _mm256_slli_epi16::<1>(v7);
+                        let lo128 = _mm256_blendv_epi8(
+                            lookup_64(&g0, v7, bit4, bit5),
+                            lookup_64(&g1, v7, bit4, bit5),
+                            bit6,
                         );
-                        let v23 = _mm256_blendv_epi8(
-                            _mm256_shuffle_epi8(t2, v),
-                            _mm256_shuffle_epi8(t3, v),
-                            bit4,
+                        let hi128 = _mm256_blendv_epi8(
+                            lookup_64(&g2, v7, bit4, bit5),
+                            lookup_64(&g3, v7, bit4, bit5),
+                            bit6,
                         );
-                        _mm256_blendv_epi8(v01, v23, bit5)
+                        _mm256_blendv_epi8(lo128, hi128, v)
                     },
                     |id| eb[usize::from(id)],
                 )

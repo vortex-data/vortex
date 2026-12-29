@@ -289,7 +289,7 @@ fn direct_typed_decode_and_slice_roundtrip() -> VortexResult<()> {
             1 => i16::MAX,
             2 => -1,
             3 => 0,
-            _ => (i as i16 * 131) - 10_000,
+            _ => (i as i32 * 131 - 10_000) as i16,
         })),
         PrimitiveArray::from_iter((0..n).map(|i| (i as u32).wrapping_mul(99_991))),
         PrimitiveArray::from_iter((0..n).map(|i| match i % 5 {
@@ -470,6 +470,43 @@ fn simd_validation_checks_lane_lengths_and_bin_bounds() -> VortexResult<()> {
                 }
             }
         }
+    }
+
+    // Exercise the zero-residual (`max_ebits == 0`) SIMD `max_id` check for chunks + tail.
+    let empty = || BufferHandle::new_host(ByteBuffer::empty());
+    let dict_data = BinnedData::try_new(
+        0,
+        n,
+        0,
+        vec![10, 20, 30, 40].into(),
+        vec![0, 0, 0, 0].into(),
+        empty(),
+        empty(),
+    )?;
+    let valid_ids: Vec<u8> = (0..n).map(|i| (i % 4) as u8).collect();
+    let expected = PrimitiveArray::from_iter((0..n).map(|i| ((i % 4) as u64 + 1) * 10));
+    let dict_ok = Binned::try_new(
+        expected.dtype().clone(),
+        n,
+        dict_data.clone(),
+        PrimitiveArray::from_iter(valid_ids.clone()).into_array(),
+        Validity::NonNullable,
+    )?;
+    vortex_array::assert_arrays_eq!(dict_ok.into_array(), expected, &mut ctx);
+    for bad_pos in [71usize, n - 1] {
+        let mut bad_ids = valid_ids.clone();
+        bad_ids[bad_pos] = 4;
+        let err = Binned::try_new(
+            DType::Primitive(PType::U64, Nullability::NonNullable),
+            n,
+            dict_data.clone(),
+            PrimitiveArray::from_iter(bad_ids).into_array(),
+            Validity::NonNullable,
+        )?
+        .into_array()
+        .execute::<PrimitiveArray>(&mut ctx)
+        .unwrap_err();
+        assert!(err.to_string().contains("Undefined bin ID"));
     }
     Ok(())
 }

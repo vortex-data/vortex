@@ -167,28 +167,22 @@ fn decode_blocks<T: NativePType>(
     let decoder = Decoder::new_with_sign_flip(data, sign_flip)?;
     let mut out = BufferMut::<T>::zeroed_in(array.len(), ctx.allocator().clone());
     let ids = array.bin_ids().optimize_ctx(ctx)?;
+    let mut visit = |b: usize, start: usize, syms: &[u8]| -> VortexResult<()> {
+        let block = decoder.block(b, syms)?;
+        let skip = data.offset().saturating_sub(start);
+        let first = start.saturating_sub(data.offset());
+        let count = (syms.len() - skip).min(array.len() - first);
+        unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
+        Ok(())
+    };
     if let Some(pivco) = data.aligned_pivco(&ids) {
-        pivco.data().try_for_each_selected_block(
-            ids.len(),
-            |_, _, _| true,
-            |b, start, syms| {
-                let block = decoder.block(b, syms)?;
-                let skip = data.offset().saturating_sub(start);
-                let first = start.saturating_sub(data.offset());
-                let count = (syms.len() - skip).min(array.len() - first);
-                unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
-                Ok(())
-            },
-        )?;
+        pivco
+            .data()
+            .try_for_each_selected_block(ids.len(), |_, _, _| true, visit)?;
     } else {
         let ids = ids.execute::<PrimitiveArray>(ctx)?;
         for (b, syms) in ids.as_slice::<u8>().chunks(data.block_size()).enumerate() {
-            let start = b * data.block_size();
-            let block = decoder.block(b, syms)?;
-            let skip = data.offset().saturating_sub(start);
-            let first = start.saturating_sub(data.offset());
-            let count = (syms.len() - skip).min(array.len() - first);
-            unpack(&block, skip, &mut out.as_mut_slice()[first..first + count]);
+            visit(b, b * data.block_size(), syms)?;
         }
     }
     Ok(PrimitiveArray::new(out.freeze(), Binned::validity(array)?))
