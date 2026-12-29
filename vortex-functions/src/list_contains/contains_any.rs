@@ -92,10 +92,11 @@ const DEDUP_HASH_THRESHOLD: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ListContainsAnyOptions {
     /// Non-null constant list of non-null needles prepared as a lookup set.
-    ///
-    /// Its outer list nullability records whether any fused needle had a nullable dtype so that
-    /// [`ListContainsAny::return_dtype`] preserves the exact nullability of the unfused `OR`.
     needles: PreparedSetData,
+    /// Outer nullability recorded from the fused needle dtypes so [`ListContainsAny::return_dtype`]
+    /// preserves the exact nullability of the unfused `OR` and `Eq`/`Hash` distinguish options
+    /// with different return nullabilities.
+    needle_nullability: Nullability,
     compare_mode: CompareMode,
 }
 
@@ -115,8 +116,10 @@ impl ListContainsAnyOptions {
         needles
             .element_dtype()
             .require_claim(Claim::Eq, "list_contains_any")?;
+        let needle_nullability = needles.list().dtype().nullability();
         Ok(Self {
             needles,
+            needle_nullability,
             compare_mode,
         })
     }
@@ -240,9 +243,7 @@ impl ScalarFnVTable for ListContainsAny {
             "list_contains_any",
         )?;
 
-        Ok(DType::Bool(
-            *list_nullability | options.needles.list().dtype().nullability(),
-        ))
+        Ok(DType::Bool(*list_nullability | options.needle_nullability))
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
@@ -1612,5 +1613,91 @@ mod tests {
         );
 
         assert_arrays_eq!(optimized, expected, &mut ctx);
+    }
+
+    #[test]
+    fn options_eq_distinguishes_needle_nullability() -> VortexResult<()> {
+        let elem = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let values = vec![
+            Scalar::primitive(1i32, Nullability::NonNullable),
+            Scalar::primitive(2i32, Nullability::NonNullable),
+        ];
+        let non_nullable = super::ListContainsAnyOptions::try_new(
+            Scalar::list(elem.clone(), values.clone(), Nullability::NonNullable),
+            CompareMode::TOTAL_ORDER,
+        )?;
+        let nullable = super::ListContainsAnyOptions::try_new(
+            Scalar::list(elem, values, Nullability::Nullable),
+            CompareMode::TOTAL_ORDER,
+        )?;
+        assert_ne!(non_nullable, nullable);
+        Ok(())
+    }
+
+    #[test]
+    fn sliced_listview_and_constant_float_list_match_unfused_or() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = buffer![10i32, 20, 30, 40, 50].into_array();
+        let full_list = ListViewArray::try_new(
+            elements,
+            buffer![0u32, 1, 3, 4].into_array(),
+            buffer![1u32, 2, 1, 1].into_array(),
+            Validity::from_iter([true, true, false, true]),
+            &mut ctx,
+        )?
+        .into_array();
+        let sliced = full_list.slice(1..4)?;
+        let needles = [
+            Scalar::primitive(20i32, Nullability::NonNullable),
+            Scalar::primitive(50i32, Nullability::NonNullable),
+        ];
+        let expected = eval_unfused_or(&sliced, &needles, CompareMode::TOTAL_ORDER)?;
+        let fused = ListContainsAny::try_new(
+            sliced,
+            Scalar::list(
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+                needles.to_vec(),
+                Nullability::NonNullable,
+            ),
+        )?
+        .into_array();
+        assert_arrays_eq!(fused, expected, &mut ctx);
+
+        // Constant float list under ZerosEqual and Ieee754 exercises non-identity constant path.
+        let const_float_list = ConstantArray::new(
+            Scalar::list(
+                DType::Primitive(PType::F64, Nullability::NonNullable),
+                vec![
+                    Scalar::primitive(-0.0f64, Nullability::NonNullable),
+                    Scalar::primitive(f64::NAN, Nullability::NonNullable),
+                ],
+                Nullability::NonNullable,
+            ),
+            4,
+        )
+        .into_array();
+        let float_needles = [
+            Scalar::primitive(0.0f64, Nullability::NonNullable),
+            Scalar::primitive(f64::NAN, Nullability::NonNullable),
+        ];
+        for mode in [
+            CompareMode::new(FloatOrder::ZerosEqual),
+            CompareMode::new(FloatOrder::Ieee754),
+        ] {
+            let expected = eval_unfused_or(&const_float_list, &float_needles, mode)?;
+            let fused = ListContainsAny::try_new_with_mode(
+                const_float_list.clone(),
+                Scalar::list(
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                    float_needles.to_vec(),
+                    Nullability::NonNullable,
+                ),
+                mode,
+            )?
+            .into_array();
+            assert_arrays_eq!(fused, expected, &mut ctx);
+        }
+
+        Ok(())
     }
 }
