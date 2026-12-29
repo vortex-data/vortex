@@ -129,6 +129,11 @@ impl Compiler<'_> {
         &self.core.values
     }
 
+    /// True while discovering segment dependencies, when compiled chains will be discarded.
+    pub(crate) fn is_discovering_segments(&self) -> bool {
+        self.core.discovering_segments
+    }
+
     /// Records a source's segment dependency while compiling, without issuing IO.
     ///
     /// Source adapters call this for each segment their chain will request so filter prefetching

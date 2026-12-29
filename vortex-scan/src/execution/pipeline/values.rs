@@ -78,6 +78,11 @@ impl ValueCache {
         self.0.eval_budget > 0
     }
 
+    /// Byte budget for cached expression evaluations.
+    pub(crate) fn eval_budget(&self) -> u64 {
+        self.0.eval_budget
+    }
+
     /// The whole values `plan` produced earlier.
     pub(crate) fn get(&self, plan: &PlanRef) -> Option<ArrayRef> {
         self.0.shared.lock().get(&PlanByPtr(plan.clone())).cloned()
@@ -132,8 +137,8 @@ impl ValueCache {
         None
     }
 
-    /// Records the evaluated output of `plan` over `rows` if it fits within `eval_budget`,
-    /// keeping the first entry when two scans race.
+    /// Records the evaluated output of `plan` over `rows` if it fits within `eval_budget` and
+    /// matches the expected row count, keeping the first entry when two scans race.
     pub(crate) fn insert_eval(
         &self,
         plan: &PlanRef,
@@ -142,9 +147,10 @@ impl ValueCache {
     ) -> ArrayRef {
         let budget = self.0.eval_budget;
         let bytes = values.nbytes();
+        let expected_rows = rows.end.saturating_sub(rows.start);
         // Bufferless outputs (e.g. Null) would retain a plan and a queue entry for
         // every range without ever triggering byte-based eviction.
-        if budget == 0 || bytes == 0 || bytes > budget {
+        if budget == 0 || bytes == 0 || bytes > budget || values.len() as u64 != expected_rows {
             return values;
         }
         let key = EvalKey {

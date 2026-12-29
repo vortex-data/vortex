@@ -1918,3 +1918,37 @@ async fn dynamic_expressions_are_not_cached_across_updates() -> VortexResult<()>
     assert_eq!(second.len(), 1);
     Ok(())
 }
+
+/// A cold 1-row sparse scan must not cache tiny trimmed sub-ranges into the eval cache.
+#[tokio::test]
+async fn sparse_single_row_scan_does_not_pollute_eval_cache() -> VortexResult<()> {
+    let session = new_session().with_tokio();
+    let (segments, layout) = source(&session, Strategy::Table).await?;
+    let counted = Arc::clone(&segments);
+    let segments = Arc::clone(&counted);
+    let mut file = scan_input(&segments, &layout)?;
+    file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
+    let expr =
+        || numeric(NumericOperator::Add, get_item("ints", root()), lit(10i32)).bind(layout.dtype());
+
+    for _ in 0..2 {
+        let before = counted.requests();
+        let proj = expr()?;
+        let actual = collect_scan(
+            proj.dtype().clone(),
+            ScanBuilder::new(session.clone(), file.clone())
+                .with_projection(proj)
+                .with_row_indices(StrictSortedBuffer::try_new(Buffer::from(vec![5u64]))?),
+        )
+        .await?;
+        assert_arrays_eq!(
+            actual,
+            PrimitiveArray::from_iter([15i32]),
+            &mut session.create_execution_ctx()
+        );
+        // Because the 1-row trimmed sub-range is not cached, the second cold sparse scan still
+        // reads the chunk rather than serving a cached 1-row entry.
+        assert_eq!(counted.requests() - before, 1);
+    }
+    Ok(())
+}

@@ -289,6 +289,9 @@ pub(crate) struct Core {
     pub(crate) segments: Vec<SegmentId>,
     /// Whole values kept for later scans of the same split.
     pub(crate) values: ValueCache,
+    /// True during segment discovery (`Scan::segments_with_values`), which discards the compiled
+    /// chains and only needs segment registrations.
+    pub(crate) discovering_segments: bool,
 }
 
 impl Core {
@@ -308,6 +311,7 @@ impl Core {
             dirty_flags: Vec::new(),
             segments: Vec::new(),
             values: ValueCache::default(),
+            discovering_segments: false,
         }
     }
 
@@ -673,6 +677,7 @@ impl Scan {
     ) -> VortexResult<Vec<SegmentId>> {
         let mut core = Core::new(session.clone(), 0);
         core.values = values.clone();
+        core.discovering_segments = true;
         core.compile(plan, rows, mask)?;
         let mut segments = core.segments;
         segments.sort_unstable();

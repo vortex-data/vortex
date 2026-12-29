@@ -10,6 +10,7 @@ use std::ops::Range;
 use vortex_array::Canonical;
 use vortex_array::EmptyMetadata;
 use vortex_array::IntoArray;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar_fn::builtin::pack::Pack;
@@ -33,6 +34,9 @@ use crate::execution::pipeline::Chain;
 use crate::execution::pipeline::Compiler;
 use crate::execution::pipeline::overlapping;
 use crate::plan::Concat;
+use crate::plan::Filter;
+use crate::plan::ListPack;
+use crate::plan::Pack as PackOp;
 use crate::plan::PackPlan;
 use crate::plan::Plan;
 use crate::plan::PlanId;
@@ -41,10 +45,17 @@ use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
 use crate::plan::PlanVTable;
 use crate::plan::RowIdx;
+use crate::plan::Share;
+use crate::plan::Take;
 use crate::plan::Zoned;
 use crate::plan::builtins::share::selected_slice_rows;
 use crate::plan::optimizer::PlanParentReduceRule;
 use crate::plan::optimizer::PlanReduceRule;
+
+/// Minimum row count for caching a partial sub-range of an [`EvalPlan`], avoiding cache thrash
+/// from tiny `selected_slice` trims during sparse scans while still caching full chunks and large
+/// splits.
+const MIN_SUBRANGE_CACHE_ROWS: u64 = 64;
 
 /// Applies an expression to the output of its child.
 #[derive(Clone, Debug)]
@@ -151,13 +162,22 @@ impl PlanVTable for Eval {
 
         let plan_ref = plan.clone().into_plan();
         if let Some((cached, slice)) = compiler.values().get_eval(&plan_ref, &rows) {
-            return Ok(Some(Chain::new(OnceSource::new(selected_slice_rows(
-                &cached, &slice, mask,
-            )?))));
+            let output = if compiler.is_discovering_segments() {
+                cached
+            } else {
+                selected_slice_rows(&cached, &slice, mask)?
+            };
+            return Ok(Some(Chain::new(OnceSource::new(output))));
         }
 
-        let cache = (mask.all_true()
+        let row_len = rows.end.saturating_sub(rows.start);
+        let cacheable_range =
+            (rows.start == 0 && rows.end == plan.row_count()) || row_len >= MIN_SUBRANGE_CACHE_ROWS;
+        let cache = (!compiler.is_discovering_segments()
+            && mask.all_true()
+            && cacheable_range
             && compiler.values().eval_cache_enabled()
+            && estimated_min_bytes(plan.dtype(), row_len) <= compiler.values().eval_budget()
             && is_cacheable(&plan_ref, &rows)?)
         .then(|| compiler.values().clone());
 
@@ -178,27 +198,70 @@ impl PlanVTable for Eval {
     }
 }
 
-/// Returns whether `plan` over `rows` produces a deterministic, execution-independent value that
-/// can be safely cached in [`ValueCache`](crate::execution::pipeline::ValueCache).
+/// Conservative lower bound on the canonical byte size of `rows` values of `dtype`, used to skip
+/// buffering clearly over-budget outputs in [`WholeSource`] before evaluation.
+fn estimated_min_bytes(dtype: &DType, rows: u64) -> u64 {
+    match dtype {
+        DType::Null => 0,
+        DType::Bool(_) => rows.div_ceil(8),
+        DType::Primitive(ptype, _) => rows.saturating_mul(ptype.byte_width() as u64),
+        DType::Decimal(decimal, _) => {
+            let width = match decimal.precision() {
+                0..=2 => 1,
+                3..=4 => 2,
+                5..=9 => 4,
+                10..=18 => 8,
+                19..=38 => 16,
+                _ => 32,
+            };
+            rows.saturating_mul(width)
+        }
+        DType::FixedSizeBinary(width, _) => rows.saturating_mul(u64::from(*width)),
+        DType::FixedSizeList(elem, size, _) => {
+            estimated_min_bytes(elem, rows.saturating_mul(u64::from(*size)))
+        }
+        DType::Struct(fields, _) => fields.fields().fold(0u64, |acc, field| {
+            acc.saturating_add(estimated_min_bytes(&field, rows))
+        }),
+        DType::Extension(ext) => estimated_min_bytes(ext.storage_dtype(), rows),
+        DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::List(..)
+        | DType::Map(..)
+        | DType::Union(..)
+        | DType::Variant(_) => 0,
+    }
+}
+
+/// Returns whether `plan` over `rows` produces a deterministic, execution-independent value of
+/// length `rows.end - rows.start` that can be safely cached in
+/// [`ValueCache`](crate::execution::pipeline::ValueCache).
 ///
-/// Rejects subtrees containing [`RowIdx`] (which depends on the scan's `row_offset`), pruning
-/// [`Zoned`] plans (which manage their own zone-map proof cache and dynamic versions), and
-/// [`Eval`] nodes with dynamic expressions. For [`Concat`], only inspects the chunks overlapping
-/// `rows` so unaccessed lazy chunks are never initialized.
+/// Dispatches explicitly across row-domain boundaries (`Concat`, `Take`, `Share`, `ListPack`),
+/// skips unused lazy zone-map slots on non-pruning [`Zoned`] plans, and rejects [`RowIdx`],
+/// pruning [`Zoned`], dynamic [`Eval`], and unknown slot-bearing plans (including internal
+/// `Selected` wrappers).
 fn is_cacheable(plan: &PlanRef, rows: &Range<u64>) -> VortexResult<bool> {
     if plan.is::<RowIdx>() {
         return Ok(false);
     }
-    if plan
-        .as_opt::<Zoned>()
-        .is_some_and(|zoned| zoned.is_pruning())
-    {
-        return Ok(false);
+    if let Some(filter) = plan.as_opt::<Filter>() {
+        return is_cacheable(&filter.child_plan()?, rows);
     }
-    if let Some(eval) = plan.as_opt::<Eval>()
-        && DynamicExprUpdates::new(eval.expression()).is_some()
-    {
-        return Ok(false);
+    if let Some(zoned) = plan.as_opt::<Zoned>() {
+        if zoned.is_pruning() {
+            return Ok(false);
+        }
+        let Some(data) = zoned.data_plan()? else {
+            return Ok(false);
+        };
+        return is_cacheable(&data, rows);
+    }
+    if let Some(eval) = plan.as_opt::<Eval>() {
+        if DynamicExprUpdates::new(eval.expression()).is_some() {
+            return Ok(false);
+        }
+        return is_cacheable(&eval.child_plan()?, rows);
     }
     if let Some(concat) = plan.as_opt::<Concat>() {
         for (index, start, local) in overlapping(concat, rows) {
@@ -210,13 +273,41 @@ fn is_cacheable(plan: &PlanRef, rows: &Range<u64>) -> VortexResult<bool> {
         }
         return Ok(true);
     }
-    for (_, lazy) in plan.slots().present() {
-        let child = lazy.get()?;
-        if !is_cacheable(child, rows)? {
+    if let Some(take) = plan.as_opt::<Take>() {
+        let codes = take.codes()?;
+        let values = take.values()?;
+        return Ok(is_cacheable(&codes, rows)? && is_cacheable(&values, &(0..values.row_count()))?);
+    }
+    if let Some(share) = plan.as_opt::<Share>() {
+        let child = share.child_plan()?;
+        return is_cacheable(&child, &(0..child.row_count()));
+    }
+    if let Some(list_pack) = plan.as_opt::<ListPack>() {
+        let elements = list_pack.elements()?;
+        let offsets = list_pack.offsets()?;
+        let offsets_rows = rows.start..rows.end.saturating_add(1).min(offsets.row_count());
+        if !is_cacheable(&elements, &(0..elements.row_count()))?
+            || !is_cacheable(&offsets, &offsets_rows)?
+        {
             return Ok(false);
         }
+        if let Some(validity) = list_pack.validity()? {
+            return is_cacheable(&validity, rows);
+        }
+        return Ok(true);
     }
-    Ok(true)
+    if plan.is::<PackOp>() {
+        for (_, lazy) in plan.slots().present() {
+            if !is_cacheable(lazy.get()?, rows)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    // Leaf data-source plans with no children (such as `SegmentScan`, `TestSource`, `Synthetic`)
+    // are deterministic; reject unknown slot-bearing plans conservatively so unused lazy slots
+    // are never initialized and unknown row domains are never crossed.
+    Ok(plan.slots().is_empty())
 }
 
 fn validate_expression_child(expression: &BoundExpression, child: &PlanRef) -> VortexResult<()> {

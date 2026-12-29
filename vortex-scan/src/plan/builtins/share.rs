@@ -111,9 +111,12 @@ impl PlanVTable for Share {
         let cache = compiler.values().clone();
         let shared = plan.clone().into_plan();
         if let Some(value) = cache.get(&shared) {
-            return Ok(Some(Chain::new(OnceSource::new(selected_rows(
-                &value, &rows, mask,
-            )?))));
+            let output = if compiler.is_discovering_segments() {
+                value
+            } else {
+                selected_rows(&value, &rows, mask)?
+            };
+            return Ok(Some(Chain::new(OnceSource::new(output))));
         }
         let child = plan.child_plan()?;
         let len = usize::try_from(plan.row_count())?;
