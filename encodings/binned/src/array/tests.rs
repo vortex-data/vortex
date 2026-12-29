@@ -307,16 +307,14 @@ fn direct_typed_decode_and_slice_roundtrip() -> VortexResult<()> {
             3 => 0,
             _ => (i as i64 * 1_000_000) - 100_000_000,
         })),
-        // f16 with tz == 0 and tz > 0 (integer-valued floats have trailing zero mantissa bits)
-        PrimitiveArray::from_iter((0..n).map(|i| {
-            f16::from_f32(match i % 6 {
-                0 => 0.0,
-                1 => -0.0,
-                2 => f32::INFINITY,
-                3 => f32::NEG_INFINITY,
-                4 => -3.125 - (i as f32 * 0.0625),
-                _ => 1.0 + (i as f32 * 0.125),
-            })
+        // f16 with tz == 0 (odd mantissa bit forces tz = 0) and tz > 0.
+        PrimitiveArray::from_iter((0..n).map(|i| match i % 6 {
+            0 => f16::from_f32(0.0),
+            1 => f16::from_f32(-0.0),
+            2 => f16::from_f32(f32::INFINITY),
+            3 => f16::from_f32(f32::NEG_INFINITY),
+            4 => f16::from_bits(0x3c01u16.wrapping_add((i as u16) & 0x3f)),
+            _ => f16::from_f32(-3.125 - (i as f32 * 0.0625)),
         })),
         PrimitiveArray::from_iter((0..n).map(|i| f16::from_f32((i % 32) as f32 * 4.0 - 64.0))),
         // f32 with tz == 0 and tz > 0
@@ -341,8 +339,13 @@ fn direct_typed_decode_and_slice_roundtrip() -> VortexResult<()> {
         PrimitiveArray::from_iter((0..n).map(|i| ((i as i32 % 40) - 20) as f64 * 0.5)),
     ];
 
-    for input in inputs {
+    for (idx, input) in inputs.into_iter().enumerate() {
         let encoded = Binned::encode_with_options(input.as_view(), opts, &mut ctx)?;
+        if matches!(idx, 8 | 10 | 12) {
+            assert_eq!(encoded.data().tz(), 0, "fixture {idx} must test tz == 0");
+        } else if matches!(idx, 9 | 11 | 13) {
+            assert!(encoded.data().tz() > 0, "fixture {idx} must test tz > 0");
+        }
         vortex_array::assert_arrays_eq!(encoded.clone().into_array(), input.clone(), &mut ctx);
         let sliced = Binned::slice(encoded.as_view(), 17..275)?.vortex_expect("slice");
         vortex_array::assert_arrays_eq!(sliced, input.slice(17..275)?, &mut ctx);

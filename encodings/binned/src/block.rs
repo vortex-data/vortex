@@ -117,6 +117,7 @@ impl Decoder {
             return Ok(Block {
                 decoder: self,
                 ids,
+                bits: &[],
                 offsets: [0; 4],
             });
         }
@@ -181,10 +182,19 @@ impl Decoder {
             }
         }
 
+        // Rebase the residual slice to this block so lane bit positions stay small even in columns
+        // exceeding 512 MiB on 32-bit targets (and stay below the 2 GiB AVX2 lane-offset limit).
+        let base = offsets[0];
+        let rel_end = last - base;
+        vortex_ensure!(
+            rel_end.checked_mul(8).is_some(),
+            "Residual block {index} bit length overflows usize"
+        );
         Ok(Block {
             decoder: self,
             ids,
-            offsets,
+            bits: &self.bits[base..],
+            offsets: offsets.map(|o| o - base),
         })
     }
 }
@@ -192,6 +202,7 @@ impl Decoder {
 pub(super) struct Block<'a> {
     decoder: &'a Decoder,
     ids: &'a [u8],
+    bits: &'a [u8],
     offsets: [usize; 4],
 }
 
@@ -223,7 +234,7 @@ impl Block<'_> {
         }
         let start = self.offsets[lane] + bit / 8;
         let word = u128::from_le_bytes(
-            *self.decoder.bits[start..]
+            *self.bits[start..]
                 .first_chunk()
                 .ok_or_else(|| vortex_err!("Missing residual"))?,
         );
@@ -234,12 +245,12 @@ impl Block<'_> {
     pub(super) fn unpack(&self, dst: &mut [u64]) {
         assert_eq!(self.ids.len(), dst.len());
         let d = self.decoder;
-        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        // SAFETY: Decoder::block checked all four lane lengths, bit-offset bounds, and 16B slack.
         unsafe {
             binned::unpack_block_4way_u64(
                 self.ids,
                 self.offsets,
-                &d.bits,
+                self.bits,
                 d.luts.as_luts(),
                 d.max_ebits,
                 dst,
@@ -250,12 +261,12 @@ impl Block<'_> {
     pub(super) fn unpack_u32(&self, dst: &mut [u32]) {
         assert_eq!(self.ids.len(), dst.len());
         let d = self.decoder;
-        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        // SAFETY: Decoder::block checked all four lane lengths, bit-offset bounds, and 16B slack.
         unsafe {
             binned::unpack_block_4way_u32(
                 self.ids,
                 self.offsets,
-                &d.bits,
+                self.bits,
                 d.luts.as_luts(),
                 d.max_ebits,
                 dst,
@@ -266,12 +277,12 @@ impl Block<'_> {
     pub(super) fn unpack_u16(&self, dst: &mut [u16]) {
         assert_eq!(self.ids.len(), dst.len());
         let d = self.decoder;
-        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        // SAFETY: Decoder::block checked all four lane lengths, bit-offset bounds, and 16B slack.
         unsafe {
             binned::unpack_block_4way_u16(
                 self.ids,
                 self.offsets,
-                &d.bits,
+                self.bits,
                 d.luts.as_luts(),
                 d.max_ebits,
                 dst,
@@ -282,12 +293,12 @@ impl Block<'_> {
     pub(super) fn unpack_f64(&self, dst: &mut [f64]) {
         assert_eq!(self.ids.len(), dst.len());
         let d = self.decoder;
-        // SAFETY: Decoder::block checked all four lane lengths and the 16-byte padding.
+        // SAFETY: Decoder::block checked all four lane lengths, bit-offset bounds, and 16B slack.
         unsafe {
             binned::unpack_block_4way_f64(
                 self.ids,
                 self.offsets,
-                &d.bits,
+                self.bits,
                 d.luts.as_luts(),
                 d.max_ebits,
                 d.tz,
