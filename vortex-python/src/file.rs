@@ -135,7 +135,7 @@ pub fn open(
         }
 
         let footer = footer.map(|footer| footer.footer.clone());
-        return open_memory_mapped(py, path, footer);
+        return open_memory_mapped(py, path, footer, without_segment_cache);
     }
 
     let origin = if store.is_some() {
@@ -183,6 +183,7 @@ fn open_memory_mapped(
     py: Python,
     path: &str,
     footer: Option<Footer>,
+    without_segment_cache: bool,
 ) -> PyVortexResult<PyVortexFile> {
     let path_buf = match resolve_store(path, None)? {
         ResolvedStore::Path(path) => path,
@@ -201,7 +202,7 @@ fn open_memory_mapped(
         // while mapped gives wrong data or SIGBUS, as with any memory-mapped reader.
         let mmap = unsafe { Mmap::map(&file)? };
 
-        memory_map_open_options(footer).open_buffer(ByteBuffer::from(mmap))
+        memory_map_open_options(footer, without_segment_cache).open_buffer(ByteBuffer::from(mmap))
     };
 
     let vxf = if has_footer {
@@ -214,7 +215,7 @@ fn open_memory_mapped(
         vxf,
         path: path.to_string(),
         origin: Origin::Path,
-        without_segment_cache: true,
+        without_segment_cache,
         memory_map: true,
     })
 }
@@ -283,9 +284,16 @@ pub fn open_readable(
 /// Open options for a memory-mapped local file.
 ///
 /// The page cache serves segments directly, while layout reader caching avoids rebuilding the
-/// reader tree and re-reading zone maps or dictionary values across scans.
-fn memory_map_open_options(footer: Option<Footer>) -> VortexOpenOptions {
-    let mut options = session().open_options().with_layout_reader_cache();
+/// reader tree and re-reading zone maps or dictionary values across scans unless
+/// `without_segment_cache` is set.
+fn memory_map_open_options(
+    footer: Option<Footer>,
+    without_segment_cache: bool,
+) -> VortexOpenOptions {
+    let mut options = session().open_options();
+    if !without_segment_cache {
+        options = options.with_layout_reader_cache();
+    }
     if let Some(footer) = footer {
         options = options.with_footer(footer);
     }
@@ -817,10 +825,16 @@ mod tests {
             &shared_file.layout_reader()?,
         ));
 
-        let mmap_file = memory_map_open_options(None).open_buffer(bytes.clone())?;
+        let mmap_file = memory_map_open_options(None, false).open_buffer(bytes.clone())?;
         assert!(Arc::ptr_eq(
             &mmap_file.layout_reader()?,
             &mmap_file.layout_reader()?,
+        ));
+
+        let uncached_mmap_file = memory_map_open_options(None, true).open_buffer(bytes.clone())?;
+        assert!(!Arc::ptr_eq(
+            &uncached_mmap_file.layout_reader()?,
+            &uncached_mmap_file.layout_reader()?,
         ));
 
         let Ok(uncached_opts) = open_options(true, None, None) else {
