@@ -12,11 +12,14 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::test_harness::assert_decode_rejects_non_nullable;
 use vortex_array::test_harness::check_metadata;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -124,6 +127,69 @@ fn test_deserialize_ignores_trailing_extra_child() -> VortexResult<()> {
         &mut ctx
     );
     Ok(())
+}
+
+#[test]
+fn test_deserialize_ignores_extra_node_buffer() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DType::Primitive(PType::U16, Nullability::NonNullable);
+    let metadata = BitSplitMetadata {
+        rotate_left: 0,
+        part_bit_widths: vec![8, 8],
+    };
+    let children = vec![
+        buffer![0x12u8, 0x34].into_array(),
+        buffer![0x56u8, 0x78].into_array(),
+    ];
+    let extra_buffers = [BufferHandle::new_host(ByteBuffer::from(vec![1u8, 2, 3, 4]))];
+
+    let decoded = ArrayPlugin::deserialize(
+        &BitSplit,
+        ArrayDeserialization::new(
+            bit_split_id(),
+            &dtype,
+            2,
+            &metadata.encode_to_vec(),
+            &extra_buffers,
+            &children,
+        ),
+        &SESSION,
+    )?;
+    assert_arrays_eq!(decoded, buffer![0x1256u16, 0x3478].into_array(), &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_plugin_empty_roundtrip() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let empty = PrimitiveArray::empty::<f32>(Nullability::Nullable);
+    let split = BitSplit::split_float_exponent(&empty, &mut ctx)?.into_array();
+
+    let serialized =
+        ArrayPlugin::serialize(&BitSplit, &split, &SESSION)?.expect("BitSplit must serialize");
+    let decoded = ArrayPlugin::deserialize(
+        &BitSplit,
+        ArrayDeserialization::new(
+            serialized.serialized_id,
+            split.dtype(),
+            0,
+            &serialized.metadata,
+            &[],
+            &serialized.children,
+        ),
+        &SESSION,
+    )?;
+    assert_eq!(decoded.len(), 0);
+    assert_arrays_eq!(decoded, empty, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn test_decode_rejects_non_nullable() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_option_iter([Some(1.0f32), None, Some(-2.5)]);
+    let split = BitSplit::split_float_exponent(&input, &mut ctx)?.into_array();
+    assert_decode_rejects_non_nullable(&split, &SESSION)
 }
 
 #[rstest]

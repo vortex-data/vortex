@@ -29,6 +29,7 @@
 //! with [`initialize`].
 
 mod array;
+mod block;
 mod compute;
 mod layout;
 mod plugin;

@@ -8,6 +8,7 @@ use std::fmt::Formatter;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use vortex_array::AnyColumnar;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
 use vortex_array::ArrayHash;
@@ -24,15 +25,16 @@ use vortex_array::TypedArrayRef;
 use vortex_array::array_slots;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::block::BlockOp;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::require_child;
+use vortex_array::require_spine;
 use vortex_array::scalar::Scalar;
 use vortex_array::vtable::OperationsVTable;
 use vortex_array::vtable::VTable;
-use vortex_array::vtable::ValidityChild;
-use vortex_array::vtable::ValidityVTableFromChild;
+use vortex_array::vtable::ValidityFromSlot;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -306,7 +308,7 @@ impl<T: TypedArrayRef<BitSplit>> BitSplitArrayExt for T {}
 impl VTable for BitSplit {
     type TypedArrayData = BitSplitData;
     type OperationsVTable = Self;
-    type ValidityVTable = ValidityVTableFromChild;
+    type ValidityVTable = ValidityFromSlot<{ BitSplitSlots::FIRST_PART }>;
 
     fn id(&self) -> ArrayId {
         bit_split_id()
@@ -355,30 +357,55 @@ impl VTable for BitSplit {
         BitSplitSlots::slot_name(idx)
     }
 
+    fn reduce(array: ArrayView<'_, Self>) -> VortexResult<Option<ArrayRef>> {
+        crate::rules::RULES.evaluate(array)
+    }
+
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let mut array =
-            require_child!(array, array.first_part(), BitSplitSlots::FIRST_PART => Primitive);
+        // Execute remaining parts first, preserving Constant parts without expanding them.
+        let mut array = array;
         for idx in 0..array.remaining_parts().len() {
             array = require_child!(
                 array,
                 array.remaining_parts()[idx],
-                BitSplitSlots::REMAINING_PARTS_OFFSET + idx => Primitive
+                BitSplitSlots::REMAINING_PARTS_OFFSET + idx => AnyColumnar
             );
         }
+        // Request first_part last as the spine so encoded first parts (e.g. BitPacked, FoR) fuse
+        // through BitSplit and any outer block op (e.g. Patched) in L1-resident blocks.
+        let array =
+            require_spine!(array, array.first_part(), BitSplitSlots::FIRST_PART => Primitive);
 
         let ptype = array.dtype().as_ptype();
         let layout = array.layout().clone();
         let first_prim = array.first_part().clone().downcast::<Primitive>();
         let validity = first_prim.as_ref().validity()?;
-
-        let mut parts = Vec::with_capacity(layout.part_count());
-        parts.push(first_prim);
-        for part in array.remaining_parts().iter() {
-            parts.push(part.clone().downcast::<Primitive>());
-        }
-
-        let assembled = assemble_primitive(&parts, ptype, &layout, validity, ctx)?;
+        let assembled = assemble_primitive(
+            &first_prim,
+            array.remaining_parts().iter(),
+            ptype,
+            &layout,
+            validity,
+            ctx,
+        )?;
         Ok(ExecutionResult::done(assembled.into_array()))
+    }
+
+    fn block_op(
+        array: ArrayView<'_, Self>,
+        slot_idx: usize,
+        child_dtype: &DType,
+        _ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        if slot_idx != BitSplitSlots::FIRST_PART {
+            return Ok(None);
+        }
+        crate::block::first_part_block_op(
+            array.dtype(),
+            child_dtype,
+            array.layout(),
+            array.remaining_parts().iter(),
+        )
     }
 }
 
@@ -430,12 +457,6 @@ impl OperationsVTable<BitSplit> for BitSplit {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
         Self::probe_scalar(&mut ProbeState::once(array), index, ctx)
-    }
-}
-
-impl ValidityChild<BitSplit> for BitSplit {
-    fn validity_child(array: ArrayView<'_, BitSplit>) -> ArrayRef {
-        array.first_part().clone()
     }
 }
 

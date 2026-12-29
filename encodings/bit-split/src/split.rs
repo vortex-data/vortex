@@ -6,6 +6,7 @@
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
@@ -39,7 +40,7 @@ pub(crate) trait BitWord: Copy + Default + 'static {
 }
 
 macro_rules! impl_bit_word {
-    ($ty:ty) => {
+    ($ty:ty $(, $trunc:ident)?) => {
         impl BitWord for $ty {
             #[inline]
             fn rotate_left(self, n: u32) -> Self {
@@ -57,7 +58,10 @@ macro_rules! impl_bit_word {
             }
 
             #[inline]
-            #[allow(clippy::cast_possible_truncation)]
+            $(#[expect(
+                clippy::$trunc,
+                reason = "v is masked to the bit width of the target word type"
+            )])?
             fn from_bits_u64(v: u64) -> Self {
                 v as $ty
             }
@@ -75,9 +79,9 @@ macro_rules! impl_bit_word {
     };
 }
 
-impl_bit_word!(u8);
-impl_bit_word!(u16);
-impl_bit_word!(u32);
+impl_bit_word!(u8, cast_possible_truncation);
+impl_bit_word!(u16, cast_possible_truncation);
+impl_bit_word!(u32, cast_possible_truncation);
 impl_bit_word!(u64);
 
 /// Maps a Vortex [`NativePType`] bijectively to and from its unsigned bit pattern.
@@ -350,24 +354,61 @@ fn extract_part<T: BitSplittable, P: BitWord + NativePType>(
     PrimitiveArray::new(out.freeze(), validity).into_array()
 }
 
-/// Assemble decoded primitive part arrays back into the canonical [`PrimitiveArray`].
-pub(crate) fn assemble_primitive(
-    parts: &[PrimitiveArray],
+/// Assemble decoded `first_part` and columnar (`Primitive` or `Constant`) remaining parts back
+/// into the canonical [`PrimitiveArray`].
+pub(crate) fn assemble_primitive<'a>(
+    first_part: &PrimitiveArray,
+    remaining_parts: impl ExactSizeIterator<Item = &'a ArrayRef>,
     ptype: PType,
     layout: &BitSplitLayout,
     validity: Validity,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<PrimitiveArray> {
-    let len = parts[0].len();
+    let len = first_part.len();
     let mask = validity.execute_mask(len, ctx)?;
+    let widths = layout.part_bit_widths();
 
-    for (idx, (part, &width)) in parts.iter().zip(layout.part_bit_widths()).enumerate() {
-        validate_part_range(part, idx, width, &mask)?;
+    validate_part_range(first_part, 0, widths[0], &mask)?;
+
+    let mut remaining = Vec::with_capacity(remaining_parts.len());
+    for (idx, part) in remaining_parts.enumerate() {
+        let part_idx = idx + 1;
+        let width = widths[part_idx];
+        if let Some(constant) = part.as_constant() {
+            let raw = match part_pvalue(constant) {
+                PValue::U8(v) => u64::from(v),
+                PValue::U16(v) => u64::from(v),
+                PValue::U32(v) => u64::from(v),
+                PValue::U64(v) => v,
+                other => {
+                    vortex_error::vortex_bail!(
+                        "bit_split part {part_idx} constant must be unsigned integer, got {other:?}"
+                    )
+                }
+            };
+            if mask.true_count() > 0 {
+                vortex_ensure!(
+                    raw >> width == 0,
+                    "bit_split part {part_idx} contains a value exceeding its {width}-bit width"
+                );
+            }
+            remaining.push(ColumnarPart::Constant(raw));
+        } else {
+            let prim = part.clone().downcast::<Primitive>();
+            validate_part_range(&prim, part_idx, width, &mask)?;
+            remaining.push(ColumnarPart::Primitive(prim));
+        }
     }
 
-    let array =
-        match_each_native_ptype!(ptype, |T| { assemble_typed::<T>(parts, layout, validity) });
+    let array = match_each_native_ptype!(ptype, |T| {
+        assemble_typed::<T>(first_part, &remaining, layout, validity)
+    });
     Ok(array)
+}
+
+enum ColumnarPart {
+    Constant(u64),
+    Primitive(PrimitiveArray),
 }
 
 /// Validates that every valid row in `part` fits in `width` bits.
@@ -413,31 +454,67 @@ fn or_valid_values<P: BitWord>(values: &[P], mask: &Mask) -> u64 {
 }
 
 fn assemble_typed<T: BitSplittable>(
-    parts: &[PrimitiveArray],
+    first: &PrimitiveArray,
+    remaining: &[ColumnarPart],
     layout: &BitSplitLayout,
     validity: Validity,
 ) -> PrimitiveArray {
-    let len = parts[0].len();
+    let len = first.len();
     let rot = u32::from(layout.rotate_left());
     let widths = layout.part_bit_widths();
     let shifts = layout.shifts();
 
     // Fast path for the common 2-part layout (exponent/mantissa, hi/lo splits): single output
     // allocation and single pass over memory.
-    if parts.len() == 2 {
-        return assemble_two_parts::<T>(
-            &parts[0], &parts[1], widths[0], widths[1], shifts[0], rot, validity,
-        );
+    if remaining.len() == 1 {
+        return match &remaining[0] {
+            ColumnarPart::Constant(lo_raw) => assemble_two_const::<T>(
+                first,
+                *lo_raw & low_bit_mask_u64(widths[1]),
+                widths[0],
+                shifts[0],
+                rot,
+                validity,
+            ),
+            ColumnarPart::Primitive(lo) => {
+                assemble_two_parts::<T>(first, lo, widths[0], widths[1], shifts[0], rot, validity)
+            }
+        };
     }
 
     let mut words = BufferMut::<T::Word>::with_capacity(len);
     words.push_n(T::Word::default(), len);
 
-    for ((part, &width), &shift) in parts.iter().zip(widths).zip(shifts) {
+    let first_mask = low_bit_mask_u64(widths[0]);
+    match_each_unsigned_integer_ptype!(first.ptype(), |P| {
+        or_part_into::<T::Word, P>(
+            words.as_mut_slice(),
+            first.as_slice::<P>(),
+            shifts[0],
+            first_mask,
+        );
+    });
+
+    for ((part, &width), &shift) in remaining.iter().zip(&widths[1..]).zip(&shifts[1..]) {
         let bit_mask = low_bit_mask_u64(width);
-        match_each_unsigned_integer_ptype!(part.ptype(), |P| {
-            or_part_into::<T::Word, P>(words.as_mut_slice(), part.as_slice::<P>(), shift, bit_mask);
-        });
+        match part {
+            ColumnarPart::Constant(raw) => {
+                let bits = T::Word::from_bits_u64(*raw & bit_mask).shl_bits(shift);
+                for out in words.as_mut_slice() {
+                    *out = out.bit_or(bits);
+                }
+            }
+            ColumnarPart::Primitive(prim) => {
+                match_each_unsigned_integer_ptype!(prim.ptype(), |P| {
+                    or_part_into::<T::Word, P>(
+                        words.as_mut_slice(),
+                        prim.as_slice::<P>(),
+                        shift,
+                        bit_mask,
+                    );
+                });
+            }
+        }
     }
 
     let mut out = BufferMut::<T>::with_capacity(len);
@@ -448,6 +525,27 @@ fn assemble_typed<T: BitSplittable>(
             .map(|&word| T::from_word(word.rotate_right(rot))),
     );
     PrimitiveArray::new(out.freeze(), validity)
+}
+
+fn assemble_two_const<T: BitSplittable>(
+    hi: &PrimitiveArray,
+    lo_masked: u64,
+    hi_width: u8,
+    hi_shift: u8,
+    rot: u32,
+    validity: Validity,
+) -> PrimitiveArray {
+    let hi_mask = low_bit_mask_u64(hi_width);
+    let lo_bits = T::Word::from_bits_u64(lo_masked);
+    match_each_unsigned_integer_ptype!(hi.ptype(), |H| {
+        let slice = hi.as_slice::<H>();
+        let mut out = BufferMut::<T>::with_capacity(slice.len());
+        out.extend_trusted(slice.iter().map(|&h| {
+            let hi_bits = T::Word::from_bits_u64(h.to_bits_u64() & hi_mask).shl_bits(hi_shift);
+            T::from_word(hi_bits.bit_or(lo_bits).rotate_right(rot))
+        }));
+        PrimitiveArray::new(out.freeze(), validity)
+    })
 }
 
 fn assemble_two_parts<T: BitSplittable>(

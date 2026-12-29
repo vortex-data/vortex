@@ -7,17 +7,26 @@ use std::sync::LazyLock;
 use vortex_aggregates::is_constant::is_constant;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::Constant;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::assert_arrays_eq;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::half::f16;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::patches::Patches;
+use vortex_array::scalar::Scalar;
+use vortex_array::test_harness::ExpectedOutcome;
+use vortex_array::test_harness::assert_execution_paths;
 use vortex_array::validity::Validity;
+use vortex_array::vtable::VTable;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_fastlanes::BitPacked;
@@ -247,5 +256,109 @@ fn test_is_constant_all_null_and_mixed() -> VortexResult<()> {
         &mut ctx,
     )?;
     assert!(!is_constant(&varying.into_array(), &mut ctx)?);
+    Ok(())
+}
+
+#[test]
+fn test_constant_parts_reduce_rule_and_with_buffers() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    // All constant parts fold directly into a ConstantArray via Layer 1 reduce.
+    let hi =
+        ConstantArray::new(Scalar::primitive(0x12u8, Nullability::NonNullable), 4).into_array();
+    let lo =
+        ConstantArray::new(Scalar::primitive(0x34u8, Nullability::NonNullable), 4).into_array();
+    let split = BitSplit::try_new(
+        DType::Primitive(PType::U16, Nullability::NonNullable),
+        1,
+        [8, 8],
+        vec![hi, lo],
+    )?;
+    let reduced = split.clone().into_array().optimize_ctx(&SESSION)?;
+    assert!(reduced.is::<Constant>());
+    assert_arrays_eq!(
+        reduced,
+        buffer![0x1234u16.rotate_right(1); 4].into_array(),
+        &mut ctx
+    );
+
+    // Null constant first_part folds to null ConstantArray regardless of remaining parts.
+    let null_hi = ConstantArray::new(
+        Scalar::null(DType::Primitive(PType::U8, Nullability::Nullable)),
+        3,
+    )
+    .into_array();
+    let varying_lo = buffer![1u8, 2, 3].into_array();
+    let null_split = BitSplit::try_new(
+        DType::Primitive(PType::U16, Nullability::Nullable),
+        0,
+        [8, 8],
+        vec![null_hi, varying_lo],
+    )?
+    .into_array()
+    .optimize_ctx(&SESSION)?;
+    assert!(null_split.is::<Constant>());
+    assert!(null_split.as_::<Constant>().scalar().is_null());
+
+    // Invalid out-of-range constant part defers error to execution rather than failing optimize.
+    let bad_const = BitSplit::try_new(
+        DType::Primitive(PType::U16, Nullability::NonNullable),
+        0,
+        [4, 12],
+        vec![
+            ConstantArray::new(Scalar::primitive(0xFFu8, Nullability::NonNullable), 2).into_array(),
+            ConstantArray::new(Scalar::primitive(0u16, Nullability::NonNullable), 2).into_array(),
+        ],
+    )?
+    .into_array();
+    let opt_bad = bad_const.optimize_ctx(&SESSION)?;
+    assert!(opt_bad.is::<BitSplit>());
+    assert!(opt_bad.execute::<PrimitiveArray>(&mut ctx).is_err());
+
+    // Zero-buffer contract: with_buffers(&[]) succeeds; extra buffer fails.
+    assert!(BitSplit.with_buffers(split.as_view(), &[]).is_ok());
+    let extra = [BufferHandle::new_host(ByteBuffer::from(vec![0u8]))];
+    assert!(BitSplit.with_buffers(split.as_view(), &extra).is_err());
+    Ok(())
+}
+
+#[test]
+fn test_execution_paths_valid_and_invalid() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let baseline = PrimitiveArray::from_option_iter([Some(0.0f32), None, Some(-1.5), Some(PI)]);
+    let split = BitSplit::split_float_exponent(&baseline, &mut ctx)?;
+    let inputs = vec![
+        split.first_part().clone(),
+        split.remaining_parts()[0].clone(),
+    ];
+    let dtype = baseline.dtype().clone();
+    assert_execution_paths(
+        &inputs,
+        |parts| {
+            BitSplit::try_new(dtype.clone(), 1, [8, 24], parts.to_vec()).map(IntoArray::into_array)
+        },
+        ExpectedOutcome::Array(baseline.into_array()),
+        &mut ctx,
+    );
+
+    // Every row has part 0 = 32 >= 2^5, so batch, row, and constant paths must all error.
+    let bad_inputs = vec![
+        buffer![32u8, 33u8, 255u8].into_array(),
+        buffer![0u16, 1u16, 2u16].into_array(),
+    ];
+    assert_execution_paths(
+        &bad_inputs,
+        |parts| {
+            BitSplit::try_new(
+                DType::Primitive(PType::F16, Nullability::NonNullable),
+                1,
+                [5, 11],
+                parts.to_vec(),
+            )
+            .map(IntoArray::into_array)
+        },
+        ExpectedOutcome::Error,
+        &mut ctx,
+    );
     Ok(())
 }
