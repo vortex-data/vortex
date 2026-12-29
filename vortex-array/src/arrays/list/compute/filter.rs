@@ -3,13 +3,15 @@
 
 use std::ops::Range;
 
-use num_traits::AsPrimitive;
 use num_traits::FromPrimitive;
+use num_traits::ToPrimitive;
 use num_traits::Zero;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
 use vortex_mask::MaskValuesRef;
@@ -23,9 +25,11 @@ use crate::arrays::ConstantArray;
 use crate::arrays::List;
 use crate::arrays::ListArray;
 use crate::arrays::PiecewiseSequenceArray;
-use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::filter::FilterKernel;
+use crate::arrays::filter::sparse_offsets::SPARSE_OFFSET_PROBE_MAX_COUNT;
+use crate::arrays::filter::sparse_offsets::SparseOffsetProbe;
+use crate::arrays::filter::sparse_offsets::should_probe_sparse_offsets;
 use crate::arrays::list::ListArrayExt;
 use crate::arrays::list::ListArraySlotsExt;
 use crate::arrays::list::element_mask_from_offsets;
@@ -42,11 +46,7 @@ const PERCENTAGE_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD: usize = 20;
 const N_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD: usize = 1024;
 
 /// Maximum number of selected list rows that take the sparse element-run path.
-const SPARSE_LIST_FILTER_MAX_COUNT: usize = 32;
-
-/// Minimum ratio of total list rows to selected rows before probing non-canonical offsets directly
-/// instead of materializing the full offsets array.
-const SPARSE_OFFSET_PROBE_RATIO: usize = 32;
+const SPARSE_LIST_FILTER_MAX_COUNT: usize = SPARSE_OFFSET_PROBE_MAX_COUNT;
 
 /// Maximum total selected elements gathered via a flat primitive index buffer.
 const SPARSE_TAKE_FLAT_MAX_ELEMENTS: usize = 256;
@@ -105,6 +105,7 @@ fn filter_sparse_elements(
     element_dtype: &DType,
     runs: &[(usize, usize)],
     total_elements: usize,
+    allocator: &BufferAllocatorRef,
 ) -> VortexResult<ArrayRef> {
     if total_elements == 0 {
         return Ok(Canonical::empty(element_dtype).into_array());
@@ -124,25 +125,19 @@ fn filter_sparse_elements(
         && span_len > total_elements.saturating_mul(2)
     {
         let indices = if last_end <= u32::MAX as usize {
-            let mut indices = BufferMut::<u32>::with_capacity(total_elements);
+            let mut indices = BufferMut::<u32>::with_capacity_in(total_elements, allocator.clone());
             for &(start, len) in runs {
                 for pos in start..start + len {
-                    // SAFETY: capacity is `total_elements`, and `pos < last_end <= u32::MAX`.
                     #[expect(clippy::cast_possible_truncation)]
-                    unsafe {
-                        indices.push_unchecked(pos as u32);
-                    }
+                    indices.push(pos as u32);
                 }
             }
             PrimitiveArray::new(indices.freeze(), Validity::NonNullable).into_array()
         } else {
-            let mut indices = BufferMut::<u64>::with_capacity(total_elements);
+            let mut indices = BufferMut::<u64>::with_capacity_in(total_elements, allocator.clone());
             for &(start, len) in runs {
                 for pos in start..start + len {
-                    // SAFETY: capacity is `total_elements`.
-                    unsafe {
-                        indices.push_unchecked(pos as u64);
-                    }
+                    indices.push(pos as u64);
                 }
             }
             PrimitiveArray::new(indices.freeze(), Validity::NonNullable).into_array()
@@ -153,18 +148,15 @@ fn filter_sparse_elements(
     if gap_elements >= N_REFERENCED_UNSELECTED_ELEMENTS_THRESHOLD
         && span_len > total_elements.saturating_mul(SPARSE_TAKE_SPAN_RATIO)
     {
-        let mut starts = BufferMut::<u64>::with_capacity(runs.len());
-        let mut lengths = BufferMut::<u64>::with_capacity(runs.len());
+        let mut starts = BufferMut::<u64>::with_capacity_in(runs.len(), allocator.clone());
+        let mut lengths = BufferMut::<u64>::with_capacity_in(runs.len(), allocator.clone());
         for &(start, len) in runs {
-            // SAFETY: capacity is `runs.len()`.
-            unsafe {
-                starts.push_unchecked(start as u64);
-                lengths.push_unchecked(len as u64);
-            }
+            starts.push(start as u64);
+            lengths.push(len as u64);
         }
         let multipliers = ConstantArray::new(1u64, runs.len()).into_array();
-        // SAFETY: `starts` and `lengths` come from validated list offsets, `total_elements`
-        // equals the sum of `lengths`, and multiplier 1 preserves contiguous ranges.
+        // SAFETY: `starts` and `lengths` were validated against `elements.len()`, `total_elements`
+        // equals the checked sum of `lengths`, and multiplier 1 preserves contiguous ranges.
         let indices = unsafe {
             PiecewiseSequenceArray::new_unchecked(
                 starts.into_array(),
@@ -191,53 +183,38 @@ fn filter_sparse_list(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let offsets = array.offsets();
+    let elements_len = array.elements().len();
     let selected_indices = selection.indices();
-    let probe_offsets = !offsets.is::<Primitive>()
-        && selection
-            .true_count()
-            .saturating_mul(SPARSE_OFFSET_PROBE_RATIO)
-            < array.len();
+    let allocator = ctx.allocator().clone();
+    let probe_offsets = should_probe_sparse_offsets(offsets, selection.true_count(), array.len());
 
     let mut runs = Vec::with_capacity(selected_indices.len());
     let mut total_elements = 0usize;
+    let mut prev_end = 0usize;
 
     let new_offsets = if probe_offsets {
-        let mut offset_probe = offsets.repeated_probe();
-        let mut cached_offset: Option<(usize, usize)> = None;
-        let mut offset_at = |offset_idx: usize, ctx: &mut ExecutionCtx| -> VortexResult<usize> {
-            if let Some((cached_idx, cached_val)) = cached_offset
-                && cached_idx == offset_idx
-            {
-                return Ok(cached_val);
-            }
-            let val = offset_probe
-                .execute_scalar(offset_idx, ctx)?
-                .as_primitive()
-                .as_opt::<usize>()
-                .flatten()
-                .ok_or_else(|| {
-                    vortex_err!("Failed to convert list offset at index {offset_idx} to usize")
-                })?;
-            cached_offset = Some((offset_idx, val));
-            Ok(val)
-        };
+        let mut offset_probe = SparseOffsetProbe::new(offsets, elements_len);
 
         match_each_integer_ptype!(offsets.dtype().as_ptype(), |O| {
-            let mut new_offsets = BufferMut::<O>::with_capacity(selected_indices.len() + 1);
-            // SAFETY: capacity is `selected_indices.len() + 1`.
-            unsafe { new_offsets.push_unchecked(O::zero()) };
+            let mut new_offsets =
+                BufferMut::<O>::with_capacity_in(selected_indices.len() + 1, allocator.clone());
+            new_offsets.push(O::zero());
             for &idx in selected_indices {
-                let start = offset_at(idx, ctx)?;
-                let end = offset_at(idx + 1, ctx)?;
-                let len = end
-                    .checked_sub(start)
-                    .ok_or_else(|| vortex_err!("List offsets are not monotonic at index {idx}"))?;
+                let (start, end) = offset_probe.range_at(idx, ctx)?;
+                vortex_ensure!(
+                    start >= prev_end,
+                    "List offsets are not monotonic at index {idx}: previous end {prev_end} > start {start}"
+                );
+                let len = end - start;
+                prev_end = end;
                 push_element_run(&mut runs, start, len);
-                total_elements += len;
-                let next_offset = O::from_usize(total_elements)
-                    .vortex_expect("filtered list offset fits original offset type");
-                // SAFETY: capacity is `selected_indices.len() + 1`.
-                unsafe { new_offsets.push_unchecked(next_offset) };
+                total_elements = total_elements
+                    .checked_add(len)
+                    .ok_or_else(|| vortex_err!("Filtered list element count overflow"))?;
+                let next_offset = O::from_usize(total_elements).ok_or_else(|| {
+                    vortex_err!("Filtered list offset {total_elements} exceeds offset type range")
+                })?;
+                new_offsets.push(next_offset);
             }
             new_offsets.freeze().into_array()
         })
@@ -245,19 +222,33 @@ fn filter_sparse_list(
         match_each_integer_ptype!(offsets.dtype().as_ptype(), |O| {
             let offsets_buffer = offsets.clone().execute::<Buffer<O>>(ctx)?;
             let offsets = offsets_buffer.as_slice();
-            let mut new_offsets = BufferMut::<O>::with_capacity(selected_indices.len() + 1);
-            let mut offset = O::zero();
-            // SAFETY: capacity is `selected_indices.len() + 1`.
-            unsafe { new_offsets.push_unchecked(offset) };
+            let mut new_offsets =
+                BufferMut::<O>::with_capacity_in(selected_indices.len() + 1, allocator.clone());
+            new_offsets.push(O::zero());
             for &idx in selected_indices {
-                let start: usize = offsets[idx].as_();
-                let end: usize = offsets[idx + 1].as_();
+                let start = offsets[idx].to_usize().ok_or_else(|| {
+                    vortex_err!("Failed to convert list offset at index {idx} to usize")
+                })?;
+                let end = offsets[idx + 1].to_usize().ok_or_else(|| {
+                    vortex_err!(
+                        "Failed to convert list offset at index {} to usize",
+                        idx + 1
+                    )
+                })?;
+                vortex_ensure!(
+                    start >= prev_end && start <= end && end <= elements_len,
+                    "Invalid list offset range {start}..{end} at index {idx} (prev_end={prev_end}, elements_len={elements_len})"
+                );
                 let len = end - start;
+                prev_end = end;
                 push_element_run(&mut runs, start, len);
-                total_elements += len;
-                offset += offsets[idx + 1] - offsets[idx];
-                // SAFETY: capacity is `selected_indices.len() + 1`.
-                unsafe { new_offsets.push_unchecked(offset) };
+                total_elements = total_elements
+                    .checked_add(len)
+                    .ok_or_else(|| vortex_err!("Filtered list element count overflow"))?;
+                let next_offset = O::from_usize(total_elements).ok_or_else(|| {
+                    vortex_err!("Filtered list offset {total_elements} exceeds offset type range")
+                })?;
+                new_offsets.push(next_offset);
             }
             new_offsets.freeze().into_array()
         })
@@ -268,6 +259,7 @@ fn filter_sparse_list(
         array.element_dtype(),
         &runs,
         total_elements,
+        &allocator,
     )?;
 
     // SAFETY: `new_offsets` are monotonically non-decreasing starting from 0 with length
@@ -709,6 +701,47 @@ mod tests {
             &mut ctx,
         )?;
         assert_arrays_eq!(filtered_nullable, expected_nullable, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_list_filter_rejects_malformed_offsets_from_try_from_parts() -> VortexResult<()> {
+        use std::sync::Arc;
+
+        use crate::ArrayParts;
+        use crate::arrays::List;
+        use crate::arrays::list::ListData;
+        use crate::dtype::DType;
+        use crate::dtype::Nullability;
+        use crate::dtype::PType;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::List(
+            Arc::new(DType::Primitive(PType::I32, Nullability::NonNullable)),
+            Nullability::NonNullable,
+        );
+        let elements = buffer![1i32, 2, 3].into_array();
+
+        for bad_offsets in [
+            // Non-monotonic offsets (end < start)
+            buffer![0u32, 3, 1, 1, 1].into_array(),
+            // Out-of-bounds offset (> elements.len())
+            buffer![0u32, 2, 99, 99, 99].into_array(),
+        ] {
+            let parts = ArrayParts::new(
+                List,
+                dtype.clone(),
+                4,
+                ListData,
+                [Some(elements.clone()), Some(bad_offsets), None]
+                    .into_iter()
+                    .collect(),
+            );
+            let malformed = crate::Array::<List>::try_from_parts(parts)?.into_array();
+            // Non-contiguous mask avoids slice/identity reductions and exercises the filter kernel.
+            let res = malformed.filter(Mask::from_indices(4, [0, 2]))?;
+            assert!(res.execute::<crate::Canonical>(&mut ctx).is_err());
+        }
         Ok(())
     }
 }

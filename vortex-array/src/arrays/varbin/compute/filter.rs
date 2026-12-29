@@ -15,11 +15,12 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
-use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBin;
 use crate::arrays::VarBinArray;
 use crate::arrays::filter::FilterKernel;
+use crate::arrays::filter::sparse_offsets::SparseOffsetProbe;
+use crate::arrays::filter::sparse_offsets::should_probe_sparse_offsets;
 use crate::arrays::varbin::VarBinArrayExt;
 use crate::arrays::varbin::VarBinArraySlotsExt;
 use crate::arrays::varbin::builder::VarBinBuilder;
@@ -29,23 +30,6 @@ use crate::dtype::OffsetBuilderPType;
 use crate::match_each_integer_ptype;
 use crate::match_smallest_list_offset_type;
 use crate::validity::Validity;
-
-/// Maximum number of selected rows for which non-canonical offsets are probed individually
-/// instead of materializing the full offsets array.
-const SPARSE_OFFSET_PROBE_MAX_COUNT: usize = 32;
-
-/// Minimum ratio of total rows to selected rows before probing non-canonical offsets directly.
-const SPARSE_OFFSET_PROBE_RATIO: usize = 32;
-
-fn should_probe_sparse_offsets(
-    offsets: &ArrayRef,
-    selection_count: usize,
-    array_len: usize,
-) -> bool {
-    selection_count <= SPARSE_OFFSET_PROBE_MAX_COUNT
-        && selection_count.saturating_mul(SPARSE_OFFSET_PROBE_RATIO) < array_len
-        && !offsets.is::<Primitive>()
-}
 
 fn all_null_varbin(
     dtype: DType,
@@ -207,14 +191,6 @@ fn filter_select_var_bin_by_index(
     selection_count: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<VarBinArray> {
-    if values.varbin_validity().definitely_all_null() {
-        return Ok(all_null_varbin(
-            values.dtype().clone(),
-            selection_count,
-            ctx.allocator(),
-        ));
-    }
-
     if should_probe_sparse_offsets(values.offsets(), selection_count, values.len()) {
         return filter_select_var_bin_sparse_offsets(values, mask_indices, ctx);
     }
@@ -246,29 +222,21 @@ fn filter_select_var_bin_sparse_offsets(
     let dtype = values.dtype().clone();
     let selection_count = mask_indices.len();
     let validity = values.varbin_validity();
-    if validity.definitely_all_null() {
-        return Ok(all_null_varbin(dtype, selection_count, ctx.allocator()));
-    }
 
     let data = values.bytes().as_slice();
-    let mut offset_probe = values.offsets().repeated_probe();
-    let mut cached_offset: Option<(usize, usize)> = None;
-    let mut offset_at = |offset_idx: usize, ctx: &mut ExecutionCtx| -> VortexResult<usize> {
-        if let Some((cached_idx, cached_val)) = cached_offset
-            && cached_idx == offset_idx
-        {
-            return Ok(cached_val);
-        }
-        let val = offset_probe
-            .execute_scalar(offset_idx, ctx)?
-            .as_primitive()
-            .as_opt::<usize>()
-            .flatten()
-            .ok_or_else(|| {
-                vortex_err!("Failed to convert offset at index {offset_idx} to usize")
-            })?;
-        cached_offset = Some((offset_idx, val));
-        Ok(val)
+    let mut offset_probe = SparseOffsetProbe::new(values.offsets(), data.len());
+
+    let slice_at = |probe: &mut SparseOffsetProbe,
+                    row: usize,
+                    ctx: &mut ExecutionCtx|
+     -> VortexResult<&[u8]> {
+        let (start, end) = probe.range_at(row, ctx)?;
+        data.get(start..end).ok_or_else(|| {
+            vortex_err!(
+                "Invalid VarBin offset range {start}..{end} at row {row} for byte length {}",
+                data.len()
+            )
+        })
     };
 
     match_smallest_list_offset_type!(values.bytes().len(), |B| {
@@ -277,12 +245,10 @@ fn filter_select_var_bin_sparse_offsets(
         match validity {
             Validity::NonNullable | Validity::AllValid => {
                 for &idx in mask_indices {
-                    let start = offset_at(idx, ctx)?;
-                    let end = offset_at(idx + 1, ctx)?;
-                    builder.append_value(&data[start..end]);
+                    builder.append_value(slice_at(&mut offset_probe, idx, ctx)?);
                 }
             }
-            Validity::AllInvalid => unreachable!("handled above"),
+            Validity::AllInvalid => unreachable!("all-null handled in filter_select_var_bin"),
             Validity::Array(validity_arr) => {
                 let mut validity_probe = validity_arr.repeated_probe();
                 for &idx in mask_indices {
@@ -292,9 +258,7 @@ fn filter_select_var_bin_sparse_offsets(
                         .value()
                         .ok_or_else(|| vortex_err!("Failed to read validity bit at index {idx}"))?;
                     if is_valid {
-                        let start = offset_at(idx, ctx)?;
-                        let end = offset_at(idx + 1, ctx)?;
-                        builder.append_value(&data[start..end]);
+                        builder.append_value(slice_at(&mut offset_probe, idx, ctx)?);
                     } else {
                         builder.push_null();
                     }
@@ -683,6 +647,45 @@ mod test {
             ]),
             &mut ctx
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_varbin_filter_rejects_malformed_offsets() -> VortexResult<()> {
+        use vortex_buffer::ByteBuffer;
+
+        use crate::arrays::PrimitiveArray;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let num_rows = 200usize;
+        // Encoded offsets (ChunkedArray) so the sparse offset probe path triggers.
+        let mut bad_vec = vec![0u32; num_rows + 1];
+        bad_vec[1] = 100; // exceeds 4-byte buffer length
+        bad_vec[2] = 2; // non-monotonic: 100..2
+        let bad_offsets = crate::arrays::ChunkedArray::try_new(
+            vec![
+                PrimitiveArray::from_iter(bad_vec[..100].iter().copied()).into_array(),
+                PrimitiveArray::from_iter(bad_vec[100..].iter().copied()).into_array(),
+            ],
+            DType::Primitive(crate::dtype::PType::U32, NonNullable),
+        )?
+        .into_array();
+        // Deliberately malformed offsets to verify sparse filter rejects them without panicking.
+        let malformed = unsafe {
+            VarBinArray::new_unchecked(
+                bad_offsets,
+                ByteBuffer::from(b"abcd".to_vec()),
+                DType::Utf8(NonNullable),
+                Validity::NonNullable,
+            )
+        }
+        .into_array();
+
+        // Non-contiguous sparse masks avoid slice reductions and hit `SparseOffsetProbe`.
+        for bad_row in [0usize, 1] {
+            let res = malformed.filter(Mask::from_indices(num_rows, [bad_row, 150]))?;
+            assert!(res.execute::<crate::Canonical>(&mut ctx).is_err());
+        }
         Ok(())
     }
 }
