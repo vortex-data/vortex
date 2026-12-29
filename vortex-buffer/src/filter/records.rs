@@ -23,8 +23,9 @@ use crate::match_each_power_of_two_width;
 /// Filters the records of `width` bytes in `values` by `selection` and returns the selected
 /// records.
 ///
-/// Power-of-two widths up to 32 bytes use [`filter_buffer`]. Other widths copy each run of
-/// selected records with one copy. A uniquely owned buffer with density of at least 0.50 is
+/// Power-of-two widths up to 32 bytes use [`filter_buffer`]; out-of-place filtering also
+/// specializes 64- and 128-byte records via [`append_filtered_records`]. Other widths copy each
+/// run of selected records with one copy. A uniquely owned buffer with density of at least 0.50 is
 /// compacted in place, and other buffers are copied to a new allocation from `allocator`. The
 /// result keeps the alignment of `values`.
 ///

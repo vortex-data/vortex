@@ -122,14 +122,13 @@ impl FixedSizeBinaryBuilder {
         values: &[u8],
         selection: &MaskValues,
         validity: &Mask,
-    ) {
+    ) -> VortexResult<()> {
         debug_assert_eq!(selection.true_count(), validity.len());
-        let new_len = self
-            .checked_new_len(selection.true_count())
-            .vortex_expect("append is too large");
+        let new_len = self.checked_new_len(selection.true_count())?;
         append_filtered_records(values, self.byte_width, selection, &mut self.values);
         self.len = new_len;
         self.nulls.append_validity_mask(validity);
+        Ok(())
     }
 
     pub(crate) fn append_fixed_size_binary_array(

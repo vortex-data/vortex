@@ -477,65 +477,66 @@ impl Future for ChunkedProjectionFuture {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        loop {
-            match this {
-                Self::Init(chunk_evals) => {
-                    let evals = std::mem::take(chunk_evals);
-                    let mut ready = Vec::with_capacity(evals.len());
-                    let mut pending = Vec::new();
-                    let mut iter = evals.into_iter().enumerate();
+        match this {
+            Self::Init(chunk_evals) => {
+                let evals = std::mem::take(chunk_evals);
+                let mut ready = Vec::with_capacity(evals.len());
+                let mut pending = Vec::new();
+                let mut iter = evals.into_iter().enumerate();
 
-                    for (idx, mut chunk_eval) in &mut iter {
-                        match chunk_eval.as_mut().poll(cx) {
-                            Poll::Ready(Ok(array)) => ready.push(array),
-                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                            Poll::Pending => {
-                                pending.push((idx, chunk_eval));
-                                break;
-                            }
+                for (idx, mut chunk_eval) in &mut iter {
+                    match chunk_eval.as_mut().poll(cx) {
+                        Poll::Ready(Ok(array)) => ready.push(array),
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {
+                            pending.push((idx, chunk_eval));
+                            break;
                         }
                     }
-
-                    if pending.is_empty() {
-                        return Poll::Ready(assemble_chunks(ready));
-                    }
-
-                    let total = ready.len() + 1 + iter.len();
-                    let mut resolved = Vec::with_capacity(total);
-                    resolved.extend(ready.into_iter().map(Some));
-                    resolved.resize(total, None);
-
-                    for (idx, mut chunk_eval) in iter {
-                        match chunk_eval.as_mut().poll(cx) {
-                            Poll::Ready(Ok(array)) => resolved[idx] = Some(array),
-                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                            Poll::Pending => pending.push((idx, chunk_eval)),
-                        }
-                    }
-
-                    let in_flight: FuturesUnordered<_> = pending
-                        .into_iter()
-                        .map(|(idx, fut)| IndexedArrayFuture { idx, fut })
-                        .collect();
-                    *this = Self::Pending {
-                        resolved,
-                        in_flight,
-                    };
                 }
-                Self::Pending {
+
+                if pending.is_empty() {
+                    return Poll::Ready(assemble_chunks(ready));
+                }
+
+                let total = ready.len() + 1 + iter.len();
+                let mut resolved = Vec::with_capacity(total);
+                resolved.extend(ready.into_iter().map(Some));
+                resolved.resize(total, None);
+
+                for (idx, mut chunk_eval) in iter {
+                    match chunk_eval.as_mut().poll(cx) {
+                        Poll::Ready(Ok(array)) => resolved[idx] = Some(array),
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => pending.push((idx, chunk_eval)),
+                    }
+                }
+
+                let in_flight: FuturesUnordered<_> = pending
+                    .into_iter()
+                    .map(|(idx, fut)| IndexedArrayFuture { idx, fut })
+                    .collect();
+                *this = Self::Pending {
                     resolved,
                     in_flight,
-                } => {
-                    while let Some(res) = ready!(in_flight.poll_next_unpin(cx)) {
-                        let (idx, array) = res?;
-                        resolved[idx] = Some(array);
-                    }
-                    let chunks = std::mem::take(resolved)
-                        .into_iter()
-                        .map(|chunk| chunk.vortex_expect("all pending chunks resolved"))
-                        .collect();
-                    return Poll::Ready(assemble_chunks(chunks));
+                };
+                // Every pending future was already polled with `cx` above, so its waker is
+                // registered; wait for wakeup before driving `FuturesUnordered`.
+                Poll::Pending
+            }
+            Self::Pending {
+                resolved,
+                in_flight,
+            } => {
+                while let Some(res) = ready!(in_flight.poll_next_unpin(cx)) {
+                    let (idx, array) = res?;
+                    resolved[idx] = Some(array);
                 }
+                let chunks = std::mem::take(resolved)
+                    .into_iter()
+                    .map(|chunk| chunk.vortex_expect("all pending chunks resolved"))
+                    .collect();
+                Poll::Ready(assemble_chunks(chunks))
             }
         }
     }

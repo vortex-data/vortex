@@ -230,6 +230,9 @@ pub fn append_filtered<T: Copy>(values: &[T], selection: Selection<'_>, out: &mu
 
     let start = out.len();
     let true_count = selection.true_count();
+    if true_count == 0 {
+        return;
+    }
     // Avoid reallocating an exact-capacity buffer (e.g. a pre-sized builder on its final chunk);
     // otherwise reserve slack so SIMD and branchless kernels can run.
     if out.capacity() - start < true_count {

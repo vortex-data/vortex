@@ -125,12 +125,11 @@ pub(super) fn append_filter_to_builder(
                     "FixedSizeBinaryBuilder received an array of another byte width"
                 );
                 let validity = result.validity()?.execute_mask(result.len(), ctx)?;
-                builder.append_filtered(
+                return builder.append_filtered(
                     values.buffer_handle().as_host().as_slice(),
                     selection,
                     &validity,
                 );
-                return Ok(());
             }
         }
         FilteredChild::VarBinView(values) => {
@@ -480,6 +479,50 @@ mod tests {
             wide_builder.finish_into_decimal(),
             DecimalArray::from_iter([0i128, 2, 3, 5], wide_dtype),
             &mut ctx
+        );
+
+        let i256_dtype = DecimalDType::new(50, 2);
+        let i256_values = DecimalArray::from_option_iter(
+            [
+                Some(crate::dtype::i256::from_i128(10)),
+                None,
+                Some(crate::dtype::i256::from_i128(30)),
+            ],
+            i256_dtype,
+        )
+        .into_array();
+        let filtered_i256 = i256_values.filter(Mask::from_iter([true, true, false]))?;
+        let mut i256_builder =
+            DecimalBuilder::with_capacity_in(3, i256_dtype, Nullability::Nullable, ctx.allocator());
+        i256_builder.append_value(crate::dtype::i256::from_i128(5));
+        filtered_i256.append_to_builder(&mut i256_builder, &mut ctx)?;
+        assert_arrays_eq!(
+            i256_builder.finish_into_decimal(),
+            DecimalArray::from_option_iter(
+                [
+                    Some(crate::dtype::i256::from_i128(5)),
+                    Some(crate::dtype::i256::from_i128(10)),
+                    None,
+                ],
+                i256_dtype,
+            ),
+            &mut ctx
+        );
+
+        // Non-contiguous mask keeps the Filter node alive so `append_filter_to_builder` reaches
+        // its FixedSizeBinary width mismatch guard and returns an error.
+        let fsb4 = crate::arrays::FilterArray::try_new(
+            FixedSizeBinaryArray::from_iter([[1u8; 4], [2; 4], [3; 4]], 4).into_array(),
+            Mask::from_iter([true, false, true]),
+        )?;
+        let mut fsb8_builder = FixedSizeBinaryBuilder::with_capacity_in(
+            2,
+            8,
+            Nullability::NonNullable,
+            ctx.allocator(),
+        );
+        assert!(
+            super::append_filter_to_builder(fsb4.as_view(), &mut fsb8_builder, &mut ctx).is_err()
         );
 
         Ok(())
