@@ -16,6 +16,7 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::arrays::PiecewiseSequence;
 use crate::arrays::Primitive;
@@ -51,6 +52,7 @@ impl TakeExecute for Bool {
         }
 
         if !indices.is::<Primitive>()
+            && !indices.is::<Constant>()
             && let Some(fast) = try_take_bool_via_codes(
                 array,
                 indices,

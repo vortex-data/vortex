@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_buffer::BitBufferView;
-use vortex_error::VortexExpect;
+use vortex_buffer::BitPattern;
+use vortex_buffer::classify_bits;
 use vortex_error::VortexResult;
 
 use super::Dict;
@@ -15,8 +15,8 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Bool;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
-use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
@@ -60,6 +60,7 @@ impl CompareKernel for Dict {
             )?;
 
             if !lhs.values().is_empty()
+                && !lhs.codes().is::<Constant>()
                 && !lhs.codes().validity()?.definitely_all_null()
                 && !contains_fallible_scalar_fn(lhs.codes())
                 && (lhs.has_all_values_referenced() || !contains_fallible_scalar_fn(lhs.values()))
@@ -84,12 +85,11 @@ impl CompareKernel for Dict {
                             return Ok(Some(fast));
                         }
 
-                        // Execute codes to Primitive before handing back to Dict so `Bool::take`
-                        // does not re-probe `try_take_bool_via_codes` on non-primitive codes.
-                        let codes = lhs.codes().clone().execute::<PrimitiveArray>(ctx)?;
+                        // Preserve encoded codes (e.g. RunEnd) so encoding-specific take kernels
+                        // such as `RunEndTakeFrom` can gather at run granularity.
                         // SAFETY: values len preserved, codes all still point to valid values
                         let result = unsafe {
-                            DictArray::new_unchecked(codes.into_array(), bool_values.into_array())
+                            DictArray::new_unchecked(lhs.codes().clone(), bool_values.into_array())
                                 .set_all_values_referenced(lhs.has_all_values_referenced())
                                 .into_array()
                         };
@@ -167,8 +167,12 @@ pub(crate) fn try_take_bool_via_codes(
         Validity::AllInvalid => {
             return constant_bool_for_codes(codes, None, result_nullability).map(Some);
         }
-        validity @ Validity::Array(_) => {
-            let mask = validity.execute_mask(values_len, ctx)?;
+        Validity::Array(validity_arr) => {
+            // Do not eagerly evaluate a fallible validity expression across unselected rows.
+            if contains_fallible_scalar_fn(&validity_arr) {
+                return Ok(None);
+            }
+            let mask = Validity::Array(validity_arr).execute_mask(values_len, ctx)?;
             if mask.all_false() {
                 return constant_bool_for_codes(codes, None, result_nullability).map(Some);
             }
@@ -178,27 +182,16 @@ pub(crate) fn try_take_bool_via_codes(
         }
     }
 
-    let bits = values.bit_buffer_view();
-    let true_count = bits.true_count();
-    if true_count == 0 {
-        return constant_bool_for_codes(codes, Some(false), result_nullability).map(Some);
-    }
-    if true_count == values_len {
-        return constant_bool_for_codes(codes, Some(true), result_nullability).map(Some);
-    }
-
-    let (target_idx, op) = if true_count == 1 {
-        (
-            bits.select(0).vortex_expect("true_count == 1"),
-            CompareOperator::Eq,
-        )
-    } else if true_count == values_len - 1 {
-        (
-            first_unset_bit(bits).vortex_expect("true_count == values_len - 1"),
-            CompareOperator::NotEq,
-        )
-    } else {
-        return Ok(None);
+    let (target_idx, op) = match classify_bits(values.bit_buffer_view()) {
+        BitPattern::AllUnset => {
+            return constant_bool_for_codes(codes, Some(false), result_nullability).map(Some);
+        }
+        BitPattern::AllSet => {
+            return constant_bool_for_codes(codes, Some(true), result_nullability).map(Some);
+        }
+        BitPattern::SingleSet(idx) => (idx, CompareOperator::Eq),
+        BitPattern::SingleUnset(idx) => (idx, CompareOperator::NotEq),
+        BitPattern::Mixed => return Ok(None),
     };
 
     let target_scalar = match_each_integer_ptype!(codes.dtype().as_ptype(), |T| {
@@ -225,19 +218,6 @@ pub(crate) fn try_take_bool_via_codes(
         )
         .map(Some),
     }
-}
-
-fn first_unset_bit(bits: BitBufferView<'_>) -> Option<usize> {
-    let chunks = bits.chunks();
-    for (word_idx, word) in chunks.iter().enumerate() {
-        if word != u64::MAX {
-            return Some(word_idx * 64 + (!word).trailing_zeros() as usize);
-        }
-    }
-
-    let remainder_start = bits.len() / 64 * 64;
-    let target = remainder_start + (!chunks.remainder_bits()).trailing_zeros() as usize;
-    (target < bits.len()).then_some(target)
 }
 
 #[cfg(test)]
@@ -668,6 +648,66 @@ mod tests {
             BoolArray::from_iter([None::<bool>, None, None]),
             &mut ctx
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn bool_take_with_unselected_fallible_validity_and_oob_constant_codes() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+
+        // Row 0 divides by zero in the validity expression; chunked indices select only rows 1..=2.
+        let fallible_validity = ConstantArray::new(12i32, 3)
+            .into_array()
+            .numeric(
+                buffer![0i32, 1, 1].into_array(),
+                crate::scalar::NumericOperator::Div,
+            )?
+            .compare(
+                ConstantArray::new(12i32, 3).into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )?;
+        let bool_values = BoolArray::new(
+            BitBuffer::from_iter([false, true, false]),
+            Validity::Array(fallible_validity),
+        )
+        .into_array();
+        let chunked_indices = crate::arrays::ChunkedArray::try_new(
+            vec![buffer![1u32].into_array(), buffer![2u32].into_array()],
+            DType::Primitive(crate::dtype::PType::U32, Nullability::NonNullable),
+        )?
+        .into_array();
+        let taken = bool_values.take(chunked_indices)?;
+        assert_arrays_eq!(
+            taken,
+            BoolArray::from_iter([Some(true), Some(false)]),
+            &mut ctx
+        );
+
+        // Out-of-range constant code on non-empty values must error rather than returning false.
+        let oob_dict = DictArray::try_new(
+            ConstantArray::new(2u8, 2).into_array(),
+            buffer![10i32, 20].into_array(),
+        )?;
+        let rhs = ConstantArray::new(20i32, 2).into_array();
+        assert!(
+            <Dict as CompareKernel>::compare(
+                oob_dict.as_view(),
+                &rhs,
+                CompareOperator::Eq,
+                &mut ctx,
+            )
+            .is_err()
+        );
+
+        // Multi-match comparison on RunEnd codes preserves correctness across multiple runs.
+        let raw_codes = PrimitiveArray::from_iter((0..200u32).map(|i| (i / 25) % 4)).into_array();
+        let encoded_codes = RunEnd::encode(raw_codes, &mut ctx)?.into_array();
+        let values =
+            VarBinViewArray::from_iter_str(["apple", "banana", "cherry", "date"]).into_array();
+        let dict = DictArray::try_new(encoded_codes, values)?;
+        compare_dict_and_canonical(&dict, Scalar::from("cherry"), CompareOperator::Lt)?;
 
         Ok(())
     }
