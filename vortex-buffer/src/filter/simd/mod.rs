@@ -46,10 +46,9 @@ pub(super) const SLACK_BYTES: usize = 64;
 /// Number of slack elements that an out-of-place SIMD kernel can store past the last element it
 /// writes, or `0` when no SIMD kernel exists for `T`.
 pub(super) const fn slack_elems<T>() -> usize {
-    if size_of::<T>() <= 8 {
-        SLACK_BYTES / size_of::<T>()
-    } else {
-        0
+    match size_of::<T>() {
+        1 | 2 | 4 | 8 => SLACK_BYTES / size_of::<T>(),
+        _ => 0,
     }
 }
 
