@@ -3,6 +3,7 @@
 
 pub mod arrow;
 mod execute;
+pub use execute::check_row_range;
 mod filter;
 pub mod layout;
 mod limit;

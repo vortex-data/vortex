@@ -270,7 +270,8 @@ impl<A: 'static + Send> ScanPlan<A> {
     }
 }
 
-pub(crate) fn check_row_range(row_range: Option<&Range<u64>>, row_count: u64) -> VortexResult<()> {
+/// Validates that `row_range`, if present, lies within `0..=row_count`.
+pub fn check_row_range(row_range: Option<&Range<u64>>, row_count: u64) -> VortexResult<()> {
     let Some(range) = row_range else {
         return Ok(());
     };

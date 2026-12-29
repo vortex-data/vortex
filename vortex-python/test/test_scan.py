@@ -118,3 +118,13 @@ def test_scan_and_to_arrow_indices_intersect_row_range(vxfile: vx.VortexFile) ->
     assert scan_rows.column("index").to_pylist() == expected
     arrow_rows = vxfile.to_arrow(["index"], indices=indices, row_range=(2, 6)).read_all()
     assert arrow_rows.column("index").to_pylist() == expected
+
+
+def test_batch_size_honored_with_indices_and_row_range(vxfile: vx.VortexFile) -> None:
+    indices = vx.array(list(range(10)))
+    scan_batches = list(vxfile.scan(["index"], indices=indices, row_range=(0, 6), batch_size=2))
+    assert [len(b) for b in scan_batches] == [2, 2, 2]
+    with pytest.warns(DeprecationWarning, match="to_repeated_scan"):
+        repeated = vxfile.to_repeated_scan(["index"], indices=indices, batch_size=2)
+    repeated_batches = list(repeated.execute(row_range=(0, 6)))
+    assert [len(b) for b in repeated_batches] == [2, 2, 2]

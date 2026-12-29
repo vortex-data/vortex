@@ -395,25 +395,27 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.filter
         };
 
-        // Compute the row splits of the scan.
-        let splits =
-            if let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref()) {
-                Splits::Ranges(ranges)
-            } else if let Some(boundaries) = self.natural_splits {
-                // Caller-supplied full-file boundaries; execution clamps them to the row range.
-                Splits::Natural(boundaries)
-            } else {
-                let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
-                let split_range = self
-                    .row_range
-                    .clone()
-                    .unwrap_or_else(|| 0..layout_reader.row_count());
-                Splits::Natural(
-                    self.split_by
-                        .splits(layout_reader.as_ref(), &split_range, &field_mask)?
-                        .into(),
-                )
-            };
+        // Compute the row splits of the scan. Honor explicit `SplitBy::RowCount` before the
+        // exact-range shortcut so requested batch sizes are never bypassed.
+        let splits = if !matches!(self.split_by, SplitBy::RowCount(_))
+            && let Some(ranges) = attempt_split_ranges(&self.selection, self.row_range.as_ref())
+        {
+            Splits::Ranges(ranges)
+        } else if let Some(boundaries) = self.natural_splits {
+            // Caller-supplied full-file boundaries; execution clamps them to the row range.
+            Splits::Natural(boundaries)
+        } else {
+            let field_mask = referenced_field_masks(&bound_projection, bound_filter.as_ref())?;
+            let split_range = self
+                .row_range
+                .clone()
+                .unwrap_or_else(|| 0..layout_reader.row_count());
+            Splits::Natural(
+                self.split_by
+                    .splits(layout_reader.as_ref(), &split_range, &field_mask)?
+                    .into(),
+            )
+        };
 
         Ok(ScanPlan {
             session: self.session,

@@ -248,11 +248,13 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
 
     let reader = Arc::clone(file.reader());
     let filter = &global.filter;
+    let row_count = reader.row_count();
+    let row_range = clamped_row_range(filter.row_range.as_ref(), row_count);
     let mut splits: Vec<Split> = ScanBuilder::new(SESSION.clone(), reader)
         .with_projection(global.projection.clone())
         .with_some_filter(filter.filter.clone())
         .with_selection(filter.row_selection.clone())
-        .with_some_row_range(filter.row_range.clone())
+        .with_some_row_range(row_range)
         .build()?
         .into_iter()
         .map(Split::V1)
@@ -265,13 +267,15 @@ pub fn reader_initialize(file: &mut OpenFileReader, global: &GlobalState) -> Vor
     Ok(false)
 }
 
+fn clamped_row_range(row_range: Option<&Range<u64>>, row_count: u64) -> Option<Range<u64>> {
+    row_range.map(|range| range.start.min(row_count)..range.end.min(row_count))
+}
+
 /// The V2 scan of the file's rows that the scan's row range and selection keep.
 fn v2_builder(state: &FileScanState, global: &GlobalState) -> V2ScanBuilder {
     let filter = &global.filter;
     let row_count = state.reader.row_count();
-    let rows = filter.row_range.as_ref().map_or(0..row_count, |range| {
-        range.start.min(row_count)..range.end.min(row_count)
-    });
+    let rows = clamped_row_range(filter.row_range.as_ref(), row_count).unwrap_or(0..row_count);
     V2ScanBuilder::new(SESSION.clone(), state.scan_file.clone())
         .with_projection(global.projection.clone())
         .with_some_filter(filter.filter.clone())

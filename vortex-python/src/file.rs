@@ -23,7 +23,6 @@ use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability::NonNullable;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
-use vortex::error::vortex_ensure;
 use vortex::expr::Expression;
 use vortex::expr::root;
 use vortex::expr::select;
@@ -539,7 +538,7 @@ impl PyVortexFile {
         batch_size: Option<usize>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyRepeatedScan> {
-        let vxf = &slf.get().vxf;
+        let vxf = slf.get().vxf.clone();
         let projection = projection.map(|p| p.0);
         let expr = expr.map(|e| e.into_inner());
         let indices = row_indices(slf.py(), indices)?;
@@ -553,10 +552,9 @@ impl PyVortexFile {
         let filter = expr
             .map(|expr| expr.bind(vxf.dtype())?.optimize_recursive())
             .transpose()?;
-        let layout_reader = vxf.layout_reader()?;
         let natural_splits = if batch_size.is_none() && indices.is_none() {
             Some(
-                ScanBuilder::new(vxf.session().clone(), Arc::clone(&layout_reader))
+                vxf.scan()?
                     .with_projection(projection.clone())
                     .with_some_filter(filter.clone())
                     .full_file_splits()?
@@ -567,8 +565,7 @@ impl PyVortexFile {
         };
 
         Ok(PyRepeatedScan {
-            session: vxf.session().clone(),
-            layout_reader,
+            vxf,
             projection,
             filter,
             limit,
@@ -576,7 +573,6 @@ impl PyVortexFile {
             batch_size,
             concurrency,
             natural_splits,
-            row_count: vxf.row_count(),
         })
     }
 
@@ -685,20 +681,7 @@ pub(crate) fn validate_row_range(
     row_range: Option<Range<u64>>,
     row_count: u64,
 ) -> VortexResult<Option<Range<u64>>> {
-    if let Some(range) = &row_range {
-        vortex_ensure!(
-            range.start <= row_count,
-            "Row range start {} exceeds row count {}",
-            range.start,
-            row_count
-        );
-        vortex_ensure!(
-            range.end <= row_count,
-            "Row range end {} exceeds row count {}",
-            range.end,
-            row_count
-        );
-    }
+    vortex::layout::scan::check_row_range(row_range.as_ref(), row_count)?;
     Ok(row_range)
 }
 
@@ -715,6 +698,57 @@ pub(crate) fn check_concurrency(concurrency: Option<usize>) -> PyResult<Option<u
         Some(0) => Err(PyValueError::new_err("concurrency must be at least 1")),
         concurrency => Ok(concurrency),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the Python scan parameters"
+)]
+pub(crate) fn build_scan_from_bound(
+    vxf: &VortexFile,
+    projection: vortex::expr::BoundExpression,
+    filter: Option<vortex::expr::BoundExpression>,
+    limit: Option<u64>,
+    indices: Option<StrictSortedBuffer<u64>>,
+    row_range: Option<Range<u64>>,
+    batch_size: Option<usize>,
+    concurrency: Option<usize>,
+    natural_splits: Option<Arc<[u64]>>,
+) -> VortexResult<ScanBuilder<ArrayRef>> {
+    let mut builder = vxf
+        .scan()?
+        .with_some_filter(filter)
+        .with_projection(projection);
+
+    if let Some(limit) = limit {
+        builder = builder.with_limit(limit);
+    }
+
+    if let Some(indices) = indices {
+        builder = builder.with_row_indices(indices);
+    }
+
+    if let Some(row_range) = validate_row_range(row_range, vxf.row_count())? {
+        builder = builder.with_row_range(row_range);
+    }
+
+    if let Some(batch_size) = batch_size {
+        builder = builder.with_split_by(SplitBy::RowCount(batch_size));
+    }
+
+    if let Some(splits) = natural_splits {
+        builder = builder.with_natural_splits(splits);
+    }
+
+    // The bound applies to the per-worker concurrency scaled by the worker count. Setting both to
+    // `concurrency` makes it the total, so it can also raise the default.
+    if let Some(concurrency) = concurrency {
+        builder = builder
+            .with_concurrency(concurrency)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(concurrency));
+    }
+
+    Ok(builder)
 }
 
 #[expect(
@@ -739,38 +773,17 @@ fn scan_builder(
     let expr = expr
         .map(|expr| expr.bind(vxf.dtype())?.optimize_recursive())
         .transpose()?;
-    let mut builder = vxf
-        .scan()?
-        .with_some_filter(expr)
-        .with_projection(projection);
-
-    if let Some(limit) = limit {
-        builder = builder.with_limit(limit);
-    }
-
-    if let Some(indices) = indices {
-        builder = builder.with_row_indices(indices);
-    }
-
-    if let Some(row_range) =
-        validate_row_range(row_range.map(|(start, end)| start..end), vxf.row_count())?
-    {
-        builder = builder.with_row_range(row_range);
-    }
-
-    if let Some(batch_size) = batch_size {
-        builder = builder.with_split_by(SplitBy::RowCount(batch_size));
-    }
-
-    // The bound applies to the per-worker concurrency scaled by the worker count. Setting both to
-    // `concurrency` makes it the total, so it can also raise the default.
-    if let Some(concurrency) = concurrency {
-        builder = builder
-            .with_concurrency(concurrency)
-            .with_some_max_splits_in_flight(NonZeroUsize::new(concurrency));
-    }
-
-    Ok(builder)
+    Ok(build_scan_from_bound(
+        vxf,
+        projection,
+        expr,
+        limit,
+        indices,
+        row_range.map(|(start, end)| start..end),
+        batch_size,
+        concurrency,
+        None,
+    )?)
 }
 
 pub struct PyIntoProjection(Expression);
