@@ -141,7 +141,7 @@ fn coalesce_sparse_ranges_with(
         "split ranges must be sorted and non-overlapping"
     );
 
-    if ranges.len() <= 1 {
+    if ranges.is_empty() {
         return ranges;
     }
 
@@ -341,11 +341,19 @@ mod tests {
             [0..10, 10..20, 20..30]
         );
 
-        // Edge cases: empty, single range, and near u64::MAX.
+        // Edge cases: empty, single selected/unselected/empty range, and near u64::MAX.
         assert_eq!(coalesce_sparse_ranges(Vec::new(), &selection), Vec::new());
         assert_eq!(
             coalesce_sparse_ranges(Vec::from([10..20]), &selection),
             [10..20]
+        );
+        assert_eq!(
+            coalesce_sparse_ranges(Vec::from([0..10]), &selection),
+            Vec::new()
+        );
+        assert_eq!(
+            coalesce_sparse_ranges(Vec::from([5..5]), &selection),
+            Vec::new()
         );
         let near_max = include([u64::MAX - 5, u64::MAX - 1]);
         assert_eq!(
