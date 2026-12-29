@@ -182,19 +182,67 @@ def test_file_take_empty_columns_schema_and_concurrency(indexed_file: tuple[vx.V
     assert taken.schema == schema
     assert taken.equals(table.select(["payload"]).take(pa.array([5, 2, 5])).cast(schema))
 
+    # Zero-column projections must preserve requested row counts for sorted, reordered/duplicate,
+    # and empty indices (PyArrow's Table.take() returns 0 rows on 0-column tables).
+    for zero_col_indices, expected_rows in (([], 0), ([0, 2], 2), ([2, 0, 2], 3), (range(4, 1, -1), 3)):
+        zero_col = file.take(zero_col_indices, columns=[])
+        assert zero_col.num_columns == 0
+        assert zero_col.num_rows == expected_rows
+
+
+def test_file_take_preserves_schema_metadata_and_list_columns_with_string_view(tmp_path: Path):
+    schema = pa.schema(
+        [
+            pa.field("tags", pa.list_(pa.int64()), metadata={b"k": b"v"}),
+            pa.field("payload", pa.string_view(), metadata={b"col": b"text"}),
+        ],
+        metadata={b"table": b"meta"},
+    )
+    table = pa.table(
+        {
+            "tags": [[1, 2], [], [3], [4, 5]],
+            "payload": ["a", "b", "c", "d"],
+        },
+        schema=schema,
+    )
+    path = tmp_path / "list_and_view.vortex"
+    vx.io.write(vx.array(table), str(path))
+    vxf = vx.open(str(path))
+
+    taken = vxf.take([3, 0, 3], schema=schema)
+    assert taken.schema.equals(schema, check_metadata=True)
+    assert taken.column("tags").to_pylist() == [[4, 5], [1, 2], [4, 5]]
+    assert taken.column("payload").to_pylist() == ["d", "a", "d"]
+
 
 def test_file_take_errors(indexed_file: tuple[vx.VortexFile, pa.Table]):
     file, _ = indexed_file
 
-    for bad_oob in ([-1], [0, -1], [5, -1], [9], [0, 9], [9, 0], range(-1, 2), range(0, 10)):
+    for bad_oob in (
+        [-1],
+        [0, -1],
+        [5, -1],
+        [9],
+        [0, 9],
+        [9, 0],
+        [1 << 100],
+        [-(1 << 100)],
+        range(-1, 2),
+        range(0, 10),
+        range(10**12, -1, -1),
+        range(2, -5, -1),
+    ):
         with pytest.raises(IndexError):
             file.take(bad_oob)
+
+    # Single-element negative-step range succeeds when in bounds.
+    assert file.take(range(3, 2, -1)).column("id").to_pylist() == [3]
 
     for bad_null in ([None], [0, None, 2], pa.array([0, None], type=pa.int64()), vx.array([0, None])):
         with pytest.raises(ValueError, match="null"):
             file.take(bad_null)  # ty: ignore[invalid-argument-type]
 
-    for bad_type in ("012", b"\x00\x01", [1.5], [True, False], np.array([0.0, 1.0]), pa.array(["a"])):
+    for bad_type in ("012", b"\x00\x01", {0, 2}, [1.5], [True, False], np.array([0.0, 1.0]), pa.array(["a"])):
         with pytest.raises(TypeError):
             file.take(bad_type)  # ty: ignore[invalid-argument-type]
 
@@ -231,13 +279,21 @@ def test_ergonomic_indices_across_file_and_io(indexed_file: tuple[vx.VortexFile,
     assert vx.io.read_url(file.path, indices=rows).to_arrow_table().equals(expected)
     assert vx.io.read_url(file.path, indices=np.array(rows, dtype=np.int64)).to_arrow_table().equals(expected)
 
-    for empty in ([], (), range(0), np.array([], dtype=np.int64), pa.array([], type=pa.int64())):
+    for empty in ([], (), range(0), range(1 << 64, 0), np.array([], dtype=np.int64), pa.array([], type=pa.int64())):
         assert file.to_arrow(indices=empty).read_all().num_rows == 0
 
     with pytest.raises(RuntimeError, match="exceeds u64::MAX"):
         file.to_arrow(indices=range(0, 2**65, 2**62))
 
-    for bad_values in ([-1, 0], [2, 1], [1, 1], [0, None], range(5, 1, -1), range(-2, 1)):
+    for bad_values in (
+        [-1, 0],
+        [2, 1],
+        [1, 1],
+        [0, None],
+        range(5, 1, -1),
+        range(-2, 1),
+        range((1 << 63) - 1, (1 << 64) + (1 << 63), (1 << 63) - 1),
+    ):
         with pytest.raises(RuntimeError):
             file.to_arrow(indices=bad_values)  # ty: ignore[invalid-argument-type]
 

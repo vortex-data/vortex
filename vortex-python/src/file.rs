@@ -838,22 +838,19 @@ fn range_to_row_indices(
     py: Python<'_>,
     range: &Bound<'_, PyRange>,
 ) -> PyVortexResult<StrictSortedBuffer<u64>> {
-    let start = range.start()?;
-    let step = range.step()?;
     let len = range.len()?;
     if len == 0 {
         return Ok(StrictSortedBuffer::default());
     }
+    let start = range.start()?;
+    let step = range.step()?;
     let Ok(start_u64) = u64::try_from(start) else {
         return Err(vortex_err!("row index {start} at position 0 must be non-negative").into());
     };
     let step_u64 = if len >= 2 {
         if step <= 0 {
-            let second = start + step;
-            if second < 0 {
-                return Err(
-                    vortex_err!("row index {second} at position 1 must be non-negative").into(),
-                );
+            if start.checked_add(step).is_none_or(|v| v < 0) {
+                return Err(vortex_err!("row index at position 1 must be non-negative").into());
             }
             return Err(vortex_err!(
                 "buffer values must be strictly increasing at positions 0 and 1"

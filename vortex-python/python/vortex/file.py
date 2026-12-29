@@ -441,7 +441,7 @@ class VortexFile:
         -------
         :class:`pyarrow.Table`
         """
-        if isinstance(indices, (str, bytes, bytearray)):
+        if isinstance(indices, (str, bytes, bytearray, set, frozenset, dict)):
             raise TypeError("indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers")
 
         row_count = len(self)
@@ -459,12 +459,21 @@ class VortexFile:
                 return self.to_arrow(
                     projection=columns, indices=indices, schema=schema, concurrency=concurrency
                 ).read_all()
+            # Negative step: check bounds in O(1) before materializing indices.
+            if indices[-1] < 0:
+                raise IndexError(f"index {indices[-1]} is out of bounds for file with {row_count} rows")
+            if indices[0] >= row_count:
+                raise IndexError(f"index {indices[0]} is out of bounds for file with {row_count} rows")
+            if len(indices) == 1:
+                return self.to_arrow(
+                    projection=columns, indices=[indices[0]], schema=schema, concurrency=concurrency
+                ).read_all()
 
         direct_indices: IntoRowIndices
         pa_indices: pa.Array[Any]
         if isinstance(indices, Array):
             pa_indices = indices.to_arrow_array(combine_chunks=True)
-            direct_indices = indices
+            direct_indices = pa_indices
         elif isinstance(indices, pa.ChunkedArray):
             pa_indices = indices.combine_chunks()
             direct_indices = pa_indices
@@ -476,6 +485,18 @@ class VortexFile:
                 return self.to_arrow(projection=columns, indices=[], schema=schema, concurrency=concurrency).read_all()
             try:
                 pa_indices = pa.array(indices)
+            except OverflowError as err:
+                if isinstance(indices, Sequence):
+                    for idx in indices:
+                        if idx is None:
+                            raise ValueError("row indices must not contain null values") from err
+                        if isinstance(idx, bool) or not isinstance(idx, int):
+                            raise TypeError(
+                                "indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers"
+                            ) from err
+                        if idx < 0 or idx >= row_count:
+                            raise IndexError(f"index {idx} is out of bounds for file with {row_count} rows") from err
+                raise IndexError(f"row index is out of bounds for file with {row_count} rows") from err
             except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
                 raise TypeError(
                     "indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers"
@@ -512,14 +533,29 @@ class VortexFile:
             raise IndexError(f"index {last} is out of bounds for file with {row_count} rows")
 
         table = self.to_arrow(projection=columns, indices=distinct, schema=schema, concurrency=concurrency).read_all()
+        if table.num_columns == 0:
+            # PyArrow's Table.take() returns 0 rows on 0-column tables; build the zero-column
+            # table directly with the requested row count and preserved schema.
+            batch = pa.RecordBatch.from_struct_array(
+                # pyarrow-stubs types inherited Array.from_buffers as Array rather than StructArray.
+                pa.StructArray.from_buffers(pa.struct([]), len(pa_indices), [None])  # ty: ignore[invalid-argument-type]
+            )
+            return pa.Table.from_batches([batch], schema=table.schema)
+
         positions = pc.index_in(pa_indices, value_set=distinct)
         try:
             return table.take(positions)
         except pa.ArrowNotImplementedError:
             # PyArrow's take kernel does not support all Vortex export types (notably string_view
-            # and binary_view); gather via Vortex and restore the table schema if needed.
-            taken = array(table).take(array(positions)).to_arrow_table()
-            return taken if taken.schema == table.schema else taken.cast(table.schema)
+            # and binary_view); gather only unsupported columns via Vortex and preserve the schema.
+            vx_positions = array(positions)
+            taken_columns: list[pa.Array[Any] | pa.ChunkedArray[Any]] = []
+            for col, field in zip(table.columns, table.schema, strict=True):
+                try:
+                    taken_columns.append(col.take(positions))
+                except pa.ArrowNotImplementedError:
+                    taken_columns.append(array(col).take(vx_positions).to_arrow_array(arrow_type=field.type))
+            return pa.Table.from_arrays(taken_columns, schema=table.schema)
 
     def to_dataset(self, *, concurrency: int | None = None) -> VortexDataset:
         """Scan the Vortex file using the :class:`pyarrow.dataset.Dataset` API.
