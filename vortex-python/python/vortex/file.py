@@ -447,7 +447,7 @@ class VortexFile:
         row_count = len(self)
 
         if isinstance(indices, range):
-            if len(indices) == 0:
+            if not indices:
                 return self.to_arrow(
                     projection=columns, indices=indices, schema=schema, concurrency=concurrency
                 ).read_all()
@@ -464,7 +464,7 @@ class VortexFile:
                 raise IndexError(f"index {indices[-1]} is out of bounds for file with {row_count} rows")
             if indices[0] >= row_count:
                 raise IndexError(f"index {indices[0]} is out of bounds for file with {row_count} rows")
-            if len(indices) == 1:
+            if indices.start + indices.step <= indices.stop:
                 return self.to_arrow(
                     projection=columns, indices=[indices[0]], schema=schema, concurrency=concurrency
                 ).read_all()

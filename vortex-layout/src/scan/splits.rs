@@ -70,13 +70,14 @@ fn sparse_ranges(mut indices: impl Iterator<Item = u64>) -> Option<Vec<Range<u64
 
     let mut ranges = Vec::new();
     let mut curr_start = first;
-    let mut curr_end = first + 1; // Ranges are exclusive at the end.
+    let mut curr_end = first.saturating_add(1); // Ranges are exclusive at the end.
 
     // Build the ranges by iterating over the indices and attempting to extend the current range.
     for idx in indices {
         // Check what the new range size would be if we extend the current range.
-        let new_range_size = (idx + 1) - curr_start;
-        let gap = (idx + 1) - curr_end;
+        let idx_end = idx.saturating_add(1);
+        let new_range_size = idx_end - curr_start;
+        let gap = idx_end - curr_end;
 
         if new_range_size >= MAX_RANGE_SIZE {
             // If we need to start a new range, check that it is far enough away.
@@ -84,13 +85,13 @@ fn sparse_ranges(mut indices: impl Iterator<Item = u64>) -> Option<Vec<Range<u64
                 // Finalize the current range and start a new one.
                 ranges.push(curr_start..curr_end);
                 curr_start = idx;
-                curr_end = idx + 1;
+                curr_end = idx_end;
             } else {
                 return None;
             }
         } else {
             // Extend the current range to include this index.
-            curr_end = idx + 1;
+            curr_end = idx_end;
         }
     }
 

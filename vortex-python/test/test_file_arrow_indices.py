@@ -282,24 +282,87 @@ def test_ergonomic_indices_across_file_and_io(indexed_file: tuple[vx.VortexFile,
     for empty in ([], (), range(0), range(1 << 64, 0), np.array([], dtype=np.int64), pa.array([], type=pa.int64())):
         assert file.to_arrow(indices=empty).read_all().num_rows == 0
 
-    with pytest.raises(RuntimeError, match="exceeds u64::MAX"):
-        file.to_arrow(indices=range(0, 2**65, 2**62))
+    # Singleton ranges with arbitrary huge positive or negative steps must not overflow.
+    expected_zero = table.take(pa.array([0], type=pa.uint64())).cast(default_schema)
+    assert file.take(range(0, 1, 1 << 100)).equals(expected_zero)
+    assert file.to_arrow(indices=range(0, 1, 1 << 100)).read_all().equals(expected_zero)
+    assert file.scan(indices=range(0, 1, 1 << 100)).to_arrow_table().equals(expected_zero)
+    assert file.to_arrow(indices=range(0, -1, -(1 << 100))).read_all().equals(expected_zero)
 
-    for bad_values in (
+    # Out-of-bounds / negative / huge ranges raise IndexError before allocating.
+    for bad_oob in (
         [-1, 0],
+        [0, 9],
+        [0, 2**64 - 1],
+        np.array([-1, 0], dtype=np.int64),
+        np.array([0, 9], dtype=np.int64),
+        pa.array([-1, 0], type=pa.int64()),
+        pa.array([0, 2**64 - 1], type=pa.uint64()),
+        vx.array(pa.array([0, 2**64 - 1], type=pa.uint64())),
+        range(-2, 1),
+        range(1 << 61),
+        range(0, 1 << 100),
+        range(0, 2**65, 2**62),
+        range((1 << 63) - 1, (1 << 64) + (1 << 63), (1 << 63) - 1),
+    ):
+        with pytest.raises(IndexError):
+            file.to_arrow(indices=bad_oob)
+        with pytest.raises(IndexError):
+            file.scan(indices=bad_oob)
+
+    # Nulls and non-strictly-increasing order raise ValueError across all new input types.
+    for bad_values in (
         [2, 1],
         [1, 1],
         [0, None],
         range(5, 1, -1),
-        range(-2, 1),
-        range((1 << 63) - 1, (1 << 64) + (1 << 63), (1 << 63) - 1),
+        np.array([2, 1], dtype=np.int64),
+        np.array([1, 1], dtype=np.uint64),
+        pa.array([2, 1], type=pa.int64()),
+        pa.array([0, None], type=pa.int64()),
     ):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(ValueError):
             file.to_arrow(indices=bad_values)  # ty: ignore[invalid-argument-type]
 
-    for bad_types in ("01", b"\x00", [True], [1.5], 42):
+    # Non-integer types raise TypeError across all new input types.
+    for bad_types in (
+        "01",
+        b"\x00",
+        [True],
+        [1.5],
+        42,
+        np.array([0.0, 1.0]),
+        pa.array([1.5]),
+        pa.array(["a"]),
+    ):
         with pytest.raises(TypeError):
             file.to_arrow(indices=bad_types)  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_numpy_indices_mutated_after_scan_construction(indexed_file: tuple[vx.VortexFile, pa.Table], dtype):
+    file, table = indexed_file
+    default_schema = pa.schema([("id", pa.int64()), ("payload", pa.string_view())])
+    expected = table.take(pa.array([0, 2, 5], type=pa.uint64())).cast(default_schema)
+
+    # scan: mutating the source NumPy array after creating the lazy iterator must not alter results
+    # or break the StrictSortedBuffer invariant.
+    idx_scan = np.array([0, 2, 5], dtype=dtype)
+    it = file.scan(indices=idx_scan)
+    idx_scan[:] = [8, 1, 0]
+    assert it.to_arrow_table().equals(expected)
+
+    # to_arrow: same isolation for the lazy RecordBatchReader.
+    idx_arrow = np.array([0, 2, 5], dtype=dtype)
+    reader = file.to_arrow(indices=idx_arrow)
+    idx_arrow[:] = [8, 1, 0]
+    assert reader.read_all().equals(expected)
+
+    # to_repeated_scan: same isolation across repeated executions.
+    idx_rep = np.array([0, 2, 5], dtype=dtype)
+    rep = file.to_repeated_scan(indices=idx_rep)
+    idx_rep[:] = [8, 1, 0]
+    assert rep.execute().to_arrow_table().equals(expected)
 
 
 def test_iterator_to_arrow_table(indexed_file: tuple[vx.VortexFile, pa.Table]):

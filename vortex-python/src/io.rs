@@ -151,7 +151,11 @@ pub fn read_url<'py>(
         .map(|store| store.extract::<AnyVortexStore>())
         .transpose()?;
     let dataset = open_dataset(py, vec![url.to_string()], store, None, true)?;
-    let indices = row_indices(py, indices)?;
+    let indices = row_indices(
+        py,
+        indices,
+        row_range.map(|(start, end)| end.saturating_sub(start)),
+    )?;
     let (indices, row_range) = match (indices, row_range) {
         (Some(indices), Some((start, end))) => {
             let shifted = shift_row_range_indices(indices, start, end)?;

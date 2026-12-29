@@ -25,7 +25,6 @@ use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyIterator;
-use pyo3::types::PyList;
 use vortex::array::ArrayRef;
 use vortex::array::Canonical;
 use vortex::array::IntoArray;
@@ -42,8 +41,6 @@ use crate::arrays::ArrowExport;
 use crate::arrays::PyArrayRef;
 use crate::arrays::arrow_target_field;
 use crate::arrow::IntoPyArrow;
-use crate::arrow::ToPyArrow;
-use crate::classes::table_class;
 use crate::dtype::PyDType;
 use crate::error::PyVortexError;
 use crate::error::PyVortexResult;
@@ -295,13 +292,12 @@ impl PyArrayIterator {
                 PyVortexError::Py(_) => err,
             })?;
 
-        let py_schema = schema.to_pyarrow(py)?;
-        let py_batches = batches
-            .iter()
-            .map(|batch| batch.to_pyarrow(py))
-            .collect::<PyResult<Vec<_>>>()?;
-        let py_batches = PyList::new(py, py_batches)?;
-        Ok(table_class(py)?.call_method1(intern!(py, "from_batches"), (py_batches, py_schema))?)
+        let rbr: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            schema,
+        ));
+        let py_reader = rbr.into_pyarrow(py)?;
+        Ok(py_reader.bind(py).call_method0(intern!(py, "read_all"))?)
     }
 
     /// Create a :class:`vortex.ArrayIterator` from an iterator of :class:`vortex.Array`.
