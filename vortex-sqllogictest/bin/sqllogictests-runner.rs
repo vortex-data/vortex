@@ -58,10 +58,8 @@ fn drive_duckdb(path: &Path, work_dir: &Path, mode: Mode) -> anyhow::Result<()> 
     // Windows get us backslashes slashes but Duckdb produces forward slashes
     let work_dir = work_dir.to_string_lossy().replace('\\', "/");
 
-    // Deliberately not a Tokio runtime. DuckDB scans drive Vortex's own runtime, and a Vortex
-    // runtime driven from a thread inside `tokio::runtime::Runtime::block_on` loses the wakeups
-    // that complete its I/O and stalls forever (#9817). `AsyncDB::run` for DuckDB is synchronous
-    // and no DuckDB `.slt` uses the `sleep` or `system` directives, so nothing here needs Tokio.
+    // `AsyncDB::run` for DuckDB is synchronous and no DuckDB `.slt` uses the `sleep` or `system`
+    // directives, so nothing here needs Tokio.
     let threads = (!in_generated_dataset(path)).then_some(TEST_THREADS);
     futures::executor::block_on(async {
         let mut runner = Runner::new(|| async {

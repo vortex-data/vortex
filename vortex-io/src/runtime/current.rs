@@ -13,12 +13,12 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
-use smol::block_on;
 use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::runtime::BlockingRuntime;
 use crate::runtime::Executor;
 use crate::runtime::Handle;
+use crate::runtime::platform::block_on;
 pub use crate::runtime::pool::CurrentThreadWorkerPool;
 use crate::runtime::smol::SmolExecutor;
 
@@ -260,6 +260,7 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc::channel;
     use std::task::Poll;
     use std::thread;
     use std::time::Duration;
@@ -267,8 +268,13 @@ mod tests {
     use futures::StreamExt;
     use futures::stream;
     use parking_lot::Mutex;
+    use rstest::rstest;
+    use tokio::runtime::Builder;
 
     use super::*;
+    use crate::runtime::single::SingleThreadRuntime;
+
+    type Items = BoxStream<'static, usize>;
 
     #[test]
     fn block_on_runs_tasks_for_a_future_that_is_not_ready() {
@@ -278,6 +284,39 @@ mod tests {
         // block_on enters the executor, which runs the task.
         let task = runtime.handle().spawn(async { 11 });
         assert_eq!(runtime.block_on(task), 11);
+    }
+
+    // Tokio lets a task complete 128 operations before its futures return `Pending` until the task
+    // yields to the scheduler, which a task blocked in one of these calls cannot do.
+    #[rstest]
+    #[case::block_on(|items: Items| CurrentThreadRuntime::new().block_on(items.count()))]
+    #[case::stream(|items: Items| CurrentThreadRuntime::new().block_on_stream(items).count())]
+    #[case::thread_safe(|items: Items| {
+        CurrentThreadRuntime::new().block_on_stream_thread_safe(|_| items).count()
+    })]
+    #[case::prefetch(|items: Items| {
+        CurrentThreadRuntime::new().block_on_stream_prefetch(items).count()
+    })]
+    #[case::single_thread(|items: Items| SingleThreadRuntime::default().block_on(items.count()))]
+    fn test_block_on_inside_tokio_exceeds_coop_budget(
+        #[case] drive: fn(Items) -> usize,
+        #[values(Builder::new_current_thread(), Builder::new_multi_thread())] mut tokio: Builder,
+    ) {
+        const OPERATIONS: usize = 300;
+
+        // The timeout makes a regression fail the test rather than hang it.
+        let (sender, receiver) = channel();
+        thread::spawn(move || {
+            let items = stream::iter(0..OPERATIONS)
+                .then(|i| async move { tokio::task::spawn_blocking(move || i).await.unwrap() })
+                .boxed();
+            let count = tokio.build().unwrap().block_on(async { drive(items) });
+            sender.send(count).unwrap();
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)),
+            Ok(OPERATIONS)
+        );
     }
 
     #[test]
