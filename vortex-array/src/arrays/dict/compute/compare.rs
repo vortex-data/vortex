@@ -16,6 +16,7 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Bool;
 use crate::arrays::ConstantArray;
+use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::dict::DictArrayExt;
 use crate::arrays::dict::DictArraySlotsExt;
@@ -58,7 +59,11 @@ impl CompareKernel for Dict {
                 CompareMode::TOTAL_ORDER,
             )?;
 
-            if !lhs.values().is_empty() && !contains_fallible_scalar_fn(lhs.codes()) {
+            if !lhs.values().is_empty()
+                && !lhs.codes().validity()?.definitely_all_null()
+                && !contains_fallible_scalar_fn(lhs.codes())
+                && (lhs.has_all_values_referenced() || !contains_fallible_scalar_fn(lhs.values()))
+            {
                 match compare_result.execute::<Columnar>(ctx)? {
                     Columnar::Constant(constant) => {
                         return constant_bool_for_codes(
@@ -79,9 +84,12 @@ impl CompareKernel for Dict {
                             return Ok(Some(fast));
                         }
 
+                        // Execute codes to Primitive before handing back to Dict so `Bool::take`
+                        // does not re-probe `try_take_bool_via_codes` on non-primitive codes.
+                        let codes = lhs.codes().clone().execute::<PrimitiveArray>(ctx)?;
                         // SAFETY: values len preserved, codes all still point to valid values
                         let result = unsafe {
-                            DictArray::new_unchecked(lhs.codes().clone(), bool_values.into_array())
+                            DictArray::new_unchecked(codes.into_array(), bool_values.into_array())
                                 .set_all_values_referenced(lhs.has_all_values_referenced())
                                 .into_array()
                         };
@@ -623,6 +631,43 @@ mod tests {
         ] {
             compare_dict_and_canonical(&dict, Scalar::from(needle), op)?;
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn unreferenced_fallible_values_and_all_null_codes_do_not_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // Entry 1 (1000i32) overflows i8 when cast; entry 0 (10i32) succeeds.
+        let fallible_values = buffer![10i32, 1000i32].into_array().cast(DType::Primitive(
+            crate::dtype::PType::I8,
+            Nullability::NonNullable,
+        ))?;
+
+        // Codes only reference index 0, so the overflowing entry 1 must not be evaluated.
+        let dict = DictArray::try_new(buffer![0u8, 0, 0].into_array(), fallible_values.clone())?;
+        let rhs = ConstantArray::new(10i8, 3).into_array();
+        let res =
+            <Dict as CompareKernel>::compare(dict.as_view(), &rhs, CompareOperator::Eq, &mut ctx)?
+                .expect("Dict CompareKernel handles constant rhs");
+        assert_arrays_eq!(res, BoolArray::from_iter([true, true, true]), &mut ctx);
+
+        // All-null codes must not evaluate fallible values even if all_values_referenced were set.
+        let all_null_codes =
+            PrimitiveArray::new(buffer![0u8, 1, 0], Validity::AllInvalid).into_array();
+        let all_null_dict = DictArray::try_new(all_null_codes, fallible_values)?;
+        let res = <Dict as CompareKernel>::compare(
+            all_null_dict.as_view(),
+            &rhs,
+            CompareOperator::Eq,
+            &mut ctx,
+        )?
+        .expect("Dict CompareKernel handles constant rhs");
+        assert_arrays_eq!(
+            res,
+            BoolArray::from_iter([None::<bool>, None, None]),
+            &mut ctx
+        );
 
         Ok(())
     }

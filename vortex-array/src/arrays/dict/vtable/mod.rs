@@ -193,7 +193,7 @@ impl VTable for Dict {
             && !array.codes().is::<Primitive>()
             && !array.codes().validity()?.definitely_all_null()
             && !super::compute::contains_fallible_scalar_fn(array.codes())
-            && !has_fallible_scalar_fn(array.values())
+            && !super::compute::contains_fallible_scalar_fn(array.values())
         {
             require_child!(array, array.values(), DictSlots::VALUES => AnyColumnar)
         } else {
