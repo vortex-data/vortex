@@ -31,7 +31,7 @@ use vortex_layout::scan::multi::MultiLayoutDataSource;
 use vortex_scan::DataSource;
 use vortex_session::VortexSession;
 
-use crate::FileFieldIds;
+use crate::FieldIds;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
@@ -132,8 +132,10 @@ impl MultiFileDataSource {
         self.build_with_field_ids().await.map(|(ds, _)| ds)
     }
 
-    /// Build the [`DataSource`] and return the [`FileFieldIds`] state of the first discovered file.
-    pub async fn build_with_field_ids(self) -> VortexResult<(MultiLayoutDataSource, FileFieldIds)> {
+    /// Build the [`DataSource`] and read any standardized [`FieldIds`] from the first file.
+    pub async fn build_with_field_ids(
+        self,
+    ) -> VortexResult<(MultiLayoutDataSource, VortexResult<Option<FieldIds>>)> {
         if self.glob_sources.is_empty() {
             vortex_bail!("MultiFileDataSource requires at least one glob pattern");
         }
@@ -185,7 +187,7 @@ impl MultiFileDataSource {
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
         let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
-        let first_field_ids = first_file.file_field_ids();
+        let first_field_ids = first_file.field_ids().await;
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes: Vec<Option<u64>> = all_files.iter().map(|(file, _)| file.size).collect();
@@ -280,19 +282,6 @@ pub async fn open_cached(
 
     let wants_metadata = options.includes_metadata();
     let cached = session.multi_file().get_file(key);
-    // A caller's mapping is local to this open. Reuse file-derived footer and user metadata
-    // when available, but never publish the override or replace it with cached field IDs.
-    if options.has_supplied_field_ids() {
-        if let Some(cached) = cached {
-            options = options.with_footer(cached.footer);
-            if wants_metadata && let Some(metadata) = cached.metadata {
-                let file = options.with_include_metadata(false).open(source).await?;
-                return Ok(file.with_metadata(metadata));
-            }
-        }
-        return options.open(source).await;
-    }
-
     let Some(cached) = cached else {
         let file = options.open(source).await?;
         session.multi_file().put_file(
@@ -300,15 +289,12 @@ pub async fn open_cached(
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: wants_metadata.then(|| Arc::clone(file.metadata())),
-                field_ids: file.file_field_ids(),
             },
         );
         return Ok(file);
     };
 
-    options = options
-        .with_footer(cached.footer.clone())
-        .with_cached_field_ids(cached.field_ids.clone());
+    options = options.with_footer(cached.footer.clone());
     if !wants_metadata {
         return options.open(source).await;
     }
@@ -324,7 +310,6 @@ pub async fn open_cached(
         CachedFile {
             footer: cached.footer,
             metadata: Some(Arc::clone(file.metadata())),
-            field_ids: file.file_field_ids(),
         },
     );
     Ok(file)
@@ -360,7 +345,6 @@ mod tests {
 
     use rstest::rstest;
     use vortex_array::IntoArray;
-    use vortex_array::arrays::StructArray;
     use vortex_array::dtype::Nullability;
     use vortex_array::stats::Precision;
     use vortex_buffer::ByteBuffer;
@@ -376,8 +360,6 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
-    use crate::FieldId;
-    use crate::FieldIds;
     use crate::WriteOptionsSessionExt;
 
     fn metadata_session() -> VortexSession {
@@ -416,46 +398,6 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn supplied_field_ids_are_local_to_one_open(
-        #[values(false, true)] override_first: bool,
-    ) -> VortexResult<()> {
-        let session = metadata_session();
-        let array = StructArray::from_fields(&[("x", buffer![1u32].into_array())])?.into_array();
-        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(42))])?;
-        let mut output = ByteBufferMut::empty();
-        session
-            .write_options()
-            .with_metadata_segment("key", ByteBuffer::copy_from(b"value"))
-            .write(&mut output, array.to_array_stream())
-            .await?;
-        let bytes = output.freeze();
-        for supplied in [override_first, !override_first, false] {
-            let file = open_cached(
-                &session,
-                Some("file"),
-                Arc::new(bytes.clone()),
-                None,
-                &|opts| {
-                    let opts = opts.include_metadata();
-                    if supplied {
-                        opts.with_field_ids(ids.clone())
-                    } else {
-                        opts
-                    }
-                },
-            )
-            .await?;
-            assert_eq!(file.field_ids()?, supplied.then_some(&ids));
-            assert_eq!(
-                file.metadata_segment("key"),
-                Some(&ByteBuffer::copy_from(b"value"))
-            );
-        }
-        Ok(())
-    }
-
-    #[rstest]
-    #[tokio::test]
     async fn cached_metadata_respects_open_options(
         #[values(false, true)] metadata_first: bool,
     ) -> VortexResult<()> {
@@ -487,7 +429,6 @@ mod tests {
             CachedFile {
                 footer: file.footer().clone(),
                 metadata: None,
-                field_ids: file.file_field_ids(),
             },
         );
         let cached = open_cached_file(&session, ByteBuffer::empty(), true).await?;

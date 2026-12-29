@@ -14,7 +14,6 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_utils::aliases::hash_map::HashMap;
 
-use crate::FileFieldIds;
 use crate::footer::Footer;
 
 /// The largest user-defined metadata, in bytes, that the cache keeps for one file.
@@ -45,8 +44,6 @@ pub(crate) struct CachedFile {
     pub(crate) footer: Footer,
     /// The user-defined metadata segments, when an open has loaded them.
     pub(crate) metadata: Option<Arc<HashMap<String, ByteBuffer>>>,
-    /// Standardized field ID mapping state for the file.
-    pub(crate) field_ids: FileFieldIds,
 }
 
 impl CachedFile {
@@ -112,18 +109,10 @@ impl MultiFileSession {
         self.footer_cache
             .entry(path.to_string())
             .and_upsert_with(|existing| match existing {
-                Some(existing) if file.metadata.is_none() => {
-                    let prev = existing.into_value();
-                    CachedFile {
-                        footer: file.footer,
-                        metadata: prev.metadata,
-                        field_ids: if file.field_ids.is_present() {
-                            file.field_ids
-                        } else {
-                            prev.field_ids
-                        },
-                    }
-                }
+                Some(existing) if file.metadata.is_none() => CachedFile {
+                    footer: file.footer,
+                    metadata: existing.into_value().metadata,
+                },
                 _ => file,
             });
     }

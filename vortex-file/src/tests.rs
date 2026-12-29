@@ -5025,15 +5025,16 @@ async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
         .write(&mut buf, vx_array.to_array_stream())
         .await?;
 
-    // Default open loads `field_ids` automatically without loading unrelated user metadata.
+    // Default open does not load unrelated user metadata, and `field_ids()` reads only the
+    // reserved segment on demand.
     let file = SESSION.open_options().open_buffer(buf.clone())?;
-    assert_eq!(file.field_ids()?, Some(&field_ids));
+    assert_eq!(file.field_ids().await?, Some(field_ids.clone()));
     assert_eq!(file.metadata_segments().count(), 0);
     assert!(file.metadata_segment("custom.key").is_none());
 
-    // Open with `include_metadata()` exposes only user metadata while still populating `field_ids`.
+    // Open with `include_metadata()` exposes only user metadata while `field_ids()` still works.
     let with_meta = SESSION.open_options().include_metadata().open_buffer(buf)?;
-    assert_eq!(with_meta.field_ids()?, Some(&field_ids));
+    assert_eq!(with_meta.field_ids().await?, Some(field_ids.clone()));
     assert_eq!(with_meta.metadata_segments().count(), 1);
     assert_eq!(
         with_meta
@@ -5044,7 +5045,7 @@ async fn test_field_ids_end_to_end_file_and_iceberg_scan() -> VortexResult<()> {
     assert!(with_meta.metadata_segment(FIELD_IDS_METADATA_KEY).is_none());
 
     // Reconstruct Arrow schema with field IDs restored.
-    let loaded_ids = file.field_ids()?.vortex_expect("field IDs loaded");
+    let loaded_ids = file.field_ids().await?.vortex_expect("field IDs loaded");
     let plain_arrow = SESSION.arrow().to_arrow_schema(file.dtype())?;
     assert!(FieldIds::from_arrow_schema(&plain_arrow)?.is_none());
     let restored_arrow = loaded_ids.apply_to_arrow_schema(&plain_arrow)?;
@@ -5214,6 +5215,7 @@ async fn test_field_ids_unknown_future_encoding_keeps_open_and_scan_working() ->
     // Callers that DO inspect field IDs get an explicit error rather than `Ok(None)`.
     let err = file
         .field_ids()
+        .await
         .expect_err("unknown future FieldIdsEncoding must return an explicit error");
     assert!(
         err.to_string()

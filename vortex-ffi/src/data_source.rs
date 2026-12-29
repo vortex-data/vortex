@@ -14,10 +14,11 @@ use vortex::buffer::ByteBuffer;
 use vortex::cloud::Registry;
 use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
+use vortex::error::vortex_err;
 use vortex::expr::stats::Precision::Absent;
 use vortex::expr::stats::Precision::Exact;
 use vortex::expr::stats::Precision::Inexact;
-use vortex::file::FileFieldIds;
+use vortex::file::FieldIds;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::io::compat::Compat;
@@ -43,7 +44,15 @@ use crate::string::vx_view;
 #[derive(Clone)]
 pub(crate) struct DataSourceWithFieldIds {
     pub(crate) inner: MultiLayoutDataSource,
-    pub(crate) field_ids: FileFieldIds,
+    pub(crate) field_ids: Result<Option<Arc<FieldIds>>, Arc<str>>,
+}
+
+fn cache_field_ids(
+    result: VortexResult<Option<FieldIds>>,
+) -> Result<Option<Arc<FieldIds>>, Arc<str>> {
+    result
+        .map(|ids| ids.map(Arc::new))
+        .map_err(|err| Arc::from(err.to_string()))
 }
 
 // MultiLayoutDataSource's fields are Arc'd inside
@@ -131,7 +140,7 @@ unsafe fn data_source_new(
     let (inner, field_ids) = RUNTIME.block_on(data_source.build_with_field_ids())?;
     Ok(vx_data_source::new(DataSourceWithFieldIds {
         inner,
-        field_ids,
+        field_ids: cache_field_ids(field_ids),
     }))
 }
 
@@ -172,11 +181,7 @@ pub unsafe extern "C" fn vx_data_source_new_buffer(
             unsafe { slice::from_raw_parts(buffer.cast::<u8>(), buffer_len) };
         let buffer = ByteBuffer::from(Bytes::from_static(bytes));
         let file = session.open_options().open_buffer(buffer)?;
-        let field_ids = match file.field_ids() {
-            Ok(Some(ids)) => FileFieldIds::Present(Arc::new(ids.clone())),
-            Ok(None) => FileFieldIds::Absent,
-            Err(err) => FileFieldIds::Unsupported(Arc::from(err.to_string())),
-        };
+        let field_ids = cache_field_ids(RUNTIME.block_on(file.field_ids()));
         let ds = MultiLayoutDataSource::new_with_first(
             file.layout_reader()?,
             Vec::new(),
@@ -216,7 +221,7 @@ pub unsafe extern "C" fn vx_data_source_has_field_ids(ds: *const vx_data_source)
     let Ok(ds) = vx_data_source::try_as_ref(ds) else {
         return false;
     };
-    ds.field_ids.is_present()
+    !matches!(ds.field_ids, Ok(None))
 }
 
 /// Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
@@ -230,7 +235,8 @@ pub unsafe extern "C" fn vx_data_source_field_ids_len(
 ) -> usize {
     try_or_default(error_out, || {
         let ds = vx_data_source::try_as_ref(ds)?;
-        Ok(ds.field_ids.as_result()?.map_or(0, |ids| ids.len()))
+        let ids = ds.field_ids.as_ref().map_err(|msg| vortex_err!("{msg}"))?;
+        Ok(ids.as_ref().map_or(0, |ids| ids.len()))
     })
 }
 
@@ -254,7 +260,12 @@ pub unsafe extern "C" fn vx_data_source_get_field_ids(
 ) -> bool {
     try_or(error_out, false, || {
         let ds = vx_data_source::try_as_ref(ds)?;
-        let Some(field_ids) = ds.field_ids.as_result()? else {
+        let Some(field_ids) = ds
+            .field_ids
+            .as_ref()
+            .map_err(|msg| vortex_err!("{msg}"))?
+            .as_deref()
+        else {
             return Ok(false);
         };
         vortex_ensure!(

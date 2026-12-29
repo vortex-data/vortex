@@ -10,9 +10,8 @@
 //!
 //! Keeping field IDs out of [`DType`] preserves structural type equality, FlatBuffers DAG
 //! deduplication, and zero-overhead non-table-format files while giving all engines a single,
-//! schema-validated wire representation. Unless a mapping is supplied, open reuses the initial
-//! tail read when it covers the field ID segment and otherwise requests that segment separately.
-//! Unrelated user metadata is fetched only on request.
+//! schema-validated wire representation. [`crate::VortexFile::field_ids`] reads the segment on
+//! demand, reusing the initial tail read when covered and never fetching unrelated user metadata.
 //!
 //! # Canonical Slot Order
 //!
@@ -48,9 +47,7 @@ use arrow_schema::UnionFields;
 use flatbuffers::FlatBufferBuilder;
 use flatbuffers::root;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Field as DTypeField;
 use vortex_array::dtype::FieldName;
-use vortex_array::dtype::FieldPath;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -153,29 +150,6 @@ impl FieldIdPath {
     pub fn parts(&self) -> &[FieldIdStep] {
         &self.0
     }
-
-    /// If this path addresses a direct top-level struct field, returns its name.
-    pub fn top_level_name(&self) -> Option<&FieldName> {
-        match self.0.as_ref() {
-            [FieldIdStep::Struct(name)] => Some(name),
-            _ => None,
-        }
-    }
-
-    /// Converts this path into a [`FieldPath`] if it uses only struct fields and list elements.
-    pub fn to_field_path(&self) -> Option<FieldPath> {
-        let mut fields = Vec::with_capacity(self.0.len());
-        for step in self.0.iter() {
-            match step {
-                FieldIdStep::Struct(name) => fields.push(DTypeField::Name(name.clone())),
-                FieldIdStep::ListElement => fields.push(DTypeField::ElementType),
-                FieldIdStep::MapKey | FieldIdStep::MapValue | FieldIdStep::UnionVariant(_) => {
-                    return None;
-                }
-            }
-        }
-        Some(FieldPath::from(fields))
-    }
 }
 
 impl FromIterator<FieldIdStep> for FieldIdPath {
@@ -197,51 +171,6 @@ impl Display for FieldIdPath {
     }
 }
 
-/// State of a file's standardized [`FIELD_IDS_METADATA_KEY`] segment after open.
-///
-/// Opening a file succeeds even when `vortex:field_ids` uses a future encoding variant that this
-/// reader cannot decode; readers that inspect field IDs observe the error explicitly instead of
-/// mistaking an unsupported encoding for an absent segment.
-#[derive(Debug, Clone, Default)]
-pub enum FileFieldIds {
-    /// The file has no `vortex:field_ids` metadata segment.
-    #[default]
-    Absent,
-    /// The file's `vortex:field_ids` segment was decoded and validated against the file's `DType`.
-    Present(Arc<FieldIds>),
-    /// The file carries a `vortex:field_ids` segment that this reader could not decode (for
-    /// example, a newer `FieldIdsEncoding` variant or malformed bytes).
-    Unsupported(Arc<str>),
-}
-
-impl FileFieldIds {
-    /// Returns `Ok(None)` when absent, `Ok(Some(&FieldIds))` when present and valid, or `Err` when
-    /// the segment is present but could not be decoded.
-    pub fn as_result(&self) -> VortexResult<Option<&FieldIds>> {
-        match self {
-            Self::Absent => Ok(None),
-            Self::Present(ids) => Ok(Some(ids.as_ref())),
-            Self::Unsupported(msg) => Err(vortex_err!("{msg}")),
-        }
-    }
-
-    /// Returns whether a `vortex:field_ids` segment is present on the file (including when its
-    /// encoding is unsupported by this reader).
-    pub fn is_present(&self) -> bool {
-        !matches!(self, Self::Absent)
-    }
-
-    /// Returns `Ok(None)` when absent, `Ok(Some(Arc<FieldIds>))` when present and valid, or `Err`
-    /// when the segment is present but could not be decoded.
-    pub fn to_arc_result(&self) -> VortexResult<Option<Arc<FieldIds>>> {
-        match self {
-            Self::Absent => Ok(None),
-            Self::Present(ids) => Ok(Some(Arc::clone(ids))),
-            Self::Unsupported(msg) => Err(vortex_err!("{msg}")),
-        }
-    }
-}
-
 /// File-level mapping between container slots of a root [`DType`] and optional [`FieldId`]s.
 ///
 /// All present field IDs are guaranteed to be globally unique within the file schema.
@@ -257,9 +186,8 @@ impl FieldIds {
         slots: impl IntoIterator<Item = Option<FieldId>>,
     ) -> VortexResult<Self> {
         let slots: Arc<[Option<FieldId>]> = slots.into_iter().collect();
-        let field_ids = Self::from_slots_unchecked(slots)?;
-        field_ids.validate_for_dtype(dtype)?;
-        Ok(field_ids)
+        Self::validate_slot_count(dtype, slots.len())?;
+        Self::from_slots_unchecked(slots)
     }
 
     /// Builds a [`FieldIds`] from raw pre-order `ids` and an optional LSB-first validity bitmask
@@ -484,20 +412,6 @@ impl FieldIds {
         }
     }
 
-    /// Returns all `(path, id)` pairs present in this mapping for `dtype` in pre-order.
-    pub fn entries(&self, dtype: &DType) -> Vec<(FieldIdPath, FieldId)> {
-        let mut out = Vec::new();
-        let mut cursor = 0usize;
-        let mut path = Vec::new();
-        walk_dtype_paths(dtype, &mut path, &mut |current_path| {
-            if let Some(Some(id)) = self.slots.get(cursor).copied() {
-                out.push((FieldIdPath(Arc::from(current_path)), id));
-            }
-            cursor += 1;
-        });
-        out
-    }
-
     /// Looks up the [`FieldId`] assigned to `target_path` in `dtype`.
     pub fn id_for_path(&self, dtype: &DType, target_path: &FieldIdPath) -> Option<FieldId> {
         let mut cursor = 0usize;
@@ -532,10 +446,17 @@ impl FieldIds {
         let sf = dtype.as_struct_fields_opt()?;
         let mut cursor = 0usize;
         for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
-            if self.slots.get(cursor).copied().flatten() == Some(target_id) {
+            let Some(&slot) = self.slots.get(cursor) else {
+                break;
+            };
+            if slot == Some(target_id) {
                 return Some(name.clone());
             }
-            cursor += 1 + count_dtype_slots(&field_dtype);
+            let budget = self.slots.len() - (cursor + 1);
+            let Some(remaining) = remaining_slots(&field_dtype, budget) else {
+                break;
+            };
+            cursor += 1 + (budget - remaining);
         }
         None
     }
@@ -553,10 +474,17 @@ impl FieldIds {
         let mut by_id = HashMap::with_capacity(sf.nfields());
         let mut cursor = 0usize;
         for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
-            if let Some(id) = self.slots.get(cursor).copied().flatten() {
+            let Some(&slot) = self.slots.get(cursor) else {
+                break;
+            };
+            if let Some(id) = slot {
                 by_id.insert(id, name);
             }
-            cursor += 1 + count_dtype_slots(&field_dtype);
+            let budget = self.slots.len() - (cursor + 1);
+            let Some(remaining) = remaining_slots(&field_dtype, budget) else {
+                break;
+            };
+            cursor += 1 + (budget - remaining);
         }
         ids.into_iter()
             .filter_map(|id| by_id.get(&id).map(|name| (*name).clone()))
@@ -572,12 +500,6 @@ impl FieldIds {
         }
         Ok(Self { slots })
     }
-}
-
-/// Counts the number of container slots in `dtype` under the canonical pre-order walk.
-pub(crate) fn count_dtype_slots(dtype: &DType) -> usize {
-    // Callers here are indexing a previously validated schema.
-    usize::MAX - remaining_slots(dtype, usize::MAX).unwrap_or_default()
 }
 
 /// Spend one slot per occurrence, even when fields share a child dtype.
@@ -681,16 +603,25 @@ fn parse_arrow_field_id(field: &Field, key: &str) -> VortexResult<Option<FieldId
     Ok(Some(id))
 }
 
+fn collect_arrow_field(
+    field: &Field,
+    key: &str,
+    out: &mut Vec<Option<FieldId>>,
+) -> VortexResult<()> {
+    out.push(parse_arrow_field_id(field, key)?);
+    if !is_arrow_variant_field(field) {
+        collect_arrow_data_type(field.data_type(), key, out)?;
+    }
+    Ok(())
+}
+
 fn collect_arrow_fields(
     fields: &Fields,
     key: &str,
     out: &mut Vec<Option<FieldId>>,
 ) -> VortexResult<()> {
     for field in fields.iter() {
-        out.push(parse_arrow_field_id(field.as_ref(), key)?);
-        if !is_arrow_variant_field(field.as_ref()) {
-            collect_arrow_data_type(field.data_type(), key, out)?;
-        }
+        collect_arrow_field(field.as_ref(), key, out)?;
     }
     Ok(())
 }
@@ -706,13 +637,7 @@ fn collect_arrow_data_type(
         | DataType::LargeList(elem)
         | DataType::ListView(elem)
         | DataType::LargeListView(elem)
-        | DataType::FixedSizeList(elem, _) => {
-            out.push(parse_arrow_field_id(elem.as_ref(), key)?);
-            if !is_arrow_variant_field(elem.as_ref()) {
-                collect_arrow_data_type(elem.data_type(), key, out)?;
-            }
-            Ok(())
-        }
+        | DataType::FixedSizeList(elem, _) => collect_arrow_field(elem.as_ref(), key, out),
         DataType::Map(entries, _) => {
             let DataType::Struct(fields) = entries.data_type() else {
                 vortex_bail!(
@@ -729,10 +654,7 @@ fn collect_arrow_data_type(
         }
         DataType::Union(union_fields, _) => {
             for (_, field) in union_fields.iter() {
-                out.push(parse_arrow_field_id(field.as_ref(), key)?);
-                if !is_arrow_variant_field(field.as_ref()) {
-                    collect_arrow_data_type(field.data_type(), key, out)?;
-                }
+                collect_arrow_field(field.as_ref(), key, out)?;
             }
             Ok(())
         }
@@ -778,20 +700,7 @@ fn apply_arrow_fields(
 ) -> VortexResult<Fields> {
     fields
         .iter()
-        .map(|field| {
-            let id = next_slot(slots, cursor)?;
-            let data_type = if is_arrow_variant_field(field.as_ref()) {
-                field.data_type().clone()
-            } else {
-                apply_arrow_data_type(field.data_type(), slots, cursor, key)?
-            };
-            Ok(Arc::new(stamp_arrow_field(
-                field.as_ref(),
-                id,
-                key,
-                data_type,
-            )))
-        })
+        .map(|field| apply_arrow_child_field(field, slots, cursor, key))
         .collect::<VortexResult<Vec<_>>>()
         .map(Fields::from)
 }
@@ -895,13 +804,19 @@ mod tests {
     use arrow_schema::Field;
     use arrow_schema::Fields;
     use arrow_schema::Schema;
+    use arrow_schema::UnionFields;
+    use arrow_schema::UnionMode;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldName;
+    use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::dtype::UnionVariants;
+    use vortex_array::dtype::extension::ForeignExtDType;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_session::registry::CachedId;
 
     use super::*;
 
@@ -1300,6 +1215,233 @@ mod tests {
             Some(&"keep_b".to_owned())
         );
         assert_eq!(FieldIds::from_arrow_schema(&updated)?, Some(partial));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_fixed_size_list_union_and_extension_storage_round_trip() -> VortexResult<()> {
+        let fsl_elem_dtype = DType::Struct(
+            StructFields::from_iter([(
+                "k",
+                DType::Primitive(PType::I32, Nullability::NonNullable),
+            )]),
+            Nullability::Nullable,
+        );
+        let fsl_dtype = DType::FixedSizeList(Arc::new(fsl_elem_dtype), 2, Nullability::Nullable);
+
+        let union_variants = UnionVariants::try_new(
+            FieldNames::from(["first", "second"]),
+            vec![
+                DType::Utf8(Nullability::Nullable),
+                DType::Struct(
+                    StructFields::from_iter([(
+                        "v",
+                        DType::Primitive(PType::I64, Nullability::Nullable),
+                    )]),
+                    Nullability::Nullable,
+                ),
+            ],
+            vec![10, 2],
+        )?;
+        let union_dtype = DType::Union(union_variants, Nullability::NonNullable);
+
+        let ext_storage = DType::Struct(
+            StructFields::from_iter([
+                (
+                    "lat",
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                ),
+                (
+                    "lon",
+                    DType::Primitive(PType::F64, Nullability::NonNullable),
+                ),
+            ]),
+            Nullability::Nullable,
+        );
+        static TEST_POINT_ID: CachedId = CachedId::new("test.point");
+        let ext_dtype = DType::Extension(ForeignExtDType::from_parts(
+            *TEST_POINT_ID,
+            Vec::new(),
+            ext_storage,
+        )?);
+
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("vec", fsl_dtype),
+                ("choice", union_dtype),
+                ("loc", ext_dtype),
+            ]),
+            Nullability::NonNullable,
+        );
+
+        // Pre-order slots:
+        // 0: vec (1), 1: vec[] (2), 2: vec[].k (3),
+        // 3: choice (4), 4: choice[0] (5), 5: choice[1] (6), 6: choice[1].v (7),
+        // 7: loc (8), 8: loc.lat (9), 9: loc.lon (10)
+        let expected_paths = [
+            (FieldIdPath::from_name("vec"), FieldId::new(1)),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("vec".into()),
+                    FieldIdStep::ListElement,
+                ]),
+                FieldId::new(2),
+            ),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("vec".into()),
+                    FieldIdStep::ListElement,
+                    FieldIdStep::Struct("k".into()),
+                ]),
+                FieldId::new(3),
+            ),
+            (FieldIdPath::from_name("choice"), FieldId::new(4)),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("choice".into()),
+                    FieldIdStep::UnionVariant(0),
+                ]),
+                FieldId::new(5),
+            ),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("choice".into()),
+                    FieldIdStep::UnionVariant(1),
+                ]),
+                FieldId::new(6),
+            ),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("choice".into()),
+                    FieldIdStep::UnionVariant(1),
+                    FieldIdStep::Struct("v".into()),
+                ]),
+                FieldId::new(7),
+            ),
+            (FieldIdPath::from_name("loc"), FieldId::new(8)),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("loc".into()),
+                    FieldIdStep::Struct("lat".into()),
+                ]),
+                FieldId::new(9),
+            ),
+            (
+                FieldIdPath::from_iter([
+                    FieldIdStep::Struct("loc".into()),
+                    FieldIdStep::Struct("lon".into()),
+                ]),
+                FieldId::new(10),
+            ),
+        ];
+
+        let from_paths = FieldIds::from_paths(&dtype, expected_paths.clone())?;
+        let from_pre_order =
+            FieldIds::from_pre_order(&dtype, (1..=10).map(|i| Some(FieldId::new(i))))?;
+        assert_eq!(from_paths, from_pre_order);
+        assert_eq!(
+            FieldIds::from_bytes(&from_paths.to_bytes()?, &dtype)?,
+            from_paths
+        );
+
+        for (path, id) in &expected_paths {
+            assert_eq!(from_paths.id_for_path(&dtype, path), Some(*id));
+            assert_eq!(from_paths.path_for_id(&dtype, *id).as_ref(), Some(path));
+        }
+
+        // Mirror the exact schema in Arrow (including non-consecutive Union type IDs [10, 2]
+        // and an extension field over Struct storage) and verify apply + extract agree on every
+        // nested field.
+        let union_fields: UnionFields = [
+            (10i8, Arc::new(Field::new("first", DataType::Utf8, true))),
+            (
+                2i8,
+                Arc::new(Field::new(
+                    "second",
+                    DataType::Struct(Fields::from(vec![Field::new("v", DataType::Int64, true)])),
+                    true,
+                )),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut ext_field = Field::new(
+            "loc",
+            DataType::Struct(Fields::from(vec![
+                Field::new("lat", DataType::Float64, false),
+                Field::new("lon", DataType::Float64, false),
+            ])),
+            true,
+        );
+        ext_field
+            .metadata_mut()
+            .insert("ARROW:extension:name".to_owned(), "test.point".to_owned());
+
+        let arrow_schema = Schema::new(vec![
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(Fields::from(vec![Field::new(
+                            "k",
+                            DataType::Int32,
+                            false,
+                        )])),
+                        true,
+                    )),
+                    2,
+                ),
+                true,
+            ),
+            Field::new(
+                "choice",
+                DataType::Union(union_fields, UnionMode::Sparse),
+                false,
+            ),
+            ext_field,
+        ]);
+
+        let annotated = from_paths.apply_to_arrow_schema(&arrow_schema)?;
+        assert_eq!(FieldIds::from_arrow_schema(&annotated)?, Some(from_paths));
+
+        // Verify each nested Arrow field carries the exact expected ID.
+        fn id_of(f: &Field) -> Option<&str> {
+            f.metadata()
+                .get(VORTEX_FIELD_ID_ARROW_META_KEY)
+                .map(String::as_str)
+        }
+        assert_eq!(id_of(annotated.field(0)), Some("1"));
+        let DataType::FixedSizeList(fsl_item, 2) = annotated.field(0).data_type() else {
+            vortex_bail!("expected FixedSizeList");
+        };
+        assert_eq!(id_of(fsl_item), Some("2"));
+        let DataType::Struct(fsl_fields) = fsl_item.data_type() else {
+            vortex_bail!("expected Struct inside FixedSizeList");
+        };
+        assert_eq!(id_of(&fsl_fields[0]), Some("3"));
+
+        assert_eq!(id_of(annotated.field(1)), Some("4"));
+        let DataType::Union(u_fields, _) = annotated.field(1).data_type() else {
+            vortex_bail!("expected Union");
+        };
+        let u_vec: Vec<_> = u_fields.iter().collect();
+        assert_eq!(u_vec[0].0, 10);
+        assert_eq!(id_of(u_vec[0].1), Some("5"));
+        assert_eq!(u_vec[1].0, 2);
+        assert_eq!(id_of(u_vec[1].1), Some("6"));
+        let DataType::Struct(u_second_fields) = u_vec[1].1.data_type() else {
+            vortex_bail!("expected Struct inside Union");
+        };
+        assert_eq!(id_of(&u_second_fields[0]), Some("7"));
+
+        assert_eq!(id_of(annotated.field(2)), Some("8"));
+        let DataType::Struct(ext_fields) = annotated.field(2).data_type() else {
+            vortex_bail!("expected Struct extension storage");
+        };
+        assert_eq!(id_of(&ext_fields[0]), Some("9"));
+        assert_eq!(id_of(&ext_fields[1]), Some("10"));
+
         Ok(())
     }
 }
