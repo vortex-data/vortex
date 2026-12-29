@@ -258,7 +258,7 @@ fn append_slack<T>(selection: Selection<'_>) -> usize {
             {
                 1
             } else {
-                simd::SLACK_BYTES / size_of::<T>()
+                simd::slack_elems::<T>()
             }
         }
     }
@@ -299,7 +299,7 @@ unsafe fn append_filtered_into_spare<T: Copy>(
                     && dst.len() > true_count
                 {
                     scalar::compact_branchless(values, bits, dst)
-                } else if dst.len() >= true_count + simd::SLACK_BYTES / size_of::<T>() {
+                } else if dst.len() >= true_count + simd::slack_elems::<T>() {
                     compact_bits(values, bits, true_count, dst)
                 } else {
                     compact_bits_scalar(values, bits, true_count, density, dst)
@@ -319,10 +319,8 @@ fn filter_slice<T: Copy>(
 
     let true_count = selection.true_count();
     // The SIMD kernels can store one vector past the last value that they write.
-    let mut out = BufferMut::<T>::with_capacity_in(
-        true_count + simd::SLACK_BYTES / size_of::<T>(),
-        allocator.clone(),
-    );
+    let mut out =
+        BufferMut::<T>::with_capacity_in(true_count + simd::slack_elems::<T>(), allocator.clone());
     let dst = out.spare_capacity_mut();
 
     let written = match selection.repr {
@@ -376,7 +374,7 @@ fn filter_slice_in_place<T: Copy>(values: &mut [T], selection: Selection<'_>) ->
 /// # Safety
 ///
 /// `bits` must select only values of `src`, and `dst` must hold every selected value plus
-/// [`SLACK_BYTES`](simd::SLACK_BYTES).
+/// [`simd::slack_elems::<T>()`].
 unsafe fn compact_bits<T: Copy>(
     src: &[T],
     bits: MaskBits<'_>,

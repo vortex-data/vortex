@@ -14,6 +14,7 @@ use super::append_slack;
 use super::bits::MaskBits;
 use super::bits::for_each_set_mask_word;
 use super::filter_buffer;
+use crate::Alignment;
 use crate::Buffer;
 use crate::BufferAllocatorRef;
 use crate::ByteBuffer;
@@ -55,13 +56,16 @@ pub fn filter_records(
                 .into_byte_buffer()
                 .aligned(alignment)
         },
-        _ => { filter_runtime_width(values, width, selection, allocator).aligned(alignment) }
+        _ => {
+            filter_runtime_width(values, width, alignment, selection, allocator).aligned(alignment)
+        }
     )
 }
 
 fn filter_runtime_width(
     values: ByteBuffer,
     width: usize,
+    alignment: Alignment,
     selection: Selection<'_>,
     allocator: &BufferAllocatorRef,
 ) -> ByteBuffer {
@@ -78,7 +82,16 @@ fn filter_runtime_width(
         values
     };
 
-    let mut filtered = ByteBufferMut::with_capacity_in(0, allocator.clone());
+    let slack_bytes = match width {
+        64 => append_slack::<[u8; 64]>(selection) * 64,
+        128 => append_slack::<[u8; 128]>(selection) * 128,
+        _ => 0,
+    };
+    let mut filtered = ByteBufferMut::with_capacity_aligned_in(
+        selection.true_count() * width + slack_bytes,
+        alignment,
+        allocator.clone(),
+    );
     append_filtered_records(values.as_slice(), width, selection, &mut filtered);
 
     debug_assert_eq!(filtered.len(), selection.true_count() * width);
@@ -359,22 +372,27 @@ mod tests {
     #[test]
     fn append_filtered_records_exact_capacity_does_not_reallocate() {
         const LEN: usize = 128;
-        let bits = make_bits(LEN, 3, |i| i % 4 != 0);
+        // Include trailing unselected values so a branchless write past the last selected element
+        // would overflow an exact-capacity destination if slack gating failed.
+        let bits = make_bits(LEN, 3, |i| i % 4 != 0 && i < LEN - 4);
         // SAFETY: the true count comes from `bits`.
         let selection = unsafe { Selection::from_bitmap_unchecked(&bits, bits.true_count()) };
 
         for width in [4, 24, 64, 128] {
             let values = records(LEN, width);
             let expected = expected(&values, width, &bits);
-            let mut out = ByteBufferMut::with_capacity(expected.len() * 2);
+            let mut out = ByteBufferMut::with_capacity(expected.len() + width);
+            // Fill an initial prefix so the remaining spare capacity equals `expected.len()`
+            // exactly, accounting for any allocator/alignment padding.
+            let pad = out.capacity() - expected.len();
+            out.push_n(0xAA, pad);
+            assert_eq!(out.capacity() - out.len(), expected.len());
             let initial_ptr = out.as_ptr();
 
             append_filtered_records(&values, width, selection, &mut out);
-            append_filtered_records(&values, width, selection, &mut out);
 
             assert_eq!(out.as_ptr(), initial_ptr, "reallocated for width {width}");
-            assert_eq!(&out.as_slice()[..expected.len()], expected.as_slice());
-            assert_eq!(&out.as_slice()[expected.len()..], expected.as_slice());
+            assert_eq!(&out.as_slice()[pad..], expected.as_slice());
         }
     }
 }

@@ -888,15 +888,44 @@ mod test {
                 MaskFuture::new_true(usize::try_from(layout.row_count())?),
             )?;
 
-            // Poll once before releasing gates: chunk 0 resolves, chunks 1 and 2 stay pending.
-            let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(future.as_mut().poll(&mut noop_cx).is_pending());
+            use std::sync::atomic::AtomicUsize;
+            use std::sync::atomic::Ordering;
+            use std::task::Context;
+            use std::task::Wake;
+            use std::task::Waker;
 
-            // Release chunk 2 first, then chunk 1.
+            struct CountingWaker(AtomicUsize);
+            impl Wake for CountingWaker {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let wakes1 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker1 = Waker::from(Arc::clone(&wakes1));
+            let mut cx1 = Context::from_waker(&waker1);
+
+            // Poll once before releasing gates: chunk 0 resolves, chunks 1 and 2 stay pending
+            // with `waker1` registered.
+            assert!(future.as_mut().poll(&mut cx1).is_pending());
+            let wakes1_before = wakes1.0.load(Ordering::SeqCst);
+
+            // Release chunk 2 first: must wake `waker1`.
             tx2.send(()).unwrap();
-            assert!(future.as_mut().poll(&mut noop_cx).is_pending());
+            assert_eq!(wakes1.0.load(Ordering::SeqCst), wakes1_before + 1);
 
+            // Switch to a new parent waker when transitioning into `FuturesUnordered`: chunk 2
+            // completes and chunk 1 re-registers under `waker2`.
+            let wakes2 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker2 = Waker::from(Arc::clone(&wakes2));
+            let mut cx2 = Context::from_waker(&waker2);
+            assert!(future.as_mut().poll(&mut cx2).is_pending());
+            let wakes2_before = wakes2.0.load(Ordering::SeqCst);
+
+            // Release chunk 1: must wake `waker2` (not only the old `waker1`).
             tx1.send(()).unwrap();
+            assert!(wakes2.0.load(Ordering::SeqCst) > wakes2_before);
+
             let result = future.await?;
             let chunked = result.as_opt::<Chunked>().unwrap();
             assert_eq!(chunked.nchunks(), 3);
