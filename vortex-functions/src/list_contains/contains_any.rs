@@ -490,9 +490,9 @@ fn push_term_needles(
 /// Array-level parent-reduce rule that fuses `OR` disjunctions of [`ListContains`] /
 /// [`ListContainsAny`] over the same list input into a single [`ListContainsAny`].
 ///
-/// Handles direct `lhs OR rhs` fusion as well as one-level associative reassociation
-/// (`(other OR a) OR b` and `a OR (b OR other)`), so chains of `list_contains` disjunctions
-/// collapse into one [`ListContainsAny`] during array optimization.
+/// Flattens the `OR` tree iteratively in a single pass so multi-needle chains construct each
+/// [`PreparedSetData`] once rather than quadratically, while treating any fallible disjunct as a
+/// short-circuit barrier that preserves exact left-to-right error semantics.
 #[derive(Debug)]
 pub(super) struct ListContainsOrFusionRule;
 
@@ -511,36 +511,87 @@ impl ArrayParentReduceRule<ScalarFn> for ListContainsOrFusionRule {
             return Ok(None);
         }
 
-        let parent_fn = parent.as_::<ScalarFn>();
-        let lhs = parent_fn.get_child(0);
-        let rhs = parent_fn.get_child(1);
-
-        // Direct fusion: `lhs OR rhs` -> `list_contains_any(x, S1 ∪ S2)`.
-        if let Some(fused) = try_fuse_array_pair(lhs, rhs)? {
-            return Ok(Some(fused));
+        let mut disjuncts = Vec::new();
+        for child in parent.children() {
+            collect_array_or_disjuncts(child, &mut disjuncts);
         }
 
-        // Left-nested OR: `(ll OR lr) OR rhs`.
-        if let Some((ll, lr)) = as_or_children(lhs) {
-            if let Some(fused) = try_fuse_array_pair(lr, rhs)? {
-                return Ok(Some(ll.clone().boolean(fused, BooleanOperator::Or)?));
+        let mut replacements: Vec<Option<Option<ArrayRef>>> = vec![None; disjuncts.len()];
+        let mut any_fused = false;
+
+        // Partition disjuncts into contiguous runs separated by fallible subexpressions so we
+        // never move a predicate across a short-circuiting fallible operand.
+        let mut seg_start = 0;
+        while seg_start < disjuncts.len() {
+            if !is_infallible_array(&disjuncts[seg_start]) {
+                seg_start += 1;
+                continue;
             }
-            if let Some(fused) = try_fuse_array_pair(ll, rhs)? {
-                return Ok(Some(fused.boolean(lr.clone(), BooleanOperator::Or)?));
+            let mut seg_end = seg_start + 1;
+            while seg_end < disjuncts.len() && is_infallible_array(&disjuncts[seg_end]) {
+                seg_end += 1;
+            }
+
+            if seg_end - seg_start >= 2 {
+                let mut groups: Vec<(ArrayTerm<'_>, Vec<usize>)> = Vec::new();
+                for (offset, disjunct) in disjuncts[seg_start..seg_end].iter().enumerate() {
+                    let idx = seg_start + offset;
+                    let Some(term) = extract_array_term(disjunct) else {
+                        continue;
+                    };
+                    if let Some((_, indices)) = groups.iter_mut().find(|(rep, _)| {
+                        rep.compare_mode == term.compare_mode
+                            && rep.needles.element_dtype() == term.needles.element_dtype()
+                            && same_array_expr(rep.list, term.list)
+                    }) {
+                        indices.push(idx);
+                    } else {
+                        groups.push((term, vec![idx]));
+                    }
+                }
+
+                for (rep, indices) in groups {
+                    if indices.len() < 2 {
+                        continue;
+                    }
+                    let needle_terms: Vec<_> = indices
+                        .iter()
+                        .map(|&idx| {
+                            extract_array_term(&disjuncts[idx])
+                                .vortex_expect("grouped index has an extracted term")
+                                .needles
+                        })
+                        .collect();
+                    let Some(options) = merge_needle_terms(&needle_terms, rep.compare_mode)? else {
+                        continue;
+                    };
+                    let fused = ListContainsAny::try_new_with_options(rep.list.clone(), options)?
+                        .into_array();
+                    replacements[indices[0]] = Some(Some(fused));
+                    for &drop_idx in &indices[1..] {
+                        replacements[drop_idx] = Some(None);
+                    }
+                    any_fused = true;
+                }
+            }
+
+            seg_start = seg_end;
+        }
+
+        if !any_fused {
+            return Ok(None);
+        }
+
+        let mut surviving = Vec::with_capacity(disjuncts.len());
+        for (disjunct, replacement) in disjuncts.into_iter().zip(replacements) {
+            match replacement {
+                None => surviving.push(disjunct),
+                Some(Some(fused)) => surviving.push(fused),
+                Some(None) => {}
             }
         }
 
-        // Right-nested OR: `lhs OR (rl OR rr)`.
-        if let Some((rl, rr)) = as_or_children(rhs) {
-            if let Some(fused) = try_fuse_array_pair(lhs, rl)? {
-                return Ok(Some(fused.boolean(rr.clone(), BooleanOperator::Or)?));
-            }
-            if let Some(fused) = try_fuse_array_pair(lhs, rr)? {
-                return Ok(Some(rl.clone().boolean(fused, BooleanOperator::Or)?));
-            }
-        }
-
-        Ok(None)
+        or_collect_arrays(surviving).map(Some)
     }
 }
 
@@ -583,29 +634,6 @@ fn extract_array_term(array: &ArrayRef) -> Option<ArrayTerm<'_>> {
     None
 }
 
-fn try_fuse_array_pair(lhs: &ArrayRef, rhs: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
-    let (Some(lhs_term), Some(rhs_term)) = (extract_array_term(lhs), extract_array_term(rhs))
-    else {
-        return Ok(None);
-    };
-
-    if lhs_term.compare_mode != rhs_term.compare_mode
-        || !same_array_expr(lhs_term.list, rhs_term.list)
-    {
-        return Ok(None);
-    }
-
-    let Some(options) =
-        merge_needle_terms(&[lhs_term.needles, rhs_term.needles], lhs_term.compare_mode)?
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(
-        ListContainsAny::try_new_with_options(lhs_term.list.clone(), options)?.into_array(),
-    ))
-}
-
 fn as_or_children(array: &ArrayRef) -> Option<(&ArrayRef, &ArrayRef)> {
     let scalar_fn = array.as_opt::<ScalarFn>()?;
     if scalar_fn.data().scalar_fn().as_opt::<Boolean>() == Some(&BooleanOperator::Or) {
@@ -616,22 +644,113 @@ fn as_or_children(array: &ArrayRef) -> Option<(&ArrayRef, &ArrayRef)> {
     }
 }
 
+fn collect_array_or_disjuncts(array: ArrayRef, out: &mut Vec<ArrayRef>) {
+    let mut pending = vec![array];
+    while let Some(node) = pending.pop() {
+        if let Some((lhs, rhs)) = as_or_children(&node) {
+            pending.push(rhs.clone());
+            pending.push(lhs.clone());
+        } else {
+            out.push(node);
+        }
+    }
+}
+
+fn or_collect_arrays(mut items: Vec<ArrayRef>) -> VortexResult<ArrayRef> {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut iter = items.into_iter();
+        while let Some(lhs) = iter.next() {
+            match iter.next() {
+                Some(rhs) => next.push(lhs.boolean(rhs, BooleanOperator::Or)?),
+                None => next.push(lhs),
+            }
+        }
+        items = next;
+    }
+    Ok(items
+        .into_iter()
+        .next()
+        .vortex_expect("OR tree always has at least one surviving disjunct"))
+}
+
+/// Returns whether every scalar function reachable from `array` is infallible, conservatively
+/// returning `false` if traversal exceeds a small node budget to keep optimization linear on DAGs.
+fn is_infallible_array(array: &ArrayRef) -> bool {
+    const MAX_VISITS: usize = 256;
+    let mut seen = HashSet::new();
+    let mut stack = vec![array.clone()];
+    let mut visits = 0usize;
+
+    while let Some(node) = stack.pop() {
+        visits += 1;
+        if visits > MAX_VISITS {
+            return false;
+        }
+        if let Some(scalar_fn) = node.as_opt::<ScalarFn>() {
+            let ptr = std::ptr::from_ref(scalar_fn.data()) as usize;
+            if !seen.insert(ptr) {
+                continue;
+            }
+            if !scalar_fn.scalar_fn().signature().is_infallible() {
+                return false;
+            }
+        }
+        for child in node.children_iter() {
+            stack.push(child.clone());
+        }
+    }
+    true
+}
+
+/// Returns whether every node in `expr` is infallible.
+fn is_infallible_expr(expr: &BoundExpression) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        if let Some(scalar_fn) = node.as_scalar()
+            && !scalar_fn.signature().is_infallible()
+        {
+            return false;
+        }
+        for child in node.children() {
+            stack.push(child);
+        }
+    }
+    true
+}
+
 /// Structural identity check for array expressions without reading buffers.
 ///
-/// Two arrays match if they are pointer-equal, or if both are `ScalarFnArray`s with equal
-/// functions and recursively matching children (such as repeated `get_item("col", root)` nodes
-/// produced by applying an expression to a struct batch).
+/// Two arrays match if they are pointer-equal, or if they have identical exact dtypes (including
+/// nullability) and both are `ScalarFnArray`s with equal functions and recursively matching
+/// children. Pair memoization bounds traversal on shared DAGs.
 fn same_array_expr(a: &ArrayRef, b: &ArrayRef) -> bool {
+    let mut seen = HashSet::new();
+    same_array_expr_memo(a, b, &mut seen)
+}
+
+fn same_array_expr_memo(a: &ArrayRef, b: &ArrayRef, seen: &mut HashSet<(usize, usize)>) -> bool {
     if ArrayRef::ptr_eq(a, b) {
         return true;
     }
+    if a.dtype() != b.dtype() {
+        return false;
+    }
     if let (Some(a_fn), Some(b_fn)) = (a.as_opt::<ScalarFn>(), b.as_opt::<ScalarFn>()) {
+        let pair = (
+            std::ptr::from_ref(a_fn.data()) as usize,
+            std::ptr::from_ref(b_fn.data()) as usize,
+        );
+        if !seen.insert(pair) {
+            return true;
+        }
         return a_fn.scalar_fn() == b_fn.scalar_fn()
             && a_fn.nchildren() == b_fn.nchildren()
             && a_fn
                 .iter_children()
                 .zip(b_fn.iter_children())
-                .all(|(ac, bc)| same_array_expr(ac, bc));
+                .all(|(ac, bc)| same_array_expr_memo(ac, bc, seen));
     }
     false
 }
@@ -684,70 +803,89 @@ fn fuse_or_tree(expr: &BoundExpression) -> VortexResult<Option<BoundExpression>>
         }
     }
 
-    // Group fusible disjuncts by `(list_expr, compare_mode, non_null_elem_dtype)`.
-    let mut group_indices: HashMap<(&BoundExpression, CompareMode, DType), usize> = HashMap::new();
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut extracted: Vec<Option<ExprTerm<'_>>> = Vec::with_capacity(disjuncts.len());
-
-    for (idx, disjunct) in disjuncts.iter().enumerate() {
-        let term = extract_expr_term(disjunct.as_ref());
-        if let Some(term_ref) = &term {
-            let key = (
-                term_ref.list,
-                term_ref.compare_mode,
-                term_ref.needles.element_dtype(),
-            );
-            let group_idx = match group_indices.get(&key) {
-                Some(&group_idx) => group_idx,
-                None => {
-                    let group_idx = groups.len();
-                    group_indices.insert(key, group_idx);
-                    groups.push(Vec::new());
-                    group_idx
-                }
-            };
-            groups[group_idx].push(idx);
-        }
-        extracted.push(term);
-    }
-
+    // Group fusible disjuncts by `(list_expr, compare_mode, non_null_elem_dtype)` within each
+    // contiguous infallible segment, treating fallible disjuncts as short-circuit barriers.
     let mut replacements: Vec<Option<Option<BoundExpression>>> = vec![None; disjuncts.len()];
     let mut any_fused = false;
 
-    for indices in groups {
-        if indices.len() < 2 {
+    let mut seg_start = 0;
+    while seg_start < disjuncts.len() {
+        if !is_infallible_expr(disjuncts[seg_start].as_ref()) {
+            seg_start += 1;
             continue;
         }
-        let first_term = extracted[indices[0]]
-            .as_ref()
-            .vortex_expect("grouped index has an extracted term");
-        let needle_terms: Vec<_> = indices
-            .iter()
-            .map(|&idx| {
-                extracted[idx]
+        let mut seg_end = seg_start + 1;
+        while seg_end < disjuncts.len() && is_infallible_expr(disjuncts[seg_end].as_ref()) {
+            seg_end += 1;
+        }
+
+        if seg_end - seg_start >= 2 {
+            let mut group_indices: HashMap<(&BoundExpression, CompareMode, DType), usize> =
+                HashMap::new();
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut extracted: Vec<Option<ExprTerm<'_>>> = Vec::with_capacity(seg_end - seg_start);
+
+            for (offset, disjunct) in disjuncts[seg_start..seg_end].iter().enumerate() {
+                let idx = seg_start + offset;
+                let term = extract_expr_term(disjunct.as_ref());
+                if let Some(term_ref) = &term {
+                    let key = (
+                        term_ref.list,
+                        term_ref.compare_mode,
+                        term_ref.needles.element_dtype(),
+                    );
+                    let group_idx = match group_indices.get(&key) {
+                        Some(&group_idx) => group_idx,
+                        None => {
+                            let group_idx = groups.len();
+                            group_indices.insert(key, group_idx);
+                            groups.push(Vec::new());
+                            group_idx
+                        }
+                    };
+                    groups[group_idx].push(idx);
+                }
+                extracted.push(term);
+            }
+
+            for indices in groups {
+                if indices.len() < 2 {
+                    continue;
+                }
+                let first_term = extracted[indices[0] - seg_start]
                     .as_ref()
-                    .vortex_expect("grouped index has an extracted term")
-                    .needles
-            })
-            .collect();
+                    .vortex_expect("grouped index has an extracted term");
+                let needle_terms: Vec<_> = indices
+                    .iter()
+                    .map(|&idx| {
+                        extracted[idx - seg_start]
+                            .as_ref()
+                            .vortex_expect("grouped index has an extracted term")
+                            .needles
+                    })
+                    .collect();
 
-        let Some(options) = merge_needle_terms(&needle_terms, first_term.compare_mode)? else {
-            continue;
-        };
+                let Some(options) = merge_needle_terms(&needle_terms, first_term.compare_mode)?
+                else {
+                    continue;
+                };
 
-        let Ok(fused) = ListContainsAny.try_new_bound_expr(options, [first_term.list.clone()])
-        else {
-            continue;
-        };
+                let Ok(fused) =
+                    ListContainsAny.try_new_bound_expr(options, [first_term.list.clone()])
+                else {
+                    continue;
+                };
 
-        replacements[indices[0]] = Some(Some(fused));
-        for &drop_idx in &indices[1..] {
-            replacements[drop_idx] = Some(None);
+                replacements[indices[0]] = Some(Some(fused));
+                for &drop_idx in &indices[1..] {
+                    replacements[drop_idx] = Some(None);
+                }
+                any_fused = true;
+            }
         }
-        any_fused = true;
-    }
 
-    drop((group_indices, extracted));
+        seg_start = seg_end;
+    }
 
     if !any_fused && !any_child_changed {
         return Ok(None);
@@ -875,8 +1013,8 @@ mod tests {
         session
     });
 
-    /// Reference evaluation: executes each `ListContains` term independently and combines the
-    /// resulting boolean arrays with Kleene `OR`, bypassing OR-fusion.
+    /// Reference evaluation: executes each `ListContains` term independently to a canonical
+    /// `BoolArray` and combines the resulting boolean arrays with Kleene `OR`, bypassing OR-fusion.
     fn eval_unfused_or(
         list: &ArrayRef,
         needles: &[Scalar],
@@ -891,7 +1029,8 @@ mod tests {
             mode,
         )?
         .into_array()
-        .execute::<ArrayRef>(&mut ctx)?;
+        .execute::<BoolArray>(&mut ctx)?
+        .into_array();
 
         for needle in iter {
             let next = ListContains::try_new_with_mode(
@@ -900,10 +1039,12 @@ mod tests {
                 mode,
             )?
             .into_array()
-            .execute::<ArrayRef>(&mut ctx)?;
+            .execute::<BoolArray>(&mut ctx)?
+            .into_array();
             acc = acc
                 .boolean(next, BooleanOperator::Or)?
-                .execute::<ArrayRef>(&mut ctx)?;
+                .execute::<BoolArray>(&mut ctx)?
+                .into_array();
         }
         Ok(acc)
     }
@@ -1697,6 +1838,123 @@ mod tests {
             .into_array();
             assert_arrays_eq!(fused, expected, &mut ctx);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn differently_nullable_prepared_lists_are_not_merged() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elem = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let elems = vec![
+            Scalar::primitive(1i32, Nullability::NonNullable),
+            Scalar::primitive(2i32, Nullability::NonNullable),
+        ];
+        let non_null_list = super::PreparedSet::new_array(
+            super::PreparedSetData::try_new(Scalar::list(
+                elem.clone(),
+                elems.clone(),
+                Nullability::NonNullable,
+            ))?,
+            3,
+        );
+        let nullable_list = super::PreparedSet::new_array(
+            super::PreparedSetData::try_new(Scalar::list(elem, elems, Nullability::Nullable))?,
+            3,
+        );
+
+        let needle_a = ConstantArray::new(1i32, 3).into_array();
+        let needle_b = ConstantArray::new(3i32, 3).into_array();
+
+        for (lhs_list, rhs_list) in [
+            (non_null_list.clone(), nullable_list.clone()),
+            (nullable_list, non_null_list),
+        ] {
+            let lhs = ListContains::try_new(lhs_list, needle_a.clone())?.into_array();
+            let rhs = ListContains::try_new(rhs_list, needle_b.clone())?.into_array();
+            let expr = lhs.boolean(rhs, BooleanOperator::Or)?;
+            assert_eq!(expr.dtype(), &DType::Bool(Nullability::Nullable));
+            let optimized = expr.optimize_ctx(&SESSION)?;
+            assert_eq!(optimized.dtype(), &DType::Bool(Nullability::Nullable));
+            assert_arrays_eq!(
+                optimized,
+                BoolArray::from_iter([Some(true), Some(true), Some(true)]),
+                &mut ctx
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn fallible_disjunct_acts_as_short_circuit_barrier() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let list = ListViewArray::try_new(
+            buffer![1i32, 2].into_array(),
+            buffer![0u32, 1].into_array(),
+            buffer![1u32, 1].into_array(),
+            Validity::NonNullable,
+            &mut ctx,
+        )?
+        .into_array();
+        use vortex_array::scalar::NumericOperator;
+        use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+
+        let vals = buffer![i32::MAX, 0i32].into_array();
+
+        let contains_one =
+            ListContains::try_new(list.clone(), ConstantArray::new(1i32, 2).into_array())?
+                .into_array();
+        let contains_two =
+            ListContains::try_new(list.clone(), ConstantArray::new(2i32, 2).into_array())?
+                .into_array();
+        // Overflows on row 0 (`i32::MAX + i32::MAX`), where `contains_one` is already true.
+        let fallible = vals
+            .clone()
+            .numeric(vals.clone(), NumericOperator::Add)?
+            .compare(
+                ConstantArray::new(0i32, 2).into_array(),
+                CompareOperator::Eq,
+                CompareMode::TOTAL_ORDER,
+            )?;
+
+        // Array-level: `contains_one OR (fallible OR contains_two)` must keep `contains_one`
+        // before `fallible`.
+        let array_or = contains_one
+            .boolean(
+                fallible.boolean(contains_two, BooleanOperator::Or)?,
+                BooleanOperator::Or,
+            )?
+            .optimize_ctx(&SESSION)?;
+        assert_eq!(
+            array_or.execute_scalar(0, &mut ctx)?,
+            Scalar::bool(true, Nullability::NonNullable)
+        );
+
+        // Expression-level: `fuse_list_contains_or` must not move `contains_two` across
+        // `checked_add`.
+        let scope = DType::Struct(
+            StructFields::new(
+                ["list", "x"].into(),
+                vec![list.dtype().clone(), vals.dtype().clone()],
+            ),
+            Nullability::NonNullable,
+        );
+        let raw_expr = or(
+            list_contains(col("list"), lit(1i32)),
+            or(
+                eq(vortex_expr::checked_add(col("x"), col("x")), lit(0i32)),
+                list_contains(col("list"), lit(2i32)),
+            ),
+        )
+        .bind(&scope)?;
+        let fused_expr = fuse_list_contains_or(raw_expr)?;
+        let table = StructArray::from_fields(&[("list", list), ("x", vals)])?.into_array();
+        let applied = table.apply_bound(&fused_expr)?.optimize_ctx(&SESSION)?;
+        assert_eq!(
+            applied.execute_scalar(0, &mut ctx)?,
+            Scalar::bool(true, Nullability::NonNullable)
+        );
 
         Ok(())
     }
