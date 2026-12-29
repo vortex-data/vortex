@@ -201,3 +201,78 @@ async fn extension_dtype_requires_unstable_for_writes(
 
     Ok(())
 }
+
+#[tokio::test]
+async fn bit_split_requires_unstable_edition_for_writes() -> VortexResult<()> {
+    let writer = VortexSession::default();
+    assert!(
+        !writer
+            .enabled_component_ids(ComponentKind::Array)
+            .contains(&Id::from("vortex.bit_split"))
+    );
+
+    let baseline = vortex_array::arrays::PrimitiveArray::from_option_iter([
+        Some(1.5f32),
+        None,
+        Some(-0.0f32),
+        Some(42.25f32),
+        Some(f32::INFINITY),
+    ]);
+    let split = vortex_bit_split::BitSplit::split_float_exponent(
+        &baseline,
+        &mut writer.create_execution_ctx(),
+    )?
+    .into_array();
+    let strategy = WriteStrategyBuilder::from_session(&writer)
+        .with_compressor(|array: &ArrayRef, _: &mut ExecutionCtx| Ok(array.clone()))
+        .build();
+
+    // Without UNSTABLE enabled, flat layout fallback executes `vortex.bit_split` rather than
+    // writing an unpermitted wire ID into the file.
+    let mut core_bytes = ByteBufferMut::empty();
+    writer
+        .write_options()
+        .with_strategy(Arc::clone(&strategy))
+        .write(&mut core_bytes, split.clone().to_array_stream())
+        .await?;
+    assert!(
+        !core_bytes
+            .as_slice()
+            .windows(b"vortex.bit_split".len())
+            .any(|w| w == b"vortex.bit_split"),
+        "core edition must not persist vortex.bit_split"
+    );
+
+    // With UNSTABLE enabled, the writer persists `vortex.bit_split` and a default reader decodes
+    // it without opting into UNSTABLE writes.
+    writer.enable_edition(UNSTABLE)?;
+    assert!(
+        writer
+            .enabled_component_ids(ComponentKind::Array)
+            .contains(&Id::from("vortex.bit_split"))
+    );
+    let mut unstable_bytes = ByteBufferMut::empty();
+    writer
+        .write_options()
+        .with_strategy(strategy)
+        .write(&mut unstable_bytes, split.to_array_stream())
+        .await?;
+    assert!(
+        unstable_bytes
+            .as_slice()
+            .windows(b"vortex.bit_split".len())
+            .any(|w| w == b"vortex.bit_split"),
+        "UNSTABLE edition must persist vortex.bit_split"
+    );
+
+    let reader = VortexSession::default();
+    let actual = reader
+        .open_options()
+        .open_buffer(unstable_bytes)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(actual, baseline, &mut reader.create_execution_ctx());
+    Ok(())
+}

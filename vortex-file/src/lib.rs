@@ -200,6 +200,7 @@ pub fn register_default_encodings(session: &VortexSession) {
     vortex_pco::initialize(session);
     vortex_pivco::initialize(session);
     vortex_binned::initialize(session);
+    vortex_bit_split::initialize(session);
     session.arrays().register(Patched);
     session.arrays().register(PiecewiseSequence);
 

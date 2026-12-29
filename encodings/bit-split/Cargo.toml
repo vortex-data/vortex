@@ -1,0 +1,37 @@
+[package]
+name = "vortex-bit-split"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex generic bit-splitting encoding with optional bit rotation"
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = { workspace = true }
+smallvec = { workspace = true }
+vortex-aggregates = { workspace = true }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+hegeltest = { workspace = true }
+rstest = { workspace = true }
+vortex-array = { path = "../../vortex-array", features = [
+    "_test-harness",
+    "_test-harness-hegel",
+] }
+vortex-fastlanes = { workspace = true }
+vortex-hegel = { workspace = true }
+vortex-pivco = { workspace = true }

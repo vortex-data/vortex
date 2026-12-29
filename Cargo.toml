@@ -56,6 +56,7 @@ members = [
     "encodings/sequence",
     "encodings/alp",
     "encodings/binned",
+    "encodings/bit-split",
     "encodings/datetime-parts",
     "encodings/fsst",
     "encodings/pco",
@@ -311,6 +312,7 @@ vortex-array = { version = "0.1.0", path = "./vortex-array", default-features = 
 vortex-array-macros = { version = "0.1.0", path = "./vortex-array-macros" }
 vortex-arrow = { version = "0.1.0", path = "./vortex-arrow", default-features = false }
 vortex-binned = { version = "0.1.0", path = "./encodings/binned", default-features = false }
+vortex-bit-split = { version = "0.1.0", path = "./encodings/bit-split", default-features = false }
 vortex-btrblocks = { version = "0.1.0", path = "./vortex-btrblocks", default-features = false }
 vortex-buffer = { version = "0.1.0", path = "./vortex-buffer", default-features = false }
 vortex-bytebool = { version = "0.1.0", path = "./encodings/bytebool", default-features = false }

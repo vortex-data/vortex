@@ -10962,6 +10962,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-binned",
+ "vortex-bit-split",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",
@@ -11240,6 +11241,25 @@ dependencies = [
  "vortex-array",
  "vortex-buffer",
  "vortex-error",
+ "vortex-hegel",
+ "vortex-mask",
+ "vortex-pivco",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-bit-split"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "prost 0.14.6",
+ "rstest",
+ "smallvec",
+ "vortex-aggregates",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-fastlanes",
  "vortex-hegel",
  "vortex-mask",
  "vortex-pivco",
@@ -11787,6 +11807,7 @@ dependencies = [
  "vortex-array",
  "vortex-arrow",
  "vortex-binned",
+ "vortex-bit-split",
  "vortex-btrblocks",
  "vortex-buffer",
  "vortex-bytebool",

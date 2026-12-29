@@ -326,6 +326,12 @@ pub mod encodings {
         pub use vortex_binned::*;
     }
 
+    /// Generic bit-splitting encoding with optional cyclic bit rotation (`unstable` edition).
+    pub mod bit_split {
+        #[doc(no_inline)]
+        pub use vortex_bit_split::*;
+    }
+
     /// Byte-per-value boolean encoding.
     pub mod bytebool {
         #[doc(no_inline)]
