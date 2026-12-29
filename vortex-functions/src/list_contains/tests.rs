@@ -1960,3 +1960,35 @@ fn test_list_array_sliced_variable_and_bool_bit_offset() -> VortexResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_fold_constant_stride_exact_word_multiples() {
+    let allocator = vortex_buffer::BufferAllocatorRef::static_ref();
+    for (stride, list_lens) in [
+        (2usize, &[32usize, 64, 128][..]),
+        (4usize, &[16usize, 32, 64][..]),
+        (8usize, &[8usize, 16, 64][..]),
+    ] {
+        for &list_len in list_lens {
+            for bit_offset in [0usize, 3] {
+                let total_bits = list_len * stride;
+                let backing = BitBuffer::collect_bool(total_bits + bit_offset, |i| {
+                    i >= bit_offset && ((i - bit_offset) % (stride * 3 + 1) == 0)
+                });
+                let matches = backing.slice(bit_offset..bit_offset + total_bits);
+                let folded =
+                    fold::fold_constant_stride(&matches, list_len, stride, allocator.clone());
+                assert_eq!(folded.len(), list_len);
+                assert_eq!(
+                    folded.inner().len(),
+                    list_len.div_ceil(8),
+                    "stride={stride}, list_len={list_len}, bit_offset={bit_offset}"
+                );
+                for idx in 0..list_len {
+                    let expected = (idx * stride..(idx + 1) * stride).any(|b| matches.value(b));
+                    assert_eq!(folded.value(idx), expected);
+                }
+            }
+        }
+    }
+}

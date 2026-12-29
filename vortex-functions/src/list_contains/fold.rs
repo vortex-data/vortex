@@ -163,8 +163,9 @@ fn fold_stride_2(
     list_len: usize,
     allocator: BufferAllocatorRef,
 ) -> BitBuffer {
-    let mut words = BufferMut::<u32>::with_capacity_in(list_len.div_ceil(32), allocator);
-    for word in bits.chunks().iter_padded() {
+    let num_words = list_len.div_ceil(32);
+    let mut words = BufferMut::<u32>::with_capacity_in(num_words, allocator);
+    for word in bits.chunks().iter_padded().take(num_words) {
         words.push(fold_u64_stride_2(word).to_le());
     }
     let mut bytes = words.into_byte_buffer();
@@ -177,8 +178,9 @@ fn fold_stride_4(
     list_len: usize,
     allocator: BufferAllocatorRef,
 ) -> BitBuffer {
-    let mut words = BufferMut::<u16>::with_capacity_in(list_len.div_ceil(16), allocator);
-    for word in bits.chunks().iter_padded() {
+    let num_words = list_len.div_ceil(16);
+    let mut words = BufferMut::<u16>::with_capacity_in(num_words, allocator);
+    for word in bits.chunks().iter_padded().take(num_words) {
         words.push(fold_u64_stride_4(word).to_le());
     }
     let mut bytes = words.into_byte_buffer();
@@ -191,8 +193,9 @@ fn fold_stride_8(
     list_len: usize,
     allocator: BufferAllocatorRef,
 ) -> BitBuffer {
-    let mut bytes = BufferMut::<u8>::with_capacity_in(list_len.div_ceil(8), allocator);
-    for word in bits.chunks().iter_padded() {
+    let num_bytes = list_len.div_ceil(8);
+    let mut bytes = BufferMut::<u8>::with_capacity_in(num_bytes, allocator);
+    for word in bits.chunks().iter_padded().take(num_bytes) {
         bytes.push(fold_u64_stride_8(word));
     }
     BitBuffer::new(bytes.freeze(), list_len)
