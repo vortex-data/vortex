@@ -239,24 +239,34 @@ impl FieldIds {
     /// Builds a [`FieldIds`] from `(path, id)` pairs resolved against `dtype`.
     ///
     /// Unmentioned slots default to `None`. Fails if any path does not exist in `dtype`, is
-    /// repeated, or assigns a duplicate [`FieldId`].
+    /// ambiguous due to duplicate struct field names, is repeated, or assigns a duplicate
+    /// [`FieldId`].
     pub fn from_paths<I>(dtype: &DType, entries: I) -> VortexResult<Self>
     where
         I: IntoIterator<Item = (FieldIdPath, FieldId)>,
     {
-        let mut path_to_slot = HashMap::new();
+        let mut path_to_slot: HashMap<FieldIdPath, Option<usize>> = HashMap::new();
         let mut slot_count = 0usize;
         let mut path = Vec::new();
         walk_dtype_paths(dtype, &mut path, &mut |current_path| {
             let slot = slot_count;
             slot_count += 1;
-            path_to_slot.insert(FieldIdPath(Arc::from(current_path)), slot);
+            path_to_slot
+                .entry(FieldIdPath(Arc::from(current_path)))
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(slot));
         });
 
         let mut slots = vec![None; slot_count];
         for (target_path, id) in entries {
-            let Some(&slot) = path_to_slot.get(&target_path) else {
+            let Some(&maybe_slot) = path_to_slot.get(&target_path) else {
                 vortex_bail!("Field path `{target_path}` does not exist in dtype {dtype}");
+            };
+            let Some(slot) = maybe_slot else {
+                vortex_bail!(
+                    "Field path `{target_path}` is ambiguous because dtype {dtype} contains \
+                     duplicate field names"
+                );
             };
             if slots[slot].replace(id).is_some() {
                 vortex_bail!("Duplicate field path `{target_path}` in FieldIds");
@@ -413,13 +423,22 @@ impl FieldIds {
     }
 
     /// Looks up the [`FieldId`] assigned to `target_path` in `dtype`.
+    ///
+    /// Returns `None` if `target_path` is absent, has no assigned ID, or is ambiguous due to
+    /// duplicate struct field names.
     pub fn id_for_path(&self, dtype: &DType, target_path: &FieldIdPath) -> Option<FieldId> {
         let mut cursor = 0usize;
         let mut path = Vec::new();
+        let mut matches = 0usize;
         let mut found = None;
         walk_dtype_paths(dtype, &mut path, &mut |current_path| {
-            if found.is_none() && current_path == target_path.parts() {
-                found = self.slots.get(cursor).copied().flatten();
+            if current_path == target_path.parts() {
+                matches += 1;
+                if matches == 1 {
+                    found = self.slots.get(cursor).copied().flatten();
+                } else {
+                    found = None;
+                }
             }
             cursor += 1;
         });
@@ -442,15 +461,18 @@ impl FieldIds {
     }
 
     /// Resolves a top-level struct column name in `dtype` from its [`FieldId`].
+    ///
+    /// Returns `None` if the field is shadowed by an earlier duplicate name in the top-level
+    /// struct, since name-based projection would select the earlier column.
     pub fn top_level_field_name(&self, dtype: &DType, target_id: FieldId) -> Option<FieldName> {
         let sf = dtype.as_struct_fields_opt()?;
         let mut cursor = 0usize;
-        for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
+        for (idx, (name, field_dtype)) in sf.names().iter().zip(sf.fields()).enumerate() {
             let Some(&slot) = self.slots.get(cursor) else {
                 break;
             };
             if slot == Some(target_id) {
-                return Some(name.clone());
+                return (sf.find(name) == Some(idx)).then(|| name.clone());
             }
             let budget = self.slots.len() - (cursor + 1);
             let Some(remaining) = remaining_slots(&field_dtype, budget) else {
@@ -462,7 +484,8 @@ impl FieldIds {
     }
 
     /// Resolves a list of requested top-level [`FieldId`]s to the matching column names present
-    /// in `dtype`, preserving request order and skipping IDs absent from this file.
+    /// in `dtype`, preserving request order and skipping IDs that are absent or shadowed by an
+    /// earlier duplicate field name.
     pub fn resolve_top_level_names(
         &self,
         dtype: &DType,
@@ -473,11 +496,13 @@ impl FieldIds {
         };
         let mut by_id = HashMap::with_capacity(sf.nfields());
         let mut cursor = 0usize;
-        for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
+        for (idx, (name, field_dtype)) in sf.names().iter().zip(sf.fields()).enumerate() {
             let Some(&slot) = self.slots.get(cursor) else {
                 break;
             };
-            if let Some(id) = slot {
+            if let Some(id) = slot
+                && sf.find(name) == Some(idx)
+            {
                 by_id.insert(id, name);
             }
             let budget = self.slots.len() - (cursor + 1);
@@ -814,6 +839,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::dtype::UnionVariants;
     use vortex_array::dtype::extension::ForeignExtDType;
+    use vortex_array::test_harness::check_metadata;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_session::registry::CachedId;
@@ -1442,6 +1468,78 @@ mod tests {
         assert_eq!(id_of(&ext_fields[0]), Some("9"));
         assert_eq!(id_of(&ext_fields[1]), Some("10"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_struct_names_reject_ambiguous_paths_and_shadowed_resolutions() -> VortexResult<()>
+    {
+        let dup_dtype = DType::Struct(
+            StructFields::from_iter([
+                ("x", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("x", DType::Primitive(PType::I64, Nullability::NonNullable)),
+                ("y", DType::Utf8(Nullability::Nullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+
+        let err =
+            FieldIds::from_paths(&dup_dtype, [(FieldIdPath::from_name("x"), FieldId::new(1))])
+                .expect_err("ambiguous duplicate field path must be rejected");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+
+        // Non-ambiguous paths in the same struct still succeed.
+        let y_only =
+            FieldIds::from_paths(&dup_dtype, [(FieldIdPath::from_name("y"), FieldId::new(3))])?;
+        assert_eq!(y_only.slots(), &[None, None, Some(FieldId::new(3))]);
+
+        // Positional pre-order IDs still work, while name-based lookups refuse shadowed slots.
+        let ids = FieldIds::from_pre_order(
+            &dup_dtype,
+            [
+                Some(FieldId::new(1)),
+                Some(FieldId::new(2)),
+                Some(FieldId::new(3)),
+            ],
+        )?;
+        assert_eq!(
+            ids.id_for_path(&dup_dtype, &FieldIdPath::from_name("x")),
+            None
+        );
+        assert_eq!(
+            ids.id_for_path(&dup_dtype, &FieldIdPath::from_name("y")),
+            Some(FieldId::new(3))
+        );
+        assert_eq!(
+            ids.top_level_field_name(&dup_dtype, FieldId::new(1)),
+            Some(FieldName::from("x"))
+        );
+        assert_eq!(ids.top_level_field_name(&dup_dtype, FieldId::new(2)), None);
+        assert_eq!(
+            ids.resolve_top_level_names(
+                &dup_dtype,
+                [FieldId::new(2), FieldId::new(1), FieldId::new(3)]
+            ),
+            vec![FieldName::from("x"), FieldName::from("y")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn field_ids_wire_golden() -> VortexResult<()> {
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("a", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                ("b", DType::Primitive(PType::I64, Nullability::Nullable)),
+                ("c", DType::Utf8(Nullability::Nullable)),
+            ]),
+            Nullability::NonNullable,
+        );
+        let partial =
+            FieldIds::from_pre_order(&dtype, [Some(FieldId::new(1)), None, Some(FieldId::new(3))])?;
+        let bytes = partial.to_bytes()?;
+        check_metadata("field_ids.metadata", bytes.as_slice());
+        assert_eq!(FieldIds::from_bytes(bytes.as_slice(), &dtype)?, partial);
         Ok(())
     }
 }

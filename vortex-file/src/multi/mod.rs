@@ -129,13 +129,19 @@ impl MultiFileDataSource {
     /// Discovers files via glob, opens the first file eagerly to determine the schema,
     /// and creates lazy factories for the remaining files.
     pub async fn build(self) -> VortexResult<MultiLayoutDataSource> {
-        self.build_with_field_ids().await.map(|(ds, _)| ds)
+        self.build_inner().await.map(|(ds, _)| ds)
     }
 
     /// Build the [`DataSource`] and read any standardized [`FieldIds`] from the first file.
     pub async fn build_with_field_ids(
         self,
     ) -> VortexResult<(MultiLayoutDataSource, VortexResult<Option<FieldIds>>)> {
+        let (ds, first_file) = self.build_inner().await?;
+        let field_ids = first_file.field_ids().await;
+        Ok((ds, field_ids))
+    }
+
+    async fn build_inner(self) -> VortexResult<(MultiLayoutDataSource, VortexFile)> {
         if self.glob_sources.is_empty() {
             vortex_bail!("MultiFileDataSource requires at least one glob pattern");
         }
@@ -187,7 +193,6 @@ impl MultiFileDataSource {
         let (first_file_listing, first_fs) = &all_files[0];
         let open_fn = self.open_options_fn.as_ref();
         let first_file = open_file(first_fs, first_file_listing, &self.session, open_fn).await?;
-        let first_field_ids = first_file.field_ids().await;
         let first_reader = first_file.layout_reader()?;
 
         let byte_sizes: Vec<Option<u64>> = all_files.iter().map(|(file, _)| file.size).collect();
@@ -213,7 +218,7 @@ impl MultiFileDataSource {
 
         debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
 
-        Ok((inner, first_field_ids))
+        Ok((inner, first_file))
     }
 }
 

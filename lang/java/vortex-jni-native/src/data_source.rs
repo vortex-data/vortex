@@ -64,6 +64,13 @@ impl NativeDataSource {
     pub(crate) fn inner(&self) -> &DataSourceRef {
         &self.inner
     }
+
+    pub(crate) fn field_ids(&self) -> Option<Arc<FieldIds>> {
+        self.field_ids
+            .as_ref()
+            .ok()
+            .and_then(|ids| ids.as_ref().map(Arc::clone))
+    }
 }
 
 #[unsafe(no_mangle)]

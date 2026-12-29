@@ -734,10 +734,23 @@ public final class JNIWriterTest {
             writer.writeBatch(root, allocator);
         }
         try (DataSource source = DataSource.open(session, path)) {
-            Field loaded = source.arrowSchema(allocator, true).findField("point");
+            Schema sourceSchema = source.arrowSchema(allocator, true);
+            Field loaded = sourceSchema.findField("point");
             assertEquals("1", loaded.getMetadata().get(key));
             assertEquals("2", loaded.getChildren().get(0).getMetadata().get(key));
             assertEquals(loaded, source.arrowSchema(allocator).findField("point"));
+
+            // Unprojected scans and their Arrow streams must preserve the source schema's field IDs.
+            try (Scan scan = source.scan(ScanOptions.of())) {
+                assertEquals(sourceSchema, scan.arrowSchema(allocator));
+                assertTrue(scan.hasNext());
+                Partition partition = scan.next();
+                try (ArrowReader reader = partition.scanArrow(allocator)) {
+                    assertEquals(sourceSchema, reader.getVectorSchemaRoot().getSchema());
+                    assertTrue(reader.loadNextBatch());
+                    assertEquals(1, reader.getVectorSchemaRoot().getRowCount());
+                }
+            }
         }
     }
 
