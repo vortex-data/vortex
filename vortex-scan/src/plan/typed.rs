@@ -61,6 +61,11 @@ impl PlanRef {
         self.dyn_plan().dyn_is_data_source(self)
     }
 
+    /// Whether this leaf node produces deterministic, cacheable output.
+    pub(crate) fn is_cacheable_leaf(&self) -> bool {
+        self.dyn_plan().dyn_is_cacheable_leaf(self)
+    }
+
     pub(crate) fn reduce(&self, session: &VortexSession) -> VortexResult<Option<PlanRef>> {
         self.dyn_plan().dyn_reduce(self, session)
     }
@@ -415,6 +420,9 @@ pub trait DynPlan: 'static + Send + Sync + Debug {
     /// Whether the node reads payload data.
     fn dyn_is_data_source(&self, plan: &PlanRef) -> bool;
 
+    /// Whether this leaf node produces deterministic, cacheable output.
+    fn dyn_is_cacheable_leaf(&self, plan: &PlanRef) -> bool;
+
     /// Applies an adapter-owned rewrite.
     fn dyn_reduce(&self, plan: &PlanRef, session: &VortexSession) -> VortexResult<Option<PlanRef>>;
 
@@ -456,6 +464,10 @@ impl<V: PlanVTable> DynPlan for PlanData<V> {
 
     fn dyn_is_data_source(&self, plan: &PlanRef) -> bool {
         V::is_data_source(plan.as_::<V>())
+    }
+
+    fn dyn_is_cacheable_leaf(&self, plan: &PlanRef) -> bool {
+        V::is_cacheable_leaf(plan.as_::<V>())
     }
 
     fn dyn_reduce(&self, plan: &PlanRef, session: &VortexSession) -> VortexResult<Option<PlanRef>> {

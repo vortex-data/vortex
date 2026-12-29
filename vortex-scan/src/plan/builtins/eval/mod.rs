@@ -224,12 +224,13 @@ fn estimated_min_bytes(dtype: &DType, rows: u64) -> u64 {
             acc.saturating_add(estimated_min_bytes(&field, rows))
         }),
         DType::Extension(ext) => estimated_min_bytes(ext.storage_dtype(), rows),
-        DType::Utf8(_)
-        | DType::Binary(_)
-        | DType::List(..)
-        | DType::Map(..)
-        | DType::Union(..)
-        | DType::Variant(_) => 0,
+        // Canonical VarBinView stores a 16-byte BinaryView per row.
+        DType::Utf8(_) | DType::Binary(_) => rows.saturating_mul(16),
+        // Conservative lower bound for list/map offsets or union/variant headers so tiny budgets
+        // do not force unbounded `WholeSource` materialization.
+        DType::List(..) | DType::Map(..) | DType::Union(..) | DType::Variant(_) => {
+            rows.saturating_mul(4)
+        }
     }
 }
 
@@ -304,10 +305,10 @@ fn is_cacheable(plan: &PlanRef, rows: &Range<u64>) -> VortexResult<bool> {
         }
         return Ok(true);
     }
-    // Leaf data-source plans with no children (such as `SegmentScan`, `TestSource`, `Synthetic`)
-    // are deterministic; reject unknown slot-bearing plans conservatively so unused lazy slots
-    // are never initialized and unknown row domains are never crossed.
-    Ok(plan.slots().is_empty())
+    // Only leaf plans that explicitly opt in via `PlanVTable::is_cacheable_leaf` (such as
+    // `SegmentScan` and `TestSource`) are considered deterministic; custom/synthetic leaves and
+    // unknown slot-bearing plans default to non-cacheable.
+    Ok(plan.slots().is_empty() && plan.is_cacheable_leaf())
 }
 
 fn validate_expression_child(expression: &BoundExpression, child: &PlanRef) -> VortexResult<()> {

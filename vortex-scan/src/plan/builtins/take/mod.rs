@@ -149,6 +149,10 @@ impl PlanVTable for Take {
             return Ok(Some(compiler.join(vec![codes], source)));
         }
         let values = values_plan;
+        // When `values` is a pushed-down `Eval` and the bounded eval cache is enabled, let `Eval`
+        // own retention and eviction instead of pinning computed dictionary values in the
+        // unbounded `shared` map.
+        let share_in_unbounded = !(values.is::<Eval>() && cache.eval_cache_enabled());
         let values_rows = 0..values.row_count();
         let len = usize::try_from(values_rows.end)?;
         let values = match compiler.compile(&values, values_rows, &Mask::new_true(len))? {
@@ -157,7 +161,7 @@ impl PlanVTable for Take {
                 Canonical::try_empty(values.dtype())?.into_array(),
             )),
         };
-        let source = TakeSource::new(plan.clone(), None, Some(cache));
+        let source = TakeSource::new(plan.clone(), None, share_in_unbounded.then_some(cache));
         Ok(Some(compiler.join_with(
             vec![codes, values],
             TakeSource::capacity,

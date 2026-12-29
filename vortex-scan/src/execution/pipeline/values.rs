@@ -31,6 +31,10 @@ struct CachedEval {
     used: AtomicBool,
 }
 
+/// Per-entry metadata and queue overhead charged against `eval_budget` in addition to retained
+/// buffer capacity.
+const EVAL_ENTRY_OVERHEAD_BYTES: u64 = (size_of::<EvalKey>() + size_of::<CachedEval>()) as u64;
+
 #[derive(Default)]
 struct EvalState {
     entries: FxHashMap<EvalKey, CachedEval>,
@@ -137,8 +141,9 @@ impl ValueCache {
         None
     }
 
-    /// Records the evaluated output of `plan` over `rows` if it fits within `eval_budget` and
-    /// matches the expected row count, keeping the first entry when two scans race.
+    /// Records the evaluated output of `plan` over `rows` if its retained backing memory fits
+    /// within `eval_budget` and matches the expected row count, keeping the first entry when two
+    /// scans race.
     pub(crate) fn insert_eval(
         &self,
         plan: &PlanRef,
@@ -146,11 +151,17 @@ impl ValueCache {
         values: ArrayRef,
     ) -> ArrayRef {
         let budget = self.0.eval_budget;
-        let bytes = values.nbytes();
         let expected_rows = rows.end.saturating_sub(rows.start);
-        // Bufferless outputs (e.g. Null) would retain a plan and a queue entry for
-        // every range without ever triggering byte-based eviction.
-        if budget == 0 || bytes == 0 || bytes > budget || values.len() as u64 != expected_rows {
+        if budget == 0 || values.len() as u64 != expected_rows {
+            return values;
+        }
+        let retained = retained_bytes(&values);
+        // Bufferless outputs (e.g. Null) carry no decoded payload to amortize.
+        if retained == 0 {
+            return values;
+        }
+        let bytes = retained.saturating_add(EVAL_ENTRY_OVERHEAD_BYTES);
+        if bytes > budget {
             return values;
         }
         let key = EvalKey {
@@ -175,6 +186,23 @@ impl ValueCache {
         evict(&mut state, budget, &key);
         values
     }
+}
+
+/// Returns the total retained backing bytes across all buffers in `array`, using
+/// `backing_capacity()` for host buffers so zero-copy slices of large allocations are accounted
+/// at their true retained memory footprint.
+fn retained_bytes(array: &ArrayRef) -> u64 {
+    let mut total = 0u64;
+    for node in array.depth_first_traversal() {
+        for handle in node.buffer_handles() {
+            let bytes = match handle.as_host_opt() {
+                Some(host) => host.backing_capacity().max(host.len()),
+                None => handle.len(),
+            };
+            total = total.saturating_add(bytes as u64);
+        }
+    }
+    total
 }
 
 fn mark_used(entry: &CachedEval) {
@@ -228,27 +256,27 @@ mod tests {
 
     #[test]
     fn evicts_least_recently_used_past_budget() {
-        let a0 = i32_array(10);
-        let entry_bytes = a0.nbytes();
+        let a0 = i32_array(64);
+        let entry_bytes = super::retained_bytes(&a0) + super::EVAL_ENTRY_OVERHEAD_BYTES;
         let cache = ValueCache::with_eval_cache_bytes(entry_bytes * 2);
-        let p0 = dummy_plan(10);
-        let p1 = dummy_plan(10);
-        let p2 = dummy_plan(10);
+        let p0 = dummy_plan(64);
+        let p1 = dummy_plan(64);
+        let p2 = dummy_plan(64);
 
-        cache.insert_eval(&p0, 0..10, a0);
-        cache.insert_eval(&p1, 0..10, i32_array(10));
+        cache.insert_eval(&p0, 0..64, a0);
+        cache.insert_eval(&p1, 0..64, i32_array(64));
         // Mark p0 as recently used so p1 is evicted first.
-        assert!(cache.get_eval(&p0, &(0..10)).is_some());
-        cache.insert_eval(&p2, 0..10, i32_array(10));
+        assert!(cache.get_eval(&p0, &(0..64)).is_some());
+        cache.insert_eval(&p2, 0..64, i32_array(64));
 
-        assert!(cache.get_eval(&p1, &(0..10)).is_none());
-        assert!(cache.get_eval(&p0, &(0..10)).is_some());
-        assert!(cache.get_eval(&p2, &(0..10)).is_some());
+        assert!(cache.get_eval(&p1, &(0..64)).is_none());
+        assert!(cache.get_eval(&p0, &(0..64)).is_some());
+        assert!(cache.get_eval(&p2, &(0..64)).is_some());
     }
 
     #[test]
     fn bufferless_ranges_do_not_accumulate_in_the_cache() {
-        let cache = ValueCache::with_eval_cache_bytes(64);
+        let cache = ValueCache::with_eval_cache_bytes(1024);
         let plan = dummy_plan(128);
         for row in 0..128 {
             let rows = row..row + 1;
@@ -262,21 +290,37 @@ mod tests {
     }
 
     #[test]
-    fn skips_entries_over_budget_and_zero_budget() {
-        let arr = i32_array(10);
-        let bytes = arr.nbytes();
-        let p0 = dummy_plan(10);
-        let p1 = dummy_plan(10);
+    fn skips_entries_over_budget_zero_budget_mismatched_len_and_overretained_slices()
+    -> VortexResult<()> {
+        let arr = i32_array(64);
+        let entry_bytes = super::retained_bytes(&arr) + super::EVAL_ENTRY_OVERHEAD_BYTES;
+        let p0 = dummy_plan(64);
+        let p1 = dummy_plan(128);
 
         let disabled = ValueCache::default();
-        disabled.insert_eval(&p0, 0..10, arr.clone());
-        assert!(disabled.get_eval(&p0, &(0..10)).is_none());
+        disabled.insert_eval(&p0, 0..64, arr.clone());
+        assert!(disabled.get_eval(&p0, &(0..64)).is_none());
 
-        let tight = ValueCache::with_eval_cache_bytes(bytes);
-        tight.insert_eval(&p0, 0..10, arr);
-        tight.insert_eval(&p1, 0..10, i32_array(20));
-        assert!(tight.get_eval(&p0, &(0..10)).is_some());
-        assert!(tight.get_eval(&p1, &(0..10)).is_none());
+        let tight = ValueCache::with_eval_cache_bytes(entry_bytes);
+        tight.insert_eval(&p0, 0..64, arr);
+        // Exact row-count match (128 rows) that exceeds `entry_bytes` is rejected by budget.
+        tight.insert_eval(&p1, 0..128, i32_array(128));
+        assert!(tight.get_eval(&p0, &(0..64)).is_some());
+        assert!(tight.get_eval(&p1, &(0..128)).is_none());
+
+        // Mismatched row count is rejected even when it fits within budget.
+        let p2 = dummy_plan(64);
+        let roomy = ValueCache::with_eval_cache_bytes(1 << 20);
+        roomy.insert_eval(&p2, 0..64, i32_array(10));
+        assert!(roomy.get_eval(&p2, &(0..64)).is_none());
+
+        // A small slice retaining a large backing allocation is accounted by backing capacity.
+        let big = i32_array(4096);
+        let small_slice = big.slice(0..4)?;
+        let p3 = dummy_plan(4);
+        tight.insert_eval(&p3, 0..4, small_slice);
+        assert!(tight.get_eval(&p3, &(0..4)).is_none());
+        Ok(())
     }
 
     #[test]

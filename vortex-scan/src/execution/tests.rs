@@ -1864,18 +1864,71 @@ async fn row_idx_expressions_are_not_cached_across_row_offsets() -> VortexResult
     file.cache = Some(ScanCache::with_retained_bytes(0).with_eval_cache_bytes(16 << 20));
     let proj = numeric(NumericOperator::Add, row_idx(), lit(1u64)).bind(layout.dtype())?;
 
+    // Use 128 rows (>= MIN_SUBRANGE_CACHE_ROWS) so the test genuinely exercises cache admission.
     for offset in [0u64, 10_000] {
         let actual = collect_scan(
             proj.dtype().clone(),
             ScanBuilder::new(session.clone(), file.clone())
                 .with_projection(proj.clone())
                 .with_row_offset(offset)
-                .with_row_range(0..4),
+                .with_row_range(0..128),
         )
         .await?;
         assert_arrays_eq!(
             actual,
-            PrimitiveArray::from_iter(offset + 1..offset + 5),
+            PrimitiveArray::from_iter(offset + 1..offset + 129),
+            &mut session.create_execution_ctx()
+        );
+    }
+    Ok(())
+}
+
+/// A childless `SyntheticPlan` whose output depends on `compiler.row_offset()` must not be
+/// assumed deterministic or cached across executions with different row offsets.
+#[test]
+fn synthetic_row_offset_leaf_is_not_cached() -> VortexResult<()> {
+    use crate::execution::operators::OnceSource;
+    use crate::execution::pipeline::Chain;
+    use crate::execution::pipeline::Scan;
+    use crate::execution::pipeline::Split;
+    use crate::execution::pipeline::Turn;
+    use crate::execution::pipeline::ValueCache;
+    use crate::plan::EvalPlan;
+    use crate::plan::pipeline::synthetic::SyntheticPlan;
+
+    let session = new_session();
+    let leaf = SyntheticPlan::new(
+        DType::Primitive(PType::U64, Nullability::NonNullable),
+        128,
+        Vec::new(),
+        |rows, _mask, compiler| {
+            let offset = compiler.row_offset();
+            let array =
+                PrimitiveArray::from_iter(rows.start + offset..rows.end + offset).into_array();
+            Ok(Some(Chain::new(OnceSource::new(array))))
+        },
+    )
+    .into_plan();
+    let expr = numeric(NumericOperator::Add, root(), lit(1u64)).bind(leaf.dtype())?;
+    let plan = EvalPlan::try_new(expr, leaf)?.into_plan();
+    let cache = ValueCache::with_eval_cache_bytes(16 << 20);
+
+    for offset in [0u64, 10_000] {
+        let mut scan = Scan::try_new(session.clone(), plan.clone(), vec![Split::all(0..128)])?
+            .with_row_offset(offset)
+            .with_value_cache(cache.clone());
+        let mut outputs = Vec::new();
+        loop {
+            match scan.step()? {
+                Turn::Output(_, arr) => outputs.push(arr),
+                Turn::Done => break,
+                Turn::Read(_) | Turn::Waiting => unreachable!("synthetic plan issues no reads"),
+            }
+        }
+        assert_eq!(outputs.len(), 1);
+        assert_arrays_eq!(
+            outputs.pop().unwrap(),
+            PrimitiveArray::from_iter(offset + 1..offset + 129),
             &mut session.create_execution_ctx()
         );
     }
