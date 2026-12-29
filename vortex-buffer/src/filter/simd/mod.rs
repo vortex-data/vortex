@@ -43,6 +43,16 @@ const MIN_LEN: usize = 64;
 /// The number of bytes that an out-of-place kernel can store past the last element it writes.
 pub(super) const SLACK_BYTES: usize = 64;
 
+/// Number of slack elements that an out-of-place SIMD kernel can store past the last element it
+/// writes, or `0` when no SIMD kernel exists for `T`.
+pub(super) const fn slack_elems<T>() -> usize {
+    if size_of::<T>() <= 8 {
+        SLACK_BYTES / size_of::<T>()
+    } else {
+        0
+    }
+}
+
 /// `dst == src` for in-place kernels.
 type Kernel = unsafe fn(*const u8, *mut u8, MaskBits<'_>) -> usize;
 
@@ -54,7 +64,7 @@ type Kernel = unsafe fn(*const u8, *mut u8, MaskBits<'_>) -> usize;
 /// # Safety
 ///
 /// `bits` must select only elements of `src`, and `dst` must hold every selected element plus
-/// [`SLACK_BYTES`].
+/// [`slack_elems::<T>()`](slack_elems).
 #[inline]
 pub(super) unsafe fn compress<T: Copy>(
     src: &[T],
