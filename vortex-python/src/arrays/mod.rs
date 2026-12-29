@@ -19,6 +19,7 @@ use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_schema::Field;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use futures::future;
 use futures::stream;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyIndexError;
@@ -53,6 +54,7 @@ use vortex::array::session::ArraySessionExt;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
+use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::expr::ArrayExprExt;
 use vortex::flatbuffers::WriteFlatBufferExt;
@@ -301,10 +303,60 @@ impl ArrowExport {
     }
 }
 
+/// Execute `work` across at most `workers` concurrent CPU tasks on the runtime pool, preserving
+/// input order in the returned vector without head-of-line blocking behind a slow earlier item.
+fn map_ordered_on_pool<T, O, F>(items: Vec<T>, workers: usize, work: F) -> VortexResult<Vec<O>>
+where
+    T: Send + 'static,
+    O: Send + 'static,
+    F: Fn(T) -> VortexResult<O> + Send + Sync + 'static,
+{
+    let n = items.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n == 1 || workers <= 1 {
+        return items.into_iter().map(work).collect();
+    }
+
+    let work = Arc::new(work);
+    let runtime = current_runtime();
+    let handle = runtime.handle();
+    let driver_handle = handle.clone();
+    // Spawn the `buffer_unordered` driver onto the executor so any free thread can poll it and
+    // feed idle workers even if the calling thread steals a slow chunk task during `block_on`.
+    let driver = handle.spawn(async move {
+        let tasks = stream::iter(items.into_iter().enumerate())
+            .map(|(idx, item)| {
+                let work = Arc::clone(&work);
+                driver_handle.spawn_cpu(move || work(item).map(|out| (idx, out)))
+            })
+            .buffer_unordered(workers);
+
+        let mut slots: Vec<Option<O>> = (0..n).map(|_| None).collect();
+        tasks
+            .try_for_each(|(idx, out)| {
+                slots[idx] = Some(out);
+                future::ready(Ok(()))
+            })
+            .await?;
+
+        Ok::<Vec<O>, vortex::error::VortexError>(
+            slots
+                .into_iter()
+                .map(|slot| slot.vortex_expect("every chunk slot was populated"))
+                .collect(),
+        )
+    });
+
+    runtime.block_on(driver)
+}
+
 /// Export each chunk of a [`Chunked`] array to Arrow targeting `arrow_field`.
 ///
-/// When there are multiple chunks and the background worker pool is active, chunks are converted
-/// concurrently across the runtime's CPU workers while preserving chunk order.
+/// When there are multiple chunks and the background worker pool has more than one worker,
+/// chunks are converted concurrently across the runtime's CPU workers while preserving chunk
+/// order.
 fn export_chunks(
     chunked_array: ArrayView<'_, Chunked>,
     arrow_field: Field,
@@ -315,7 +367,7 @@ fn export_chunks(
     }
 
     let workers = with_pool(|pool| pool.worker_count());
-    if nchunks == 1 || workers == 0 {
+    if nchunks == 1 || workers <= 1 {
         let mut ctx = session().create_execution_ctx();
         let chunks = chunked_array
             .iter_chunks()
@@ -325,24 +377,14 @@ fn export_chunks(
     }
 
     let arrow_field = Arc::new(arrow_field);
-    let runtime = current_runtime();
-    let handle = runtime.handle();
-    // Submit work lazily so thousands of tiny chunks cannot fill the worker
-    // queue. Ordered buffering preserves the Arrow chunk sequence.
-    let tasks = stream::iter(chunked_array.iter_chunks())
-        .map(|chunk| {
-            let chunk = chunk.clone();
-            let arrow_field = Arc::clone(&arrow_field);
-            handle.spawn_cpu(move || {
-                chunk.execute_arrow(
-                    Some(arrow_field.as_ref()),
-                    &mut session().create_execution_ctx(),
-                )
-            })
-        })
-        .buffered(workers);
-
-    let chunks = runtime.block_on(tasks.try_collect::<Vec<_>>())?;
+    let work_field = Arc::clone(&arrow_field);
+    let items: Vec<ArrayRef> = chunked_array.iter_chunks().cloned().collect();
+    let chunks = map_ordered_on_pool(items, workers, move |chunk| {
+        chunk.execute_arrow(
+            Some(work_field.as_ref()),
+            &mut session().create_execution_ctx(),
+        )
+    })?;
     Ok((chunks, Arc::unwrap_or_clone(arrow_field)))
 }
 
@@ -1199,6 +1241,8 @@ mod tests {
     use vortex_array::validity::Validity;
 
     use crate::arrays::ArrowExport;
+    use crate::arrays::map_ordered_on_pool;
+    use crate::with_pool;
 
     #[test]
     fn arrow_export_chunked_empty() -> VortexResult<()> {
@@ -1392,6 +1436,51 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_chunk_export_does_not_head_of_line_block_behind_slow_first_chunk()
+    -> VortexResult<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use parking_lot::Condvar;
+        use parking_lot::Mutex;
+
+        let workers = with_pool(|pool| pool.worker_count());
+        if workers <= 1 {
+            return Ok(());
+        }
+
+        // Schedule more items than `workers` so that under `.buffered(workers)`, blocking item 0
+        // would stall items >= `workers` and deadlock waiting for all later items to finish.
+        let total = workers * 3;
+        let later_count = total - 1;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished_later = Arc::new(AtomicUsize::new(0));
+
+        let gate_clone = Arc::clone(&gate);
+        let finished_clone = Arc::clone(&finished_later);
+        let results = map_ordered_on_pool((0..total).collect(), workers, move |idx| {
+            if idx == 0 {
+                let (lock, cvar) = &*gate_clone;
+                let mut ready = lock.lock();
+                while !*ready {
+                    cvar.wait(&mut ready);
+                }
+            } else if finished_clone.fetch_add(1, Ordering::AcqRel) + 1 == later_count {
+                let (lock, cvar) = &*gate_clone;
+                *lock.lock() = true;
+                cvar.notify_all();
+            }
+            Ok(idx * 10)
+        })?;
+
+        let expected: Vec<usize> = (0..total).map(|idx| idx * 10).collect();
+        assert_eq!(results, expected);
+        assert_eq!(finished_later.load(Ordering::Acquire), later_count);
         Ok(())
     }
 }
