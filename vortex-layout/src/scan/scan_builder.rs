@@ -431,6 +431,11 @@ impl<A: 'static + Send> ScanBuilder<A> {
                 computed_field_mask.as_deref(),
             )?;
 
+        let max_coalesced_rows = match self.split_by {
+            SplitBy::LayoutSubSplitting { max_rows } if !has_natural_splits => Some(max_rows),
+            _ => None,
+        };
+
         Ok(RepeatedScan::new(
             self.session.clone(),
             layout_reader,
@@ -441,6 +446,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
             self.selection,
             splits,
             coalesce_sparse_splits,
+            max_coalesced_rows,
             self.concurrency,
             self.map_fn,
             self.usage,
@@ -572,9 +578,6 @@ fn projection_references_list(
     root_dtype: &DType,
     field_masks: Option<&[FieldMask]>,
 ) -> VortexResult<bool> {
-    if !contains_list(root_dtype) {
-        return Ok(false);
-    }
     let owned_masks;
     let masks = match field_masks {
         Some(masks) => masks,
@@ -1740,14 +1743,24 @@ mod test {
             assert_eq!(values, expected);
         }
 
-        // Indices separated by more than MAX_COALESCED_INPUT_ROWS stay in separate splits.
+        // Indices separated by more than MAX_COALESCED_GAP_ROWS (e.g. 1,000,000 rows apart) stay
+        // in separate splits to avoid allocating huge gap bitmaps.
         let wide_reader = Arc::new(TestLayoutReader::new(2_100_000).with_split_size(10_000));
-        let wide_scan = ScanBuilder::new(session, wide_reader)
-            .with_selection(index_selection(&[10, 2_000_000])?)
+        let wide_scan = ScanBuilder::new(session.clone(), wide_reader)
+            .with_selection(index_selection(&[10, 1_000_010])?)
             .prepare()?;
         assert_eq!(wide_scan.execute(None)?.len(), 2);
         let wide_values = collect_scan_values(wide_scan.execute_array_iter(None, &runtime)?)?;
-        assert_eq!(wide_values, [10, 2_000_000]);
+        assert_eq!(wide_values, [10, 1_000_010]);
+
+        // LayoutSubSplitting { max_rows } caps coalesced splits even on dense index selections.
+        let sub_reader = Arc::new(TestLayoutReader::new(6_000).with_split_size(6_000));
+        let dense_all: Vec<u64> = (0..6_000).collect();
+        let sub_scan = ScanBuilder::new(session, sub_reader)
+            .with_split_by(SplitBy::LayoutSubSplitting { max_rows: 100 })
+            .with_selection(index_selection(&dense_all)?)
+            .prepare()?;
+        assert_eq!(sub_scan.execute(None)?.len(), 60);
 
         drain_runtime(&runtime);
         Ok(())

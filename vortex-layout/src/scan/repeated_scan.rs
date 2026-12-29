@@ -70,6 +70,8 @@ pub struct RepeatedScan<A> {
     splits: Splits,
     /// Whether to coalesce sparse index/roaring splits by selected output row count.
     coalesce_sparse_splits: bool,
+    /// Optional explicit upper bound on coalesced split size (e.g. `LayoutSubSplitting::max_rows`).
+    max_coalesced_rows: Option<u64>,
     /// How many splits to make progress on at once.
     concurrency: SplitConcurrency,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
@@ -165,6 +167,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         selection: Selection,
         splits: Splits,
         coalesce_sparse_splits: bool,
+        max_coalesced_rows: Option<u64>,
         concurrency: SplitConcurrency,
         map_fn: MapFn<A>,
         usage: Option<Arc<ScanUsage>>,
@@ -182,6 +185,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             selection,
             splits,
             coalesce_sparse_splits,
+            max_coalesced_rows,
             concurrency,
             map_fn,
             usage,
@@ -269,7 +273,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         };
 
         if self.coalesce_sparse_splits {
-            coalesce_sparse_ranges(ranges, &self.selection)
+            coalesce_sparse_ranges(ranges, &self.selection, self.max_coalesced_rows)
         } else {
             ranges
         }
