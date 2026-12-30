@@ -230,7 +230,10 @@ impl PyNativeArray {
         self.array.encoding_id().to_string()
     }
 
-    /// Returns the number of bytes used by this array.
+    /// Returns the total buffer payload length across this array tree, including children.
+    ///
+    /// Array metadata, type information and in-memory struct sizes are not included.
+    /// An encoding without buffers may return zero.
     #[getter]
     fn nbytes(&self) -> u64 {
         self.array.nbytes()
