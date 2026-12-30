@@ -12077,6 +12077,7 @@ dependencies = [
  "vortex-cloud",
  "vortex-parquet-variant",
  "vortex-spatial",
+ "zeroize",
 ]
 
 [[package]]
