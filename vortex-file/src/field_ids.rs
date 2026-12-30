@@ -248,13 +248,14 @@ impl FieldIds {
         let mut path_to_slot: HashMap<FieldIdPath, Option<usize>> = HashMap::new();
         let mut slot_count = 0usize;
         let mut path = Vec::new();
-        walk_dtype_paths(dtype, &mut path, &mut |current_path| {
+        walk_dtype_paths(dtype, &mut path, false, &mut |current_path, ambiguous| {
             let slot = slot_count;
             slot_count += 1;
+            let value = (!ambiguous).then_some(slot);
             path_to_slot
                 .entry(FieldIdPath(Arc::from(current_path)))
                 .and_modify(|existing| *existing = None)
-                .or_insert(Some(slot));
+                .or_insert(value);
         });
 
         let mut slots = vec![None; slot_count];
@@ -262,7 +263,7 @@ impl FieldIds {
             let Some(&maybe_slot) = path_to_slot.get(&target_path) else {
                 vortex_bail!("Field path `{target_path}` does not exist in dtype {dtype}");
             };
-            let Some(slot) = maybe_slot.filter(|_| is_unambiguous_path(dtype, &target_path)) else {
+            let Some(slot) = maybe_slot else {
                 vortex_bail!(
                     "Field path `{target_path}` is ambiguous because dtype {dtype} contains \
                      duplicate field names"
@@ -427,14 +428,11 @@ impl FieldIds {
     /// Returns `None` if `target_path` is absent, has no assigned ID, or is ambiguous due to
     /// duplicate struct field names.
     pub fn id_for_path(&self, dtype: &DType, target_path: &FieldIdPath) -> Option<FieldId> {
-        if !is_unambiguous_path(dtype, target_path) {
-            return None;
-        }
         let mut cursor = 0usize;
         let mut path = Vec::new();
         let mut found = None;
-        walk_dtype_paths(dtype, &mut path, &mut |current_path| {
-            if current_path == target_path.parts() {
+        walk_dtype_paths(dtype, &mut path, false, &mut |current_path, ambiguous| {
+            if !ambiguous && current_path == target_path.parts() {
                 found = self.slots.get(cursor).copied().flatten();
             }
             cursor += 1;
@@ -451,13 +449,13 @@ impl FieldIds {
         let mut cursor = 0usize;
         let mut path = Vec::new();
         let mut found = None;
-        walk_dtype_paths(dtype, &mut path, &mut |current_path| {
-            if cursor == target_slot {
+        walk_dtype_paths(dtype, &mut path, false, &mut |current_path, ambiguous| {
+            if cursor == target_slot && !ambiguous {
                 found = Some(FieldIdPath(Arc::from(current_path)));
             }
             cursor += 1;
         });
-        found.filter(|resolved| is_unambiguous_path(dtype, resolved))
+        found
     }
 
     /// Resolves a top-level struct column name in `dtype` from its [`FieldId`].
@@ -495,13 +493,14 @@ impl FieldIds {
             return Vec::new();
         };
         let mut by_id = HashMap::with_capacity(sf.nfields());
+        let mut seen_names = HashSet::with_capacity(sf.nfields());
         let mut cursor = 0usize;
-        for (idx, (name, field_dtype)) in sf.names().iter().zip(sf.fields()).enumerate() {
+        for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
             let Some(&slot) = self.slots.get(cursor) else {
                 break;
             };
-            if let Some(id) = slot
-                && sf.find(name) == Some(idx)
+            if seen_names.insert(name)
+                && let Some(id) = slot
             {
                 by_id.insert(id, name);
             }
@@ -556,92 +555,60 @@ fn remaining_slots(dtype: &DType, budget: usize) -> Option<usize> {
     }
 }
 
-fn is_unambiguous_path(dtype: &DType, path: &FieldIdPath) -> bool {
-    let mut current = dtype.clone();
-    for step in path.parts() {
-        while let DType::Extension(ext) = current {
-            current = ext.storage_dtype().clone();
-        }
-        match (step, &current) {
-            (FieldIdStep::Struct(name), DType::Struct(sf, _)) => {
-                let mut matched = None;
-                for (idx, field_name) in sf.names().iter().enumerate() {
-                    if field_name == name {
-                        if matched.is_some() {
-                            return false;
-                        }
-                        matched = Some(idx);
-                    }
-                }
-                let Some(idx) = matched else {
-                    return false;
-                };
-                let Some(next) = sf.field_by_index(idx) else {
-                    return false;
-                };
-                current = next;
-            }
-            (FieldIdStep::ListElement, DType::List(elem, _) | DType::FixedSizeList(elem, ..)) => {
-                current = elem.as_ref().clone();
-            }
-            (FieldIdStep::MapKey, DType::Map(map, _)) => {
-                current = map.key_dtype();
-            }
-            (FieldIdStep::MapValue, DType::Map(map, _)) => {
-                current = map.value_dtype();
-            }
-            (FieldIdStep::UnionVariant(idx), DType::Union(variants, _)) => {
-                let Some(next) = variants.variants().nth(*idx) else {
-                    return false;
-                };
-                current = next;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 fn walk_dtype_paths(
     dtype: &DType,
     path: &mut Vec<FieldIdStep>,
-    visit: &mut impl FnMut(&[FieldIdStep]),
+    ambiguous: bool,
+    visit: &mut impl FnMut(&[FieldIdStep], bool),
 ) {
     match dtype {
         DType::Struct(sf, _) => {
+            let duplicates = if ambiguous || sf.nfields() <= 1 {
+                HashSet::new()
+            } else {
+                let mut seen = HashSet::with_capacity(sf.nfields());
+                let mut dupes = HashSet::new();
+                for name in sf.names().iter() {
+                    if !seen.insert(name) {
+                        dupes.insert(name);
+                    }
+                }
+                dupes
+            };
             for (name, field_dtype) in sf.names().iter().zip(sf.fields()) {
+                let field_ambiguous = ambiguous || duplicates.contains(name);
                 path.push(FieldIdStep::Struct(name.clone()));
-                visit(path);
-                walk_dtype_paths(&field_dtype, path, visit);
+                visit(path, field_ambiguous);
+                walk_dtype_paths(&field_dtype, path, field_ambiguous, visit);
                 path.pop();
             }
         }
         DType::List(elem, _) | DType::FixedSizeList(elem, ..) => {
             path.push(FieldIdStep::ListElement);
-            visit(path);
-            walk_dtype_paths(elem, path, visit);
+            visit(path, ambiguous);
+            walk_dtype_paths(elem, path, ambiguous, visit);
             path.pop();
         }
         DType::Map(map, _) => {
             path.push(FieldIdStep::MapKey);
-            visit(path);
-            walk_dtype_paths(&map.key_dtype(), path, visit);
+            visit(path, ambiguous);
+            walk_dtype_paths(&map.key_dtype(), path, ambiguous, visit);
             path.pop();
 
             path.push(FieldIdStep::MapValue);
-            visit(path);
-            walk_dtype_paths(&map.value_dtype(), path, visit);
+            visit(path, ambiguous);
+            walk_dtype_paths(&map.value_dtype(), path, ambiguous, visit);
             path.pop();
         }
         DType::Union(variants, _) => {
             for (idx, variant_dtype) in variants.variants().enumerate() {
                 path.push(FieldIdStep::UnionVariant(idx));
-                visit(path);
-                walk_dtype_paths(&variant_dtype, path, visit);
+                visit(path, ambiguous);
+                walk_dtype_paths(&variant_dtype, path, ambiguous, visit);
                 path.pop();
             }
         }
-        DType::Extension(ext) => walk_dtype_paths(ext.storage_dtype(), path, visit),
+        DType::Extension(ext) => walk_dtype_paths(ext.storage_dtype(), path, ambiguous, visit),
         DType::Null
         | DType::Bool(_)
         | DType::Primitive(..)
