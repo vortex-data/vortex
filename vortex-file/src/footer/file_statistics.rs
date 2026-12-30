@@ -323,6 +323,11 @@ impl FileStatistics {
     }
 
     /// Returns the aggregates and data type for the field at the given path, if present.
+    ///
+    /// Of several entries with the same path, this returns the first, as [`StructFields::field`]
+    /// does for duplicate field names.
+    ///
+    /// [`StructFields::field`]: vortex_array::dtype::StructFields::field
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
         let index = self.path_index.get_or_init(|| {
             self.paths
@@ -330,6 +335,7 @@ impl FileStatistics {
                 .cloned()
                 .enumerate()
                 .map(|(i, p)| (p, i))
+                .rev()
                 .collect()
         });
         index
