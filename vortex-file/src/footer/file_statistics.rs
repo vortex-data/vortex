@@ -54,11 +54,9 @@ pub struct FileStatistics {
     /// and `dtypes`. For files written before nested field stats, every path has depth 1 (or is the
     /// root path, for a non-struct file dtype).
     paths: Arc<[FieldPath]>,
-    /// Nested layouts omit some fields, so the first entry for a path may belong to a later sibling.
-    nested_dtype: Option<DType>,
     /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
     /// avoiding `O(N)` map construction when opening wide files that never query by path.
-    path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
+    path_index: Arc<PathIndex>,
     /// Legacy top-level-fields-only aggregates, one per top-level struct field (or a single entry
     /// for a non-struct root dtype). Only populated by [`Self::new_with_dtype`], for serialization
     /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
@@ -67,6 +65,13 @@ pub struct FileStatistics {
     /// Whether serialization writes the nested layout (`entry_sets` and `partials`) alongside the
     /// legacy `field_stats`.
     write_nested: bool,
+}
+
+#[derive(Debug)]
+struct PathIndex {
+    /// Nested layouts omit some fields, so the first entry for a path may belong to a later sibling.
+    nested_dtype: Option<DType>,
+    entries: OnceLock<HashMap<FieldPath, usize>>,
 }
 
 impl FileStatistics {
@@ -84,8 +89,10 @@ impl FileStatistics {
             aggregates,
             dtypes,
             paths,
-            nested_dtype,
-            path_index: Arc::new(OnceLock::new()),
+            path_index: Arc::new(PathIndex {
+                nested_dtype,
+                entries: OnceLock::new(),
+            }),
             legacy_aggregates,
             write_nested,
         }
@@ -334,7 +341,7 @@ impl FileStatistics {
     /// For duplicate names, nested statistics follow [`FieldPath::resolve`]. If the first field
     /// has no entry, a later field's statistics cannot stand in for it.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
-        let index = self.path_index.get_or_init(|| {
+        let index = self.path_index.entries.get_or_init(|| {
             self.paths
                 .iter()
                 .cloned()
@@ -345,7 +352,7 @@ impl FileStatistics {
         });
         let (stats, dtype) = self.get(*index.get(path)?);
         // A non-nullable struct has no entry of its own, even under a nullable parent.
-        if let Some(root) = &self.nested_dtype
+        if let Some(root) = &self.path_index.nested_dtype
             && path.resolve(root.clone())? != *dtype
         {
             return None;
