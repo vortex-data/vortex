@@ -262,7 +262,7 @@ impl FieldIds {
             let Some(&maybe_slot) = path_to_slot.get(&target_path) else {
                 vortex_bail!("Field path `{target_path}` does not exist in dtype {dtype}");
             };
-            let Some(slot) = maybe_slot else {
+            let Some(slot) = maybe_slot.filter(|_| is_unambiguous_path(dtype, &target_path)) else {
                 vortex_bail!(
                     "Field path `{target_path}` is ambiguous because dtype {dtype} contains \
                      duplicate field names"
@@ -427,18 +427,15 @@ impl FieldIds {
     /// Returns `None` if `target_path` is absent, has no assigned ID, or is ambiguous due to
     /// duplicate struct field names.
     pub fn id_for_path(&self, dtype: &DType, target_path: &FieldIdPath) -> Option<FieldId> {
+        if !is_unambiguous_path(dtype, target_path) {
+            return None;
+        }
         let mut cursor = 0usize;
         let mut path = Vec::new();
-        let mut matches = 0usize;
         let mut found = None;
         walk_dtype_paths(dtype, &mut path, &mut |current_path| {
             if current_path == target_path.parts() {
-                matches += 1;
-                if matches == 1 {
-                    found = self.slots.get(cursor).copied().flatten();
-                } else {
-                    found = None;
-                }
+                found = self.slots.get(cursor).copied().flatten();
             }
             cursor += 1;
         });
@@ -446,6 +443,9 @@ impl FieldIds {
     }
 
     /// Looks up the [`FieldIdPath`] in `dtype` that carries `target_id`.
+    ///
+    /// Returns `None` if `target_id` is absent or if its path in `dtype` is ambiguous due to
+    /// duplicate struct field names.
     pub fn path_for_id(&self, dtype: &DType, target_id: FieldId) -> Option<FieldIdPath> {
         let target_slot = self.slots.iter().position(|id| *id == Some(target_id))?;
         let mut cursor = 0usize;
@@ -457,7 +457,7 @@ impl FieldIds {
             }
             cursor += 1;
         });
-        found
+        found.filter(|resolved| is_unambiguous_path(dtype, resolved))
     }
 
     /// Resolves a top-level struct column name in `dtype` from its [`FieldId`].
@@ -554,6 +554,52 @@ fn remaining_slots(dtype: &DType, budget: usize) -> Option<usize> {
         | DType::FixedSizeBinary(..)
         | DType::Variant(_) => Some(budget),
     }
+}
+
+fn is_unambiguous_path(dtype: &DType, path: &FieldIdPath) -> bool {
+    let mut current = dtype.clone();
+    for step in path.parts() {
+        while let DType::Extension(ext) = current {
+            current = ext.storage_dtype().clone();
+        }
+        match (step, &current) {
+            (FieldIdStep::Struct(name), DType::Struct(sf, _)) => {
+                let mut matched = None;
+                for (idx, field_name) in sf.names().iter().enumerate() {
+                    if field_name == name {
+                        if matched.is_some() {
+                            return false;
+                        }
+                        matched = Some(idx);
+                    }
+                }
+                let Some(idx) = matched else {
+                    return false;
+                };
+                let Some(next) = sf.field_by_index(idx) else {
+                    return false;
+                };
+                current = next;
+            }
+            (FieldIdStep::ListElement, DType::List(elem, _) | DType::FixedSizeList(elem, ..)) => {
+                current = elem.as_ref().clone();
+            }
+            (FieldIdStep::MapKey, DType::Map(map, _)) => {
+                current = map.key_dtype();
+            }
+            (FieldIdStep::MapValue, DType::Map(map, _)) => {
+                current = map.value_dtype();
+            }
+            (FieldIdStep::UnionVariant(idx), DType::Union(variants, _)) => {
+                let Some(next) = variants.variants().nth(*idx) else {
+                    return false;
+                };
+                current = next;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn walk_dtype_paths(
@@ -1510,6 +1556,12 @@ mod tests {
             ids.id_for_path(&dup_dtype, &FieldIdPath::from_name("y")),
             Some(FieldId::new(3))
         );
+        assert_eq!(ids.path_for_id(&dup_dtype, FieldId::new(1)), None);
+        assert_eq!(ids.path_for_id(&dup_dtype, FieldId::new(2)), None);
+        assert_eq!(
+            ids.path_for_id(&dup_dtype, FieldId::new(3)),
+            Some(FieldIdPath::from_name("y"))
+        );
         assert_eq!(
             ids.top_level_field_name(&dup_dtype, FieldId::new(1)),
             Some(FieldName::from("x"))
@@ -1522,6 +1574,42 @@ mod tests {
             ),
             vec![FieldName::from("x"), FieldName::from("y")]
         );
+
+        // Nested fields under a duplicated struct name are also ambiguous by name.
+        let nested_dup = DType::Struct(
+            StructFields::from_iter([
+                (
+                    "a",
+                    DType::Struct(
+                        StructFields::from_iter([(
+                            "x",
+                            DType::Primitive(PType::I32, Nullability::NonNullable),
+                        )]),
+                        Nullability::NonNullable,
+                    ),
+                ),
+                (
+                    "a",
+                    DType::Struct(
+                        StructFields::from_iter([(
+                            "y",
+                            DType::Primitive(PType::I64, Nullability::NonNullable),
+                        )]),
+                        Nullability::NonNullable,
+                    ),
+                ),
+            ]),
+            Nullability::NonNullable,
+        );
+        let a_y = FieldIdPath::from_iter([
+            FieldIdStep::Struct("a".into()),
+            FieldIdStep::Struct("y".into()),
+        ]);
+        assert!(FieldIds::from_paths(&nested_dup, [(a_y.clone(), FieldId::new(4))]).is_err());
+        let nested_ids =
+            FieldIds::from_pre_order(&nested_dup, (1..=4).map(|i| Some(FieldId::new(i))))?;
+        assert_eq!(nested_ids.id_for_path(&nested_dup, &a_y), None);
+        assert_eq!(nested_ids.path_for_id(&nested_dup, FieldId::new(4)), None);
         Ok(())
     }
 
