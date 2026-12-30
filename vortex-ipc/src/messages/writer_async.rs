@@ -6,6 +6,7 @@ use futures::AsyncWriteExt;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::messages::CustomMetadata;
 use crate::messages::EncoderMessage;
 use crate::messages::MessageEncoder;
 
@@ -23,7 +24,16 @@ impl<W: AsyncWrite + Unpin> AsyncMessageWriter<W> {
     }
 
     pub async fn write_message(&mut self, message: EncoderMessage<'_>) -> VortexResult<()> {
-        for buffer in self.encoder.encode(message)? {
+        self.write_message_with_metadata(message, None).await
+    }
+
+    /// Write a message with optional application metadata in its header.
+    pub async fn write_message_with_metadata(
+        &mut self,
+        message: EncoderMessage<'_>,
+        metadata: Option<&CustomMetadata>,
+    ) -> VortexResult<()> {
+        for buffer in self.encoder.encode_with_metadata(message, metadata)? {
             self.write.write_all(&buffer).await?;
         }
         Ok(())

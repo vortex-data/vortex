@@ -4,6 +4,7 @@
 use bytes::Buf;
 use vortex_error::VortexResult;
 
+use crate::messages::CustomMetadata;
 use crate::messages::DecoderMessage;
 use crate::messages::MessageDecoder;
 use crate::messages::PollRead;
@@ -22,6 +23,11 @@ impl<B: Buf> BufMessageReader<B> {
             decoder: MessageDecoder::default(),
             done: false,
         }
+    }
+
+    /// Metadata of the most recently decoded message.
+    pub fn custom_metadata(&self) -> Option<&CustomMetadata> {
+        self.decoder.custom_metadata()
     }
 }
 
@@ -62,8 +68,31 @@ mod tests {
     use super::*;
     use crate::messages::EncoderMessage;
     use crate::messages::MessageEncoder;
+    use crate::messages::SyncMessageWriter;
     use crate::test::SESSION;
     use crate::test::assert_io_error_kind;
+
+    #[test]
+    fn buffer_metadata_preserves_order_and_repeated_keys() -> VortexResult<()> {
+        let body = buffer![42u8];
+        let metadata = vec![
+            (Bytes::from_static(b"\xff"), Bytes::from("first")),
+            (Bytes::from_static(b"\xff"), Bytes::from("second")),
+        ];
+        let mut bytes = Vec::new();
+        let mut writer = SyncMessageWriter::new(&mut bytes, &SESSION);
+        writer.write_message_with_metadata(EncoderMessage::Buffer(&body), Some(&metadata))?;
+        writer.write_message(EncoderMessage::Buffer(&body))?;
+
+        let mut reader = BufMessageReader::new(Bytes::from(bytes));
+        for expected in [Some(&metadata), None] {
+            let message = reader.next().vortex_expect("expected buffer")?;
+            assert!(matches!(message, DecoderMessage::Buffer(data) if data == body));
+            assert_eq!(reader.custom_metadata(), expected);
+        }
+        assert!(reader.next().is_none());
+        Ok(())
+    }
 
     #[test]
     fn truncated_buffer_errors_once_then_terminates() -> VortexResult<()> {

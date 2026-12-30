@@ -4,7 +4,7 @@
 import importlib.metadata
 import importlib.util
 
-from . import _lib, arrays, dataset, expr, file, io, ray, registry, scan
+from . import _lib, arrays, dataset, expr, file, io, ipc, ray, registry, scan
 from ._lib.arrays import (
     AlpArray,
     AlpRdArray,
@@ -131,6 +131,7 @@ __all__ = [
     "file",
     "scan",
     "io",
+    "ipc",
     "registry",
     "ray",
     # --- Objects and Functions ---

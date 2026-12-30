@@ -30,10 +30,18 @@ union MessageHeader {
     DTypeMessage,
 }
 
+/// Application data. Keys and values may contain arbitrary bytes.
+table KeyValue {
+    key: [ubyte] (required);
+    value: [ubyte] (required);
+}
+
 table Message {
     version: MessageVersion = V0;
     header: MessageHeader;
     body_size: uint64;
+    /// Applies to the whole stream on its initial DType message, otherwise to this message only.
+    custom_metadata: [KeyValue];
 }
 
 root_type Message;

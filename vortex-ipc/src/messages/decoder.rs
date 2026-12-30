@@ -9,6 +9,8 @@ use bytes::Buf;
 use flatbuffers::root;
 use flatbuffers::root_unchecked;
 use vortex_array::ArrayId;
+use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
 use vortex_array::serde::SerializedArray;
 use vortex_buffer::AlignedBuf;
@@ -18,18 +20,47 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::flatbuffers::message as fb;
 use crate::flatbuffers::message::MessageHeader;
 use crate::flatbuffers::message::MessageVersion;
+use crate::messages::CustomMetadata;
 
 /// A message decoded from an IPC stream.
+///
+/// Its application metadata is available via [`MessageDecoder::custom_metadata`] or the
+/// corresponding accessor on the message reader.
 #[derive(Debug)]
 pub enum DecoderMessage {
     Array((SerializedArray, ReadContext, usize)),
     Buffer(ByteBuffer),
     DType(FlatBuffer),
+}
+
+impl DecoderMessage {
+    pub(crate) fn decode_dtype(
+        first: Option<Self>,
+        session: &VortexSession,
+    ) -> VortexResult<DType> {
+        match first {
+            Some(Self::DType(dtype)) => DType::from_flatbuffer(dtype, session),
+            Some(other) => vortex_bail!("Expected DType message, got {:?}", other),
+            None => vortex_bail!("Expected DType message, got EOF"),
+        }
+    }
+
+    pub(crate) fn decode_array(
+        self,
+        dtype: &DType,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        match self {
+            Self::Array((parts, ctx, row_count)) => parts.decode(dtype, row_count, &ctx, session),
+            other => vortex_bail!("Expected Array message, got {:?}", other),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,9 +100,20 @@ pub enum PollRead {
 pub struct MessageDecoder {
     /// The current state of the decoder.
     state: State,
+    custom_metadata: Option<CustomMetadata>,
 }
 
 impl MessageDecoder {
+    /// Metadata of the last complete message, or `None` if absent.
+    pub fn custom_metadata(&self) -> Option<&CustomMetadata> {
+        self.custom_metadata.as_ref()
+    }
+
+    /// Take the last message's metadata, leaving the accessor empty.
+    pub fn take_custom_metadata(&mut self) -> Option<CustomMetadata> {
+        self.custom_metadata.take()
+    }
+
     /// Attempt to read the next message from the bytes object.
     ///
     /// If the message is incomplete, the function will return `NeedMore` with the _total_ number
@@ -113,7 +155,7 @@ impl MessageDecoder {
                         return Ok(PollRead::NeedMore(body_length));
                     }
 
-                    match msg.header_type() {
+                    let message = match msg.header_type() {
                         MessageHeader::ArrayMessage => {
                             // We don't care about alignment here since ArrayParts will handle it.
                             let body = bytes.copy_to_aligned(body_length, Alignment::new(1));
@@ -134,10 +176,7 @@ impl MessageDecoder {
                             let ctx = ReadContext::new(encoding_ids);
                             let row_count = header.row_count() as usize;
 
-                            self.state = Default::default();
-                            return Ok(PollRead::Some(DecoderMessage::Array((
-                                parts, ctx, row_count,
-                            ))));
+                            DecoderMessage::Array((parts, ctx, row_count))
                         }
                         MessageHeader::BufferMessage => {
                             let body = bytes.copy_to_aligned(
@@ -149,18 +188,32 @@ impl MessageDecoder {
                                 )?,
                             );
 
-                            self.state = Default::default();
-                            return Ok(PollRead::Some(DecoderMessage::Buffer(body)));
+                            DecoderMessage::Buffer(body)
                         }
                         MessageHeader::DTypeMessage => {
                             let dtype: FlatBuffer = bytes.copy_to_const_aligned::<8>(body_length);
-                            self.state = Default::default();
-                            return Ok(PollRead::Some(DecoderMessage::DType(dtype)));
+                            DecoderMessage::DType(dtype)
                         }
                         _ => {
                             vortex_bail!("Unsupported message header {:?}", msg.header_type());
                         }
-                    }
+                    };
+
+                    self.custom_metadata = msg.custom_metadata().map(|entries| {
+                        // Share the verified header even when several entries reference the same bytes.
+                        let header = msg_bytes.clone().into_inner().into_bytes();
+                        entries
+                            .iter()
+                            .map(|entry| {
+                                (
+                                    header.slice_ref(entry.key().bytes()),
+                                    header.slice_ref(entry.value().bytes()),
+                                )
+                            })
+                            .collect()
+                    });
+                    self.state = Default::default();
+                    return Ok(PollRead::Some(message));
                 }
             }
         }

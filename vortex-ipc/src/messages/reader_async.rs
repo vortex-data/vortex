@@ -14,6 +14,7 @@ use pin_project_lite::pin_project;
 use vortex_error::VortexResult;
 
 use super::reader_sync::grow_frame_buffer;
+use crate::messages::CustomMetadata;
 use crate::messages::DecoderMessage;
 use crate::messages::MessageDecoder;
 use crate::messages::PollRead;
@@ -46,6 +47,15 @@ impl<R> AsyncMessageReader<R> {
             decoder: MessageDecoder::default(),
             state: ReadState::default(),
         }
+    }
+
+    /// Metadata of the most recently decoded message.
+    pub fn custom_metadata(&self) -> Option<&CustomMetadata> {
+        self.decoder.custom_metadata()
+    }
+
+    pub(crate) fn take_custom_metadata(&mut self) -> Option<CustomMetadata> {
+        self.decoder.take_custom_metadata()
     }
 }
 
