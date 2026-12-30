@@ -48,6 +48,13 @@ pub(crate) enum SegmentRole<'a> {
     Footer(&'a [u8]),
     /// A user-defined metadata segment, by key.
     Metadata(&'a str),
+    /// The entry at this position of the postscript's encrypted statistics, holding the
+    /// statistics of these fields. The fields are authenticated, since the postscript that lists
+    /// them is not, so that statistics cannot be attributed to other fields.
+    KeyStatistics {
+        position: u16,
+        fields: &'a [u32],
+    },
 }
 
 impl SegmentRole<'_> {
@@ -68,6 +75,13 @@ impl SegmentRole<'_> {
                 aad.push(5);
                 aad.extend_from_slice(key.as_bytes());
             }
+            SegmentRole::KeyStatistics { position, fields } => {
+                aad.push(6);
+                aad.extend_from_slice(&position.to_le_bytes());
+                for field in *fields {
+                    aad.extend_from_slice(&field.to_le_bytes());
+                }
+            }
         }
     }
 }
@@ -81,6 +95,7 @@ impl fmt::Display for SegmentRole<'_> {
             SegmentRole::Statistics => f.write_str("Statistics"),
             SegmentRole::Footer(_) => f.write_str("Footer"),
             SegmentRole::Metadata(key) => write!(f, "Metadata({key})"),
+            SegmentRole::KeyStatistics { position, .. } => write!(f, "KeyStatistics({position})"),
         }
     }
 }
