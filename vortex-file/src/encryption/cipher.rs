@@ -39,10 +39,6 @@ type Aes192Gcm = AesGcm<Aes192, U12>;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SegmentRole<'a> {
     /// A segment of the segment map, by index.
-    #[allow(
-        dead_code,
-        reason = "Connected by the next encryption stack change in #12788"
-    )]
     Data(u32),
     DType,
     Layout,

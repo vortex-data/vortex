@@ -33,10 +33,6 @@ impl SegmentCache for InitialReadSegmentCache {
 }
 
 /// The bit that [`PlaintextSegmentCache`] sets in the segment ids it gives to its cache.
-#[allow(
-    dead_code,
-    reason = "Connected by the next encryption stack change in #12788"
-)]
 const PLAINTEXT_ID_BIT: u32 = 1 << 31;
 
 /// A view of a [`SegmentCache`] that keeps the plaintext of an encrypted file apart from its
@@ -46,18 +42,10 @@ const PLAINTEXT_ID_BIT: u32 = 1 << 31;
 /// plaintext under the segment id with [`PLAINTEXT_ID_BIT`] set. Thus, opens of one file with
 /// different cache modes can share a cache and never read the entries of the other mode. Segment
 /// ids that already have the bit set are not cached.
-#[allow(
-    dead_code,
-    reason = "Connected by the next encryption stack change in #12788"
-)]
 pub(crate) struct PlaintextSegmentCache {
     inner: Arc<dyn SegmentCache>,
 }
 
-#[allow(
-    dead_code,
-    reason = "Connected by the next encryption stack change in #12788"
-)]
 impl PlaintextSegmentCache {
     pub(crate) fn new(inner: Arc<dyn SegmentCache>) -> Self {
         Self { inner }

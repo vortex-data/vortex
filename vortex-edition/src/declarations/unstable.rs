@@ -45,6 +45,7 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::array(&"vortex.pivco"),
         EditionMember::dtype(&"vortex.duration"),
         EditionMember::dtype(&"vortex.enum"),
+        EditionMember::layout(&"vortex.encrypted"),
         EditionMember::layout(&"vortex.variant"),
         EditionMember::layout(&"vortex.zoned.v2"),
     ],
