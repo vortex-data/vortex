@@ -214,8 +214,11 @@ pub unsafe extern "C" fn vx_data_source_dtype(ds: *const vx_data_source) -> *con
     vx_dtype::new(ds.inner.dtype().clone())
 }
 
-/// Returns true if the data source's first file carries a standardized `vortex:field_ids` segment
-/// (including if its encoding is newer than this reader supports).
+/// Returns true if the data source's first discovered file carries a standardized
+/// `vortex:field_ids` segment (including if its encoding is newer than this reader supports).
+///
+/// Only the first discovered file is inspected; later files in multi-file data sources are not
+/// validated. Callers requiring cross-file consistency must open and validate each file separately.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_has_field_ids(ds: *const vx_data_source) -> bool {
     let Ok(ds) = vx_data_source::try_as_ref(ds) else {
@@ -224,10 +227,14 @@ pub unsafe extern "C" fn vx_data_source_has_field_ids(ds: *const vx_data_source)
     !matches!(ds.field_ids, Ok(None))
 }
 
-/// Returns the number of pre-order field ID slots carried by the data source, or 0 if absent.
+/// Returns the number of pre-order field ID slots carried by the data source's first discovered
+/// file, or 0 if absent.
 ///
-/// If the file carries a `vortex:field_ids` segment with an unsupported future encoding or invalid
-/// payload, returns 0 and sets `error_out`.
+/// Only the first discovered file is inspected; later files in multi-file data sources are not
+/// validated. Callers requiring cross-file consistency must open and validate each file separately.
+///
+/// If the first file carries a `vortex:field_ids` segment with an unsupported future encoding or
+/// invalid payload, returns 0 and sets `error_out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_field_ids_len(
     ds: *const vx_data_source,
@@ -240,16 +247,20 @@ pub unsafe extern "C" fn vx_data_source_field_ids_len(
     })
 }
 
-/// Copies the data source's pre-order field IDs into caller-provided buffers.
+/// Copies the pre-order field IDs from the data source's first discovered file into
+/// caller-provided buffers.
+///
+/// Only the first discovered file is inspected; later files in multi-file data sources are not
+/// validated. Callers requiring cross-file consistency must open and validate each file separately.
 ///
 /// `len` must equal `vx_data_source_field_ids_len(ds, error_out)`. When `len > 0`, `ids_out` must
 /// point to a buffer of `len` `int32_t` values (absent slots receive `0`). When `validity_out` is
 /// non-NULL and `len > 0`, it must point to `ceil(len / 8)` bytes, which receive an LSB-first
 /// validity bitmask where bit `i` is 1 iff slot `i` has a field ID (trailing padding bits are 0).
 ///
-/// Returns `false` if `ds` has no field IDs (without setting `error_out`), or returns `false` and
-/// sets `error_out` if `ds` is NULL, `len` does not match, `ids_out` is NULL when `len > 0`, or
-/// the file's `vortex:field_ids` segment uses an unsupported future encoding.
+/// Returns `false` if the first file has no field IDs (without setting `error_out`), or returns
+/// `false` and sets `error_out` if `ds` is NULL, `len` does not match, `ids_out` is NULL when
+/// `len > 0`, or the first file's `vortex:field_ids` segment uses an unsupported future encoding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vx_data_source_get_field_ids(
     ds: *const vx_data_source,

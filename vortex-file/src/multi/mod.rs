@@ -132,7 +132,11 @@ impl MultiFileDataSource {
         self.build_inner().await.map(|(ds, _)| ds)
     }
 
-    /// Build the [`DataSource`] and read any standardized [`FieldIds`] from the first file.
+    /// Build the [`DataSource`] and read any standardized [`FieldIds`] from the first discovered
+    /// file.
+    ///
+    /// Remaining files open lazily and their field IDs are not checked; callers requiring
+    /// cross-file field ID consistency must open and validate each file separately.
     pub async fn build_with_field_ids(
         self,
     ) -> VortexResult<(MultiLayoutDataSource, VortexResult<Option<FieldIds>>)> {
