@@ -180,6 +180,7 @@ use crate::V1_FOOTER_FBS_SIZE;
 use crate::VERSION;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
+use crate::WriteSummary;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
 use crate::v2::ScanDriver;
@@ -4505,6 +4506,7 @@ async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
 enum PresenceStats {
     Counts,
     AllNull,
+    ParentOnly,
     OtherFieldOnly,
     None,
 }
@@ -4568,6 +4570,9 @@ async fn presence_file(
         PresenceStats::AllNull => writer
             .disable_editions()
             .with_file_statistics(vec![AllNull.bind(EmptyOptions)]),
+        PresenceStats::ParentOnly => {
+            writer.with_field_file_statistics(field_path!(request.method), vec![])
+        }
         PresenceStats::OtherFieldOnly => {
             writer.with_field_file_statistics(field_path!(request), vec![])
         }
@@ -4633,13 +4638,17 @@ async fn test_can_prune_presence_never_loses_matches(tc: TestCase) {
             _ => not(predicate),
         };
     }
-    let matches = matching_rows(&input, &predicate).expect("evaluate unfiltered input");
+    assert_scan_matches(&input, &file, predicate).await;
+}
+
+async fn assert_scan_matches(input: &ArrayRef, file: &VortexFile, predicate: Expression) {
+    let matches = matching_rows(input, &predicate).expect("evaluate unfiltered input");
     let pruned = file.can_prune(&predicate).expect("check file statistics");
     assert!(
         !pruned || matches.all_false(),
         "{predicate} matched {matches:?}"
     );
-    let scanned = scan_matching(&file, predicate).await.expect("scan file");
+    let scanned = scan_matching(file, predicate).await.expect("scan file");
     let expected = input.filter(matches).expect("filter input");
     assert_arrays_eq!(scanned, expected, &mut SESSION.create_execution_ctx());
 }
@@ -4653,45 +4662,64 @@ fn matching_rows(input: &ArrayRef, predicate: &Expression) -> VortexResult<Mask>
         .execute::<Mask>(&mut SESSION.create_execution_ctx())
 }
 
+fn duplicate_requests(
+    methods: ArrayRef,
+    outer_validity: Validity,
+    first_validity: Validity,
+    second_validity: Validity,
+) -> VortexResult<(ArrayRef, Scalar)> {
+    let request = |validity| {
+        StructArray::try_new(
+            ["method"].into(),
+            vec![methods.clone()],
+            methods.len(),
+            validity,
+        )
+    };
+    let first = request(first_validity)?;
+    let literal = Scalar::struct_(first.dtype().clone(), [Scalar::from("GET").into_nullable()]);
+    let outer = StructArray::try_new(
+        ["request", "request"].into(),
+        vec![first.into_array(), request(second_validity)?.into_array()],
+        methods.len(),
+        outer_validity,
+    )?;
+    let input = StructArray::from_fields(&[("outer", outer.into_array())])?.into_array();
+    Ok((input, literal))
+}
+
+async fn write_duplicate_requests(
+    input: &ArrayRef,
+    leaf_stats: bool,
+) -> VortexResult<(WriteSummary, VortexFile)> {
+    let mut writer = SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()));
+    if !leaf_stats {
+        writer = writer.with_field_file_statistics(field_path!(outer.request.method), vec![]);
+    }
+    let mut buf = ByteBufferMut::empty();
+    let summary = writer
+        .write(&mut buf, input.clone().to_array_stream())
+        .await?;
+    Ok((summary, SESSION.open_options().open_buffer(buf)?))
+}
+
 /// Only the second `request` has its own statistics entry. The first inherits nullability from
 /// `outer` when read, so checking the expression's type cannot tell the two apart.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
-    let request = |validity| {
-        StructArray::try_new(
-            ["method"].into(),
-            vec![VarBinViewArray::from_iter_nullable_str([Some("GET")]).into_array()],
-            1,
-            validity,
-        )
-    };
-    let first = request(Validity::NonNullable)?;
-    let literal = Scalar::struct_(first.dtype().clone(), [Scalar::from("GET").into_nullable()]);
-    let outer = StructArray::try_new(
-        ["request", "request"].into(),
-        vec![
-            first.into_array(),
-            request(Validity::AllInvalid)?.into_array(),
-        ],
-        1,
+    let (input, literal) = duplicate_requests(
+        VarBinViewArray::from_iter_nullable_str([Some("GET")]).into_array(),
         Validity::AllValid,
+        Validity::NonNullable,
+        Validity::AllInvalid,
     )?;
-    let input = StructArray::from_fields(&[("outer", outer.into_array())])?.into_array();
     let request = get_item("request", col("outer"));
     for leaf_stats in [true, false] {
-        let mut writer = SESSION
-            .write_options()
-            .include_nested_statistics()
-            .with_strategy(Arc::new(FlatLayoutStrategy::default()));
-        if !leaf_stats {
-            writer = writer.with_field_file_statistics(field_path!(outer.request.method), vec![]);
-        }
-        let mut buf = ByteBufferMut::empty();
-        let summary = writer
-            .write(&mut buf, input.clone().to_array_stream())
-            .await?;
-        let file = SESSION.open_options().open_buffer(buf)?;
+        let (summary, file) = write_duplicate_requests(&input, leaf_stats).await?;
         for stats in [summary.footer().statistics(), file.file_stats()] {
             let stats = stats.expect("nested file statistics");
             assert!(stats.get_by_path(&field_path!(outer.request)).is_none());
@@ -4716,6 +4744,43 @@ async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
+async fn test_can_prune_presence_duplicate_structs(tc: TestCase) {
+    let rows = tc.draw(gs::vecs(gs::tuples3(
+        gs::booleans(),
+        gs::booleans(),
+        gs::optional(hegel::one_of!(gs::just("GET".to_owned()), gs::text())),
+    )));
+    let methods = VarBinViewArray::from_iter_nullable_str(rows.iter().map(|row| row.2.as_deref()));
+    let outer = Validity::from_iter(rows.iter().map(|row| row.0));
+    let nullable = if tc.draw(gs::booleans()) {
+        Validity::AllInvalid
+    } else {
+        Validity::from_iter(rows.iter().map(|row| row.1))
+    };
+    let (first, second) = if tc.draw(gs::booleans()) {
+        (Validity::NonNullable, nullable)
+    } else {
+        (nullable, Validity::NonNullable)
+    };
+    let (input, literal) = duplicate_requests(methods.into_array(), outer, first, second)
+        .expect("build duplicate requests");
+    let (_, file) = write_duplicate_requests(&input, tc.draw(gs::booleans()))
+        .await
+        .expect("write file");
+    let request = get_item("request", col("outer"));
+    for predicate in [
+        eq(request.clone(), lit(literal)),
+        eq(get_item("method", request.clone()), lit("GET")),
+        is_not_null(request.clone()),
+        is_null(request),
+    ] {
+        assert_scan_matches(&input, &file, predicate).await;
+    }
 }
 
 async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
@@ -4772,8 +4837,8 @@ async fn test_can_prune_between_null_bound() -> VortexResult<()> {
     Ok(())
 }
 
-/// A null operand must not hide an error from the same predicate. A scan may still skip the error
-/// when a separate conjunct rules out the file.
+/// File statistics must not discard a fallible comparison. The scan can still skip the cast
+/// when another conjunct rules out the file or the left operand is already null.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_can_prune_all_null_with_failing_cast() -> VortexResult<()> {
@@ -4789,9 +4854,15 @@ async fn test_can_prune_all_null_with_failing_cast() -> VortexResult<()> {
         lit(0i8),
     );
 
+    for filter in [
+        eq(no_match.clone(), overflows.clone()),
+        eq(overflows.clone(), no_match.clone()),
+        or(no_match.clone(), overflows.clone()),
+    ] {
+        assert!(matching_rows(&input, &filter).is_err());
+        assert!(!file.can_prune(&filter)?, "{filter}");
+    }
     let either = or(no_match.clone(), overflows.clone());
-    assert!(matching_rows(&input, &either).is_err());
-    assert!(!file.can_prune(&either)?);
     assert!(scan_matching(&file, either).await.is_err());
 
     let both = and(overflows, no_match);
@@ -4814,15 +4885,25 @@ async fn test_can_prune_presence_requires_evidence(tc: TestCase) {
             .min_size(1),
         )
         .into_iter()
-        .map(|(valid, method, keep)| (valid, method, None, None, keep))
+        .map(|(valid, method, keep)| (valid, method, None, Some(1), keep))
         .collect();
     let stats = tc.draw(gs::default::<PresenceStats>());
     let all_null = rows.iter().all(|row| !row.0 || row.1.is_none());
-    let expected = all_null && matches!(stats, PresenceStats::Counts | PresenceStats::AllNull);
+    let expected = match stats {
+        PresenceStats::Counts | PresenceStats::AllNull => all_null,
+        PresenceStats::ParentOnly => rows.iter().all(|row| !row.0),
+        PresenceStats::OtherFieldOnly | PresenceStats::None => false,
+    };
     let (_, file) = presence_file(&rows, "other", stats)
         .await
         .expect("write nested file");
     let method = get_item("method", col("request"));
+    let either = or(eq(method.clone(), lit("GET")), gt(col("number"), lit(1i32)));
+    assert_eq!(
+        file.can_prune(&either)
+            .expect("combine null and max proofs"),
+        expected && matches!(stats, PresenceStats::Counts | PresenceStats::ParentOnly),
+    );
     for predicate in [
         eq(method.clone(), lit("GET")),
         ilike(method.clone(), lit("%et%")),
