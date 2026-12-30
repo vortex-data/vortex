@@ -5,8 +5,10 @@
 
 use vortex_alp::ALPRDArrayExt;
 use vortex_alp::ALPRDArrayOwnedExt;
+use vortex_alp::ALPRDBitSplitParts;
 use vortex_alp::ALPRDDataParts;
 use vortex_alp::alp_rd_encode;
+use vortex_alp::alp_rd_encode_bit_split_parts;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -19,9 +21,6 @@ use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
-use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_bit_split::BitSplit;
@@ -37,6 +36,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_fastlanes::BitPacked;
 use vortex_fastlanes::BitPackedSlots;
 use vortex_fastlanes::bitpacked_v1_id;
@@ -183,15 +183,14 @@ impl Scheme for BitSplitALPRDScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        let alp_rd = alp_rd_encode(data.array_as_primitive(), exec_ctx)?;
-        let dtype = alp_rd.dtype().clone();
-        let right_bit_width = alp_rd.right_bit_width();
-        let ALPRDDataParts {
-            left_parts,
-            left_parts_patches,
-            left_parts_dictionary,
+        let ALPRDBitSplitParts {
+            dtype,
+            left_codes: left_parts,
+            left_dictionary: left_parts_dictionary,
+            left_patches: left_parts_patches,
             right_parts,
-        } = ALPRDArrayOwnedExt::into_data_parts(alp_rd);
+            right_bit_width,
+        } = alp_rd_encode_bit_split_parts(data.array_as_primitive(), exec_ctx)?;
         vortex_ensure!(
             left_parts.is::<BitPacked>(),
             "ALP-RD left parts are {}, not bit-packed",
@@ -207,6 +206,11 @@ impl Scheme for BitSplitALPRDScheme {
         let left_bit_width = float_bits - right_bit_width;
         let left_ptype = part_ptype(left_bit_width)?;
         let right_ptype = part_ptype(right_bit_width)?;
+        vortex_ensure_eq!(
+            right_parts.dtype().as_ptype(),
+            right_ptype,
+            "ALP-RD bit-split right_parts ptype must match part_ptype({right_bit_width})"
+        );
 
         let dict_values = match left_ptype {
             PType::U8 => {
@@ -229,26 +233,44 @@ impl Scheme for BitSplitALPRDScheme {
         let left_dict_placeholder =
             DictArray::try_new(left_parts.clone(), dict_values.clone())?.into_array();
 
-        // `alp_rd_encode` emits patches only on valid rows, with every value `< 2^left_bit_width`.
+        let patch_validity = if dtype.is_nullable() {
+            Validity::AllValid
+        } else {
+            Validity::NonNullable
+        };
+        // `alp_rd_encode_bit_split_parts` emits patches only on valid rows, with every value
+        // `< 2^left_bit_width`. Matching `left_dict`'s nullability prevents `Patched` from
+        // wrapping small kept patch values in an unserializable lazy `Cast` node.
         let narrowed_patches = left_parts_patches
             .map(|patches| {
-                if left_ptype == PType::U16 {
+                if left_ptype == PType::U16 && !dtype.is_nullable() {
                     Ok(patches)
                 } else {
                     let values = patches
                         .values()
                         .clone()
                         .execute::<PrimitiveArray>(exec_ctx)?;
-                    let narrowed: Buffer<u8> = values
-                        .as_slice::<u16>()
-                        .iter()
-                        .map(|&val| {
-                            u8::try_from(val).vortex_expect("ALP-RD left patch value fits in u8")
-                        })
-                        .collect();
-                    patches.map_values(|_| {
-                        Ok(PrimitiveArray::new(narrowed, Validity::NonNullable).into_array())
-                    })
+                    let array = match left_ptype {
+                        PType::U8 => {
+                            let narrowed: Buffer<u8> = values
+                                .as_slice::<u16>()
+                                .iter()
+                                .map(|&val| {
+                                    u8::try_from(val)
+                                        .vortex_expect("ALP-RD left patch value fits in u8")
+                                })
+                                .collect();
+                            PrimitiveArray::new(narrowed, patch_validity.clone()).into_array()
+                        }
+                        PType::U16 => {
+                            PrimitiveArray::new(values.to_buffer::<u16>(), patch_validity.clone())
+                                .into_array()
+                        }
+                        other => vortex_bail!(
+                            "ALP-RD left width {left_bit_width} mapped to unexpected {other}"
+                        ),
+                    };
+                    patches.map_values(|_| Ok(array))
                 }
             })
             .transpose()?;
@@ -262,22 +284,13 @@ impl Scheme for BitSplitALPRDScheme {
             exec_ctx,
         )?;
 
-        let right_part = if right_parts.dtype().as_ptype() == right_ptype {
-            right_parts
-        } else {
-            right_parts
-                .cast(DType::Primitive(right_ptype, Nullability::NonNullable))?
-                .execute::<PrimitiveArray>(exec_ctx)?
-                .into_array()
-        };
-
         let mut keep = Vec::with_capacity(2 + patch_children.keep.len());
         keep.push(Child::new(self, 3, dict_values));
-        let right_encoded = if right_part.is_canonical() {
-            keep.push(Child::new(self, 4, right_part));
+        let right_encoded = if right_parts.is_canonical() {
+            keep.push(Child::new(self, 4, right_parts));
             None
         } else {
-            Some(right_part)
+            Some(right_parts)
         };
         keep.extend(patch_children.keep);
 
@@ -367,22 +380,48 @@ fn with_compressed_validity(left_parts: ArrayRef, validity: Validity) -> VortexR
 mod tests {
     use vortex_alp::ALPRD;
     use vortex_alp::ALPRDArrayExt;
+    use vortex_array::ArrayContext;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::serde::SerializeOptions;
+    use vortex_array::serde::SerializedArray;
+    use vortex_array::session::ArraySessionExt;
     use vortex_array::validity::Validity;
     use vortex_bit_split::BitSplit;
     use vortex_bit_split::BitSplitArraySlotsExt;
     use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBufferMut;
     use vortex_compressor::CascadingCompressor;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_session::registry::ReadContext;
 
     use super::BitSplitALPRDScheme;
     use crate::schemes::float::ALPRDScheme;
+
+    fn strict_serialize_roundtrip(
+        array: &ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<ArrayRef> {
+        let ctx = ArrayContext::empty();
+        let buffers = array.serialize(&ctx, session, &SerializeOptions::default())?;
+        let mut bytes = ByteBufferMut::empty();
+        for buf in buffers {
+            bytes.extend_from_slice(buf.as_ref());
+        }
+        let serialized = SerializedArray::try_from(bytes.freeze())?;
+        serialized.decode(
+            array.dtype(),
+            array.len(),
+            &ReadContext::new(ctx.to_ids()),
+            session,
+        )
+    }
 
     #[test]
     fn test_alprd_scheme_ignores_dirty_nulls() -> VortexResult<()> {
@@ -418,6 +457,7 @@ mod tests {
     #[test]
     fn test_bit_split_alprd_scheme_roundtrips_with_and_without_patches() -> VortexResult<()> {
         let session = VortexSession::empty();
+        session.arrays().register(Patched);
         vortex_alp::initialize(&session);
         vortex_bit_split::initialize(&session);
         vortex_fastlanes::initialize(&session);
@@ -454,6 +494,29 @@ mod tests {
             .expect("expected BitSplit");
         assert!(split_patched.first_part().is::<Patched>());
         assert_arrays_eq!(compressed_patched, with_outliers, &mut ctx);
+
+        // Strict recursive serialization must succeed without fallback, including nullable inputs
+        // with small non-constant patches (both `f32` and `f64`).
+        let small_patched_f64 = PrimitiveArray::from_option_iter((0..1024u32).map(|row| {
+            if row % 13 == 0 {
+                None
+            } else if matches!(row, 5 | 25 | 75 | 200 | 400 | 600 | 800 | 900 | 950 | 1000) {
+                Some(10.0_f64.powi(i32::try_from((row % 11) + 2).expect("small")) + 0.123_456)
+            } else {
+                Some(1.0_f64 + ((row % 16) as f64) * 1e-6)
+            }
+        }));
+        let compressed_f64 = CascadingCompressor::new(vec![&BitSplitALPRDScheme])
+            .compress(&small_patched_f64.clone().into_array(), &mut ctx)?;
+        for (compressed, expected) in [
+            (&compressed_clean, &clean),
+            (&compressed_patched, &with_outliers),
+            (&compressed_f64, &small_patched_f64),
+        ] {
+            let roundtripped = strict_serialize_roundtrip(compressed, &session)?;
+            assert!(roundtripped.is::<BitSplit>());
+            assert_arrays_eq!(roundtripped, expected, &mut ctx);
+        }
         Ok(())
     }
 }

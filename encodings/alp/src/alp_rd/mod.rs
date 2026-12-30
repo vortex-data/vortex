@@ -99,6 +99,56 @@ pub fn alp_rd_encode(
     }
 }
 
+/// Encoded components of an ALP-RD split shaped for `vortex.bit_split`.
+///
+/// Unlike [`alp_rd_encode`], `right_parts` is already stored at `part_ptype(right_bit_width)`
+/// (emitting plain `u16` directly for `f32` at `right_bit_width == 16` without an intermediate
+/// `u32` bit-pack and unpack).
+pub struct ALPRDBitSplitParts {
+    /// Original float dtype (including nullability).
+    pub dtype: DType,
+    /// Bit-packed left-part dictionary codes (`u16`) carrying `dtype`'s validity.
+    pub left_codes: vortex_array::ArrayRef,
+    /// Left-part dictionary entries (`<= 8` entries, `< 2^left_bit_width`).
+    pub left_dictionary: Buffer<u16>,
+    /// Optional left-part exception patches (valid rows only).
+    pub left_patches: Option<Patches>,
+    /// Right parts at `part_ptype(right_bit_width)` (bit-packed unless full-width `u16`).
+    pub right_parts: vortex_array::ArrayRef,
+    /// Bit width of the right part.
+    pub right_bit_width: u8,
+}
+
+/// Trains an ALP-RD encoder on only the valid values of `array` and produces parts ready for
+/// `vortex.bit_split`.
+///
+/// # Errors
+///
+/// Returns an error if `array` is not `f32` or `f64`, or if its validity mask cannot be executed.
+pub fn alp_rd_encode_bit_split_parts(
+    array: ArrayView<'_, Primitive>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ALPRDBitSplitParts> {
+    let validity = array.validity()?;
+    let mask = validity.execute_mask(array.len(), ctx)?;
+
+    match array.ptype() {
+        PType::F32 => {
+            let encoder = rd_encoder_from_masked::<f32>(array.as_slice::<f32>(), &mask);
+            Ok(encode_bit_split_parts_with_mask::<f32>(
+                &encoder, array, validity, &mask,
+            ))
+        }
+        PType::F64 => {
+            let encoder = rd_encoder_from_masked::<f64>(array.as_slice::<f64>(), &mask);
+            Ok(encode_bit_split_parts_with_mask::<f64>(
+                &encoder, array, validity, &mask,
+            ))
+        }
+        ptype => vortex_bail!("ALP-RD can only encode f32 and f64, got {ptype}"),
+    }
+}
+
 /// Encoding of Vortex arrays with an ALP-RD [`RDEncoder`].
 pub trait RDEncoderExt {
     /// Encode a set of floating point values with ALP-RD.
@@ -145,12 +195,17 @@ fn patch_chunk_offsets(exception_positions: &[u64], len: usize) -> Buffer<u64> {
         .collect()
 }
 
-fn encode_generic_with_mask<T>(
+fn split_and_pack_left<T>(
     encoder: &RDEncoder,
     array: ArrayView<'_, Primitive>,
     validity: Validity,
     mask: &Mask,
-) -> ALPRDArray
+) -> (
+    vortex_array::ArrayRef,
+    Buffer<T::UINT>,
+    Option<Patches>,
+    Buffer<u16>,
+)
 where
     T: ALPRDFloat + NativePType,
     T::UINT: NativePType,
@@ -189,14 +244,6 @@ where
             .into_array()
     };
 
-    let primitive_right = PrimitiveArray::new(right_parts, Validity::NonNullable);
-    // SAFETY: by construction, all values in right_parts are right_bit_width + leading zeros.
-    let packed_right = unsafe {
-        bitpack_encode_unchecked(primitive_right, encoder.right_bit_width())
-            .vortex_expect("bitpack_encode_unchecked should succeed for right parts")
-            .into_array()
-    };
-
     // Patches for the left-parts that could not be dictionary encoded.
     let exceptions = (!exceptions_pos.is_empty()).then(|| {
         let chunk_offsets = patch_chunk_offsets(&exceptions_pos, len);
@@ -226,15 +273,86 @@ where
         }
     });
 
+    (
+        packed_left,
+        right_parts,
+        exceptions,
+        Buffer::<u16>::copy_from(encoder.codes()),
+    )
+}
+
+fn encode_generic_with_mask<T>(
+    encoder: &RDEncoder,
+    array: ArrayView<'_, Primitive>,
+    validity: Validity,
+    mask: &Mask,
+) -> ALPRDArray
+where
+    T: ALPRDFloat + NativePType,
+    T::UINT: NativePType,
+{
+    let (packed_left, right_parts, exceptions, left_dictionary) =
+        split_and_pack_left::<T>(encoder, array, validity, mask);
+
+    let primitive_right = PrimitiveArray::new(right_parts, Validity::NonNullable);
+    // SAFETY: by construction, all values in right_parts are right_bit_width + leading zeros.
+    let packed_right = unsafe {
+        bitpack_encode_unchecked(primitive_right, encoder.right_bit_width())
+            .vortex_expect("bitpack_encode_unchecked should succeed for right parts")
+            .into_array()
+    };
+
     ALPRD::try_new(
         DType::Primitive(T::PTYPE, packed_left.dtype().nullability()),
         packed_left,
-        Buffer::<u16>::copy_from(encoder.codes()),
+        left_dictionary,
         packed_right,
         encoder.right_bit_width(),
         exceptions,
     )
     .vortex_expect("ALPRDArray construction in encode")
+}
+
+fn encode_bit_split_parts_with_mask<T>(
+    encoder: &RDEncoder,
+    array: ArrayView<'_, Primitive>,
+    validity: Validity,
+    mask: &Mask,
+) -> ALPRDBitSplitParts
+where
+    T: ALPRDFloat + NativePType,
+    T::UINT: NativePType,
+{
+    let (packed_left, right_parts, exceptions, left_dictionary) =
+        split_and_pack_left::<T>(encoder, array, validity, mask);
+    let right_bit_width = encoder.right_bit_width();
+
+    // For `f32` at `right_bit_width == 16`, `part_ptype(16)` is `u16`; narrow directly without a
+    // wasted `u32` bit-pack/unpack round-trip.
+    let right_array = if T::PTYPE == PType::F32 && right_bit_width == 16 {
+        let narrowed: Buffer<u16> = right_parts
+            .iter()
+            .map(|&v| <T as ALPRDFloat>::to_u16(v))
+            .collect();
+        PrimitiveArray::new(narrowed, Validity::NonNullable).into_array()
+    } else {
+        let primitive_right = PrimitiveArray::new(right_parts, Validity::NonNullable);
+        // SAFETY: by construction, all values in right_parts are right_bit_width + leading zeros.
+        unsafe {
+            bitpack_encode_unchecked(primitive_right, right_bit_width)
+                .vortex_expect("bitpack_encode_unchecked should succeed for right parts")
+                .into_array()
+        }
+    };
+
+    ALPRDBitSplitParts {
+        dtype: DType::Primitive(T::PTYPE, packed_left.dtype().nullability()),
+        left_codes: packed_left,
+        left_dictionary,
+        left_patches: exceptions,
+        right_parts: right_array,
+        right_bit_width,
+    }
 }
 
 /// Decode ALP-RD encoded values back into their original floating point format.

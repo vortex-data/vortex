@@ -8,8 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use vortex::array::memory::MemorySessionExt;
-use vortex::array::session::ArraySessionExt;
-use vortex::encodings::alp::ALPRD;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::file::VortexFile;
@@ -27,6 +25,7 @@ use crate::CudaSessionExt;
 use crate::PooledFileReadAt;
 use crate::PooledFileReadAtOptions;
 use crate::layout::register_cuda_layout;
+use crate::register_cuda_encodings;
 
 /// Extension trait for opening CUDA-readable files from [`VortexOpenOptions`].
 pub trait CudaOpenOptionsExt {
@@ -68,14 +67,16 @@ impl CudaOpenOptions {
     /// segments are staged through the session-scoped pinned buffer pool and transferred to the
     /// device.
     ///
+    /// Opening configures the opener's session with CUDA layout and encoding readers
+    /// ([`register_cuda_encodings`]). Callers sharing a session across CPU and CUDA workloads
+    /// should construct a dedicated session for CUDA.
+    ///
     /// Every reader reads the file opened here: the footer of one file must not locate the
     /// segments of a file that replaced it at the same path.
     pub async fn open_path(self, path: impl AsRef<Path>) -> VortexResult<VortexFile> {
         let path = path.as_ref().to_owned();
         register_cuda_layout(self.inner.session());
-        // Opt out of the default `vortex.alprd` -> `BitSplit` read conversion so CUDA executes
-        // stored ALP-RD segments through `ALPRDExecutor`.
-        self.inner.session().arrays().register(ALPRD);
+        register_cuda_encodings(self.inner.session());
 
         let file = File::open(&path)?;
         let control_source = FileReadAt::from_file(

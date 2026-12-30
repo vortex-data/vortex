@@ -500,11 +500,14 @@ mod test {
 
     use prost::Message;
     use rstest::rstest;
+    use vortex_array::ArrayContext;
     use vortex_array::ArrayDeserialization;
     use vortex_array::ArrayPlugin;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
@@ -513,13 +516,20 @@ mod test {
     use vortex_array::dtype::PType;
     use vortex_array::patches::Patches;
     use vortex_array::patches::PatchesMetadata;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::serde::SerializeOptions;
+    use vortex_array::serde::SerializedArray;
+    use vortex_array::session::ArraySessionExt;
     use vortex_array::test_harness::check_metadata;
     use vortex_array::validity::Validity;
     use vortex_array::vtable::VTable;
     use vortex_bit_split::BitSplit;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
+    use vortex_session::registry::ReadContext;
 
     use super::ALPRD;
     use super::ALPRDMetadata;
@@ -530,9 +540,27 @@ mod test {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        session.arrays().register(Patched);
+        vortex_bit_split::initialize(&session);
         crate::initialize(&session);
         session
     });
+
+    fn strict_serialize_roundtrip(array: &ArrayRef) -> VortexResult<ArrayRef> {
+        let ctx = ArrayContext::empty();
+        let buffers = array.serialize(&ctx, &SESSION, &SerializeOptions::default())?;
+        let mut bytes = ByteBufferMut::empty();
+        for buf in buffers {
+            bytes.extend_from_slice(buf.as_ref());
+        }
+        let serialized = SerializedArray::try_from(bytes.freeze())?;
+        serialized.decode(
+            array.dtype(),
+            array.len(),
+            &ReadContext::new(ctx.to_ids()),
+            &SESSION,
+        )
+    }
 
     #[rstest]
     #[case(vec![0.1f32.next_up(); 1024], 1.123_848_f32)]
@@ -811,7 +839,7 @@ mod test {
         let alprd = ALPRD::try_new(
             dtype.clone(),
             left_parts,
-            vortex_buffer::Buffer::from(dict),
+            Buffer::from(dict),
             right_parts,
             right_bit_width,
             patches,
@@ -835,6 +863,189 @@ mod test {
         )?;
         assert!(decoded.is::<BitSplit>());
         assert_arrays_eq!(decoded, alprd, &mut ctx);
+        let roundtripped = strict_serialize_roundtrip(&decoded)?;
+        assert!(roundtripped.is::<BitSplit>());
+        assert_arrays_eq!(roundtripped, alprd, &mut ctx);
+        Ok(())
+    }
+
+    /// Untrusted patch metadata with missing patch children or inflated `chunk_offsets_len` must
+    /// fail with a deserialization error rather than panicking or allocating gigabytes.
+    #[test]
+    fn test_deserialize_rejects_malformed_patch_children_and_chunk_offsets_len() {
+        let dtype = DType::Primitive(PType::F32, Nullability::NonNullable);
+        // Missing children 2 and 3 when patches are declared must return Err, not panic.
+        let missing_children_meta = ALPRDMetadata {
+            right_bit_width: 16,
+            dict_len: 2,
+            dict: vec![0, 1],
+            left_parts_ptype: PType::U16 as i32,
+            patches: Some(PatchesMetadata::new(1, 0, PType::U32, None, None, None)),
+        };
+        let missing_err = deserialize_alprd(
+            &dtype,
+            4,
+            &missing_children_meta,
+            vec![buffer![0u16; 4].into_array(), buffer![0u32; 4].into_array()],
+        )
+        .expect_err("missing patch children must be rejected");
+        assert!(missing_err.to_string().contains("children"));
+
+        // Compact malicious input: 1025 rows, 1 patch at 1024, constant-zero chunk offsets with
+        // declared length 2^34 (which would require 128 GiB if materialized).
+        let huge_chunks = 1usize << 34;
+        let inflated_meta = ALPRDMetadata {
+            right_bit_width: 16,
+            dict_len: 2,
+            dict: vec![0, 1],
+            left_parts_ptype: PType::U16 as i32,
+            patches: Some(PatchesMetadata::new(
+                1,
+                0,
+                PType::U32,
+                Some(huge_chunks),
+                Some(PType::U64),
+                Some(0),
+            )),
+        };
+        let children = vec![
+            buffer![0u16; 1025].into_array(),
+            buffer![0u32; 1025].into_array(),
+            buffer![1024u32].into_array(),
+            buffer![1u16].into_array(),
+            ConstantArray::new(Scalar::from(0u64), huge_chunks).into_array(),
+        ];
+        let inflated_err = ArrayPlugin::deserialize(
+            &ALPRDToBitSplitPlugin,
+            ArrayDeserialization::new(
+                VTable::id(&ALPRD),
+                &dtype,
+                1025,
+                &inflated_meta.encode_to_vec(),
+                &[],
+                &children,
+            ),
+            &SESSION,
+        )
+        .expect_err("inflated chunk_offsets_len must be rejected before materializing");
+        assert!(inflated_err.to_string().contains("chunk_offsets length"));
+    }
+
+    /// Overflowing payloads in null slots (`u32::MAX` right word on `f32 bw=16`, `256u16` patch on
+    /// `left_bw=8`, nonzero patch offset, and all-null inputs) must remain null and strictly
+    /// serializable when read via `ALPRDToBitSplitPlugin`, matching legacy `ALPRD`.
+    #[test]
+    fn test_alprd_to_bit_split_ignores_overflowing_null_payloads_and_serializes() -> VortexResult<()>
+    {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DType::Primitive(PType::F32, Nullability::Nullable);
+
+        // Case 1: `f32`, right_bit_width = 16, `u32::MAX` in null right slot.
+        let alprd_right_overflow = ALPRD::try_new(
+            dtype.clone(),
+            PrimitiveArray::new(
+                buffer![0u16, 7, 1],
+                Validity::from_iter([true, false, true]),
+            )
+            .into_array(),
+            Buffer::from(vec![10u16, 20]),
+            buffer![5u32, u32::MAX, 12].into_array(),
+            16,
+            None,
+        )?
+        .into_array();
+
+        // Case 2: `f32`, right_bit_width = 24 (`left_bw = 8`), `256u16` patch on null row with a
+        // nonzero patch slice offset (`offset = 100`).
+        let offset = 100usize;
+        let alprd_patch_overflow = ALPRD::try_new(
+            dtype.clone(),
+            PrimitiveArray::new(
+                buffer![0u16, 7, 1],
+                Validity::from_iter([true, false, true]),
+            )
+            .into_array(),
+            Buffer::from(vec![10u16, 20]),
+            buffer![5u32, 99, 12].into_array(),
+            24,
+            Some(Patches::new(
+                3,
+                offset,
+                buffer![(offset + 1) as u32, (offset + 2) as u32].into_array(),
+                buffer![256u16, 40].into_array(),
+                None,
+                &mut ctx,
+            )?),
+        )?
+        .into_array();
+
+        // Case 3: All-null `f32`, right_bit_width = 16, with `u32::MAX` right words and patches.
+        let alprd_all_null = ALPRD::try_new(
+            dtype.clone(),
+            PrimitiveArray::new(buffer![7u16, 9, 11], Validity::AllInvalid).into_array(),
+            Buffer::from(vec![10u16, 20]),
+            buffer![u32::MAX, u32::MAX, u32::MAX].into_array(),
+            16,
+            Some(Patches::new(
+                3,
+                0,
+                buffer![0u32, 2].into_array(),
+                buffer![500u16, 600].into_array(),
+                None,
+                &mut ctx,
+            )?),
+        )?
+        .into_array();
+
+        for alprd in [alprd_right_overflow, alprd_patch_overflow, alprd_all_null] {
+            let serialized = ArrayPlugin::serialize(&ALPRDToBitSplitPlugin, &alprd, &SESSION)?
+                .expect("ALPRDToBitSplitPlugin must serialize ALPRD");
+            let decoded = ArrayPlugin::deserialize(
+                &ALPRDToBitSplitPlugin,
+                ArrayDeserialization::new(
+                    serialized.serialized_id,
+                    alprd.dtype(),
+                    alprd.len(),
+                    &serialized.metadata,
+                    &[],
+                    &serialized.children,
+                ),
+                &SESSION,
+            )?;
+            assert!(decoded.is::<BitSplit>());
+            assert_arrays_eq!(decoded, alprd, &mut ctx);
+            let roundtripped = strict_serialize_roundtrip(&decoded)?;
+            assert!(roundtripped.is::<BitSplit>());
+            assert_arrays_eq!(roundtripped, alprd, &mut ctx);
+        }
+
+        // Valid-row overflow must still be rejected.
+        let valid_right_overflow = ALPRD::try_new(
+            dtype,
+            PrimitiveArray::new(buffer![0u16, 1], Validity::from_iter([true, true])).into_array(),
+            Buffer::from(vec![10u16, 20]),
+            buffer![5u32, u32::MAX].into_array(),
+            16,
+            None,
+        )?
+        .into_array();
+        let ser = ArrayPlugin::serialize(&ALPRDToBitSplitPlugin, &valid_right_overflow, &SESSION)?
+            .expect("serialize");
+        let err = ArrayPlugin::deserialize(
+            &ALPRDToBitSplitPlugin,
+            ArrayDeserialization::new(
+                ser.serialized_id,
+                valid_right_overflow.dtype(),
+                valid_right_overflow.len(),
+                &ser.metadata,
+                &[],
+                &ser.children,
+            ),
+            &SESSION,
+        )
+        .expect_err("valid-row right overflow must still be rejected");
+        assert!(err.to_string().contains("does not fit in u16"));
+
         Ok(())
     }
 }

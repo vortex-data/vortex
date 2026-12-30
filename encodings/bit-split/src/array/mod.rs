@@ -438,16 +438,17 @@ impl VTable for BitSplit {
 
         let ptype = array.dtype().as_ptype();
         let layout = array.layout().clone();
-        let first_prim = array.first_part().clone().downcast::<Primitive>();
+        let BitSplitSlots {
+            first_part,
+            remaining_parts,
+        } = BitSplitSlots::from_slots(array.slots().into());
+        // Drop the parent `BitSplit` handle before assembly so uniquely owned child buffers can
+        // be mutated in-place instead of cloned.
+        drop(array);
+        let first_prim = first_part.downcast::<Primitive>();
         let validity = first_prim.as_ref().validity()?;
-        let assembled = assemble_primitive(
-            &first_prim,
-            array.remaining_parts().iter(),
-            ptype,
-            &layout,
-            validity,
-            ctx,
-        )?;
+        let assembled =
+            assemble_primitive(&first_prim, remaining_parts, ptype, &layout, validity, ctx)?;
         Ok(ExecutionResult::done(assembled.into_array()))
     }
 

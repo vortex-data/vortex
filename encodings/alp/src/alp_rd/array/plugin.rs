@@ -19,18 +19,21 @@ use vortex_array::ArrayParts;
 use vortex_array::ArrayPlugin;
 use vortex_array::ArrayRef;
 use vortex_array::ArraySerialization;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PrimitiveArray;
-use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::patches::PATCH_CHUNK_SIZE;
 use vortex_array::patches::Patches;
-use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
+use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_bit_split::BitSplit;
 use vortex_bit_split::bit_split_id;
@@ -39,8 +42,10 @@ use vortex_buffer::Buffer;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
+use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::ALPRD;
@@ -151,12 +156,41 @@ impl ArrayPlugin for ALPRD {
         let left_parts_patches = metadata
             .patches
             .map(|p| {
-                let indices = children.get(2, &p.indices_dtype()?, p.len()?)?;
-                let values = children.get(3, &left_parts_dtype.as_nonnullable(), p.len()?)?;
+                let patch_len = p.len()?;
+                vortex_ensure!(
+                    (1..=len).contains(&patch_len),
+                    "ALPRD patch count {patch_len} must be in 1..={len}"
+                );
+                let offset = p.offset()?;
+                let end = offset
+                    .checked_add(len)
+                    .ok_or_else(|| vortex_err!("ALPRD patch range overflow"))?;
+                let chunk_offsets_dtype = p.chunk_offsets_dtype()?;
+                let expected_children = if chunk_offsets_dtype.is_some() { 5 } else { 4 };
+                vortex_ensure!(
+                    children.len() >= expected_children,
+                    "Expected at least {expected_children} children for patched ALPRD encoding, found {}",
+                    children.len()
+                );
+                let indices = children.get(2, &p.indices_dtype()?, patch_len)?;
+                let values = children.get(3, &left_parts_dtype.as_nonnullable(), patch_len)?;
                 // Files written before ALP-RD stored chunk offsets have no fifth child.
-                let chunk_offsets = p
-                    .chunk_offsets_dtype()?
-                    .map(|dtype| children.get(4, &dtype, usize::try_from(p.chunk_offsets_len())?))
+                let chunk_offsets = chunk_offsets_dtype
+                    .map(|dtype| {
+                        vortex_ensure!(
+                            dtype.is_unsigned_int() && !dtype.is_nullable(),
+                            "ALPRD patch chunk_offsets dtype must be unsigned non-nullable, got {dtype}"
+                        );
+                        let expected_chunks =
+                            end.div_ceil(PATCH_CHUNK_SIZE) - offset / PATCH_CHUNK_SIZE;
+                        let stored_chunks = usize::try_from(p.chunk_offsets_len())?;
+                        vortex_ensure_eq!(
+                            stored_chunks,
+                            expected_chunks,
+                            "ALPRD patch chunk_offsets length {stored_chunks} does not match expected chunk count {expected_chunks}"
+                        );
+                        children.get(4, &dtype, expected_chunks)
+                    })
                     .transpose()?;
 
                 Patches::from_metadata(
@@ -223,15 +257,17 @@ impl ArrayPlugin for ALPRDToBitSplitPlugin {
     }
 }
 
-/// Converts a validated [`ALPRD`] array into the equivalent [`BitSplit`] tree:
+/// Converts a validated [`ALPRD`] array into a serialization-ready [`BitSplit`] tree:
 ///
 /// - slot 0: `Dict(left_parts, dict_values)` narrowed to `part_ptype(left_bit_width)`, wrapped in
-///   `Patched` when exceptions exist (with outer validity masking on nullable inputs so legacy
-///   patches at null rows remain null, matching [`ALPRD`]).
-/// - slot 1: `right_parts` (lazily cast from `u32` to `u16` only when `f32` has
+///   `Patched` when valid-row exceptions exist. Patches targeting null rows are filtered out so
+///   legacy null semantics (including overflowing garbage payloads on null rows) are preserved
+///   without introducing lazy `Cast` or `Mask` scalar-function nodes.
+/// - slot 1: `right_parts` (materialized as `u16` with null rows zeroed when `f32` has
 ///   `right_bit_width == 16`).
 fn alprd_to_bit_split(alprd: Array<ALPRD>, session: &VortexSession) -> VortexResult<ArrayRef> {
     let dtype = alprd.dtype().clone();
+    let len = alprd.len();
     let right_bit_width = alprd.right_bit_width();
     let ALPRDDataParts {
         left_parts,
@@ -270,28 +306,68 @@ fn alprd_to_bit_split(alprd: Array<ALPRD>, session: &VortexSession) -> VortexRes
 
     let left_validity = left_parts.validity()?;
     let left_dict = DictArray::try_new(left_parts, dict_values)?.into_array();
+    let mut ctx = session.create_execution_ctx();
+    let mut valid_mask: Option<Mask> = None;
 
     let left_part = match left_parts_patches {
         None => left_dict,
-        Some(_) if matches!(left_validity, Validity::AllInvalid) => left_dict,
         Some(patches) => {
-            let patches = if left_ptype == PType::U16 {
-                patches
-            } else {
-                patches.map_values(|values| {
-                    values.cast(DType::Primitive(left_ptype, Nullability::NonNullable))
-                })?
-            };
-            let mut ctx = session.create_execution_ctx();
-            let patched =
-                Patched::from_array_and_patches(left_dict, &patches, &mut ctx)?.into_array();
-            // `Patched` replaces both value and validity, whereas `ALPRD` keeps `left_parts`'s
-            // validity unchanged even if an untrusted wire file patches a null row. Re-masking
-            // preserves exact `ALPRD` null semantics without eagerly executing `left_parts`.
-            if let Validity::Array(valid_mask) = left_validity {
-                MaskFn::try_new(patched, valid_mask)?.into_array()
-            } else {
-                patched
+            let rows = validate_patch_positions(&patches, len, &mut ctx)?;
+            match &left_validity {
+                Validity::AllInvalid => left_dict,
+                Validity::NonNullable | Validity::AllValid => {
+                    let target_validity = if dtype.is_nullable() {
+                        Validity::AllValid
+                    } else {
+                        Validity::NonNullable
+                    };
+                    let patches = if left_ptype == PType::U16 && !dtype.is_nullable() {
+                        patches
+                    } else {
+                        let values = patches
+                            .values()
+                            .clone()
+                            .execute::<PrimitiveArray>(&mut ctx)?;
+                        let array = narrow_patch_values(
+                            values.as_slice::<u16>(),
+                            left_ptype,
+                            target_validity,
+                        )?;
+                        patches.map_values(|_| Ok(array))?
+                    };
+                    Patched::from_array_and_patches(left_dict, &patches, &mut ctx)?.into_array()
+                }
+                Validity::Array(_) => {
+                    let mask = left_validity.execute_mask(len, &mut ctx)?;
+                    let values = patches
+                        .values()
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    let offset = patches.offset();
+                    let mut kept_rows = Vec::new();
+                    let mut kept_vals = Vec::new();
+                    for (&pos, &val) in rows.iter().zip(values.as_slice::<u16>().iter()) {
+                        let row = usize::try_from(pos - offset as u64)?;
+                        if mask.value(row) {
+                            kept_rows.push(pos);
+                            kept_vals.push(val);
+                        }
+                    }
+                    valid_mask = Some(mask);
+                    if kept_rows.is_empty() {
+                        left_dict
+                    } else {
+                        let kept_indices =
+                            PrimitiveArray::new(Buffer::from(kept_rows), Validity::NonNullable)
+                                .into_array();
+                        let kept_values =
+                            narrow_patch_values(&kept_vals, left_ptype, Validity::AllValid)?;
+                        let filtered =
+                            Patches::new(len, offset, kept_indices, kept_values, None, &mut ctx)?;
+                        Patched::from_array_and_patches(left_dict, &filtered, &mut ctx)?
+                            .into_array()
+                    }
+                }
             }
         }
     };
@@ -299,7 +375,49 @@ fn alprd_to_bit_split(alprd: Array<ALPRD>, session: &VortexSession) -> VortexRes
     let right_part = if right_parts.dtype().as_ptype() == right_ptype {
         right_parts
     } else {
-        right_parts.cast(DType::Primitive(right_ptype, Nullability::NonNullable))?
+        vortex_ensure!(
+            right_parts.dtype().as_ptype() == PType::U32 && right_ptype == PType::U16,
+            "Unexpected ALP-RD right-part narrowing from {} to {right_ptype}",
+            right_parts.dtype().as_ptype()
+        );
+        match &left_validity {
+            Validity::AllInvalid => ConstantArray::new(Scalar::from(0u16), len).into_array(),
+            Validity::NonNullable | Validity::AllValid => {
+                let right_prim = right_parts.execute::<PrimitiveArray>(&mut ctx)?;
+                let narrowed: Buffer<u16> = right_prim
+                    .as_slice::<u32>()
+                    .iter()
+                    .map(|&word| {
+                        u16::try_from(word).map_err(|_| {
+                            vortex_err!("ALP-RD right part {word} does not fit in u16")
+                        })
+                    })
+                    .try_collect()?;
+                PrimitiveArray::new(narrowed, Validity::NonNullable).into_array()
+            }
+            Validity::Array(_) => {
+                let mask = match valid_mask {
+                    Some(mask) => mask,
+                    None => left_validity.execute_mask(len, &mut ctx)?,
+                };
+                let right_prim = right_parts.execute::<PrimitiveArray>(&mut ctx)?;
+                let narrowed: Buffer<u16> = right_prim
+                    .as_slice::<u32>()
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &word)| {
+                        if mask.value(row) {
+                            u16::try_from(word).map_err(|_| {
+                                vortex_err!("ALP-RD right part {word} does not fit in u16")
+                            })
+                        } else {
+                            Ok(0u16)
+                        }
+                    })
+                    .try_collect()?;
+                PrimitiveArray::new(narrowed, Validity::NonNullable).into_array()
+            }
+        }
     };
 
     Ok(BitSplit::try_new(
@@ -309,4 +427,109 @@ fn alprd_to_bit_split(alprd: Array<ALPRD>, session: &VortexSession) -> VortexRes
         vec![left_part, right_part],
     )?
     .into_array())
+}
+
+fn narrow_patch_values(
+    values: &[u16],
+    left_ptype: PType,
+    validity: Validity,
+) -> VortexResult<ArrayRef> {
+    match left_ptype {
+        PType::U8 => {
+            let narrowed: Buffer<u8> = values
+                .iter()
+                .map(|&val| {
+                    u8::try_from(val).map_err(|_| {
+                        vortex_err!("ALP-RD left patch value {val} does not fit in u8")
+                    })
+                })
+                .try_collect()?;
+            Ok(PrimitiveArray::new(narrowed, validity).into_array())
+        }
+        PType::U16 => Ok(PrimitiveArray::new(Buffer::copy_from(values), validity).into_array()),
+        other => vortex_bail!("ALP-RD left part ptype must be u8 or u16, got {other}"),
+    }
+}
+
+fn decode_unsigned_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<u64>> {
+    let prim = array.clone().execute::<PrimitiveArray>(ctx)?;
+    Ok(match prim.ptype() {
+        PType::U8 => prim
+            .as_slice::<u8>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
+        PType::U16 => prim
+            .as_slice::<u16>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
+        PType::U32 => prim
+            .as_slice::<u32>()
+            .iter()
+            .map(|&v| u64::from(v))
+            .collect(),
+        PType::U64 => prim.as_slice::<u64>().to_vec(),
+        other => vortex_bail!("Expected unsigned integer ptype, got {other}"),
+    })
+}
+
+fn validate_patch_positions(
+    patches: &Patches,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<u64>> {
+    let rows = decode_unsigned_u64(patches.indices(), ctx)?;
+    let offset = patches.offset();
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| vortex_err!("ALPRD patch range overflow"))?;
+    vortex_ensure!(
+        rows.is_sorted_by(|a, b| a < b),
+        "ALPRD patch indices must be strictly sorted"
+    );
+    vortex_ensure!(
+        rows.first().is_some_and(|&r| r >= offset as u64)
+            && rows.last().is_some_and(|&r| r < end as u64),
+        "ALPRD patch indices out of bounds for offset {offset} and length {len}"
+    );
+    if let Some(supplied) = patches.chunk_offsets() {
+        vortex_ensure!(
+            supplied.dtype().is_unsigned_int() && !supplied.dtype().is_nullable(),
+            "ALPRD patch chunk offsets must be unsigned non-nullable"
+        );
+        let supplied = decode_unsigned_u64(supplied, ctx)?;
+        let expected_chunks = end.div_ceil(PATCH_CHUNK_SIZE) - offset / PATCH_CHUNK_SIZE;
+        vortex_ensure_eq!(
+            supplied.len(),
+            expected_chunks,
+            "ALPRD patch chunk offsets length {} does not match expected chunk count {}",
+            supplied.len(),
+            expected_chunks
+        );
+        let mut position = 0usize;
+        let relative_offsets: Vec<u64> = (offset / PATCH_CHUNK_SIZE
+            ..end.div_ceil(PATCH_CHUNK_SIZE))
+            .map(|chunk| {
+                let start = position;
+                while position < rows.len()
+                    && rows[position] / PATCH_CHUNK_SIZE as u64 == chunk as u64
+                {
+                    position += 1;
+                }
+                start as u64
+            })
+            .collect();
+        let skipped = patches.offset_within_chunk().unwrap_or(0) as u64;
+        for (&actual, &relative) in supplied.iter().zip(relative_offsets.iter()).skip(1) {
+            vortex_ensure!(
+                actual
+                    .checked_sub(supplied[0])
+                    .and_then(|n| n.checked_sub(skipped))
+                    == Some(relative),
+                "ALPRD patch chunk offset disagrees with patch indices"
+            );
+        }
+    }
+    Ok(rows)
 }

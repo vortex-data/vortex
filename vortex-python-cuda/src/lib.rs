@@ -187,7 +187,9 @@ static CUDA_SESSION: LazyLock<Result<VortexSession, String>> = LazyLock::new(|| 
     }
 
     let cuda_session = CudaSession::try_default().map_err(|err| err.to_string())?;
-    Ok(<VortexSession as VortexSessionDefault>::default().with_some(cuda_session))
+    let session = <VortexSession as VortexSessionDefault>::default().with_some(cuda_session);
+    vortex_cuda::register_cuda_encodings(&session);
+    Ok(session)
 });
 
 fn cuda_session() -> PyResult<&'static VortexSession> {

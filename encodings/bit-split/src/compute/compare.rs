@@ -8,6 +8,7 @@ use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::WidenArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -28,6 +29,7 @@ use vortex_error::VortexResult;
 use crate::BitSplit;
 use crate::BitSplitArrayExt;
 use crate::BitSplitArraySlotsExt;
+use crate::decimal::decimal_parts_always_fit_precision;
 use crate::layout::DECIMAL_PART_BITS;
 use crate::layout::INLINE_PARTS;
 use crate::layout::MAX_DECIMAL_LOWER_PARTS;
@@ -36,6 +38,8 @@ use crate::layout::part_ptype;
 use crate::layout::ptype_bit_width;
 use crate::layout::rotate_left_u64;
 use crate::split::bits_to_pvalue;
+use crate::split::extract_scalar_part;
+use crate::split::part_pvalue;
 use crate::split::pvalue_to_bits;
 
 impl CompareKernel for BitSplit {
@@ -49,11 +53,24 @@ impl CompareKernel for BitSplit {
             return Ok(None);
         };
 
-        if lhs.dtype().is_decimal() {
+        if let DType::Decimal(decimal_dtype, _) = *lhs.dtype() {
             let Some(rhs_decimal) = rhs_const.as_decimal_opt().and_then(|d| d.decimal_value())
             else {
                 return Ok(None);
             };
+            // Decline pushdown when valid rows could exceed `decimal_dtype`'s declared precision,
+            // so canonical execution validates host precision consistently with `execute` and
+            // `probe_scalar`.
+            let stored_msp_ptype = WidenArray::to_stored_integer(lhs.first_part())
+                .dtype()
+                .as_ptype();
+            if !decimal_parts_always_fit_precision(
+                decimal_dtype,
+                stored_msp_ptype,
+                lhs.remaining_parts().len(),
+            ) {
+                return Ok(None);
+            }
             let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
             return compare_decimal_constant(lhs, rhs_decimal, operator, nullability).map(Some);
         }
@@ -75,8 +92,22 @@ impl CompareKernel for BitSplit {
             return Ok(None);
         }
 
-        let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
+        // Only engage comparison pushdown when every part is inherently range-safe (full ptype
+        // width or validated constant); otherwise fall back to canonical execution so malformed
+        // part values cannot bypass the bit-width invariant.
         let layout = lhs.layout();
+        let widths = layout.part_bit_widths();
+        if !part_is_range_safe(lhs.first_part(), 0, widths[0])
+            || lhs
+                .remaining_parts()
+                .iter()
+                .enumerate()
+                .any(|(idx, part)| !part_is_range_safe(part, idx + 1, widths[idx + 1]))
+        {
+            return Ok(None);
+        }
+
+        let nullability = lhs.dtype().nullability() | rhs.dtype().nullability();
         let rotated = rotate_left_u64(
             pvalue_to_bits(rhs_pvalue),
             layout.rotate_left(),
@@ -215,6 +246,17 @@ fn unconvertible_value(
     }
 }
 
+fn part_is_range_safe(part: &ArrayRef, part_idx: usize, width: u8) -> bool {
+    if width == ptype_bit_width(part.dtype().as_ptype()) {
+        return true;
+    }
+    if let Some(constant) = part.as_constant() {
+        return constant.is_null()
+            || extract_scalar_part(part_pvalue(constant), part_idx, width).is_ok();
+    }
+    false
+}
+
 fn is_float_nan(value: PValue) -> bool {
     match value {
         PValue::F16(v) => v.is_nan(),
@@ -286,13 +328,16 @@ mod tests {
 
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
     use vortex_array::dtype::i256;
     use vortex_array::scalar::DecimalValue;
     use vortex_array::scalar::Scalar;
@@ -366,7 +411,7 @@ mod tests {
             Some(f32::NAN),
             Some(f32::INFINITY),
         ]);
-        let encoded = BitSplit::split_float_exponent(&baseline, &mut ctx)?;
+        let encoded = BitSplit::split(&baseline, 1, [8, 8, 16], &mut ctx)?;
 
         for pivot in [-0.0f32, 0.0f32, 1.5f32, f32::INFINITY] {
             let rhs = ConstantArray::new(
@@ -462,6 +507,87 @@ mod tests {
                 assert_arrays_eq!(actual, expected, &mut ctx);
             }
         }
+        Ok(())
+    }
+
+    /// Sub-byte/sub-word part widths (like `[4, 4]` on `u8`) decline `CompareKernel` pushdown so
+    /// canonical execution catches out-of-width corruption consistently with `execute` and
+    /// `scalar_at`.
+    #[test]
+    fn test_compare_rejects_out_of_width_sub_word_parts() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let malformed = BitSplit::try_new(
+            DType::Primitive(PType::U8, Nullability::NonNullable),
+            0,
+            [4, 4],
+            vec![buffer![0u8, 1].into_array(), buffer![16u8, 0].into_array()],
+        )?;
+        let rhs =
+            ConstantArray::new(Scalar::primitive(0u8, Nullability::NonNullable), 2).into_array();
+
+        for op in [CompareOperator::Eq, CompareOperator::Lt] {
+            assert!(
+                <BitSplit as CompareKernel>::compare(malformed.as_view(), &rhs, op, &mut ctx)?
+                    .is_none()
+            );
+            let err = malformed
+                .clone()
+                .into_array()
+                .compare(rhs.clone(), op, CompareMode::TOTAL_ORDER)?
+                .execute::<BoolArray>(&mut ctx)
+                .expect_err("malformed sub-word part must fail comparison via canonical fallback");
+            assert!(err.to_string().contains("exceeding its 4-bit width"));
+        }
+        Ok(())
+    }
+
+    /// Out-of-precision wide decimal parts (e.g. `Decimal(19, 0)` with `2^64 > 10^19 - 1`) are
+    /// rejected consistently across `execute`, `scalar_at`, `optimize`, and `compare`.
+    #[test]
+    fn test_decimal_out_of_precision_rejected_consistently() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(19, 0);
+        let malformed = BitSplit::try_new_decimal(
+            buffer![1i64, 0].into_array(),
+            vec![buffer![0u64, 5].into_array()],
+            dtype,
+        )?;
+        assert!(
+            malformed
+                .clone()
+                .into_array()
+                .execute::<DecimalArray>(&mut ctx)
+                .is_err()
+        );
+        assert!(
+            malformed
+                .clone()
+                .into_array()
+                .execute_scalar(0, &mut ctx)
+                .is_err()
+        );
+
+        let rhs = ConstantArray::new(
+            Scalar::decimal(DecimalValue::I128(0), dtype, Nullability::NonNullable),
+            2,
+        )
+        .into_array();
+        assert!(
+            <BitSplit as CompareKernel>::compare(
+                malformed.as_view(),
+                &rhs,
+                CompareOperator::Eq,
+                &mut ctx,
+            )?
+            .is_none()
+        );
+        assert!(
+            malformed
+                .into_array()
+                .compare(rhs, CompareOperator::Eq, CompareMode::TOTAL_ORDER)?
+                .execute::<BoolArray>(&mut ctx)
+                .is_err()
+        );
         Ok(())
     }
 }

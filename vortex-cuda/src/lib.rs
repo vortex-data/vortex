@@ -87,7 +87,6 @@ use vortex::array::arrays::List;
 use vortex::array::arrays::Masked;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Widen;
-#[cfg(any(test, feature = "_test-harness"))]
 use vortex::array::session::ArraySessionExt;
 use vortex::encodings::alp::ALP;
 use vortex::encodings::alp::ALPRD;
@@ -148,6 +147,15 @@ pub fn initialize_cuda(session: &CudaSession) {
     session.register_kernel(Slice.id(), &SliceExecutor);
 }
 
+/// Registers CUDA-compatible array readers on `session`.
+///
+/// In particular, registers [`ALPRD`] directly so `vortex.alprd` wire payloads deserialize as
+/// in-memory [`ALPRD`] arrays executable by `ALPRDExecutor` rather than converting into
+/// `vortex.bit_split`.
+pub fn register_cuda_encodings(session: &vortex::session::VortexSession) {
+    session.arrays().register(ALPRD);
+}
+
 /// Builds a fresh [`VortexSession`](vortex::session::VortexSession) with a default
 /// [`CudaSession`] for CUDA tests and benchmarks. Array session variables are initialized
 /// with their defaults on first use.
@@ -166,8 +174,7 @@ pub fn initialize_cuda(session: &CudaSession) {
 pub fn cuda_session() -> vortex::session::VortexSession {
     let session = vortex::session::VortexSession::empty().with::<CudaSession>();
     vortex::file::register_default_encodings(&session);
-    // Keep `vortex.alprd` deserializing into `ALPRD` so CUDA executes it via `ALPRDExecutor`.
-    session.arrays().register(ALPRD);
+    register_cuda_encodings(&session);
     session
 }
 

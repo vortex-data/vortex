@@ -30,7 +30,7 @@ use crate::layout::part_ptype;
 use crate::layout::ptype_bit_width;
 
 /// Unsigned word backing the bit representation of a primitive element.
-pub(crate) trait BitWord: Copy + Default + 'static {
+pub(crate) trait BitWord: Copy + Default + NativePType + 'static {
     fn rotate_left(self, n: u32) -> Self;
     fn rotate_right(self, n: u32) -> Self;
     fn to_bits_u64(self) -> u64;
@@ -354,11 +354,15 @@ fn extract_part<T: BitSplittable, P: BitWord + NativePType>(
     PrimitiveArray::new(out.freeze(), validity).into_array()
 }
 
-/// Assemble decoded `first_part` and columnar (`Primitive` or `Constant`) remaining parts back
-/// into the canonical [`PrimitiveArray`].
-pub(crate) fn assemble_primitive<'a>(
+/// Assemble decoded `first_part` and owned columnar (`Primitive` or `Constant`) remaining parts
+/// back into the canonical [`PrimitiveArray`].
+///
+/// Consuming `remaining_parts` allows the 2-part fast path to combine directly into a uniquely
+/// owned same-width lower-part buffer (e.g. ALP-RD `u32 -> f32` and `u64 -> f64`) without
+/// allocating a second output buffer.
+pub(crate) fn assemble_primitive(
     first_part: &PrimitiveArray,
-    remaining_parts: impl ExactSizeIterator<Item = &'a ArrayRef>,
+    remaining_parts: Vec<ArrayRef>,
     ptype: PType,
     layout: &BitSplitLayout,
     validity: Validity,
@@ -371,7 +375,7 @@ pub(crate) fn assemble_primitive<'a>(
     validate_part_range(first_part, 0, widths[0], &mask)?;
 
     let mut remaining = Vec::with_capacity(remaining_parts.len());
-    for (idx, part) in remaining_parts.enumerate() {
+    for (idx, part) in remaining_parts.into_iter().enumerate() {
         let part_idx = idx + 1;
         let width = widths[part_idx];
         if let Some(constant) = part.as_constant() {
@@ -394,14 +398,14 @@ pub(crate) fn assemble_primitive<'a>(
             }
             remaining.push(ColumnarPart::Constant(raw));
         } else {
-            let prim = part.clone().downcast::<Primitive>();
+            let prim = part.downcast::<Primitive>();
             validate_part_range(&prim, part_idx, width, &mask)?;
             remaining.push(ColumnarPart::Primitive(prim));
         }
     }
 
     let array = match_each_native_ptype!(ptype, |T| {
-        assemble_typed::<T>(first_part, &remaining, layout, validity)
+        assemble_typed::<T>(first_part, remaining, layout, validity)
     });
     Ok(array)
 }
@@ -455,7 +459,7 @@ fn or_valid_values<P: BitWord>(values: &[P], mask: &Mask) -> u64 {
 
 fn assemble_typed<T: BitSplittable>(
     first: &PrimitiveArray,
-    remaining: &[ColumnarPart],
+    mut remaining: Vec<ColumnarPart>,
     layout: &BitSplitLayout,
     validity: Validity,
 ) -> PrimitiveArray {
@@ -464,13 +468,15 @@ fn assemble_typed<T: BitSplittable>(
     let widths = layout.part_bit_widths();
     let shifts = layout.shifts();
 
-    // Fast path for the common 2-part layout (exponent/mantissa, hi/lo splits): single output
-    // allocation and single pass over memory.
-    if remaining.len() == 1 {
-        return match &remaining[0] {
+    // Fast path for the common 2-part layout (ALP-RD, exponent/mantissa, hi/lo splits): reuses
+    // uniquely owned same-width lower-part buffers in place when available.
+    if remaining.len() == 1
+        && let Some(only) = remaining.pop()
+    {
+        return match only {
             ColumnarPart::Constant(lo_raw) => assemble_two_const::<T>(
                 first,
-                *lo_raw & low_bit_mask_u64(widths[1]),
+                lo_raw & low_bit_mask_u64(widths[1]),
                 widths[0],
                 shifts[0],
                 rot,
@@ -550,7 +556,7 @@ fn assemble_two_const<T: BitSplittable>(
 
 fn assemble_two_parts<T: BitSplittable>(
     hi: &PrimitiveArray,
-    lo: &PrimitiveArray,
+    lo: PrimitiveArray,
     hi_width: u8,
     lo_width: u8,
     hi_shift: u8,
@@ -559,6 +565,27 @@ fn assemble_two_parts<T: BitSplittable>(
 ) -> PrimitiveArray {
     let hi_mask = low_bit_mask_u64(hi_width);
     let lo_mask = low_bit_mask_u64(lo_width);
+
+    // When `lo` has the exact same word representation as `T` (e.g. `u32 -> f32` or `u64 -> f64`
+    // in ALP-RD) and its host buffer is uniquely owned, combine in place and transmute to `T`
+    // with zero extra allocation (`into_buffer_mut` clones only if shared).
+    if lo.ptype() == T::Word::PTYPE && lo.buffer_handle().is_on_host() {
+        let mut words = lo.into_buffer_mut::<T::Word>();
+        match_each_unsigned_integer_ptype!(hi.ptype(), |H| {
+            combine_two_in_place::<T::Word, H>(
+                words.as_mut_slice(),
+                hi.as_slice::<H>(),
+                hi_shift,
+                hi_mask,
+                lo_mask,
+                rot,
+            );
+        });
+        // SAFETY: `T::Word` and `T` have identical size/alignment and every `T::Word` bit pattern
+        // is a valid `T` (all `BitSplittable` primitive types).
+        let out = unsafe { words.transmute::<T>() }.freeze();
+        return PrimitiveArray::new(out, validity);
+    }
 
     match_each_unsigned_integer_ptype!(hi.ptype(), |H| {
         match_each_unsigned_integer_ptype!(lo.ptype(), |L| {
@@ -573,6 +600,21 @@ fn assemble_two_parts<T: BitSplittable>(
             )
         })
     })
+}
+
+fn combine_two_in_place<W: BitWord, H: BitWord>(
+    lo_inplace: &mut [W],
+    hi: &[H],
+    hi_shift: u8,
+    hi_mask: u64,
+    lo_mask: u64,
+    rot: u32,
+) {
+    for (slot, &h) in lo_inplace.iter_mut().zip(hi) {
+        let hi_bits = W::from_bits_u64(h.to_bits_u64() & hi_mask).shl_bits(hi_shift);
+        let lo_bits = W::from_bits_u64(slot.to_bits_u64() & lo_mask);
+        *slot = hi_bits.bit_or(lo_bits).rotate_right(rot);
+    }
 }
 
 fn assemble_two_typed<T: BitSplittable, H: BitWord, L: BitWord>(

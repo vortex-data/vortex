@@ -77,6 +77,20 @@ fn test_bit_split_metadata_golden() {
     );
 }
 
+#[cfg_attr(miri, ignore)]
+#[test]
+fn test_bit_split_decimal_metadata_golden() {
+    check_metadata(
+        "bitsplit_decimal.metadata",
+        &BitSplitMetadata {
+            rotate_left: 0,
+            part_bit_widths: vec![64, 64, 64],
+            first_part_ptype: Some(PType::I16 as i32),
+        }
+        .encode_to_vec(),
+    );
+}
+
 #[test]
 fn test_plugin_roundtrip_and_sliced() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
