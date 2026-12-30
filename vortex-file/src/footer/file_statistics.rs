@@ -54,6 +54,8 @@ pub struct FileStatistics {
     /// and `dtypes`. For files written before nested field stats, every path has depth 1 (or is the
     /// root path, for a non-struct file dtype).
     paths: Arc<[FieldPath]>,
+    /// Nested layouts omit some fields, so the first entry for a path may belong to a later sibling.
+    nested_dtype: Option<DType>,
     /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
     /// avoiding `O(N)` map construction when opening wide files that never query by path.
     path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
@@ -74,6 +76,7 @@ impl FileStatistics {
         aggregates: Arc<[AggregateStats]>,
         dtypes: Arc<[DType]>,
         paths: Arc<[FieldPath]>,
+        nested_dtype: Option<DType>,
         legacy_aggregates: Arc<[AggregateStats]>,
         write_nested: bool,
     ) -> Self {
@@ -81,6 +84,7 @@ impl FileStatistics {
             aggregates,
             dtypes,
             paths,
+            nested_dtype,
             path_index: Arc::new(OnceLock::new()),
             legacy_aggregates,
             write_nested,
@@ -107,7 +111,7 @@ impl FileStatistics {
             paths.len(),
             "aggregates and paths must have the same length"
         );
-        Self::from_parts(aggregates, dtypes, paths, Arc::new([]), true)
+        Self::from_parts(aggregates, dtypes, paths, None, Arc::new([]), true)
     }
 
     /// Creates a new [`FileStatistics`] from the given nested aggregates, legacy top-level-only
@@ -138,6 +142,7 @@ impl FileStatistics {
             aggregates,
             dtypes.into(),
             paths.into(),
+            Some(file_dtype.clone()),
             legacy_aggregates,
             true,
         )
@@ -172,6 +177,7 @@ impl FileStatistics {
             Arc::clone(&legacy_aggregates),
             dtypes.into(),
             paths.into(),
+            None,
             legacy_aggregates,
             false,
         )
@@ -242,6 +248,7 @@ impl FileStatistics {
                 aggregates.into(),
                 dtypes.into(),
                 paths.into(),
+                Some(file_dtype.clone()),
                 Arc::new([]),
                 true,
             ));
@@ -324,10 +331,8 @@ impl FileStatistics {
 
     /// Returns the aggregates and data type for the field at the given path, if present.
     ///
-    /// Of several entries with the same path, this returns the first, as [`StructFields::field`]
-    /// does for duplicate field names.
-    ///
-    /// [`StructFields::field`]: vortex_array::dtype::StructFields::field
+    /// For duplicate names, nested statistics follow [`FieldPath::resolve`]. If the first field
+    /// has no entry, a later field's statistics cannot stand in for it.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
         let index = self.path_index.get_or_init(|| {
             self.paths
@@ -338,9 +343,14 @@ impl FileStatistics {
                 .rev()
                 .collect()
         });
-        index
-            .get(path)
-            .map(|&idx| (&self.aggregates[idx], &self.dtypes[idx]))
+        let (stats, dtype) = self.get(*index.get(path)?);
+        // A non-nullable struct has no entry of its own, even under a nullable parent.
+        if let Some(root) = &self.nested_dtype
+            && path.resolve(root.clone())? != *dtype
+        {
+            return None;
+        }
+        Some((stats, dtype))
     }
 }
 
