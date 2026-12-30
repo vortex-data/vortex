@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use futures::executor::block_on;
+use futures::FutureExt;
 use vortex_array::dtype::DType;
 use vortex_array::memory::MemorySessionExt;
 use vortex_array::session::ArraySessionExt;
@@ -263,14 +263,14 @@ impl VortexOpenOptions {
 
         let footer = match opts.footer.take() {
             Some(footer) => footer,
-            None => block_on(opts.read_footer(&buffer))?.footer,
+            None => poll_buffer_read(opts.read_footer(&buffer))?.footer,
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
         let segment_source: Arc<dyn SegmentSource> =
             Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
         let metadata = if include_metadata {
-            block_on(resolve_metadata(&footer, Arc::clone(&segment_source)))?
+            poll_buffer_read(resolve_metadata(&footer, Arc::clone(&segment_source)))?
         } else {
             Arc::new(HashMap::new())
         };
@@ -457,6 +457,12 @@ impl VortexOpenOptions {
 
         Ok(initial_read_segments)
     }
+}
+
+// ByteBuffer and BufferSegmentSource are always ready, even inside another executor.
+fn poll_buffer_read<T>(read: impl Future<Output = VortexResult<T>>) -> VortexResult<T> {
+    read.now_or_never()
+        .ok_or_else(|| vortex_err!("In-memory buffer read did not complete synchronously"))?
 }
 
 async fn resolve_metadata(
