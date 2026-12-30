@@ -47,6 +47,7 @@ use crate::session::session_ref;
 pub(crate) struct NativeDataSource {
     inner: DataSourceRef,
     field_ids: Result<Option<Arc<FieldIds>>, Arc<str>>,
+    is_single_file: bool,
 }
 
 impl NativeDataSource {
@@ -65,11 +66,19 @@ impl NativeDataSource {
         &self.inner
     }
 
-    pub(crate) fn field_ids(&self) -> Option<Arc<FieldIds>> {
-        self.field_ids
-            .as_ref()
-            .ok()
-            .and_then(|ids| ids.as_ref().map(Arc::clone))
+    /// Field IDs verified across the entire data source.
+    ///
+    /// Multi-file sources open later files lazily without validating their field IDs, so scans
+    /// only attach field IDs when the source consists of a single file.
+    pub(crate) fn scan_field_ids(&self) -> Option<Arc<FieldIds>> {
+        self.is_single_file
+            .then(|| {
+                self.field_ids
+                    .as_ref()
+                    .ok()
+                    .and_then(|ids| ids.as_ref().map(Arc::clone))
+            })
+            .flatten()
     }
 }
 
@@ -113,11 +122,17 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
         }
 
         let (inner, field_ids) = RUNTIME.block_on(builder.build_with_field_ids())?;
+        let is_single_file = inner.children().len() == 1;
         let field_ids = field_ids
             .map(|ids| ids.map(Arc::new))
             .map_err(|err| Arc::from(err.to_string()));
         let inner: DataSourceRef = Arc::new(inner);
-        Ok(Box::new(NativeDataSource { inner, field_ids }).into_raw())
+        Ok(Box::new(NativeDataSource {
+            inner,
+            field_ids,
+            is_single_file,
+        })
+        .into_raw())
     })
 }
 
@@ -187,11 +202,17 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
         }
 
         let (inner, field_ids) = RUNTIME.block_on(builder.build_with_field_ids())?;
+        let is_single_file = inner.children().len() == 1;
         let field_ids = field_ids
             .map(|ids| ids.map(Arc::new))
             .map_err(|err| Arc::from(err.to_string()));
         let inner: DataSourceRef = Arc::new(inner);
-        Ok(Box::new(NativeDataSource { inner, field_ids }).into_raw())
+        Ok(Box::new(NativeDataSource {
+            inner,
+            field_ids,
+            is_single_file,
+        })
+        .into_raw())
     })
 }
 

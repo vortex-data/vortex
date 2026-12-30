@@ -755,6 +755,84 @@ public final class JNIWriterTest {
     }
 
     @Test
+    public void multiFileScanOmitsUnverifiedFieldIds() throws IOException {
+        String key = "vortex:field_id";
+        String firstPath = tempDir.resolve("part-0.vortex").toUri().toString();
+        String secondPath = tempDir.resolve("part-1.vortex").toUri().toString();
+        String thirdPath = tempDir.resolve("part-2.vortex").toUri().toString();
+
+        Schema firstSchema = new Schema(List.of(new Field(
+                "point",
+                new FieldType(true, ArrowType.Struct.INSTANCE, null, Map.of(key, "1")),
+                List.of(new Field(
+                        "x", new FieldType(true, new ArrowType.Int(32, true), null, Map.of(key, "2")), null)))));
+        Schema secondSchema = new Schema(List.of(new Field(
+                "point",
+                new FieldType(true, ArrowType.Struct.INSTANCE, null, Map.of(key, "10")),
+                List.of(new Field(
+                        "x", new FieldType(true, new ArrowType.Int(32, true), null, Map.of(key, "20")), null)))));
+        Schema unannotatedSchema = new Schema(List.of(new Field(
+                "point",
+                FieldType.nullable(ArrowType.Struct.INSTANCE),
+                List.of(Field.nullable("x", new ArrowType.Int(32, true))))));
+
+        BufferAllocator allocator = ArrowAllocation.rootAllocator();
+        Session session = Session.create();
+        writeSinglePointRow(session, allocator, firstPath, firstSchema, 7);
+        writeSinglePointRow(session, allocator, secondPath, secondSchema, 11);
+        writeSinglePointRow(session, allocator, thirdPath, unannotatedSchema, 13);
+
+        try (DataSource multi = DataSource.open(session, List.of(firstPath, secondPath, thirdPath), Map.of());
+                Scan scan = multi.scan(ScanOptions.of())) {
+            Schema scanSchema = scan.arrowSchema(allocator);
+            assertEquals(unannotatedSchema, scanSchema);
+
+            List<Integer> values = new ArrayList<>();
+            while (scan.hasNext()) {
+                Partition partition = scan.next();
+                try (ArrowReader reader = partition.scanArrow(allocator)) {
+                    assertEquals(unannotatedSchema, reader.getVectorSchemaRoot().getSchema());
+                    while (reader.loadNextBatch()) {
+                        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                        StructVector point = (StructVector) root.getVector("point");
+                        IntVector x = point.getChild("x", IntVector.class);
+                        for (int i = 0; i < root.getRowCount(); i++) {
+                            values.add(x.get(i));
+                        }
+                    }
+                }
+            }
+            assertEquals(Set.of(7, 11, 13), Set.copyOf(values));
+            assertEquals(3, values.size());
+        }
+
+        // Opening each file individually still preserves its own field IDs on scan and partition schemas.
+        try (DataSource single = DataSource.open(session, secondPath);
+                Scan scan = single.scan(ScanOptions.of())) {
+            assertEquals(secondSchema, single.arrowSchema(allocator, true));
+            assertEquals(secondSchema, scan.arrowSchema(allocator));
+            assertTrue(scan.hasNext());
+            try (ArrowReader reader = scan.next().scanArrow(allocator)) {
+                assertEquals(secondSchema, reader.getVectorSchemaRoot().getSchema());
+            }
+        }
+    }
+
+    private static void writeSinglePointRow(
+            Session session, BufferAllocator allocator, String path, Schema schema, int xValue) throws IOException {
+        try (VortexWriter writer =
+                        VortexWriter.builder(session, path, schema, allocator).build();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            root.allocateNew();
+            StructVector point = (StructVector) root.getVector("point");
+            point.setIndexDefined(0);
+            point.getChild("x", IntVector.class).setSafe(0, xValue);
+            root.setRowCount(1);
+            writer.writeBatch(root, allocator);
+        }
+    }
+
+    @Test
     public void unreadableFieldIdsAreOptionalForSchemaReads() throws IOException {
         Path file = tempDir.resolve("unknown-ids.vortex");
         String path = file.toUri().toString();

@@ -242,7 +242,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_create(
 
         let split_concurrency = request.split_concurrency;
         let field_ids = if request.projection == root() {
-            ds.field_ids()
+            ds.scan_field_ids()
         } else {
             None
         };
