@@ -57,6 +57,12 @@ use crate::segments::SegmentSource;
 ///   it through `__getbuffer__`, as `ReadBuffer` does, so Python can keep it without a copy.
 #[async_trait]
 pub trait SegmentCache: Send + Sync {
+    /// Whether this segment is guaranteed to remain available without I/O. An evictable
+    /// cache entry or a read in flight does not provide that guarantee.
+    fn is_resident(&self, _id: SegmentId) -> bool {
+        false
+    }
+
     /// Return a cached segment, or `None` on cache miss.
     ///
     /// Lookups may be polled while a segment request is constructed, before its returned
@@ -266,6 +272,10 @@ impl<C: SegmentCache> InstrumentedSegmentCache<C> {
 
 #[async_trait]
 impl<C: SegmentCache> SegmentCache for InstrumentedSegmentCache<C> {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.segment_cache.is_resident(id)
+    }
+
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
         let result = self.segment_cache.get(id).await?;
         if result.is_some() {
@@ -297,6 +307,10 @@ impl SegmentCacheSourceAdapter {
 }
 
 impl SegmentSource for SegmentCacheSourceAdapter {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.cache.is_resident(id)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let cache = Arc::clone(&self.cache);
         let source = Arc::clone(&self.source);

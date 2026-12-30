@@ -63,11 +63,21 @@ pub type SegmentFuture = BoxFuture<'static, VortexResult<BufferHandle>>;
 /// Implementations may issue asynchronous file reads, object-store requests, cache lookups, or
 /// in-memory buffer slices. Returned futures must be independent and safe to poll concurrently.
 pub trait SegmentSource: 'static + Send + Sync {
+    /// Whether this segment is guaranteed to remain available without I/O. An evictable
+    /// cache entry or a read in flight does not provide that guarantee.
+    fn is_resident(&self, _id: SegmentId) -> bool {
+        false
+    }
+
     /// Request a segment, returning a future that will eventually resolve to the segment data.
     fn request(&self, id: SegmentId) -> SegmentFuture;
 }
 
 impl SegmentSource for Arc<dyn SegmentSource> {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.as_ref().is_resident(id)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         self.as_ref().request(id)
     }

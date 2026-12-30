@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use prost::Message;
 use rstest::rstest;
 use vortex_array::ArrayContext;
@@ -40,6 +41,7 @@ use crate::LayoutRef;
 use crate::LayoutSerialization;
 use crate::LayoutStrategy;
 use crate::children::layout_children;
+use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
 use crate::layouts::flat::FlatLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
@@ -54,7 +56,10 @@ use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::layouts::zoned::zoned_v1_id;
 use crate::layouts::zoned::zoned_v2_id;
+use crate::scan::scan_builder::ScanBuilder;
 use crate::segments::CountingSegmentSource;
+use crate::segments::NoOpSegmentCache;
+use crate::segments::SegmentCacheSourceAdapter;
 use crate::segments::SegmentId;
 use crate::segments::SegmentSource;
 use crate::segments::TestSegments;
@@ -559,6 +564,43 @@ fn a_range_without_rows_requests_no_zone_table() -> VortexResult<()> {
 
         assert!(kept.all_false());
         assert_eq!(counting.requests(), 0);
+        Ok(())
+    })
+}
+
+/// Each split has its own zone table. A consumer that stops after the first result
+/// must not start reads for the other tables when only one split can run at a time.
+#[test]
+fn cold_zone_reads_wait_for_split_concurrency() -> VortexResult<()> {
+    let segments = Arc::new(TestSegments::default());
+    let first = write_zoned(&segments, &[(4, Stat::Max)])?;
+    let second = write_zoned(&segments, &[(4, Stat::Max)])?;
+    let second_zone = second.slot(1)?.vortex_expect("zone table").segment_ids();
+    let layout = ChunkedLayout::from_chunks(column_dtype(), vec![first, second]);
+    let reads = Arc::new(CountingSegmentSource::new(segments));
+    let source = Arc::new(SegmentCacheSourceAdapter::new(
+        Arc::new(NoOpSegmentCache),
+        Arc::<CountingSegmentSource>::clone(&reads),
+    ));
+
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let reader = layout.new_reader("".into(), source, &session, &Default::default())?;
+        let filter = gt_eq(root(), lit(9i32)).bind(reader.dtype())?;
+        let mut stream = ScanBuilder::new(session, reader)
+            .with_filter(filter)
+            .with_some_max_splits_in_flight(NonZeroUsize::new(1))
+            .prepare()?
+            .execute_stream(None)?;
+        assert!(reads.polled_segments().is_empty());
+
+        let first_batch = stream.next().await.vortex_expect("first split")?;
+        assert_eq!(first_batch.len(), 15);
+        drop(stream);
+        let polled = reads.polled_segments();
+        assert!(!polled.is_empty());
+        assert!(!second_zone.is_empty());
+        assert!(second_zone.iter().all(|id| !polled.contains(id)));
         Ok(())
     })
 }

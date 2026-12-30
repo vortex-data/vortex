@@ -548,12 +548,10 @@ mod tests {
     }
 
     /// Segments read by the classic scan: the field's zone map, then for each kept zone the field,
-    /// each nullable struct's validity, and the IDs, plus the IDs of skipped zones.
+    /// each nullable struct's validity, and the projected IDs.
     fn expected_reads(depth: usize, kept_zones: usize) -> usize {
         let per_kept_zone = 1 + depth + 1;
-        let skipped_ids = CHUNKS - kept_zones;
-
-        1 + kept_zones * per_kept_zone + skipped_ids
+        1 + kept_zones * per_kept_zone
     }
 
     #[rstest]

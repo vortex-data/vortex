@@ -50,6 +50,7 @@ use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
 use crate::scan::tasks::split_exec;
+use crate::scan::tasks::stream_split;
 
 /// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
 ///
@@ -353,7 +354,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                         ),
                         None => row_mask,
                     };
-                    tasks.push(map_split(split_exec(&ctx, row_mask)?, map_fn));
+                    tasks.push(map_split(stream_split(&ctx, row_mask)?, map_fn));
                 }
                 buffer(
                     stream::iter(tasks).map(move |task| handle.spawn(task)),

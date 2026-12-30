@@ -283,6 +283,10 @@ impl LayoutReader for DictReader {
         self.codes.register_splits(field_mask, split_range, splits)
     }
 
+    fn can_prune_without_io(&self, _rows: &Range<u64>, _expr: &BoundExpression) -> bool {
+        true
+    }
+
     fn pruning_evaluation(
         &self,
         _row_range: &Range<u64>,

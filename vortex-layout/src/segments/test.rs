@@ -26,6 +26,10 @@ pub struct TestSegments {
 }
 
 impl SegmentSource for TestSegments {
+    fn is_resident(&self, _id: SegmentId) -> bool {
+        true
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         let buffer = self.segments.lock().get(*id as usize).cloned();
         async move {
@@ -98,6 +102,10 @@ impl CountingSegmentSource {
 }
 
 impl SegmentSource for CountingSegmentSource {
+    fn is_resident(&self, id: SegmentId) -> bool {
+        self.inner.is_resident(id)
+    }
+
     fn request(&self, id: SegmentId) -> SegmentFuture {
         self.requested.lock().push(id);
         let read = self.inner.request(id);
