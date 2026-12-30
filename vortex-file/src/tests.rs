@@ -3443,10 +3443,9 @@ async fn test_file_metadata_roundtrip() -> VortexResult<()> {
     assert_eq!(footer.segments_end(), Some(segments_end));
     assert_eq!(footer.metadata_segments().count(), 4);
 
-    let file = SESSION
-        .open_options()
-        .include_metadata()
-        .open_buffer(bytes.clone())?;
+    // Neither footer nor metadata reads may re-enter the caller's executor.
+    let options = SESSION.open_options().include_metadata();
+    let file = futures::executor::block_on(async { options.open_buffer(bytes.clone()) })?;
     assert_eq!(file.metadata_segments().count(), 4);
     assert_eq!(
         file.metadata_segment("json").map(ByteBuffer::as_slice),
