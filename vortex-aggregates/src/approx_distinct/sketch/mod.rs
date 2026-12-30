@@ -146,7 +146,7 @@ impl HyperLogLog {
         let mut harmonic_sum =
             register_count * tau((register_count - saturated_registers) / register_count);
         for &count in rank_counts[1..max_rank].iter().rev() {
-            harmonic_sum = 0.5 * (harmonic_sum + f64::from(count));
+            harmonic_sum = f64::midpoint(harmonic_sum, f64::from(count));
         }
         harmonic_sum += register_count * sigma(empty_registers / register_count);
 

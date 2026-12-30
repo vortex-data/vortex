@@ -650,7 +650,10 @@ impl PyArray {
             .to_string())
     }
 
-    /// Returns the number of bytes used by this array.
+    /// Returns the total buffer payload length across this array tree, including children.
+    ///
+    /// Array metadata, type information and in-memory struct sizes are not included.
+    /// An encoding without buffers may return zero.
     #[getter]
     fn nbytes(slf: &Bound<Self>) -> PyResult<u64> {
         Ok(slf.as_any().extract::<PyArrayRef>()?.nbytes())
