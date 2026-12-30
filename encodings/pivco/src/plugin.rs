@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use pivco::FormatFeatures;
-use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
 use prost::Message as _;
 use vortex_array::ArrayDeserialization;
@@ -27,6 +26,7 @@ use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
+use crate::DEFAULT_BLOCK_SIZE;
 use crate::array::Pivco;
 use crate::array::PivcoData;
 use crate::array::PivcoMetadata;
@@ -105,8 +105,8 @@ impl ArrayPlugin for Pivco {
         );
         let block_size = usize::try_from(metadata.block_size)?;
         vortex_ensure!(
-            (1..=MAX_BYTE_BLOCK_SIZE).contains(&block_size),
-            "PivcoMetadata block_size {block_size} must be in 1..={MAX_BYTE_BLOCK_SIZE}"
+            block_size == DEFAULT_BLOCK_SIZE,
+            "PivcoMetadata block_size {block_size} must be {DEFAULT_BLOCK_SIZE}"
         );
         let offset = usize::try_from(metadata.offset)?;
         let last_block_len = usize::try_from(metadata.last_block_len)?;

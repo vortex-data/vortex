@@ -37,22 +37,15 @@ fn residual_payload_limit_matches_u32_offsets_plus_slack() -> VortexResult<()> {
 }
 
 #[test]
-fn reject_oversized_encoder_blocks() {
-    let mut ctx = test_session().create_execution_ctx();
-    let input = PrimitiveArray::from_iter([0u64, 42]);
-    let opts = ByteOptions::pha().with_block_size(vortex_pivco::MAX_BYTE_BLOCK_SIZE + 1);
-    assert!(Binned::encode_with_options(input.as_view(), opts, &mut ctx).is_err());
-    assert!(Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx).is_err());
-}
-
-#[test]
 fn test_binned_f64_roundtrip_specials_and_nulls() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
 
-    let mut vals = Vec::with_capacity(20_000);
-    let mut valid = Vec::with_capacity(20_000);
-    for i in 0..20_000usize {
+    let block = crate::DEFAULT_BINNED_BLOCK_SIZE;
+    let len = 2 * block + 3;
+    let mut vals = Vec::with_capacity(len);
+    let mut valid = Vec::with_capacity(len);
+    for i in 0..len {
         let v = match i % 20 {
             0 => 0.0,
             1 => -0.0,
@@ -74,12 +67,12 @@ fn test_binned_f64_roundtrip_specials_and_nulls() -> VortexResult<()> {
     );
 
     // Slice across several blocks.
-    let sliced = encoded.as_array().slice(5000..12_000)?;
-    let expected_slice = prim.as_array().slice(5000..12_000)?;
+    let sliced = encoded.as_array().slice(5000..len - 1)?;
+    let expected_slice = prim.as_array().slice(5000..len - 1)?;
     assert_arrays_eq!(sliced, expected_slice, &mut ctx);
 
     // Scalar access across blocks
-    for idx in [0, 7, 100, 2047, 2048, 8191, 8192, 19_999] {
+    for idx in [0, 7, 100, block - 1, block, len - 1] {
         let actual = encoded.as_array().execute_scalar(idx, &mut ctx)?;
         let expected = prim.as_array().execute_scalar(idx, &mut ctx)?;
         assert_eq!(actual, expected, "scalar_at mismatch at {idx}");
@@ -207,11 +200,7 @@ fn test_binned_i64_u64_compare_take_filter() -> VortexResult<()> {
         .collect();
     let valid: Vec<bool> = (0..n).map(|i| i % 11 != 0).collect();
     let prim_i64 = PrimitiveArray::new(Buffer::from(vals_i64), Validity::from_iter(valid));
-    let enc_i64 = Binned::encode_with_options(
-        prim_i64.as_view(),
-        ByteOptions::op_pha().with_block_size(crate::DEFAULT_BINNED_BLOCK_SIZE),
-        &mut ctx,
-    )?;
+    let enc_i64 = Binned::encode_with_options(prim_i64.as_view(), ByteOptions::op_pha(), &mut ctx)?;
     assert_arrays_eq!(
         enc_i64.clone().into_array(),
         prim_i64.clone().into_array(),
@@ -262,11 +251,7 @@ fn test_binned_i64_u64_compare_take_filter() -> VortexResult<()> {
         })
         .collect();
     let prim_u64 = PrimitiveArray::new(Buffer::from(vals_u64), Validity::NonNullable);
-    let enc_u64 = Binned::encode_with_options(
-        prim_u64.as_view(),
-        ByteOptions::op_pha().with_block_size(crate::DEFAULT_BINNED_BLOCK_SIZE),
-        &mut ctx,
-    )?;
+    let enc_u64 = Binned::encode_with_options(prim_u64.as_view(), ByteOptions::op_pha(), &mut ctx)?;
     assert_arrays_eq!(
         enc_u64.clone().into_array(),
         prim_u64.clone().into_array(),
@@ -335,7 +320,12 @@ fn raw_pivco_tail_block_non_multiple_of_four_roundtrips() -> VortexResult<()> {
     // High-entropy values force the last `Pivco` bin_ids block to be stored raw.
     // Lengths not divisible by 4 test that `for_each_block` truncates 4-byte raw block padding
     // to `view.block_len(block)` before 4-way unpacking.
-    for len in [1_001usize, 1_002, 1_003, 8_192 + 1_002] {
+    for len in [
+        1_001usize,
+        1_002,
+        1_003,
+        crate::DEFAULT_BINNED_BLOCK_SIZE + 1_002,
+    ] {
         let mut rng = StdRng::seed_from_u64(len as u64);
         let vals: Vec<u16> = (0..len).map(|_| rng.random::<u16>()).collect();
         let prim = PrimitiveArray::new(Buffer::from(vals), Validity::NonNullable);

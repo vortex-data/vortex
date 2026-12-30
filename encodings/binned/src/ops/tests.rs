@@ -21,11 +21,7 @@ fn scalar_reads_across_physical_blocks() -> VortexResult<()> {
     let values: Vec<u64> = (0..8195).map(|i| i * 31 + 17).collect();
     let parts = binned::encode_u64_pow2(&values, 2048);
     let ids = PrimitiveArray::from_iter(parts.bin_ids);
-    let packed = Pivco::encode_with_options(
-        ids.as_view(),
-        ByteOptions::pha().with_block_size(2048),
-        &mut ctx,
-    )?;
+    let packed = Pivco::encode_with_options(ids.as_view(), ByteOptions::pha(), &mut ctx)?;
     let data = BinnedData::try_new_pow2(
         0,
         2048,

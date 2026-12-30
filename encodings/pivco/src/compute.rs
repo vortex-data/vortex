@@ -85,7 +85,7 @@ impl<'a> BlockGather<'a> {
         indices: impl ExactSizeIterator<Item = usize> + Clone,
         out: &mut Vec<u8>,
     ) -> VortexResult<()> {
-        let block_size = self.view.block_size();
+        let block_size = crate::DEFAULT_BLOCK_SIZE;
         let mut positions = indices.map(|i| i + self.offset);
         if positions.len() <= POINT_ACCESS_MAX_HITS {
             for pos in positions {

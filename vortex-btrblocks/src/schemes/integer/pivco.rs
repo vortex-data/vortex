@@ -120,7 +120,7 @@ impl Scheme for PivcoScheme {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
         let mut estimate_err = None;
-        let default_opts = || ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+        let default_opts = ByteOptions::pha;
         let CachedChoice(opts) =
             *data.get_or_insert_with(|| match estimate(data.array_as_primitive(), exec_ctx) {
                 Ok(estimate) => {
@@ -226,15 +226,14 @@ fn estimate(
     let Some((counts, sample_len)) = sampled_histogram(primitive, exec_ctx)? else {
         return Ok(None);
     };
-    let block_len = DEFAULT_BLOCK_SIZE.min(sample_len);
     let bpv = |opts: ByteOptions| -> VortexResult<f64> {
-        let (bits, _) = estimate_byte_compressed_bits(&counts, sample_len, block_len, opts)
+        let (bits, _) = estimate_byte_compressed_bits(&counts, sample_len, opts)
             .map_err(|e| vortex_err!("PIVCO estimate: {e}"))?;
         Ok(bits as f64 / sample_len as f64)
     };
-    let mut opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    let mut opts = ByteOptions::pha();
     let mut content_bpv = bpv(opts)?;
-    let order_preserving = ByteOptions::op_pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    let order_preserving = ByteOptions::op_pha();
     let order_preserving_bpv = bpv(order_preserving)?;
     if order_preserving_bpv <= content_bpv + ORDER_PRESERVING_MAX_PENALTY_BPV {
         opts = order_preserving;

@@ -17,7 +17,6 @@ use pivco::ByteOptions;
 use pivco::BytePredicate;
 use pivco::BytesView;
 use pivco::EncodedBytes;
-use pivco::MAX_BYTE_BLOCK_SIZE;
 use pivco::PivcoTree;
 use vortex_array::Array;
 use vortex_array::ArrayEq;
@@ -64,11 +63,8 @@ use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 use vortex_session::registry::CachedId;
 
-/// Bytes per independently decodable block written by [`Pivco::encode`] (`16,384`).
-///
-/// Fixed rather than [`pivco::DEFAULT_BYTE_BLOCK_SIZE`], which differs by target, so that a column
-/// encodes to the same bytes on every machine.
-pub const DEFAULT_BLOCK_SIZE: usize = 16_384;
+/// Number of bytes in each non-final Pivco block.
+pub const DEFAULT_BLOCK_SIZE: usize = pivco::BYTE_BLOCK_SIZE;
 
 pub(crate) fn map_pivco_err(e: pivco::Error) -> VortexError {
     vortex_err!("PIVCO: {e}")
@@ -89,7 +85,7 @@ pub struct PivcoMetadata {
     /// Byte count of the final encoded block (`1..=block_size`, `0` when empty).
     #[prost(uint32, tag = "2")]
     pub last_block_len: u32,
-    /// Bytes per block, in `1..=pivco::MAX_BYTE_BLOCK_SIZE`.
+    /// Bytes per block. Must match [`DEFAULT_BLOCK_SIZE`].
     #[prost(uint32, tag = "3")]
     pub block_size: u32,
     /// The serialized `PivcoTree` every block is coded with.
@@ -201,9 +197,9 @@ impl PivcoData {
         let last_block_len = parts
             .len
             .checked_sub(1)
-            .map_or(0, |n| n % parts.block_size + 1);
+            .map_or(0, |n| n % DEFAULT_BLOCK_SIZE + 1);
         Self::try_new(
-            parts.block_size,
+            DEFAULT_BLOCK_SIZE,
             0,
             last_block_len,
             Arc::new(tree),
@@ -215,6 +211,7 @@ impl PivcoData {
 
     /// Constructs [`PivcoData`] from its parts, checking the block geometry.
     ///
+    /// `block_size` must be [`DEFAULT_BLOCK_SIZE`], even for a short final block.
     /// The buffers are checked against the array length by `validate`, which every array
     /// construction runs.
     pub fn try_new(
@@ -246,8 +243,8 @@ impl PivcoData {
         [block_offsets, headers, bodies]: [BufferHandle; 3],
     ) -> VortexResult<Self> {
         vortex_ensure!(
-            (1..=MAX_BYTE_BLOCK_SIZE).contains(&block_size),
-            "Pivco block_size {block_size} must be in 1..={MAX_BYTE_BLOCK_SIZE}"
+            block_size == DEFAULT_BLOCK_SIZE,
+            "Pivco block_size {block_size} must be {DEFAULT_BLOCK_SIZE}"
         );
         vortex_ensure!(
             offset < block_size,
@@ -454,7 +451,6 @@ impl PivcoData {
         };
         let view = BytesView::try_new(
             len,
-            self.block_size,
             slice::from_ref(self.tree.as_ref()),
             &[],
             directory,
@@ -654,7 +650,7 @@ impl PivcoData {
         let start = self.offset;
         let end = self.offset + len;
         self.with_view(|view| {
-            let block_size = view.block_size();
+            let block_size = DEFAULT_BLOCK_SIZE;
             let first_block = start / block_size;
             let end_block = end.div_ceil(block_size);
             let mut decoder = ByteDecoder::for_tree(&self.tree, block_size);
@@ -854,16 +850,12 @@ impl Pivco {
         array: ArrayView<'_, Primitive>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<PivcoArray> {
-        Self::encode_with_options(
-            array,
-            ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE),
-            ctx,
-        )
+        Self::encode_with_options(array, ByteOptions::pha(), ctx)
     }
 
     /// Encodes a `u8` [`PrimitiveArray`] with explicit [`ByteOptions`].
     ///
-    /// A `block_size` of `0` selects [`DEFAULT_BLOCK_SIZE`]. `segment_blocks` is ignored: the
+    /// The codec uses 32 KiB blocks and ignores `segment_blocks`. The
     /// array is always coded with a single tree, which its metadata holds. Null slots are coded
     /// as the most common valid byte, the cheapest symbol to store.
     pub fn encode_with_options(
@@ -876,12 +868,7 @@ impl Pivco {
             matches!(dtype, DType::Primitive(PType::U8, _)),
             "Pivco can only encode u8 arrays, got {dtype}"
         );
-        let block_size = if opts.block_size == 0 {
-            DEFAULT_BLOCK_SIZE
-        } else {
-            opts.block_size
-        };
-        let opts = opts.with_block_size(block_size).with_segment_blocks(0);
+        let opts = opts.with_segment_blocks(0);
         let len = array.len();
         let validity = array.validity()?;
         let values = array.as_slice::<u8>();
@@ -911,16 +898,12 @@ impl Pivco {
         array: ArrayView<'_, Bool>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<PivcoArray> {
-        Self::encode_bool_with_options(
-            array,
-            ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE),
-            ctx,
-        )
+        Self::encode_bool_with_options(array, ByteOptions::pha(), ctx)
     }
 
     /// Encodes a [`BoolArray`] with explicit [`ByteOptions`].
     ///
-    /// A `block_size` of `0` selects [`DEFAULT_BLOCK_SIZE`]. `segment_blocks` is ignored: the
+    /// The codec uses 32 KiB blocks and ignores `segment_blocks`. The
     /// array is always coded with a single tree. Null slots are filled with the majority valid bit.
     pub fn encode_bool_with_options(
         array: ArrayView<'_, Bool>,
@@ -932,12 +915,7 @@ impl Pivco {
             matches!(dtype, DType::Bool(_)),
             "Pivco::encode_bool requires a bool dtype, got {dtype}"
         );
-        let block_size = if opts.block_size == 0 {
-            DEFAULT_BLOCK_SIZE
-        } else {
-            opts.block_size
-        };
-        let opts = opts.with_block_size(block_size).with_segment_blocks(0);
+        let opts = opts.with_segment_blocks(0);
         let len = array.len();
         let validity = array.validity()?;
         let bits = array.to_bit_buffer();

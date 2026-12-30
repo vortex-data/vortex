@@ -42,14 +42,9 @@ fn estimate_integer(stats: &BinStats, sample_len: usize, n: usize) -> Option<f64
 
 fn estimate_payload_bpv(stats: &BinStats, sample_len: usize, ordered_tree: bool) -> Option<f64> {
     let estimate = |opts: ByteOptions| {
-        vortex_pivco::estimate_byte_compressed_bits(
-            &stats.counts,
-            sample_len,
-            DEFAULT_BINNED_BLOCK_SIZE,
-            opts.with_block_size(DEFAULT_BINNED_BLOCK_SIZE),
-        )
-        .ok()
-        .map(|(bits, _)| bits)
+        vortex_pivco::estimate_byte_compressed_bits(&stats.counts, sample_len, opts)
+            .ok()
+            .map(|(bits, _)| bits)
     };
     let mut bits = estimate(ByteOptions::pha())?;
     if ordered_tree {

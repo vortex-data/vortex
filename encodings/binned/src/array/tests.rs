@@ -25,12 +25,9 @@ use crate::test_session;
 #[test]
 fn slice_at_second_block_of_aligned_lane_offsets() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
-    let input = PrimitiveArray::from_iter(16..40u32);
-    let encoded = Binned::encode_pow2_with_options(
-        input.as_view(),
-        ByteOptions::pha().with_block_size(8),
-        &mut ctx,
-    )?;
+    let block = crate::DEFAULT_BINNED_BLOCK_SIZE;
+    let input = PrimitiveArray::from_iter(16..(3 * block) as u32);
+    let encoded = Binned::encode_pow2_with_options(input.as_view(), ByteOptions::pha(), &mut ctx)?;
     let mut data = encoded.data().clone();
     data.raw_lane_offsets = data.raw_lane_offsets.ensure_aligned(Alignment::new(64))?;
     let aligned = Binned::try_new(
@@ -40,8 +37,9 @@ fn slice_at_second_block_of_aligned_lane_offsets() -> VortexResult<()> {
         encoded.bin_ids().clone(),
         Validity::NonNullable,
     )?;
-    let sliced = Binned::slice(aligned.as_view(), 9..21)?.vortex_expect("Binned slices directly");
-    vortex_array::assert_arrays_eq!(sliced, input.slice(9..21)?, &mut ctx);
+    let sliced = Binned::slice(aligned.as_view(), block + 1..2 * block + 5)?
+        .vortex_expect("Binned slices directly");
+    vortex_array::assert_arrays_eq!(sliced, input.slice(block + 1..2 * block + 5)?, &mut ctx);
     Ok(())
 }
 
@@ -98,7 +96,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
         let data = if pow2 {
             BinnedData::try_new_pow2(
                 0,
-                8192,
+                crate::DEFAULT_BINNED_BLOCK_SIZE,
                 0,
                 BufferHandle::new_host(ByteBuffer::empty()),
                 BufferHandle::new_host(ByteBuffer::empty()),
@@ -106,7 +104,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
         } else {
             BinnedData::try_new(
                 0,
-                8192,
+                crate::DEFAULT_BINNED_BLOCK_SIZE,
                 0,
                 vec![42].into(),
                 vec![0].into(),
@@ -115,11 +113,7 @@ fn undefined_ids_fail_scalar_and_batch_reads() -> VortexResult<()> {
             )?
         };
         let ids = PrimitiveArray::from_iter([0u8, if pow2 { 2 } else { 1 }]);
-        let packed = Pivco::encode_with_options(
-            ids.as_view(),
-            ByteOptions::ph().with_block_size(8192),
-            &mut ctx,
-        )?;
+        let packed = Pivco::encode_with_options(ids.as_view(), ByteOptions::ph(), &mut ctx)?;
         for child in [ids.clone().into_array(), packed.into_array()] {
             let array = Binned::try_new(
                 ids.dtype().clone(),
