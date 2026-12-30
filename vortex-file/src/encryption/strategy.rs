@@ -14,11 +14,9 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_layout::FieldWriterHook;
-use vortex_layout::LayoutChildType;
 use vortex_layout::LayoutRef;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::LayoutWriterContext;
-use vortex_layout::layouts::flat::Flat;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSeal;
 use vortex_layout::segments::SegmentSink;
@@ -27,8 +25,10 @@ use vortex_layout::sequence::SendableSequentialStream;
 use vortex_layout::sequence::SequenceId;
 use vortex_layout::sequence::SequencePointer;
 use vortex_session::VortexSession;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::encryption::Encrypted;
+use crate::encryption::EncryptedLayouts;
 use crate::encryption::EncryptionSpec;
 use crate::encryption::FileEncryption;
 use crate::encryption::KeyConfig;
@@ -147,6 +147,10 @@ pub(crate) struct DataEncryption {
     ciphers: Vec<SegmentCipher>,
     /// The fields with their own key, and the index of their key's spec.
     fields: Vec<(FieldPath, u16)>,
+    /// Whether the footer is stored in plaintext and signed.
+    plaintext_footer: bool,
+    /// Whether data without a field key is stored in plaintext.
+    plaintext_fields: bool,
     /// The key that sealed each segment, as the layouts write them.
     segment_keys: SegmentKeys,
 }
@@ -185,6 +189,8 @@ impl DataEncryption {
         Ok(Self {
             ciphers,
             fields,
+            plaintext_footer: encryption.is_plaintext_footer(),
+            plaintext_fields: encryption.is_plaintext_fields(),
             segment_keys: SegmentKeys::default(),
         })
     }
@@ -202,29 +208,35 @@ impl DataEncryption {
         &self.ciphers[0]
     }
 
-    /// The cipher of each field key, by the index of its spec.
-    pub(crate) fn field_ciphers(&self) -> impl Iterator<Item = (u16, &SegmentCipher)> {
-        self.fields.iter().map(|(_, index)| {
-            let cipher = &self.ciphers[usize::from(*index)];
-            (*index, cipher)
-        })
+    /// The cipher of every key, by the index of its spec.
+    pub(crate) fn ciphers(&self) -> VortexResult<HashMap<u16, SegmentCipher>> {
+        self.ciphers
+            .iter()
+            .enumerate()
+            .map(|(index, cipher)| Ok((u16::try_from(index)?, cipher.clone())))
+            .collect()
     }
 
     /// Wrap `strategy`, so that it encrypts the data that it writes.
     ///
-    /// The root of the data is encrypted with the footer key. When there are field keys, `ctx`
-    /// gets a hook that encrypts the data of each such field with its key.
+    /// The root of the data is encrypted with the footer key, unless data without a field key is
+    /// stored in plaintext. When there are field keys, `ctx` gets a hook that encrypts the data of
+    /// each such field with its key.
     pub(crate) fn wrap(
         &self,
         strategy: Arc<dyn LayoutStrategy>,
         ctx: LayoutWriterContext,
     ) -> (Arc<dyn LayoutStrategy>, LayoutWriterContext) {
-        let strategy = Arc::new(EncryptingStrategy::new(
-            strategy,
-            self.footer_cipher().clone(),
-            0,
-            self.segment_keys.clone(),
-        ));
+        let strategy: Arc<dyn LayoutStrategy> = if self.plaintext_fields {
+            strategy
+        } else {
+            Arc::new(EncryptingStrategy::new(
+                strategy,
+                self.footer_cipher().clone(),
+                0,
+                self.segment_keys.clone(),
+            ))
+        };
 
         if self.fields.is_empty() {
             return (strategy, ctx);
@@ -244,6 +256,12 @@ impl DataEncryption {
         (strategy, ctx.with_field_hook(Arc::new(hook)))
     }
 
+    /// The key that protects the footer: `None` for a plaintext footer, and the footer key's
+    /// spec index, 0, otherwise.
+    pub(crate) fn footer_key(&self) -> Option<u16> {
+        (!self.plaintext_footer).then_some(0)
+    }
+
     /// The index of the spec that sealed each segment, by segment id, or `None` for a segment
     /// that no `vortex.encrypted` layout sealed.
     pub(crate) fn segment_keys(&self) -> Vec<Option<u16>> {
@@ -251,64 +269,23 @@ impl DataEncryption {
     }
 
     /// Check that `layout` encrypts every data segment with the key of its nearest enclosing
-    /// `vortex.encrypted` layout, and that every field key has a layout at its field.
+    /// `vortex.encrypted` layout, and that the layouts are those that the configuration
+    /// requires.
     ///
-    /// `segment_keys` holds the index of the spec that encrypts each segment, by segment id.
-    /// Returns the fields with their own key, and the index of their key's spec.
+    /// `segment_keys` holds the spec index of the key of each segment, by segment id.
     pub(crate) fn check_layout(
         &self,
         layout: &LayoutRef,
         segment_keys: &[Option<u16>],
-    ) -> VortexResult<Vec<(FieldPath, u16)>> {
-        let Some(root) = layout.as_opt::<Encrypted>() else {
-            vortex_bail!("The root layout of an encrypted file must be a vortex.encrypted layout");
-        };
-        if root.spec != 0 {
-            vortex_bail!("The root layout of an encrypted file must use the footer key");
-        }
+    ) -> VortexResult<EncryptedLayouts> {
+        let layouts = EncryptedLayouts::new(layout, self.footer_key(), Some(segment_keys))?;
 
-        let mut nodes = Vec::new();
-        let mut stack = vec![(LayoutRef::clone(layout), FieldPath::root(), 0u16)];
-        while let Some((layout, path, mut key)) = stack.pop() {
-            if let Some(encrypted) = layout.as_opt::<Encrypted>() {
-                key = encrypted.spec;
-                if !path.is_root() {
-                    nodes.push((path.clone(), key));
-                }
-            }
-
-            for segment in layout.segment_ids() {
-                let segment_key = segment_keys.get(*segment as usize).copied().flatten();
-                if segment_key != Some(key) {
-                    vortex_bail!(
-                        "Segment {} of field {path} is not encrypted with the key of its \
-                         vortex.encrypted layout",
-                        *segment
-                    );
-                }
-            }
-
-            // The encoding tree of an inlined array holds values of the array, which the footer
-            // would reveal to every reader of the footer.
-            if key != 0
-                && layout
-                    .as_opt::<Flat>()
-                    .is_some_and(|flat| flat.array_tree().is_some())
-            {
-                vortex_bail!(
-                    "Flat layouts that inline their array encoding tree \
-                     (FLAT_LAYOUT_INLINE_ARRAY_NODE) are not supported in fields with their own \
-                     key, as the footer would reveal values of the encrypted array"
-                );
-            }
-
-            for (child, child_type) in layout.children()?.into_iter().zip(layout.child_types()) {
-                let child_path = match child_type {
-                    LayoutChildType::Field(name) => path.clone().push(name),
-                    _ => path.clone(),
-                };
-                stack.push((child, child_path, key));
-            }
+        let root = (!self.plaintext_fields).then_some(0);
+        if layouts.root != root {
+            vortex_bail!(
+                "The root layout of the file has key {:?}, but the encryption requires {root:?}",
+                layouts.root
+            );
         }
 
         // A strategy can write a field more than once, such as once per chunk of a chunked
@@ -316,18 +293,22 @@ impl DataEncryption {
         let missing: Vec<&FieldPath> = self
             .fields
             .iter()
-            .filter(|field| !nodes.contains(field))
+            .filter(|field| !layouts.fields.contains(field))
             .map(|(path, _)| path)
             .collect();
-        let unexpected = nodes.iter().any(|node| !self.fields.contains(node));
+        let unexpected = layouts
+            .fields
+            .iter()
+            .any(|field| !self.fields.contains(field));
         if !missing.is_empty() || unexpected {
             vortex_bail!(
                 "The layout strategy did not write every field with its own key through a struct \
                  writer that keeps its LayoutWriterContext, so the fields are not encrypted as \
-                 configured: missing {missing:?}, found {nodes:?}"
+                 configured: missing {missing:?}, found {:?}",
+                layouts.fields
             );
         }
-        Ok(nodes)
+        Ok(layouts)
     }
 }
 
