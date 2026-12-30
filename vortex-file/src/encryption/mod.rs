@@ -319,10 +319,6 @@ impl FileDecryption {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "Connected by the next encryption stack change in #12790"
-    )]
     pub(crate) fn static_key(&self) -> Option<&EncryptionKey> {
         self.keys.static_key()
     }

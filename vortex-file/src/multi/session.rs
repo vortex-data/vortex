@@ -6,6 +6,8 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use vortex_buffer::ByteBuffer;
@@ -14,12 +16,65 @@ use vortex_session::SessionGuard;
 use vortex_session::SessionVar;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::encryption::EncryptionKey;
 use crate::footer::Footer;
 
 /// The largest user-defined metadata, in bytes, that the cache keeps for one file.
 ///
 /// Larger metadata would take the room of many footers, so it is read again on each open.
 const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone)]
+struct DecryptionCacheKey {
+    key: EncryptionKey,
+    aad_prefix: Option<Arc<[u8]>>,
+}
+
+impl PartialEq for DecryptionCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        let lhs = self.key.as_bytes();
+        let rhs = other.key.as_bytes();
+        let key_eq = lhs.len() == rhs.len()
+            && std::hint::black_box(
+                lhs.iter()
+                    .zip(rhs.iter())
+                    .fold(0u8, |acc, (&a, &b)| acc | (a ^ b)),
+            ) == 0;
+        key_eq && self.aad_prefix == other.aad_prefix
+    }
+}
+
+impl Eq for DecryptionCacheKey {}
+
+impl Hash for DecryptionCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.as_bytes().hash(state);
+        self.aad_prefix.hash(state);
+    }
+}
+
+/// Identifies a cached footer entry by file path and optional static decryption credentials.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FooterCacheKey {
+    path: String,
+    decryption: Option<DecryptionCacheKey>,
+}
+
+impl FooterCacheKey {
+    pub(crate) fn plaintext(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            decryption: None,
+        }
+    }
+
+    pub(crate) fn encrypted(path: &str, key: EncryptionKey, aad_prefix: Option<Arc<[u8]>>) -> Self {
+        Self {
+            path: path.to_string(),
+            decryption: Some(DecryptionCacheKey { key, aad_prefix }),
+        }
+    }
+}
 
 /// Session state for multi-file scanning.
 ///
@@ -35,7 +90,7 @@ const MAX_CACHED_METADATA_BYTES: usize = 1024 * 1024;
 /// that single-file opens also benefit from session-level footer caching.
 #[derive(Clone)]
 pub struct MultiFileSession {
-    footer_cache: moka::sync::Cache<String, CachedFile>,
+    footer_cache: moka::sync::Cache<FooterCacheKey, CachedFile>,
 }
 
 /// The cached parts of an opened file.
@@ -84,20 +139,22 @@ impl Debug for MultiFileSession {
 }
 
 impl MultiFileSession {
-    /// Retrieve a cached footer for the given file path.
+    /// Retrieve a cached footer for the given unencrypted file path.
     pub fn get_footer(&self, path: &str) -> Option<Footer> {
-        self.footer_cache.get(path).map(|file| file.footer)
+        self.footer_cache
+            .get(&FooterCacheKey::plaintext(path))
+            .map(|file| file.footer)
     }
 
-    /// Retrieve the cached footer and metadata for the given file path.
-    pub(crate) fn get_file(&self, path: &str) -> Option<CachedFile> {
-        self.footer_cache.get(path)
+    /// Retrieve the cached footer and metadata for the given cache key.
+    pub(crate) fn get_file(&self, key: &FooterCacheKey) -> Option<CachedFile> {
+        self.footer_cache.get(key)
     }
 
-    /// Store a footer, and the metadata when it was loaded, under the given file path.
+    /// Store a footer, and the metadata when it was loaded, under the given cache key.
     ///
     /// An entry without metadata keeps the metadata that a concurrent open has already cached.
-    pub(crate) fn put_file(&self, path: &str, mut file: CachedFile) {
+    pub(crate) fn put_file(&self, key: FooterCacheKey, mut file: CachedFile) {
         if file
             .metadata
             .as_deref()
@@ -107,7 +164,7 @@ impl MultiFileSession {
         }
 
         self.footer_cache
-            .entry(path.to_string())
+            .entry(key)
             .and_upsert_with(|existing| match existing {
                 Some(existing) if file.metadata.is_none() => CachedFile {
                     footer: file.footer,
