@@ -176,6 +176,7 @@
   "vortex-layout": {
     "aggregate_partial_merge": 4,
     "bloom_filter": 8,
+    "dict_filter": 2,
     "flat_filter": 1,
     "layout_serde": 4,
     "list_read": 3,
