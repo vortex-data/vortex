@@ -4,6 +4,8 @@
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::BitmapIndices;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Patched;
 use vortex_array::arrays::PatchedArray;
@@ -11,10 +13,17 @@ use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::arrays::patched::PatchedSlots;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::dtype::DType;
+use vortex_array::dtype::Nullability;
+use vortex_array::dtype::PType;
+use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::patches::PATCH_CHUNK_SIZE;
 use vortex_array::patches::Patches;
 use vortex_array::patches::PatchesParts;
 use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
+use vortex_array::validity::Validity;
+use vortex_buffer::BitBufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 
@@ -25,6 +34,18 @@ use crate::Scheme;
 
 /// Smallest nonconstant patch values worth compressing.
 const MIN_PATCH_VALUE_BYTES: u64 = 16 * 1024;
+
+fn set_patch_bits<I: Into<u64> + Copy>(
+    rows: &[I],
+    offset: usize,
+    bits: &mut BitBufferMut,
+) -> VortexResult<()> {
+    for &row in rows {
+        let rel = usize::try_from(row.into())? - offset;
+        bits.set(rel);
+    }
+    Ok(())
+}
 
 fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> bool {
     vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
@@ -261,6 +282,11 @@ impl KeptPatches {
 
 /// Encodes `len` rows of `fill` with `patches` as a [`Patched`] array around a constant.
 ///
+/// When `allow_bitmap_indices` is true and a 1-bit-per-row presence bitmap is more compact than
+/// 10-bit chunk-relative `u16` indices (`patch_count * 10 > len`), patch positions are encoded as a
+/// [`BitmapIndices`] array wrapping a child `Bool` array that participates in BtrBlocks boolean
+/// compression.
+///
 /// # Errors
 ///
 /// Returns an error if `patches` do not patch an array of `len` rows of `fill`'s type.
@@ -269,8 +295,53 @@ pub(crate) fn encode_patched_constant(
     fill: Scalar,
     len: usize,
     patches: &Patches,
+    allow_bitmap_indices: bool,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Encoded> {
+    let patch_count = patches.num_patches();
+    if allow_bitmap_indices && patch_count * 10 > len {
+        let indices_prim = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
+        let offset = patches.offset();
+        let mut bits = BitBufferMut::new_unset(len);
+        match_each_unsigned_integer_ptype!(indices_prim.ptype(), |I| {
+            set_patch_bits(indices_prim.as_slice::<I>(), offset, &mut bits)?;
+        });
+        let bool_mask = BoolArray::new(bits.freeze(), Validity::NonNullable).into_array();
+        let patched = Patched::from_bitmap(
+            ConstantArray::new(fill, len).into_array(),
+            bool_mask.clone(),
+            patches.values().clone(),
+            ctx,
+        )?;
+        let values = patched.patch_values().clone();
+        let compress = vec![
+            Child::new(scheme, 0, values),
+            Child::new(scheme, 1, bool_mask),
+        ];
+        let keep = vec![Child::new(scheme, 2, patched.lane_offsets().clone())];
+        return Ok(Encoded::new(compress, keep, move |children, _| {
+            let [patch_values, compressed_bitmap] = children.compressed()?;
+            let [lane_offsets] = children.kept()?;
+            let patch_indices = BitmapIndices::try_new(
+                compressed_bitmap,
+                DType::Primitive(PType::U16, Nullability::NonNullable),
+                patch_count,
+                0,
+                u32::try_from(PATCH_CHUNK_SIZE)?,
+            )?
+            .into_array();
+            let slots = PatchedSlots {
+                inner: patched.inner().clone(),
+                lane_offsets,
+                patch_indices,
+                patch_values,
+            }
+            .into_slots();
+            // SAFETY: each new slot holds the same logical values as the one it replaces.
+            unsafe { patched.into_array().with_slots(slots) }
+        }));
+    }
+
     let patched: PatchedArray =
         Patched::from_array_and_patches(ConstantArray::new(fill, len).into_array(), patches, ctx)?;
     let values = patched.patch_values().clone();

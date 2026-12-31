@@ -8,11 +8,13 @@ use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VTable;
+use vortex_array::arrays::BitmapIndices;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::patched::integer_patches_id;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
+use vortex_array::patches::PATCH_CHUNK_SIZE;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::DecimalDictScheme;
 use vortex_compressor::builtins::IntDictScheme;
@@ -50,6 +52,9 @@ pub struct SparseScheme;
 #[derive(Debug)]
 struct PatchedSparseScheme;
 
+#[derive(Debug)]
+struct BitmapPatchedSparseScheme;
+
 impl Scheme for SparseScheme {
     fn scheme_name(&self) -> &'static str {
         "vortex.int.sparse"
@@ -65,7 +70,11 @@ impl Scheme for SparseScheme {
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         if allowed(&integer_patches_id()) {
-            &PatchedSparseScheme
+            if allowed(&BitmapIndices.id()) {
+                &BitmapPatchedSparseScheme
+            } else {
+                &PatchedSparseScheme
+            }
         } else {
             self
         }
@@ -177,7 +186,7 @@ impl Scheme for SparseScheme {
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        self.encode_patches(data, exec_ctx, false)
+        self.encode_patches(data, exec_ctx, false, false)
     }
 }
 
@@ -187,6 +196,7 @@ impl SparseScheme {
         data: &ArrayAndStats,
         exec_ctx: &mut ExecutionCtx,
         patched: bool,
+        allow_bitmap_indices: bool,
     ) -> VortexResult<Encoded> {
         let len = data.array_len();
         let stats = data.integer_stats(exec_ctx);
@@ -224,6 +234,7 @@ impl SparseScheme {
                 sparse.fill_scalar().clone(),
                 len,
                 &sparse.patches(),
+                allow_bitmap_indices,
                 exec_ctx,
             );
         }
@@ -291,7 +302,91 @@ impl Scheme for PatchedSparseScheme {
         _ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Encoded> {
-        SparseScheme.encode_patches(data, exec_ctx, true)
+        SparseScheme.encode_patches(data, exec_ctx, true, false)
+    }
+}
+
+impl Scheme for BitmapPatchedSparseScheme {
+    fn scheme_name(&self) -> &'static str {
+        SparseScheme.scheme_name()
+    }
+    fn matches(&self, canonical: &Canonical) -> bool {
+        SparseScheme.matches(canonical)
+    }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        SparseScheme.refine(allowed)
+    }
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![integer_patches_id(), Constant.id(), BitmapIndices.id()]
+    }
+    fn num_children(&self) -> usize {
+        SparseScheme.num_children()
+    }
+    fn stats_options(&self) -> GenerateStatsOptions {
+        SparseScheme.stats_options()
+    }
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        SparseScheme.descendant_exclusions()
+    }
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        let len = data.array_len();
+        let stats = data.integer_stats(exec_ctx);
+        let value_count = stats.value_count();
+        if value_count == 0 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let null_frac = stats.null_count() as f64 / len as f64;
+        let (_, most_frequent_count) = stats
+            .erased()
+            .most_frequent_value_and_count()
+            .vortex_expect(
+                "this must be present since `SparseScheme` declared that we need distinct values",
+            );
+        if most_frequent_count == value_count {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let freq = most_frequent_count as f64 / value_count as f64;
+        if null_frac > 0.9 || freq >= 0.9 {
+            return SparseScheme.expected_compression_ratio(data, ctx, exec_ctx);
+        }
+        if null_frac < 0.25 && freq < 0.25 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let elem_bytes = data.array_as_primitive().ptype().byte_width();
+        let has_nulls = stats.null_count() > 0;
+        let (patch_count, patch_has_validity) = if stats.null_count() > most_frequent_count {
+            (value_count as usize, false)
+        } else {
+            (len - most_frequent_count as usize, has_nulls)
+        };
+        let validity_bytes = if has_nulls { len.div_ceil(8) } else { 0 };
+        let uncompressed_bytes = len * elem_bytes + validity_bytes;
+        let bitmap_bytes = len.div_ceil(8) + len.div_ceil(PATCH_CHUNK_SIZE) * 4;
+        let patch_validity = if patch_has_validity {
+            patch_count.div_ceil(8)
+        } else {
+            0
+        };
+        let compressed_bytes = patch_count * elem_bytes + bitmap_bytes + patch_validity;
+        if compressed_bytes == 0 || compressed_bytes * 10 >= uncompressed_bytes * 9 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
+            uncompressed_bytes as f64 / compressed_bytes as f64,
+        ))
+    }
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        SparseScheme.encode_patches(data, exec_ctx, true, true)
     }
 }
 
@@ -366,11 +461,23 @@ mod tests {
     use rand::rngs::StdRng;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BitmapIndices;
+    use vortex_array::arrays::Constant;
+    use vortex_array::arrays::Patched;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::patched::PatchedArraySlotsExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::session::ArraySessionExt;
     use vortex_compressor::CascadingCompressor;
+    use vortex_edition::EDITION_DECLARATIONS;
+    use vortex_edition::EDITION_FAMILIES;
+    use vortex_edition::EditionSessionExt;
+    use vortex_edition::PREVIEW;
+    use vortex_edition::UNSTABLE;
+    use vortex_edition::declarations::core::CORE_2026_08_3;
     use vortex_error::VortexResult;
     use vortex_fastlanes::BitPacked;
+    use vortex_session::VortexSession;
     use vortex_sparse::Sparse;
     use vortex_sparse::SparseExt as _;
 
@@ -460,6 +567,47 @@ mod tests {
             assert_arrays_eq!(&compressed, array, &mut ctx);
         }
         assert!(compressor.compress(&sparse_i64, &mut ctx)?.nbytes() < pco_only.nbytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_medium_sparse_uses_patched_constant_with_bitmap_indices() -> VortexResult<()> {
+        let session = VortexSession::empty();
+        vortex_fastlanes::initialize(&session);
+        vortex_sparse::initialize(&session);
+        session.arrays().register(Patched);
+        session.arrays().register(BitmapIndices);
+        for family in EDITION_FAMILIES {
+            session.editions().declare_family(family)?;
+        }
+        for declaration in EDITION_DECLARATIONS {
+            session.register_edition(declaration)?;
+        }
+        session.enable_edition(CORE_2026_08_3)?;
+        session.enable_edition(PREVIEW)?;
+        session.enable_edition(UNSTABLE)?;
+
+        let mut ctx = session.create_execution_ctx();
+        let compressor = BtrBlocksCompressorBuilder::from_session(&session).build();
+
+        // 50% zeros with wide non-zero u16 values (e.g. 2:4 pruned BF16 bit patterns).
+        let pruned_u16 = PrimitiveArray::from_iter((0u16..16_384).map(|i| {
+            if i % 2 == 0 {
+                0
+            } else {
+                0x3C00u16 ^ i.wrapping_mul(251)
+            }
+        }))
+        .into_array();
+        let compressed = compressor.compress(&pruned_u16, &mut ctx)?;
+        let patched = compressed
+            .as_opt::<Patched>()
+            .expect("expected Patched(Constant, BitmapIndices) on 50% sparse u16");
+        assert!(patched.inner().is::<Constant>());
+        assert!(patched.patch_indices().is::<BitmapIndices>());
+        assert!(compressed.nbytes() * 3 < pruned_u16.nbytes() * 2);
+        assert_arrays_eq!(compressed, pruned_u16, &mut ctx);
+
         Ok(())
     }
 }

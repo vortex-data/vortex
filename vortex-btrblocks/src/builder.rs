@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use vortex_array::ArrayId;
 use vortex_array::VTable;
+use vortex_array::arrays::BitmapIndices;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::patched::bool_patches_id;
@@ -146,9 +147,11 @@ impl CompressionMode {
         match self {
             Self::All | Self::Default | Self::Compact => Vec::new(),
             // Multi-part DecimalByteParts arrays, FoR arrays with per-chunk references,
-            // BitPacked arrays with per-block bit widths and Patched arrays have no CUDA decode
-            // kernel. Without Patched, patches stay inside the encodings, which CUDA decodes.
+            // BitPacked arrays with per-block bit widths, BitmapIndices arrays, and Patched arrays
+            // have no CUDA decode kernel. Without Patched, patches stay inside the encodings,
+            // which CUDA decodes.
             Self::Cuda => vec![
+                BitmapIndices.id(),
                 decimal_byte_parts_v2_id(),
                 for_v2_id(),
                 bitpacked_v2_id(),
