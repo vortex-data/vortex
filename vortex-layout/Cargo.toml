@@ -27,6 +27,7 @@ bit-vec = { workspace = true }
 fearless_simd = { workspace = true }
 flatbuffers = { workspace = true }
 futures = { workspace = true, features = ["alloc", "async-await", "executor"] }
+gearhash = { workspace = true }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["future"], optional = true }
 once_cell = { workspace = true, features = ["parking_lot"] }
