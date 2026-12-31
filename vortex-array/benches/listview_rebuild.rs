@@ -177,6 +177,27 @@ fn i32_small_overlapping(bencher: Bencher) {
         });
 }
 
+/// A selective filter keeps one in 128 short lists over the original elements.
+#[divan::bench]
+fn i32_small_sparse(bencher: Bencher) {
+    let lv = make_primitive_lv(128, 16, 128 * 16);
+    mark_optimized(lv.as_array(), &SESSION).unwrap();
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut rebuild = || {
+        let rebuilt = lv
+            .rebuild(ListViewRebuildMode::MakeZeroCopyToList, &mut ctx)
+            .unwrap();
+        rebuilt
+            .elements()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .unwrap()
+    };
+    let expected = (0..128).flat_map(|row| (0..16).map(move |i| row * 2_048 + i));
+    assert!(rebuild().as_slice::<i32>().iter().copied().eq(expected));
+    bencher.bench_local(rebuild);
+}
+
 #[divan::bench]
 fn varbinview_small(bencher: Bencher) {
     let lv = make_varbinview_lv(50, 32, 32);
