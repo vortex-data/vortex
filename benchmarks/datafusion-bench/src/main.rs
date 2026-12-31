@@ -35,6 +35,7 @@ use vortex_bench::Format;
 use vortex_bench::Opt;
 use vortex_bench::Opts;
 use vortex_bench::SESSION;
+use vortex_bench::benchmark::SchemaSource;
 use vortex_bench::create_benchmark;
 use vortex_bench::create_output_writer;
 use vortex_bench::display::DisplayFormat;
@@ -157,6 +158,13 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    for &format in &args.formats {
+        benchmark.validate_query_target(
+            &filtered_queries,
+            format,
+            schema_source(format, scan_api),
+        )?;
+    }
     require_prepared_data(&*benchmark, &args.formats)?;
 
     let mut runner = SqlBenchmarkRunner::new(
@@ -245,6 +253,14 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn schema_source(format: Format, scan_api: bool) -> SchemaSource {
+    if scan_api && matches!(format, Format::OnDiskVortex | Format::VortexCompact) {
+        SchemaSource::Inferred
+    } else {
+        SchemaSource::TableSpec
+    }
+}
+
 async fn register_benchmark_tables<B: Benchmark + ?Sized>(
     session: &SessionContext,
     benchmark: &B,
@@ -252,7 +268,7 @@ async fn register_benchmark_tables<B: Benchmark + ?Sized>(
     scan_v2: bool,
     scan_api: bool,
 ) -> anyhow::Result<()> {
-    if scan_api && matches!(format, Format::OnDiskVortex | Format::VortexCompact) {
+    if schema_source(format, scan_api) == SchemaSource::Inferred {
         register_v2_tables(session, benchmark, format).await
     } else {
         let benchmark_base = benchmark.data_url().join(&format!("{}/", format.name()))?;

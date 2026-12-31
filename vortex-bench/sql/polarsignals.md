@@ -35,8 +35,27 @@ evaluation but do not change these values or measure Unicode performance.
 CI runs this suite from local NVMe as the `PolarSignals Profiling` PR comment.
 It runs DataFusion over Vortex only, without a Parquet drift control.
 
+Q13 projects all labels from `stacktraces_run_end`, an alias over the same files
+requesting each label as `RunEndEncoded<Int32, Dictionary<UInt32, Utf8>>`.
+It runs in the main suite and checks that all one million rows return at scale factor 1.
+Q0–Q12 keep their existing schema and query IDs. Q13 shares their dataset identity
+and can be selected or excluded with the normal query selector.
+Its timing includes the scan and Arrow export, without grouping or filtering.
+Physical encodings remain the writer's choice; this is not guaranteed coverage
+of every sparse or masked encoding. The focused Arrow export microbenchmarks
+cover those inputs separately.
+
 ## Running locally
 
 ```bash
 vx-bench run polarsignals --engine datafusion --format vortex
 ```
+
+For the REE label export case, use the file integration (the default):
+
+```bash
+vx-bench run polarsignals --engine datafusion --format vortex --queries 13
+```
+
+The Scan API infers its own Arrow schema and cannot exercise this target type.
+Use `--exclude-queries 13` for Scan API or Parquet comparisons of Q0–Q12.
