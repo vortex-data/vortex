@@ -117,6 +117,9 @@ estimate the file size.
   Other writers keep the session's selection.
 - `compact(true)` writes a smaller file that is slower to read. Readers need no special
   setting.
+- `contentDefinedChunking(true)` partitions columns at content-defined chunk boundaries so
+  edited versions of a dataset deduplicate well on content-addressed storage such as Hugging Face
+  Xet. Readers need no special setting.
 - `options(map)` and `putOption(key, value)` set object store credentials. See
   [Object Storage](#object-storage).
 
