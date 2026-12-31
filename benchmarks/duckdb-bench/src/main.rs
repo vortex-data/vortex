@@ -14,6 +14,7 @@ use vortex_bench::Engine;
 use vortex_bench::Format;
 use vortex_bench::Opt;
 use vortex_bench::Opts;
+use vortex_bench::benchmark::SchemaSource;
 use vortex_bench::conversions::convert_parquet_directory_to_vortex;
 use vortex_bench::create_benchmark;
 use vortex_bench::create_output_writer;
@@ -134,6 +135,9 @@ fn main() -> anyhow::Result<()> {
 
     if args.formats.is_empty() {
         anyhow::bail!("provide a format with --formats");
+    }
+    for &format in &args.formats {
+        benchmark.validate_query_target(&filtered_queries, format, SchemaSource::Inferred)?;
     }
 
     // Data is prepared up front by data-gen, so the steps below only resolve existing files and

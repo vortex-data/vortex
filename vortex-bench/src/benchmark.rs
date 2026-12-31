@@ -26,6 +26,15 @@ impl TableSpec {
     }
 }
 
+/// How a runner determines the schema when registering a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaSource {
+    /// Honor the schema in [`TableSpec`] when provided.
+    TableSpec,
+    /// Infer the schema from the data, ignoring any requested schema.
+    Inferred,
+}
+
 /// Core trait for benchmark datasets.
 ///
 /// Implementations provide queries, data generation, and metadata for running
@@ -34,6 +43,16 @@ impl TableSpec {
 pub trait Benchmark: Send + Sync {
     /// Get all available queries for this benchmark
     fn queries(&self) -> anyhow::Result<Vec<(usize, String)>>;
+
+    /// Reject a target that cannot run the selected queries as intended.
+    fn validate_query_target(
+        &self,
+        _queries: &[(usize, String)],
+        _format: Format,
+        _schema_source: SchemaSource,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// SQL an `engine` must run before this benchmark's queries (e.g. loading engine
     /// extensions). Runners replay these after every (re)open. Default: none.
@@ -60,6 +79,11 @@ pub trait Benchmark: Send + Sync {
     /// If None, no validation will be performed
     fn expected_row_counts(&self) -> Option<Vec<usize>> {
         None
+    }
+
+    /// Expected number of rows for one query, or `None` to skip its row-count check.
+    fn expected_row_count(&self, query_idx: usize) -> Option<usize> {
+        self.expected_row_counts()?.get(query_idx).copied()
     }
 
     fn dataset(&self) -> BenchmarkDataset;

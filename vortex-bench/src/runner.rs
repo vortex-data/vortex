@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use indicatif::ProgressBar;
 use vortex::error::vortex_panic;
+use vortex::utils::aliases::hash_map::HashMap;
 use vortex::utils::aliases::hash_set::HashSet;
 
 use crate::Benchmark;
@@ -70,7 +71,7 @@ pub struct SqlBenchmarkRunner {
     benchmark_dataset: BenchmarkDataset,
     benchmark_runner: String,
     storage: String,
-    expected_row_counts: Option<Vec<usize>>,
+    expected_row_counts: HashMap<usize, usize>,
     /// Deduplicated, preserving insertion order.
     formats: Vec<Format>,
     memory_tracker: Option<BenchmarkMemoryTracker>,
@@ -103,7 +104,11 @@ impl SqlBenchmarkRunner {
             benchmark_dataset: benchmark.dataset(),
             benchmark_runner,
             storage,
-            expected_row_counts: benchmark.expected_row_counts().map(|s| s.to_vec()),
+            expected_row_counts: benchmark
+                .queries()?
+                .into_iter()
+                .filter_map(|(idx, _)| benchmark.expected_row_count(idx).map(|count| (idx, count)))
+                .collect(),
             formats,
             memory_tracker,
             hide_progress_bar,
@@ -183,10 +188,7 @@ impl SqlBenchmarkRunner {
         });
 
         // Validate row count if expected counts are provided
-        if let Some(expected_counts) = &self.expected_row_counts
-            && query_idx < expected_counts.len()
-        {
-            let expected = expected_counts[query_idx];
+        if let Some(&expected) = self.expected_row_counts.get(&query_idx) {
             assert_eq!(
                 row_count,
                 expected,
@@ -510,6 +512,25 @@ pub fn filter_queries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::polarsignals::PolarSignalsBenchmark;
+
+    #[test]
+    #[should_panic(expected = "expected 1000000, got 999999")]
+    fn validates_only_queries_with_expected_row_counts() {
+        let benchmark = PolarSignalsBenchmark::new(1).unwrap();
+        let mut runner = SqlBenchmarkRunner::new(
+            &benchmark,
+            Engine::DataFusion,
+            "local".into(),
+            [Format::OnDiskVortex],
+            false,
+            true,
+        )
+        .unwrap();
+        runner.record_query(0, Format::OnDiskVortex, vec![Duration::ZERO], 123);
+        runner.record_query(13, Format::OnDiskVortex, vec![Duration::ZERO], 1_000_000);
+        runner.record_query(13, Format::OnDiskVortex, vec![Duration::ZERO], 999_999);
+    }
 
     #[test]
     fn ci_rejects_unknown_benchmark_runner() {
