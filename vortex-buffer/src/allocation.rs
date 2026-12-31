@@ -7,7 +7,10 @@ use std::alloc::Layout;
 use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -398,6 +401,53 @@ impl BufferBacking {
     }
 }
 
+/// `AssertUnwindSafe` satisfies Arrow's `RefUnwindSafe` bound because Arrow can only
+/// retain or drop the opaque owner. Vortex can access the allocator, so `PhantomData`
+/// preserves the unwind-safety bounds of `BufferBacking` for Vortex buffers.
+#[derive(Clone)]
+pub(crate) struct SharedBacking {
+    owner: Arc<AssertUnwindSafe<BufferBacking>>,
+    _marker: PhantomData<BufferBacking>,
+}
+
+impl SharedBacking {
+    #[inline]
+    pub(crate) fn new(backing: BufferBacking) -> Self {
+        Self {
+            owner: Arc::new(AssertUnwindSafe(backing)),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn try_unwrap(self) -> Result<BufferBacking, Self> {
+        match Arc::try_unwrap(self.owner) {
+            Ok(AssertUnwindSafe(backing)) => Ok(backing),
+            Err(owner) => Err(Self { owner, ..self }),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut BufferBacking> {
+        Some(&mut Arc::get_mut(&mut self.owner)?.0)
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.owner)
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn into_arrow_allocation(self) -> Arc<dyn arrow_buffer::alloc::Allocation> {
+        self.owner
+    }
+}
+
+impl Deref for SharedBacking {
+    type Target = BufferBacking;
+
+    fn deref(&self) -> &Self::Target {
+        &self.owner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::alloc::Layout;
@@ -409,6 +459,10 @@ mod tests {
     use allocator_api2::alloc::AllocError;
     use allocator_api2::alloc::Allocator;
     use allocator_api2::alloc::Global;
+    #[cfg(feature = "arrow")]
+    use hegel::TestCase;
+    #[cfg(feature = "arrow")]
+    use hegel::generators as gs;
     use rstest::rstest;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
@@ -486,6 +540,29 @@ mod tests {
         drop(buffer);
         assert_eq!(state.deallocations.load(Ordering::Relaxed), 0);
         drop(view);
+        assert_eq!(state.deallocations.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "arrow")]
+    #[vortex_hegel::test]
+    #[cfg_attr(miri, ignore)]
+    fn arrow_export_releases_allocation_once(tc: TestCase) {
+        let bytes = tc.draw(gs::binary().min_size(1));
+        let start = tc.draw(gs::integers::<usize>().max_value(bytes.len() - 1));
+        let allocator = TrackingAllocator::default();
+        let state = Arc::clone(&allocator.state);
+        let buf = BufferAllocatorRef::new(allocator)
+            .copy_from(&bytes)
+            .freeze();
+        let view = buf.slice(start..).into_arrow_buffer();
+        let tail = view.slice(tc.draw(gs::integers::<usize>().max_value(view.len())));
+        let mut views = vec![view.clone(), view, tail, buf.into_arrow_buffer()];
+        assert_eq!(state.allocations.load(Ordering::Relaxed), 1);
+        while !views.is_empty() {
+            assert_eq!(state.deallocations.load(Ordering::Relaxed), 0);
+            let next = tc.draw(gs::integers::<usize>().max_value(views.len() - 1));
+            drop(views.swap_remove(next));
+        }
         assert_eq!(state.deallocations.load(Ordering::Relaxed), 1);
     }
 

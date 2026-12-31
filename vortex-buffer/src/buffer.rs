@@ -11,7 +11,6 @@ use std::hash::Hasher;
 use std::ops::Deref;
 use std::ops::RangeBounds;
 use std::ptr::NonNull;
-use std::sync::Arc;
 
 use bytes::Buf;
 use bytes::Bytes;
@@ -24,6 +23,7 @@ use crate::BufferAllocatorRef;
 use crate::BufferBacking;
 use crate::BufferMut;
 use crate::ByteBuffer;
+use crate::SharedBacking;
 use crate::debug::TruncatedDebug;
 use crate::trusted_len::TrustedLen;
 
@@ -60,7 +60,7 @@ pub struct Buffer<T> {
     /// The minimum alignment promised for `ptr` and preserved by aligned slices.
     pub(crate) alignment: Alignment,
     /// Shared ownership of the storage containing `ptr`, if any; `Buffer::empty` has no backing.
-    pub(crate) backing: Option<Arc<BufferBacking>>,
+    pub(crate) backing: Option<SharedBacking>,
 }
 
 // SAFETY: Buffer is an immutable view over backing memory. Its pointer remains valid while the
@@ -123,7 +123,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Owned(allocation))),
+            backing: Some(SharedBacking::new(BufferBacking::Owned(allocation))),
         }
     }
 
@@ -138,7 +138,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Bytes(bytes))),
+            backing: Some(SharedBacking::new(BufferBacking::Bytes(bytes))),
         }
     }
 
@@ -157,7 +157,7 @@ impl<T> Buffer<T> {
             ptr,
             length,
             alignment,
-            backing: Some(Arc::new(BufferBacking::Arrow(arrow))),
+            backing: Some(SharedBacking::new(BufferBacking::Arrow(arrow))),
         }
     }
 
@@ -438,7 +438,7 @@ impl<T> Buffer<T> {
         let Some(backing) = self.backing.as_mut() else {
             return Some(&mut []);
         };
-        let owned = matches!(Arc::get_mut(backing)?, BufferBacking::Owned(_));
+        let owned = matches!(backing.get_mut()?, BufferBacking::Owned(_));
         owned.then(|| unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.length) })
     }
 
@@ -607,13 +607,13 @@ impl<T> Buffer<T> {
     /// Returns the underlying bytes without copying.
     pub fn into_bytes(self) -> Bytes {
         if let Some(backing) = self.backing.as_ref()
-            && let BufferBacking::Bytes(bytes) = backing.as_ref()
+            && let BufferBacking::Bytes(bytes) = &**backing
         {
             let offset = self.ptr.cast::<u8>().addr().get() - bytes.as_ptr().addr();
             let length = self.length * size_of::<T>();
-            if offset == 0 && length == bytes.len() && Arc::strong_count(backing) == 1 {
+            if offset == 0 && length == bytes.len() && backing.strong_count() == 1 {
                 return match self.backing {
-                    Some(backing) => match Arc::try_unwrap(backing) {
+                    Some(backing) => match backing.try_unwrap() {
                         Ok(BufferBacking::Bytes(bytes)) => bytes,
                         _ => unreachable!(),
                     },
@@ -653,7 +653,7 @@ impl<T> Buffer<T> {
         let Some(backing) = backing else {
             return Ok(BufferMut::empty_aligned(alignment));
         };
-        if !matches!(backing.as_ref(), BufferBacking::Owned(_)) {
+        if !matches!(*backing, BufferBacking::Owned(_)) {
             return Err(Self {
                 ptr,
                 length,
@@ -661,7 +661,7 @@ impl<T> Buffer<T> {
                 backing: Some(backing),
             });
         }
-        match Arc::try_unwrap(backing) {
+        match backing.try_unwrap() {
             Ok(BufferBacking::Owned(allocation)) => {
                 let offset = ptr.addr().get() - allocation.ptr().addr().get();
                 let capacity = if allocation.size() == 0 {
@@ -874,7 +874,7 @@ where
                     .vortex_expect("a Vec always has a non-null pointer"),
                 length,
                 alignment,
-                backing: Some(Arc::new(BufferBacking::External {
+                backing: Some(SharedBacking::new(BufferBacking::External {
                     _owner: Box::new(value),
                 })),
             }
@@ -927,7 +927,7 @@ impl Buf for ByteBuffer {
 struct BufferBytesOwner {
     ptr: NonNull<u8>,
     length: usize,
-    backing: Arc<BufferBacking>,
+    backing: SharedBacking,
 }
 
 // SAFETY: the owner exposes immutable initialized bytes and keeps their backing live.
@@ -1276,19 +1276,19 @@ mod test {
     #[test]
     fn external_try_into_mut_preserves_backing() {
         let buffer = ByteBuffer::from(Bytes::from_static(&[1, 2, 3, 4]));
-        let Some(original_backing) = buffer.backing.as_ref() else {
+        let Some(original_backing) = buffer.backing.as_deref() else {
             panic!("external buffer has no backing")
         };
-        let backing = Arc::as_ptr(original_backing);
+        let backing = std::ptr::from_ref(original_backing);
 
         let Err(buffer) = buffer.try_into_mut() else {
             panic!("external buffer became mutable")
         };
 
-        let Some(new_backing) = buffer.backing.as_ref() else {
+        let Some(new_backing) = buffer.backing.as_deref() else {
             panic!("external buffer has no backing")
         };
-        assert_eq!(Arc::as_ptr(new_backing), backing);
+        assert_eq!(std::ptr::from_ref(new_backing), backing);
     }
 
     #[test]
@@ -1815,14 +1815,14 @@ mod test {
         let base = ByteBuffer::copy_from_aligned([0u8; 8], Alignment::new(8));
         let mut empty_unaligned = base.slice_unaligned(1..5);
         empty_unaligned.clear();
-        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 2);
+        assert_eq!(base.backing.as_ref().unwrap().strong_count(), 2);
 
         let typed = Buffer::<u32>::from_byte_buffer_aligned(empty_unaligned, alignment);
         assert!(typed.is_empty());
         assert_eq!(typed.alignment(), alignment);
         assert!(typed.is_aligned(alignment));
         assert!(typed.backing.is_none());
-        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 1);
+        assert_eq!(base.backing.as_ref().unwrap().strong_count(), 1);
     }
 
     #[rstest]
@@ -1835,14 +1835,14 @@ mod test {
     ) {
         let base = ByteBuffer::copy_from_aligned(vec![1u8; len], alignment);
         let mut cursor = base.clone();
-        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 2);
+        assert_eq!(base.backing.as_ref().unwrap().strong_count(), 2);
 
         cursor.advance(len);
         assert!(cursor.is_empty());
         assert_eq!(cursor.alignment(), alignment);
         assert!(cursor.is_aligned(alignment));
         assert!(cursor.backing.is_none());
-        assert_eq!(Arc::strong_count(base.backing.as_ref().unwrap()), 1);
+        assert_eq!(base.backing.as_ref().unwrap().strong_count(), 1);
 
         let typed = Buffer::<u32>::from_byte_buffer(cursor);
         assert!(typed.is_empty());
@@ -1861,7 +1861,7 @@ mod test {
         assert_eq!(empty.alignment(), Alignment::new(64));
         assert!(empty.is_aligned(Alignment::new(64)));
         assert!(empty.backing.is_none());
-        assert_eq!(Arc::strong_count(buf.backing.as_ref().unwrap()), 1);
+        assert_eq!(buf.backing.as_ref().unwrap().strong_count(), 1);
         assert!(buf.try_into_mut().is_ok());
     }
 
