@@ -242,7 +242,9 @@ public final class VortexWriter implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("writer already closed");
         }
-        if (!arrowSchema.equals(root.getSchema())) {
+        // `VectorSchemaRoot.create(schema, allocator)` drops top-level schema custom metadata, and
+        // native batch writes only use the schema's fields.
+        if (!arrowSchema.getFields().equals(root.getSchema().getFields())) {
             throw new IOException("batch schema does not match writer schema");
         }
         try (ArrowArray array = ArrowArray.allocateNew(allocator)) {
