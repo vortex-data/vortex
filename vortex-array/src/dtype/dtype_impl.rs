@@ -10,6 +10,7 @@ use std::sync::Arc;
 use DType::*;
 use itertools::Itertools;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 
 use super::DType;
@@ -184,6 +185,47 @@ impl DType {
             Union(variants, _) => variants.hash_ignore_nullability(state),
             Extension(ext) => ext.hash_ignore_nullability(state),
         }
+    }
+
+    /// Validates that every [`DType::Struct`] in this type tree has unique sibling field names.
+    ///
+    /// Older Vortex files may contain duplicate struct field names. Engines that require unique
+    /// names can call this method explicitly before binding or scanning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any struct in the type tree contains duplicate sibling field names.
+    pub fn validate_unique_field_names(&self) -> VortexResult<()> {
+        match self {
+            Struct(fields, _) => {
+                vortex_ensure!(
+                    fields.nfields() <= 1 || fields.names().iter().all_unique(),
+                    "struct field names must be unique, got {self}"
+                );
+                for field_dtype in fields.field_dtypes() {
+                    field_dtype.validate_unique_field_names()?;
+                }
+            }
+            List(elem, _) | FixedSizeList(elem, ..) => {
+                elem.validate_unique_field_names()?;
+            }
+            Map(map_dtype, _) => {
+                map_dtype.key_dtype().validate_unique_field_names()?;
+                map_dtype.value_dtype().validate_unique_field_names()?;
+            }
+            Union(variants, _) => {
+                for variant_dtype in variants.variants() {
+                    variant_dtype.validate_unique_field_names()?;
+                }
+            }
+            Extension(ext_dtype) => {
+                ext_dtype.storage_dtype().validate_unique_field_names()?;
+            }
+            Null | Bool(_) | Primitive(..) | Decimal(..) | Utf8(_) | Binary(_)
+            | FixedSizeBinary(..) | Variant(_) => {}
+        }
+
+        Ok(())
     }
 
     /// Returns `true` if `self` is a subset type of `other, otherwise `false`.
@@ -845,5 +887,64 @@ mod tests {
     #[should_panic(expected = "DType::Null cannot be made non-nullable")]
     fn null_as_nonnullable_panics() {
         DType::Null.as_nonnullable();
+    }
+
+    #[test]
+    fn validate_unique_field_names_accepts_valid_dtypes() -> VortexResult<()> {
+        let i32_dt = DType::Primitive(PType::I32, NonNullable);
+        DType::struct_([] as [(&str, DType); 0], NonNullable).validate_unique_field_names()?;
+        DType::struct_([("a", i32_dt.clone())], NonNullable).validate_unique_field_names()?;
+
+        let nested = DType::struct_(
+            [
+                ("a", i32_dt.clone()),
+                (
+                    "b",
+                    DType::list(
+                        DType::struct_([("a", i32_dt.clone())], Nullable),
+                        NonNullable,
+                    ),
+                ),
+                (
+                    "m",
+                    DType::map(
+                        DType::struct_([("a", i32_dt.clone())], NonNullable),
+                        DType::struct_([("a", i32_dt)], Nullable),
+                        false,
+                        NonNullable,
+                    )?,
+                ),
+            ],
+            NonNullable,
+        );
+        nested.validate_unique_field_names()
+    }
+
+    #[test]
+    fn validate_unique_field_names_rejects_duplicates() -> VortexResult<()> {
+        let i32_dt = DType::Primitive(PType::I32, NonNullable);
+        let dup = DType::struct_([("x", i32_dt.clone()), ("x", i32_dt.clone())], NonNullable);
+
+        let err = dup.validate_unique_field_names().unwrap_err().to_string();
+        assert!(err.contains("struct field names must be unique, got {x=i32, x=i32}"));
+
+        let invalid = [
+            DType::struct_([("nested", dup.clone())], NonNullable),
+            DType::list(dup.clone(), NonNullable),
+            DType::FixedSizeList(Arc::new(dup.clone()), 2, NonNullable),
+            DType::map(dup.clone(), i32_dt.clone(), false, NonNullable)?,
+            DType::map(i32_dt, dup.clone(), false, NonNullable)?,
+            DType::Union(
+                UnionVariants::new(["v"].into(), vec![dup.clone()])?,
+                NonNullable,
+            ),
+            DType::Extension(extension_dtype(vec![], dup)?),
+        ];
+
+        for dtype in invalid {
+            assert!(dtype.validate_unique_field_names().is_err());
+        }
+
+        Ok(())
     }
 }
