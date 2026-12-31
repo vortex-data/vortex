@@ -4488,6 +4488,14 @@ async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
     Ok(())
 }
 
+async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
+    file.scan()?
+        .with_filter(bind_scan_expr(file, predicate))
+        .into_array_stream()?
+        .read_all()
+        .await
+}
+
 /// Only the second `request` has its own statistics entry. The first inherits nullability from
 /// `outer` when read, so checking the expression's type cannot tell the two apart.
 #[tokio::test]
@@ -4551,14 +4559,6 @@ async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
         }
     }
     Ok(())
-}
-
-async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
-    file.scan()?
-        .with_filter(bind_scan_expr(file, predicate))
-        .into_array_stream()?
-        .read_all()
-        .await
 }
 
 /// A field name resolves to the first field that has it, so pruning must use that field's
