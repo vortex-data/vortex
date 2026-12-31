@@ -4502,6 +4502,14 @@ async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
     Ok(())
 }
 
+async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
+    file.scan()?
+        .with_filter(bind_scan_expr(file, predicate))
+        .into_array_stream()?
+        .read_all()
+        .await
+}
+
 #[derive(Clone, Copy, Debug, hegel::DefaultGenerator)]
 enum PresenceStats {
     Counts,
@@ -4781,14 +4789,6 @@ async fn test_can_prune_presence_duplicate_structs(tc: TestCase) {
     ] {
         assert_scan_matches(&input, &file, predicate).await;
     }
-}
-
-async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
-    file.scan()?
-        .with_filter(bind_scan_expr(file, predicate))
-        .into_array_stream()?
-        .read_all()
-        .await
 }
 
 /// A field name resolves to the first field that has it, so pruning must use that field's

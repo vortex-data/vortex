@@ -71,7 +71,14 @@ pub struct FileStatistics {
 struct PathIndex {
     /// Nested layouts omit some fields, so the first entry for a path may belong to a later sibling.
     nested_dtype: Option<DType>,
+    /// Maps each path to its first valid index in [`FileStatistics::paths`].
     entries: OnceLock<HashMap<FieldPath, usize>>,
+}
+
+fn has_duplicate_names(dtype: &DType) -> bool {
+    dtype.as_struct_fields_opt().is_some_and(|fields| {
+        !fields.names().iter().all_unique() || fields.field_dtypes().any(has_duplicate_names)
+    })
 }
 
 impl FileStatistics {
@@ -342,22 +349,21 @@ impl FileStatistics {
     /// has no entry, a later field's statistics cannot stand in for it.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
         let index = self.path_index.entries.get_or_init(|| {
-            self.paths
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, p)| (p, i))
-                .rev()
-                .collect()
+            let mut index = HashMap::with_capacity(self.paths.len());
+            for (i, path) in self.paths.iter().enumerate() {
+                index.entry(path.clone()).or_insert(i);
+            }
+            if let Some(root) = &self.path_index.nested_dtype
+                && has_duplicate_names(root)
+            {
+                // A non-nullable struct has no entry of its own, even under a nullable parent.
+                index.retain(|path, i| {
+                    path.resolve(root.clone()).as_ref() == Some(&self.dtypes[*i])
+                });
+            }
+            index
         });
-        let (stats, dtype) = self.get(*index.get(path)?);
-        // A non-nullable struct has no entry of its own, even under a nullable parent.
-        if let Some(root) = &self.path_index.nested_dtype
-            && path.resolve(root.clone())? != *dtype
-        {
-            return None;
-        }
-        Some((stats, dtype))
+        Some(self.get(*index.get(path)?))
     }
 }
 
