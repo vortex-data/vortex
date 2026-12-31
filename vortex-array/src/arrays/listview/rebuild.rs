@@ -355,7 +355,7 @@ impl ListViewArray {
                 offsets_canonical.as_slice::<O>(),
                 sizes_slice,
                 &validity,
-                n_elements.as_(),
+                self.elements().len(),
             )
         });
 
