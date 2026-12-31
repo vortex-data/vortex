@@ -8,6 +8,8 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use arrow_array::Int32Array;
+use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use divan::Bencher;
@@ -25,6 +27,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
@@ -791,6 +794,45 @@ fn decimal_export(bencher: Bencher, case: DecimalExportCase) {
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .input_counter(|(array, _)| ItemsCount::new(array.len()))
         .bench_values(|(array, mut ctx)| array.execute_arrow(Some(&field), &mut ctx).unwrap());
+}
+
+/// Filtered rows repeatedly reference the same short lists, with gaps between them.
+#[divan::bench]
+fn sparse_listview_export(bencher: Bencher) {
+    let elements = PrimitiveArray::from_iter(0i32..65_536).into_array();
+    let offsets = PrimitiveArray::from_iter((0..256).map(|row| (row % 32) * 256)).into_array();
+    let codes = PrimitiveArray::from_iter((0u8..4).cycle().take(256)).into_array();
+    let lengths = PrimitiveArray::from_iter(14i32..18).into_array();
+    let mut setup = SESSION.create_execution_ctx();
+    let mut input = || {
+        // A cloned sizes array would share the sum cached by the first export.
+        let sizes = DictArray::try_new(codes.clone(), lengths.clone()).unwrap();
+        let array = ListViewArray::new(
+            elements.clone(),
+            offsets.clone(),
+            sizes.into_array(),
+            Validity::NonNullable,
+            &mut setup,
+        )
+        .into_array();
+        mark_decoded(&array);
+        array
+    };
+    let item = Field::new("item", DataType::Int32, false);
+    let field = Field::new("value", DataType::ListView(Arc::new(item)), false);
+    let mut ctx = SESSION.create_execution_ctx();
+    let output = input().execute_arrow(Some(&field), &mut ctx).unwrap();
+    assert_eq!(output.len(), 256);
+    for (row, list) in (0..256).zip(output.as_list_view::<i32>().iter()) {
+        let start = (row % 32) * 256;
+        let expected = Int32Array::from_iter_values(start..start + 14 + row % 4);
+        assert_eq!(list.unwrap().as_ref(), &expected);
+    }
+
+    bencher
+        .counter(ItemsCount::new(output.len()))
+        .with_inputs(input)
+        .bench_local_values(|array| array.execute_arrow(Some(&field), &mut ctx).unwrap());
 }
 
 #[allow(non_snake_case)]

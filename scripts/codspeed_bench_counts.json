@@ -50,7 +50,7 @@
     "interleave": 18,
     "kleene_bool": 14,
     "listview_builder_extend": 4,
-    "listview_rebuild": 9,
+    "listview_rebuild": 10,
     "patches_lookup": 10,
     "piecewise_sequence_take_primitive": 10,
     "primitive_majority_candidate": 3,
