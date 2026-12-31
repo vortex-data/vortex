@@ -9,6 +9,7 @@ mod slice;
 mod tests;
 
 use num_traits::AsPrimitive;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::Buffer;
 use vortex_error::VortexResult;
@@ -29,8 +30,10 @@ use crate::ExecutionResult;
 use crate::IntoArray;
 use crate::array::VTable;
 use crate::array::with_empty_buffers;
+use crate::arrays::BitmapIndices;
 use crate::arrays::Bool;
 use crate::arrays::BoolArray;
+use crate::arrays::Constant;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool::BoolArrayExt;
@@ -44,6 +47,11 @@ use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::arrays::patched::PatchedData;
 use crate::arrays::patched::PatchedSlots;
 use crate::arrays::patched::PatchedSlotsView;
+use crate::arrays::patched::bitmap::apply_bitmap_patch_block;
+use crate::arrays::patched::bitmap::execute_bool_bitmap_replace;
+use crate::arrays::patched::bitmap::execute_constant_bitmap_primitive;
+use crate::arrays::patched::bitmap::execute_primitive_bitmap_replace;
+use crate::arrays::patched::indices::try_bitmap_patch_view;
 use crate::arrays::patched::indices::visit_array_chunks;
 use crate::arrays::patched::indices::visit_positions;
 use crate::block::BLOCK_LEN;
@@ -135,6 +143,37 @@ impl VTable for Patched {
         let (PatchStrategy::Bool(BoolPatchStrategy::Replace)
         | PatchStrategy::Integer(IntegerPatchStrategy::Replace)
         | PatchStrategy::Float(FloatPatchStrategy::Replace)) = array.strategy();
+
+        if array.patch_indices().is::<BitmapIndices>()
+            && let Some(bm) = try_bitmap_patch_view(array.as_view(), ctx)?
+        {
+            if array.dtype().is_boolean() {
+                let array = require_child!(
+                    array,
+                    array.patch_values(),
+                    PatchedSlots::PATCH_VALUES => Bool
+                );
+                let array = require_spine!(array, array.inner(), PatchedSlots::INNER => Bool);
+                return Ok(ExecutionResult::done(execute_bool_bitmap_replace(
+                    array, bm,
+                )?));
+            }
+            let array = require_child!(
+                array,
+                array.patch_values(),
+                PatchedSlots::PATCH_VALUES => Primitive
+            );
+            if array.inner().is::<Constant>() {
+                return Ok(ExecutionResult::done(execute_constant_bitmap_primitive(
+                    array, bm,
+                )?));
+            }
+            let array = require_spine!(array, array.inner(), PatchedSlots::INNER => Primitive);
+            return Ok(ExecutionResult::done(execute_primitive_bitmap_replace(
+                array, bm,
+            )?));
+        }
+
         let array =
             require_child!(array, array.patch_indices(), PatchedSlots::PATCH_INDICES => Primitive);
         if array.dtype().is_boolean() {
@@ -189,15 +228,23 @@ impl VTable for Patched {
         let (PatchStrategy::Bool(BoolPatchStrategy::Replace)
         | PatchStrategy::Integer(IntegerPatchStrategy::Replace)
         | PatchStrategy::Float(FloatPatchStrategy::Replace)) = array.strategy();
-        let indices = array
-            .patch_indices()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)?
-            .to_buffer::<u16>();
         let offsets = decode_sorted_positions(array.patch_chunk_offsets(), ctx)?;
-        if !array.checked_positions() {
-            visit_positions(array, &indices, &offsets, |_, _| {})?;
-        }
+        let positions = if let Some(bm) = try_bitmap_patch_view(array, ctx)? {
+            PatchPositions::Bitmap {
+                bits: bm.bits,
+                start_pos: bm.start_pos,
+            }
+        } else {
+            let indices = array
+                .patch_indices()
+                .clone()
+                .execute::<PrimitiveArray>(ctx)?
+                .to_buffer::<u16>();
+            if !array.checked_positions() {
+                visit_positions(array, &indices, &offsets, |_, _| {})?;
+            }
+            PatchPositions::Local(indices)
+        };
         let values = array
             .patch_values()
             .clone()
@@ -205,7 +252,7 @@ impl VTable for Patched {
         let valid = values.validity()?.execute_mask(values.len(), ctx)?;
         match_each_native_ptype!(array.dtype().as_ptype(), |T| {
             Ok(Some(Box::new(PatchReplace {
-                indices,
+                positions,
                 offsets,
                 values: values.to_buffer::<T>(),
                 valid,
@@ -215,11 +262,17 @@ impl VTable for Patched {
     }
 }
 
+#[derive(Clone)]
+enum PatchPositions {
+    Local(Buffer<u16>),
+    Bitmap { bits: BitBuffer, start_pos: usize },
+}
+
 /// Patched's block op: writes each patch's value and validity over the rows it replaces, in row
 /// order. A block source may absorb it to patch the values it decodes in the same pass.
 #[derive(Clone)]
 pub struct PatchReplace<T: NativePType> {
-    indices: Buffer<u16>,
+    positions: PatchPositions,
     offsets: Buffer<u64>,
     values: Buffer<T>,
     valid: Mask,
@@ -229,26 +282,43 @@ pub struct PatchReplace<T: NativePType> {
 impl<T: NativePType> PatchReplace<T> {
     /// Patch `values` and `validity`, the rows from `start` on.
     pub fn apply(&self, start: usize, values: &mut [T], validity: &mut BlockValidity<'_>) {
-        let begin = self.offset + start;
-        let end = begin + values.len();
-        let keep_validity = validity.known_all_valid() && self.valid.all_true();
+        match &self.positions {
+            PatchPositions::Bitmap { bits, start_pos } => {
+                apply_bitmap_patch_block(
+                    bits,
+                    *start_pos,
+                    &self.offsets,
+                    &self.values,
+                    &self.valid,
+                    self.offset,
+                    start,
+                    values,
+                    validity,
+                );
+            }
+            PatchPositions::Local(indices) => {
+                let begin = self.offset + start;
+                let end = begin + values.len();
+                let keep_validity = validity.known_all_valid() && self.valid.all_true();
 
-        // A block usually spans one patch chunk. A slice can straddle two.
-        for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
-            let lane = chunk - self.offset / PATCH_CHUNK_SIZE;
-            // Validated offsets index the patch values, so they fit usize.
-            let first: usize = self.offsets[lane].as_();
-            let last = self
-                .offsets
-                .get(lane + 1)
-                .map_or(self.indices.len(), |n| n.as_());
-            let base = chunk * PATCH_CHUNK_SIZE;
-            for (i, &index) in self.indices[first..last].iter().enumerate() {
-                let row = base + usize::from(index);
-                if (begin..end).contains(&row) {
-                    values[row - begin] = self.values[first + i];
-                    if !keep_validity {
-                        validity.set(row - begin, self.valid.value(first + i));
+                // A block usually spans one patch chunk. A slice can straddle two.
+                for chunk in begin / PATCH_CHUNK_SIZE..end.div_ceil(PATCH_CHUNK_SIZE) {
+                    let lane = chunk - self.offset / PATCH_CHUNK_SIZE;
+                    // Validated offsets index the patch values, so they fit usize.
+                    let first: usize = self.offsets[lane].as_();
+                    let last = self
+                        .offsets
+                        .get(lane + 1)
+                        .map_or(indices.len(), |n| n.as_());
+                    let base = chunk * PATCH_CHUNK_SIZE;
+                    for (i, &index) in indices[first..last].iter().enumerate() {
+                        let row = base + usize::from(index);
+                        if (begin..end).contains(&row) {
+                            values[row - begin] = self.values[first + i];
+                            if !keep_validity {
+                                validity.set(row - begin, self.valid.value(first + i));
+                            }
+                        }
                     }
                 }
             }

@@ -19,9 +19,11 @@ use crate::ArrayPlugin;
 use crate::ArrayRef;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::arrays::BitmapIndices;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RunEnd;
 use crate::arrays::patched::FloatPatchStrategy;
 use crate::arrays::patched::PatchStrategy;
 use crate::arrays::patched::Patched;
@@ -392,5 +394,222 @@ fn nullable_boolean_replacements_patch_values_and_validity() -> VortexResult<()>
         BoolArray::from_iter([Some(false), Some(true), None, Some(false)]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[test]
+fn bitmap_indices_patched_constant_slice_and_probe() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    session.arrays().register(Patched);
+    session.arrays().register(BitmapIndices);
+    let mut ctx = session.create_execution_ctx();
+
+    // Patched(Constant(0.0f32), BitmapIndices) preserving -0.0, all-ones 64-bit word, and slice.
+    let len = 2500usize;
+    let mut expected_f32 = vec![0.0f32; len];
+    let mut mask_bools = vec![false; len];
+    let mut nz_vals = Vec::new();
+    for i in 0..len {
+        if i == 7 {
+            mask_bools[i] = true;
+            expected_f32[i] = f32::from_bits(0x8000_0000);
+            nz_vals.push(expected_f32[i]);
+        } else if (128..256).contains(&i) || i.is_multiple_of(3) {
+            mask_bools[i] = true;
+            expected_f32[i] = (i as f32) * 0.25 + 1.0;
+            nz_vals.push(expected_f32[i]);
+        }
+    }
+    let bitmap = BoolArray::from_iter(mask_bools).into_array();
+    let patched_const = Patched::from_bitmap(
+        ConstantArray::new(0.0f32, len).into_array(),
+        bitmap,
+        PrimitiveArray::from_iter(nz_vals).into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    assert!(
+        patched_const
+            .as_::<Patched>()
+            .patch_indices()
+            .is::<BitmapIndices>()
+    );
+
+    let decoded_full = patched_const.clone().execute::<PrimitiveArray>(&mut ctx)?;
+    assert_eq!(decoded_full.as_slice::<f32>()[7].to_bits(), 0x8000_0000);
+    let expected_arr = PrimitiveArray::from_iter(expected_f32).into_array();
+    assert_arrays_eq!(decoded_full.into_array(), expected_arr, &mut ctx);
+
+    // Mid-chunk slice + wire round-trip + repeated probe.
+    let slice_range = 1005..2100;
+    let sliced = <Patched as SliceKernel>::slice(
+        patched_const.as_::<Patched>(),
+        slice_range.clone(),
+        &mut ctx,
+    )?
+    .unwrap();
+    assert!(
+        sliced
+            .as_::<Patched>()
+            .patch_indices()
+            .is::<BitmapIndices>()
+    );
+
+    let wire = ArrayContext::empty().with_allowed_ids(
+        session
+            .arrays()
+            .registry()
+            .read(|map| map.keys().copied().collect()),
+    );
+    let mut bytes = ByteBufferMut::empty();
+    for buf in sliced.serialize(&wire, &session, &SerializeOptions::default())? {
+        bytes.extend_from_slice(&buf);
+    }
+    let roundtripped = SerializedArray::try_from(bytes.freeze())?.decode(
+        sliced.dtype(),
+        sliced.len(),
+        &ReadContext::new(wire.to_ids()),
+        &session,
+    )?;
+    assert!(
+        roundtripped
+            .as_::<Patched>()
+            .patch_indices()
+            .is::<BitmapIndices>()
+    );
+    let expected_slice = expected_arr.slice(slice_range)?;
+    let mut probe = roundtripped.repeated_probe();
+    for row in [0, 1, 19, 20, 1024, expected_slice.len() - 1] {
+        assert_eq!(
+            probe.execute_scalar(row, &mut ctx)?,
+            expected_slice.execute_scalar(row, &mut ctx)?
+        );
+    }
+    assert_arrays_eq!(roundtripped, expected_slice, &mut ctx);
+
+    // Null-fill Patched(Constant(null), BitmapIndices) + compressed RunEnd bitmap child.
+    let runend_mask = RunEnd::try_new(
+        buffer![500u64, 1500, 2200].into_array(),
+        BoolArray::from_iter([false, true, false]).into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    let null_patched = Patched::from_bitmap(
+        ConstantArray::new(
+            crate::scalar::Scalar::null(crate::dtype::DType::Primitive(
+                crate::dtype::PType::I32,
+                crate::dtype::Nullability::Nullable,
+            )),
+            2200,
+        )
+        .into_array(),
+        runend_mask,
+        PrimitiveArray::from_iter(0i32..1000).into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    let expected_null = PrimitiveArray::from_option_iter(
+        (0..2200i32).map(|i| (500..1500).contains(&i).then(|| i - 500)),
+    );
+    assert_arrays_eq!(null_patched.clone(), &expected_null, &mut ctx);
+    let null_slice =
+        <Patched as SliceKernel>::slice(null_patched.as_::<Patched>(), 490..1510, &mut ctx)?
+            .unwrap();
+    assert_arrays_eq!(null_slice, expected_null.slice(490..1510)?, &mut ctx);
+
+    Ok(())
+}
+
+#[test]
+fn bitmap_indices_patched_non_constant_block_op_and_bool() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+
+    let len = 2500usize;
+    let len_i32 = i32::try_from(len)?;
+    let mask_bools: Vec<bool> = (0..len)
+        .map(|i| (128..256).contains(&i) || i.is_multiple_of(3))
+        .collect();
+    let nz_count = mask_bools.iter().filter(|&&b| b).count();
+    let nz_i32 = i32::try_from(nz_count)?;
+    let bitmap = BoolArray::from_iter(mask_bools.iter().copied()).into_array();
+
+    // Non-constant Primitive inner + BitmapIndices.
+    let base_i32 = PrimitiveArray::from_iter((0..len_i32).map(|i| i * 3)).into_array();
+    let patched_prim = Patched::from_bitmap(
+        base_i32,
+        bitmap.clone(),
+        PrimitiveArray::from_iter((0..nz_i32).map(|i| -i - 1)).into_array(),
+        &mut ctx,
+    )?;
+    let mut expected_i32: Vec<i32> = (0..len_i32).map(|i| i * 3).collect();
+    let mut p = 0i32;
+    for (i, &set) in mask_bools.iter().enumerate() {
+        if set {
+            expected_i32[i] = -p - 1;
+            p += 1;
+        }
+    }
+    let expected_prim = PrimitiveArray::from_iter(expected_i32).into_array();
+    assert_arrays_eq!(patched_prim.into_array(), expected_prim, &mut ctx);
+
+    // Fused BlockProgram execution (RunEnd BlockSource + Patched::block_op with BitmapIndices).
+    let runend_inner = RunEnd::try_new(
+        buffer![700u64, 1400, len as u64].into_array(),
+        buffer![10i32, 20, 30].into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    let patched_runend = Patched::from_bitmap(
+        runend_inner,
+        bitmap.clone(),
+        PrimitiveArray::from_iter((0..nz_i32).map(|i| -i - 1)).into_array(),
+        &mut ctx,
+    )?;
+    let mut expected_runend: Vec<i32> = (0..len)
+        .map(|i| {
+            if i < 700 {
+                10
+            } else if i < 1400 {
+                20
+            } else {
+                30
+            }
+        })
+        .collect();
+    let mut rp = 0i32;
+    for (i, &set) in mask_bools.iter().enumerate() {
+        if set {
+            expected_runend[i] = -rp - 1;
+            rp += 1;
+        }
+    }
+    let runend_slice =
+        <Patched as SliceKernel>::slice(patched_runend.as_view(), 900..2100, &mut ctx)?.unwrap();
+    assert_arrays_eq!(
+        runend_slice,
+        PrimitiveArray::from_iter(expected_runend[900..2100].iter().copied()),
+        &mut ctx
+    );
+
+    // Patched(Bool, BitmapIndices).
+    let base_bool = BoolArray::from_iter((0..len).map(|i| i.is_multiple_of(2))).into_array();
+    let patched_bool = Patched::from_bitmap(
+        base_bool,
+        bitmap,
+        BoolArray::from_iter((0..nz_count).map(|i| i.is_multiple_of(5))).into_array(),
+        &mut ctx,
+    )?
+    .into_array();
+    let mut expected_bools: Vec<bool> = (0..len).map(|i| i.is_multiple_of(2)).collect();
+    let mut bp = 0usize;
+    for (i, &set) in mask_bools.iter().enumerate() {
+        if set {
+            expected_bools[i] = bp.is_multiple_of(5);
+            bp += 1;
+        }
+    }
+    assert_arrays_eq!(patched_bool, BoolArray::from_iter(expected_bools), &mut ctx);
+
     Ok(())
 }
