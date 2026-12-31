@@ -617,7 +617,7 @@ mod tests {
                 .as_ptr_range()
                 .contains(&child.values().as_ptr())
         );
-        let start = start as i32;
+        let start = i32::try_from(start)?;
         assert_eq!(
             view.values().to_data(),
             Int32Array::from_iter_values(start..start + 3).to_data()
