@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 
 use num_traits::ToPrimitive;
+use vortex_buffer::BitBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
@@ -12,13 +13,107 @@ use vortex_error::vortex_err;
 use crate::ArrayRef;
 use crate::ArrayView;
 use crate::ExecutionCtx;
+use crate::arrays::BitmapIndices;
+use crate::arrays::BoolArray;
 use crate::arrays::Patched;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::bitmap_indices::BitmapIndicesArrayExt;
+use crate::arrays::bitmap_indices::BitmapIndicesArraySlotsExt;
+use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::patched::PatchedArrayExt;
 use crate::arrays::patched::PatchedArraySlotsExt;
 use crate::match_each_unsigned_integer_ptype;
 use crate::patches::PATCH_CHUNK_SIZE;
+
+/// Decoded bitmap view for a [`Patched`] array whose `patch_indices` child is a chunk-relative
+/// [`BitmapIndices`] aligned with the array's physical row range.
+pub(super) struct BitmapPatchView {
+    pub(super) bits: BitBuffer,
+    pub(super) start_pos: usize,
+}
+
+/// Returns a validated [`BitmapPatchView`] when `array.patch_indices()` is a chunk-relative
+/// [`BitmapIndices`] (`modulus == PATCH_CHUNK_SIZE`) contained within `array`'s physical row
+/// range, avoiding materialization of `u16` patch positions.
+pub(super) fn try_bitmap_patch_view(
+    array: ArrayView<'_, Patched>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<BitmapPatchView>> {
+    let Some(bm) = array.patch_indices().as_opt::<BitmapIndices>() else {
+        return Ok(None);
+    };
+    if usize::try_from(bm.modulus()).ok() != Some(PATCH_CHUNK_SIZE) {
+        return Ok(None);
+    }
+    let Ok(start_pos) = usize::try_from(bm.start_pos()) else {
+        return Ok(None);
+    };
+    let end_pos = match start_pos.checked_add(bm.bitmap().len()) {
+        Some(end) => end,
+        None => return Ok(None),
+    };
+    let array_end = array.offset + array.len();
+    if start_pos < array.offset || end_pos > array_end {
+        return Ok(None);
+    }
+
+    let bool_arr = bm.bitmap().clone().execute::<BoolArray>(ctx)?;
+    let bits = bool_arr.to_bit_buffer();
+
+    if !array.checked_positions() {
+        let offsets = array
+            .patch_chunk_offsets()
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?;
+        match_each_unsigned_integer_ptype!(offsets.ptype(), |I| {
+            validate_bitmap_chunk_offsets(array, &bits, start_pos, offsets.as_slice::<I>())?;
+        });
+        array.share_position_check().store(true, Ordering::Relaxed);
+    }
+
+    Ok(Some(BitmapPatchView { bits, start_pos }))
+}
+
+fn validate_bitmap_chunk_offsets(
+    array: ArrayView<'_, Patched>,
+    bits: &BitBuffer,
+    start_pos: usize,
+    starts: &[impl ToPrimitive],
+) -> VortexResult<()> {
+    let offset = array.offset;
+    let end = offset + array.len();
+    let first_chunk = offset / PATCH_CHUNK_SIZE;
+    let num_chunks = end.div_ceil(PATCH_CHUNK_SIZE) - first_chunk;
+    vortex_ensure_eq!(starts.len(), num_chunks);
+    vortex_ensure!(starts.first().and_then(ToPrimitive::to_usize) == Some(0));
+
+    let bit_end = start_pos + bits.len();
+    let mut running = 0usize;
+    for (chunk, start) in starts.iter().enumerate() {
+        let expected = start
+            .to_usize()
+            .ok_or_else(|| vortex_err!("Chunk offset exceeds usize"))?;
+        vortex_ensure_eq!(
+            running,
+            expected,
+            "BitmapIndices chunk offset disagrees with bitmap popcount"
+        );
+        let chunk_begin = (first_chunk + chunk) * PATCH_CHUNK_SIZE;
+        let chunk_end = chunk_begin + PATCH_CHUNK_SIZE;
+        let ov_begin = chunk_begin.max(start_pos);
+        let ov_end = chunk_end.min(bit_end);
+        if ov_begin < ov_end {
+            running += bits.count_range(ov_begin - start_pos, ov_end - start_pos);
+        }
+    }
+    vortex_ensure_eq!(
+        running,
+        array.patch_indices().len(),
+        "BitmapIndices true count disagrees with Patched patch count"
+    );
+    Ok(())
+}
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -57,6 +152,9 @@ pub(super) fn ensure_positions(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<()> {
     if !array.checked_positions() {
+        if try_bitmap_patch_view(array, ctx)?.is_some() {
+            return Ok(());
+        }
         visit_array_chunks(array, ctx, |_, _| {})?;
     }
     Ok(())
@@ -97,6 +195,19 @@ pub(super) fn lower_bound(
     let row = array.offset + index;
     let chunk = row / PATCH_CHUNK_SIZE - array.offset / PATCH_CHUNK_SIZE;
     let offsets = array.patch_chunk_offsets();
+    if let Some(bm) = try_bitmap_patch_view(array, ctx)? {
+        if row <= bm.start_pos {
+            return Ok(0);
+        }
+        if row >= bm.start_pos + bm.bits.len() {
+            return Ok(indices.len());
+        }
+        let lo = chunk_start(offsets, chunk, indices.len(), ctx)?;
+        let chunk_origin = (array.offset / PATCH_CHUNK_SIZE + chunk) * PATCH_CHUNK_SIZE;
+        let prefix_begin = chunk_origin.max(bm.start_pos) - bm.start_pos;
+        let prefix_end = row - bm.start_pos;
+        return Ok(lo + bm.bits.count_range(prefix_begin, prefix_end));
+    }
     let mut lo = chunk_start(offsets, chunk, indices.len(), ctx)?;
     let mut hi = chunk_start(offsets, chunk + 1, indices.len(), ctx)?;
     let needle = local_position(row as u64);

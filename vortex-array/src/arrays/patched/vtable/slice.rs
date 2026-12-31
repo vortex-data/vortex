@@ -10,6 +10,7 @@ use crate::ArrayRef;
 use crate::ArrayView;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::BitmapIndices;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::patched::Patched;
 use crate::arrays::patched::PatchedArrayExt;
@@ -53,10 +54,15 @@ impl SliceKernel for Patched {
                     .into_array()
             })
         };
-        let indices = array
-            .patch_indices()
-            .slice(first..last)?
-            .optimize_ctx(ctx)?;
+        let indices = if let Some(bm) = array.patch_indices().as_opt::<BitmapIndices>() {
+            <BitmapIndices as SliceKernel>::slice(bm, first..last, ctx)?
+                .unwrap_or_else(|| array.patch_indices().clone())
+        } else {
+            array
+                .patch_indices()
+                .slice(first..last)?
+                .optimize_ctx(ctx)?
+        };
         let values = array.patch_values().slice(first..last)?.optimize_ctx(ctx)?;
         Ok(Some(
             Patched::from_relative(

@@ -28,10 +28,15 @@ use crate::ExecutionCtx;
 use crate::IntoArray;
 use crate::array::TypedArrayRef;
 use crate::array_slots;
+use crate::arrays::BitmapIndices;
+use crate::arrays::BoolArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::bool::BoolArrayExt;
 use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
+use crate::dtype::PType;
 use crate::patches::PATCH_CHUNK_SIZE;
 use crate::patches::Patches;
 use crate::search_sorted::decode_sorted_positions;
@@ -295,6 +300,58 @@ impl Patched {
             patches.values().cast(dtype)?,
             offsets,
             offset,
+            strategy,
+            true,
+        )
+    }
+
+    /// Construct a [`PatchedArray`] whose patch positions are stored as a [`BitmapIndices`] array
+    /// over `bitmap` (`DType::Bool(NonNullable)`, length `inner.len()`), computing per-chunk
+    /// offsets directly from the bitmap without materializing integer positions.
+    pub fn from_bitmap(
+        inner: ArrayRef,
+        bitmap: ArrayRef,
+        values: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<PatchedArray> {
+        let dtype = inner.dtype().clone();
+        let strategy = PatchStrategy::replace(&dtype)?;
+        vortex_ensure_eq!(bitmap.dtype(), &DType::Bool(Nullability::NonNullable));
+        vortex_ensure_eq!(bitmap.len(), inner.len());
+        vortex_ensure!(dtype.eq_with_nullability_superset(values.dtype()));
+
+        let bool_arr = bitmap.clone().execute::<BoolArray>(ctx)?;
+        let bits = bool_arr.to_bit_buffer();
+        let len = inner.len();
+        let num_chunks = len.div_ceil(PATCH_CHUNK_SIZE);
+        let mut offsets = Vec::with_capacity(num_chunks);
+        let mut total = 0usize;
+        for chunk in 0..num_chunks {
+            offsets.push(total as u64);
+            let start = chunk * PATCH_CHUNK_SIZE;
+            let end = (start + PATCH_CHUNK_SIZE).min(len);
+            total += bits.count_range(start, end);
+        }
+        vortex_ensure_eq!(total, values.len());
+        vortex_ensure!((1..=len).contains(&total));
+
+        let indices = BitmapIndices::try_new(
+            bitmap,
+            DType::Primitive(PType::U16, Nullability::NonNullable),
+            total,
+            0,
+            u32::try_from(PATCH_CHUNK_SIZE)?,
+        )?
+        .into_array();
+        let offsets = PrimitiveArray::new(Buffer::from(offsets), Validity::NonNullable)
+            .narrow(ctx)?
+            .into_array();
+        Self::from_relative(
+            inner,
+            indices,
+            values.cast(dtype)?,
+            offsets,
+            0,
             strategy,
             true,
         )

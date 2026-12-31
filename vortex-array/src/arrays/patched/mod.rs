@@ -4,6 +4,7 @@
 //! A primitive base array with sorted replacement patches.
 
 mod array;
+mod bitmap;
 mod compute;
 mod indices;
 mod vtable;
