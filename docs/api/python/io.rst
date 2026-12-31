@@ -18,6 +18,7 @@ HTTP, S3, Google Cloud Storage, and Azure Blob Storage.
    ~vortex.io.read_url
    ~vortex.io.write
    ~vortex.io.write_to
+   ~vortex.io.VortexWriteOptions
 
 .. raw:: html
 
