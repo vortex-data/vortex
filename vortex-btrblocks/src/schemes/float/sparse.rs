@@ -7,8 +7,10 @@ use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
 use vortex_array::VTable;
+use vortex_array::arrays::BitmapIndices;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::patched::float_patches_id;
+use vortex_array::patches::PATCH_CHUNK_SIZE;
 use vortex_array::scalar::Scalar;
 use vortex_compressor::builtins::IntDictScheme;
 use vortex_compressor::scheme::ChildSelection;
@@ -42,6 +44,9 @@ pub struct NullDominatedSparseScheme;
 #[derive(Debug)]
 struct PatchedNullDominatedSparseScheme;
 
+#[derive(Debug)]
+struct BitmapPatchedNullDominatedSparseScheme;
+
 impl Scheme for NullDominatedSparseScheme {
     fn scheme_name(&self) -> &'static str {
         "vortex.float.sparse"
@@ -57,7 +62,11 @@ impl Scheme for NullDominatedSparseScheme {
 
     fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
         if allowed(&float_patches_id()) {
-            &PatchedNullDominatedSparseScheme
+            if allowed(&BitmapIndices.id()) {
+                &BitmapPatchedNullDominatedSparseScheme
+            } else {
+                &PatchedNullDominatedSparseScheme
+            }
         } else {
             self
         }
@@ -182,6 +191,78 @@ impl Scheme for PatchedNullDominatedSparseScheme {
             sparse.fill_scalar().clone(),
             sparse.len(),
             &sparse.patches(),
+            false,
+            exec_ctx,
+        )
+    }
+}
+
+impl Scheme for BitmapPatchedNullDominatedSparseScheme {
+    fn scheme_name(&self) -> &'static str {
+        NullDominatedSparseScheme.scheme_name()
+    }
+    fn matches(&self, canonical: &Canonical) -> bool {
+        NullDominatedSparseScheme.matches(canonical)
+    }
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+        NullDominatedSparseScheme.refine(allowed)
+    }
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        vec![float_patches_id(), Constant.id(), BitmapIndices.id()]
+    }
+    fn num_children(&self) -> usize {
+        NullDominatedSparseScheme.num_children()
+    }
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        NullDominatedSparseScheme.descendant_exclusions()
+    }
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        let len = data.array_len();
+        let stats = data.float_stats(exec_ctx);
+        let value_count = stats.value_count() as usize;
+        if value_count == 0 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let null_frac = stats.null_count() as f64 / len as f64;
+        if null_frac > 0.9 {
+            return NullDominatedSparseScheme.expected_compression_ratio(data, ctx, exec_ctx);
+        }
+        if null_frac <= 0.5 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        let elem_bytes = data.array_as_primitive().ptype().byte_width();
+        let uncompressed_bytes = len * elem_bytes + len.div_ceil(8);
+        let bitmap_bytes = len.div_ceil(8) + len.div_ceil(PATCH_CHUNK_SIZE) * 4;
+        let compressed_bytes = value_count * elem_bytes + bitmap_bytes;
+        if compressed_bytes == 0 || compressed_bytes * 10 >= uncompressed_bytes * 9 {
+            return CompressionEstimate::Verdict(EstimateVerdict::Skip);
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Ratio(
+            uncompressed_bytes as f64 / compressed_bytes as f64,
+        ))
+    }
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        _ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        let array = data.array();
+        let sparse = Sparse::encode(array, Some(Scalar::null(array.dtype().clone())), exec_ctx)?;
+        let Some(sparse) = sparse.as_opt::<Sparse>() else {
+            return Ok(Encoded::leaf(sparse));
+        };
+        encode_patched_constant(
+            &NullDominatedSparseScheme,
+            sparse.fill_scalar().clone(),
+            sparse.len(),
+            &sparse.patches(),
+            true,
             exec_ctx,
         )
     }
