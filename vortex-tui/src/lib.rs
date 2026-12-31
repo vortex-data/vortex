@@ -156,8 +156,48 @@ mod native_cli {
 
     #[cfg(test)]
     mod tests {
+        use std::ffi::OsString;
+        use std::sync::Arc;
+
+        use arrow_array::ArrayRef;
+        use arrow_array::Int64Array;
+        use arrow_array::RecordBatch;
+        use parquet::arrow::ArrowWriter;
         use vortex::VortexSessionDefault;
+        use vortex::buffer::ByteBuffer;
+        use vortex::file::OpenOptionsSessionExt;
+        use vortex::io::session::RuntimeSessionExt;
         use vortex::session::VortexSession;
+
+        #[tokio::test]
+        async fn convert_preserves_content_defined_boundaries() -> anyhow::Result<()> {
+            let session = VortexSession::default().with_tokio();
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("rows.parquet");
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..50_000i64));
+            let batch = RecordBatch::try_from_iter([("id", values)])?;
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
+            writer.write(&batch)?;
+            writer.close()?;
+
+            for compact in [false, true] {
+                let mut args = vec!["vx", "convert", "--quiet", "--content-defined-chunking"];
+                if compact {
+                    args.extend(["--strategy", "compact"]);
+                }
+                let args = args
+                    .into_iter()
+                    .map(OsString::from)
+                    .chain([path.clone().into_os_string()]);
+                super::launch_from(&session, args).await?;
+                let bytes = ByteBuffer::from(std::fs::read(path.with_extension("vortex"))?);
+                let file = session.open_options().open_buffer(bytes)?;
+                // The first GEAR cut is inside a Parquet input batch.
+                assert_eq!(file.splits()?, [0..36_162, 36_162..50_000]);
+            }
+            Ok(())
+        }
 
         /// Regression test for https://github.com/vortex-data/vortex/issues/7910:
         /// `vx --help` must surface as a `clap::Error` rather than calling
