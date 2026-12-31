@@ -56,7 +56,7 @@ pub struct FileStatistics {
     paths: Arc<[FieldPath]>,
     /// Lazily maps each entry in `paths` to its index on the first [`Self::get_by_path`] lookup,
     /// avoiding `O(N)` map construction when opening wide files that never query by path.
-    path_index: Arc<OnceLock<HashMap<FieldPath, usize>>>,
+    path_index: Arc<PathIndex>,
     /// Legacy top-level-fields-only aggregates, one per top-level struct field (or a single entry
     /// for a non-struct root dtype). Only populated by [`Self::new_with_dtype`], for serialization
     /// into `field_stats`; empty for instances built from [`Self::from_flatbuffer`], which are
@@ -67,6 +67,20 @@ pub struct FileStatistics {
     write_nested: bool,
 }
 
+#[derive(Debug)]
+struct PathIndex {
+    /// Nested layouts omit some fields, so the first entry for a path may belong to a later sibling.
+    nested_dtype: Option<DType>,
+    /// Maps each path to its first valid index in [`FileStatistics::paths`].
+    entries: OnceLock<HashMap<FieldPath, usize>>,
+}
+
+fn has_duplicate_names(dtype: &DType) -> bool {
+    dtype.as_struct_fields_opt().is_some_and(|fields| {
+        !fields.names().iter().all_unique() || fields.field_dtypes().any(has_duplicate_names)
+    })
+}
+
 impl FileStatistics {
     /// Assembles [`FileStatistics`] with a lazily populated `path_index` so opening wide files
     /// does not allocate or hash every field path up front.
@@ -74,6 +88,7 @@ impl FileStatistics {
         aggregates: Arc<[AggregateStats]>,
         dtypes: Arc<[DType]>,
         paths: Arc<[FieldPath]>,
+        nested_dtype: Option<DType>,
         legacy_aggregates: Arc<[AggregateStats]>,
         write_nested: bool,
     ) -> Self {
@@ -81,7 +96,10 @@ impl FileStatistics {
             aggregates,
             dtypes,
             paths,
-            path_index: Arc::new(OnceLock::new()),
+            path_index: Arc::new(PathIndex {
+                nested_dtype,
+                entries: OnceLock::new(),
+            }),
             legacy_aggregates,
             write_nested,
         }
@@ -107,7 +125,7 @@ impl FileStatistics {
             paths.len(),
             "aggregates and paths must have the same length"
         );
-        Self::from_parts(aggregates, dtypes, paths, Arc::new([]), true)
+        Self::from_parts(aggregates, dtypes, paths, None, Arc::new([]), true)
     }
 
     /// Creates a new [`FileStatistics`] from the given nested aggregates, legacy top-level-only
@@ -138,6 +156,7 @@ impl FileStatistics {
             aggregates,
             dtypes.into(),
             paths.into(),
+            Some(file_dtype.clone()),
             legacy_aggregates,
             true,
         )
@@ -172,6 +191,7 @@ impl FileStatistics {
             Arc::clone(&legacy_aggregates),
             dtypes.into(),
             paths.into(),
+            None,
             legacy_aggregates,
             false,
         )
@@ -242,6 +262,7 @@ impl FileStatistics {
                 aggregates.into(),
                 dtypes.into(),
                 paths.into(),
+                Some(file_dtype.clone()),
                 Arc::new([]),
                 true,
             ));
@@ -323,18 +344,26 @@ impl FileStatistics {
     }
 
     /// Returns the aggregates and data type for the field at the given path, if present.
+    ///
+    /// For duplicate names, nested statistics follow [`FieldPath::resolve`]. If the first field
+    /// has no entry, a later field's statistics cannot stand in for it.
     pub fn get_by_path(&self, path: &FieldPath) -> Option<(&AggregateStats, &DType)> {
-        let index = self.path_index.get_or_init(|| {
-            self.paths
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, p)| (p, i))
-                .collect()
+        let index = self.path_index.entries.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.paths.len());
+            for (i, path) in self.paths.iter().enumerate() {
+                index.entry(path.clone()).or_insert(i);
+            }
+            if let Some(root) = &self.path_index.nested_dtype
+                && has_duplicate_names(root)
+            {
+                // A non-nullable struct has no entry of its own, even under a nullable parent.
+                index.retain(|path, i| {
+                    path.resolve(root.clone()).as_ref() == Some(&self.dtypes[*i])
+                });
+            }
+            index
         });
-        index
-            .get(path)
-            .map(|&idx| (&self.aggregates[idx], &self.dtypes[idx]))
+        Some(self.get(*index.get(path)?))
     }
 }
 

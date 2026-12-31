@@ -4487,6 +4487,118 @@ async fn test_can_prune_nullable_struct_field() -> VortexResult<()> {
     Ok(())
 }
 
+async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult<ArrayRef> {
+    file.scan()?
+        .with_filter(bind_scan_expr(file, predicate))
+        .into_array_stream()?
+        .read_all()
+        .await
+}
+
+/// Only the second `request` has its own statistics entry. The first inherits nullability from
+/// `outer` when read, so checking the expression's type cannot tell the two apart.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
+    let request = |validity| {
+        StructArray::try_new(
+            ["method"].into(),
+            vec![VarBinViewArray::from_iter_nullable_str([Some("GET")]).into_array()],
+            1,
+            validity,
+        )
+    };
+    let first = request(Validity::NonNullable)?;
+    let literal = Scalar::struct_(first.dtype().clone(), [Scalar::from("GET").into_nullable()]);
+    let outer = StructArray::try_new(
+        ["request", "request"].into(),
+        vec![
+            first.into_array(),
+            request(Validity::AllInvalid)?.into_array(),
+        ],
+        1,
+        Validity::AllValid,
+    )?;
+    let input = StructArray::from_fields(&[("outer", outer.into_array())])?.into_array();
+    let request = get_item("request", col("outer"));
+    for leaf_stats in [true, false] {
+        let mut writer = SESSION
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(Arc::new(FlatLayoutStrategy::default()));
+        if !leaf_stats {
+            writer = writer.with_field_file_statistics(field_path!(outer.request.method), vec![]);
+        }
+        let mut buf = ByteBufferMut::empty();
+        let summary = writer
+            .write(&mut buf, input.clone().to_array_stream())
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        for stats in [summary.footer().statistics(), file.file_stats()] {
+            let stats = stats.expect("nested file statistics");
+            assert!(stats.get_by_path(&field_path!(outer.request)).is_none());
+            assert!(
+                stats
+                    .get_by_path(&field_path!(outer.request.method))
+                    .is_some()
+            );
+        }
+        for (filter, expected) in [
+            (eq(request.clone(), lit(literal.clone())), 1),
+            (eq(get_item("method", request.clone()), lit("GET")), 1),
+            (is_not_null(request.clone()), 1),
+            (is_null(request.clone()), 0),
+        ] {
+            assert!(!file.can_prune(&filter)? || expected == 0, "{filter}");
+            assert_eq!(
+                scan_matching(&file, filter.clone()).await?.len(),
+                expected,
+                "{filter}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A field name resolves to the first field that has it, so pruning must use that field's
+/// statistics.
+#[rstest]
+#[case::later_all_null([Some("GET"), None], [None, None])]
+#[case::later_out_of_range([Some("GET"), None], [Some("PUT"), Some("PUT")])]
+#[case::first_out_of_range([Some("PUT"), Some("PUT")], [Some("GET"), None])]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_duplicate_field_names(
+    #[case] first: [Option<&str>; 2],
+    #[case] later: [Option<&str>; 2],
+) -> VortexResult<()> {
+    let request = StructArray::try_new(
+        ["method", "method"].into(),
+        vec![
+            VarBinViewArray::from_iter_nullable_str(first).into_array(),
+            VarBinViewArray::from_iter_nullable_str(later).into_array(),
+        ],
+        first.len(),
+        Validity::NonNullable,
+    )?;
+    let input = StructArray::from_fields(&[("request", request.into_array())])?;
+    let mut buf = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .include_nested_statistics()
+        .exclude_legacy_statistics()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .write(&mut buf, input.into_array().to_array_stream())
+        .await?;
+    let file = SESSION.open_options().open_buffer(buf)?;
+    let filter = eq(get_item("method", col("request")), lit("GET"));
+    let matches = first.iter().flatten().filter(|v| **v == "GET").count();
+
+    assert_eq!(file.can_prune(&filter)?, matches == 0);
+    assert_eq!(scan_matching(&file, filter).await?.len(), matches);
+    Ok(())
+}
+
 async fn lower_pruning_file(values: Vec<Option<String>>) -> VortexResult<VortexFile> {
     let array = VarBinViewArray::from_iter_nullable_str(values).into_array();
     let mut buf = ByteBufferMut::empty();
