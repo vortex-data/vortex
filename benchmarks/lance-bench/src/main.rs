@@ -22,6 +22,7 @@ use vortex_bench::Engine;
 use vortex_bench::Format;
 use vortex_bench::Opt;
 use vortex_bench::Opts;
+use vortex_bench::benchmark::SchemaSource;
 use vortex_bench::create_benchmark;
 use vortex_bench::create_output_writer;
 use vortex_bench::display::DisplayFormat;
@@ -135,6 +136,14 @@ async fn main() -> anyhow::Result<()> {
             println!("{query_idx}");
         }
         return Ok(());
+    }
+
+    if !args.data_only {
+        benchmark.validate_query_target(
+            &filtered_queries,
+            Format::Lance,
+            SchemaSource::Inferred,
+        )?;
     }
 
     // Generate base Parquet data first

@@ -11,6 +11,7 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema;
 use url::Url;
+use vortex::error::VortexExpect;
 
 use super::data::generate_polarsignals_parquet;
 use super::schema::STACKTRACES_SCHEMA;
@@ -20,6 +21,7 @@ use crate::BenchmarkDataset;
 use crate::Format;
 use crate::IdempotentPath;
 use crate::TableSpec;
+use crate::benchmark::SchemaSource;
 use crate::idempotent;
 use crate::utils::parquet::LOCAL_ROW_GROUP_ROWS;
 use crate::utils::parquet::prepare_parquet_dir;
@@ -86,19 +88,16 @@ impl Benchmark for PolarSignalsBenchmark {
             .collect())
     }
 
-    fn validate_query_targets(
+    fn validate_query_target(
         &self,
-        query_idx: usize,
-        formats: &[Format],
-        scan_api: bool,
+        queries: &[(usize, String)],
+        format: Format,
+        schema_source: SchemaSource,
     ) -> Result<()> {
-        if query_idx == RUN_END_QUERY {
+        if queries.iter().any(|(idx, _)| *idx == RUN_END_QUERY) {
             anyhow::ensure!(
-                !scan_api
-                    && formats.iter().all(|format| matches!(
-                        format,
-                        Format::OnDiskVortex | Format::VortexCompact
-                    )),
+                schema_source == SchemaSource::TableSpec
+                    && matches!(format, Format::OnDiskVortex | Format::VortexCompact),
                 "PolarSignals Q13 requires Vortex through the file integration; exclude Q13 for other targets"
             );
         }
@@ -140,7 +139,7 @@ impl Benchmark for PolarSignalsBenchmark {
     }
 
     fn dataset_display(&self) -> String {
-        format!("{}(sf={})", self.dataset_name(), self.scale_factor)
+        format!("polarsignals(sf={})", self.scale_factor)
     }
 
     fn data_url(&self) -> &Url {
@@ -160,7 +159,10 @@ impl Benchmark for PolarSignalsBenchmark {
                     .with_data_type(DataType::RunEndEncoded(run_ends, values))
             })
             .collect();
-        fields[0] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
+        let labels_idx = STACKTRACES_SCHEMA
+            .index_of("labels")
+            .vortex_expect("stacktraces schema must contain labels");
+        fields[labels_idx] = Arc::new(Field::new("labels", DataType::Struct(labels), false));
         vec![
             TableSpec::new("stacktraces", Some(STACKTRACES_SCHEMA.clone())),
             TableSpec::new("stacktraces_run_end", Some(Schema::new(fields))),
@@ -178,5 +180,75 @@ impl Benchmark for PolarSignalsBenchmark {
                 .parse()
                 .expect("valid glob pattern"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_joins_main_suite() -> Result<()> {
+        let benchmark = PolarSignalsBenchmark::new(1)?;
+        let queries = benchmark.queries()?;
+        assert_eq!(queries.len(), 14);
+        assert!(
+            queries[13]
+                .1
+                .contains("SELECT labels FROM stacktraces_run_end")
+        );
+        let tables = benchmark.table_specs();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(
+            benchmark.pattern(tables[0].name, Format::OnDiskVortex),
+            benchmark.pattern(tables[1].name, Format::OnDiskVortex)
+        );
+        let plain_labels = tables[0]
+            .schema
+            .as_ref()
+            .unwrap()
+            .field_with_name("labels")?;
+        let encoded_labels = tables[1]
+            .schema
+            .as_ref()
+            .unwrap()
+            .field_with_name("labels")?;
+        let DataType::Struct(plain) = plain_labels.data_type() else {
+            panic!("expected labels struct")
+        };
+        let DataType::Struct(encoded) = encoded_labels.data_type() else {
+            panic!("expected labels struct")
+        };
+        assert_eq!(plain.len(), encoded.len());
+        for (plain, encoded) in plain.iter().zip(encoded) {
+            let DataType::RunEndEncoded(ends, values) = encoded.data_type() else {
+                panic!("expected run-end label")
+            };
+            assert_eq!(encoded.name(), plain.name());
+            assert_eq!(ends.data_type(), &DataType::Int32);
+            assert_eq!(values.data_type(), plain.data_type());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_export_requires_vortex_with_explicit_schema() -> Result<()> {
+        let benchmark = PolarSignalsBenchmark::new(1)?;
+        let queries = benchmark.queries()?;
+        for format in [Format::OnDiskVortex, Format::VortexCompact] {
+            benchmark.validate_query_target(&queries, format, SchemaSource::TableSpec)?;
+            assert!(
+                benchmark
+                    .validate_query_target(&queries, format, SchemaSource::Inferred)
+                    .is_err()
+            );
+        }
+        benchmark.validate_query_target(&queries[..13], Format::Parquet, SchemaSource::Inferred)?;
+        assert!(
+            benchmark
+                .validate_query_target(&queries[13..], Format::Parquet, SchemaSource::TableSpec)
+                .is_err()
+        );
+        Ok(())
     }
 }

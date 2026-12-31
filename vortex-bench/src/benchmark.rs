@@ -26,6 +26,15 @@ impl TableSpec {
     }
 }
 
+/// How a runner determines the schema when registering a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaSource {
+    /// Honor the schema in [`TableSpec`] when provided.
+    TableSpec,
+    /// Infer the schema from the data, ignoring any requested schema.
+    Inferred,
+}
+
 /// Core trait for benchmark datasets.
 ///
 /// Implementations provide queries, data generation, and metadata for running
@@ -35,12 +44,12 @@ pub trait Benchmark: Send + Sync {
     /// Get all available queries for this benchmark
     fn queries(&self) -> anyhow::Result<Vec<(usize, String)>>;
 
-    /// Reject targets that cannot run the selected query as intended.
-    fn validate_query_targets(
+    /// Reject a target that cannot run the selected queries as intended.
+    fn validate_query_target(
         &self,
-        _query_idx: usize,
-        _formats: &[Format],
-        _scan_api: bool,
+        _queries: &[(usize, String)],
+        _format: Format,
+        _schema_source: SchemaSource,
     ) -> anyhow::Result<()> {
         Ok(())
     }

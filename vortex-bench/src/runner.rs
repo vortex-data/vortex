@@ -515,37 +515,9 @@ mod tests {
     use crate::polarsignals::PolarSignalsBenchmark;
 
     #[test]
-    fn polarsignals_export_joins_main_suite() -> anyhow::Result<()> {
-        let benchmark = PolarSignalsBenchmark::new(1)?;
-        let queries = benchmark.queries()?;
-        assert_eq!(queries.len(), 14);
-        assert!(
-            queries[13]
-                .1
-                .contains("SELECT labels FROM stacktraces_run_end")
-        );
-        let tables = benchmark.table_specs();
-        assert_eq!(tables.len(), 2);
-        assert_eq!(
-            benchmark.pattern(tables[0].name, Format::OnDiskVortex),
-            benchmark.pattern(tables[1].name, Format::OnDiskVortex)
-        );
-        let plain_labels = tables[0].schema.as_ref().unwrap().field(0);
-        let encoded_labels = tables[1].schema.as_ref().unwrap().field(0);
-        let arrow_schema::DataType::Struct(plain) = plain_labels.data_type() else {
-            panic!("expected labels struct")
-        };
-        let arrow_schema::DataType::Struct(encoded) = encoded_labels.data_type() else {
-            panic!("expected labels struct")
-        };
-        assert_eq!(plain.len(), encoded.len());
-        for (plain, encoded) in plain.iter().zip(encoded) {
-            let arrow_schema::DataType::RunEndEncoded(ends, values) = encoded.data_type() else {
-                panic!("expected run-end label")
-            };
-            assert_eq!(ends.data_type(), &arrow_schema::DataType::Int32);
-            assert_eq!(values.data_type(), plain.data_type());
-        }
+    #[should_panic(expected = "expected 1000000, got 999999")]
+    fn validates_only_queries_with_expected_row_counts() {
+        let benchmark = PolarSignalsBenchmark::new(1).unwrap();
         let mut runner = SqlBenchmarkRunner::new(
             &benchmark,
             Engine::DataFusion,
@@ -553,16 +525,11 @@ mod tests {
             [Format::OnDiskVortex],
             false,
             true,
-        )?;
+        )
+        .unwrap();
         runner.record_query(0, Format::OnDiskVortex, vec![Duration::ZERO], 123);
         runner.record_query(13, Format::OnDiskVortex, vec![Duration::ZERO], 1_000_000);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runner.record_query(13, Format::OnDiskVortex, vec![Duration::ZERO], 999_999);
-            }))
-            .is_err()
-        );
-        Ok(())
+        runner.record_query(13, Format::OnDiskVortex, vec![Duration::ZERO], 999_999);
     }
 
     #[test]
