@@ -20,6 +20,7 @@ use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
+use crate::arrays::ChunkedArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::Union;
@@ -84,6 +85,16 @@ fn nullable_union_array() -> VortexResult<UnionArray> {
             PrimitiveArray::from_option_iter([Some(0i64), Some(0), None, Some(40)]).into_array(),
         ],
     )
+}
+
+#[test]
+fn canonicalize_union_across_chunk_boundaries() -> VortexResult<()> {
+    let expected = nullable_union_array()?;
+    let chunks = [expected.slice(0..1)?, expected.slice(1..4)?];
+    let joined = ChunkedArray::try_new(chunks, expected.dtype().clone())?
+        .into_array()
+        .execute::<UnionArray>(&mut SESSION.create_execution_ctx())?;
+    assert_same_rows(&joined.into_array(), &expected)
 }
 
 #[test]
