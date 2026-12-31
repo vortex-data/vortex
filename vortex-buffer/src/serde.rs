@@ -13,10 +13,17 @@ use crate::Alignment;
 use crate::Buffer;
 use crate::BufferMut;
 use crate::ByteBuffer;
+use crate::ByteRepr;
 
+/// Serializing raw storage requires every byte of each element to be initialized.
+///
+/// ```compile_fail,E0277
+/// fn serializable<T: serde::Serialize>() {}
+/// serializable::<vortex_buffer::Buffer<bool>>();
+/// ```
 impl<T> Serialize for Buffer<T>
 where
-    T: Serialize,
+    T: ByteRepr + Serialize,
 {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -40,7 +47,7 @@ impl<T> Default for BufferVisitor<T> {
 
 impl<'de, T> Visitor<'de> for BufferVisitor<T>
 where
-    T: Deserialize<'de>,
+    T: ByteRepr + Deserialize<'de>,
 {
     type Value = Buffer<T>;
 
@@ -48,26 +55,16 @@ where
         write!(formatter, "byte buffer")
     }
 
-    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
-        Ok(Buffer::from_byte_buffer(bytes))
-    }
-
-    fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
-        Ok(Buffer::from_byte_buffer(bytes))
-    }
-
     fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
+        if !v.len().is_multiple_of(size_of::<T>()) {
+            return Err(E::invalid_length(
+                v.len(),
+                &"a whole number of buffer elements",
+            ));
+        }
         let bytes = ByteBuffer::copy_from_aligned(v, Alignment::of::<T>());
         Ok(Buffer::from_byte_buffer(bytes))
     }
@@ -89,14 +86,35 @@ where
     }
 }
 
+/// Arbitrary bytes cannot be interpreted as a buffer of booleans.
+///
+/// ```compile_fail,E0277
+/// fn deserializable<T: serde::de::DeserializeOwned>() {}
+/// deserializable::<vortex_buffer::Buffer<bool>>();
+/// ```
 impl<'de, T> Deserialize<'de> for Buffer<T>
 where
-    T: Deserialize<'de>,
+    T: ByteRepr + Deserialize<'de>,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         deserializer.deserialize_byte_buf(BufferVisitor::<T>::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde::de::value::BytesDeserializer;
+    use serde::de::value::Error;
+
+    use super::Buffer;
+
+    #[test]
+    fn reject_partial_buffer_element() {
+        let input = BytesDeserializer::<Error>::new(&[1, 2, 3]);
+        assert!(Buffer::<u16>::deserialize(input).is_err());
     }
 }

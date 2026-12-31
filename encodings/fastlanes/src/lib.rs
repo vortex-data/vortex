@@ -39,6 +39,7 @@ use vortex_array::validity::Validity;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexResult;
 
 mod bitpacking;
@@ -116,7 +117,7 @@ pub(crate) enum ChunkBoundary {
 ///
 /// Returns the original buffer if there are no nulls (i.e. the validity is
 /// `NonNullable` or `AllValid`), avoiding any allocation or copy.
-pub(crate) fn fill_forward_nulls<T: Copy + Default>(
+pub(crate) fn fill_forward_nulls<T: ByteRepr + Default>(
     values: Buffer<T>,
     validity: &Validity,
     boundary: ChunkBoundary,

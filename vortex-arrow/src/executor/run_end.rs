@@ -35,6 +35,7 @@ use vortex_array::arrays::runend::execute_runs;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_buffer::Buffer;
+use vortex_buffer::ByteRepr;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
@@ -142,7 +143,10 @@ fn build_arrow_run_end<R: RunEndIndexType>(
     values_field: &Field,
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrowArrayRef> {
+) -> VortexResult<ArrowArrayRef>
+where
+    R::Native: ByteRepr,
+{
     if R::Native::from_usize(len).is_none() {
         vortex_bail!("Array length {len} exceeds run-end index capacity");
     }

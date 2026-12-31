@@ -11,6 +11,7 @@
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteRepr;
 use vortex_compute::lane_kernels::IndexedSource;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_mask::AllOr;
@@ -37,7 +38,7 @@ pub(super) fn checked_lanes<S, T, Apply>(
 ) -> Result<Buffer<T>, usize>
 where
     S: IndexedSource,
-    T: Copy + Default,
+    T: ByteRepr + Default,
     Apply: Fn(S::Item) -> Option<T>,
 {
     let len = source.len();
