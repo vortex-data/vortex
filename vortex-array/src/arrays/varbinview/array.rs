@@ -580,7 +580,7 @@ impl VarBinViewData {
             let view_ref = view.as_view();
             // Values can start at any byte offset, regardless of the backing buffer's alignment.
             self.buffer(view_ref.buffer_index as usize)
-                .slice_unaligned(view_ref.as_range())
+                .slice(view_ref.as_range())
         } else {
             // Return access to the range of bytes around it.
             self.views_handle()

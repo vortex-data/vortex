@@ -1184,7 +1184,7 @@ mod test {
     /// checked before the buffer is reinterpreted as [`Symbol`]s.
     #[rstest]
     #[case::underaligned(
-        ByteBuffer::copy_from_aligned([0u8; 9], Alignment::of::<Symbol>()).slice_unaligned(1..9),
+        ByteBuffer::copy_from_aligned([0u8; 9], Alignment::of::<Symbol>()).slice(1..9),
         "must be aligned to 8",
     )]
     #[case::truncated(
