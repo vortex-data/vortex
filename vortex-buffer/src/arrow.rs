@@ -3,6 +3,7 @@
 
 use arrow_buffer::ArrowNativeType;
 use arrow_buffer::OffsetBuffer;
+use vortex_error::VortexExpect;
 use vortex_error::vortex_panic;
 
 use crate::Alignment;
@@ -70,18 +71,27 @@ impl<T: ArrowNativeType> Buffer<T> {
 impl ByteBuffer {
     /// Converts the buffer zero-copy into a `arrow_buffer::Buffer`.
     pub fn into_arrow_buffer(self) -> arrow_buffer::Buffer {
-        let Some(backing) = self.backing else {
-            return arrow_buffer::Buffer::from(self.into_bytes());
-        };
+        if self.is_empty() {
+            return arrow_buffer::Buffer::default();
+        }
+
+        let backing = self
+            .backing
+            .vortex_expect("a non-empty buffer has a backing");
         if let BufferBacking::Arrow(arrow) = &*backing {
             let offset = self.ptr.addr().get() - arrow.as_ptr().addr();
             return arrow.slice_with_length(offset, self.length);
         }
 
-        // SAFETY: ptr and length describe this byte slice. Arrow retains its backing, which
-        // keeps the bytes live and prevents mutable access until the last view is dropped.
+        // SAFETY: [self.ptr, self.ptr + self.length) is initialized and valid for reads.
+        // Arrow's Deallocation::Custom never writes through self.ptr and retains the backing,
+        // keeping the bytes live and preventing Vortex writes until the last Arrow view drops.
         unsafe {
-            arrow_buffer::Buffer::from_custom_allocation(self.ptr, self.length, backing.owner)
+            arrow_buffer::Buffer::from_custom_allocation(
+                self.ptr,
+                self.length,
+                backing.into_arrow_allocation(),
+            )
         }
     }
 
@@ -122,7 +132,27 @@ mod test {
         let buf = buffer![0u8, 1, 2];
         let arrow: ArrowBuffer = buf.clone().into_arrow_buffer();
         assert_eq!(arrow.as_ref(), buf.as_slice(), "Buffer values differ");
-        assert_eq!(arrow.as_ptr(), buf.as_ptr(), "Conversion not zero-copy")
+        assert_eq!(arrow.as_ptr(), buf.as_ptr(), "Conversion not zero-copy");
+
+        let tail = arrow.slice(1);
+        drop(arrow);
+        let buf = buf.try_into_mut().unwrap_err();
+        assert_eq!(tail.as_ref(), &[1, 2]);
+        drop(tail);
+
+        let mut buf = buf.try_into_mut().unwrap();
+        buf.as_mut_slice()[1] = 42;
+        assert_eq!(buf.as_slice(), &[0, 42, 2]);
+    }
+
+    #[test]
+    fn cleared_into_arrow_buffer_releases_backing() {
+        let buf = buffer![0u8, 1, 2];
+        let mut cleared = buf.clone();
+        cleared.clear();
+        let arrow = cleared.into_arrow_buffer();
+        assert!(buf.try_into_mut().is_ok());
+        assert!(arrow.is_empty());
     }
 
     #[vortex_hegel::test]
@@ -172,7 +202,7 @@ mod test {
     #[vortex_hegel::test]
     #[cfg_attr(miri, ignore)]
     fn arrow_export_prevents_mutation_until_last_drop(tc: TestCase) {
-        let values = tc.draw(gs::vecs(gs::integers::<u128>()).min_size(1));
+        let mut values = tc.draw(gs::vecs(gs::integers::<u128>()).min_size(1));
         let mut buf = Buffer::from(values.clone());
         let start = tc.draw(gs::integers::<usize>().max_value(values.len() - 1));
         let arrow = buf.slice(start..).into_arrow_scalar_buffer();
@@ -194,7 +224,11 @@ mod test {
         };
         assert_eq!(last.as_ref(), &values[start..]);
         drop(last);
-        assert_eq!(buf.try_into_mut().unwrap().as_slice(), values);
+
+        let mut buf = buf.try_into_mut().unwrap();
+        buf.as_mut_slice()[start] ^= u128::MAX;
+        values[start] = !values[start];
+        assert_eq!(buf.as_slice(), values);
     }
 
     #[test]

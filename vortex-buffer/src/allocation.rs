@@ -7,7 +7,10 @@ use std::alloc::Layout;
 use std::any::Any;
 use std::fmt;
 use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -395,6 +398,53 @@ impl BufferBacking {
             Self::Arrow(buffer) => Some(buffer.capacity()),
             Self::External { .. } => None,
         }
+    }
+}
+
+/// `AssertUnwindSafe` satisfies Arrow's `RefUnwindSafe` bound because Arrow can only
+/// retain or drop the opaque owner. Vortex can access the allocator, so `PhantomData`
+/// preserves the unwind-safety bounds of `BufferBacking` for Vortex buffers.
+#[derive(Clone)]
+pub(crate) struct SharedBacking {
+    owner: Arc<AssertUnwindSafe<BufferBacking>>,
+    _marker: PhantomData<BufferBacking>,
+}
+
+impl SharedBacking {
+    #[inline]
+    pub(crate) fn new(backing: BufferBacking) -> Self {
+        Self {
+            owner: Arc::new(AssertUnwindSafe(backing)),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn try_unwrap(self) -> Result<BufferBacking, Self> {
+        match Arc::try_unwrap(self.owner) {
+            Ok(AssertUnwindSafe(backing)) => Ok(backing),
+            Err(owner) => Err(Self { owner, ..self }),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut BufferBacking> {
+        Some(&mut Arc::get_mut(&mut self.owner)?.0)
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.owner)
+    }
+
+    #[cfg(feature = "arrow")]
+    pub(crate) fn into_arrow_allocation(self) -> Arc<dyn arrow_buffer::alloc::Allocation> {
+        self.owner
+    }
+}
+
+impl Deref for SharedBacking {
+    type Target = BufferBacking;
+
+    fn deref(&self) -> &Self::Target {
+        &self.owner
     }
 }
 
