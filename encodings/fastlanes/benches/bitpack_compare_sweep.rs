@@ -18,7 +18,6 @@ use divan::Bencher;
 use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
 use vortex_array::ArrayRef;
-use vortex_array::ExecutionConfig;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -55,8 +54,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::empty()
         .with::<ArraySession>()
         .with::<KernelSession>()
-        .with::<AggregateFnSession>()
-        .with::<ExecutionConfig>();
+        .with::<AggregateFnSession>();
     vortex_fastlanes::initialize(&session);
     session
 });
