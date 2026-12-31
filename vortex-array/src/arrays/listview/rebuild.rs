@@ -350,12 +350,14 @@ impl ListViewArray {
             n_elements += num_traits::cast(size).vortex_expect("Cast failed");
         }
 
+        // Each valid list emits one index per element, counting overlaps once per list.
+        // Their sizes sum to n_elements even when most of the child is unreferenced.
         let take_indices = match_each_unsigned_integer_ptype!(offsets_canonical.ptype(), |O| {
             collect_take_indices::<O, S>(
                 offsets_canonical.as_slice::<O>(),
                 sizes_slice,
                 &validity,
-                self.elements().len(),
+                n_elements.as_(),
             )
         });
 
