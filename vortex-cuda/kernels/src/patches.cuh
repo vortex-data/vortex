@@ -6,19 +6,24 @@
 #include "fastlanes_common.cuh"
 #include "patches.h"
 
-/// Load a chunk offset value, dispatching on the runtime type.
-__device__ inline uint32_t load_chunk_offset(const GPUPatches &patches, uint32_t idx) {
-    switch (patches.chunk_offset_type) {
+/// Load a chunk offset value from `chunk_offsets`, dispatching on the runtime type.
+__device__ inline uint32_t load_chunk_offset(const void *chunk_offsets, ChunkOffsetType type, uint32_t idx) {
+    switch (type) {
     case CO_U8:
-        return reinterpret_cast<const uint8_t *>(patches.chunk_offsets)[idx];
+        return reinterpret_cast<const uint8_t *>(chunk_offsets)[idx];
     case CO_U16:
-        return reinterpret_cast<const uint16_t *>(patches.chunk_offsets)[idx];
+        return reinterpret_cast<const uint16_t *>(chunk_offsets)[idx];
     case CO_U32:
-        return reinterpret_cast<const uint32_t *>(patches.chunk_offsets)[idx];
+        return reinterpret_cast<const uint32_t *>(chunk_offsets)[idx];
     case CO_U64:
-        return static_cast<uint32_t>(reinterpret_cast<const uint64_t *>(patches.chunk_offsets)[idx]);
+        return static_cast<uint32_t>(reinterpret_cast<const uint64_t *>(chunk_offsets)[idx]);
     }
     return 0;
+}
+
+/// Load a chunk offset value, dispatching on the runtime type.
+__device__ inline uint32_t load_chunk_offset(const GPUPatches &patches, uint32_t idx) {
+    return load_chunk_offset(patches.chunk_offsets, patches.chunk_offset_type, idx);
 }
 
 /// A single patch: a within-chunk index and its replacement value.
