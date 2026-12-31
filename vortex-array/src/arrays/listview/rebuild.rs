@@ -350,12 +350,14 @@ impl ListViewArray {
             n_elements += num_traits::cast(size).vortex_expect("Cast failed");
         }
 
+        // `n_elements` sums `sizes_slice` over the same valid rows that `collect_take_indices`
+        // expands, so it is the exact number of indices pushed.
         let take_indices = match_each_unsigned_integer_ptype!(offsets_canonical.ptype(), |O| {
             collect_take_indices::<O, S>(
                 offsets_canonical.as_slice::<O>(),
                 sizes_slice,
                 &validity,
-                self.elements().len(),
+                n_elements.as_(),
             )
         });
 
