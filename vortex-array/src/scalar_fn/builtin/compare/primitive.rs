@@ -151,7 +151,7 @@ impl RowFn for PrimitiveCompare {
         }
 
         match_each_float_ptype!(ptype, |T| {
-            visit_float_compare::<T, V>(op, mode.float_order(), visitor)
+            visit_float_compare::<T, V>(op, mode.float_order_for(lhs_dtype)?, visitor)
         })
     }
 }

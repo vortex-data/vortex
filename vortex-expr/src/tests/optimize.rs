@@ -15,6 +15,8 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
@@ -24,10 +26,10 @@ use crate::ArrayExprExt;
 use crate::Expression;
 use crate::and;
 use crate::cast;
+use crate::compare_with_mode;
 use crate::eq;
 use crate::get_item;
 use crate::lit;
-use crate::lt_eq;
 use crate::or;
 use crate::root;
 
@@ -61,7 +63,9 @@ fn optimize_or_chain_correctness() -> VortexResult<()> {
 
 #[test]
 fn optimize_folds_cast_of_literal_in_comparison() -> VortexResult<()> {
-    let expr = lt_eq(
+    let expr = compare_with_mode(
+        CompareOperator::Lte,
+        CompareMode::TOTAL_ORDER,
         get_item("x", root()),
         cast(
             lit(3i32),

@@ -9,7 +9,7 @@
 //! fixed-width byte slices for fixed-size binary, and a row-wise comparator for nested types.
 //! There is no Arrow fallback.
 //!
-//! By default, floating-point values use the same total ordering as [`Scalar`]: `-0.0 < +0.0`,
+//! In [`CompareMode::TOTAL_ORDER`], floating-point values use the same ordering as [`Scalar`]: `-0.0 < +0.0`,
 //! negative NaNs sort below negative infinity, positive NaNs sort above positive infinity, and
 //! distinct NaN payloads remain distinct. Another [`CompareMode`] can make the signed zeros equal,
 //! or order `NaN` values like a query engine.
@@ -123,7 +123,7 @@ impl From<CompareOperator> for CompareOptions {
 
 impl Display for CompareOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        if self.compare_mode.is_total_order() {
+        if self.compare_mode.is_total_order() || self.compare_mode == CompareMode::UNSPECIFIED {
             return Display::fmt(&self.operator, f);
         }
 
@@ -143,7 +143,8 @@ impl Compare {
     ///
     /// # Errors
     ///
-    /// Returns an error if the operands have different lengths or fail the dtype requirements.
+    /// Returns an error if lengths differ, the operands do not support the comparison,
+    /// or their dtype contains floats and the mode omits the float order.
     pub fn try_new(
         lhs: ArrayRef,
         rhs: ArrayRef,
@@ -214,6 +215,7 @@ impl ScalarFnVTable for Compare {
         let lhs = &arg_dtypes[0];
         let rhs = &arg_dtypes[1];
         validate_operands(lhs, rhs, options.operator)?;
+        options.compare_mode.float_order_for(lhs)?;
 
         Ok(DType::Bool((lhs.is_nullable() || rhs.is_nullable()).into()))
     }
@@ -394,6 +396,7 @@ pub(crate) fn execute_compare(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     validate_operands(lhs.dtype(), rhs.dtype(), op)?;
+    mode.float_order_for(lhs.dtype())?;
 
     let nullable = lhs.dtype().is_nullable() || rhs.dtype().is_nullable();
 
