@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Export run-end arrays without expanding their logical values.
+//! Export arrays to Arrow run-end encoded types without expanding their logical values.
 //!
-//! Vortex slices retain absolute run ends. Adjusting before narrowing to Arrow's requested integer
-//! width keeps small slices exportable even when their source indices are large. The values field
-//! retains extension metadata so imports recover the same logical type.
+//! Encoding exporters handle RunEnd, Constant, Chunked, Masked and Bool arrays; unsupported
+//! inputs fall back to a flat export cast to run-end. Vortex slices retain absolute run ends.
+//! Adjusting before narrowing to Arrow's requested integer width keeps small slices exportable even
+//! when their source indices are large. The values field retains extension metadata so imports
+//! recover the same logical type.
+
+mod chunked;
+mod masked;
+#[cfg(test)]
+mod runs_tests;
 
 use std::num::TryFromIntError;
 use std::ops::Range;
@@ -25,6 +32,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayVTable;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Bool;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
@@ -34,9 +42,9 @@ use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::RunEndArray;
 use vortex_array::arrays::runend::RunEndArrayExt;
 use vortex_array::arrays::runend::RunEndArraySlotsExt;
-use vortex_array::arrays::runend::execute_runs;
 use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
@@ -50,50 +58,36 @@ use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
 
-/// Registers [`export_runs`] for the encodings whose runs it keeps.
-pub(super) fn register_run_end_exporters(session: &ArrowSession) {
-    let kind = ArrowTypeKind::run_end_encoded();
-    for encoding in [RunEnd.id(), Constant.id(), Chunked.id(), Masked.id()] {
-        session.register_builtin_encoding_exporter(kind, encoding, export_runs);
-    }
-}
-
-/// Export a run-end, constant, chunked or masked array to a run-end target (see
-/// [`to_arrow_run_end`]).
-fn export_runs(
-    array: ArrayRef,
-    data_type: &DataType,
-    options: &ArrowExportOptions,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrowExport> {
-    let DataType::RunEndEncoded(ends, values) = data_type else {
-        vortex_bail!("expected a run-end target, got {data_type}");
-    };
-    to_arrow_run_end(array, ends.data_type(), values.as_ref(), options, ctx)
-        .map(ArrowExport::Exported)
-}
-
-pub(super) fn to_arrow_run_end(
-    array: ArrayRef,
-    ends_type: &DataType,
-    values_field: &Field,
-    options: &ArrowExportOptions,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrowArrayRef> {
-    let data_type = DataType::RunEndEncoded(
+/// The Arrow type of every run-end export: `ends_type` ends named "run_ends" and the caller's
+/// values field.
+fn ree_data_type(ends_type: &DataType, values_field: &Field) -> DataType {
+    DataType::RunEndEncoded(
         Arc::new(Field::new("run_ends", ends_type.clone(), false)),
         Arc::new(values_field.clone()),
-    );
-    if array.is_empty() {
-        return Ok(new_null_array(&data_type, 0));
+    )
+}
+
+/// The ends type and values field of a run-end target; fails on any other type.
+fn ree_parts(data_type: &DataType) -> VortexResult<(&DataType, &Field)> {
+    match data_type {
+        DataType::RunEndEncoded(ends, values) => Ok((ends.data_type(), values.as_ref())),
+        _ => vortex_bail!("expected a run-end target, got {data_type}"),
     }
+}
 
-    // Arrow's RunArray constructors synthesize a values field without extension metadata.
-    // Retain the caller's field so the array remains consistent with its export schema.
-    let exported = build_run_end_array(array, ends_type, values_field, options, ctx)?;
-
+/// Rebuild `arrow` with [`ree_data_type`], because `RunArray` constructors drop the values field's
+/// metadata.
+fn finish_run_end(
+    arrow: ArrowArrayRef,
+    ends_type: &DataType,
+    values_field: &Field,
+) -> VortexResult<ArrowArrayRef> {
+    let data_type = ree_data_type(ends_type, values_field);
+    if arrow.data_type() == &data_type {
+        return Ok(arrow);
+    }
     Ok(make_array(
-        exported
+        arrow
             .to_data()
             .into_builder()
             .data_type(data_type)
@@ -101,33 +95,87 @@ pub(super) fn to_arrow_run_end(
     ))
 }
 
-fn build_run_end_array(
+/// Registers the encoding-specific run-end exporters.
+pub(super) fn register_run_end_exporters(session: &ArrowSession) {
+    let kind = ArrowTypeKind::run_end_encoded();
+    session.register_builtin_encoding_exporter(kind, RunEnd.id(), export_run_end);
+    session.register_builtin_encoding_exporter(kind, Constant.id(), export_constant);
+    session.register_builtin_encoding_exporter(kind, Chunked.id(), chunked::export_chunked);
+    session.register_builtin_encoding_exporter(kind, Masked.id(), masked::export_masked);
+    session.register_builtin_encoding_exporter(kind, Bool.id(), export_bool);
+}
+
+fn export_bool(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    if !array.is::<Bool>()
+        || !matches!(
+            array.validity()?,
+            Validity::NonNullable | Validity::AllValid
+        )
+    {
+        return Ok(ArrowExport::Unsupported(array));
+    }
+    let runs = RunEnd::encode(array, ctx)?;
+    export_run_end(runs.into_array(), data_type, options, ctx)
+}
+
+/// Export `array` flat, then cast it to run-end. The fallback when no exporter accepts it.
+pub(super) fn to_arrow_run_end(
     array: ArrayRef,
     ends_type: &DataType,
     values_field: &Field,
     options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
-    let array = execute_runs(array, ctx)?;
-
-    let array = match array.try_downcast::<Constant>() {
-        Ok(constant) => {
-            return constant_to_run_end(constant, ends_type, values_field, options, ctx);
-        }
-        Err(array) => array,
-    };
-    let array = match array.try_downcast::<RunEnd>() {
-        Ok(run_end) => return run_end_to_arrow(run_end, ends_type, values_field, options, ctx),
-        Err(array) => array,
-    };
-
-    // Fallback: canonicalize to flat Arrow, then cast to REE.
+    let data_type = ree_data_type(ends_type, values_field);
+    if array.is_empty() {
+        return Ok(new_null_array(&data_type, 0));
+    }
     let flat = array.execute_arrow_with_options(Some(values_field), options, ctx)?;
-    let ree_type = DataType::RunEndEncoded(
-        Arc::new(Field::new("run_ends", ends_type.clone(), false)),
-        Arc::new(values_field.clone()),
-    );
-    arrow_cast::cast(&flat, &ree_type).map_err(VortexError::from)
+    let arrow = arrow_cast::cast(&flat, &data_type).map_err(VortexError::from)?;
+    finish_run_end(arrow, ends_type, values_field)
+}
+
+fn export_run_end(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let (ends_type, values_field) = ree_parts(data_type)?;
+    let run_end = match array.try_downcast::<RunEnd>() {
+        Ok(run_end) => run_end,
+        Err(array) => return Ok(ArrowExport::Unsupported(array)),
+    };
+    let arrow = run_end_to_arrow(run_end, ends_type, values_field, options, ctx)?;
+    Ok(ArrowExport::Exported(finish_run_end(
+        arrow,
+        ends_type,
+        values_field,
+    )?))
+}
+
+fn export_constant(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let (ends_type, values_field) = ree_parts(data_type)?;
+    let constant = match array.try_downcast::<Constant>() {
+        Ok(constant) => constant,
+        Err(array) => return Ok(ArrowExport::Unsupported(array)),
+    };
+    let arrow = constant_to_run_end(constant, ends_type, values_field, options, ctx)?;
+    Ok(ArrowExport::Exported(finish_run_end(
+        arrow,
+        ends_type,
+        values_field,
+    )?))
 }
 
 fn run_end_to_arrow(
@@ -229,7 +277,7 @@ where
     Ok((start..end, adjusted))
 }
 
-/// Convert a constant array to a run-end encoded array with a single run.
+/// Convert a constant array to a run-end encoded array with a single run. The caller finishes it.
 fn constant_to_run_end(
     array: ConstantArray,
     ends_type: &DataType,
@@ -241,11 +289,7 @@ fn constant_to_run_end(
     let scalar = array.scalar();
 
     if scalar.is_null() {
-        let ree_type = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", ends_type.clone(), false)),
-            Arc::new(values_field.clone()),
-        );
-        return Ok(new_null_array(&ree_type, len));
+        return Ok(new_null_array(&ree_data_type(ends_type, values_field), len));
     }
 
     let values = ConstantArray::new(scalar.clone(), 1).execute_arrow_with_options(
