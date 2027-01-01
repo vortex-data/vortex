@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::Array as ArrowArray;
@@ -443,19 +444,70 @@ fn mask_shredded_child(
 /// `forward` then `inverse` is structure-preserving for the shapes canonicalization produces.
 /// A Parquet wrapper shell with only a `value` column becomes a nested unshredded Variant in the
 /// forward transform, and this changes it back to a `value`-only shell.
+/// Tracks nested Variant metadata dictionaries for any non-null residual `value` columns inside
+/// a reconstructed Parquet `typed_value` tree, so they can be re-encoded against the enclosing
+/// row metadata before export or unshredding.
+#[derive(Clone)]
+pub(crate) enum NestedMetadataTree {
+    /// A Parquet field wrapper `{value, typed_value?}` whose `value` (when `reencode_value` is
+    /// true) and any descendant `value`s in `typed_value` are encoded against `src_metadata` (or
+    /// the enclosing Variant's `src_metadata` when `None`).
+    Wrapper {
+        src_metadata: Option<ArrayRef>,
+        reencode_value: bool,
+        typed_value: Option<Box<NestedMetadataTree>>,
+    },
+    /// A shredded object `Struct` with child trees at `(field_idx, tree)`.
+    Struct(Vec<(usize, NestedMetadataTree)>),
+    /// A shredded `List` whose element wrapper has a child tree.
+    List(Box<NestedMetadataTree>),
+}
+
+impl NestedMetadataTree {
+    pub(crate) fn slice(&self, range: Range<usize>) -> VortexResult<Self> {
+        match self {
+            Self::Wrapper {
+                src_metadata,
+                reencode_value,
+                typed_value,
+            } => Ok(Self::Wrapper {
+                src_metadata: src_metadata
+                    .as_ref()
+                    .map(|metadata| metadata.slice(range.clone()))
+                    .transpose()?,
+                reencode_value: *reencode_value,
+                typed_value: typed_value
+                    .as_ref()
+                    .map(|inner| inner.slice(range.clone()).map(Box::new))
+                    .transpose()?,
+            }),
+            Self::Struct(fields) => Ok(Self::Struct(
+                fields
+                    .iter()
+                    .map(|(idx, tree)| Ok((*idx, tree.slice(range.clone())?)))
+                    .collect::<VortexResult<Vec<_>>>()?,
+            )),
+            // Slicing a `ListArray` slices its offsets while retaining the full elements array, so
+            // element metadata stays aligned to the elements buffer.
+            Self::List(inner) => Ok(Self::List(inner.clone())),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn parquet_typed_value_from_logical_shredded(
     shredded: ArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     parquet_typed_value_from_logical_shredded_with_mode(shredded, PrepareMode::ExportShredded, ctx)
+        .map(|(typed_value, _)| typed_value)
 }
 
 pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     shredded: ArrayRef,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<(ArrayRef, Option<NestedMetadataTree>)> {
     // A shredded list read from a file can be chunked, lazy or a list view, which hides its
     // elements.
     let shredded = if shredded.dtype().is_list() && !shredded.is::<List>() {
@@ -465,15 +517,18 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
         shredded
     };
     if let Some(list_array) = shredded.as_opt::<List>() {
-        let elements =
+        let (elements, elem_meta) =
             parquet_shredded_field_from_logical(list_array.elements().clone(), mode, ctx)?;
-        return Ok(ListArray::try_new(
-            elements,
-            list_array.offsets().clone(),
-            list_array.list_validity(),
-            ctx,
-        )?
-        .into_array());
+        return Ok((
+            ListArray::try_new(
+                elements,
+                list_array.offsets().clone(),
+                list_array.list_validity(),
+                ctx,
+            )?
+            .into_array(),
+            elem_meta.map(|tree| NestedMetadataTree::List(Box::new(tree))),
+        ));
     }
 
     // A shredded object read from a file can be chunked, which hides its fields.
@@ -484,7 +539,7 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     };
     let Some(struct_array) = shredded.as_opt::<Struct>() else {
         // A bare typed leaf (a fully shredded scalar) is already a valid Parquet `typed_value`.
-        return Ok(shredded);
+        return Ok((shredded, None));
     };
 
     // Parquet Variant shredded object fields must be sorted lexicographically by name, as required
@@ -492,26 +547,32 @@ pub(crate) fn parquet_typed_value_from_logical_shredded_with_mode(
     let indices = struct_array.struct_fields().indices_sorted_by_name();
     let mut names = Vec::with_capacity(indices.len());
     let mut fields = Vec::with_capacity(indices.len());
+    let mut nested_meta = Vec::new();
     for i in indices {
         let name = &struct_array.names()[i];
         if names.last() == Some(name) {
             return Err(vortex_err!("duplicate Parquet Variant object field {name}"));
         }
         names.push(name.clone());
-        fields.push(parquet_shredded_field_from_logical(
-            struct_array.unmasked_field(i).clone(),
-            mode,
-            ctx,
-        )?);
+        let (field, field_meta) =
+            parquet_shredded_field_from_logical(struct_array.unmasked_field(i).clone(), mode, ctx)?;
+        if let Some(tree) = field_meta {
+            nested_meta.push((fields.len(), tree));
+        }
+        fields.push(field);
     }
 
-    Ok(StructArray::try_new(
-        FieldNames::from_iter(names),
-        fields,
-        struct_array.len(),
-        struct_array.validity()?,
-    )?
-    .into_array())
+    let nested_meta = (!nested_meta.is_empty()).then_some(NestedMetadataTree::Struct(nested_meta));
+    Ok((
+        StructArray::try_new(
+            FieldNames::from_iter(names),
+            fields,
+            struct_array.len(),
+            struct_array.validity()?,
+        )?
+        .into_array(),
+        nested_meta,
+    ))
 }
 
 /// Reconstructs one Parquet shredded field shell (`{value?, typed_value?}`) from its canonical
@@ -522,7 +583,7 @@ fn parquet_shredded_field_from_logical(
     logical_field: ArrayRef,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<(ArrayRef, Option<NestedMetadataTree>)> {
     if logical_field.dtype().is_variant() {
         let storage = prepare_variant_for_export_with_mode(logical_field, None, mode, ctx)?;
         let storage = storage.as_::<ParquetVariant>();
@@ -533,16 +594,112 @@ fn parquet_shredded_field_from_logical(
         // A missing field has a non-null wrapper with both children null. Bytes and typed
         // values hidden under the nested Variant's validity must stay hidden in that wrapper.
         let validity = storage.parquet_variant_validity();
-        let mut fields = vec![("value", mask_shredded_child(value, &validity, ctx)?)];
+        let masked_value = mask_shredded_child(value, &validity, ctx)?;
+        let reencode_value = !masked_value.all_invalid(ctx)?;
+        let mut fields = vec![("value", masked_value)];
+        let mut nested_typed = None;
         if let Some(typed) = storage.typed_value() {
-            fields.push(("typed_value", mask_shredded_child(typed, &validity, ctx)?));
+            let masked_typed = mask_shredded_child(typed, &validity, ctx)?;
+            nested_typed = nested_tree_for_parquet_typed_value(&masked_typed, ctx)?;
+            fields.push(("typed_value", masked_typed));
         }
-        return StructArray::try_from_iter(fields).map(IntoArray::into_array);
+        let wrapper = StructArray::try_from_iter(fields)?.into_array();
+        let tree =
+            (reencode_value || nested_typed.is_some()).then(|| NestedMetadataTree::Wrapper {
+                src_metadata: Some(storage.metadata().clone()),
+                reencode_value,
+                typed_value: nested_typed.map(Box::new),
+            });
+        return Ok((wrapper, tree));
     }
 
-    let typed_value =
+    let (typed_value, nested_typed) =
         parquet_typed_value_from_logical_shredded_with_mode(logical_field, mode, ctx)?;
-    StructArray::try_from_iter([("typed_value", typed_value)]).map(IntoArray::into_array)
+    let wrapper = StructArray::try_from_iter([("typed_value", typed_value)])?.into_array();
+    let tree = nested_typed.map(|inner| NestedMetadataTree::Wrapper {
+        src_metadata: None,
+        reencode_value: false,
+        typed_value: Some(Box::new(inner)),
+    });
+    Ok((wrapper, tree))
+}
+
+/// Returns whether a Parquet shredded `typed_value` dtype can contain any nested `{value, ...}`
+/// wrapper fields.
+fn dtype_has_parquet_value_wrapper(dtype: &DType) -> bool {
+    match dtype {
+        DType::List(elem, _) => wrapper_dtype_has_value(elem),
+        DType::Struct(fields, _) => fields.fields().any(|field| wrapper_dtype_has_value(&field)),
+        _ => false,
+    }
+}
+
+fn wrapper_dtype_has_value(dtype: &DType) -> bool {
+    let DType::Struct(fields, _) = dtype else {
+        return false;
+    };
+    if fields.find("value").is_some() {
+        return true;
+    }
+    fields
+        .field("typed_value")
+        .is_some_and(|typed| dtype_has_parquet_value_wrapper(&typed))
+}
+
+/// Builds a [`NestedMetadataTree`] for an already-prepared Parquet `typed_value` whose nested
+/// `value` columns are encoded against its enclosing `ParquetVariant`'s metadata.
+fn nested_tree_for_parquet_typed_value(
+    typed_value: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<NestedMetadataTree>> {
+    if !dtype_has_parquet_value_wrapper(typed_value.dtype()) {
+        return Ok(None);
+    }
+
+    if typed_value.dtype().is_list() {
+        let list = match typed_value.as_opt::<List>() {
+            Some(list) => list.into_owned(),
+            None => list_from_list_view(typed_value.clone().execute::<ListViewArray>(ctx)?, ctx)?,
+        };
+        let Some(elem_tree) = nested_tree_for_parquet_wrapper(list.elements(), ctx)? else {
+            return Ok(None);
+        };
+        return Ok(Some(NestedMetadataTree::List(Box::new(elem_tree))));
+    }
+
+    let struct_array = typed_value.clone().execute::<StructArray>(ctx)?;
+    let mut nested = Vec::new();
+    for (idx, field) in struct_array.iter_unmasked_fields().enumerate() {
+        if let Some(tree) = nested_tree_for_parquet_wrapper(field, ctx)? {
+            nested.push((idx, tree));
+        }
+    }
+    Ok((!nested.is_empty()).then_some(NestedMetadataTree::Struct(nested)))
+}
+
+fn nested_tree_for_parquet_wrapper(
+    wrapper: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<NestedMetadataTree>> {
+    if !wrapper_dtype_has_value(wrapper.dtype()) {
+        return Ok(None);
+    }
+    let struct_array = wrapper.clone().execute::<StructArray>(ctx)?;
+    let reencode_value = match struct_array.unmasked_field_by_name_opt("value") {
+        Some(value) => !value.all_invalid(ctx)?,
+        None => false,
+    };
+    let typed_value = match struct_array.unmasked_field_by_name_opt("typed_value") {
+        Some(typed) => nested_tree_for_parquet_typed_value(typed, ctx)?,
+        None => None,
+    };
+    Ok(
+        (reencode_value || typed_value.is_some()).then(|| NestedMetadataTree::Wrapper {
+            src_metadata: None,
+            reencode_value,
+            typed_value: typed_value.map(Box::new),
+        }),
+    )
 }
 
 /// Non-slot accessors and Arrow conversion for Parquet Variant storage arrays.
