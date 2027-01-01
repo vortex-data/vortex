@@ -4,6 +4,7 @@
 use std::fmt::Display;
 
 use binned::EncodedBinned;
+use binned::TableKind;
 use binned::f32_to_ordered_quant;
 use binned::f64_to_ordered_quant;
 use binned::f64_to_ordered_tz0;
@@ -146,7 +147,7 @@ fn encode_masked<T: Copy, Q: Into<u64>>(
             lowers: vec![0],
             ebits: vec![0],
             max_ebits: 0,
-            pow2_table: false,
+            table: TableKind::Explicit,
         };
     }
     let all_valid = mask.all_true();
@@ -183,7 +184,7 @@ fn encode_masked<T: Copy, Q: Into<u64>>(
         lowers,
         max_ebits: ebits.iter().copied().max().unwrap_or_default(),
         ebits,
-        pow2_table: false,
+        table: TableKind::Explicit,
     }
 }
 
@@ -380,7 +381,7 @@ impl Binned {
         } else {
             BufferHandle::new_host(ByteBuffer::from(parts.raw_bits))
         };
-        let data = if parts.pow2_table {
+        let data = if parts.table == TableKind::Pow2 {
             BinnedData::try_new_pow2(0, block_size, parts.max_ebits, offsets, bits)?
         } else {
             BinnedData::try_new(

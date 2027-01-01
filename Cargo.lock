@@ -1452,9 +1452,9 @@ dependencies = [
 
 [[package]]
 name = "binned"
-version = "0.1.0-unstable.3"
+version = "0.1.0-unstable.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2c5aa9767b9451312860fe2461274572c42020f942aa0791826558926c54c7f"
+checksum = "b57017d84e6502095ec6369ac9332907241d810786e9b87e8f0708e89e879eae"
 
 [[package]]
 name = "bit-vec"
