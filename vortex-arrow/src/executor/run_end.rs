@@ -22,10 +22,13 @@ use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 use arrow_schema::Field;
 use vortex_array::ArrayRef;
+use vortex_array::ArrayVTable;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Chunked;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Masked;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::RunEnd;
 use vortex_array::arrays::RunEndArray;
@@ -40,9 +43,35 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 
+use crate::ArrowExport;
 use crate::ArrowExportOptions;
+use crate::ArrowSession;
+use crate::ArrowTypeKind;
 use crate::ExecuteArrowExt;
 use crate::executor::execute_arrow_naive;
+
+/// Registers [`export_runs`] for the encodings whose runs it keeps.
+pub(super) fn register_run_end_exporters(session: &ArrowSession) {
+    let kind = ArrowTypeKind::run_end_encoded();
+    for encoding in [RunEnd.id(), Constant.id(), Chunked.id(), Masked.id()] {
+        session.register_builtin_encoding_exporter(kind, encoding, export_runs);
+    }
+}
+
+/// Export a run-end, constant, chunked or masked array to a run-end target (see
+/// [`to_arrow_run_end`]).
+fn export_runs(
+    array: ArrayRef,
+    data_type: &DataType,
+    options: &ArrowExportOptions,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrowExport> {
+    let DataType::RunEndEncoded(ends, values) = data_type else {
+        vortex_bail!("expected a run-end target, got {data_type}");
+    };
+    to_arrow_run_end(array, ends.data_type(), values.as_ref(), options, ctx)
+        .map(ArrowExport::Exported)
+}
 
 pub(super) fn to_arrow_run_end(
     array: ArrayRef,
