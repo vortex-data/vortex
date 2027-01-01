@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use pivco::BYTE_BLOCK_SIZE as BLOCK;
 use pivco::ByteOptions;
 use pivco::BytePredicate;
 use pivco::EncodedBytes;
@@ -148,12 +149,10 @@ fn roundtrip_every_mode(#[case] values: Vec<u8>, #[case] nulls_every: Option<usi
     let mut ctx = SESSION.create_execution_ctx();
     let prim = primitive(&values, nulls_every);
     for opts in options() {
-        for block_size in [0, 13, 1024] {
-            let encoded = encode(&prim, opts.with_block_size(block_size));
-            assert_arrays_eq!(encoded.clone().into_array(), prim.clone(), &mut ctx);
-            let decoded = serde_roundtrip(&encoded.into_array()).vortex_expect("serde");
-            assert_arrays_eq!(decoded, prim.clone(), &mut ctx);
-        }
+        let encoded = encode(&prim, opts);
+        assert_arrays_eq!(encoded.clone().into_array(), prim.clone(), &mut ctx);
+        let decoded = serde_roundtrip(&encoded.into_array()).vortex_expect("serde");
+        assert_arrays_eq!(decoded, prim.clone(), &mut ctx);
     }
 }
 
@@ -164,7 +163,7 @@ fn consistency(#[case] nulls_every: Option<usize>) {
     let mut ctx = SESSION.create_execution_ctx();
     for opts in [ByteOptions::pha(), ByteOptions::op_pha()] {
         let prim = primitive(&skewed_bytes(3_000, 3), nulls_every);
-        let encoded = encode(&prim, opts.with_block_size(256)).into_array();
+        let encoded = encode(&prim, opts).into_array();
         test_array_consistency(&encoded, &mut ctx);
     }
 }
@@ -177,21 +176,17 @@ fn slice_reduce(array: &ArrayRef, range: std::ops::Range<usize>) -> VortexResult
 #[test]
 fn slices_scalars_and_nested_slices_match_canonical() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
-    let values = skewed_bytes(10_000, 4);
+    let values = skewed_bytes(2 * BLOCK + 17, 4);
     for nulls_every in [None, Some(3)] {
         let prim = primitive(&values, nulls_every).into_array();
-        let encoded = encode(
-            &primitive(&values, nulls_every),
-            ByteOptions::op_pha().with_block_size(1000),
-        )
-        .into_array();
+        let encoded = encode(&primitive(&values, nulls_every), ByteOptions::op_pha()).into_array();
         for range in [
-            0..10_000,
+            0..values.len(),
             0..1,
-            999..1001,
-            1000..2000,
+            BLOCK - 1..BLOCK + 1,
+            BLOCK..2 * BLOCK,
             1234..8765,
-            9_999..10_000,
+            values.len() - 1..values.len(),
         ] {
             let sliced = slice_reduce(&encoded, range.clone())?;
             let expected = prim.slice(range)?;
@@ -221,10 +216,9 @@ fn slices_scalars_and_nested_slices_match_canonical() -> VortexResult<()> {
 fn vertical_blocks_share_buffers_and_roundtrip_slices() -> VortexResult<()> {
     // A vertical two-bit subtree (0x12) and a right leaf exercise both headers and bodies.
     let tree = PivcoTree::from_bytes(&[1, 0x12, 0, 1, 2, 3, 0, 4]).map_err(map_pivco_err)?;
-    let values = [0, 1, 2, 3, 4].repeat(800);
+    let values = [0, 1, 2, 3, 4].repeat(BLOCK);
     let encoded =
-        EncodedBytes::encode_with_tree(&values, tree, ByteOptions::ph().with_block_size(1000))
-            .map_err(map_pivco_err)?;
+        EncodedBytes::encode_with_tree(&values, tree, ByteOptions::ph()).map_err(map_pivco_err)?;
     let pointers = [
         encoded.block_offsets_le().as_ptr(),
         encoded.headers().as_ptr(),
@@ -242,11 +236,11 @@ fn vertical_blocks_share_buffers_and_roundtrip_slices() -> VortexResult<()> {
         data,
         Validity::NonNullable,
     )?;
-    let sliced = slice_reduce(&array.into_array(), 1007..3399)?;
+    let sliced = slice_reduce(&array.into_array(), BLOCK + 7..3 * BLOCK + 399)?;
     let rebuilt = serde_roundtrip(&sliced)?;
     assert_arrays_eq!(
         rebuilt,
-        expected.into_array().slice(1007..3399)?,
+        expected.into_array().slice(BLOCK + 7..3 * BLOCK + 399)?,
         &mut SESSION.create_execution_ctx()
     );
     Ok(())
@@ -254,13 +248,11 @@ fn vertical_blocks_share_buffers_and_roundtrip_slices() -> VortexResult<()> {
 
 #[test]
 fn sliced_array_serializes_only_its_blocks() -> VortexResult<()> {
-    let values = skewed_bytes(20_000, 5);
-    let encoded = encode(
-        &primitive(&values, None),
-        ByteOptions::pha().with_block_size(1000),
-    );
-    let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), 5_500..7_200)?
-        .vortex_expect("slice pushes down");
+    let values = skewed_bytes(20 * BLOCK, 5);
+    let encoded = encode(&primitive(&values, None), ByteOptions::pha());
+    let sliced =
+        <Pivco as SliceReduce>::slice(encoded.as_view(), 5 * BLOCK + 500..7 * BLOCK + 200)?
+            .vortex_expect("slice pushes down");
     let full = serde_roundtrip(&encoded.into_array())?;
     let part = serde_roundtrip(&sliced)?;
     let part = part.as_::<Pivco>().data();
@@ -277,11 +269,11 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
     // block 1 is skewed (compressed). Slicing into block 1 must clear entry 0's RAW_BLOCK_BIT
     // when host_trim rebases block_offsets for serialization.
     let mut rng = StdRng::seed_from_u64(17);
-    let mut values = Vec::with_capacity(2_000);
-    values.extend((0..1_000).map(|_| rng.random::<u8>()));
-    values.extend(std::iter::repeat_n(b'a', 1_000));
+    let mut values = Vec::with_capacity(2 * BLOCK);
+    values.extend((0..BLOCK).map(|_| rng.random::<u8>()));
+    values.extend(std::iter::repeat_n(b'a', BLOCK));
     let prim = PrimitiveArray::from_iter(values);
-    let encoded = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+    let encoded = encode(&prim, ByteOptions::pha());
     let raw_offsets = encoded.data().block_offsets().to_host_sync();
     let entry1 = u32::from_le_bytes(raw_offsets.as_slice().as_chunks::<4>().0[3]);
     assert_ne!(
@@ -290,7 +282,7 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
         "expected block 0 to be stored raw"
     );
 
-    let sliced = encoded.into_array().slice(1_000..2_000)?;
+    let sliced = encoded.into_array().slice(BLOCK..2 * BLOCK)?;
     let roundtripped = serde_roundtrip(&sliced)?;
     let rebased_offsets = roundtripped
         .as_::<Pivco>()
@@ -300,7 +292,7 @@ fn slice_after_raw_block_clears_entry_zero_raw_bit() -> VortexResult<()> {
     assert_eq!(&rebased_offsets.as_slice()[..8], &[0; 8]);
     assert_arrays_eq!(
         roundtripped,
-        prim.into_array().slice(1_000..2_000)?,
+        prim.into_array().slice(BLOCK..2 * BLOCK)?,
         &mut SESSION.create_execution_ctx()
     );
     Ok(())
@@ -314,7 +306,7 @@ fn pushdowns_execute_without_fallback() -> VortexResult<()> {
     for nulls_every in [None, Some(11)] {
         let prim = primitive(&values, nulls_every);
         let canonical = prim.clone().into_array();
-        let encoded = encode(&prim, ByteOptions::op_pha().with_block_size(2048));
+        let encoded = encode(&prim, ByteOptions::op_pha());
         for offset_slice in [0..len, 1_500..17_333] {
             let lhs = <Pivco as SliceReduce>::slice(encoded.as_view(), offset_slice.clone())?
                 .vortex_expect("slice");
@@ -378,7 +370,7 @@ fn pushdowns_execute_without_fallback() -> VortexResult<()> {
 #[test]
 fn predicate_length_excludes_the_sliced_prefix() -> VortexResult<()> {
     let input = primitive(&skewed_bytes(16, 5), None);
-    let encoded = encode(&input, ByteOptions::pha().with_block_size(16));
+    let encoded = encode(&input, ByteOptions::pha());
     let sliced = slice_reduce(encoded.as_array(), 5..16)?;
     let data = sliced.as_::<Pivco>().data();
     let result = data.evaluate_predicate(12, BytePredicate::Eq(0));
@@ -438,7 +430,7 @@ fn between_pushdown_and_edge_cases() -> VortexResult<()> {
     for nulls_every in [None, Some(13)] {
         let prim = primitive(&values, nulls_every);
         let canonical = prim.clone().into_array();
-        let encoded = encode(&prim, ByteOptions::op_pha().with_block_size(1_000));
+        let encoded = encode(&prim, ByteOptions::op_pha());
 
         for slice in [0..len, 750..4_800] {
             let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), slice.clone())?
@@ -541,7 +533,7 @@ fn between_pushdown_and_edge_cases() -> VortexResult<()> {
 
     // Non-order-preserving PHA falls back on general range bounds but still handles equality.
     let prim = primitive(&values, None);
-    let pha = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+    let pha = encode(&prim, ByteOptions::pha());
     let n = pha.len();
     let opts = BetweenOptions {
         lower_strict: StrictComparison::NonStrict,
@@ -563,9 +555,9 @@ fn cast_pushdown_and_conformance() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     // Mix a raw incompressible block with compressed skewed blocks.
     let mut rng = StdRng::seed_from_u64(19);
-    let mut values = Vec::with_capacity(4_000);
-    values.extend((0..1_000).map(|_| rng.random::<u8>()));
-    values.extend(skewed_bytes(3_000, 21));
+    let mut values = Vec::with_capacity(4 * BLOCK);
+    values.extend((0..BLOCK).map(|_| rng.random::<u8>()));
+    values.extend(skewed_bytes(3 * BLOCK, 21));
 
     let target_ptypes = [
         PType::U16,
@@ -581,10 +573,10 @@ fn cast_pushdown_and_conformance() -> VortexResult<()> {
     for nulls_every in [None, Some(17)] {
         let prim = primitive(&values, nulls_every);
         let canonical = prim.clone().into_array();
-        let encoded = encode(&prim, ByteOptions::pha().with_block_size(1_000));
+        let encoded = encode(&prim, ByteOptions::pha());
         test_cast_conformance(&encoded.clone().into_array(), &mut ctx);
 
-        for slice in [0..values.len(), 350..3_200] {
+        for slice in [0..values.len(), 350..3 * BLOCK + 200] {
             let sliced = <Pivco as SliceReduce>::slice(encoded.as_view(), slice.clone())?
                 .vortex_expect("slice");
             let view = sliced.as_::<Pivco>();
@@ -603,10 +595,7 @@ fn cast_pushdown_and_conformance() -> VortexResult<()> {
     // Nullable -> non-nullable cast when all values are valid succeeds via CastReduce and CastKernel.
     let nullable_all_valid =
         PrimitiveArray::new(Buffer::copy_from(values.as_slice()), Validity::AllValid);
-    let encoded_all_valid = encode(
-        &nullable_all_valid,
-        ByteOptions::pha().with_block_size(1_000),
-    );
+    let encoded_all_valid = encode(&nullable_all_valid, ByteOptions::pha());
     let non_null_u8 = DType::Primitive(PType::U8, Nullability::NonNullable);
     let reduced = <Pivco as CastReduce>::cast(encoded_all_valid.as_view(), &non_null_u8)?
         .vortex_expect("AllValid nullable -> non-nullable u8 reduces");
@@ -629,10 +618,7 @@ fn cast_pushdown_and_conformance() -> VortexResult<()> {
     );
 
     // Nullable -> non-nullable cast with actual nulls returns an error.
-    let with_nulls = encode(
-        &primitive(&values, Some(10)),
-        ByteOptions::pha().with_block_size(1_000),
-    );
+    let with_nulls = encode(&primitive(&values, Some(10)), ByteOptions::pha());
     assert!(<Pivco as CastReduce>::cast(with_nulls.as_view(), &non_null_u8)?.is_none());
     assert!(<Pivco as CastKernel>::cast(with_nulls.as_view(), &non_null_u8, &mut ctx).is_err());
     assert!(<Pivco as CastKernel>::cast(with_nulls.as_view(), &non_null_u32, &mut ctx).is_err());
@@ -697,12 +683,29 @@ fn deserialize_with(
 }
 
 #[test]
-fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
-    let values = skewed_bytes(5_000, 9);
-    let array = encode(
-        &primitive(&values, None),
-        ByteOptions::pha().with_block_size(1000),
+fn reject_legacy_block_size_even_when_one_block_would_fit() -> VortexResult<()> {
+    let array = encode(&primitive(&skewed_bytes(1024, 9), None), ByteOptions::pha());
+    let data = array.data();
+    let mut metadata = data.to_metadata(false)?;
+    assert_eq!(metadata.block_size as usize, BLOCK);
+    metadata.block_size = 16_384;
+    assert!(
+        deserialize_with(
+            &array,
+            &metadata,
+            data.block_offsets().to_host_sync().as_slice(),
+            data.headers().to_host_sync().as_slice(),
+            data.bodies().to_host_sync().as_slice(),
+        )
+        .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
+    let values = skewed_bytes(5 * BLOCK, 9);
+    let array = encode(&primitive(&values, None), ByteOptions::pha());
     let good = array.data().to_metadata(false)?;
     let offsets = array.data().block_offsets().to_host_sync().to_vec();
     let headers = array.data().headers().to_host_sync().to_vec();
@@ -727,11 +730,11 @@ fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
             ..good.clone()
         },
         PivcoMetadata {
-            block_size: 999,
+            block_size: 16_384,
             ..good.clone()
         },
         PivcoMetadata {
-            offset: 1000,
+            offset: good.block_size,
             ..good.clone()
         },
         PivcoMetadata {
@@ -743,7 +746,7 @@ fn deserialize_rejects_malformed_metadata_and_buffers() -> VortexResult<()> {
             ..good.clone()
         },
         PivcoMetadata {
-            last_block_len: 1001,
+            last_block_len: good.block_size + 1,
             ..good.clone()
         },
         PivcoMetadata {
@@ -894,12 +897,12 @@ fn raw_blocks_mixed_with_skewed_blocks() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let mut rng = StdRng::seed_from_u64(99);
     // Block 0: skewed; Block 1: uniform random (stored raw via RAW_BLOCK_BIT); Block 2: skewed.
-    let block = 2_048;
+    let block = BLOCK;
     let mut values = skewed_bytes(block, 1);
     values.extend((0..block).map(|_| rng.random::<u8>()));
     values.extend(skewed_bytes(block, 2));
     let prim = primitive(&values, None);
-    let encoded = encode(&prim, ByteOptions::pha().with_block_size(block));
+    let encoded = encode(&prim, ByteOptions::pha());
     let expected = prim.into_array();
 
     // Point access across skewed and raw blocks.
@@ -963,13 +966,13 @@ fn test_bool_roundtrip_ops_and_serde() -> VortexResult<()> {
         }
         assert_arrays_eq!(encoded.as_array(), expected, &mut ctx);
 
-        // Slice across multiple 16 KiB blocks.
-        let slice_range = 100..25_000;
+        // Slice across multiple 32 KiB blocks.
+        let slice_range = 100..BLOCK + 100;
         let sliced = encoded.as_array().slice(slice_range.clone())?;
         assert_arrays_eq!(sliced, expected.slice(slice_range)?, &mut ctx);
 
         // Scalar access.
-        for idx in [0, 17, 22, 16_384, 39_999] {
+        for idx in [0, 17, 22, BLOCK - 1, BLOCK, 39_999] {
             assert_eq!(
                 encoded.as_array().execute_scalar(idx, &mut ctx)?,
                 expected.execute_scalar(idx, &mut ctx)?
@@ -1029,8 +1032,8 @@ fn test_bool_roundtrip_ops_and_serde() -> VortexResult<()> {
 
 #[test]
 fn selected_blocks_stop_at_callback_error() {
-    let input = primitive(&skewed_bytes(4096, 42), None);
-    let encoded = encode(&input, ByteOptions::pha().with_block_size(1024));
+    let input = primitive(&skewed_bytes(4 * BLOCK, 42), None);
+    let encoded = encode(&input, ByteOptions::pha());
     let mut visited = Vec::new();
     let result = encoded.data().try_for_each_selected_block(
         input.len(),
@@ -1044,5 +1047,5 @@ fn selected_blocks_stop_at_callback_error() {
         },
     );
     assert!(result.is_err());
-    assert_eq!(visited, [(1, 1024, 1024), (2, 2048, 1024)]);
+    assert_eq!(visited, [(1, BLOCK, BLOCK), (2, 2 * BLOCK, BLOCK)]);
 }

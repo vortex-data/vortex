@@ -49,15 +49,15 @@ fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
     let mut ctx = session.create_execution_ctx();
     let values = [0i32, 1, 2, 4, 5, 7, 127, 1023, 1024, 1025, 65_537];
     let input = PrimitiveArray::new(
-        Buffer::from_iter(values.into_iter().cycle().take(19003).enumerate().map(
+        Buffer::from_iter(values.into_iter().cycle().take(68_155).enumerate().map(
             |(i, v)| match i {
-                8293 | 16383 | 16384 | 18996 => 524_289,
+                32_869 | 65_535 | 65_536 | 68_148 => 524_289,
                 _ => v,
             },
         )),
-        Validity::from_iter((0..19003).map(|i| i % 9 != 0)),
+        Validity::from_iter((0..68_155).map(|i| i % 9 != 0)),
     );
-    let opts = ByteOptions::op_pha().with_block_size(8192);
+    let opts = ByteOptions::op_pha();
     for encoded in [
         Binned::encode_with_options(input.as_view(), opts, &mut ctx)?,
         Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?,
@@ -67,7 +67,13 @@ fn compare_sliced_boundary_bins_without_fallback() -> VortexResult<()> {
         for value in [
             -1i32, 0, 1, 4, 5, 6, 7, 1025, 65_537, 100_000, 524_289, 524_290,
         ] {
-            check_slice(&input, &encoded, 8291..18997, Scalar::from(value), &mut ctx)?;
+            check_slice(
+                &input,
+                &encoded,
+                32_867..68_149,
+                Scalar::from(value),
+                &mut ctx,
+            )?;
         }
     }
     Ok(())
@@ -131,7 +137,7 @@ fn compare_integer_slices(tc: TestCase) {
             .min_value(start + 1)
             .max_value(input.len()),
     );
-    let opts = ByteOptions::op_pha().with_block_size(64);
+    let opts = ByteOptions::op_pha();
     let mut ctx = test_session().create_execution_ctx();
     for encoded in [
         Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx),
@@ -170,7 +176,7 @@ fn compare_float_slices(tc: TestCase) {
             .min_value(start + 1)
             .max_value(input.len()),
     );
-    let opts = ByteOptions::op_pha().with_block_size(64);
+    let opts = ByteOptions::op_pha();
     let mut ctx = test_session().create_execution_ctx();
     let encoded =
         Binned::encode_with_options(input.as_view(), opts, &mut ctx).vortex_expect("encode floats");
@@ -181,12 +187,12 @@ fn compare_float_slices(tc: TestCase) {
 #[test]
 fn compare_after_narrowing_to_the_output_type() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
-    let opts = ByteOptions::op_pha().with_block_size(4);
+    let opts = ByteOptions::op_pha();
     let empty = BufferHandle::new_host(ByteBuffer::empty());
     // The decoded u8 value is 0, even though the ordered bin starts at 256.
     let data = BinnedData::try_new(
         0,
-        4,
+        crate::DEFAULT_BINNED_BLOCK_SIZE,
         0,
         Arc::from([256u64]),
         Arc::from([0u8]),
@@ -246,12 +252,8 @@ fn overlapping_bins_fall_back_and_match_decoded_values() -> VortexResult<()> {
     // row 2: bin 1, residual 0 -> 3
     // row 3: bin 0, residual 0 -> 0
     let bin_ids = PrimitiveArray::new(Buffer::from_iter([0u8, 0, 1, 0]), Validity::NonNullable);
-    let pivco_ids = Pivco::encode_with_options(
-        bin_ids.as_view(),
-        ByteOptions::op_pha().with_block_size(4),
-        &mut ctx,
-    )?
-    .into_array();
+    let pivco_ids = Pivco::encode_with_options(bin_ids.as_view(), ByteOptions::op_pha(), &mut ctx)?
+        .into_array();
     // Lane 0: 1 byte (0b11 = 3), Lane 1: 1 byte (0b10 = 2), Lane 2: 0 bytes, Lane 3: 1 byte (0b00 = 0).
     let offsets = BufferHandle::new_host(ByteBuffer::copy_from_aligned(
         [0u32, 1, 2, 2, 3]
@@ -264,7 +266,7 @@ fn overlapping_bins_fall_back_and_match_decoded_values() -> VortexResult<()> {
     raw.resize(raw.len() + 16, 0);
     let data = BinnedData::try_new(
         0,
-        4,
+        crate::DEFAULT_BINNED_BLOCK_SIZE,
         0,
         Arc::from([0u64, 3]),
         Arc::from([2u8, 0]),

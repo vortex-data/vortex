@@ -93,10 +93,10 @@ pub(crate) fn sample_values<T: Copy>(
 }
 
 /// Prefer the ordered tree for range predicates when it costs at most 0.02 extra bits per value.
-fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
+fn choose_auto_byte_options(syms: &[u8]) -> ByteOptions {
     let n = syms.len();
     if n == 0 {
-        return ByteOptions::op_pha().with_block_size(block_size);
+        return ByteOptions::op_pha();
     }
     let mut counts = [0u64; 256];
     let mut sn = 0usize;
@@ -105,12 +105,12 @@ fn choose_auto_byte_options(syms: &[u8], block_size: usize) -> ByteOptions {
         counts[usize::from(sym)] += 1;
         sn += 1;
     }
-    let pha_opts = ByteOptions::pha().with_block_size(block_size);
-    let op_opts = ByteOptions::op_pha().with_block_size(block_size);
-    let pha_bits = vortex_pivco::estimate_byte_compressed_bits(&counts, sn, block_size, pha_opts)
+    let pha_opts = ByteOptions::pha();
+    let op_opts = ByteOptions::op_pha();
+    let pha_bits = vortex_pivco::estimate_byte_compressed_bits(&counts, sn, pha_opts)
         .map(|(b, _)| b)
         .unwrap_or(usize::MAX);
-    let op_bits = vortex_pivco::estimate_byte_compressed_bits(&counts, sn, block_size, op_opts)
+    let op_bits = vortex_pivco::estimate_byte_compressed_bits(&counts, sn, op_opts)
         .map(|(b, _)| b)
         .unwrap_or(usize::MAX);
     // One extra bit per 50 sampled values, rounded to the nearest bit.
@@ -254,19 +254,6 @@ fn check_residual_payload_len(raw_bits_len: usize) -> VortexResult<()> {
     Ok(())
 }
 
-// Check the child codec's limit before the residual packer allocates lane buffers.
-fn encoding_block_size(opts: Option<ByteOptions>) -> VortexResult<usize> {
-    let size = opts
-        .map(|o| o.block_size)
-        .filter(|&n| n != 0)
-        .unwrap_or(DEFAULT_BINNED_BLOCK_SIZE);
-    vortex_ensure!(
-        size <= vortex_pivco::MAX_BYTE_BLOCK_SIZE,
-        "Unsupported Pivco block size {size}"
-    );
-    Ok(size)
-}
-
 fn nonnegative(x: impl TryInto<u64> + Copy + Display) -> VortexResult<u64> {
     x.try_into().map_err(|_| {
         vortex_err!("Binned::encode_pow2 requires non-negative signed integers, got {x}")
@@ -326,7 +313,7 @@ impl Binned {
             ptype.is_int(),
             "Binned::encode_pow2 requires an integer ptype, got {ptype}"
         );
-        let block_size = encoding_block_size(explicit_opts)?;
+        let block_size = DEFAULT_BINNED_BLOCK_SIZE;
         let validity = array.validity()?;
         let mask = validity.execute_mask(array.len(), ctx)?;
         let all_valid = mask.all_true();
@@ -361,10 +348,7 @@ impl Binned {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BinnedArray> {
         check_residual_payload_len(parts.raw_bits.len())?;
-        let opts = match explicit_opts {
-            Some(opts) => opts.with_block_size(block_size),
-            None => choose_auto_byte_options(&parts.bin_ids, block_size),
-        };
+        let opts = explicit_opts.unwrap_or_else(|| choose_auto_byte_options(&parts.bin_ids));
         // The ID stream must stay non-nullable. Replacing an ID can change the residual width.
         let ids = PrimitiveArray::new(Buffer::from(parts.bin_ids), Validity::NonNullable);
         let child = Pivco::encode_with_options(ids.as_view(), opts, ctx)?.into_array();
@@ -424,7 +408,7 @@ impl Binned {
         explicit_opts: Option<ByteOptions>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<BinnedArray> {
-        let block_size = encoding_block_size(explicit_opts)?;
+        let block_size = DEFAULT_BINNED_BLOCK_SIZE;
         let validity = array.validity()?;
         let mask = validity.execute_mask(array.len(), ctx)?;
         let parts = match array.ptype() {

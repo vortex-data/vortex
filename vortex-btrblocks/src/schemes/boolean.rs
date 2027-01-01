@@ -288,9 +288,6 @@ impl Scheme for BoolSparseScheme {
     }
 }
 
-/// Block size for [`BoolPivcoScheme`] (`8,192` rows = `1,024` bitmap bytes = 32 rANS stripes),
-/// matching DataFusion's default 8,192-row batch size so sliced scans never decode a block twice.
-const PIVCO_BOOL_BLOCK_SIZE: usize = 8_192;
 /// Minimum boolean length for [`BoolPivcoScheme`]; shorter bitmaps stay with lighter schemes.
 const PIVCO_BOOL_MIN_LEN: usize = 1024;
 /// Minimum compression ratio over raw 1-bit bitpacking (`>= 10%` savings) required for
@@ -349,13 +346,11 @@ impl Scheme for BoolPivcoScheme {
         counts[1] = true_count;
         // The encoder fills null slots with the majority valid bit, choosing false on ties.
         counts[usize::from(true_count > false_count)] += u64::from(stats.null_count());
-        let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
-        let Ok((bits, _)) =
-            estimate_byte_compressed_bits(&counts, len, PIVCO_BOOL_BLOCK_SIZE, opts)
-        else {
+        let opts = ByteOptions::pha();
+        let Ok((bits, _)) = estimate_byte_compressed_bits(&counts, len, opts) else {
             return CompressionEstimate::Verdict(EstimateVerdict::Skip);
         };
-        let num_blocks = len.div_ceil(PIVCO_BOOL_BLOCK_SIZE);
+        let num_blocks = len.div_ceil(vortex_pivco::DEFAULT_BLOCK_SIZE);
         let est_bytes =
             bits.div_ceil(8) + (num_blocks + 1) * 4 + PIVCO_BOOL_METADATA_OVERHEAD_BYTES;
         // Charge for the validity bitmap on both sides until its own compression is known.
@@ -380,7 +375,7 @@ impl Scheme for BoolPivcoScheme {
     ) -> VortexResult<Encoded> {
         Encoded::of_leaf(data.array().clone(), |input, exec_ctx| {
             let array = input.as_opt::<Bool>().vortex_expect("boolean input");
-            let opts = ByteOptions::pha().with_block_size(PIVCO_BOOL_BLOCK_SIZE);
+            let opts = ByteOptions::pha();
             Ok(Pivco::encode_bool_with_options(array, opts, exec_ctx)?.into_array())
         })
     }

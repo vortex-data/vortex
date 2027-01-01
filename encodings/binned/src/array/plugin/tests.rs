@@ -33,7 +33,6 @@ use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_pivco::ByteOptions;
-use vortex_pivco::Pivco;
 use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
@@ -41,13 +40,14 @@ use super::PHYSICAL_IDS;
 use crate::Binned;
 use crate::BinnedArraySlotsExt;
 use crate::BinnedMetadata;
+use crate::DEFAULT_BINNED_BLOCK_SIZE as BLOCK;
 use crate::test_session;
 
 #[test]
 fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
-    let n = 12_000usize;
+    let n = BLOCK + 1024;
 
     // 1. Implicit Pow2 on skewed-zero u32 and non-negative nullable i32.
     let u32_vals: Vec<u32> = (0..n)
@@ -59,12 +59,8 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
         })
         .collect();
     let prim_u32 = PrimitiveArray::new(Buffer::from(u32_vals), Validity::NonNullable);
-    // Preserve coverage of the previous writer default across a block boundary.
-    let enc_pow2 = Binned::encode_pow2_with_options(
-        prim_u32.as_view(),
-        ByteOptions::op_pha().with_block_size(8_192),
-        &mut ctx,
-    )?;
+    let enc_pow2 =
+        Binned::encode_pow2_with_options(prim_u32.as_view(), ByteOptions::op_pha(), &mut ctx)?;
     assert!(enc_pow2.data().is_pow2_table());
     assert_arrays_eq!(
         enc_pow2.clone().into_array(),
@@ -78,7 +74,7 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
         .expect("Binned serializes pow2");
     let meta = BinnedMetadata::decode(ser.metadata.as_slice())?;
     assert!(meta.pow2_table);
-    assert_eq!(meta.block_size, 8_192);
+    assert_eq!(meta.block_size as usize, BLOCK);
     assert!(meta.lowers.is_empty() && meta.ebits.is_empty());
     let mut children = ser.children.to_vec();
     children.push(PrimitiveArray::from_iter([0u8; 4]).into_array());
@@ -110,11 +106,8 @@ fn integer_tables_round_trip_and_ignore_trailing_children() -> VortexResult<()> 
         .map(|i| (i % 13 != 0).then_some((i % 2048) as i32))
         .collect();
     let prim_i32_nn = PrimitiveArray::from_option_iter(i32_nonneg);
-    let enc_i32_pow2 = Binned::encode_pow2_with_options(
-        prim_i32_nn.as_view(),
-        ByteOptions::op_pha().with_block_size(crate::DEFAULT_BINNED_BLOCK_SIZE),
-        &mut ctx,
-    )?;
+    let enc_i32_pow2 =
+        Binned::encode_pow2_with_options(prim_i32_nn.as_view(), ByteOptions::op_pha(), &mut ctx)?;
     assert_arrays_eq!(
         wire_round_trip(enc_i32_pow2.as_array(), &session)?,
         prim_i32_nn.clone().into_array(),
@@ -191,22 +184,23 @@ fn sliced_residuals_round_trip_only_the_required_blocks() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
     // Eight rows with four residual bits each occupy four bytes per block.
-    let input = PrimitiveArray::from_iter((0..24u32).map(|i| 16 + i % 16));
-    let encoded = Binned::encode_pow2_with_options(
-        input.as_view(),
-        ByteOptions::pha().with_block_size(8),
-        &mut ctx,
+    // Construct the short residual blocks directly to exercise unaligned trimming.
+    let values: Vec<u64> = (0..24).map(|i| 16 + i % 16).collect();
+    let parts = binned::encode_u64_pow2(&values, 8);
+    let input = PrimitiveArray::from_iter(values);
+    let bits = ByteBuffer::copy_from_aligned(&parts.raw_bits, Alignment::of::<u64>());
+    let data = crate::BinnedData::try_new_pow2(
+        0,
+        8,
+        parts.max_ebits,
+        BufferHandle::new_host(ByteBuffer::from(parts.raw_lane_offsets)),
+        BufferHandle::new_host(bits.clone()),
     )?;
-    let bits = encoded.data().raw_bits().as_host();
-    // The middle block starts four bytes into an eight-byte-aligned allocation.
-    let aligned = ByteBuffer::copy_from_aligned(bits.as_slice(), Alignment::of::<u64>());
-    let mut data = encoded.data().clone();
-    data.raw_bits = BufferHandle::new_host(aligned);
     let array = Binned::try_new(
         input.dtype().clone(),
         input.len(),
         data,
-        encoded.bin_ids().clone(),
+        PrimitiveArray::from_iter(parts.bin_ids).into_array(),
         Validity::NonNullable,
     )?;
     for end in [15usize, 24] {
@@ -289,13 +283,13 @@ fn binned_metadata_golden() {
 fn sliced_wire_round_trip() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
-    let input = PrimitiveArray::from_iter((0..12003u64).map(|i| i * 197));
-    let opts = ByteOptions::pha().with_block_size(2048);
+    let input = PrimitiveArray::from_iter((0..(4 * BLOCK + 3) as u64).map(|i| i * 197));
+    let opts = ByteOptions::pha();
     for array in [
         Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?,
         Binned::encode_with_options(input.as_view(), opts, &mut ctx)?,
     ] {
-        for range in [13..7003, 2049..9000, 4111..input.len()] {
+        for range in [13..7003, BLOCK + 1..3 * BLOCK, 2 * BLOCK + 15..input.len()] {
             let slice = Binned::slice(array.as_view(), range.clone())?
                 .unwrap()
                 .optimize_ctx(&session)?;
@@ -312,23 +306,18 @@ fn sliced_wire_round_trip() -> VortexResult<()> {
 fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
     let session = test_session();
     let mut ctx = session.create_execution_ctx();
-    let opts = ByteOptions::pha().with_block_size(2048);
+    let opts = ByteOptions::pha();
     for binary in [false, true] {
         let input = PrimitiveArray::from_option_iter(
-            (0..8195u64).map(|i| (i % 13 != 0).then_some(if binary { i % 2 } else { i * 197 })),
+            (0..(4 * BLOCK + 3) as u64)
+                .map(|i| (i % 13 != 0).then_some(if binary { i % 2 } else { i * 197 })),
         );
         let encoded = Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?;
         let ids = encoded
             .bin_ids()
             .clone()
             .execute::<PrimitiveArray>(&mut ctx)?;
-        let other =
-            Pivco::encode_with_options(ids.as_view(), opts.with_block_size(1024), &mut ctx)?;
-        for child in [
-            ids.into_array(),
-            other.into_array(),
-            encoded.bin_ids().clone(),
-        ] {
+        for child in [ids.into_array(), encoded.bin_ids().clone()] {
             let array = Binned::try_new(
                 input.dtype().clone(),
                 input.len(),
@@ -336,8 +325,13 @@ fn nested_slices_keep_complete_id_blocks() -> VortexResult<()> {
                 child,
                 input.validity()?,
             )?;
-            let outer = Binned::slice(array.as_view(), 100..8195)?.unwrap();
-            for range in [2051..4095, 4096..4097, 6127..8194, 8193..8195] {
+            let outer = Binned::slice(array.as_view(), 100..input.len())?.unwrap();
+            for range in [
+                BLOCK + 3..2 * BLOCK - 1,
+                2 * BLOCK..2 * BLOCK + 1,
+                3 * BLOCK - 17..input.len() - 1,
+                input.len() - 2..input.len(),
+            ] {
                 let inner =
                     Binned::slice(outer.as_::<Binned>(), range.start - 100..range.end - 100)?
                         .unwrap();

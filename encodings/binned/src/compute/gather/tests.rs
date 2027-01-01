@@ -56,18 +56,22 @@ fn sparse_gather_on_sliced_blocks() -> VortexResult<()> {
 #[test]
 fn isolated_rows_on_both_sides_of_a_block_boundary() -> VortexResult<()> {
     let mut ctx = test_session().create_execution_ctx();
-    let opts = ByteOptions::pha().with_block_size(64);
-    // Rows 63, 64, 128 and 194 each land in a different block after slicing.
-    let mask = Mask::from_indices(134, [2, 3, 67, 133]);
+    let opts = ByteOptions::pha();
+    let block = crate::DEFAULT_BINNED_BLOCK_SIZE;
+    let range = block - 3..3 * block + 3;
+    let mask = Mask::from_indices(range.len(), [2, 3, block + 3, range.len() - 1]);
     for binary in [true, false] {
         // Exercise both zero-bit and 63-bit residuals, including a final partial quad.
-        let values = (0..195).map(|i| if binary { i % 2 } else { u64::MAX - i });
+        let values = (0..range.end as u64).map(|i| if binary { i % 2 } else { u64::MAX - i });
         let input = PrimitiveArray::from_iter(values);
         let encoded = Binned::encode_pow2_with_options(input.as_view(), opts, &mut ctx)?;
-        let sliced = Binned::slice(encoded.as_view(), 61..195)?.vortex_expect("Binned slice");
+        let sliced = Binned::slice(encoded.as_view(), range.clone())?.vortex_expect("Binned slice");
         let filtered = Binned::filter(sliced.as_::<Binned>(), &mask, &mut ctx)?
             .vortex_expect("sparse Binned filter");
-        let expected = input.as_array().slice(61..195)?.filter(mask.clone())?;
+        let expected = input
+            .as_array()
+            .slice(range.clone())?
+            .filter(mask.clone())?;
         assert_arrays_eq!(filtered, expected, &mut ctx);
     }
     Ok(())
