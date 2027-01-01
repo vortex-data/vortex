@@ -3,6 +3,7 @@
 
 //! Expression display, binding and optimizer tests that involve this crate's functions.
 
+mod deep_expressions;
 mod is_null;
 mod select;
 
