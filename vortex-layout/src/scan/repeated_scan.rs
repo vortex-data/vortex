@@ -38,8 +38,11 @@ use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
 
+use crate::BuildingSplits;
 use crate::LayoutReader;
 use crate::LayoutReaderRef;
+use crate::PassRelease;
+use crate::PassSplits;
 use crate::scan::filter::FilterExpr;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
@@ -79,6 +82,8 @@ pub struct RepeatedScan<A> {
     limit: Option<ScanLimit>,
     /// The dtype of the projected arrays.
     dtype: DType,
+    /// The release handle of a reader tree that only this scan uses.
+    pass_release: Option<PassRelease>,
 }
 
 /// Split tasks for one scan execution.
@@ -128,6 +133,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         if masks.peek().is_some() && can_prune_file(&ctx)? {
             return Ok(Vec::new());
         }
+        let _building = BuildingSplits::enter();
         masks
             .map(|mask| Ok(map_split(split_exec(&ctx, mask)?, &self.map_fn)))
             .collect()
@@ -167,6 +173,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         metrics: Option<ScanMetrics>,
         limit: Option<ScanLimit>,
         dtype: DType,
+        pass_release: Option<PassRelease>,
     ) -> Self {
         Self {
             session,
@@ -183,7 +190,30 @@ impl<A: 'static + Send> RepeatedScan<A> {
             metrics,
             limit,
             dtype,
+            pass_release,
         }
+    }
+
+    /// Let the readers free what they decode for a pass over their rows, such as the values of a
+    /// dictionary, once the pass is done, instead of keeping it for later executions.
+    ///
+    /// Use it when the executions of the scan read each row at most once. All of them build their
+    /// splits before any runs, except a stream with a limit and a filter. The values of a
+    /// dictionary that splits read as they are built are then freed with the last pending split
+    /// that reads them. Other evaluations, such as filters, are built while their splits run, as
+    /// are all splits of a stream with a limit and a filter: for them, the values are kept from one
+    /// that reads the first row of the dictionary until one that reads its last row is built. It
+    /// takes effect only for a scan whose builder has a [`PassRelease`], as the one of
+    /// `VortexFile::scan` without caching has.
+    pub fn with_release_after_pass(self) -> Self {
+        if let Some(release) = &self.pass_release {
+            release.enable(if self.limit.is_some() && self.filter.is_some() {
+                PassSplits::InRowOrder
+            } else {
+                PassSplits::UpFront
+            });
+        }
+        self
     }
 
     /// Each execution gets its own recorder, so file events count once for each execution.
@@ -342,6 +372,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 // Build eagerly to register I/O up front. Without a filter, selected row counts
                 // are exact, so a limit can also be reserved here in split order.
                 let mut tasks = Vec::new();
+                let building = BuildingSplits::enter();
                 for row_mask in iter::once(first_mask)
                     .chain(ranges.filter_map(|range| selected_mask(&self.selection, &range)))
                 {
@@ -355,6 +386,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
                     };
                     tasks.push(map_split(split_exec(&ctx, row_mask)?, map_fn));
                 }
+                drop(building);
                 buffer(
                     stream::iter(tasks).map(move |task| handle.spawn(task)),
                     ordered,

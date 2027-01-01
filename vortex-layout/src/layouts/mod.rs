@@ -60,15 +60,6 @@ impl<T> SharedFutureSlot<T> {
 }
 
 impl<T: Clone> SharedFutureSlot<T> {
-    /// Returns the cached future if it is in-flight or resolved to `Ok`.
-    pub(crate) fn get(&self) -> Option<Shared<BoxFuture<'static, SharedVortexResult<T>>>> {
-        let guard = self.slot.read();
-        guard
-            .as_ref()
-            .filter(|fut| is_shared_future_usable(fut))
-            .cloned()
-    }
-
     /// Returns the cached future if it is in-flight or resolved to `Ok`, otherwise initializes
     /// and caches a new future using `init`.
     pub(crate) fn get_or_init(
