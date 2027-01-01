@@ -13,7 +13,6 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::types::Decimal256Type;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
-use arrow_schema::Schema;
 use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
 use parquet_variant::VariantPath as PqVariantPath;
 use parquet_variant::VariantPathElement as PqVariantPathElement;
@@ -81,6 +80,9 @@ use vortex_json::Json;
 use vortex_json::JsonToVariant;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::AnyTemporal;
+use vortex_temporal::datetime::TemporalMetadata;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
@@ -279,28 +281,15 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             return Ok(Some(extracted));
         }
 
+        if let Some(dtype) = parent.options.dtype()
+            && !arrow_supports_target(dtype)
+        {
+            return Ok(None);
+        }
+
         let session = ctx.session().clone();
         let arrow = session.arrow();
         let as_type = to_arrow_as_type(parent.options.dtype(), &arrow)?;
-
-        // An ordered dictionary field omits the enum variants. Arrow builds the dictionary from
-        // the extracted values, so it can omit or reorder variants even in a nested field.
-        if let Some(field) = &as_type
-            && !arrow
-                .from_arrow_field(field)
-                .is_ok_and(|dtype| &dtype == parent.dtype())
-        {
-            return Ok(None);
-        }
-
-        if let Some(field) = &as_type
-            && Schema::new(vec![Arc::clone(field)])
-                .flattened_fields()
-                .iter()
-                .any(|field| matches!(field.data_type(), DataType::Struct(fields) if fields.is_empty()))
-        {
-            return Ok(None);
-        }
 
         let arrow_variant = array.to_arrow(&ArrowExportOptions::default(), ctx)?;
         let arrow_input: ArrowArrayRef = Arc::new(arrow_variant.into_inner());
@@ -327,6 +316,58 @@ impl ExecuteParentKernel<ParquetVariant> for VariantGetKernel {
             "VariantGet output dtype must match parent dtype"
         );
         Ok(Some(output))
+    }
+}
+
+/// Whether Arrow's `variant_get` can extract `dtype` with Vortex's `VariantGet` semantics.
+///
+/// Any target dtype this declines falls back to Vortex's scalar `VariantGet` path.
+fn arrow_supports_target(dtype: &DType) -> bool {
+    arrow_supports_target_inner(dtype, true)
+}
+
+fn arrow_supports_target_inner(dtype: &DType, is_root: bool) -> bool {
+    // Arrow builders append nulls for missing or unconvertible nested values and only enforce
+    // field/element nullability when finishing the parent container, turning them into errors
+    // instead of nulling the parent row as scalar `VariantGet` does.
+    if !is_root && !dtype.is_nullable() {
+        return false;
+    }
+
+    match dtype {
+        DType::Null | DType::Bool(_) | DType::Primitive(..) | DType::Utf8(_) | DType::Binary(_) => {
+            true
+        }
+        // Only the root decimal target goes through `to_arrow_as_type`'s Decimal256 widening and
+        // `null_if_decimal_overflows`.
+        DType::Decimal(..) => is_root,
+        // `parquet-variant-compute` only honors the Variant extension at the top level; nested
+        // container builders dispatch on the bare `DataType` and strip extension metadata.
+        DType::Variant(_) => is_root,
+        DType::Struct(fields, _) => {
+            fields.nfields() > 0
+                && fields
+                    .fields()
+                    .all(|field| arrow_supports_target_inner(&field, false))
+        }
+        DType::List(elem, _) => arrow_supports_target_inner(elem, false),
+        DType::FixedSizeList(elem, size, _) => {
+            i32::try_from(*size).is_ok_and(|size| size > 0)
+                && arrow_supports_target_inner(elem, false)
+        }
+        // Arrow converts by `DataType` and ignores extension metadata (except top-level Variant
+        // and `FixedSizeBinary(16)` as UUID). Accept only the exact temporal dtypes produced by
+        // `ParquetVariant::execute_scalar` so conversions match scalar `VariantGet`.
+        DType::Extension(ext) => match ext.metadata_opt::<AnyTemporal>() {
+            Some(TemporalMetadata::Date(TimeUnit::Days))
+            | Some(TemporalMetadata::Time(TimeUnit::Microseconds)) => true,
+            Some(TemporalMetadata::Timestamp(
+                TimeUnit::Microseconds | TimeUnit::Nanoseconds,
+                tz,
+            )) => tz.as_deref().is_none_or(|tz| tz == "UTC"),
+            _ => false,
+        },
+        DType::Map(..) | DType::FixedSizeBinary(..) | DType::Union(..) => false,
     }
 }
 
@@ -605,6 +646,7 @@ mod tests {
     use arrow_buffer::NullBuffer;
     use arrow_schema::DataType;
     use arrow_schema::Field;
+    use chrono::NaiveDate;
     use hegel::TestCase;
     use hegel::generators as gs;
     use parquet_variant::EMPTY_VARIANT_METADATA_BYTES;
@@ -619,6 +661,7 @@ mod tests {
     use rstest::rstest;
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
+    use vortex_array::EmptyMetadata;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
@@ -626,6 +669,9 @@ mod tests {
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinArray;
@@ -637,12 +683,14 @@ mod tests {
     use vortex_array::arrays::variant::decode_unshredded_storage;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar_is_null;
+    use vortex_array::builders::VariantBuilder as VortexVariantBuilder;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType as VortexDType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::FieldNames;
+    use vortex_array::dtype::MapDType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
@@ -667,8 +715,12 @@ mod tests {
     use vortex_functions::expr::variant_pack;
     use vortex_functions::variant_get::VariantPath;
     use vortex_functions::variant_get::VariantPathElement;
+    use vortex_json::Json;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::datetime::Date;
+    use vortex_temporal::datetime::Duration;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::TakeReduce;
     use super::to_arrow_as_type;
@@ -1134,6 +1186,215 @@ mod tests {
 
         let expected = ConstantArray::new(Scalar::null(dtype.as_nullable()), 4).into_array();
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// A string does not cast to JSON, so a JSON target, alone or in a struct or list, reads as
+    /// null rather than as a document made of the string's text.
+    #[test]
+    fn test_variant_get_unshredded_as_json() -> VortexResult<()> {
+        let json = VortexDType::Extension(
+            ExtDType::<Json>::try_new(EmptyMetadata, Nullability::Nullable)?.erased(),
+        );
+        let arr = make_unshredded_json_array(vec![
+            Some(r#""""#),
+            Some(r#""text""#),
+            Some(r#"{"a": ""}"#),
+            None,
+        ])?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let result = execute_variant_get(arr.clone(), "$", Some(json.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(json.clone()), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let in_struct = VortexDType::struct_([("a", json.clone())], Nullability::Nullable);
+        let result = execute_variant_get(arr, "$", Some(in_struct))?;
+        let expected = VortexStructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![ConstantArray::new(Scalar::null(json.clone()), 4).into_array()],
+            4,
+            Validity::from_iter([false, false, true, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let list_arr =
+            make_unshredded_json_array(vec![Some(r#"[""]"#), Some(r#""text""#), Some("[]"), None])?;
+        let in_list = VortexDType::List(Arc::new(json.clone()), Nullability::Nullable);
+        let result = execute_variant_get(list_arr, "$", Some(in_list))?;
+        let expected = ListArray::try_new(
+            ConstantArray::new(Scalar::null(json), 1).into_array(),
+            PrimitiveArray::from_iter([0u32, 1, 1, 1, 1]).into_array(),
+            Validity::from_iter([true, false, true, false]),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_unshredded_as_duration() -> VortexResult<()> {
+        let duration = VortexDType::Extension(
+            Duration::new(TimeUnit::Microseconds, Nullability::Nullable).erased(),
+        );
+        let arr = make_unshredded_json_array(vec![Some("1"), Some(r#""1s""#), None])?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let result = execute_variant_get(arr, "$", Some(duration.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(duration), 3).into_array();
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_unshredded_as_map() -> VortexResult<()> {
+        let map = VortexDType::Map(
+            MapDType::try_new(
+                VortexDType::Primitive(PType::I32, Nullability::NonNullable),
+                VortexDType::Primitive(PType::I32, Nullability::Nullable),
+                false,
+            )?,
+            Nullability::Nullable,
+        );
+        let arr = make_unshredded_json_array(vec![
+            Some(r#"{"not_an_int": 1}"#),
+            Some(r#"{"1": 2}"#),
+            Some("3"),
+            None,
+        ])?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let result = execute_variant_get(arr, "$", Some(map.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(map), 4).into_array();
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_nested_variant() -> VortexResult<()> {
+        let variant_dtype = VortexDType::Variant(Nullability::Nullable);
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let struct_arr = make_unshredded_json_array(vec![
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 2}"#),
+            Some("5"),
+            None,
+        ])?;
+        let in_struct = VortexDType::struct_([("a", variant_dtype.clone())], Nullability::Nullable);
+        let result = execute_variant_get(struct_arr, "$", Some(in_struct))?;
+
+        let mut field_builder = VortexVariantBuilder::new(Nullability::Nullable);
+        field_builder.append_n_scalars(&Scalar::variant(Scalar::from(1i8)), 1)?;
+        field_builder.append_n_scalars(&Scalar::null(variant_dtype.clone()), 3)?;
+        let expected = VortexStructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![field_builder.finish_into_variant()?.into_array()],
+            4,
+            Validity::from_iter([true, true, false, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let list_arr = make_unshredded_json_array(vec![Some(r#"[1, "x"]"#), Some("5"), None])?;
+        let in_list = VortexDType::List(Arc::new(variant_dtype), Nullability::Nullable);
+        let result = execute_variant_get(list_arr, "$", Some(in_list))?;
+
+        let mut elem_builder = VortexVariantBuilder::new(Nullability::Nullable);
+        elem_builder.append_n_scalars(&Scalar::variant(Scalar::from(1i8)), 1)?;
+        elem_builder.append_n_scalars(&Scalar::variant(Scalar::from("x")), 1)?;
+        let expected = ListArray::try_new(
+            elem_builder.finish_into_variant()?.into_array(),
+            PrimitiveArray::from_iter([0u32, 2, 2, 2]).into_array(),
+            Validity::from_iter([true, false, false]),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_non_nullable_nested_nulls_parent() -> VortexResult<()> {
+        let nn_i32 = VortexDType::Primitive(PType::I32, Nullability::NonNullable);
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let struct_arr = make_unshredded_json_array(vec![
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"a": "bad"}"#),
+            Some(r#"{"b": 2}"#),
+            None,
+        ])?;
+        let in_struct = VortexDType::struct_([("a", nn_i32.clone())], Nullability::Nullable);
+        let result = execute_variant_get(struct_arr, "$", Some(in_struct))?;
+        let expected = VortexStructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![PrimitiveArray::from_iter([1i32, 0, 0, 0]).into_array()],
+            4,
+            Validity::from_iter([true, false, false, false]),
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let list_arr = make_unshredded_json_array(vec![
+            Some("[1, 2]"),
+            Some(r#"[1, "bad"]"#),
+            Some("[null]"),
+            None,
+        ])?;
+        let in_list = VortexDType::List(Arc::new(nn_i32), Nullability::Nullable);
+        let result = execute_variant_get(list_arr, "$", Some(in_list))?;
+        let expected = ListArray::try_new(
+            PrimitiveArray::from_iter([1i32, 2]).into_array(),
+            PrimitiveArray::from_iter([0u32, 2, 2, 2, 2]).into_array(),
+            Validity::from_iter([true, false, false, false]),
+            &mut ctx,
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let empty_fsl_arr = make_unshredded_json_array(vec![Some("[]"), Some("[1]")])?;
+        let empty_fsl = VortexDType::FixedSizeList(
+            Arc::new(VortexDType::Primitive(PType::I32, Nullability::Nullable)),
+            0,
+            Nullability::Nullable,
+        );
+        let result = execute_variant_get(empty_fsl_arr, "$", Some(empty_fsl))?;
+        let expected = FixedSizeListArray::try_new(
+            PrimitiveArray::from_option_iter(Vec::<Option<i32>>::new()).into_array(),
+            0,
+            Validity::from_iter([true, false]),
+            2,
+        )?;
+        assert_arrays_eq!(result, expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_variant_get_temporal_matches_scalar_semantics() -> VortexResult<()> {
+        let date = NaiveDate::from_ymd_opt(2024, 1, 2).vortex_expect("valid date");
+        let mut builder = VariantArrayBuilder::new(3);
+        builder.append_variant(PqVariant::Date(date));
+        builder.append_variant(PqVariant::from("2024-01-02"));
+        builder.append_variant(PqVariant::Null);
+        let arr = ParquetVariant::from_arrow_variant(&builder.build(), &SESSION.arrow())?;
+        let mut ctx = SESSION.create_execution_ctx();
+
+        let date_days = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
+        let result = execute_variant_get(
+            arr.clone(),
+            "$",
+            Some(VortexDType::Extension(date_days.clone())),
+        )?;
+        let expected = ExtensionArray::new(
+            date_days,
+            PrimitiveArray::from_option_iter([Some(date.to_epoch_days()), None, None]).into_array(),
+        )
+        .into_array();
+        assert_arrays_eq!(result, expected, &mut ctx);
+
+        let date_ms = VortexDType::Extension(
+            Date::new(TimeUnit::Milliseconds, Nullability::Nullable).erased(),
+        );
+        let result = execute_variant_get(arr, "$", Some(date_ms.clone()))?;
+        let expected = ConstantArray::new(Scalar::null(date_ms), 3).into_array();
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 
