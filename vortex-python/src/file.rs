@@ -1,27 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow_array::RecordBatchReader;
 use arrow_schema::Schema;
 use memmap2::Mmap;
+use pyo3::exceptions::PyIndexError;
+use pyo3::exceptions::PyOverflowError;
 use pyo3::exceptions::PyTypeError;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
+use pyo3::types::PyByteArray;
+use pyo3::types::PyBytes;
 use pyo3::types::PyList;
+use pyo3::types::PyRange;
+use pyo3::types::PySequence;
+use pyo3::types::PyString;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute;
+use vortex::array::arrays::Primitive;
 use vortex::array::arrays::PrimitiveArray;
-use vortex::array::builtins::ArrayBuiltins;
+use vortex::array::validity::Validity;
+use vortex::buffer::Buffer;
+use vortex::buffer::BufferMut;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::dtype::FieldNames;
-use vortex::dtype::Nullability::NonNullable;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
+use vortex::error::vortex_bail;
 use vortex::expr::Expression;
 use vortex::expr::root;
 use vortex::expr::select;
@@ -39,9 +51,14 @@ use vortex::layout::segments::SegmentEviction;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_arrow::ArrowSessionExt;
 
+use crate::arrays::PyArray;
 use crate::arrays::PyArrayRef;
+use crate::arrays::from_arrow::from_arrow;
 use crate::arrow::FromPyArrow;
 use crate::arrow::IntoPyArrow;
+use crate::classes::array_class;
+use crate::classes::array_fn;
+use crate::classes::chunked_array_class;
 use crate::current_runtime;
 use crate::dataset::PyVortexDataset;
 use crate::dtype::PyDType;
@@ -496,14 +513,14 @@ impl PyVortexFile {
         projection: Option<PyIntoProjection>,
         expr: Option<PyExpr>,
         limit: Option<u64>,
-        indices: Option<PyArrayRef>,
+        indices: Option<&Bound<PyAny>>,
         batch_size: Option<usize>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyArrayIterator> {
         let vxf = &slf.get().vxf;
         let projection = projection.map(|p| p.0);
         let expr = expr.map(|e| e.into_inner());
-        let indices = row_indices(slf.py(), indices)?;
+        let indices = row_indices(slf.py(), indices, Some(vxf.row_count()))?;
         let concurrency = check_concurrency(concurrency)?;
 
         // Building the scan is lazy and cheap, so it runs without releasing the GIL.
@@ -527,14 +544,14 @@ impl PyVortexFile {
         projection: Option<PyIntoProjection>,
         expr: Option<PyExpr>,
         limit: Option<u64>,
-        indices: Option<PyArrayRef>,
+        indices: Option<&Bound<PyAny>>,
         batch_size: Option<usize>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyRepeatedScan> {
         let vxf = &slf.get().vxf;
         let projection = projection.map(|p| p.0);
         let expr = expr.map(|e| e.into_inner());
-        let indices = row_indices(slf.py(), indices)?;
+        let indices = row_indices(slf.py(), indices, Some(vxf.row_count()))?;
         let concurrency = check_concurrency(concurrency)?;
 
         let scan = scan_builder(
@@ -564,7 +581,7 @@ impl PyVortexFile {
         projection: Option<PyIntoProjection>,
         expr: Option<PyExpr>,
         limit: Option<u64>,
-        indices: Option<PyArrayRef>,
+        indices: Option<&Bound<PyAny>>,
         batch_size: Option<usize>,
         schema: Option<&Bound<PyAny>>,
         concurrency: Option<usize>,
@@ -572,7 +589,7 @@ impl PyVortexFile {
         let vxf = &slf.get().vxf;
         let projection = projection.map(|p| p.0);
         let expr = expr.map(|e| e.into_inner());
-        let indices = row_indices(slf.py(), indices)?;
+        let indices = row_indices(slf.py(), indices, Some(vxf.row_count()))?;
         let concurrency = check_concurrency(concurrency)?;
         let schema = schema
             .map(|schema| Schema::from_pyarrow(&schema.as_borrowed()))
@@ -627,29 +644,539 @@ impl PyVortexFile {
 /// longer than decoding a short index list, which is the usual request for random row reads.
 const DETACHED_ROW_INDICES: usize = 1 << 16;
 
-/// Decode row indices into a sorted `u64` buffer.
+/// Decode row indices from a Vortex array, PyArrow array, NumPy array, range, or Python integer
+/// sequence into a strictly sorted `u64` buffer.
 ///
-/// The decode is O(n), so it releases the GIL, but only for long lists (see
-/// [`DETACHED_ROW_INDICES`]).
-pub(crate) fn row_indices(
-    py: Python,
-    indices: Option<PyArrayRef>,
-) -> VortexResult<Option<StrictSortedBuffer<u64>>> {
-    let Some(indices) = indices else {
+/// Immutable Vortex arrays keep zero-copy decoding for `u64`/`i64` buffers (and release the GIL
+/// for long lists above [`DETACHED_ROW_INDICES`]). Externally backed Arrow and NumPy arrays are
+/// snapshotted into an owned `Buffer<u64>` while holding the GIL so subsequent Python mutations
+/// cannot break the [`StrictSortedBuffer`] invariant or race with background scan threads.
+pub(crate) fn row_indices<'py>(
+    py: Python<'py>,
+    indices: Option<&Bound<'py, PyAny>>,
+    row_count: Option<u64>,
+) -> PyVortexResult<Option<StrictSortedBuffer<u64>>> {
+    let Some(ob) = indices else {
         return Ok(None);
     };
-    let indices = indices.into_inner();
-    let detach = indices.len() >= DETACHED_ROW_INDICES;
 
-    let decode = move || {
-        let casted = indices.cast(DType::Primitive(PType::U64, NonNullable))?;
-        let indices = casted
-            .execute::<PrimitiveArray>(&mut session().create_execution_ctx())?
-            .into_buffer::<u64>();
-        Ok(Some(StrictSortedBuffer::try_new(indices)?))
+    if ob.is_instance_of::<PyArray>() {
+        let array = ob.extract::<PyArrayRef>()?.into_inner();
+        let sorted = decode_vortex_array_row_indices(py, array)?;
+        check_row_indices_upper_bound(&sorted, row_count)?;
+        return Ok(Some(sorted));
+    }
+
+    if ob.is_instance(array_class(py)?)? || ob.is_instance(chunked_array_class(py)?)? {
+        let array = from_arrow(&ob.as_borrowed())?.into_inner();
+        return Ok(Some(external_array_to_row_indices(array, row_count)?));
+    }
+
+    if let Ok(range) = ob.cast::<PyRange>() {
+        return Ok(Some(range_to_row_indices(py, range, row_count)?));
+    }
+
+    if ob.hasattr(intern!(py, "__arrow_c_array__"))?
+        || ob.hasattr(intern!(py, "__array_interface__"))?
+    {
+        let pa_array = array_fn(py)?.call1((ob,))?;
+        let array = from_arrow(&pa_array.as_borrowed())?.into_inner();
+        return Ok(Some(external_array_to_row_indices(array, row_count)?));
+    }
+
+    if ob.is_instance_of::<PyString>()
+        || ob.is_instance_of::<PyBytes>()
+        || ob.is_instance_of::<PyByteArray>()
+    {
+        return Err(PyTypeError::new_err(
+            "indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers",
+        )
+        .into());
+    }
+
+    if let Ok(seq) = ob.cast::<PySequence>() {
+        return Ok(Some(sequence_to_row_indices(py, seq, row_count)?));
+    }
+
+    Err(PyTypeError::new_err(
+        "indices must be a Vortex Array, Arrow Array, NumPy array, or sequence of integers",
+    )
+    .into())
+}
+
+fn check_row_indices_upper_bound(
+    indices: &StrictSortedBuffer<u64>,
+    row_count: Option<u64>,
+) -> PyVortexResult<()> {
+    let Some(&last) = indices.last() else {
+        return Ok(());
+    };
+    if let Some(row_count) = row_count {
+        if last >= row_count {
+            return Err(PyIndexError::new_err(format!(
+                "index {last} is out of bounds for file with {row_count} rows"
+            ))
+            .into());
+        }
+    } else if last == u64::MAX {
+        return Err(PyIndexError::new_err("row index u64::MAX is out of bounds").into());
+    }
+    Ok(())
+}
+
+fn check_u64_buffer_capacity(len: usize) -> PyVortexResult<()> {
+    let Some(bytes) = len.checked_mul(size_of::<u64>()) else {
+        return Err(PyOverflowError::new_err(format!(
+            "row index count {len} exceeds maximum allocatable size"
+        ))
+        .into());
+    };
+    if bytes > isize::MAX as usize {
+        return Err(PyOverflowError::new_err(format!(
+            "row index count {len} exceeds maximum allocatable size"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn decode_vortex_array_row_indices(
+    py: Python<'_>,
+    indices: ArrayRef,
+) -> VortexResult<StrictSortedBuffer<u64>> {
+    let detach = indices.len() >= DETACHED_ROW_INDICES;
+    let decode = move || array_to_row_indices(indices);
+    if detach { py.detach(decode) } else { decode() }
+}
+
+/// Validate and copy an externally backed (Arrow / NumPy) integer array into an owned, strictly
+/// increasing `u64` buffer while raising consistent Python exception types.
+fn external_array_to_row_indices(
+    indices: ArrayRef,
+    row_count: Option<u64>,
+) -> PyVortexResult<StrictSortedBuffer<u64>> {
+    let DType::Primitive(ptype, _) = indices.dtype() else {
+        return Err(PyTypeError::new_err(format!(
+            "row indices must be an integer array, got {}",
+            indices.dtype()
+        ))
+        .into());
+    };
+    if !ptype.is_int() {
+        return Err(PyTypeError::new_err(format!(
+            "row indices must be an integer array, got {}",
+            indices.dtype()
+        ))
+        .into());
+    }
+
+    let prim = match indices.try_downcast::<Primitive>() {
+        Ok(prim) => prim,
+        Err(array) => array.execute::<PrimitiveArray>(&mut session().create_execution_ctx())?,
     };
 
-    if detach { py.detach(decode) } else { decode() }
+    let has_nulls = match prim.validity()? {
+        Validity::NonNullable | Validity::AllValid => false,
+        Validity::AllInvalid => !prim.is_empty(),
+        Validity::Array(_) => !prim.all_valid(&mut session().create_execution_ctx())?,
+    };
+    if has_nulls {
+        return Err(PyValueError::new_err("row indices must not contain null values").into());
+    }
+
+    let sorted = match prim.ptype() {
+        PType::U64 => snapshot_unsigned_row_indices(prim.into_buffer::<u64>().as_slice())?,
+        PType::I64 => snapshot_signed_row_indices(prim.into_buffer::<i64>().as_slice())?,
+        PType::U32 => snapshot_unsigned_row_indices(prim.into_buffer::<u32>().as_slice())?,
+        PType::U16 => snapshot_unsigned_row_indices(prim.into_buffer::<u16>().as_slice())?,
+        PType::U8 => snapshot_unsigned_row_indices(prim.into_buffer::<u8>().as_slice())?,
+        PType::I32 => snapshot_signed_row_indices(prim.into_buffer::<i32>().as_slice())?,
+        PType::I16 => snapshot_signed_row_indices(prim.into_buffer::<i16>().as_slice())?,
+        PType::I8 => snapshot_signed_row_indices(prim.into_buffer::<i8>().as_slice())?,
+        other => {
+            return Err(PyTypeError::new_err(format!(
+                "row indices must be an integer array, got {other}"
+            ))
+            .into());
+        }
+    };
+    check_row_indices_upper_bound(&sorted, row_count)?;
+    Ok(sorted)
+}
+
+fn snapshot_unsigned_row_indices<T: Copy + Into<u64>>(
+    values: &[T],
+) -> PyVortexResult<StrictSortedBuffer<u64>> {
+    check_u64_buffer_capacity(values.len())?;
+    let mut out = BufferMut::<u64>::with_capacity(values.len());
+    let mut prev: Option<u64> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        let v = v.into();
+        if let Some(p) = prev
+            && p >= v
+        {
+            return Err(PyValueError::new_err(format!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            ))
+            .into());
+        }
+        prev = Some(v);
+        out.push(v);
+    }
+    // SAFETY: every consecutive pair was checked to satisfy `prev < v`, and `out` is a freshly
+    // allocated owned buffer.
+    Ok(unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) })
+}
+
+fn snapshot_signed_row_indices<T: Copy + TryInto<u64> + Display>(
+    values: &[T],
+) -> PyVortexResult<StrictSortedBuffer<u64>> {
+    check_u64_buffer_capacity(values.len())?;
+    let mut out = BufferMut::<u64>::with_capacity(values.len());
+    let mut prev: Option<u64> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        let Ok(v) = v.try_into() else {
+            return Err(PyIndexError::new_err(format!(
+                "row index {v} at position {idx} must be non-negative"
+            ))
+            .into());
+        };
+        if let Some(p) = prev
+            && p >= v
+        {
+            return Err(PyValueError::new_err(format!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            ))
+            .into());
+        }
+        prev = Some(v);
+        out.push(v);
+    }
+    // SAFETY: every consecutive pair was checked to satisfy `prev < v`, and `out` is a freshly
+    // allocated owned buffer.
+    Ok(unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) })
+}
+
+/// Validate and convert an integer Vortex array into a strictly increasing `u64` buffer.
+///
+/// For `u64` and `i64` primitive arrays this is zero-copy (single pass); narrower integer types
+/// widen into a `Buffer<u64>` while validating non-negativity and strict ascending order in a
+/// single pass.
+pub(crate) fn array_to_row_indices(indices: ArrayRef) -> VortexResult<StrictSortedBuffer<u64>> {
+    let DType::Primitive(ptype, _) = indices.dtype() else {
+        vortex_bail!(
+            "row indices must be an integer array, got {}",
+            indices.dtype()
+        );
+    };
+    if !ptype.is_int() {
+        vortex_bail!(
+            "row indices must be an integer array, got {}",
+            indices.dtype()
+        );
+    }
+
+    let prim = match indices.try_downcast::<Primitive>() {
+        Ok(prim) => prim,
+        Err(array) => array.execute::<PrimitiveArray>(&mut session().create_execution_ctx())?,
+    };
+
+    let has_nulls = match prim.validity()? {
+        Validity::NonNullable | Validity::AllValid => false,
+        Validity::AllInvalid => !prim.is_empty(),
+        Validity::Array(_) => !prim.all_valid(&mut session().create_execution_ctx())?,
+    };
+    if has_nulls {
+        vortex_bail!("row indices must not contain null values");
+    }
+
+    primitive_to_row_indices(prim)
+}
+
+fn primitive_to_row_indices(prim: PrimitiveArray) -> VortexResult<StrictSortedBuffer<u64>> {
+    match prim.ptype() {
+        PType::U64 => StrictSortedBuffer::try_new(prim.into_buffer::<u64>()),
+        PType::I64 => {
+            let buf = prim.into_buffer::<i64>();
+            validate_non_negative_strictly_increasing_i64(buf.as_slice())?;
+            let u64_buf = Buffer::<u64>::from_byte_buffer(buf.into_byte_buffer());
+            // SAFETY: every element was checked to be >= 0 and strictly increasing; non-negative
+            // two's-complement `i64` values have identical representation and ordering as `u64`.
+            Ok(unsafe { StrictSortedBuffer::new_unchecked(u64_buf) })
+        }
+        PType::U32 => widen_unsigned_row_indices(prim.into_buffer::<u32>().as_slice()),
+        PType::U16 => widen_unsigned_row_indices(prim.into_buffer::<u16>().as_slice()),
+        PType::U8 => widen_unsigned_row_indices(prim.into_buffer::<u8>().as_slice()),
+        PType::I32 => widen_signed_row_indices(prim.into_buffer::<i32>().as_slice()),
+        PType::I16 => widen_signed_row_indices(prim.into_buffer::<i16>().as_slice()),
+        PType::I8 => widen_signed_row_indices(prim.into_buffer::<i8>().as_slice()),
+        other => vortex_bail!("row indices must be an integer array, got {other}"),
+    }
+}
+
+fn validate_non_negative_strictly_increasing_i64(values: &[i64]) -> VortexResult<()> {
+    let mut prev: Option<i64> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        if v < 0 {
+            vortex_bail!("row index {v} at position {idx} must be non-negative");
+        }
+        if let Some(p) = prev
+            && p >= v
+        {
+            vortex_bail!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            );
+        }
+        prev = Some(v);
+    }
+    Ok(())
+}
+
+fn widen_unsigned_row_indices<T: Copy + Into<u64>>(
+    values: &[T],
+) -> VortexResult<StrictSortedBuffer<u64>> {
+    let mut out = BufferMut::<u64>::with_capacity(values.len());
+    let mut prev: Option<u64> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        let v = v.into();
+        if let Some(p) = prev
+            && p >= v
+        {
+            vortex_bail!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            );
+        }
+        prev = Some(v);
+        out.push(v);
+    }
+    // SAFETY: every consecutive pair was checked to satisfy `prev < v`.
+    Ok(unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) })
+}
+
+fn widen_signed_row_indices<T: Copy + TryInto<u64> + Display>(
+    values: &[T],
+) -> VortexResult<StrictSortedBuffer<u64>> {
+    let mut out = BufferMut::<u64>::with_capacity(values.len());
+    let mut prev: Option<u64> = None;
+    for (idx, &v) in values.iter().enumerate() {
+        let Ok(v) = v.try_into() else {
+            vortex_bail!("row index {v} at position {idx} must be non-negative");
+        };
+        if let Some(p) = prev
+            && p >= v
+        {
+            vortex_bail!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            );
+        }
+        prev = Some(v);
+        out.push(v);
+    }
+    // SAFETY: every consecutive pair was checked to satisfy `prev < v`.
+    Ok(unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) })
+}
+
+fn range_to_row_indices(
+    py: Python<'_>,
+    range: &Bound<'_, PyRange>,
+    row_count: Option<u64>,
+) -> PyVortexResult<StrictSortedBuffer<u64>> {
+    let start_obj = range.getattr(intern!(py, "start"))?;
+    let stop_obj = range.getattr(intern!(py, "stop"))?;
+    let step_obj = range.getattr(intern!(py, "step"))?;
+    let step_neg = step_obj.lt(0)?;
+
+    // Check emptiness using arbitrary-precision Python ints so huge empty ranges like
+    // `range(1 << 64, 0)` never overflow `isize`.
+    if (!step_neg && start_obj.ge(&stop_obj)?) || (step_neg && start_obj.le(&stop_obj)?) {
+        return Ok(StrictSortedBuffer::default());
+    }
+
+    let start_u64 = match start_obj.extract::<u64>() {
+        Ok(v) => v,
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            if start_obj.lt(0)? {
+                return Err(PyIndexError::new_err(format!(
+                    "row index {start_obj} at position 0 must be non-negative"
+                ))
+                .into());
+            }
+            return Err(PyIndexError::new_err(format!(
+                "row index {start_obj} at position 0 exceeds u64::MAX"
+            ))
+            .into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if let Some(rc) = row_count {
+        if start_u64 >= rc {
+            return Err(PyIndexError::new_err(format!(
+                "index {start_u64} is out of bounds for file with {rc} rows"
+            ))
+            .into());
+        }
+    } else if start_u64 == u64::MAX {
+        return Err(PyIndexError::new_err("row index u64::MAX is out of bounds").into());
+    }
+
+    // Handle singleton ranges (e.g. `range(0, 1, 1 << 100)` or `range(3, 2, -1)`) before
+    // extracting `step` or `len` as machine integers.
+    let second_obj = start_obj.add(&step_obj)?;
+    if (!step_neg && second_obj.ge(&stop_obj)?) || (step_neg && second_obj.le(&stop_obj)?) {
+        let mut out = BufferMut::<u64>::with_capacity(1);
+        out.push(start_u64);
+        // SAFETY: a 1-element buffer is strictly increasing.
+        return Ok(unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) });
+    }
+
+    if step_neg {
+        if second_obj.lt(0)? {
+            return Err(
+                PyIndexError::new_err("row index at position 1 must be non-negative").into(),
+            );
+        }
+        return Err(PyValueError::new_err(
+            "buffer values must be strictly increasing at positions 0 and 1",
+        )
+        .into());
+    }
+
+    // Multi-element positive-step range: validate upper bound BEFORE allocating.
+    let len = match range.len() {
+        Ok(len) => len,
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            if let Some(rc) = row_count
+                && rc <= isize::MAX as u64
+            {
+                return Err(
+                    PyIndexError::new_err(format!("range exceeds file row count {rc}")).into(),
+                );
+            }
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let step_u64 = match step_obj.extract::<u64>() {
+        Ok(step) => step,
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            return Err(PyIndexError::new_err("row index at position 1 exceeds u64::MAX").into());
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let last = step_u64
+        .checked_mul((len - 1) as u64)
+        .and_then(|delta| start_u64.checked_add(delta))
+        .ok_or_else(|| {
+            PyIndexError::new_err(format!(
+                "row index at position {} exceeds u64::MAX",
+                len - 1
+            ))
+        })?;
+
+    if let Some(rc) = row_count {
+        if last >= rc {
+            return Err(PyIndexError::new_err(format!(
+                "index {last} is out of bounds for file with {rc} rows"
+            ))
+            .into());
+        }
+    } else if last == u64::MAX {
+        return Err(PyIndexError::new_err("row index u64::MAX is out of bounds").into());
+    }
+
+    check_u64_buffer_capacity(len)?;
+
+    let build = move || {
+        let mut out = BufferMut::<u64>::with_capacity(len);
+        let mut value = start_u64;
+        for _ in 0..len {
+            out.push(value);
+            value = value.wrapping_add(step_u64);
+        }
+        // SAFETY: Multi-element ranges have a positive step, and the last
+        // emitted value was checked above. Only the unused next value may wrap.
+        unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) }
+    };
+
+    Ok(if len >= DETACHED_ROW_INDICES {
+        py.detach(build)
+    } else {
+        build()
+    })
+}
+
+fn sequence_to_row_indices(
+    py: Python<'_>,
+    seq: &Bound<'_, PySequence>,
+    row_count: Option<u64>,
+) -> PyVortexResult<StrictSortedBuffer<u64>> {
+    let len = seq.len()?;
+    check_u64_buffer_capacity(len)?;
+    let mut out = BufferMut::<u64>::with_capacity(len);
+    let mut prev: Option<u64> = None;
+    for (idx, item) in seq.try_iter()?.enumerate() {
+        let item = item?;
+        if item.is_none() {
+            return Err(PyValueError::new_err("row indices must not contain null values").into());
+        }
+        if item.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(format!(
+                "row index at position {idx} must be an integer, not bool"
+            ))
+            .into());
+        }
+        let value = match item.extract::<u64>() {
+            Ok(v) => v,
+            Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+                if item.lt(0)? {
+                    return Err(PyIndexError::new_err(format!(
+                        "row index {item} at position {idx} must be non-negative"
+                    ))
+                    .into());
+                }
+                return Err(PyIndexError::new_err(format!(
+                    "row index {item} at position {idx} exceeds u64::MAX"
+                ))
+                .into());
+            }
+            Err(_) => {
+                return Err(PyTypeError::new_err(format!(
+                    "row index at position {idx} must be an integer, got {}",
+                    item.get_type()
+                ))
+                .into());
+            }
+        };
+        if let Some(p) = prev
+            && p >= value
+        {
+            return Err(PyValueError::new_err(format!(
+                "buffer values must be strictly increasing at positions {} and {}",
+                idx - 1,
+                idx
+            ))
+            .into());
+        }
+        prev = Some(value);
+        out.push(value);
+    }
+    // SAFETY: every consecutive pair was verified to satisfy `prev < value`.
+    let sorted = unsafe { StrictSortedBuffer::new_unchecked(out.freeze()) };
+    check_row_indices_upper_bound(&sorted, row_count)?;
+    Ok(sorted)
 }
 
 pub(crate) fn validate_positive_split_size(size: Option<usize>) -> PyVortexResult<Option<usize>> {
@@ -738,5 +1265,109 @@ impl<'py> FromPyObject<'_, 'py> for PyIntoProjection {
         Err(PyTypeError::new_err(
             "projection must be a list of strings or a vortex.Expr",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use vortex::array::ArrayRef;
+    use vortex::array::IntoArray;
+    use vortex::array::arrays::BoolArray;
+    use vortex::array::arrays::ChunkedArray;
+    use vortex::array::arrays::NullArray;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::buffer::buffer;
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
+    use vortex::encodings::sequence::Sequence;
+    use vortex::error::VortexResult;
+
+    use super::array_to_row_indices;
+
+    #[test]
+    fn test_array_to_row_indices_u64_zero_copy() -> VortexResult<()> {
+        let buf = buffer![0u64, 5, 100, u64::MAX];
+        let ptr = buf.as_ptr();
+        let arr = PrimitiveArray::new(buf, Validity::NonNullable).into_array();
+        let sorted = array_to_row_indices(arr)?;
+        assert_eq!(sorted.as_slice(), &[0, 5, 100, u64::MAX]);
+        assert_eq!(sorted.as_ptr(), ptr);
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_to_row_indices_i64_zero_copy() -> VortexResult<()> {
+        let buf = buffer![0i64, 5, 100, i64::MAX];
+        let ptr = buf.as_ptr().cast::<u64>();
+        let arr = PrimitiveArray::new(buf, Validity::NonNullable).into_array();
+        let sorted = array_to_row_indices(arr)?;
+        assert_eq!(sorted.as_slice(), &[0, 5, 100, i64::MAX as u64]);
+        assert_eq!(sorted.as_ptr(), ptr);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::u8(PrimitiveArray::new(buffer![0u8, 4, 255], Validity::NonNullable).into_array(), &[0, 4, 255])]
+    #[case::u16(PrimitiveArray::new(buffer![1u16, 1000], Validity::NonNullable).into_array(), &[1, 1000])]
+    #[case::u32(PrimitiveArray::new(buffer![0u32, 42, u32::MAX], Validity::NonNullable).into_array(), &[0, 42, u32::MAX as u64])]
+    #[case::i8(PrimitiveArray::new(buffer![0i8, 12, 127], Validity::NonNullable).into_array(), &[0, 12, 127])]
+    #[case::i16(PrimitiveArray::new(buffer![2i16, 500], Validity::NonNullable).into_array(), &[2, 500])]
+    #[case::i32(PrimitiveArray::new(buffer![0i32, 42, i32::MAX], Validity::NonNullable).into_array(), &[0, 42, i32::MAX as u64])]
+    #[case::nullable_all_valid(PrimitiveArray::new(buffer![1i64, 3, 9], Validity::AllValid).into_array(), &[1, 3, 9])]
+    #[case::nullable_bitmap_all_valid(
+        PrimitiveArray::from_option_iter([Some(2i32), Some(7), Some(9)]).into_array(),
+        &[2, 7, 9],
+    )]
+    #[case::empty_i64(PrimitiveArray::new(Buffer::<i64>::empty(), Validity::NonNullable).into_array(), &[])]
+    #[case::empty_u64(PrimitiveArray::new(Buffer::<u64>::empty(), Validity::NonNullable).into_array(), &[])]
+    #[case::empty_all_invalid(PrimitiveArray::new(Buffer::<u32>::empty(), Validity::AllInvalid).into_array(), &[])]
+    #[case::sequence(Sequence::try_new_typed::<i64>(1, 3, Nullability::NonNullable, 4)?.into_array(), &[1, 4, 7, 10])]
+    #[case::chunked(
+        ChunkedArray::try_new(
+            vec![
+                PrimitiveArray::new(buffer![0i64, 2], Validity::NonNullable).into_array(),
+                PrimitiveArray::new(buffer![5i64, 9], Validity::NonNullable).into_array(),
+            ],
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+        )?.into_array(),
+        &[0, 2, 5, 9],
+    )]
+    fn test_array_to_row_indices_valid(
+        #[case] array: ArrayRef,
+        #[case] expected: &[u64],
+    ) -> VortexResult<()> {
+        let sorted = array_to_row_indices(array)?;
+        assert_eq!(sorted.as_slice(), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::negative_i64_first(PrimitiveArray::new(buffer![-1i64, 0, 2], Validity::NonNullable).into_array(), "non-negative")]
+    #[case::negative_i64_later(PrimitiveArray::new(buffer![5i64, -1], Validity::NonNullable).into_array(), "non-negative")]
+    #[case::negative_i32(PrimitiveArray::new(buffer![0i32, -3], Validity::NonNullable).into_array(), "non-negative")]
+    #[case::negative_i16(PrimitiveArray::new(buffer![-1i16], Validity::NonNullable).into_array(), "non-negative")]
+    #[case::negative_i8(PrimitiveArray::new(buffer![-1i8], Validity::NonNullable).into_array(), "non-negative")]
+    #[case::unsorted_i64(PrimitiveArray::new(buffer![5i64, 2], Validity::NonNullable).into_array(), "strictly increasing")]
+    #[case::duplicate_i64(PrimitiveArray::new(buffer![2i64, 2], Validity::NonNullable).into_array(), "strictly increasing")]
+    #[case::unsorted_u64(PrimitiveArray::new(buffer![5u64, 2], Validity::NonNullable).into_array(), "strictly increasing")]
+    #[case::duplicate_u32(PrimitiveArray::new(buffer![3u32, 3], Validity::NonNullable).into_array(), "strictly increasing")]
+    #[case::unsorted_i32(PrimitiveArray::new(buffer![4i32, 1], Validity::NonNullable).into_array(), "strictly increasing")]
+    #[case::null_in_bitmap(PrimitiveArray::from_option_iter([Some(0i64), None, Some(2)]).into_array(), "null")]
+    #[case::all_invalid_non_empty(PrimitiveArray::new(buffer![0i64, 1], Validity::AllInvalid).into_array(), "null")]
+    #[case::float_array(PrimitiveArray::new(buffer![0.0f64, 1.0], Validity::NonNullable).into_array(), "integer")]
+    #[case::bool_array(BoolArray::from_iter([false, true]).into_array(), "integer")]
+    #[case::utf8_array(VarBinViewArray::from_iter_str(["0", "1"]).into_array(), "integer")]
+    #[case::null_array(NullArray::new(2).into_array(), "integer")]
+    fn test_array_to_row_indices_errors(#[case] array: ArrayRef, #[case] expected_substr: &str) {
+        let err = array_to_row_indices(array).unwrap_err();
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected error containing {expected_substr:?}, got {err}"
+        );
     }
 }

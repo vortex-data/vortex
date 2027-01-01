@@ -573,11 +573,15 @@ impl PyVortexDataset {
         self_: PyRef<'py, Self>,
         columns: Option<Vec<ProjectionColumn>>,
         row_filter: Option<&Bound<'py, PyExpr>>,
-        indices: Option<PyArrayRef>,
+        indices: Option<&Bound<'py, PyAny>>,
         row_range: Option<(u64, u64)>,
         concurrency: Option<usize>,
     ) -> PyVortexResult<PyArrayRef> {
-        let indices = row_indices(self_.py(), indices)?;
+        let row_count = match &self_.source {
+            DatasetSource::Opened(vxf) => Some(vxf.row_count()),
+            DatasetSource::Lazy { .. } => None,
+        };
+        let indices = row_indices(self_.py(), indices, row_count)?;
         self_.to_array_inner(
             self_.py(),
             columns,

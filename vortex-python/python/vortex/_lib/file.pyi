@@ -8,10 +8,9 @@ import pyarrow as pa
 from typing_extensions import override
 from vortex.io import ReadAt, ReadBytesAt
 
-from vortex.type_aliases import IntoProjection
+from vortex.type_aliases import IntoProjection, IntoRowIndices
 
 from . import CosStore, HfStore
-from .arrays import Array
 from .dataset import VortexDataset
 from .dtype import DType
 from .expr import Expr
@@ -41,7 +40,7 @@ class VortexFile:
         *,
         expr: Expr | None = None,
         limit: int | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> ArrayIterator: ...
@@ -51,7 +50,7 @@ class VortexFile:
         *,
         expr: Expr | None = None,
         limit: int | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> RepeatedScan: ...
@@ -61,7 +60,7 @@ class VortexFile:
         *,
         expr: Expr | None = None,
         limit: int | None = None,
-        indices: Array | None = None,
+        indices: IntoRowIndices | None = None,
         batch_size: int | None = None,
         schema: pa.Schema | None = None,
         concurrency: int | None = None,

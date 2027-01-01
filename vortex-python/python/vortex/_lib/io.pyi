@@ -4,7 +4,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from ..type_aliases import IntoArrayIterator
+from ..type_aliases import IntoArrayIterator, IntoRowIndices
 from .arrays import Array
 from .expr import Expr
 from .store import ObjectStore
@@ -19,7 +19,7 @@ def read_url(
     store: ObjectStore | None = None,
     projection: list[str] | list[int] | None = None,
     row_filter: Expr | None = None,
-    indices: Array | None = None,
+    indices: IntoRowIndices | None = None,
     row_range: tuple[int, int] | None = None,
 ) -> Array: ...
 def write(

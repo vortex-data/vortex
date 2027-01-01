@@ -11,7 +11,7 @@ import pyarrow
 from typing_extensions import override
 
 import vortex._lib.arrays as _arrays
-from vortex._lib.dtype import DType
+from vortex._lib.dtype import DType, StructDType
 from vortex._lib.serde import (
     ArrayContext,
     SerializedArray,
@@ -103,6 +103,8 @@ def _Array_to_arrow_table(self: _arrays.Array, *, combine_chunks: bool = False) 
     age: [[25,31,33,57]]
 
     """
+    if not isinstance(self.dtype, StructDType):
+        raise ValueError(f"Only struct-typed arrays can be converted to Arrow tables, got {self.dtype}")
     array = self.to_arrow_array(combine_chunks=combine_chunks)
     assert isinstance(array, pyarrow.StructArray | pyarrow.ChunkedArray)
     return arrow_table_from_struct_array(array)
