@@ -83,13 +83,12 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
             return true;
         }
 
-        // Match `struct_cast_fields`: look up each target field by name, allowing missing source
-        // fields only when the target field is nullable so it can be filled with nulls.
-        target
-            .names()
-            .iter()
+        // Match `struct_cast_fields`: align duplicate names in occurrence order, allowing missing
+        // source fields only when the target field is nullable so it can be filled with nulls.
+        map_struct_cast_fields(source, target)
+            .into_iter()
             .zip(target.fields())
-            .all(|(name, target)| match source.find(name) {
+            .all(|(source_index, target)| match source_index {
                 None => target.is_nullable(),
                 Some(index) => source
                     .field_by_index(index)
@@ -202,6 +201,7 @@ mod tests {
     use crate::optimizer::kernels::ExecuteParentFn;
     use crate::optimizer::kernels::KernelSession;
     use crate::scalar::Scalar;
+    use crate::scalar_fn::ScalarFnVTableExt;
     use crate::scalar_fn::builtin::cast::Cast;
     use crate::validity::Validity;
 
@@ -443,5 +443,31 @@ mod tests {
             Validity::NonNullable,
         );
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn cast_duplicate_field_names_incompatible_targets() {
+        let session = VortexSession::empty().with::<KernelSession>();
+        let kernels = session.kernels();
+        let i32_nn = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let i64_nn = DType::Primitive(PType::I64, Nullability::NonNullable);
+        let incompatible_source = DType::struct_(
+            [
+                ("a", i32_nn.clone()),
+                ("a", DType::Utf8(Nullability::NonNullable)),
+            ],
+            Nullability::NonNullable,
+        );
+        let compatible_source = DType::struct_(
+            [("a", i32_nn.clone()), ("a", i32_nn)],
+            Nullability::NonNullable,
+        );
+        let target_dtype = DType::struct_(
+            [("a", i64_nn.clone()), ("a", i64_nn)],
+            Nullability::NonNullable,
+        );
+
+        assert!(kernels.supports(&Cast.bind(target_dtype.clone()), &[compatible_source]));
+        assert!(!kernels.supports(&Cast.bind(target_dtype), &[incompatible_source]));
     }
 }

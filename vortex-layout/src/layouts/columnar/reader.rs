@@ -133,12 +133,11 @@ impl ColumnarReader {
 
         // NOTE: This number is arbitrary and likely depends on the longest common prefix of field names
         let field_lookup = (struct_dt.nfields() > 80).then(|| {
-            struct_dt
-                .names()
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.clone(), i))
-                .collect()
+            let mut lookup = HashMap::with_capacity(struct_dt.nfields());
+            for (i, n) in struct_dt.names().iter().enumerate() {
+                lookup.entry(n.clone()).or_insert(i);
+            }
+            lookup
         });
 
         let nullable = storage_dtype.is_nullable();
@@ -199,12 +198,11 @@ impl ColumnarReader {
             }
             Item::Field(name) => name,
         };
-        let idx = self
-            .field_lookup
-            .as_ref()
-            .and_then(|lookup| lookup.get(name).copied())
-            .or_else(|| self.struct_fields().find(name))
-            .ok_or_else(|| vortex_err!("Field {} not found in struct layout", name))?;
+        let idx = match &self.field_lookup {
+            Some(lookup) => lookup.get(name).copied(),
+            None => self.struct_fields().find(name),
+        }
+        .ok_or_else(|| vortex_err!("Field {} not found in struct layout", name))?;
         self.field_reader_by_index(idx)
     }
 
@@ -839,6 +837,7 @@ mod tests {
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
+    use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
     use super::ColumnarReader;
@@ -2641,6 +2640,72 @@ mod tests {
                 .await?;
             let expected = Mask::from_iter(expected_zones.into_iter().flat_map(|keep| [keep; 3]));
             assert_eq!(result, &mask & &expected);
+            Ok(())
+        })
+    }
+
+    async fn write_flat_child(
+        segments: Arc<TestSegments>,
+        array: ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<LayoutRef> {
+        let ctx = ArrayContext::empty();
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = FlatLayoutStrategy::default();
+        strategy
+            .write_stream(
+                ctx.into(),
+                segments,
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await
+    }
+
+    #[test]
+    fn wide_struct_duplicate_names_use_first_wins_lookup() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let mut exec_ctx = session.create_execution_ctx();
+            let segments = Arc::new(TestSegments::default());
+            let i32_dt = DType::Primitive(PType::I32, Nullability::NonNullable);
+            let mut fields = Vec::with_capacity(82);
+            let mut children = Vec::with_capacity(82);
+            for i in 0..82 {
+                let name = if i == 10 || i == 75 {
+                    "dup".to_string()
+                } else {
+                    format!("c{i}")
+                };
+                fields.push((name, i32_dt.clone()));
+                let child = write_flat_child(
+                    Arc::clone(&segments),
+                    buffer![i, i + 1].into_array(),
+                    &session,
+                )
+                .await?;
+                children.push(child);
+            }
+            let dtype = DType::struct_(fields, Nullability::NonNullable);
+            let layout = StructLayout::new(2, dtype.clone(), children).into_layout();
+            let reader =
+                layout.new_reader("wide".into(), segments, &session, &Default::default())?;
+
+            let by_name = reader
+                .projection_evaluation(&(0..2), &col("dup").bind(&dtype)?, MaskFuture::new_true(2))?
+                .await?;
+            assert_arrays_eq!(by_name, buffer![10i32, 11].into_array(), &mut exec_ctx);
+
+            assert!(
+                SplitBy::default()
+                    .splits(
+                        reader.as_ref(),
+                        &(0..reader.row_count()),
+                        &[FieldMask::Prefix(FieldPath::from_name("missing"))],
+                    )
+                    .is_err()
+            );
             Ok(())
         })
     }
