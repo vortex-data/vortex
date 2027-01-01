@@ -23,7 +23,7 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::SESSION;
 use crate::array::arbitrary_array;
 
-const ARRAY_MAX_LEN: usize = 16_384;
+pub(crate) const ARRAY_MAX_LEN: usize = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriteSettings {

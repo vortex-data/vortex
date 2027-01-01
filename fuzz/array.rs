@@ -43,6 +43,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
 use vortex_expr::ArrayExprExt;
 use vortex_mask::Mask;
 
@@ -55,10 +56,11 @@ const ARRAY_MAX_LEN: usize = 2048;
 const ACTION_ENTROPY_BYTES: usize = 16 * 1024;
 const MAX_STEPS: usize = 4;
 const MAX_TAKE_INDICES: usize = 64;
-/// CHECKED_ROWS random rows are checked in every fuzz input. execute_scalar
-/// results for these rows must match among lazy and in-memory evaluation.
+/// Number of random rows checked via `execute_scalar` per fuzz input. Lazy and in-memory
+/// evaluation must agree on each checked row.
 const CHECKED_ROWS: usize = 5;
 
+/// Generated input for [`fuzz`], pairing an array and expression with a sequence of operations.
 #[derive(Debug)]
 pub struct Input {
     array: ArrayRef,
@@ -82,9 +84,12 @@ impl Step {
     }
 }
 
+/// Compression strategy used by array fuzzers.
 #[derive(Debug, Clone, Copy)]
 pub enum CompressorStrategy {
+    /// Default BtrBlocks compressor configuration.
     Default,
+    /// Compact BtrBlocks compressor preset (requires the `zstd` feature).
     #[cfg(feature = "zstd")]
     Compact,
 }
@@ -107,6 +112,7 @@ impl<'a> Arbitrary<'a> for CompressorStrategy {
     }
 }
 
+/// Generates an arbitrary array whose length lies in `len`.
 pub fn arbitrary_array(
     u: &mut Unstructured<'_>,
     len: RangeInclusive<usize>,
@@ -185,7 +191,7 @@ fn step(u: &mut Unstructured<'_>, len: usize) -> arbitrary::Result<(Step, usize)
     })
 }
 
-#[cfg(feature = "zstd")]
+/// Compresses `array` using the selected [`CompressorStrategy`].
 pub fn compress_array(
     array: &ArrayRef,
     strategy: CompressorStrategy,
@@ -195,6 +201,7 @@ pub fn compress_array(
         CompressorStrategy::Default => BtrBlocksCompressor::from_session(ctx.session())
             .compress(array, ctx)
             .vortex_expect("BtrBlocksCompressor compress should succeed in fuzz test"),
+        #[cfg(feature = "zstd")]
         CompressorStrategy::Compact => BtrBlocksCompressorBuilder::from_session(ctx.session())
             .with_compact()
             .build()
@@ -203,18 +210,8 @@ pub fn compress_array(
     }
 }
 
-#[cfg(not(feature = "zstd"))]
-pub(crate) fn compress_array(
-    array: &ArrayRef,
-    _strategy: CompressorStrategy,
-    ctx: &mut ExecutionCtx,
-) -> ArrayRef {
-    BtrBlocksCompressor::from_session(ctx.session())
-        .compress(array, ctx)
-        .vortex_expect("BtrBlocksCompressor compress should succeed in fuzz test")
-}
-
-pub fn fuzz(input: Input) -> VortexResult<bool> {
+/// Runs the array-operations fuzz case against `input`, returning an error when a check fails.
+pub fn fuzz(input: Input) -> VortexResult<()> {
     let Input {
         array,
         expression,
@@ -245,7 +242,7 @@ pub fn fuzz(input: Input) -> VortexResult<bool> {
         let number = index + 2;
         let next = advance(&input, step, &mut ctx)?;
         let expected = select_canonical(&reference, step, &mut ctx)?;
-        array_eq(&expected, &next, number, &mut ctx)?;
+        check_array_eq(&expected, &next, number, &mut ctx)?;
         check_aggregates(&expected, &next, number, &mut ctx)?;
         plain = if step.takes_nulls() {
             if expected.dtype() == array.dtype() {
@@ -283,7 +280,7 @@ pub fn fuzz(input: Input) -> VortexResult<bool> {
     }
 
     let Some(plain) = plain else {
-        return Ok(true);
+        return Ok(());
     };
     let step = steps.len() + 2;
     let lazy = input.apply_bound(&expression)?;
@@ -295,12 +292,11 @@ pub fn fuzz(input: Input) -> VortexResult<bool> {
         // variant_scalars_equal is != for non-Variants
         vortex_ensure!(
             same_dtype && variant_scalars_equal(&expected, &actual),
-            "scalar mismatch at step {step} index {row}
-             expected {expected}
-             actual {actual}"
+            "scalar mismatch at step {step} index {row}: expected {expected}, got {actual}"
         );
     }
-    Ok(true)
+
+    Ok(())
 }
 
 fn check_aggregates(
@@ -438,13 +434,14 @@ fn agree(
 ) -> VortexResult<()> {
     match (expected, actual) {
         (Err(_), Err(_)) => Ok(()),
-        (Ok(expected), Ok(actual)) => array_eq(expected, &actual, step, ctx),
+        (Ok(expected), Ok(actual)) => check_array_eq(expected, &actual, step, ctx),
         (Ok(_), Err(error)) => vortex_bail!("only {name} failed: {error}"),
         (Err(error), Ok(_)) => vortex_bail!("only {name} succeeded, plain failed with: {error}"),
     }
 }
 
-pub fn array_eq(
+/// Verifies that `expected` and `actual` have the same dtype, length, and logical values.
+pub fn check_array_eq(
     expected: &ArrayRef,
     actual: &ArrayRef,
     step: usize,
@@ -453,22 +450,15 @@ pub fn array_eq(
     debug!("actual={}", actual.display_values(ctx));
     debug!("expected={}", expected.display_values(ctx));
 
-    vortex_ensure!(
-        expected.dtype() == actual.dtype(),
-        "dtype mismatch at step {step}
-        expected {}
-        actual {}",
+    vortex_ensure_eq!(
         expected.dtype(),
-        actual.dtype()
+        actual.dtype(),
+        "dtype mismatch at step {step}"
     );
-
-    vortex_ensure!(
-        expected.len() == actual.len(),
-        "length mismatch at step {step}
-        expected {}
-        actual {}",
+    vortex_ensure_eq!(
         expected.len(),
-        actual.len()
+        actual.len(),
+        "length mismatch at step {step}"
     );
 
     if expected.array_eq(actual, EqMode::Value) {
@@ -487,10 +477,9 @@ pub fn array_eq(
         // variant_scalars_equal is != for non-Variants
         vortex_ensure!(
             variant_scalars_equal(&expected, &actual),
-            "scalar mismatch at step {step} index {idx}
-             expected {expected}
-             actual {actual}"
+            "scalar mismatch at step {step} index {idx}: expected {expected}, got {actual}"
         );
     }
+
     Ok(())
 }

@@ -18,8 +18,7 @@ unsafe extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32
         return -1;
     };
     match fuzz(input) {
-        Ok(true) => 0,
-        Ok(false) => -1,
+        Ok(()) => 0,
         Err(e) => vortex_panic!(e),
     }
 }
