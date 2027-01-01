@@ -343,7 +343,6 @@ fn check_aggregates(
     same(last(expected, ctx), last(actual, ctx), "last", step)
 }
 
-<<<<<<< HEAD
 fn has_variant(dtype: &DType) -> bool {
     match dtype {
         DType::Variant(_) => true,
@@ -356,11 +355,6 @@ fn has_variant(dtype: &DType) -> bool {
     }
 }
 
-#[expect(clippy::result_large_err)]
-||||||| parent of b6c7aef8ce (initial)
-#[expect(clippy::result_large_err)]
-=======
->>>>>>> b6c7aef8ce (initial)
 fn same<T: PartialEq + Debug>(
     expected: VortexResult<T>,
     actual: VortexResult<T>,
