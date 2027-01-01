@@ -129,6 +129,11 @@ pub(super) fn deserialize(
         2,
         "ZonedLayout expects exactly 2 children (data, zones)"
     );
+    vortex_ensure!(
+        metadata.zone_len > 0,
+        "ZonedLayout has a zone length of zero"
+    );
+    let zone_len = u64::from(metadata.zone_len);
     let data = ZonedData::from_stored(
         parts.dtype,
         [(metadata.zone_len as usize, metadata.aggregate_specs)],
@@ -136,6 +141,11 @@ pub(super) fn deserialize(
         session,
     )?;
     vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
+    vortex_ensure_eq!(
+        parts.children.child_row_count(1),
+        parts.row_count.div_ceil(zone_len),
+        "Zone map does not have one row for each zone of {zone_len} rows"
+    );
     parts.children.child(0, parts.dtype)?;
     // The dtype of a table that stores an unknown aggregate is unknown too.
     if data.has_known_aggregates(0) {

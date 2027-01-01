@@ -91,15 +91,32 @@ impl<V> WeakExprCache<V> {
     where
         V: Clone,
     {
+        let Ok(value) = self.try_get_or_insert_valid_with(expr, is_valid, || {
+            Ok::<_, std::convert::Infallible>(init())
+        });
+        value
+    }
+
+    /// Fallible version of [`Self::get_or_insert_valid_with`]. If `init()` returns `Err`, the
+    /// cache is not updated and the error is returned.
+    pub(crate) fn try_get_or_insert_valid_with<E>(
+        &self,
+        expr: &BoundExpression,
+        is_valid: impl Fn(&V) -> bool,
+        init: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E>
+    where
+        V: Clone,
+    {
         if let Some(entry) = self.map.get(expr as &dyn ExactKey)
             && is_valid(entry.value())
         {
-            return entry.value().clone();
+            return Ok(entry.value().clone());
         }
 
-        let value = init();
+        let value = init()?;
         self.maybe_evict();
-        match self.map.entry(WeakBoundExprKey::new(expr)) {
+        Ok(match self.map.entry(WeakBoundExprKey::new(expr)) {
             Entry::Occupied(mut occupied) => {
                 if !is_valid(occupied.get()) {
                     *occupied.get_mut() = value;
@@ -107,7 +124,7 @@ impl<V> WeakExprCache<V> {
                 occupied.get().clone()
             }
             Entry::Vacant(vacant) => vacant.insert(value).clone(),
-        }
+        })
     }
 
     /// Runs `f` on the cached entry for `expr`, inserting `init()` on a miss.

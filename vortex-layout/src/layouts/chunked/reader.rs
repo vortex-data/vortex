@@ -157,6 +157,15 @@ impl ChunkedReader {
         start_chunk..end_chunk
     }
 
+    fn check_row_range(&self, row_range: &Range<u64>) -> VortexResult<()> {
+        let row_count = self.layout.row_count();
+        vortex_ensure!(
+            row_range.start <= row_range.end && row_range.end <= row_count,
+            "Row range {row_range:?} is out of bounds for row count {row_count}"
+        );
+        Ok(())
+    }
+
     fn ranges<'a>(
         &'a self,
         row_range: &'a Range<u64>,
@@ -298,6 +307,7 @@ impl LayoutReader for ChunkedReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        self.check_row_range(row_range)?;
         if row_range.is_empty() {
             return Ok(MaskFuture::ready(mask));
         }
@@ -344,6 +354,7 @@ impl LayoutReader for ChunkedReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
+        self.check_row_range(row_range)?;
         if row_range.is_empty() {
             return Ok(mask);
         }
@@ -383,6 +394,7 @@ impl LayoutReader for ChunkedReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
+        self.check_row_range(row_range)?;
         if row_range.is_empty() {
             return Ok(future::ready(
                 Canonical::try_empty(expr.dtype()).map(IntoArray::into_array),
@@ -708,5 +720,37 @@ mod test {
             assert_eq!(array.dtype(), &DType::FixedSizeBinary(16, NonNullable));
             Ok(())
         })
+    }
+
+    #[rstest]
+    #[case::overflow_end(0, u64::MAX)]
+    #[case::reversed(5, 3)]
+    #[case::oob_end(0, 10)]
+    #[case::oob_empty(10, 10)]
+    fn test_chunked_reader_rejects_invalid_row_ranges(
+        #[from(chunked_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+        #[case] start: u64,
+        #[case] end: u64,
+    ) -> VortexResult<()> {
+        let row_range = start..end;
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let expr = root().bind(reader.dtype())?;
+
+        assert!(
+            reader
+                .pruning_evaluation(&row_range, &expr, Mask::new_true(0))
+                .is_err()
+        );
+        assert!(
+            reader
+                .filter_evaluation(&row_range, &expr, MaskFuture::new_true(0))
+                .is_err()
+        );
+        assert!(
+            reader
+                .projection_evaluation(&row_range, &expr, MaskFuture::new_true(0))
+                .is_err()
+        );
+        Ok(())
     }
 }

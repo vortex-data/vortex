@@ -9,20 +9,33 @@ use futures::future::BoxFuture;
 use futures::try_join;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::ListArray;
+use vortex_array::arrays::Primitive;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar::ScalarValue;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_array::validity::Validity;
+use vortex_buffer::BufferMut;
+use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::root;
@@ -117,6 +130,15 @@ impl ListReader {
         })
     }
 
+    fn check_row_range(&self, row_range: &Range<u64>) -> VortexResult<()> {
+        let row_count = self.layout.row_count();
+        vortex_ensure!(
+            row_range.start <= row_range.end && row_range.end <= row_count,
+            "Row range {row_range:?} is out of bounds for row count {row_count}"
+        );
+        Ok(())
+    }
+
     /// Projection for [`ListChildrenNeeded::Validity`] expressions. Reads only the validity child,
     /// synthesizing all-valid for a non-nullable list, and never touches the offsets or elements.
     fn project_validity(
@@ -133,7 +155,12 @@ impl ListReader {
 
         Ok(async move {
             let mask = mask.await?;
-            let row_count = usize::try_from(row_range.end - row_range.start)?;
+            let row_count = usize::try_from(
+                row_range
+                    .end
+                    .checked_sub(row_range.start)
+                    .ok_or_else(|| vortex_err!("Invalid row range {row_range:?}"))?,
+            )?;
             let out_len = if mask.all_true() {
                 row_count
             } else {
@@ -189,6 +216,7 @@ impl ListReader {
         let elements_row_count = self.elements.row_count();
         let nullability = self.layout.dtype().nullability();
         let expr = expr.clone();
+        let session = self.session.clone();
 
         let offsets_fut = self.fetch_raw_offsets(&(0..row_count))?;
         let elements_fut = self.fetch_raw_elements(&(0..elements_row_count))?;
@@ -200,12 +228,24 @@ impl ListReader {
 
         Ok(async move {
             let (offsets, elements, validity) = try_join!(offsets_fut, elements_fut, validity_fut)?;
-            // SAFETY: ListLayout is constructed from a valid ListArray and reading its children
-            // without transformation preserves the list invariants.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
+            let mut ctx = session.create_execution_ctx();
+            let validity = create_validity(validity, nullability);
+            // The children come from a file, which may be corrupted, so validate the offsets once
+            // using a SIMD-friendly sortedness pass instead of decoding or scanning twice.
+            let (offsets, _) =
+                validate_host_offsets_with_range(offsets, elements.len() as u64, &mut ctx)?;
+            if let Some(validity_len) = validity.maybe_len() {
+                vortex_ensure_eq!(
+                    validity_len,
+                    offsets.len() - 1,
+                    "validity length does not match array size"
+                );
             }
-            .into_array();
+            // SAFETY: `validate_host_offsets_with_range` verified that `offsets` is non-empty,
+            // non-nullable integer, sorted, non-negative, and bounded by `elements.len()`, and
+            // `validity` length was checked above.
+            let list =
+                unsafe { ListArray::new_unchecked(elements, offsets, validity) }.into_array();
             list.apply_bound(&expr)
         }
         .boxed())
@@ -229,8 +269,15 @@ impl ListReader {
         };
 
         let selected_mask = mask.slice(selected_rows.clone());
-        let selected_row_range = (row_range.start + u64::try_from(selected_rows.start)?)
-            ..(row_range.start + u64::try_from(selected_rows.end)?);
+        let selected_start = row_range
+            .start
+            .checked_add(u64::try_from(selected_rows.start)?)
+            .ok_or_else(|| vortex_err!("Selected row range start overflow"))?;
+        let selected_end = row_range
+            .start
+            .checked_add(u64::try_from(selected_rows.end)?)
+            .ok_or_else(|| vortex_err!("Selected row range end overflow"))?;
+        let selected_row_range = selected_start..selected_end;
 
         let nullability = self.layout.dtype().nullability();
         let expr = expr.clone();
@@ -239,24 +286,49 @@ impl ListReader {
 
         Ok(async move {
             let offsets = offsets_fut.await?;
-
-            let elements_range = elements_range_from_offsets(&offsets, &reader.session)?;
+            let mut ctx = reader.session.create_execution_ctx();
+            let (offsets, host_range) =
+                validate_host_offsets_with_range(offsets, reader.elements.row_count(), &mut ctx)?;
+            let is_host = host_range.is_some();
+            let elements_range = match host_range {
+                Some(range) => range,
+                None => {
+                    elements_range_from_offsets(&offsets, reader.elements.row_count(), &mut ctx)?
+                }
+            };
             let elements_fut = reader.fetch_raw_elements(&elements_range)?;
             let validity_fut = fetch_validity(
                 reader.validity.as_ref(),
                 &selected_row_range,
                 MaskFuture::new_true(selected_mask.len()),
             )?;
+            // Rebase validated host offsets in place while elements and validity are fetched.
+            let offsets = if is_host {
+                rebase_validated_host_offsets(offsets, elements_range.start, elements_range.end)?
+            } else {
+                rebase_offsets(offsets, elements_range.start)?
+            };
             let (elements, validity) = try_join!(elements_fut, validity_fut)?;
-
-            let offsets = rebase_offsets(offsets, elements_range.start)?;
-            // SAFETY: the selected offsets remain monotonically increasing, rebasing them against
-            // the selected element range preserves their lengths, and validity covers the same
-            // cropped list rows.
-            let list = unsafe {
-                ListArray::new_unchecked(elements, offsets, create_validity(validity, nullability))
+            let validity = create_validity(validity, nullability);
+            if let Some(validity_len) = validity.maybe_len() {
+                vortex_ensure_eq!(
+                    validity_len,
+                    offsets.len() - 1,
+                    "validity length does not match array size"
+                );
             }
-            .into_array();
+            let expected_elements_len = usize::try_from(elements_range.end - elements_range.start)?;
+            vortex_ensure!(
+                elements.len() >= expected_elements_len,
+                "Max offset {expected_elements_len} exceeds elements length {}",
+                elements.len()
+            );
+            // SAFETY: `offsets` was validated sorted in `elements_range.start..=elements_range.end`
+            // (so rebasing by `elements_range.start` keeps it sorted in `0..=expected_elements_len
+            // <= elements.len()`), non-empty, and non-nullable integer; `validity` length was
+            // checked above.
+            let list =
+                unsafe { ListArray::new_unchecked(elements, offsets, validity) }.into_array();
             let list = if selected_mask.all_true() {
                 list
             } else {
@@ -282,7 +354,12 @@ impl ListReader {
 
         Ok(async move {
             let mask = mask.await?;
-            let row_count = usize::try_from(row_range.end - row_range.start)?;
+            let row_count = usize::try_from(
+                row_range
+                    .end
+                    .checked_sub(row_range.start)
+                    .ok_or_else(|| vortex_err!("Invalid row range {row_range:?}"))?,
+            )?;
             let nullability = reader.layout.dtype().nullability();
 
             let validity_mask = if mask.all_true() {
@@ -292,7 +369,9 @@ impl ListReader {
             };
             let validity_fut = fetch_validity(reader.validity.as_ref(), &row_range, validity_mask)?;
 
+            let mut ctx = reader.session.create_execution_ctx();
             let offsets = offsets.await?;
+            let offsets = validate_host_offsets(offsets, reader.elements.row_count(), &mut ctx)?;
             let lengths = list_lengths_from_offsets(offsets)?;
             let lengths = if mask.all_true() {
                 lengths
@@ -312,8 +391,16 @@ impl ListReader {
     ///
     /// No mask or expression is applied.
     fn fetch_raw_offsets(&self, row_range: &Range<u64>) -> VortexResult<ArrayFuture> {
-        let offsets_range = row_range.start..(row_range.end + 1);
-        let offsets_count = usize::try_from(offsets_range.end - offsets_range.start)?;
+        self.check_row_range(row_range)?;
+        let offsets_end = row_range.end.checked_add(1).ok_or_else(|| {
+            vortex_err!("Row range end {} overflows offsets range", row_range.end)
+        })?;
+        let offsets_range = row_range.start..offsets_end;
+        let offsets_len = offsets_range
+            .end
+            .checked_sub(offsets_range.start)
+            .ok_or_else(|| vortex_err!("Invalid offsets range {offsets_range:?}"))?;
+        let offsets_count = usize::try_from(offsets_len)?;
         let root = root().bind(self.offsets.dtype())?;
         self.offsets.projection_evaluation(
             &offsets_range,
@@ -326,7 +413,16 @@ impl ListReader {
     ///
     /// No mask or expression is applied.
     fn fetch_raw_elements(&self, row_range: &Range<u64>) -> VortexResult<ArrayFuture> {
-        let row_count = usize::try_from(row_range.end - row_range.start)?;
+        let elements_row_count = self.elements.row_count();
+        vortex_ensure!(
+            row_range.start <= row_range.end && row_range.end <= elements_row_count,
+            "Elements row range {row_range:?} is out of bounds for row count {elements_row_count}"
+        );
+        let row_count = row_range
+            .end
+            .checked_sub(row_range.start)
+            .ok_or_else(|| vortex_err!("Invalid elements row range {row_range:?}"))?;
+        let row_count = usize::try_from(row_count)?;
         let root = root().bind(self.elements.dtype())?;
         self.elements
             .projection_evaluation(row_range, &root, MaskFuture::new_true(row_count))
@@ -432,10 +528,11 @@ impl LayoutReader for ListReader {
     // TODO(mk): handle zones for list elements
     fn pruning_evaluation(
         &self,
-        _row_range: &Range<u64>,
+        row_range: &Range<u64>,
         _expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        self.check_row_range(row_range)?;
         Ok(MaskFuture::ready(mask))
     }
 
@@ -445,6 +542,7 @@ impl LayoutReader for ListReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
+        self.check_row_range(row_range)?;
         let len = mask.len();
         let reader = self.clone();
         let row_range = row_range.clone();
@@ -485,6 +583,7 @@ impl LayoutReader for ListReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
+        self.check_row_range(row_range)?;
         // Read as little as possible based on which list children the expression needs.
         match get_necessary_bound_list_children(expr) {
             ListChildrenNeeded::Validity => self.project_validity(row_range, expr, mask),
@@ -564,25 +663,212 @@ fn fetch_validity(
     .boxed())
 }
 
+/// Validates and materializes host-resident list offsets.
+///
+/// Ensures `offsets` is non-empty and has a non-nullable integer dtype. For host-resident offsets,
+/// materializes them to a [`PrimitiveArray`] once and checks that they are sorted, non-negative,
+/// and bounded by `elements_row_count`.
+fn validate_host_offsets(
+    offsets: ArrayRef,
+    elements_row_count: u64,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    validate_host_offsets_with_range(offsets, elements_row_count, ctx).map(|(offsets, _)| offsets)
+}
+
+/// Validates and materializes host-resident list offsets, also returning their `first..last`
+/// element range for host arrays so callers avoid extra scalar reads.
+fn validate_host_offsets_with_range(
+    offsets: ArrayRef,
+    elements_row_count: u64,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<(ArrayRef, Option<Range<u64>>)> {
+    vortex_ensure!(
+        !offsets.is_empty(),
+        "Offsets must have at least one element, [0] for an empty list"
+    );
+    vortex_ensure!(
+        offsets.dtype().is_int() && !offsets.dtype().is_nullable(),
+        "offsets have invalid type {}",
+        offsets.dtype()
+    );
+    if !offsets.is_host() {
+        return Ok((offsets, None));
+    }
+
+    let primitive_offsets = offsets.execute::<PrimitiveArray>(ctx)?;
+    let array = primitive_offsets.into_array();
+    let range = match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
+        validate_offset_slice(
+            &array,
+            array.as_::<Primitive>().as_slice::<P>(),
+            elements_row_count,
+        )
+    })?;
+    Ok((array, Some(range)))
+}
+
+/// Branchless chunked sortedness check that auto-vectorizes cleanly in NEON/AVX2.
+#[inline]
+fn is_sorted_non_decreasing<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] <= next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] <= window[1])
+}
+
+#[cold]
+fn unsorted_offsets_error<P: Ord + std::fmt::Display>(offsets: &[P]) -> VortexError {
+    let idx = offsets
+        .windows(2)
+        .position(|w| w[0] > w[1])
+        .vortex_expect("unsorted_offsets_error called on sorted offsets");
+    vortex_err!(
+        "offsets must be sorted, but offset {} at index {idx} is greater than \
+         offset {} at index {}",
+        offsets[idx],
+        offsets[idx + 1],
+        idx + 1
+    )
+}
+
+fn validate_offset_slice<P>(
+    offsets_array: &ArrayRef,
+    offsets: &[P],
+    elements_row_count: u64,
+) -> VortexResult<Range<u64>>
+where
+    P: IntegerPType + TryFrom<u64> + TryInto<u64> + Into<ScalarValue>,
+{
+    if !is_sorted_non_decreasing(offsets) {
+        return Err(unsorted_offsets_error(offsets));
+    }
+
+    let (&min, &max) = offsets
+        .first()
+        .zip(offsets.last())
+        .vortex_expect("offsets validated non-empty");
+    vortex_ensure!(
+        min >= P::zero(),
+        "offsets minimum {min} outside valid range [0, {max}]"
+    );
+    // An offset type too narrow for `elements_row_count` cannot exceed it.
+    vortex_ensure!(
+        P::try_from(elements_row_count)
+            .ok()
+            .is_none_or(|len| max <= len),
+        "Max offset {max} exceeds elements row count {elements_row_count}"
+    );
+
+    let stats = offsets_array.statistics();
+    stats.set(Stat::IsSorted, Precision::exact(true));
+    stats.set(Stat::Min, Precision::exact(min));
+    stats.set(Stat::Max, Precision::exact(max));
+
+    let start: u64 = min
+        .try_into()
+        .map_err(|_| vortex_err!("list offset {min} is not a valid u64"))?;
+    let end: u64 = max
+        .try_into()
+        .map_err(|_| vortex_err!("list offset {max} is not a valid u64"))?;
+    Ok(start..end)
+}
+
+/// Subtract `first` from already-validated host `PrimitiveArray` offsets in a single vectorized
+/// pass, mutating in place when the buffer is uniquely owned.
+fn rebase_validated_host_offsets(
+    offsets: ArrayRef,
+    first: u64,
+    last: u64,
+) -> VortexResult<ArrayRef> {
+    if first == 0 {
+        return Ok(offsets);
+    }
+    let primitive = offsets.downcast::<Primitive>();
+    match_each_integer_ptype!(primitive.ptype(), |P| {
+        rebase_validated_host_offsets_typed::<P>(primitive, first, last)
+    })
+}
+
+fn rebase_validated_host_offsets_typed<P>(
+    primitive: PrimitiveArray,
+    first: u64,
+    last: u64,
+) -> VortexResult<ArrayRef>
+where
+    P: IntegerPType + TryFrom<u64> + Into<ScalarValue>,
+{
+    let first_p = P::try_from(first)
+        .map_err(|_| vortex_err!("list offset {first} does not fit in {}", primitive.ptype()))?;
+    let rebased_max = P::try_from(last - first).map_err(|_| {
+        vortex_err!(
+            "rebased list offset {} does not fit in {}",
+            last - first,
+            primitive.ptype()
+        )
+    })?;
+    let buf = primitive.to_buffer::<P>();
+    drop(primitive);
+    let buf = match buf.try_into_mut() {
+        Ok(mut mut_buf) => {
+            for value in mut_buf.as_mut_slice() {
+                *value = *value - first_p;
+            }
+            mut_buf.freeze()
+        }
+        Err(shared) => {
+            let mut out = BufferMut::<P>::with_capacity(shared.len());
+            out.extend_trusted(shared.as_slice().iter().map(|&value| value - first_p));
+            out.freeze()
+        }
+    };
+    let arr = PrimitiveArray::new(buf, Validity::NonNullable).into_array();
+    let stats = arr.statistics();
+    stats.set(Stat::IsSorted, Precision::exact(true));
+    stats.set(Stat::Min, Precision::exact(P::zero()));
+    stats.set(Stat::Max, Precision::exact(rebased_max));
+    Ok(arr)
+}
+
 /// Read `offsets[0]` and `offsets[-1]` and return the elements range they bound.
 fn elements_range_from_offsets(
     offsets: &ArrayRef,
-    session: &VortexSession,
+    elements_row_count: u64,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Range<u64>> {
     if offsets.is_empty() {
         return Ok(0..0);
     }
-    let mut exec_ctx = session.create_execution_ctx();
-    let start = offsets
-        .execute_scalar(0, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
-    let end = offsets
-        .execute_scalar(offsets.len() - 1, &mut exec_ctx)?
-        .as_primitive()
-        .as_::<u64>()
-        .vortex_expect("offset value fits in u64");
+    let mut offset_at = |index: usize| -> VortexResult<u64> {
+        let offset = offsets.execute_scalar(index, ctx)?;
+        offset
+            .as_primitive_opt()
+            .and_then(|primitive| primitive.as_opt::<u64>())
+            .flatten()
+            .ok_or_else(|| vortex_err!("list offset {offset} at index {index} is not a valid u64"))
+    };
+    let start = offset_at(0)?;
+    let end = offset_at(offsets.len() - 1)?;
+    // The offsets come from a file, which may be corrupted.
+    vortex_ensure!(
+        start <= end,
+        "offsets must be sorted, but the first offset {start} is greater than the last offset {end}"
+    );
+    vortex_ensure!(
+        end <= elements_row_count,
+        "max list offset {end} exceeds elements row count {elements_row_count}"
+    );
     Ok(start..end)
 }
 
@@ -627,12 +913,9 @@ mod tests {
 
     use rstest::rstest;
     use vortex_array::ArrayContext;
-    use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ChunkedArray;
-    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
-    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_buffer::buffer;
     use vortex_expr::Expression;
@@ -974,6 +1257,263 @@ mod tests {
             list.slice(usize::try_from(row_range.start)?..usize::try_from(row_range.end)?)?;
         let mut exec_ctx = session.create_execution_ctx();
         assert_arrays_eq!(result, expected, &mut exec_ctx);
+        Ok(())
+    }
+
+    async fn write_child_layout(
+        strategy: &dyn LayoutStrategy,
+        array: ArrayRef,
+        segments: &Arc<TestSegments>,
+        session: &VortexSession,
+    ) -> VortexResult<LayoutRef> {
+        let (ptr, eof) = SequenceId::root().split();
+        strategy
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await
+    }
+
+    async fn new_raw_list_reader(
+        elements_strategy: &dyn LayoutStrategy,
+        elements: ArrayRef,
+        offsets: ArrayRef,
+    ) -> VortexResult<LayoutReaderRef> {
+        let session = layout_test_session().with_tokio();
+        let segments = Arc::new(TestSegments::default());
+        let elements = write_child_layout(elements_strategy, elements, &segments, &session).await?;
+        let offsets =
+            write_child_layout(&FlatLayoutStrategy::default(), offsets, &segments, &session)
+                .await?;
+        let dtype = DType::List(Arc::new(elements.dtype().clone()), Nullability::NonNullable);
+        let layout = ListLayout::new(dtype, elements, offsets, None).into_layout();
+        layout.new_reader("".into(), segments, &session, &LayoutReaderContext::new())
+    }
+
+    /// Offsets read from a file are untrusted. Reading a list whose offsets child is not sorted
+    /// must return an error instead of building an invalid `ListArray`. This is the shape of
+    /// the corrupted file in issue #12616.
+    #[rstest]
+    #[case::full_range(buffer![0u64, 4, 2, 4].into_array(), 0..3, "offsets must be sorted")]
+    #[case::bounded(buffer![0u64, 4, 2, 4].into_array(), 0..2, "offsets must be sorted")]
+    #[case::bounded_reversed_endpoints(
+        buffer![0u64, 4, 2, 4].into_array(),
+        1..2,
+        "offsets must be sorted"
+    )]
+    #[case::bounded_nonzero_start_unsorted_interior(
+        buffer![0u64, 2, 3, 2, 4].into_array(),
+        1..4,
+        "offsets must be sorted"
+    )]
+    #[case::bounded_nonzero_start_underflow(
+        buffer![0u64, 2, 1, 4].into_array(),
+        1..3,
+        "offsets must be sorted"
+    )]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_unsorted_offsets(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let reader = new_raw_list_reader(
+            &FlatLayoutStrategy::default(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::sorted_oob_bounded(
+        buffer![0u64, 2, 10, 10].into_array(),
+        0..2,
+        "exceeds elements row count"
+    )]
+    #[case::empty_oob_range_bounded(
+        buffer![0u64, 5, 5].into_array(),
+        1..2,
+        "exceeds elements row count"
+    )]
+    #[case::sorted_oob_full(buffer![0u64, 2, 10].into_array(), 0..2, "Max offset")]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_out_of_bounds_chunked_elements(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let strategy = chunked_elements_strategy();
+        let reader = new_raw_list_reader(
+            strategy.as_ref(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::full_range(buffer![-1i32, 0, 2].into_array(), 0..2, "outside valid range")]
+    #[case::bounded_negative_start(
+        buffer![-1i32, 0, 2].into_array(),
+        0..1,
+        "outside valid range"
+    )]
+    #[case::bounded_negative_end(
+        buffer![0i32, -1, 2].into_array(),
+        0..1,
+        "offsets must be sorted"
+    )]
+    #[tokio::test]
+    async fn projection_evaluation_rejects_negative_offsets(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let reader = new_raw_list_reader(
+            &FlatLayoutStrategy::default(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = root().bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unsorted(buffer![0u64, 4, 2, 4].into_array(), 0..3, "offsets must be sorted")]
+    #[case::negative(buffer![-1i32, 0, 2].into_array(), 0..2, "outside valid range")]
+    #[case::sorted_oob(
+        buffer![0u64, 2, 10].into_array(),
+        0..2,
+        "exceeds elements row count"
+    )]
+    #[tokio::test]
+    async fn projection_list_length_rejects_corrupted_offsets(
+        #[case] offsets: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expected_err: &str,
+    ) -> VortexResult<()> {
+        let reader = new_raw_list_reader(
+            &FlatLayoutStrategy::default(),
+            buffer![1i32, 2, 3, 4].into_array(),
+            offsets,
+        )
+        .await?;
+
+        let len = usize::try_from(row_range.end - row_range.start)?;
+        let expr = list_length(root()).bind(reader.dtype())?;
+        let result = reader
+            .projection_evaluation(&row_range, &expr, MaskFuture::new_true(len))?
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::nullable(
+        PrimitiveArray::from_option_iter([Some(0u32), Some(1)]).into_array(),
+        "invalid type"
+    )]
+    #[case::empty(
+        PrimitiveArray::empty::<u32>(Nullability::NonNullable).into_array(),
+        "at least one element"
+    )]
+    fn validate_host_offsets_rejects_invalid_arrays(
+        #[case] offsets: ArrayRef,
+        #[case] expected_err: &str,
+    ) {
+        let mut ctx = SESSION.create_execution_ctx();
+        let result = validate_host_offsets(offsets, 4, &mut ctx);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains(expected_err)),
+            "expected error containing {expected_err:?}, got {result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::overflow_end(0, u64::MAX)]
+    #[case::reversed(2, 1)]
+    #[case::oob_end(0, 4)]
+    #[tokio::test]
+    async fn rejects_invalid_row_ranges(#[case] start: u64, #[case] end: u64) -> VortexResult<()> {
+        let row_range = start..end;
+        let list = create_basic_list_array(false);
+        let ctx = LayoutReaderContext::new();
+        let (segments, layout, session) = write_layout(&flat_list_strategy(), list).await?;
+        let reader = layout.new_reader("".into(), segments, &session, &ctx)?;
+        let list_reader = reader
+            .as_any()
+            .downcast_ref::<ListReader>()
+            .expect("ListReader");
+
+        let root_expr = root().bind(reader.dtype())?;
+        let filter_expr = is_not_null(root()).bind(reader.dtype())?;
+
+        assert!(
+            reader
+                .pruning_evaluation(&row_range, &filter_expr, Mask::new_true(0))
+                .is_err()
+        );
+        assert!(
+            reader
+                .filter_evaluation(&row_range, &filter_expr, MaskFuture::new_true(0))
+                .is_err()
+        );
+        assert!(
+            reader
+                .projection_evaluation(&row_range, &root_expr, MaskFuture::new_true(0))
+                .is_err()
+        );
+        assert!(list_reader.fetch_raw_offsets(&row_range).is_err());
         Ok(())
     }
 

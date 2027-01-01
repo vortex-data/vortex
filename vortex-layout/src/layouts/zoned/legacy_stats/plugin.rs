@@ -112,6 +112,7 @@ impl LayoutPlugin for LegacyStats {
             2,
             "LegacyStatsLayout expects exactly 2 children (data, zones)"
         );
+        vortex_ensure_eq!(parts.children.child_row_count(0), parts.row_count);
         let data = LegacyStatsData::new(parts.dtype, metadata.zone_len as usize, metadata.stats);
         parts.children.child(0, parts.dtype)?;
         parts.children.child(1, &data.stats_table_dtype)?;
@@ -202,5 +203,47 @@ mod tests {
 
         assert_eq!(layout.zone_map.zone_len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn test_deserialize_rejects_mismatched_data_row_count() {
+        let dtype = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let read_ctx = ReadContext::new([]);
+        let children = OwnedLayoutChildren::layout_children(vec![
+            FlatLayout::new(4, dtype.clone(), SegmentId::from(0), read_ctx.clone()).into_layout(),
+            FlatLayout::new(
+                2,
+                legacy_stats_table_dtype(&dtype, &[]),
+                SegmentId::from(1),
+                read_ctx,
+            )
+            .into_layout(),
+        ]);
+        let build_read_ctx = ReadContext::new([]);
+        let build_ctx = LayoutBuildContext {
+            session: &SESSION,
+            array_read_ctx: &build_read_ctx,
+        };
+
+        let result = build_from_metadata(
+            &LegacyStats,
+            &dtype,
+            5,
+            &LegacyStatsMetadata {
+                zone_len: 2,
+                stats: Arc::new([]),
+            }
+            .serialize(),
+            vec![],
+            children.as_ref(),
+            &build_ctx,
+        );
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("child_row_count(0)")),
+            "expected data child row count mismatch error, got {result:?}"
+        );
     }
 }

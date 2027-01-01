@@ -17,8 +17,8 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::serde::SerializedArray;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_functions::variant_get::decode_for_repeated_extraction;
@@ -67,10 +67,18 @@ impl FlatReader {
         }
     }
 
+    fn checked_row_range(&self, row_range: &Range<u64>) -> VortexResult<Range<usize>> {
+        let row_count = self.inner.layout.row_count();
+        vortex_ensure!(
+            row_range.start <= row_range.end && row_range.end <= row_count,
+            "Row range {row_range:?} is out of bounds for row count {row_count}"
+        );
+        Ok(usize::try_from(row_range.start)?..usize::try_from(row_range.end)?)
+    }
+
     /// Return a future for the decoded array, registering the segment early when appropriate.
-    fn array_future(&self, mask: &MaskFuture) -> SharedArrayFuture {
-        let row_count = usize::try_from(self.inner.layout.row_count())
-            .vortex_expect("row count must fit in usize");
+    fn array_future(&self, mask: &MaskFuture) -> VortexResult<SharedArrayFuture> {
+        let row_count = usize::try_from(self.inner.layout.row_count())?;
 
         let id = self.inner.layout.segment_id();
         let defer_request = match mask.peek() {
@@ -87,7 +95,7 @@ impl FlatReader {
         };
 
         let inner = Arc::clone(&self.inner);
-        async move {
+        Ok(async move {
             let segment = segment_fut.await?;
             let layout = &inner.layout;
             let parts = if let Some(array_tree) = layout.array_tree() {
@@ -107,7 +115,7 @@ impl FlatReader {
                 .map_err(Arc::new)
         }
         .boxed()
-        .shared()
+        .shared())
     }
 }
 
@@ -137,10 +145,11 @@ impl LayoutReader for FlatReader {
 
     fn pruning_evaluation(
         &self,
-        _row_range: &Range<u64>,
+        row_range: &Range<u64>,
         _expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        self.checked_row_range(row_range)?;
         Ok(MaskFuture::ready(mask))
     }
 
@@ -150,15 +159,12 @@ impl LayoutReader for FlatReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        let row_range = usize::try_from(row_range.start)
-            .vortex_expect("Row range begin must fit within FlatLayout size")
-            ..usize::try_from(row_range.end)
-                .vortex_expect("Row range end must fit within FlatLayout size");
+        let row_range = self.checked_row_range(row_range)?;
         if mask.peek().is_some_and(Mask::all_false) {
             return Ok(mask);
         }
         let name = Arc::clone(&self.name);
-        let array = self.array_future(&mask);
+        let array = self.array_future(&mask)?;
         let expr = expr.clone();
         let inner = Arc::clone(&self.inner);
 
@@ -215,10 +221,7 @@ impl LayoutReader for FlatReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        let row_range = usize::try_from(row_range.start)
-            .vortex_expect("Row range begin must fit within FlatLayout size")
-            ..usize::try_from(row_range.end)
-                .vortex_expect("Row range end must fit within FlatLayout size");
+        let row_range = self.checked_row_range(row_range)?;
         if mask.peek().is_some_and(Mask::all_false) {
             let dtype = expr.dtype().clone();
             return Ok(
@@ -226,7 +229,7 @@ impl LayoutReader for FlatReader {
             );
         }
         let name = Arc::clone(&self.name);
-        let array = self.array_future(&mask);
+        let array = self.array_future(&mask)?;
         let expr = expr.clone();
         let inner = Arc::clone(&self.inner);
 
@@ -464,6 +467,47 @@ mod test {
 
             let expected = PrimitiveArray::new(buffer![3i32, 4], Validity::AllValid).into_array();
             assert_arrays_eq!(result, expected, &mut ctx);
+        })
+    }
+
+    #[rstest]
+    #[case::overflow_end(0, u64::MAX)]
+    #[case::reversed(3, 2)]
+    fn flat_rejects_invalid_row_ranges(#[case] start: u64, #[case] end: u64) -> VortexResult<()> {
+        let row_range = start..end;
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let layout = FlatLayout::new(
+                5,
+                DType::Bool(Nullability::NonNullable),
+                SegmentId::from(0),
+                ReadContext::new([]),
+            );
+            let reader = layout.into_layout().new_reader(
+                "".into(),
+                Arc::new(TestSegments::default()),
+                &session,
+                &Default::default(),
+            )?;
+            let expr = root().bind(reader.dtype())?;
+            let filter = is_not_null(root()).bind(reader.dtype())?;
+
+            assert!(
+                reader
+                    .pruning_evaluation(&row_range, &filter, Mask::new_true(0))
+                    .is_err()
+            );
+            assert!(
+                reader
+                    .filter_evaluation(&row_range, &filter, MaskFuture::new_true(0))
+                    .is_err()
+            );
+            assert!(
+                reader
+                    .projection_evaluation(&row_range, &expr, MaskFuture::new_true(0))
+                    .is_err()
+            );
+            Ok(())
         })
     }
 }

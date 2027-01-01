@@ -382,9 +382,7 @@ mod test {
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
 
-    use crate::LayoutBuildContext;
-    use crate::LayoutDeserialization;
-    use crate::LayoutPlugin;
+    use crate::LayoutParts;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
     use crate::children::layout_children;
@@ -392,12 +390,11 @@ mod test {
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::layouts::zoned::Zoned;
+    use crate::layouts::zoned::ZonedData;
     use crate::layouts::zoned::ZonedLayout;
-    use crate::layouts::zoned::ZonedMetadata;
     use crate::layouts::zoned::reader::ZonedReader;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
     use crate::layouts::zoned::writer::ZonedStrategy;
-    use crate::layouts::zoned::zoned_v1_id;
     use crate::plan::physical::Zoned as ZonedPlanEncoding;
     use crate::scan::metrics::ScanUsage;
     use crate::scan::scan_builder::ScanBuilder;
@@ -637,8 +634,8 @@ mod test {
     /// A zone map whose zone count disagrees with `row_count` / `zone_len` is
     /// rejected on open. The fixture has 9 rows and 3 zones, so zone lengths 2 and 5 are invalid.
     ///
-    /// Only a file holds such a layout: `vortex.zoned` does not check the zone count when it is
-    /// read, and a layout cannot be built with one.
+    /// Both `ZonedLayout::try_new` and `vortex.zoned` deserialization reject this, so construct the
+    /// raw layout parts directly to exercise `ZonedReader::new_reader`'s guard.
     #[rstest]
     #[case::too_few_zones(2)]
     #[case::too_many_zones(5)]
@@ -647,28 +644,25 @@ mod test {
         #[from(stats_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
         #[case] zone_len: u32,
     ) {
-        let metadata = ZonedMetadata {
-            zone_len,
-            aggregate_specs: layout.as_::<Zoned>().aggregate_specs(0).unwrap(),
-            logical_stats: true,
-        };
-        let read_ctx = ReadContext::new([]);
-        let invalid_layout = Zoned
-            .deserialize(
-                LayoutDeserialization {
-                    serialized_id: zoned_v1_id(),
-                    dtype: layout.dtype(),
-                    row_count: layout.row_count(),
-                    metadata: &metadata.serialize(),
-                    segment_ids: vec![],
-                    children: layout_children(layout.children().unwrap()).as_ref(),
-                },
-                &LayoutBuildContext {
-                    session: &VortexSession::empty(),
-                    array_read_ctx: &read_ctx,
-                },
-            )
-            .unwrap();
+        let data = ZonedData::from_stored(
+            layout.dtype(),
+            [(
+                zone_len as usize,
+                layout.as_::<Zoned>().aggregate_specs(0).unwrap(),
+            )],
+            true,
+            &VortexSession::empty(),
+        )
+        .unwrap();
+        let invalid_layout = LayoutParts::new(
+            Zoned,
+            layout.dtype().clone(),
+            layout.row_count(),
+            vec![],
+            layout_children(layout.children().unwrap()),
+            data,
+        )
+        .into_layout();
 
         block_on(|handle| async {
             let session = session_with_handle(handle);
