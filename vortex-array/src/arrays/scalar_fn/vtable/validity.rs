@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_session::registry::CachedId;
@@ -109,16 +108,21 @@ impl VTable for ScalarFnValidity {
 impl OperationsVTable<ScalarFnValidity> for ScalarFnValidity {
     type ProbeState = ();
 
+    /// Reads the row's validity the way [`VTable::execute`] does, by taking one execution step of
+    /// the row and reading its validity. Reading the row's value instead would compute values,
+    /// and possibly fail, where batch execution only reads validity.
     fn probe_scalar(
         state: &mut ProbeState<'_, ScalarFnValidity>,
         index: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Scalar> {
-        let value = state
-            .slot(ValiditySlots::CHILD)?
-            .vortex_expect("ScalarFnValidity child slot is present")
-            .execute_scalar(index, ctx)?;
-        Ok(Scalar::bool(!value.is_null(), Nullability::NonNullable))
+        let row = state
+            .array()
+            .child()
+            .slice(index..index + 1)?
+            .execute::<ArrayRef>(ctx)?;
+        let valid = row.probe().execute_is_valid(0, ctx)?;
+        Ok(Scalar::bool(valid, Nullability::NonNullable))
     }
 
     fn scalar_at(

@@ -43,6 +43,14 @@ impl ScalarFnProbe<'_, '_> {
             .execute_scalar(self.index, self.ctx)
     }
 
+    /// Whether the input at `slot` is valid for this row, without reading its value.
+    pub fn is_valid(&mut self, slot: usize) -> VortexResult<bool> {
+        self.state
+            .slot(slot)?
+            .vortex_expect("ScalarFnArray child slot is present")
+            .execute_is_valid(self.index, self.ctx)
+    }
+
     /// Read a selected branch, widening its nullability to the result dtype if needed.
     pub fn branch(&mut self, slot: usize) -> VortexResult<Scalar> {
         let value = self.get(slot)?;
