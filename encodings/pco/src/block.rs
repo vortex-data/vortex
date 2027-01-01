@@ -3,6 +3,7 @@
 
 //! Decode compact Pco pages and scatter their valid values directly into blocks.
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use pco::data_types::Number;
@@ -13,9 +14,12 @@ use pco::wrapped::FileDecompressor;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::block::BlockBuf;
+use vortex_array::block::BlockOut;
 use vortex_array::block::BlockSource;
 use vortex_array::block::BlockValidity;
+use vortex_array::block::OutputBlockSource;
 use vortex_array::block::SourceBlock;
+use vortex_array::block::Written;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::half;
 use vortex_error::VortexResult;
@@ -49,22 +53,29 @@ pub(crate) fn pco_source(
     Ok(Some(
         match_number_enum!(number_type_from_ptype(array.dtype().as_ptype()), NumberType<T> => {
             Box::new(Pages::<T> {
-                array: array.into_owned(),
-                file,
-                chunk: None,
-                chunk_idx: 0,
-                page_in_chunk: 0,
-                next_page: 0,
-                decoded: Vec::new(),
-                range: 0..0,
+                reader: PageReader {
+                    array: array.into_owned(),
+                    file,
+                    chunk: None,
+                    chunk_idx: 0,
+                    page_in_chunk: 0,
+                    next_page: 0,
+                    decoded: Vec::new(),
+                    next_value,
+                    range: 0..0,
+                },
                 validity,
-                next_value,
             }) as Box<dyn BlockSource>
         }),
     ))
 }
 
 struct Pages<T: Number> {
+    reader: PageReader<T>,
+    validity: Mask,
+}
+
+struct PageReader<T: Number> {
     array: PcoArray,
     file: FileDecompressor,
     chunk: Option<ChunkDecompressor<T>>,
@@ -75,10 +86,9 @@ struct Pages<T: Number> {
     /// Next position in the stream of non-null values, in unsliced page coordinates.
     next_value: usize,
     range: Range<usize>,
-    validity: Mask,
 }
 
-impl<T: Number + NativePType> Pages<T> {
+impl<T: Number + NativePType> PageReader<T> {
     /// Position at the page containing `row`, skipping whole pages before a slice.
     fn seek(&mut self, row: usize) -> VortexResult<()> {
         while row >= self.range.end {
@@ -116,15 +126,176 @@ impl<T: Number + NativePType> Pages<T> {
             let mut page = chunk
                 .page_decompressor(self.array.pages[page_idx].as_slice(), len)
                 .map_err(vortex_err_from_pco)?;
-            self.decoded.resize(len, T::default());
-            let progress = page.read(&mut self.decoded).map_err(vortex_err_from_pco)?;
+            self.decoded.clear();
+            self.decoded.reserve(len);
+            let progress = page
+                .read_uninit(&mut self.decoded.spare_capacity_mut()[..len])
+                .map_err(vortex_err_from_pco)?;
             vortex_ensure_eq!(progress.n_processed, len);
+            // SAFETY: `read_uninit` initialized all `len` elements, verified above.
+            unsafe { self.decoded.set_len(len) };
         }
         Ok(())
     }
 }
 
+impl<T: Number + NativePType> Pages<T> {
+    #[inline]
+    fn read_mask_64(bytes: &[u8], raw_bit: usize, valid_bits: usize) -> u64 {
+        let byte_idx = raw_bit / 8;
+        let bit_shift = raw_bit % 8;
+        let slice = &bytes[byte_idx..];
+        let raw = if bit_shift == 0 {
+            if let Some(chunk) = slice.first_chunk::<8>() {
+                u64::from_le_bytes(*chunk)
+            } else {
+                let mut tail = [0u8; 8];
+                tail[..slice.len()].copy_from_slice(slice);
+                u64::from_le_bytes(tail)
+            }
+        } else if let Some(chunk) = slice.first_chunk::<9>() {
+            let lo = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let hi = u64::from(chunk[8]);
+            (lo >> bit_shift) | (hi << (64 - bit_shift))
+        } else {
+            let mut tail = [0u8; 9];
+            tail[..slice.len()].copy_from_slice(slice);
+            let lo = u64::from_le_bytes([
+                tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+            ]);
+            let hi = u64::from(tail[8]);
+            (lo >> bit_shift) | (hi << (64 - bit_shift))
+        };
+        if valid_bits == 64 {
+            raw
+        } else {
+            raw & ((1u64 << valid_bits) - 1)
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn scatter_uninit(
+        &mut self,
+        rows: Range<usize>,
+        dst: &mut [MaybeUninit<T>],
+    ) -> VortexResult<()> {
+        let zero = MaybeUninit::new(T::default());
+        let Mask::Values(mask) = &self.validity else {
+            dst.fill(zero);
+            return Ok(());
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let bits = mask.bit_buffer();
+        let raw_start = bits.offset() + rows.start;
+        let raw_end = bits.offset() + rows.end;
+        let bytes = &bits.inner().as_slice()[..raw_end.div_ceil(8)];
+        let reader = &mut self.reader;
+
+        let (chunks, rem) = dst.as_chunks_mut::<64>();
+        for (ci, chunk) in chunks.iter_mut().enumerate() {
+            let mut word = Self::read_mask_64(bytes, raw_start + ci * 64, 64);
+            if word == u64::MAX {
+                reader.seek(reader.next_value)?;
+                if reader.range.end - reader.next_value >= 64 {
+                    let vals = &reader.decoded[reader.next_value - reader.range.start..][..64];
+                    for (slot, &v) in chunk.iter_mut().zip(vals) {
+                        slot.write(v);
+                    }
+                    reader.next_value += 64;
+                    continue;
+                }
+            }
+            chunk.fill(zero);
+            while word != 0 {
+                reader.seek(reader.next_value)?;
+                let ones = word.count_ones() as usize;
+                let avail = reader.range.end - reader.next_value;
+                if ones <= avail {
+                    let vals = &reader.decoded[reader.next_value - reader.range.start..][..ones];
+                    let mut lo = word as u32;
+                    let mut hi = (word >> 32) as u32;
+                    let c_lo = lo.count_ones() as usize;
+                    let (v_lo, v_hi) = vals.split_at(c_lo);
+                    let common = v_lo.len().min(v_hi.len());
+                    for (&vl, &vh) in v_lo[..common].iter().zip(&v_hi[..common]) {
+                        let tz0 = (lo.trailing_zeros() as usize) & 31;
+                        let tz1 = 32 + ((hi.trailing_zeros() as usize) & 31);
+                        lo &= lo - 1;
+                        hi &= hi - 1;
+                        chunk[tz0].write(vl);
+                        chunk[tz1].write(vh);
+                    }
+                    for &vl in &v_lo[common..] {
+                        let tz0 = (lo.trailing_zeros() as usize) & 31;
+                        lo &= lo - 1;
+                        chunk[tz0].write(vl);
+                    }
+                    for &vh in &v_hi[common..] {
+                        let tz1 = 32 + ((hi.trailing_zeros() as usize) & 31);
+                        hi &= hi - 1;
+                        chunk[tz1].write(vh);
+                    }
+                    reader.next_value += ones;
+                    break;
+                }
+                let vals = &reader.decoded[reader.next_value - reader.range.start..][..avail];
+                for &v in vals {
+                    let tz = (word.trailing_zeros() as usize) & 63;
+                    word &= word - 1;
+                    chunk[tz].write(v);
+                }
+                reader.next_value += avail;
+            }
+        }
+
+        if !rem.is_empty() {
+            rem.fill(zero);
+            let mut word = Self::read_mask_64(bytes, raw_start + chunks.len() * 64, rem.len());
+            while word != 0 {
+                reader.seek(reader.next_value)?;
+                let avail = reader.range.end - reader.next_value;
+                let take = (word.count_ones() as usize).min(avail);
+                let vals = &reader.decoded[reader.next_value - reader.range.start..][..take];
+                for &v in vals {
+                    let tz = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    rem[tz].write(v);
+                }
+                reader.next_value += take;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<T: Number + NativePType> OutputBlockSource for Pages<T> {
+    fn fill_output<'a>(
+        &mut self,
+        rows: Range<usize>,
+        output: BlockOut<'a>,
+        _validity: &mut BlockValidity<'_>,
+    ) -> VortexResult<Written<'a>> {
+        // SAFETY: `scatter_uninit` initializes every slot of `dst` when returning `Ok(())`.
+        unsafe {
+            let mut res = Ok(());
+            let written = output.fill_with(|dst: &mut [MaybeUninit<T>]| {
+                res = self.scatter_uninit(rows, dst);
+            });
+            res?;
+            Ok(written)
+        }
+    }
+}
+
 impl<T: Number + NativePType> BlockSource for Pages<T> {
+    fn output_source(&mut self) -> Option<&mut dyn OutputBlockSource> {
+        Some(self)
+    }
+
     fn validity(&self) -> &Mask {
         &self.validity
     }
@@ -135,24 +306,14 @@ impl<T: Number + NativePType> BlockSource for Pages<T> {
         scratch: &mut BlockBuf,
         _validity: &mut BlockValidity<'_>,
     ) -> VortexResult<SourceBlock<'s>> {
-        let output = scratch.values_mut::<T>(rows.len());
-        output.fill(T::default());
-        if let Mask::Values(mask) = &self.validity {
-            let bits = mask.bit_buffer().slice(rows.clone());
-            let mut indices = bits.set_indices().peekable();
-            while indices.peek().is_some() {
-                self.seek(self.next_value)?;
-                let remaining = &self.decoded[self.next_value - self.range.start..];
-                for (&value, index) in remaining.iter().zip(&mut indices) {
-                    output[index] = value;
-                    self.next_value += 1;
-                }
-            }
-        }
-        Ok(SourceBlock::Scratch {
-            offset: 0,
-            len: rows.len(),
-        })
+        let len = rows.len();
+        let output = scratch.values_mut::<T>(len);
+        // SAFETY: `&mut [T]` has identical layout to `&mut [MaybeUninit<T>]`, and `scatter_uninit`
+        // only writes valid `T` values (never `MaybeUninit::uninit()`).
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), output.len()) };
+        self.scatter_uninit(rows, dst)?;
+        Ok(SourceBlock::Scratch { offset: 0, len })
     }
 }
 
