@@ -42,7 +42,10 @@ use crate::LayoutWriterContext;
 use crate::children::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::flat::writer::FlatLayoutStrategy;
+use crate::layouts::list::ListElementIndex;
+use crate::layouts::list::ListElementIndexBuilder;
 use crate::layouts::list::ListLayout;
+use crate::layouts::repartition::exact_size;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequencePointer;
@@ -77,7 +80,18 @@ pub struct ListLayoutStrategy {
     offsets: Arc<dyn LayoutStrategy>,
     validity: Arc<dyn LayoutStrategy>,
     fallback: Arc<dyn LayoutStrategy>,
+    index_spacing: u64,
 }
+
+/// How far apart the entries of a list's [`ListElementIndex`] are, by default: the writer adds
+/// entries each time the uncompressed bytes of the list's elements pass a multiple of this.
+///
+/// A read of some lists then fetches about this many bytes of elements, at most, before the
+/// ones it needs and after them. It is the size the file writer cuts a column into chunks at by
+/// default, so that is about a chunk at either end. The bytes are an estimate that takes the
+/// elements written together as the same size, so the distance is longer beside an element far
+/// larger than its neighbours. The index costs about seven bytes for each multiple.
+pub const INDEX_SPACING_BYTES: u64 = 1 << 20;
 
 impl Default for ListLayoutStrategy {
     /// Routes every child (elements, offsets, validity) and the non-list fallback through
@@ -89,11 +103,20 @@ impl Default for ListLayoutStrategy {
             offsets: Arc::clone(&flat),
             validity: Arc::clone(&flat),
             fallback: flat,
+            index_spacing: INDEX_SPACING_BYTES,
         }
     }
 }
 
 impl ListLayoutStrategy {
+    /// Gives the element index an entry about every `bytes` uncompressed bytes of the list's
+    /// elements. The index always has its first and its last entry, and has only those when
+    /// `bytes` is zero.
+    pub fn with_element_index_spacing(mut self, bytes: u64) -> Self {
+        self.index_spacing = bytes;
+        self
+    }
+
     /// Strategy for the `elements` child.
     pub fn with_elements(mut self, elements: Arc<dyn LayoutStrategy>) -> Self {
         self.elements = elements;
@@ -184,6 +207,7 @@ impl LayoutStrategy for ListLayoutStrategy {
             elements_tx,
             offsets_tx,
             validity_tx,
+            ListElementIndexBuilder::new(self.index_spacing),
         );
 
         // Spawn a writer per child sub-stream, concurrently.
@@ -220,14 +244,21 @@ impl LayoutStrategy for ListLayoutStrategy {
         // child writer's error, which is the cause, ahead of the transpose's.
         let (fanout, layouts) = join(fanout_fut, try_join_all(layout_futures)).await;
         let layouts = layouts?;
-        fanout?;
+        let index = fanout?;
         let mut layouts = layouts.into_iter();
         let elements_layout = layouts.next().vortex_expect("elements layout present");
         let offsets_layout = layouts.next().vortex_expect("offsets layout present");
         let validity_layout =
             is_nullable.then(|| layouts.next().vortex_expect("validity layout present"));
 
-        Ok(ListLayout::new(dtype, elements_layout, offsets_layout, validity_layout).into_layout())
+        Ok(ListLayout::try_new(
+            dtype,
+            elements_layout,
+            offsets_layout,
+            validity_layout,
+            index,
+        )?
+        .into_layout())
     }
 }
 
@@ -260,7 +291,8 @@ async fn transpose_list_column(
     elements_tx: Sender<ChildChunk>,
     offsets_tx: Sender<ChildChunk>,
     validity_tx: Option<Sender<ChildChunk>>,
-) -> VortexResult<()> {
+    mut index: ListElementIndexBuilder,
+) -> VortexResult<ListElementIndex> {
     let mut exec_ctx = session.create_execution_ctx();
     let mut element_base: u64 = 0;
     let mut first = true;
@@ -279,6 +311,10 @@ async fn transpose_list_column(
         let n_elements = elements.len() as u64;
         let row_count = offsets.len().saturating_sub(1);
         let offsets = global_offsets(offsets, element_base, first, &mut exec_ctx)?;
+        let bytes = exact_size(&elements, &mut exec_ctx)?;
+        // Every chunk after the first drops its first offset, which the chunk before it holds.
+        index.append(offsets.as_slice::<u64>(), bytes)?;
+        let offsets = offsets.into_array();
         element_base += n_elements;
         first = false;
 
@@ -317,7 +353,7 @@ async fn transpose_list_column(
             }
         }
     }
-    Ok(())
+    index.finish()
 }
 
 /// Canonicalize a list-dtype array into a [`ListArray`].
@@ -345,7 +381,7 @@ fn global_offsets(
     element_base: u64,
     first: bool,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+) -> VortexResult<PrimitiveArray> {
     let widened = offsets.cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
     let based = if element_base == 0 {
         widened
@@ -359,7 +395,7 @@ fn global_offsets(
         based.slice(1..based.len())?
     };
     // Materialize so the child sub-stream carries a concrete array rather than a lazy expression.
-    Ok(based.execute::<PrimitiveArray>(exec_ctx)?.into_array())
+    based.execute::<PrimitiveArray>(exec_ctx)
 }
 
 /// Matcher for `Array<List>` or `Array<ListView>`.
@@ -375,6 +411,7 @@ impl Matcher for AnyList {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::num::NonZeroU32;
     use std::sync::LazyLock;
 
@@ -395,6 +432,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
@@ -403,6 +441,7 @@ mod tests {
     use super::*;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::list::List;
     use crate::layouts::table::TableStrategy;
     use crate::layouts::zoned::Zoned;
     use crate::layouts::zoned::writer::ZonedLayoutOptions;
@@ -820,6 +859,72 @@ mod tests {
             ├── elements: vortex.flat, dtype: i32, segment: 2
             └── offsets: vortex.flat, dtype: u64, segment: 3
         ");
+        Ok(())
+    }
+
+    /// The offsets of each chunk start at zero. The index of a column written from several chunks
+    /// maps each list it holds an entry for to the element row the list starts at in the whole
+    /// column.
+    #[tokio::test]
+    async fn index_of_chunked_input_holds_whole_column_offsets() -> VortexResult<()> {
+        const LISTS: u32 = 30;
+        const LISTS_PER_CHUNK: usize = 7;
+        let mut ctx = SESSION.create_execution_ctx();
+        // Lists of zero to four elements.
+        let lengths: Vec<u32> = (0..LISTS).map(|list| list % 5).collect();
+        let chunks = lengths
+            .chunks(LISTS_PER_CHUNK)
+            .map(|lengths| {
+                let mut end = 0u32;
+                let offsets: Buffer<u32> = iter::once(0)
+                    .chain(lengths.iter().map(|length| {
+                        end += length;
+                        end
+                    }))
+                    .collect();
+                let elements: Buffer<i32> = (0..i32::try_from(end)?).collect();
+                Ok(ListArray::try_new(
+                    elements.into_array(),
+                    offsets.into_array(),
+                    Validity::NonNullable,
+                    &mut ctx,
+                )?
+                .into_array())
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let array = ChunkedArray::try_new(chunks, i32_list_dtype(false))?.into_array();
+
+        // An entry about every two elements, so entries fall inside every chunk.
+        let chunked: Arc<dyn LayoutStrategy> =
+            Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()));
+        let strategy = flat_list_strategy()
+            .with_elements(Arc::clone(&chunked))
+            .with_offsets(chunked)
+            .with_element_index_spacing(8);
+        let layout = write(&strategy, array).await?;
+        let index = layout.as_::<List>().element_index().clone();
+
+        let mut end = 0u64;
+        let starts: Vec<u64> = iter::once(0)
+            .chain(lengths.iter().map(|&length| {
+                end += u64::from(length);
+                end
+            }))
+            .collect();
+        assert_eq!(index.list_rows().first(), Some(&0));
+        assert_eq!(index.list_rows().last(), Some(&u64::from(LISTS)));
+        // Every chunk but the last holds seven lists, and more than seven lists have an entry.
+        assert!(
+            index.list_rows().len() > 2 * LISTS_PER_CHUNK,
+            "{index:?} has too few entries to fall inside every chunk"
+        );
+        for (&list, &element) in index.list_rows().iter().zip(index.element_rows()) {
+            assert_eq!(
+                element,
+                starts[usize::try_from(list)?],
+                "the entry of list {list} in {index:?}"
+            );
+        }
         Ok(())
     }
 

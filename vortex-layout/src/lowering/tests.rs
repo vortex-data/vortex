@@ -46,6 +46,7 @@ use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::dict::DictLayout;
 use crate::layouts::flat::FlatLayout;
 use crate::layouts::foreign::new_foreign_layout;
+use crate::layouts::list::ListElementIndex;
 use crate::layouts::list::ListLayout;
 use crate::layouts::struct_::StructLayout;
 use crate::layouts::zoned::LegacyStatsLayoutEncoding;
@@ -220,12 +221,13 @@ fn dict_plan_orders_codes_before_values() -> VortexResult<()> {
 fn list_plan_validity_child_is_present_when_nullable() -> VortexResult<()> {
     let element_dtype = primitive(PType::I32, Nullability::NonNullable);
     let offsets_dtype = primitive(PType::U32, Nullability::NonNullable);
-    let non_nullable = ListLayout::new(
+    let non_nullable = ListLayout::try_new(
         DType::List(Arc::new(element_dtype.clone()), Nullability::NonNullable),
         flat(3, element_dtype.clone(), 0),
         flat(3, offsets_dtype.clone(), 1),
         None,
-    )
+        ListElementIndex::trivial(2, 3),
+    )?
     .into_layout();
     let plan = make_plan(non_nullable)?;
 
@@ -235,12 +237,13 @@ fn list_plan_validity_child_is_present_when_nullable() -> VortexResult<()> {
     assert_eq!(child_of(&plan, 1)?.dtype(), &offsets_dtype);
     assert!(plan.slot(2)?.is_none());
 
-    let nullable = ListLayout::new(
+    let nullable = ListLayout::try_new(
         DType::List(Arc::new(element_dtype.clone()), Nullability::Nullable),
         flat(3, element_dtype, 2),
         flat(3, offsets_dtype, 3),
         Some(flat(2, DType::Bool(Nullability::NonNullable), 4)),
-    )
+        ListElementIndex::trivial(2, 3),
+    )?
     .into_layout();
     let nullable_plan = make_plan(nullable)?;
     assert_eq!(nullable_plan.nslots(), 3);
