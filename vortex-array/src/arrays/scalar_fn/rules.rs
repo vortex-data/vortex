@@ -10,14 +10,11 @@ use crate::IntoArray;
 use crate::array::ArrayView;
 use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
-use crate::arrays::Dict;
 use crate::arrays::Filter;
 use crate::arrays::ScalarFn;
 use crate::arrays::ScalarFnArray;
 use crate::arrays::Slice;
 use crate::arrays::StructArray;
-use crate::arrays::dict::DictArraySlotsExt;
-use crate::arrays::dict::has_fallible_scalar_fn;
 use crate::arrays::filter::prepare_mask_for_reuse;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
 use crate::optimizer::kernels::ArrayKernelsExt;
@@ -25,7 +22,6 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
-use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
 
@@ -64,27 +60,6 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnPackToStructRule {
     }
 }
 
-/// Whether pushing a `Slice` or `Filter` below `GetItem` will be absorbed rather than bouncing
-/// back through `SliceGetItemRule` / `FilterGetItemRule`.
-///
-/// `SliceGetItemRule` and `FilterGetItemRule` rewrite `get_item(slice(x)) -> slice(get_item(x))`
-/// and `get_item(filter(x)) -> filter(get_item(x))`. Pushing a selection back down through
-/// `GetItem` is therefore only terminating when the innermost child below any nested `GetItem`
-/// nodes is guaranteed to absorb that `Slice`/`Filter` into another encoding (a non-`GetItem`
-/// `ScalarFn`, or a `Dict` whose `SliceReduce`/`FilterReduce` will not defer to execution).
-fn can_push_selection_through_get_item(child: &ArrayRef) -> bool {
-    let mut cur = child.clone();
-    while let Some(sfn) = cur.as_opt::<ScalarFn>()
-        && sfn.scalar_fn().is::<GetItem>()
-    {
-        cur = sfn.child_at(0).clone();
-    }
-    cur.is::<ScalarFn>()
-        || cur.as_opt::<Dict>().is_some_and(|dict| {
-            !dict.codes().dtype().is_nullable() || !has_fallible_scalar_fn(dict.values())
-        })
-}
-
 #[derive(Debug)]
 struct ScalarFnSliceReduceRule;
 impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
@@ -96,12 +71,6 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
         parent: ArrayView<'_, Slice>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        if array.scalar_fn().is::<GetItem>()
-            && !can_push_selection_through_get_item(array.child_at(0))
-        {
-            return Ok(None);
-        }
-
         let range = parent.slice_range();
 
         let children: Vec<_> = array
@@ -140,12 +109,6 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFilterPushdownRule {
         parent: ArrayView<'_, Filter>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        if child.scalar_fn().is::<GetItem>()
-            && !can_push_selection_through_get_item(child.child_at(0))
-        {
-            return Ok(None);
-        }
-
         let nchildren = child
             .iter_children()
             .filter(|c| !c.is::<Constant>())
@@ -196,9 +159,9 @@ mod tests {
     use crate::arrays::Filter;
     use crate::arrays::FilterArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::RepeatedArray;
     use crate::arrays::ScalarFn;
     use crate::arrays::ScalarFnArray;
-    use crate::arrays::Slice;
     use crate::arrays::StructArray;
     use crate::arrays::scalar_fn::ScalarFnArrayExt;
     use crate::arrays::scalar_fn::rules::ConstantArray;
@@ -212,7 +175,6 @@ mod tests {
     use crate::optimizer::rules::ArrayParentReduceRule;
     use crate::scalar::NumericOperator;
     use crate::scalar_fn::TypedScalarFnInstance;
-    use crate::scalar_fn::builtin::get_item::GetItem;
     use crate::scalar_fn::builtin::numeric::Numeric;
     use crate::validity::Validity;
 
@@ -305,45 +267,35 @@ mod tests {
     }
 
     #[test]
-    fn selection_pushes_through_get_item_into_scalar_fn() -> VortexResult<()> {
+    fn selection_over_get_item_of_struct_skips_excluded_failing_row() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let struct_dtype = DType::struct_(
-            [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
-            Nullability::NonNullable,
-        );
-        // Row 3 is null, so casting the whole struct to non-nullable fails unless Slice/Filter
-        // pushes through GetItem into Cast.
+        let cast_field = PrimitiveArray::from_option_iter([Some(10i32), Some(20), Some(30), None])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
         let input = StructArray::try_new(
             FieldNames::from(["a"]),
-            vec![PrimitiveArray::from_iter([10i32, 20, 30, 40]).into_array()],
+            vec![cast_field],
             4,
-            Validity::from_iter([true, true, true, false]),
+            Validity::NonNullable,
         )?
         .into_array();
-        let casted = input.cast(struct_dtype)?;
 
-        let sliced = casted.get_item("a")?.slice(0..2)?.optimize_ctx(&*SESSION)?;
-        assert!(sliced.is::<ScalarFn>());
-        assert!(sliced.as_::<ScalarFn>().scalar_fn().is::<GetItem>());
+        let sliced = input.get_item("a")?.slice(0..2)?.optimize_ctx(&*SESSION)?;
         assert_arrays_eq!(sliced, PrimitiveArray::from_iter([10i32, 20]), &mut ctx);
 
-        let mask = Mask::from_iter([true, false, true, false]);
-        let filtered = casted
+        let filtered = input
             .get_item("a")?
-            .filter(mask)?
+            .filter(Mask::from_iter([true, true, false, false]))?
             .optimize_ctx(&*SESSION)?;
-        assert!(filtered.is::<ScalarFn>());
-        assert!(filtered.as_::<ScalarFn>().scalar_fn().is::<GetItem>());
-        assert_arrays_eq!(filtered, PrimitiveArray::from_iter([10i32, 30]), &mut ctx);
+        assert_arrays_eq!(filtered, PrimitiveArray::from_iter([10i32, 20]), &mut ctx);
         Ok(())
     }
 
     #[test]
-    fn selection_over_get_item_of_nullable_fallible_dict_terminates() -> VortexResult<()> {
+    fn selection_over_get_item_of_nullable_fallible_dict_skips_excluded_code() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        // Values have more rows than codes so GetItem does not push into Dict, and values are a
-        // fallible ScalarFn (cast over a mixed-validity struct from nullable to non-nullable) while
-        // codes are nullable so Dict's SliceReduce/FilterReduce defers to execution.
+        // Values outnumber codes so GetItem does not push into Dict, and row 3 fails casting to
+        // non-nullable. Code 3 is excluded by the slice/filter, so evaluation must succeed.
         let values = StructArray::try_new(
             FieldNames::from(["a"]),
             vec![PrimitiveArray::from_iter([1i32, 2, 3, 4]).into_array()],
@@ -355,11 +307,10 @@ mod tests {
             [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
             Nullability::NonNullable,
         ))?;
-        let codes = PrimitiveArray::from_option_iter([Some(0u32), None, Some(2)]).into_array();
+        let codes = PrimitiveArray::from_option_iter([Some(0u32), None, Some(3)]).into_array();
         let dict = DictArray::try_new(codes, values)?.into_array();
 
         let sliced = dict.get_item("a")?.slice(0..2)?.optimize_ctx(&*SESSION)?;
-        assert!(sliced.is::<Slice>());
         assert_arrays_eq!(
             sliced,
             PrimitiveArray::from_option_iter([Some(1i32), None]),
@@ -368,33 +319,68 @@ mod tests {
 
         let filtered = dict
             .get_item("a")?
-            .filter(Mask::from_iter([true, false, true]))?
+            .filter(Mask::from_iter([true, true, false]))?
             .optimize_ctx(&*SESSION)?;
-        assert!(filtered.is::<Filter>());
         assert_arrays_eq!(
             filtered,
-            PrimitiveArray::from_option_iter([Some(1i32), Some(3)]),
+            PrimitiveArray::from_option_iter([Some(1i32), None]),
             &mut ctx
         );
         Ok(())
     }
 
     #[test]
-    fn selection_pushes_through_get_item_into_infallible_dict() -> VortexResult<()> {
+    fn slice_over_get_item_of_repeated_fallible_struct_skips_excluded_row() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let values = StructArray::try_new(
+        let base = StructArray::try_new(
             FieldNames::from(["a"]),
             vec![PrimitiveArray::from_iter([10i32, 20, 30, 40]).into_array()],
             4,
-            Validity::NonNullable,
+            Validity::from_iter([true, true, true, false]),
+        )?
+        .into_array()
+        .cast(DType::struct_(
+            [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+            Nullability::NonNullable,
+        ))?;
+        let repeated = RepeatedArray::try_new(base, 2)?.into_array();
+
+        let sliced = repeated
+            .get_item("a")?
+            .slice(0..2)?
+            .optimize_ctx(&*SESSION)?;
+        assert_arrays_eq!(sliced, PrimitiveArray::from_iter([10i32, 20]), &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn get_item_pushes_below_filter_into_chunked_struct() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let chunk = |vals: [i32; 2]| -> VortexResult<_> {
+            Ok(StructArray::try_new(
+                FieldNames::from(["a"]),
+                vec![PrimitiveArray::from_iter(vals).into_array()],
+                2,
+                Validity::NonNullable,
+            )?
+            .into_array())
+        };
+        let chunked = ChunkedArray::try_new(
+            vec![chunk([1, 2])?, chunk([3, 4])?],
+            DType::struct_(
+                [("a", DType::Primitive(PType::I32, Nullability::NonNullable))],
+                Nullability::NonNullable,
+            ),
         )?
         .into_array();
-        let codes = PrimitiveArray::from_iter([0u32, 2, 3]).into_array();
-        let dict = DictArray::try_new(codes, values)?.into_array();
 
-        let sliced = dict.get_item("a")?.slice(1..3)?.optimize_ctx(&*SESSION)?;
-        assert!(!sliced.is::<Slice>());
-        assert_arrays_eq!(sliced, PrimitiveArray::from_iter([30i32, 40]), &mut ctx);
+        let mask = Mask::from_iter([true, false, true, false]);
+        let filtered = chunked
+            .filter(mask)?
+            .get_item("a")?
+            .optimize_ctx(&*SESSION)?;
+        assert!(filtered.is::<Filter>());
+        assert_arrays_eq!(filtered, PrimitiveArray::from_iter([1i32, 3]), &mut ctx);
         Ok(())
     }
 }
