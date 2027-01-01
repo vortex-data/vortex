@@ -162,11 +162,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
             let coalesce_config = read_coalesce_config(env, &readable)?;
             let readable = Arc::new(env.new_global_ref(&readable)?);
 
-            // `MultiFileDataSource::with_glob` strips leading slashes (object-store paths
-            // are bucket-relative), so key the registry by the same normalized form.
-            let key = path.trim_start_matches('/').to_string();
-            fs.insert(key.clone(), readable, size, coalesce_config)?;
-            ordered_paths.push(key);
+            fs.insert(path.clone(), readable, size, coalesce_config)?;
+            ordered_paths.push(path);
         }
 
         let fs: FileSystemRef = Arc::new(fs);

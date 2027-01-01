@@ -28,7 +28,7 @@ use vortex::io::VortexReadAt;
 use vortex::io::filesystem::FileListing;
 use vortex::io::filesystem::FileSystem;
 use vortex::io::runtime::Handle;
-use vortex::utils::aliases::hash_map::EntryRef;
+use vortex::utils::aliases::hash_map::Entry;
 use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::errors::JNIError;
@@ -105,6 +105,7 @@ impl UpcallLimiter {
 /// the JNI boundary.
 pub(crate) struct JavaReadable {
     vm: JavaVM,
+    uri: Arc<str>,
     readable: Arc<Global<JObject<'static>>>,
     len: u64,
     coalesce_config: CoalesceConfig,
@@ -115,6 +116,7 @@ pub(crate) struct JavaReadable {
 impl JavaReadable {
     fn new(
         vm: JavaVM,
+        name: &str,
         readable: Arc<Global<JObject<'static>>>,
         len: u64,
         coalesce_config: CoalesceConfig,
@@ -123,6 +125,7 @@ impl JavaReadable {
     ) -> Self {
         Self {
             vm,
+            uri: format!("java-readable:{name}").into(),
             readable,
             len,
             coalesce_config,
@@ -133,6 +136,10 @@ impl JavaReadable {
 }
 
 impl VortexReadAt for JavaReadable {
+    fn uri(&self) -> Option<&Arc<str>> {
+        Some(&self.uri)
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         Some(self.coalesce_config)
     }
@@ -243,6 +250,7 @@ impl VortexReadAt for JavaReadable {
 /// resolve and no other file to share an upcall budget with.
 pub(crate) fn java_readable(
     vm: JavaVM,
+    name: &str,
     readable: Arc<Global<JObject<'static>>>,
     len: u64,
     coalesce_config: CoalesceConfig,
@@ -250,6 +258,7 @@ pub(crate) fn java_readable(
 ) -> Arc<dyn VortexReadAt> {
     Arc::new(JavaReadable::new(
         vm,
+        name,
         readable,
         len,
         coalesce_config,
@@ -259,6 +268,7 @@ pub(crate) fn java_readable(
 }
 
 struct JavaFileEntry {
+    name: String,
     readable: Arc<Global<JObject<'static>>>,
     size: u64,
     coalesce_config: CoalesceConfig,
@@ -287,19 +297,23 @@ impl JavaFileSystem {
         }
     }
 
-    /// Register a Java readable for `path` with a known size.
+    /// Register a Java readable with a known size.
     pub(crate) fn insert(
         &mut self,
-        path: String,
+        name: String,
         readable: Arc<Global<JObject<'static>>>,
         size: u64,
         coalesce_config: CoalesceConfig,
     ) -> VortexResult<()> {
-        match self.files.entry_ref(&path) {
-            EntryRef::Occupied(_) => {
-                vortex_bail!("multiple Java readables normalize to path '{path}'");
+        // Glob resolution strips leading slashes. Keep the original name for the footer
+        // cache so independent reads of "/a" and "a" cannot share a footer.
+        let path = name.trim_start_matches('/').to_string();
+        match self.files.entry(path) {
+            Entry::Occupied(entry) => {
+                vortex_bail!("multiple Java readables normalize to path '{}'", entry.key());
             }
-            EntryRef::Vacant(v) => v.insert(JavaFileEntry {
+            Entry::Vacant(v) => v.insert(JavaFileEntry {
+                name,
                 readable,
                 size,
                 coalesce_config,
@@ -349,6 +363,7 @@ impl FileSystem for JavaFileSystem {
             .ok_or_else(|| vortex_err!("no Java readable registered for path '{path}'"))?;
         Ok(Arc::new(JavaReadable::new(
             self.vm.clone(),
+            &entry.name,
             Arc::clone(&entry.readable),
             entry.size,
             entry.coalesce_config,

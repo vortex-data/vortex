@@ -54,7 +54,7 @@ pub const DEFAULT_CONCURRENCY: usize = 192;
 pub struct ObjectStoreReadAt {
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
-    uri: Arc<str>,
+    pub(super) uri: Arc<str>,
     handle: Handle,
     allocator: BufferAllocatorRef,
     concurrency: usize,

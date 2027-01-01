@@ -6,10 +6,13 @@
 
 use std::sync::Arc;
 
+use futures::FutureExt;
 use futures::StreamExt;
+use futures::future::join_all;
 use jni::EnvUnowned;
 use jni::objects::JByteArray;
 use jni::objects::JClass;
+use jni::objects::JLongArray;
 use jni::objects::JMap;
 use jni::objects::JObject;
 use jni::objects::JObjectArray;
@@ -25,6 +28,7 @@ use vortex::error::vortex_err;
 use vortex::file::VortexFile;
 use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
+use vortex::file::multi::read_cached_footer;
 use vortex::io::VortexReadAt;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::Handle;
@@ -33,14 +37,15 @@ use vortex::session::VortexSession;
 use vortex::utils::aliases::hash_map::HashMap;
 
 use crate::RUNTIME;
+use crate::errors::JNIError;
 use crate::errors::try_or_throw;
 use crate::io::java_readable;
 use crate::io::read_coalesce_config;
 use crate::object_store::object_store_fs;
 use crate::session::session_ref;
-use crate::statistics::ColumnStatistics;
+use crate::statistics::MergedFileStatistics;
 use crate::statistics::column_statistics_to_java;
-use crate::statistics::source_column_statistics;
+use crate::statistics::read_column_statistics;
 
 /// Extract a Java `Map<String, String>` into a Rust [`HashMap`].
 pub(crate) fn extract_properties(
@@ -126,25 +131,27 @@ fn metadata_to_java(
     Ok(raw)
 }
 
-/// Open a Vortex file through the session footer cache.
-///
-/// `cache_key` identifies the file in the session footer cache. All entry points name the file
-/// the same way the scan path does — the object-store path, or the `NativeReadable`'s name — so a
-/// metadata or statistics read and a later scan of the same file share one footer read.
-fn open_file(
-    session: &VortexSession,
-    source: Arc<dyn VortexReadAt>,
-    cache_key: &str,
-    file_size: Option<u64>,
-    include_metadata: bool,
-) -> VortexResult<VortexFile> {
-    RUNTIME.block_on(open_cached(
-        session,
-        Some(cache_key),
-        source,
-        file_size,
-        &|options| options.with_include_metadata(include_metadata),
-    ))
+struct FileSource {
+    reader: Arc<dyn VortexReadAt>,
+    size: Option<u64>,
+}
+
+impl FileSource {
+    fn open(self, session: &VortexSession, include_metadata: bool) -> VortexResult<VortexFile> {
+        RUNTIME.block_on(open_cached(
+            session,
+            None,
+            self.reader,
+            self.size,
+            &|options| options.with_include_metadata(include_metadata),
+        ))
+    }
+
+    fn statistics(self, env: &mut jni::Env, session: &VortexSession) -> Result<jobject, JNIError> {
+        let footer = RUNTIME.block_on(read_cached_footer(session, None, self.reader, self.size))?;
+        let statistics = read_column_statistics(&footer)?;
+        Ok(column_statistics_to_java(env, &footer, statistics)?.into_raw())
+    }
 }
 
 /// Collect the user-defined metadata segments of an opened Vortex file.
@@ -154,39 +161,26 @@ fn metadata_segments(file: &VortexFile) -> Vec<(String, ByteBuffer)> {
         .collect()
 }
 
-/// Open the Vortex file at `uri` through a native storage client.
-///
-/// The cache key is the object-store path, as on the scan path.
-fn open_uri_file(
-    env: &mut jni::Env,
+fn uri_source(
     session: &VortexSession,
-    uri: &JString,
-    options: &JObject,
-    include_metadata: bool,
-) -> Result<VortexFile, crate::errors::JNIError> {
-    let uri: String = uri.try_to_string(env)?;
-    let url = parse_uri_or_path(&uri)?;
-    let properties = extract_properties(env, options)?;
-
-    let (fs, path) = object_store_fs(&url, &properties, session.handle())?;
-    let source = RUNTIME.block_on(async { fs.open_read(&path).await })?;
-
-    Ok(open_file(session, source, &path, None, include_metadata)?)
+    uri: &str,
+    properties: &HashMap<String, String>,
+) -> Result<FileSource, JNIError> {
+    let url = parse_uri_or_path(uri)?;
+    let (fs, path) = object_store_fs(&url, properties, session.handle())?;
+    Ok(FileSource {
+        reader: RUNTIME.block_on(fs.open_read(&path))?,
+        size: None,
+    })
 }
 
-/// Open a Vortex file through a caller-provided `dev.vortex.io.NativeReadable`, so no native
-/// storage client is created.
-///
-/// `name` is the readable's `name()`, which the interface requires to be stable and unique; it
-/// keys the file in the session footer cache, as it does for the scan path.
-fn open_readable_file(
+fn readable_source(
     env: &mut jni::Env,
     session: &VortexSession,
     readable: &JObject,
     name: &JString,
     length: jlong,
-    include_metadata: bool,
-) -> Result<VortexFile, crate::errors::JNIError> {
+) -> Result<FileSource, JNIError> {
     if readable.is_null() {
         throw_runtime!("null readable");
     }
@@ -200,19 +194,10 @@ fn open_readable_file(
     let vm = env.get_java_vm()?;
     let coalesce_config = read_coalesce_config(env, readable)?;
     let readable = Arc::new(env.new_global_ref(readable)?);
-    let source = java_readable(vm, readable, length, coalesce_config, session.handle());
-
-    // `MultiFileDataSource` strips leading slashes and the scan path keys Java readables by
-    // that same normalized form, so normalize here too — otherwise a read through this function
-    // and a scan of the same readable would land on two different cache entries.
-    let cache_key = name.trim_start_matches('/');
-    Ok(open_file(
-        session,
-        source,
-        cache_key,
-        Some(length),
-        include_metadata,
-    )?)
+    Ok(FileSource {
+        reader: java_readable(vm, &name, readable, length, coalesce_config, session.handle()),
+        size: Some(length),
+    })
 }
 
 /// Read the user-defined metadata segments of the Vortex file at `uri`.
@@ -229,7 +214,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadata(
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_uri_file(env, session, &uri, &options, true)?;
+        let uri = uri.try_to_string(env)?;
+        let properties = extract_properties(env, &options)?;
+        let file = uri_source(session, &uri, &properties)?.open(session, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
 }
@@ -250,16 +237,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readMetadataFromReadable(
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, true)?;
+        let file = readable_source(env, session, &readable, &name, length)?.open(session, true)?;
         metadata_to_java(env, metadata_segments(&file))
     })
-}
-
-/// Read the statistics of each top-level column of an opened Vortex file through its data
-/// source, so stored aggregate partials come before the legacy statistics.
-fn read_column_statistics(file: &VortexFile) -> VortexResult<Vec<ColumnStatistics>> {
-    let source = file.data_source()?;
-    RUNTIME.block_on(source_column_statistics(source.as_ref(), file.footer()))
 }
 
 /// Read the per-column statistics of the Vortex file at `uri`.
@@ -276,9 +256,9 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatistics(
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_uri_file(env, session, &uri, &options, false)?;
-        let statistics = read_column_statistics(&file)?;
-        Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
+        let uri = uri.try_to_string(env)?;
+        let properties = extract_properties(env, &options)?;
+        uri_source(session, &uri, &properties)?.statistics(env, session)
     })
 }
 
@@ -297,9 +277,87 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromReadabl
 ) -> jobject {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, false)?;
-        let statistics = read_column_statistics(&file)?;
-        Ok(column_statistics_to_java(env, file.footer(), statistics)?.into_raw())
+        readable_source(env, session, &readable, &name, length)?.statistics(env, session)
+    })
+}
+
+/// Bound both the live footers and the global JNI references to caller-owned readables.
+/// Finish each batch before returning an error so the caller can close its readers.
+fn merge_file_statistics(
+    session: &VortexSession,
+    count: usize,
+    mut prepare: impl FnMut(usize) -> Result<FileSource, JNIError>,
+) -> Result<MergedFileStatistics, JNIError> {
+    const BATCH_SIZE: usize = 16;
+    let mut merged = MergedFileStatistics::default();
+    for start in (0..count).step_by(BATCH_SIZE) {
+        // Share the read but count each occurrence in input order.
+        let mut reads = HashMap::new();
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        for index in start..count.min(start + BATCH_SIZE) {
+            let FileSource { reader, size } = prepare(index)?;
+            let key = (reader.uri().cloned(), size);
+            let read = reads
+                .entry(key)
+                .or_insert_with(|| read_cached_footer(session, None, reader, size).shared());
+            batch.push(read.clone());
+        }
+        for footer in RUNTIME.block_on(join_all(batch)) {
+            let footer = footer?;
+            merged.push(&footer, read_column_statistics(&footer)?)?;
+        }
+    }
+    Ok(merged)
+}
+
+/// Read and merge per-column statistics from an explicit list of file URIs.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromUris(
+    mut env: EnvUnowned,
+    _class: JClass,
+    session_ptr: jlong,
+    uris: JObjectArray,
+    options: JObject,
+) -> jobject {
+    try_or_throw(&mut env, |env| {
+        let session = unsafe { session_ref(session_ptr) }?;
+        let properties = extract_properties(env, &options)?;
+        let merged = merge_file_statistics(session, uris.len(env)?, |index| {
+            let uri = uris.get_element(env, index)?;
+            let uri = env.cast_local::<JString>(uri)?;
+            let path = uri.try_to_string(env)?;
+            env.delete_local_ref(uri);
+            uri_source(session, &path, &properties)
+        })?;
+        Ok(merged.into_java(env)?.into_raw())
+    })
+}
+
+/// Read and merge per-column statistics through caller-provided byte sources.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeFiles_readStatisticsFromReadables(
+    mut env: EnvUnowned,
+    _class: JClass,
+    session_ptr: jlong,
+    readables: JObjectArray,
+    names: JObjectArray,
+    lengths: JLongArray,
+) -> jobject {
+    try_or_throw(&mut env, |env| {
+        let session = unsafe { session_ref(session_ptr) }?;
+        let count = readables.len(env)?;
+        let mut sizes = vec![0; count];
+        lengths.get_region(env, 0, &mut sizes)?;
+        let merged = merge_file_statistics(session, count, |index| {
+            let readable = readables.get_element(env, index)?;
+            let name = names.get_element(env, index)?;
+            let name = env.cast_local::<JString>(name)?;
+            let source = readable_source(env, session, &readable, &name, sizes[index])?;
+            env.delete_local_ref(name);
+            env.delete_local_ref(readable);
+            Ok(source)
+        })?;
+        Ok(merged.into_java(env)?.into_raw())
     })
 }
 
@@ -324,7 +382,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeFiles_splitsFromReadable(
 ) -> jlongArray {
     try_or_throw(&mut env, |env| {
         let session = unsafe { session_ref(session_ptr) }?;
-        let file = open_readable_file(env, session, &readable, &name, length, false)?;
+        let file = readable_source(env, session, &readable, &name, length)?.open(session, false)?;
 
         let field_mask = scanned_fields(env, &columns, &file)?;
         let splits = file.splits_for(&field_mask)?;
@@ -474,9 +532,38 @@ mod tests {
 
     use object_store::ObjectStoreExt;
     use rstest::rstest;
+    use vortex::array::IntoArray;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::buffer::buffer;
+    use vortex::file::WriteOptionsSessionExt;
 
     use super::*;
     use crate::object_store::make_object_store;
+    use crate::session::new_session;
+
+    #[test]
+    fn statistics_release_readers_on_cache_hits() -> VortexResult<()> {
+        let session = new_session();
+        let mut bytes = ByteBufferMut::empty();
+        let rows = buffer![1i32].into_array().to_array_stream();
+        RUNTIME.block_on(session.write_options().write(&mut bytes, rows))?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stats.vortex");
+        fs::write(&path, bytes.as_slice())?;
+        let reader = uri_source(&session, &path.to_string_lossy(), &HashMap::new())?.reader;
+        let weak = Arc::downgrade(&reader);
+        for _ in 0..2 {
+            merge_file_statistics(&session, 1, |_| {
+                Ok(FileSource {
+                    reader: Arc::clone(&reader),
+                    size: None,
+                })
+            })?;
+        }
+        drop(reader);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
 
     #[rstest]
     #[case::space("a b.vortex", "a%20b.vortex")]
