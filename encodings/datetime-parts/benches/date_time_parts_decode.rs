@@ -17,7 +17,10 @@ use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::RunEnd;
+use vortex_array::arrays::extension::ExtensionArrayExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -143,6 +146,44 @@ fn intraday_packed_seconds(bencher: Bencher) {
     bencher
         .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
         .bench_values(|(array, mut ctx)| array.execute::<Canonical>(&mut ctx).unwrap());
+}
+
+/// TSBS reports the same timestamp for 4,000 hosts. A scan batch splits the first
+/// and last runs of the dictionary codes for seconds.
+#[divan::bench]
+fn intraday_repeated_seconds(bencher: Bencher) {
+    let mut ctx = SESSION.create_execution_ctx();
+    let ends = PrimitiveArray::from_iter((1..=18u32).map(|i| i * 4_000));
+    let codes = PrimitiveArray::from_iter(0..18u8);
+    let runs = RunEnd::try_new(ends.into_array(), codes.into_array(), &mut ctx).unwrap();
+    let seconds = PrimitiveArray::from_iter((0..18u16).map(|i| i * 10));
+    let seconds = DictArray::try_new(
+        runs.into_array().slice(2_000..2_000 + LEN).unwrap(),
+        seconds.into_array(),
+    )
+    .unwrap();
+    let array = DateTimeParts::try_new(
+        DType::Extension(Timestamp::new(TimeUnit::Microseconds, Nullability::NonNullable).erased()),
+        ConstantArray::new(16_801u16, LEN).into_array(),
+        seconds.into_array(),
+        ConstantArray::new(0u8, LEN).into_array(),
+    )
+    .unwrap()
+    .into_array();
+
+    // Include expanding the timestamp storage, even if the extension retains its runs.
+    bencher
+        .with_inputs(|| (array.clone(), SESSION.create_execution_ctx()))
+        .bench_values(|(array, mut ctx)| {
+            array
+                .execute::<Canonical>(&mut ctx)
+                .unwrap()
+                .into_extension()
+                .storage_array()
+                .clone()
+                .execute::<PrimitiveArray>(&mut ctx)
+                .unwrap()
+        });
 }
 
 /// Rows in a batch of event timestamps, enough for fusion to apply while staying within the
