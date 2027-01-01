@@ -90,6 +90,22 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
     Ok(eq_result.true_count() == valid_count)
 }
 
+fn contains_variant(dtype: &DType) -> bool {
+    match dtype {
+        DType::Variant(..) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => contains_variant(element),
+        DType::Map(map, _) => {
+            contains_variant(&map.key_dtype()) || contains_variant(&map.value_dtype())
+        }
+        DType::Struct(fields, _) => fields.fields().any(|field| contains_variant(&field)),
+        DType::Union(variants, _) => variants
+            .variants()
+            .any(|variant| contains_variant(&variant)),
+        DType::Extension(extension) => contains_variant(extension.storage_dtype()),
+        _ => false,
+    }
+}
+
 /// Compute whether an array has constant values.
 ///
 /// An array is constant IFF at least one of the following conditions apply:
@@ -331,17 +347,17 @@ impl AggregateFnVTable for IsConstant {
     }
 
     fn return_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(DType::Bool(Nullability::NonNullable)),
+        if matches!(input_dtype, DType::Null) || contains_variant(input_dtype) {
+            return None;
         }
+        Some(DType::Bool(Nullability::NonNullable))
     }
 
     fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
-        match input_dtype {
-            DType::Null | DType::Variant(..) => None,
-            _ => Some(make_is_constant_partial_dtype(input_dtype)),
+        if matches!(input_dtype, DType::Null) || contains_variant(input_dtype) {
+            return None;
         }
+        Some(make_is_constant_partial_dtype(input_dtype))
     }
 
     fn empty_partial(
@@ -1083,6 +1099,24 @@ mod tests {
         assert!(!is_constant(&array, &mut ctx)?);
         assert_eq!(
             array.statistics().get_as::<bool>(Stat::IsConstant),
+            Precision::Absent
+        );
+
+        let struct_array = StructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![array],
+            2,
+            Validity::NonNullable,
+        )?
+        .into_array();
+        assert!(
+            IsConstant
+                .return_dtype(&EmptyOptions, struct_array.dtype())
+                .is_none()
+        );
+        assert!(!is_constant(&struct_array, &mut ctx)?);
+        assert_eq!(
+            struct_array.statistics().get_as::<bool>(Stat::IsConstant),
             Precision::Absent
         );
         Ok(())
