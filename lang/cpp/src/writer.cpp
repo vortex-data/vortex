@@ -20,7 +20,7 @@ using detail::throw_on_error;
 using detail::to_view;
 
 void Writer::Deleter::operator()(vx_array_sink *ptr) const noexcept {
-    vx_array_sink_abort(ptr);
+    vx_array_sink_free(ptr);
 }
 
 Writer Writer::open(const Session &session, std::string_view path, const DataType &dtype) {
@@ -55,7 +55,7 @@ void Writer::finish() {
         throw VortexException("finish() called twice");
     }
     vx_error *error = nullptr;
-    vx_array_sink_close(handle_.release(), &error);
+    vx_array_sink_finish(handle_.get(), &error);
     throw_on_error(error);
 }
 } // namespace vortex
