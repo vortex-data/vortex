@@ -260,7 +260,8 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
     ///
     /// The [`ReduceNode`] can be used to traverse children, inspect their types, and
     /// construct the result via [`ReduceNode::new_node`]. The rule is generic over the node
-    /// type and is instantiated once per reducible tree kind (expressions and arrays).
+    /// type and is instantiated once per reducible tree kind (expressions and arrays), so it
+    /// must preserve the node's exact [`DType`].
     ///
     /// Return `Ok(None)` if no reduction is possible.
     fn reduce<T: ReduceNode>(&self, options: &Self::Options, node: &T) -> VortexResult<Option<T>> {
@@ -299,22 +300,6 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
             ReduceNodeValidity::Irreducible
         };
         Ok(res)
-    }
-
-    /// Simplify an expression node if possible.
-    ///
-    /// Unlike [`ScalarFnVTable::reduce`], which the array optimizer also applies and which must
-    /// therefore keep the node's exact dtype, a simplification is applied by the expression
-    /// optimizer only and may rewrite the node into one whose dtype differs in nullability.
-    /// Every node of `node`'s tree carries its dtype, so rules read types directly from it.
-    fn simplify<T: ReduceNode>(
-        &self,
-        options: &Self::Options,
-        node: &T,
-    ) -> VortexResult<Option<T>> {
-        _ = options;
-        _ = node;
-        Ok(None)
     }
 
     /// Returns whether this scalar function is strict.
