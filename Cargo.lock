@@ -4281,8 +4281,7 @@ checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 [[package]]
 name = "fastlanes"
 version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c966d9bb8e3cd79271b9700a056b645eb6aff63d2ae9a52b3f816edaa5288629"
+source = "git+https://github.com/spiraldb/fastlanes.git?rev=0256fe9ce9dd1c5da44b3a4b5f951768eed9ccb7#0256fe9ce9dd1c5da44b3a4b5f951768eed9ccb7"
 dependencies = [
  "const_for",
  "cpufeatures 0.3.2",

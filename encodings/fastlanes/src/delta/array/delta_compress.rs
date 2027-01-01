@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::mem;
 use std::mem::MaybeUninit;
 
 use fastlanes::Delta;
 use fastlanes::FastLanes;
+use fastlanes::Transpose;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
@@ -14,12 +14,11 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
-use vortex_buffer::simd_level;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::ChunkBoundary;
 use crate::FL_CHUNK_SIZE;
-use crate::delta::array::transpose::TransposeKernel;
 use crate::fill_forward_nulls;
 
 /// Encode nonnullable bases and deltas. The caller retains the source validity.
@@ -63,21 +62,14 @@ where
         deltas.spare_capacity_mut()[..padded_len].as_chunks_mut::<FL_CHUNK_SIZE>();
 
     // Loop over all full 1024-element chunks.
-    let transpose = TransposeKernel::transpose(simd_level());
     let mut transposed: [T; FL_CHUNK_SIZE] = [T::default(); FL_CHUNK_SIZE];
     let mut process_chunk = |input: &[T; FL_CHUNK_SIZE], output: &mut [MaybeUninit<T>; 1024]| {
-        transpose.apply(input, &mut transposed);
-        bases.extend_from_slice(&transposed[0..T::LANES]);
-
-        unsafe {
-            Delta::delta::<LANES>(
-                &transposed,
-                &*(transposed[0..T::LANES].as_ptr().cast()),
-                mem::transmute::<&mut [MaybeUninit<T>; FL_CHUNK_SIZE], &mut [T; FL_CHUNK_SIZE]>(
-                    output,
-                ),
-            );
-        }
+        T::transpose(input, &mut transposed);
+        let base = transposed
+            .first_chunk::<LANES>()
+            .vortex_expect("one base per lane");
+        bases.extend_from_slice(base);
+        T::delta_uninit(&transposed, base, output);
     };
     for (chunk, output) in full_chunks.iter().zip(output_deltas.iter_mut()) {
         process_chunk(chunk, output);
@@ -92,6 +84,7 @@ where
         process_chunk(&padded_chunk, &mut output_deltas[full_chunks.len()]);
     }
 
+    // SAFETY: delta_uninit initialized each complete chunk and the padded tail.
     unsafe { deltas.set_len(padded_len) };
 
     assert_eq!(bases.len(), bases_len);

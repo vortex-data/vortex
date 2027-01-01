@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use fastlanes::BitPacking;
 use fastlanes::Delta;
+use fastlanes::Transpose;
 use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayView;
@@ -20,7 +21,6 @@ use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::filter::ChunkDecoder;
-use vortex_buffer::simd_level;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
@@ -32,7 +32,6 @@ use crate::FL_CHUNK_SIZE;
 use crate::bitpack_decompress::execute_block_offsets;
 use crate::delta::array::DeltaArraySlotsExt;
 use crate::delta::array::delta_decompress::PackedDeltas;
-use crate::delta::array::transpose::TransposeKernel;
 
 /// Decodes any chunk of a Delta array into its 1024 values in logical order.
 ///
@@ -42,7 +41,6 @@ pub(crate) struct DeltaChunks<T, const LANES: usize> {
     bases: Buffer<T>,
     deltas: Deltas<T>,
     num_chunks: usize,
-    untranspose: TransposeKernel<T>,
     /// Reused buffers for one chunk. A fresh stack buffer per chunk made decoding about 1.7x
     /// slower.
     scratch: RefCell<Box<Scratch<T>>>,
@@ -119,7 +117,6 @@ where
             bases,
             deltas,
             num_chunks,
-            untranspose: TransposeKernel::untranspose(simd_level()),
             scratch: RefCell::new(Box::new(Scratch {
                 transposed: [T::default(); FL_CHUNK_SIZE],
                 logical: [const { MaybeUninit::uninit() }; FL_CHUNK_SIZE],
@@ -127,42 +124,45 @@ where
         })
     }
 
-    /// Decode chunk `chunk` into `output`, in the transposed order of the deltas.
-    fn decode_transposed(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
+    /// Reconstruct one chunk in logical order.
+    fn decode_logical(
+        &self,
+        chunk: usize,
+        scratch: &mut [T; FL_CHUNK_SIZE],
+        output: &mut [MaybeUninit<T>; FL_CHUNK_SIZE],
+    ) {
         let base = self.bases[chunk * LANES..]
             .first_chunk::<LANES>()
             .vortex_expect("one base per lane");
-        match &self.deltas {
-            Deltas::Primitive(deltas) => {
-                let deltas = deltas[chunk * FL_CHUNK_SIZE..]
-                    .first_chunk::<FL_CHUNK_SIZE>()
-                    .vortex_expect("deltas hold whole chunks");
-                Delta::undelta::<LANES>(deltas, base, output);
-            }
+        let mut unpacked;
+        let deltas = match &self.deltas {
+            Deltas::Primitive(deltas) => deltas[chunk * FL_CHUNK_SIZE..]
+                .first_chunk::<FL_CHUNK_SIZE>()
+                .vortex_expect("deltas hold whole chunks"),
             Deltas::Packed(packed) => {
                 let (block, bit_width) = packed.block(chunk);
                 let patches = packed.patches(chunk);
                 if patches.is_empty() {
-                    // SAFETY: `PackedChunks::new` checked that every block holds one chunk at its
-                    // bit width.
-                    unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, output) };
-                } else {
-                    let mut unpacked = [T::default(); FL_CHUNK_SIZE];
-                    // SAFETY: as above.
-                    unsafe { BitPacking::unchecked_unpack(bit_width, block, &mut unpacked) };
-                    for &(index, value) in patches {
-                        unpacked[index] = value;
-                    }
-                    Delta::undelta::<LANES>(&unpacked, base, output);
+                    // SAFETY: PackedChunks validated one chunk at this width.
+                    unsafe { Delta::unchecked_undelta_pack(bit_width, block, base, scratch) };
+                    return T::untranspose_uninit(scratch, output);
                 }
+                unpacked = [T::default(); FL_CHUNK_SIZE];
+                // SAFETY: PackedChunks validated one chunk at this width.
+                unsafe { BitPacking::unchecked_unpack(bit_width, block, &mut unpacked) };
+                for &(index, value) in patches {
+                    unpacked[index] = value;
+                }
+                &unpacked
             }
-        }
+        };
+        T::undelta_untranspose_uninit(deltas, base, scratch, output);
     }
 
     pub(crate) fn decode_into(&self, chunk: usize, output: &mut [T; FL_CHUNK_SIZE]) {
-        let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk, transposed);
-        self.untranspose.apply(transposed, output);
+        // SAFETY: MaybeUninit has the same layout as T. T is an unsigned integer and
+        // decode_chunk initializes every element.
+        self.decode_chunk(chunk, unsafe { &mut *output.as_mut_ptr().cast() });
     }
 
     /// Decode every chunk into a buffer of `num_chunks * 1024` values.
@@ -187,8 +187,7 @@ where
 {
     fn decode_chunk(&self, chunk_idx: usize, dst: &mut [MaybeUninit<T>; FL_CHUNK_SIZE]) {
         let transposed = &mut self.scratch.borrow_mut().transposed;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, dst);
+        self.decode_logical(chunk_idx, transposed, dst);
     }
 
     fn decode_indices(&self, chunk_idx: usize, indices: &[usize], dst: &mut [MaybeUninit<T>]) {
@@ -198,8 +197,7 @@ where
             transposed,
             logical,
         } = &mut **scratch;
-        self.decode_transposed(chunk_idx, transposed);
-        self.untranspose.apply_uninit(transposed, logical);
+        self.decode_logical(chunk_idx, transposed, logical);
         for (dst, &index) in dst.iter_mut().zip_eq(indices) {
             // SAFETY: the untranspose initialized every value of the chunk.
             dst.write(unsafe { logical[index].assume_init() });
