@@ -87,6 +87,15 @@ pub trait PlanVTable: 'static + Clone + Sized + Send + Sync + Debug {
         false
     }
 
+    /// Whether this leaf plan produces deterministic, execution-independent output that may be
+    /// cached across scans.
+    ///
+    /// Defaults to [`Self::is_data_source`] so immutable payload sources opt in while custom or
+    /// closure-backed leaves (such as `Synthetic`) default to `false`.
+    fn is_cacheable_leaf(plan: &Plan<Self>) -> bool {
+        Self::is_data_source(plan)
+    }
+
     /// Applies an adapter-owned rewrite before optimizing this node's children.
     fn reduce(_plan: &Plan<Self>, _session: &VortexSession) -> VortexResult<Option<PlanRef>> {
         Ok(None)

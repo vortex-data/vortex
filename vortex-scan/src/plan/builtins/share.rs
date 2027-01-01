@@ -111,9 +111,12 @@ impl PlanVTable for Share {
         let cache = compiler.values().clone();
         let shared = plan.clone().into_plan();
         if let Some(value) = cache.get(&shared) {
-            return Ok(Some(Chain::new(OnceSource::new(selected_rows(
-                &value, &rows, mask,
-            )?))));
+            let output = if compiler.is_discovering_segments() {
+                value
+            } else {
+                selected_rows(&value, &rows, mask)?
+            };
+            return Ok(Some(Chain::new(OnceSource::new(output))));
         }
         let child = plan.child_plan()?;
         let len = usize::try_from(plan.row_count())?;
@@ -132,8 +135,26 @@ impl PlanVTable for Share {
 }
 
 /// The rows of `rows` that `mask` selects, from a whole shared value.
-fn selected_rows(value: &ArrayRef, rows: &Range<u64>, mask: &Mask) -> VortexResult<ArrayRef> {
-    let array = value.slice(usize::try_from(rows.start)?..usize::try_from(rows.end)?)?;
+pub(crate) fn selected_rows(
+    value: &ArrayRef,
+    rows: &Range<u64>,
+    mask: &Mask,
+) -> VortexResult<ArrayRef> {
+    let slice = usize::try_from(rows.start)?..usize::try_from(rows.end)?;
+    selected_slice_rows(value, &slice, mask)
+}
+
+/// The rows of `slice` that `mask` selects from `value`.
+pub(crate) fn selected_slice_rows(
+    value: &ArrayRef,
+    slice: &Range<usize>,
+    mask: &Mask,
+) -> VortexResult<ArrayRef> {
+    let array = if slice.start == 0 && slice.end == value.len() {
+        value.clone()
+    } else {
+        value.slice(slice.clone())?
+    };
     if mask.all_true() {
         return Ok(array);
     }

@@ -41,6 +41,7 @@ use super::projection::ProjectionPlanner;
 use crate::execution::filter_expr::FilterExpr;
 use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
+use crate::execution::pipeline::ValueCache;
 use crate::plan::Eval;
 use crate::plan::FilterPlan;
 use crate::plan::PlanRef;
@@ -330,17 +331,24 @@ struct Evaluation {
     adaptor: ScanAdaptor,
 }
 
-/// The segments `plans` read over `rows` under `mask`, each once, in id order. Compiling finds
-/// them without IO.
+/// The segments `plans` read over `rows` under `mask`, each once, in id order, skipping subplans
+/// already cached in `values`. Compiling finds them without IO.
 pub(super) fn segments_read<'a>(
     session: &VortexSession,
+    values: &ValueCache,
     plans: impl Iterator<Item = &'a PlanRef>,
     rows: Range<u64>,
     mask: &Mask,
 ) -> VortexResult<Vec<SegmentId>> {
     let mut segments = Vec::new();
     for plan in plans {
-        segments.extend(Scan::segments(session, plan, rows.clone(), mask)?);
+        segments.extend(Scan::segments_with_values(
+            session,
+            values,
+            plan,
+            rows.clone(),
+            mask,
+        )?);
     }
     segments.sort_unstable();
     segments.dedup();
@@ -489,6 +497,7 @@ impl Planner for FilterPlanner {
             let rows = selected.scope.rows.clone();
             let predicates = segments_read(
                 session,
+                &self.scan.values,
                 self.filter
                     .conjuncts
                     .iter()
@@ -500,6 +509,7 @@ impl Planner for FilterPlanner {
             )?;
             let projection = segments_read(
                 session,
+                &self.scan.values,
                 std::iter::once(&self.scan.projection),
                 rows,
                 &selected.mask,
