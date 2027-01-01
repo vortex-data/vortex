@@ -19,7 +19,9 @@ use parquet_variant::ReadOnlyMetadataBuilder;
 use parquet_variant::ValueBuilder;
 use parquet_variant::Variant as PqVariant;
 use parquet_variant::VariantBuilder;
+use parquet_variant::VariantMetadata;
 use parquet_variant::VariantObject;
+use parquet_variant::WritableMetadataBuilder;
 use parquet_variant_compute::GetOptions;
 use parquet_variant_compute::VariantArray as ArrowVariantArray;
 use parquet_variant_compute::unshred_variant;
@@ -34,15 +36,20 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::List;
+use vortex_array::arrays::ListArray;
+use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::Masked;
 use vortex_array::arrays::MaskedArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray as VortexStructArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::Variant;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::list::ListArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
+use vortex_array::arrays::listview::list_from_list_view;
 use vortex_array::arrays::masked::MaskedArrayExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -79,6 +86,7 @@ use vortex_session::registry::Id;
 use crate::ParquetVariant;
 use crate::ParquetVariantArrayExt;
 use crate::ParquetVariantArraySlotsExt;
+use crate::array::NestedMetadataTree;
 use crate::array::parquet_typed_value_from_logical_shredded_with_mode;
 use crate::builder::StorageBuilder;
 use crate::extract::find_object_field_conflicts;
@@ -510,21 +518,32 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    prepare_variant_for_export_inner(array, typed_value, None, mode, ctx)
+}
+
+fn prepare_variant_for_export_inner(
+    array: ArrayRef,
+    typed_value: Option<ArrayRef>,
+    nested_meta: Option<&NestedMetadataTree>,
+    mode: PrepareMode,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let array = array.execute_until::<ParquetVariantExportable>(ctx)?;
 
     if let Some(variant) = array.as_opt::<Variant>() {
         let core = variant.core_storage().clone();
         let Some(shredded) = variant.shredded() else {
-            return prepare_variant_for_export_with_mode(core, typed_value, mode, ctx);
+            return prepare_variant_for_export_inner(core, typed_value, nested_meta, mode, ctx);
         };
-        let inner =
+        let (inner, inner_meta) =
             parquet_typed_value_from_logical_shredded_with_mode(shredded.clone(), mode, ctx)?;
-        let storage = prepare_variant_for_export_with_mode(core, Some(inner), mode, ctx)?;
-        return attach_typed_value(storage, typed_value, mode, ctx);
+        let storage =
+            prepare_variant_for_export_inner(core, Some(inner), inner_meta.as_ref(), mode, ctx)?;
+        return attach_typed_value(storage, typed_value, nested_meta, mode, ctx);
     }
 
     if array.is::<ParquetVariant>() {
-        return attach_typed_value(array, typed_value, mode, ctx);
+        return attach_typed_value(array, typed_value, nested_meta, mode, ctx);
     }
 
     // Empty storage, such as the empty chunked storage of an empty canonical Variant, has no
@@ -534,13 +553,18 @@ pub(crate) fn prepare_variant_for_export_with_mode(
     }
 
     if is_non_empty_chunked(&array) {
-        return prepare_chunked_variant_for_export(&array, typed_value, mode, ctx);
+        return prepare_chunked_variant_for_export(&array, typed_value, nested_meta, mode, ctx);
     }
 
     // `MaskedArray` children have no nulls, so the mask alone is the validity of the result.
     if let Some(masked) = array.as_opt::<Masked>() {
-        let child =
-            prepare_variant_for_export_with_mode(masked.child().clone(), typed_value, mode, ctx)?;
+        let child = prepare_variant_for_export_inner(
+            masked.child().clone(),
+            typed_value,
+            nested_meta,
+            mode,
+            ctx,
+        )?;
         let storage = child.as_::<ParquetVariant>();
 
         return ParquetVariant::try_new(
@@ -569,6 +593,7 @@ pub(crate) fn prepare_variant_for_export_with_mode(
 fn prepare_chunked_variant_for_export(
     array: &ArrayRef,
     typed_value: Option<ArrayRef>,
+    nested_meta: Option<&NestedMetadataTree>,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
@@ -582,9 +607,13 @@ fn prepare_chunked_variant_for_export(
             .as_ref()
             .map(|typed_value| typed_value.slice(offset..end))
             .transpose()?;
-        chunks.push(prepare_variant_for_export_with_mode(
+        let chunk_meta = nested_meta
+            .map(|tree| tree.slice(offset..end))
+            .transpose()?;
+        chunks.push(prepare_variant_for_export_inner(
             chunk.clone(),
             typed_value,
+            chunk_meta.as_ref(),
             mode,
             ctx,
         )?);
@@ -631,6 +660,7 @@ fn prepare_chunked_variant_for_export(
 fn attach_typed_value(
     storage: ArrayRef,
     typed_value: Option<ArrayRef>,
+    nested_meta: Option<&NestedMetadataTree>,
     mode: PrepareMode,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
@@ -657,6 +687,27 @@ fn attach_typed_value(
     } else {
         storage
     };
+    let (storage, typed_value) = match nested_meta {
+        Some(tree) => {
+            let pv = storage.as_::<ParquetVariant>();
+            let mut row_metadata = pv.metadata().clone();
+            let aligned_typed =
+                align_typed_value_to_row_metadata(&mut row_metadata, typed_value, tree, ctx)?;
+            let updated_storage = if ArrayRef::ptr_eq(&row_metadata, pv.metadata()) {
+                storage
+            } else {
+                ParquetVariant::try_new(
+                    ParquetVariantArrayExt::parquet_variant_validity(&pv),
+                    row_metadata,
+                    pv.value().cloned(),
+                    pv.typed_value().cloned(),
+                )?
+                .into_array()
+            };
+            (updated_storage, aligned_typed)
+        }
+        None => (storage, typed_value),
+    };
     let storage = storage.as_::<ParquetVariant>();
     let (value, typed_value) = match mode {
         PrepareMode::ExportUnshredded => (storage.value().cloned(), typed_value),
@@ -673,6 +724,340 @@ fn attach_typed_value(
         Some(typed_value),
     )
     .map(IntoArray::into_array)
+}
+
+struct LoadedRowMetadata {
+    views: VarBinViewArray,
+    overrides: Option<Vec<Option<Vec<u8>>>>,
+}
+
+impl LoadedRowMetadata {
+    fn bytes_at(&self, row: usize) -> &[u8] {
+        if let Some(overrides) = &self.overrides
+            && let Some(bytes) = &overrides[row]
+        {
+            return bytes.as_slice();
+        }
+        self.views.resolved_views().bytes(row)
+    }
+
+    fn set_override(&mut self, row: usize, bytes: Vec<u8>) {
+        let len = self.views.len();
+        let overrides = self.overrides.get_or_insert_with(|| vec![None; len]);
+        overrides[row] = Some(bytes);
+    }
+
+    fn finish(self, original: ArrayRef) -> ArrayRef {
+        let Some(overrides) = self.overrides else {
+            return original;
+        };
+        let resolved = self.views.resolved_views();
+        VarBinViewArray::from_iter_bin((0..self.views.len()).map(|row| {
+            overrides[row]
+                .as_deref()
+                .unwrap_or_else(|| resolved.bytes(row))
+        }))
+        .into_array()
+    }
+}
+
+/// Mutable view over the enclosing `ParquetVariant`'s row metadata column while aligning nested
+/// residual `value` bytes against it. Materializes and rebuilds the metadata array only if a
+/// nested value actually differs in dictionary or needs new field names appended.
+struct RowMetadataEditor {
+    original: ArrayRef,
+    loaded: Option<LoadedRowMetadata>,
+}
+
+impl RowMetadataEditor {
+    fn new(metadata: ArrayRef) -> Self {
+        Self {
+            original: metadata,
+            loaded: None,
+        }
+    }
+
+    fn has_overrides(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.overrides.is_some())
+    }
+
+    fn load(&mut self, ctx: &mut ExecutionCtx) -> VortexResult<&mut LoadedRowMetadata> {
+        if self.loaded.is_none() {
+            let views = self.original.clone().execute::<VarBinViewArray>(ctx)?;
+            self.loaded = Some(LoadedRowMetadata {
+                views,
+                overrides: None,
+            });
+        }
+        Ok(self.loaded.as_mut().unwrap_or_else(|| unreachable!()))
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self.loaded {
+            Some(loaded) => loaded.finish(self.original),
+            None => self.original,
+        }
+    }
+}
+
+/// Re-encodes any nested residual `value` columns tracked in `tree` so their object field IDs
+/// reference `row_metadata` rather than a discarded nested metadata dictionary.
+fn align_typed_value_to_row_metadata(
+    row_metadata: &mut ArrayRef,
+    typed_value: ArrayRef,
+    tree: &NestedMetadataTree,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let mut dst = RowMetadataEditor::new(row_metadata.clone());
+    let aligned = align_node(&mut dst, typed_value, tree, None, None, None, ctx)?;
+    *row_metadata = dst.finish();
+    Ok(aligned)
+}
+
+fn align_node(
+    dst: &mut RowMetadataEditor,
+    array: ArrayRef,
+    tree: &NestedMetadataTree,
+    active_src_metadata: Option<&ArrayRef>,
+    src_row_map: Option<&[Option<usize>]>,
+    dst_row_map: Option<&[Option<usize>]>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    match tree {
+        NestedMetadataTree::Struct(field_trees) => {
+            let struct_array = array.execute::<VortexStructArray>(ctx)?;
+            let names = struct_array.names().clone();
+            let len = struct_array.len();
+            let validity = struct_array.validity()?;
+            let mut fields: Vec<ArrayRef> = struct_array.iter_unmasked_fields().cloned().collect();
+            for (field_idx, child_tree) in field_trees {
+                let field = fields[*field_idx].clone();
+                fields[*field_idx] = align_node(
+                    dst,
+                    field,
+                    child_tree,
+                    active_src_metadata,
+                    src_row_map,
+                    dst_row_map,
+                    ctx,
+                )?;
+            }
+            Ok(VortexStructArray::try_new(names, fields, len, validity)?.into_array())
+        }
+        NestedMetadataTree::List(elem_tree) => {
+            let list_array = match array.as_opt::<List>() {
+                Some(list) => list.into_owned(),
+                None => list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?,
+            };
+            let offsets = list_array
+                .offsets()
+                .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+                .execute::<PrimitiveArray>(ctx)?;
+            let list_valid = list_array
+                .list_validity()
+                .execute_mask(list_array.len(), ctx)?;
+            let elem_len = list_array.elements().len();
+            let mut elem_dst_map = vec![None; elem_len];
+            let mut elem_src_map = active_src_metadata.map(|_| vec![None; elem_len]);
+            for (row, bounds) in offsets.as_slice::<u64>().windows(2).enumerate() {
+                if !list_valid.value(row) {
+                    continue;
+                }
+                let start = usize::try_from(bounds[0])?;
+                let end = usize::try_from(bounds[1])?;
+                let dst_row = match dst_row_map {
+                    Some(map) => map[row],
+                    None => Some(row),
+                };
+                if let Some(target) = elem_dst_map.get_mut(start..end) {
+                    target.fill(dst_row);
+                } else {
+                    vortex_bail!("list offsets {start}..{end} exceed {elem_len} elements");
+                }
+                if let Some(src_map_out) = &mut elem_src_map {
+                    let src_row = match src_row_map {
+                        Some(map) => map[row],
+                        None => Some(row),
+                    };
+                    src_map_out[start..end].fill(src_row);
+                }
+            }
+            let elements = align_node(
+                dst,
+                list_array.elements().clone(),
+                elem_tree,
+                active_src_metadata,
+                elem_src_map.as_deref(),
+                Some(&elem_dst_map),
+                ctx,
+            )?;
+            Ok(ListArray::try_new(
+                elements,
+                list_array.offsets().clone(),
+                list_array.list_validity(),
+                ctx,
+            )?
+            .into_array())
+        }
+        NestedMetadataTree::Wrapper {
+            src_metadata,
+            reencode_value,
+            typed_value,
+        } => {
+            let (cur_src_meta, cur_src_map) = match src_metadata {
+                Some(meta) => (Some(meta), None),
+                None => (active_src_metadata, src_row_map),
+            };
+            let struct_array = array.execute::<VortexStructArray>(ctx)?;
+            let names = struct_array.names().clone();
+            let len = struct_array.len();
+            let validity = struct_array.validity()?;
+            let mut fields: Vec<ArrayRef> = struct_array.iter_unmasked_fields().cloned().collect();
+
+            if *reencode_value
+                && let Some(value_idx) = names.find("value")
+                && let Some(src_meta) = cur_src_meta
+            {
+                let value = fields[value_idx].clone();
+                fields[value_idx] =
+                    reencode_value_column(dst, src_meta, value, cur_src_map, dst_row_map, ctx)?;
+            }
+
+            if let Some(typed_tree) = typed_value
+                && let Some(typed_idx) = names.find("typed_value")
+            {
+                let typed = fields[typed_idx].clone();
+                fields[typed_idx] = align_node(
+                    dst,
+                    typed,
+                    typed_tree,
+                    cur_src_meta,
+                    cur_src_map,
+                    dst_row_map,
+                    ctx,
+                )?;
+            }
+
+            Ok(VortexStructArray::try_new(names, fields, len, validity)?.into_array())
+        }
+    }
+}
+
+fn reencode_value_column(
+    dst: &mut RowMetadataEditor,
+    src_metadata: &ArrayRef,
+    value: ArrayRef,
+    src_row_map: Option<&[Option<usize>]>,
+    dst_row_map: Option<&[Option<usize>]>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    if src_row_map.is_none()
+        && dst_row_map.is_none()
+        && !dst.has_overrides()
+        && ArrayRef::ptr_eq(src_metadata, &dst.original)
+    {
+        return Ok(value);
+    }
+
+    let len = value.len();
+    let value_valid = value.validity()?.execute_mask(len, ctx)?;
+    if value_valid.all_false() {
+        return Ok(value);
+    }
+
+    let src_meta_varbin = src_metadata.clone().execute::<VarBinViewArray>(ctx)?;
+    let src_meta_views = src_meta_varbin.resolved_views();
+    let value_varbin = value.clone().execute::<VarBinViewArray>(ctx)?;
+    let value_views = value_varbin.resolved_views();
+    let loaded_dst = dst.load(ctx)?;
+
+    let mut reencoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
+    let mut any_changed = false;
+    for row in 0..len {
+        if !value_valid.value(row) {
+            reencoded.push(None);
+            continue;
+        }
+        let dst_row = match dst_row_map {
+            Some(map) => match map[row] {
+                Some(idx) => idx,
+                None => {
+                    reencoded.push(None);
+                    any_changed = true;
+                    continue;
+                }
+            },
+            None => row,
+        };
+        let src_row = match src_row_map {
+            Some(map) => match map[row] {
+                Some(idx) => idx,
+                None => {
+                    reencoded.push(None);
+                    any_changed = true;
+                    continue;
+                }
+            },
+            None => row,
+        };
+        let src_meta_bytes = src_meta_views.bytes(src_row);
+        let dst_meta_bytes = loaded_dst.bytes_at(dst_row);
+        let val_bytes = value_views.bytes(row);
+        if src_meta_bytes == dst_meta_bytes {
+            reencoded.push(Some(val_bytes.to_vec()));
+            continue;
+        }
+
+        let (new_val, new_dst_meta) =
+            reencode_variant_bytes(src_meta_bytes, val_bytes, dst_meta_bytes)?;
+        if let Some(updated_meta) = new_dst_meta {
+            loaded_dst.set_override(dst_row, updated_meta);
+        }
+        reencoded.push(Some(new_val));
+        any_changed = true;
+    }
+
+    if !any_changed {
+        return Ok(value);
+    }
+
+    Ok(VarBinViewArray::from_iter(
+        reencoded.iter().map(|entry| entry.as_deref()),
+        value.dtype().clone(),
+    )
+    .into_array())
+}
+
+fn reencode_variant_bytes(
+    src_meta_bytes: &[u8],
+    src_val_bytes: &[u8],
+    dst_meta_bytes: &[u8],
+) -> VortexResult<(Vec<u8>, Option<Vec<u8>>)> {
+    let variant = PqVariant::try_new(src_meta_bytes, src_val_bytes)?;
+    let dst_meta = VariantMetadata::try_new(dst_meta_bytes)?;
+    let mut ro_meta = ReadOnlyMetadataBuilder::new(&dst_meta);
+    let mut value_builder = ValueBuilder::new();
+    if ValueBuilder::try_append_variant(
+        ParentState::variant(&mut value_builder, &mut ro_meta),
+        variant.clone(),
+    )
+    .is_ok()
+    {
+        return Ok((value_builder.into_inner(), None));
+    }
+
+    // Append missing field names onto the existing dictionary in insertion order so all existing
+    // field IDs remain valid for the root residual value and sibling shredded fields.
+    let mut writable_meta = WritableMetadataBuilder::from_iter(dst_meta.iter());
+    let mut value_builder = ValueBuilder::new();
+    ValueBuilder::try_append_variant(
+        ParentState::variant(&mut value_builder, &mut writable_meta),
+        variant,
+    )?;
+    writable_meta.finish();
+    Ok((value_builder.into_inner(), Some(writable_meta.into_inner())))
 }
 
 fn ensure_no_shadowed_residual_rows(
@@ -2280,6 +2665,69 @@ mod tests {
         let exported = vortex_arr.clone().execute_arrow(Some(&target), &mut ctx)?;
         let restored = session.arrow().from_arrow_array(exported, &target)?;
         assert_variant_scalars_eq(&restored, &vortex_arr, &session)?;
+        Ok(())
+    }
+
+    #[rstest]
+    fn unify_reencodes_nested_residual_against_root_metadata(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let mut ctx = session.create_execution_ctx();
+        // Root dictionary has ["", "\0"] (ID 0 = "", ID 1 = "\0"), while the completely shredded
+        // nested field "" receives a synthetic constant dictionary ["\0"] (ID 0 = "\0").
+        // Unifying chunk 0 with unshredded null chunks unshreds the nested field against its
+        // synthetic dictionary, so export must re-encode its residual bytes against the root dict.
+        let json =
+            Arc::new(StringArray::from(vec![Some("{\"\":{\"\\u0000\":\"\"}}")])) as ArrowArrayRef;
+        let inner = DataType::Struct(vec![Field::new("\0", DataType::Utf8, true)].into());
+        let schema = DataType::Struct(vec![Field::new("", inner, true)].into());
+        let shredded = shred_variant(&json_to_variant(&json)?, &schema)?;
+        let chunk0 = ParquetVariant::from_arrow_variant(&shredded, &session.arrow())?;
+
+        let null_variant =
+            ConstantArray::new(Scalar::variant(Scalar::null(DType::Null)), 1).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![chunk0, null_variant.clone(), null_variant],
+            DType::Variant(Nullability::NonNullable),
+        )?
+        .into_array();
+
+        let unified = unify_variant_shredding(chunked.clone(), &mut ctx)?;
+        assert_variant_scalars_eq(&unified, &chunked, &session)?;
+
+        let target = session.arrow().to_arrow_field("v", unified.dtype())?;
+        let exported = unified.execute_arrow(Some(&target), &mut ctx)?;
+        let restored = session.arrow().from_arrow_array(exported, &target)?;
+        assert_variant_scalars_eq(&restored, &chunked, &session)?;
+        Ok(())
+    }
+
+    #[rstest]
+    fn unify_reencodes_list_element_nested_residual_against_root_metadata(
+        session: VortexSession,
+    ) -> VortexResult<()> {
+        let mut ctx = session.create_execution_ctx();
+        let json = Arc::new(StringArray::from(vec![Some(r#"[{"z":"v"}]"#)])) as ArrowArrayRef;
+        let elem_schema = DataType::Struct(vec![Field::new("z", DataType::Utf8, true)].into());
+        let schema = DataType::List(Arc::new(Field::new("item", elem_schema, true)));
+        let shredded = shred_variant(&json_to_variant(&json)?, &schema)?;
+        let chunk0 = ParquetVariant::from_arrow_variant(&shredded, &session.arrow())?;
+
+        let null_variant =
+            ConstantArray::new(Scalar::variant(Scalar::null(DType::Null)), 1).into_array();
+        let chunked = ChunkedArray::try_new(
+            vec![chunk0, null_variant],
+            DType::Variant(Nullability::NonNullable),
+        )?
+        .into_array();
+
+        let unified = unify_variant_shredding(chunked.clone(), &mut ctx)?;
+        assert_variant_scalars_eq(&unified, &chunked, &session)?;
+
+        let target = session.arrow().to_arrow_field("v", unified.dtype())?;
+        let exported = unified.execute_arrow(Some(&target), &mut ctx)?;
+        let restored = session.arrow().from_arrow_array(exported, &target)?;
+        assert_variant_scalars_eq(&restored, &chunked, &session)?;
         Ok(())
     }
 }
