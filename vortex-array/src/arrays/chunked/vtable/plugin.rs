@@ -3,8 +3,11 @@
 
 //! [`ArrayPlugin`] implementation for [`Chunked`].
 
+use std::sync::Arc;
+
 use itertools::Itertools;
 use smallvec::SmallVec;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -24,11 +27,16 @@ use crate::VTable;
 use crate::VortexSessionExecute;
 use crate::arrays::Chunked;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::chunked::ChunkedArraySlotsExt;
 use crate::arrays::chunked::ChunkedData;
-use crate::arrays::chunked::array::ChunkedSlots;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
+
+/// Child index of the serialized `u64` cumulative chunk offsets on the wire.
+pub(in crate::arrays::chunked) const WIRE_CHUNK_OFFSETS_CHILD: usize = 0;
+/// First child index of the serialized chunk arrays on the wire.
+const WIRE_CHUNKS_CHILD_OFFSET: usize = 1;
 
 impl ArrayPlugin for Chunked {
     fn id(&self) -> ArrayId {
@@ -40,15 +48,19 @@ impl ArrayPlugin for Chunked {
         array: &ArrayRef,
         _session: &VortexSession,
     ) -> VortexResult<Option<ArraySerialization>> {
-        vortex_ensure_eq!(
-            array.encoding_id(),
+        let Some(chunked) = array.as_opt::<Chunked>() else {
+            vortex_bail!("Chunked plugin cannot serialize an array of another encoding");
+        };
+        let chunks = ChunkedArraySlotsExt::chunks(chunked);
+        let chunk_offsets = chunked.make_chunk_offsets_array_from_chunks(chunks);
+        let mut children = Vec::with_capacity(chunks.len() + WIRE_CHUNKS_CHILD_OFFSET);
+        children.push(chunk_offsets);
+        children.extend(chunks.iter().cloned());
+        Ok(Some(ArraySerialization::new(
             ArrayPlugin::id(self),
-            "Chunked plugin cannot serialize an array of another encoding",
-        );
-        Ok(Some(ArraySerialization::from_array(
-            ArrayPlugin::id(self),
-            array,
             vec![],
+            vec![],
+            children,
         )))
     }
 
@@ -81,29 +93,30 @@ impl ArrayPlugin for Chunked {
 
         let child_count = children.len();
         let chunk_offsets = children.get(
-            ChunkedSlots::CHUNK_OFFSETS,
+            WIRE_CHUNK_OFFSETS_CHILD,
             &DType::Primitive(PType::U64, Nullability::NonNullable),
             child_count,
         )?;
         let mut ctx = session.create_execution_ctx();
         let chunk_offsets_buf = chunk_offsets
-            .clone()
             .execute::<PrimitiveArray>(&mut ctx)?
             .to_buffer::<u64>();
-        let chunk_offsets_usize = chunk_offsets_buf
+        for offset in chunk_offsets_buf.iter().copied() {
+            usize::try_from(offset)
+                .map_err(|_| vortex_err!("chunk offset {offset} exceeds usize range"))?;
+        }
+        let chunk_offsets_usize: Arc<[usize]> = chunk_offsets_buf
             .iter()
             .copied()
             .map(|offset| {
-                usize::try_from(offset)
-                    .map_err(|_| vortex_err!("chunk offset {offset} exceeds usize range"))
+                usize::try_from(offset).vortex_expect("validated chunk offset fits in usize")
             })
-            .collect::<VortexResult<Vec<_>>>()?;
+            .collect();
 
         // A bad offset can follow valid spans, so check the whole array before decoding any chunk.
         validate_chunk_offsets(&chunk_offsets_usize, child_count, len)?;
 
-        let mut slots = SmallVec::with_capacity(child_count);
-        slots.push(Some(chunk_offsets));
+        let mut slots = SmallVec::with_capacity(child_count - WIRE_CHUNKS_CHILD_OFFSET);
         for (idx, (start, end)) in chunk_offsets_usize
             .iter()
             .copied()
@@ -112,7 +125,7 @@ impl ArrayPlugin for Chunked {
         {
             let chunk_len = end - start;
             slots.push(Some(children.get(
-                idx + ChunkedSlots::CHUNKS_OFFSET,
+                idx + WIRE_CHUNKS_CHILD_OFFSET,
                 dtype,
                 chunk_len,
             )?));
@@ -122,7 +135,7 @@ impl ArrayPlugin for Chunked {
             self.clone(),
             dtype.clone(),
             len,
-            ChunkedData::new(chunk_offsets_usize),
+            ChunkedData::with_offsets(chunk_offsets_usize),
             slots,
         ))?
         .into_array())

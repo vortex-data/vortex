@@ -8,18 +8,23 @@
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use futures::stream;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::SlotSlice;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
@@ -35,27 +40,41 @@ use crate::stream::ArrayStream;
 use crate::stream::ArrayStreamAdapter;
 use crate::validity::Validity;
 
-/// Slot layout of a [`Chunked`] array: `[chunk_offsets, chunks...]`.
+/// Slot layout of a [`Chunked`] array: `[chunks...]`.
 #[array_slots(Chunked)]
 pub struct ChunkedSlots {
-    /// The non-nullable `u64` array of cumulative chunk offsets.
-    #[slot(0)]
-    pub chunk_offsets: ArrayRef,
     /// The chunk arrays, each sharing the outer dtype.
-    #[slot(1..)]
+    #[slot(0..)]
     pub chunks: Vec<ArrayRef>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ChunkedData {
-    pub(super) chunk_offsets: Vec<usize>,
+    // Display has access only to the data, not the child slots.
+    pub(super) nchunks: usize,
+    /// Lazily computed cumulative chunk boundary offsets (`0`, `len_0`, `len_0 + len_1`, ...).
+    pub(super) chunk_offsets: OnceLock<Arc<[usize]>>,
     /// The next child to visit while executing slots or appending into a builder.
     pub(super) next_child_slot: usize,
 }
 
+impl Clone for ChunkedData {
+    fn clone(&self) -> Self {
+        let chunk_offsets = match self.chunk_offsets.get() {
+            Some(offsets) => OnceLock::from(Arc::clone(offsets)),
+            None => OnceLock::new(),
+        };
+        Self {
+            nchunks: self.nchunks,
+            chunk_offsets,
+            next_child_slot: self.next_child_slot,
+        }
+    }
+}
+
 impl Display for ChunkedData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "nchunks: {}", self.chunk_offsets.len().saturating_sub(1))
+        write!(f, "nchunks={}", self.nchunks)
     }
 }
 
@@ -82,9 +101,21 @@ pub trait ChunkedArrayExt: TypedArrayRef<Chunked> {
         self.iter_chunks().filter(|chunk| !chunk.is_empty())
     }
 
-    /// Returns the cached chunk boundary offsets.
+    /// Returns the cached chunk boundary offsets, computing them on first access.
     fn chunk_offset_values(&self) -> &[usize] {
-        &self.chunk_offsets
+        let array = self.as_ref().as_::<Chunked>();
+        array.data().chunk_offsets.get_or_init(|| {
+            let chunks = ChunkedArraySlotsExt::chunks(array);
+            let mut offset = 0usize;
+            (0..chunks.len() + 1)
+                .map(|idx| {
+                    if idx > 0 {
+                        offset += chunks[idx - 1].len();
+                    }
+                    offset
+                })
+                .collect()
+        })
     }
 
     fn find_chunk_idx(&self, index: usize) -> VortexResult<(usize, usize)> {
@@ -116,9 +147,18 @@ pub trait ChunkedArrayExt: TypedArrayRef<Chunked> {
 impl<T: TypedArrayRef<Chunked>> ChunkedArrayExt for T {}
 
 impl ChunkedData {
-    pub(super) fn new(chunk_offsets: Vec<usize>) -> Self {
+    pub(super) fn new(nchunks: usize) -> Self {
         Self {
-            chunk_offsets,
+            nchunks,
+            chunk_offsets: OnceLock::new(),
+            next_child_slot: ChunkedSlots::CHUNKS_OFFSET,
+        }
+    }
+
+    pub(super) fn with_offsets(chunk_offsets: Arc<[usize]>) -> Self {
+        Self {
+            nchunks: chunk_offsets.len().saturating_sub(1),
+            chunk_offsets: OnceLock::from(chunk_offsets),
             next_child_slot: ChunkedSlots::CHUNKS_OFFSET,
         }
     }
@@ -130,7 +170,30 @@ impl ChunkedData {
                     .vortex_expect("chunk offset must fit in u64 for serialization")
             }));
 
+        // SAFETY: `chunk_offsets_buf` is a non-nullable u64 buffer.
         unsafe { PrimitiveArray::new_unchecked(chunk_offsets_buf, Validity::NonNullable) }
+            .into_array()
+    }
+
+    pub(super) fn make_chunk_offsets_array_from_chunks(&self, chunks: SlotSlice<'_>) -> ArrayRef {
+        if let Some(cached) = self.chunk_offsets.get() {
+            return Self::make_chunk_offsets_array(cached);
+        }
+
+        let mut chunk_offsets_buf = BufferMut::<u64>::with_capacity(chunks.len() + 1);
+        let mut offset = 0u64;
+        chunk_offsets_buf.push(0);
+        for chunk in chunks.iter() {
+            let chunk_len = u64::try_from(chunk.len())
+                .vortex_expect("chunk length must fit in u64 for serialization");
+            offset = offset
+                .checked_add(chunk_len)
+                .vortex_expect("chunk offset must fit in u64 for serialization");
+            chunk_offsets_buf.push(offset);
+        }
+
+        // SAFETY: `chunk_offsets_buf` is a non-nullable u64 buffer.
+        unsafe { PrimitiveArray::new_unchecked(chunk_offsets_buf.freeze(), Validity::NonNullable) }
             .into_array()
     }
 
@@ -138,10 +201,14 @@ impl ChunkedData {
     ///
     /// This function checks all the invariants required by `ChunkedArray::new_unchecked`.
     pub fn validate(chunks: &[ArrayRef], dtype: &DType) -> VortexResult<()> {
+        let mut total_len = 0usize;
         for chunk in chunks {
             if chunk.dtype() != dtype {
                 vortex_bail!("expected type: {} but instead got {}", dtype, chunk.dtype());
             }
+            total_len = total_len
+                .checked_add(chunk.len())
+                .ok_or_else(|| vortex_err!("ChunkedArray total length overflow"))?;
         }
 
         Ok(())
@@ -163,22 +230,26 @@ impl Array<Chunked> {
         dtype: DType,
         capacity: usize,
     ) -> VortexResult<ArrayParts<Chunked>> {
-        let mut slots = ArraySlots::with_capacity(ChunkedSlots::CHUNKS_OFFSET + capacity);
-        slots.push(None);
-        let mut chunk_offsets = Vec::with_capacity(capacity + 1);
-        chunk_offsets.push(0);
+        let mut slots = ArraySlots::with_capacity(capacity);
         let mut len = 0usize;
 
         for chunk in chunks {
             if VALIDATE {
                 Self::validate_chunk_dtype(&chunk, &dtype)?;
             }
-            len += chunk.len();
-            chunk_offsets.push(len);
+            len = len
+                .checked_add(chunk.len())
+                .ok_or_else(|| vortex_err!("ChunkedArray total length overflow"))?;
             slots.push(Some(chunk));
         }
 
-        Ok(Self::parts_from_slots(dtype, len, chunk_offsets, slots))
+        Ok(ArrayParts::new(
+            Chunked,
+            dtype,
+            len,
+            ChunkedData::new(slots.len()),
+            slots,
+        ))
     }
 
     /// Checks that the chunk has the dtype of the array.
@@ -190,21 +261,6 @@ impl Array<Chunked> {
             vortex_bail!("expected type: {} but instead got {}", dtype, chunk.dtype());
         }
         Ok(())
-    }
-
-    /// Creates the parts from the collected chunk slots and offsets.
-    ///
-    /// This function is not generic, so each iterator type that `parts_from_chunks_with_capacity`
-    /// gets compiled for does not compile its own copy.
-    fn parts_from_slots(
-        dtype: DType,
-        len: usize,
-        chunk_offsets: Vec<usize>,
-        mut slots: ArraySlots,
-    ) -> ArrayParts<Chunked> {
-        slots[ChunkedSlots::CHUNK_OFFSETS] =
-            Some(ChunkedData::make_chunk_offsets_array(&chunk_offsets));
-        ArrayParts::new(Chunked, dtype, len, ChunkedData::new(chunk_offsets), slots)
     }
 
     pub(super) fn with_next_child_slot(self, next_child_slot: usize) -> Self {
@@ -274,11 +330,12 @@ impl Array<Chunked> {
     ///
     /// # Safety
     ///
-    /// All chunks must have exactly the same [`DType`] as the provided `dtype`.
+    /// All chunks must have exactly the same [`DType`] as the provided `dtype`, and the sum of
+    /// their lengths must not overflow `usize`.
     pub unsafe fn new_unchecked(chunks: impl IntoIterator<Item = ArrayRef>, dtype: DType) -> Self {
         let chunks = chunks.into_iter();
         let (expected_nchunks, _) = chunks.size_hint();
-        // SAFETY: the caller guarantees the dtype of every chunk.
+        // SAFETY: the caller guarantees each chunk's dtype and that total length fits in usize.
         unsafe { Self::new_unchecked_sized(chunks, dtype, expected_nchunks) }
     }
 
@@ -289,7 +346,8 @@ impl Array<Chunked> {
     ///
     /// # Safety
     ///
-    /// All chunks must have exactly the same [`DType`] as the provided `dtype`.
+    /// All chunks must have exactly the same [`DType`] as the provided `dtype`, and the sum of
+    /// their lengths must not overflow `usize`.
     pub unsafe fn new_unchecked_sized(
         chunks: impl IntoIterator<Item = ArrayRef>,
         dtype: DType,
@@ -297,7 +355,7 @@ impl Array<Chunked> {
     ) -> Self {
         let parts = Self::parts_from_chunks_with_capacity::<false>(chunks, dtype, expected_nchunks)
             .vortex_expect("unchecked chunked construction cannot fail");
-        // SAFETY: the caller guarantees the dtype of every chunk.
+        // SAFETY: the caller guarantees each chunk's dtype and that total length fits in usize.
         unsafe { Self::from_chunked_parts_unchecked(parts) }
     }
 
