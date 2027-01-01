@@ -43,7 +43,8 @@ mod zstd_buffers;
 #[cfg(test)]
 mod test;
 
-/// Register the Zstd encodings and their optional edition declaration with a Vortex session.
+/// Register the Zstd encodings, their compute kernels, and their optional edition declaration
+/// with a Vortex session.
 pub fn initialize(session: &VortexSession) {
     session.register_array(Zstd, Zstd);
     session.register_array(ZstdBuffers, ZstdBuffers);

@@ -67,8 +67,14 @@ use crate::ZstdMetadata;
 use crate::decompressor::with_decompressor;
 use crate::validate_frame_content_size;
 
+mod frame_pruning;
 mod plugin;
 mod probe;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECODED_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 // Zstd doesn't support training dictionaries on very few samples.
 const MIN_SAMPLES_FOR_DICTIONARY: usize = 8;
@@ -1445,6 +1451,8 @@ impl ZstdData {
             |decompressor: &mut zstd::bulk::Decompressor<'_>| -> VortexResult<usize> {
                 let mut uncompressed_start = 0;
                 for frame in frames {
+                    #[cfg(test)]
+                    DECODED_FRAMES.set(DECODED_FRAMES.get() + 1);
                     // Decompress straight into the spare capacity. Each frame gets only the region
                     // after the ones before it, bounded by the size the metadata declared, so a
                     // frame that expands further than advertised is refused by zstd rather than
