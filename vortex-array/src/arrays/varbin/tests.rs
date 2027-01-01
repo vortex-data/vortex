@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 
 use rstest::fixture;
 use rstest::rstest;
+use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
+use vortex_buffer::BufferAllocatorRef;
+use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
@@ -20,6 +23,7 @@ use crate::arrays::VarBinArray;
 use crate::arrays::VarBinViewArray;
 use crate::arrays::varbin::offsets_tile_utf8;
 use crate::assert_arrays_eq;
+use crate::builders::VarBinViewBuilder;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::scalar::Scalar;
@@ -134,6 +138,37 @@ fn try_new_allows_nonzero_first_offset() -> VortexResult<()> {
         VarBinViewArray::from_iter_bin([b"el", b"lo"]),
         &mut SESSION.create_execution_ctx()
     );
+    Ok(())
+}
+
+/// Offsets are byte positions, so they need not respect the alignment the heap buffer carries.
+#[test]
+fn odd_offsets_into_aligned_bytes() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = ByteBuffer::copy_from_aligned("hello".as_bytes(), Alignment::new(2));
+    let array = VarBinArray::try_new(
+        buffer![1i32, 2, 5].into_array(),
+        values,
+        DType::Binary(Nullability::NonNullable),
+        Validity::NonNullable,
+        &mut ctx,
+    )?
+    .into_array();
+    let expected = VarBinViewArray::from_iter_bin([b"e".as_slice(), b"llo"]);
+
+    assert_eq!(
+        array.execute_scalar(0, &mut ctx)?,
+        Scalar::binary(ByteBuffer::copy_from(b"e"), Nullability::NonNullable)
+    );
+    assert_arrays_eq!(array, expected, &mut ctx);
+
+    let mut builder = VarBinViewBuilder::with_capacity_in(
+        array.dtype().clone(),
+        array.len(),
+        BufferAllocatorRef::statically_allocated(),
+    );
+    array.append_to_builder(&mut builder, &mut ctx)?;
+    assert_arrays_eq!(builder.finish_into_varbinview(), expected, &mut ctx);
     Ok(())
 }
 
