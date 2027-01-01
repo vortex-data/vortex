@@ -57,17 +57,7 @@ pub(crate) fn prepare_unshredding(
     if fields.is_empty() && projection.is_none() {
         return Ok(array.into_owned());
     }
-    let metadata = extend_metadata(
-        array.metadata(),
-        &valid,
-        |row| {
-            fields
-                .iter()
-                .filter(move |(_, present)| present.value(row))
-                .map(|(name, _)| name.as_ref())
-        },
-        ctx,
-    )?;
+    let metadata = field_metadata(array.metadata(), &valid, &fields, ctx)?;
     let typed = match projection {
         Some(names) => typed
             .clone()
@@ -81,6 +71,39 @@ pub(crate) fn prepare_unshredding(
         metadata,
         array.value().cloned(),
         Some(typed),
+    )
+}
+
+fn field_metadata(
+    original: &ArrayRef,
+    valid: &Mask,
+    fields: &[(FieldName, Mask)],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    // A shared dictionary needs one check for the union of present names.
+    // If any are missing, only the rows that use them may acquire new slots.
+    if !valid.all_false()
+        && let Some(scalar) = original.as_constant()
+        && let Some(bytes) = scalar.as_binary().value()
+    {
+        let dict = VariantMetadata::try_new(bytes.as_slice())?;
+        if fields
+            .iter()
+            .all(|(name, present)| present.all_false() || dict.get_entry(name.as_ref()).is_some())
+        {
+            return Ok(original.clone());
+        }
+    }
+    extend_metadata(
+        original,
+        valid,
+        |row| {
+            fields
+                .iter()
+                .filter(move |(_, present)| present.value(row))
+                .map(|(name, _)| name.as_ref())
+        },
+        ctx,
     )
 }
 
