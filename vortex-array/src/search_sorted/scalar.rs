@@ -38,9 +38,10 @@ impl<'a> SearchSortedArray<'a> {
     }
 }
 
-impl IndexOrd<Scalar> for SearchSortedArray<'_> {
+// SAFETY: The probe reads the same fixed-length array that supplied the cached length.
+unsafe impl IndexOrd<Scalar> for SearchSortedArray<'_> {
     /// The probe and the context are separate cells, so the two borrows never overlap.
-    fn index_cmp(&self, idx: usize, elem: &Scalar) -> VortexResult<Option<Ordering>> {
+    unsafe fn index_cmp(&self, idx: usize, elem: &Scalar) -> VortexResult<Option<Ordering>> {
         let scalar = self
             .probe
             .borrow_mut()
