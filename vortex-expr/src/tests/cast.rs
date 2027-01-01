@@ -3,8 +3,10 @@
 
 use std::sync::LazyLock;
 
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
@@ -151,20 +153,62 @@ fn simplify_folds_cast_of_decimal_literal() -> VortexResult<()> {
 }
 
 #[test]
-fn simplify_leaves_failing_cast_unchanged() -> VortexResult<()> {
+fn optimized_exact_cast_still_rejects_nulls() -> VortexResult<()> {
     let target = DType::Primitive(PType::F64, Nullability::NonNullable);
-    let expr = cast(
+    let expr = assert_not_null(cast(
         lit(Scalar::null(DType::Primitive(
             PType::I32,
             Nullability::Nullable,
         ))),
         target,
-    );
-    let bound = expr.bind(&test_harness::struct_dtype())?;
+    ));
+    let bound = expr.bind(&DType::from(PType::I32))?;
     let optimized = bound.optimize()?;
 
-    assert!(optimized.as_opt::<Literal>().is_none());
-    assert_eq!(optimized, bound);
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = Canonical::try_empty(&DType::from(PType::I32))?.into_array();
+    for expr in [bound, optimized] {
+        assert_eq!(expr.dtype(), &DType::from(PType::F64));
+        let empty = input
+            .clone()
+            .apply_bound(&expr)?
+            .execute::<Canonical>(&mut ctx)?;
+        assert!(empty.is_empty());
+        let rows = buffer![1i32].into_array();
+        let result = rows.apply_bound(&expr)?.execute::<Canonical>(&mut ctx);
+        assert!(result.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn cast_rebinds_and_folds_with_outer_nullability() -> VortexResult<()> {
+    let target = DType::from(PType::I64);
+    let expr = cast(root(), target.clone());
+    assert_eq!(expr.return_dtype(&DType::from(PType::I32))?, target);
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = PrimitiveArray::from_option_iter([Some(3i32), None]).into_array();
+    let bound = expr.bind(input.dtype())?;
+    let expected = PrimitiveArray::from_option_iter([Some(3i64), None]).into_array();
+    for expr in [bound.clone(), bound.optimize()?] {
+        assert_eq!(expr.dtype(), expected.dtype());
+        assert_arrays_eq!(
+            input.clone().apply_bound(&expr)?,
+            expected.clone(),
+            &mut ctx
+        );
+    }
+    for value in [
+        Scalar::from(3i32).into_nullable(),
+        Scalar::null_native::<i32>(),
+    ] {
+        let converted = value.cast(&target)?;
+        assert_eq!(converted.dtype(), expected.dtype());
+        let folded = cast(lit(value), target.clone())
+            .bind(input.dtype())?
+            .optimize()?;
+        assert_eq!(folded.as_opt::<Literal>(), Some(&converted));
+    }
     Ok(())
 }
 

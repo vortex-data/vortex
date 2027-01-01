@@ -149,7 +149,8 @@ mod tests {
 
         let casted = sparse
             .into_array()
-            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?;
+            .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+            .assert_not_null()?;
 
         assert_eq!(
             casted.dtype(),
@@ -176,6 +177,7 @@ mod tests {
         let casted = sparse
             .into_array()
             .cast(DType::Primitive(PType::U64, Nullability::NonNullable))?
+            .assert_not_null()?
             .optimize_ctx(&*SESSION)?;
 
         assert!(casted.execute::<Canonical>(&mut ctx).is_err());

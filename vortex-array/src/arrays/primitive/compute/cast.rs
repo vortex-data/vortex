@@ -535,6 +535,8 @@ mod test {
             .into_array()
             .cast(DType::Primitive(PType::U8, Nullability::NonNullable))
             .unwrap()
+            .assert_not_null()
+            .unwrap()
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap();
         assert_arrays_eq!(p, PrimitiveArray::from_iter([0u8, 10, 200]), &mut ctx);
@@ -558,6 +560,8 @@ mod test {
         let p = p
             .into_array()
             .cast(DType::Primitive(PType::U8, Nullability::NonNullable))
+            .unwrap()
+            .assert_not_null()
             .unwrap()
             .execute::<PrimitiveArray>(&mut ctx)
             .unwrap();
@@ -995,6 +999,7 @@ mod test {
         let err = arr
             .into_array()
             .cast(PType::I32.into())
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| {
                 a.execute::<Canonical>(&mut SESSION.create_execution_ctx())
                     .map(|c| c.into_array())

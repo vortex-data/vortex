@@ -36,15 +36,18 @@ impl CastReduce for Dict {
             return Ok(None);
         }
 
-        // Cast the dictionary values to the target type
+        // Cast the dictionary values to the target type.
         let casted_values = array.values().cast(dtype.clone())?;
+        let casted_values = if dtype.is_nullable() {
+            casted_values
+        } else {
+            casted_values.assert_not_null()?
+        };
 
         // If the codes are nullable (with `Validity::AllValid`) and we are casting to a
         // non-nullable dtype, strip nullability from codes as well.
         let casted_codes = if array.codes().dtype().is_nullable() && !dtype.is_nullable() {
-            array
-                .codes()
-                .cast(array.codes().dtype().with_nullability(dtype.nullability()))?
+            array.codes().assert_not_null()?
         } else {
             array.codes().clone()
         };
@@ -195,6 +198,8 @@ mod tests {
         let back_to_non_nullable = nullable
             .cast(DType::Primitive(PType::I32, Nullability::NonNullable))
             .unwrap()
+            .assert_not_null()
+            .unwrap()
             .optimize_ctx(&SESSION)
             .unwrap();
         assert_eq!(
@@ -235,15 +240,13 @@ mod tests {
             &DType::Primitive(PType::F64, Nullability::Nullable)
         );
 
-        // Casting to NonNullable should succeed since all logical values are non-null.
-        let result = dict
+        // Asserting non-null succeeds because all logical values are non-null.
+        let casted = dict
             .into_array()
-            .cast(DType::Primitive(PType::F64, Nullability::NonNullable));
-        assert!(
-            result.is_ok(),
-            "cast to NonNullable should succeed for dict with only unreferenced null values"
-        );
-        let casted = result.unwrap();
+            .cast(DType::Primitive(PType::F64, Nullability::NonNullable))
+            .unwrap()
+            .assert_not_null()
+            .unwrap();
         assert_eq!(
             casted.dtype(),
             &DType::Primitive(PType::F64, Nullability::NonNullable)
@@ -283,6 +286,7 @@ mod tests {
         assert!(nullable.is::<Dict>());
         let non_nullable = nullable
             .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?
+            .assert_not_null()?
             .optimize_ctx(&SESSION)?;
         assert!(non_nullable.is::<Dict>());
 
@@ -333,32 +337,26 @@ mod tests {
         let values = ConstantArray::new(42i32, 1).into_array();
         let target = DType::Primitive(PType::I32, Nullability::NonNullable);
 
-        for (codes, expected_err) in [
-            (
-                PrimitiveArray::new(buffer![0u32], Validity::AllInvalid).into_array(),
-                "Cannot cast AllInvalid to NonNullable",
-            ),
-            (
-                PrimitiveArray::new(buffer![0u32, 0], Validity::from_iter([true, false]))
-                    .into_array(),
-                "Cannot cast array with invalid values to non-nullable type",
-            ),
+        for codes in [
+            PrimitiveArray::new(buffer![0u32], Validity::AllInvalid).into_array(),
+            PrimitiveArray::new(buffer![0u32, 0], Validity::from_iter([true, false])).into_array(),
         ] {
             let dict = DictArray::try_new(codes, values.clone())?.into_array();
-            let err = dict
-                .cast(target.clone())?
-                .optimize_ctx(&session)?
-                .execute::<Canonical>(ctx)
-                .unwrap_err();
             assert!(
-                err.to_string().contains(expected_err),
-                "unexpected error: {err}"
+                dict.cast(target.clone())?
+                    .assert_not_null()?
+                    .optimize_ctx(&session)?
+                    .execute::<Canonical>(ctx)
+                    .is_err()
             );
         }
 
         let valid_codes = PrimitiveArray::new(buffer![0u32, 0], Validity::AllValid).into_array();
         let dict = DictArray::try_new(valid_codes, values)?.into_array();
-        let casted = dict.cast(target)?.optimize_ctx(&session)?;
+        let casted = dict
+            .cast(target)?
+            .assert_not_null()?
+            .optimize_ctx(&session)?;
         assert!(casted.is::<Constant>());
         assert_arrays_eq!(casted, PrimitiveArray::from_iter([42i32, 42]), ctx);
         Ok(())
@@ -372,26 +370,17 @@ mod tests {
         let values = BoolArray::from_iter([false]).into_array();
         let target = DType::Bool(Nullability::NonNullable);
 
-        for (codes, expected_err) in [
-            (
-                PrimitiveArray::new(buffer![0u64], Validity::AllInvalid).into_array(),
-                "Cannot cast AllInvalid to NonNullable",
-            ),
-            (
-                PrimitiveArray::new(buffer![0u64, 0], Validity::from_iter([true, false]))
-                    .into_array(),
-                "Cannot cast array with invalid values to non-nullable type",
-            ),
+        for codes in [
+            PrimitiveArray::new(buffer![0u64], Validity::AllInvalid).into_array(),
+            PrimitiveArray::new(buffer![0u64, 0], Validity::from_iter([true, false])).into_array(),
         ] {
             let dict = DictArray::try_new(codes, values.clone())?.into_array();
-            let err = dict
-                .cast(target.clone())?
-                .optimize_ctx(&session)?
-                .execute::<Canonical>(ctx)
-                .unwrap_err();
             assert!(
-                err.to_string().contains(expected_err),
-                "unexpected error: {err}"
+                dict.cast(target.clone())?
+                    .assert_not_null()?
+                    .optimize_ctx(&session)?
+                    .execute::<Canonical>(ctx)
+                    .is_err()
             );
         }
 
@@ -400,20 +389,21 @@ mod tests {
             .take(PrimitiveArray::new(buffer![0u64], Validity::AllInvalid).into_array())?
             .take(buffer![0u64].into_array())?
             .optimize_ctx(&session)?;
-        let err = chained
-            .cast(target.clone())?
-            .optimize_ctx(&session)?
-            .execute::<Canonical>(ctx)
-            .unwrap_err();
         assert!(
-            err.to_string()
-                .contains("Cannot cast AllInvalid to NonNullable"),
-            "unexpected error: {err}"
+            chained
+                .cast(target.clone())?
+                .assert_not_null()?
+                .optimize_ctx(&session)?
+                .execute::<Canonical>(ctx)
+                .is_err()
         );
 
         let valid_codes = PrimitiveArray::new(buffer![0u64], Validity::AllValid).into_array();
         let dict = DictArray::try_new(valid_codes, values)?.into_array();
-        let casted = dict.cast(target)?.optimize_ctx(&session)?;
+        let casted = dict
+            .cast(target)?
+            .assert_not_null()?
+            .optimize_ctx(&session)?;
         assert_eq!(
             casted.as_::<Dict>().codes().dtype().nullability(),
             Nullability::NonNullable

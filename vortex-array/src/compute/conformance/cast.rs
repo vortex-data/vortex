@@ -32,6 +32,20 @@ fn cast_and_execute(
         .into_array())
 }
 
+/// Cast and remove the input's outer nullability, forcing execution via `to_canonical`.
+fn cast_assert_and_execute(
+    array: &ArrayRef,
+    dtype: DType,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    Ok(array
+        .cast(dtype)?
+        .assert_not_null()?
+        .execute::<RecursiveCanonical>(ctx)?
+        .0
+        .into_array())
+}
+
 /// Test conformance of the cast compute function for an array.
 ///
 /// This function tests various casting scenarios including:
@@ -97,19 +111,49 @@ fn test_cast_from_null(array: &ArrayRef, ctx: &mut ExecutionCtx) {
         assert_arrays_eq!(result, expected, ctx);
     }
 
-    // Casting to non-nullable types should fail
+    // The cast itself still produces a nullable typed null. `DType::Null` has no
+    // non-nullable form, so asserting non-null rejects it even when the array is empty.
     let non_nullable_types = vec![
         DType::Bool(Nullability::NonNullable),
         DType::Primitive(PType::I32, Nullability::NonNullable),
     ];
 
     for dtype in non_nullable_types {
-        assert!(cast_and_execute(array, dtype, ctx).is_err());
+        let result = cast_and_execute(array, dtype.clone(), ctx)
+            .vortex_expect("null casts to the nullable form of any type");
+        assert_eq!(result.dtype(), &dtype.as_nullable());
+        assert!(array.assert_not_null().is_err());
+        let asserted = cast_assert_and_execute(array, dtype, ctx);
+        if array.is_empty() {
+            assert!(asserted.is_ok());
+        } else {
+            assert!(asserted.is_err());
+        }
     }
 }
 
 /// Build the expected result of casting `array` to `target_dtype` via [`Scalar::cast`].
 fn expected_cast_array(array: &ArrayRef, target_dtype: &DType, ctx: &mut ExecutionCtx) -> ArrayRef {
+    expected_cast_array_with(array, target_dtype, ctx, |scalar, dtype| scalar.cast(dtype))
+}
+
+/// Build the expected result of casting `array` to `target_dtype` and asserting away outer nulls.
+fn expected_asserted_cast_array(
+    array: &ArrayRef,
+    target_dtype: &DType,
+    ctx: &mut ExecutionCtx,
+) -> ArrayRef {
+    expected_cast_array_with(array, target_dtype, ctx, |scalar, dtype| {
+        scalar.cast(dtype)?.assert_not_null()
+    })
+}
+
+fn expected_cast_array_with(
+    array: &ArrayRef,
+    target_dtype: &DType,
+    ctx: &mut ExecutionCtx,
+    cast_scalar: impl Fn(&Scalar, &DType) -> VortexResult<Scalar>,
+) -> ArrayRef {
     let canonical = array
         .clone()
         .execute::<RecursiveCanonical>(ctx)
@@ -119,10 +163,10 @@ fn expected_cast_array(array: &ArrayRef, target_dtype: &DType, ctx: &mut Executi
     let mut expected_builder =
         builder_with_capacity_in(target_dtype, canonical.len(), ctx.allocator());
     for i in 0..canonical.len() {
-        let casted_scalar = canonical
+        let scalar = canonical
             .execute_scalar(i, ctx)
-            .vortex_expect("scalar_at should succeed in conformance test")
-            .cast(target_dtype)
+            .vortex_expect("scalar_at should succeed in conformance test");
+        let casted_scalar = cast_scalar(&scalar, target_dtype)
             .vortex_expect("scalar cast should succeed in conformance test");
         expected_builder
             .append_scalar(&casted_scalar)
@@ -139,29 +183,34 @@ fn test_cast_to_non_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
         return;
     };
 
+    // The cast keeps the input's outer nullability even when the requested dtype is required.
+    let cast_dtype = target_dtype.union_nullability(array.dtype().nullability());
+    let expected_nullable = expected_cast_array(array, &cast_dtype, ctx);
+    let casted = cast_and_execute(array, target_dtype.clone(), ctx)
+        .vortex_expect("cast preserves outer nullability instead of rejecting nulls");
+    assert_arrays_eq!(casted, expected_nullable, ctx);
+
+    let asserted = cast_assert_and_execute(array, target_dtype.clone(), ctx);
     if array
         .invalid_count(ctx)
         .vortex_expect("invalid_count should succeed in conformance test")
         == 0
     {
-        let expected_non_nullable = expected_cast_array(array, &target_dtype, ctx);
-
-        let non_nullable = cast_and_execute(array, target_dtype, ctx)
-            .vortex_expect("arrays without nulls can cast to non-nullable");
+        let expected_non_nullable = expected_asserted_cast_array(array, &target_dtype, ctx);
+        let non_nullable =
+            asserted.vortex_expect("arrays without nulls can assert away outer nullability");
         assert_arrays_eq!(non_nullable, expected_non_nullable, ctx);
 
         let back_to_nullable = cast_and_execute(&non_nullable, array.dtype().clone(), ctx)
             .vortex_expect("non-nullable arrays can cast to nullable");
         assert_arrays_eq!(back_to_nullable, array, ctx);
     } else {
-        cast_and_execute(array, target_dtype, ctx)
-            .err()
-            .unwrap_or_else(|| {
-                vortex_panic!(
-                    "arrays with nulls should error when casting to non-nullable {}",
-                    array,
-                )
-            });
+        asserted.err().unwrap_or_else(|| {
+            vortex_panic!(
+                "arrays with nulls should error when asserting non-nullability {}",
+                array,
+            )
+        });
     }
 }
 
@@ -178,8 +227,16 @@ fn test_cast_to_nullable(array: &ArrayRef, ctx: &mut ExecutionCtx) {
     assert_arrays_eq!(nullable, expected_nullable, ctx);
 
     let back = cast_and_execute(&nullable, array.dtype().clone(), ctx)
-        .vortex_expect("casting to nullable and back should be a no-op");
-    assert_arrays_eq!(back, array, ctx);
+        .vortex_expect("casting back preserves the widened outer nullability");
+    assert_arrays_eq!(back, nullable, ctx);
+
+    if nullable.dtype().try_as_nonnullable().is_some() {
+        let asserted_back = cast_assert_and_execute(&nullable, array.dtype().clone(), ctx)
+            .vortex_expect("arrays without nulls can assert away the widened nullability");
+        assert_arrays_eq!(asserted_back, array, ctx);
+    } else {
+        assert!(nullable.assert_not_null().is_err());
+    }
 }
 
 fn test_cast_from_floating_point_types(array: &ArrayRef, ctx: &mut ExecutionCtx) {

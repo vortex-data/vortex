@@ -37,7 +37,10 @@ pub enum StructCastMode {
 }
 
 impl Scalar {
-    /// Cast this scalar to another data type.
+    /// Convert this scalar while preserving outer nullability.
+    ///
+    /// Nested fields and elements must satisfy the target dtype. Use [`Self::assert_not_null`]
+    /// to reject outer nulls after the conversion.
     ///
     /// Struct fields are matched by position (see [`StructCastMode::ByPosition`]). Use
     /// [`Self::cast_with_mode`] with [`StructCastMode::ByName`] for name-based struct casting.
@@ -47,10 +50,12 @@ impl Scalar {
     ///
     /// # Errors
     ///
-    /// Returns an error if the cast is not supported or if a null value is cast to a non-nullable
-    /// type.
+    /// Returns an error on unsupported conversions, overflow or nulls in required children.
     pub fn cast(&self, target_dtype: &DType) -> VortexResult<Scalar> {
-        self.cast_with_mode(target_dtype, StructCastMode::ByPosition)
+        self.cast_with_mode(
+            &target_dtype.union_nullability(self.dtype().nullability()),
+            StructCastMode::ByPosition,
+        )
     }
 
     /// Returns this scalar with only its outer nullability removed.
@@ -68,7 +73,7 @@ impl Scalar {
         })
     }
 
-    /// Cast this scalar to another data type using the given [`StructCastMode`] for struct types
+    /// Cast this scalar to an exact dtype using the given [`StructCastMode`] for struct types
     /// (including structs nested inside lists, fixed-size lists, maps, and other structs).
     ///
     /// # Errors
@@ -85,11 +90,16 @@ impl Scalar {
             return Ok(self.clone());
         }
 
-        // Check for solely nullability casting.
+        // The value already satisfies every child dtype, including opaque extension storage.
         if self.dtype().as_nullable() == target_dtype.as_nullable() {
-            // Cast from non-nullable to nullable or vice versa.
-            // The `try_new` will handle nullability checks.
-            return Scalar::try_new(target_dtype.clone(), self.value().cloned());
+            vortex_ensure!(
+                !self.is_null() || target_dtype.is_nullable(),
+                "Cannot cast null to {target_dtype}: target type is non-nullable"
+            );
+            return Ok(Self {
+                dtype: target_dtype.clone(),
+                value: self.value.clone(),
+            });
         }
 
         check_extension_cast_with_mode(self.dtype(), target_dtype, mode)?;

@@ -106,6 +106,7 @@ mod tests {
             .clone()
             .into_array()
             .cast(DType::Primitive(PType::F64, Nullability::NonNullable))
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| {
                 a.execute::<PrimitiveArray>(&mut ctx)
                     .map(|p| p.into_array())

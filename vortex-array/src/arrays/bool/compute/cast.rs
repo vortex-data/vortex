@@ -106,7 +106,8 @@ mod tests {
 
         let res = bool
             .into_array()
-            .cast(DType::Bool(Nullability::NonNullable));
+            .cast(DType::Bool(Nullability::NonNullable))
+            .and_then(|cast| cast.assert_not_null());
         assert_arrays_eq!(
             res.unwrap(),
             BoolArray::from_iter([true, false, true]),
@@ -123,6 +124,7 @@ mod tests {
         let result = bool
             .into_array()
             .cast(DType::Bool(Nullability::NonNullable))
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()));
         assert!(result.is_err(), "Expected error, got: {result:?}");
     }

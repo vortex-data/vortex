@@ -96,7 +96,13 @@ mod tests {
         let new_dtype = array.dtype().with_nullability(cast_to_nullability);
         let result = array.cast(new_dtype.clone());
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(result.unwrap().dtype(), &new_dtype);
+        let result = result.unwrap();
+        let result = if new_dtype.is_nullable() {
+            result
+        } else {
+            result.assert_not_null().unwrap()
+        };
+        assert_eq!(result.dtype(), &new_dtype);
     }
 
     #[rstest]
@@ -114,6 +120,7 @@ mod tests {
         // Cast nullable with nulls to non-nullable - force evaluation via execute::<Canonical>
         let result = array
             .cast(array.dtype().with_nullability(Nullability::NonNullable))
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()));
         assert!(result.is_err(), "Expected error, got: {result:?}");
     }

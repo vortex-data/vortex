@@ -623,11 +623,9 @@ mod tests {
                 .cast(&DType::Binary(Nullability::Nullable))?
                 .is_null()
         );
-        assert!(
-            scalar
-                .cast(&DType::FixedSizeBinary(2, Nullability::NonNullable))
-                .is_err()
-        );
+        let cast = scalar.cast(&DType::FixedSizeBinary(2, Nullability::NonNullable))?;
+        assert!(cast.is_null());
+        assert!(cast.assert_not_null().is_err());
         Ok(())
     }
 }

@@ -25,6 +25,8 @@ use crate::dtype::DType;
 use crate::optimizer::kernels::ArrayKernels;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::optimizer::rules::ArrayParentReduceRule;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNullReduce;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::cast::CastReduceAdaptor;
 use crate::scalar_fn::builtin::fill_null::FillNull;
@@ -35,6 +37,11 @@ use crate::scalar_fn::builtin::mask::MaskReduceAdaptor;
 pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
     kernels.register_reduce_parent_rule(Cast, Widen, const { &CastReduceAdaptor(Widen) });
+    kernels.register_reduce_parent_rule(
+        AssertNotNull,
+        Widen,
+        const { &AssertNotNullReduce(Widen) },
+    );
     kernels.register_reduce_parent_rule(FillNull, Widen, const { &FillNullReduceAdaptor(Widen) });
     kernels.register_reduce_parent_rule(Filter, Widen, const { &FilterReduceAdaptor(Widen) });
     kernels.register_reduce_parent_rule(MaskFn, Widen, const { &MaskReduceAdaptor(Widen) });

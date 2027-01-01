@@ -554,11 +554,15 @@ mod tests {
             array
                 .into_array()
                 .cast(target.as_nonnullable())?
+                .assert_not_null()?
                 .execute::<PrimitiveArray>(&mut ctx)
                 .is_err()
         );
         let empty = DecimalArray::from_option_iter([] as [Option<i128>; 0], decimal_dtype);
-        let casted = empty.into_array().cast(target.as_nonnullable())?;
+        let casted = empty
+            .into_array()
+            .cast(target.as_nonnullable())?
+            .assert_not_null()?;
         assert_arrays_eq!(casted, PrimitiveArray::from_iter([] as [i8; 0]), &mut ctx);
         Ok(())
     }
@@ -636,6 +640,8 @@ mod tests {
             .into_array()
             .cast(non_nullable_dtype.clone())
             .unwrap()
+            .assert_not_null()
+            .unwrap()
             .execute::<DecimalArray>(&mut ctx)
             .unwrap();
 
@@ -662,6 +668,7 @@ mod tests {
         array
             .into_array()
             .cast(non_nullable_dtype)
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()))
             .unwrap();
     }

@@ -1168,6 +1168,8 @@ mod tests {
             Nullability::NonNullable,
         );
         let casted = fixed_list.cast(&target).unwrap();
+        assert_eq!(casted.dtype().nullability(), Nullability::Nullable);
+        let casted = casted.assert_not_null().unwrap();
         assert_eq!(casted.dtype().nullability(), Nullability::NonNullable);
 
         // Cast to non-nullable elements.

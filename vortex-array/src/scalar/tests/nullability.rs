@@ -87,27 +87,31 @@ mod tests {
             vec![Scalar::from(6u16)]
         );
 
-        // Change list nullability from Nullable to NonNullable.
+        // A cast requested as non-nullable keeps the nullable outer type.
         let target_list_nonnull = DType::List(
             Arc::from(DType::Primitive(PType::U16, Nullability::Nullable)),
             Nullability::NonNullable,
         );
         let casted = list.cast(&target_list_nonnull).unwrap();
-        assert_eq!(casted.dtype(), &target_list_nonnull);
+        assert_eq!(casted.dtype(), &target_list_nonnull.as_nullable());
+        let asserted = casted.assert_not_null().unwrap();
+        assert_eq!(asserted.dtype(), &target_list_nonnull);
         assert_eq!(
-            casted.as_list().elements().unwrap(),
+            asserted.as_list().elements().unwrap(),
             vec![Scalar::from(6u16)]
         );
 
-        // Change both element and list nullability.
+        // Exact element nullability still applies inside the cast.
         let target_both_nonnull = DType::List(
             Arc::from(DType::Primitive(PType::U16, Nullability::NonNullable)),
             Nullability::NonNullable,
         );
         let casted = list.cast(&target_both_nonnull).unwrap();
-        assert_eq!(casted.dtype(), &target_both_nonnull);
+        assert_eq!(casted.dtype(), &target_both_nonnull.as_nullable());
+        let asserted = casted.assert_not_null().unwrap();
+        assert_eq!(asserted.dtype(), &target_both_nonnull);
         assert_eq!(
-            casted.as_list().elements().unwrap(),
+            asserted.as_list().elements().unwrap(),
             vec![Scalar::from(6u16)]
         );
     }
@@ -436,8 +440,9 @@ mod tests {
             Nullability::NonNullable,
         );
 
-        let result = null_fixed_list.cast(&target_nonnull_container);
-        assert!(result.is_err());
+        let result = null_fixed_list.cast(&target_nonnull_container).unwrap();
+        assert_eq!(result.dtype(), &target_nonnull_container.as_nullable());
+        assert!(result.assert_not_null().is_err());
     }
 
     #[test]
@@ -460,6 +465,8 @@ mod tests {
         );
 
         let casted = fixed_list_no_nulls.cast(&target).unwrap();
+        assert_eq!(casted.dtype(), &target.as_nullable());
+        let casted = casted.assert_not_null().unwrap();
         assert_eq!(casted.dtype(), &target);
         assert_eq!(
             casted.as_list().elements().unwrap(),

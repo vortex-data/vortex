@@ -204,13 +204,15 @@ mod tests {
         let result = nullable
             .cast(&DType::Binary(Nullability::NonNullable))
             .unwrap();
+        assert_eq!(result.dtype(), &DType::Binary(Nullability::Nullable));
+        let result = result.assert_not_null().unwrap();
         assert_eq!(result.dtype(), &DType::Binary(Nullability::NonNullable));
         assert_eq!(result.as_binary().value().unwrap().as_slice(), &[1, 2, 3]);
-        assert!(
-            Scalar::null(DType::Binary(Nullability::Nullable))
-                .cast(&DType::Binary(Nullability::NonNullable))
-                .is_err()
-        );
+        let null = Scalar::null(DType::Binary(Nullability::Nullable))
+            .cast(&DType::Binary(Nullability::NonNullable))
+            .unwrap();
+        assert_eq!(null.dtype(), &DType::Binary(Nullability::Nullable));
+        assert!(null.assert_not_null().is_err());
         assert!(
             scalar
                 .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))

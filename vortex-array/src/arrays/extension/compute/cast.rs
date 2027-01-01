@@ -12,6 +12,7 @@ use crate::arrays::ExtensionArray;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
+use crate::dtype::Nullability;
 use crate::kernel::SupportsFn;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
@@ -19,7 +20,7 @@ use crate::scalar_fn::builtin::cast::cast_supported;
 
 impl CastReduce for Extension {
     fn cast(array: ArrayView<'_, Extension>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        if !array.dtype().eq_ignore_nullability(dtype) {
+        if array.dtype().as_nullable() != dtype.as_nullable() {
             return Ok(None);
         }
 
@@ -52,7 +53,8 @@ impl CastKernel for Extension {
         match (source, target) {
             // The same extension type, whose storage casts.
             (DType::Extension(source), DType::Extension(target)) => {
-                source.eq_ignore_nullability(target)
+                source.with_nullability(Nullability::Nullable)
+                    == target.with_nullability(Nullability::Nullable)
                     && cast_supported(supports, source.storage_dtype(), target.storage_dtype())
             }
             _ => false,
@@ -72,6 +74,7 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::*;
+    use crate::EmptyMetadata;
     use crate::IntoArray;
     use crate::RecursiveCanonical;
     use crate::arrays::ConstantArray;
@@ -86,8 +89,10 @@ mod tests {
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::StructFields;
+    use crate::dtype::extension::ExtDType;
     use crate::dtype::extension::ExtDTypeRef;
     use crate::executor::VortexSessionExecute;
+    use crate::extension::tests::Opaque;
     use crate::extension::tests::extension_dtype as make_extension_dtype;
     use crate::extension::tests::extension_dtype_with_id as make_extension_dtype_with_id;
     use crate::scalar::Scalar;
@@ -158,10 +163,6 @@ mod tests {
     #[case::nullable_to_storage(
         create_first_extension_array(0, true).into_array(),
         DType::Primitive(PType::I64, Nullability::Nullable),
-    )]
-    #[case::null_to_non_nullable_extension(
-        NullArray::new(2).into_array(),
-        first_extension_dtype(0, Nullability::NonNullable),
     )]
     #[case::typed_null_to_extension(
         PrimitiveArray::from_option_iter([None::<i64>, None]).into_array(),
@@ -243,7 +244,7 @@ mod tests {
 
         assert_execution_paths(
             &[NullArray::new(2).into_array()],
-            |inputs| inputs[0].cast(target.clone()),
+            |inputs| inputs[0].cast(first_extension_dtype(0, Nullability::NonNullable)),
             ExpectedOutcome::Array(expected.into_array()),
             &mut SESSION.create_execution_ctx(),
         );
@@ -276,18 +277,25 @@ mod tests {
     #[test]
     fn same_type_cast_returns_the_storage_error() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let input = create_first_extension_array(0, true);
-        let storage = input.storage_array();
+        let storage = PrimitiveArray::from_option_iter([Some(1i64), None]).into_array();
+        let input = ExtensionArray::try_new(
+            ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::Nullable)?.erased(),
+            storage.clone(),
+        )?;
         let storage_error = storage
             .cast(storage.dtype().as_nonnullable())
+            .and_then(|cast| cast.assert_not_null())
             .and_then(|cast| cast.execute::<RecursiveCanonical>(&mut ctx))
             .err()
             .expect("storage with nulls cannot cast to non-nullable");
 
-        let target = first_extension_dtype(0, Nullability::NonNullable);
+        let target = DType::Extension(
+            ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::NonNullable)?.erased(),
+        );
         let error = input
             .into_array()
             .cast(target)
+            .and_then(|cast| cast.assert_not_null())
             .and_then(|cast| cast.execute::<RecursiveCanonical>(&mut ctx))
             .err()
             .expect("extension with nulls cannot cast to non-nullable");

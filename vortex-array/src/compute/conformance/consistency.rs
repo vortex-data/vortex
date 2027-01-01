@@ -1096,6 +1096,7 @@ fn test_cast_slice_consistency(array: &ArrayRef, ctx: &mut ExecutionCtx) {
     let target_dtypes = slice_cast_targets(array.dtype());
 
     for target_dtype in target_dtypes {
+        let result_dtype = target_dtype.union_nullability(array.dtype().nullability());
         let mut slice_then_cast: Option<ArrayRef> = None;
         // Whole-array casts can fail on rows outside the selected slice. Establish
         // support from each canonical input independently before running its encoding.
@@ -1154,9 +1155,9 @@ fn test_cast_slice_consistency(array: &ArrayRef, ctx: &mut ExecutionCtx) {
                         .into_array(),
                 )
             };
-            assert_eq!(actual.dtype(), &target_dtype);
+            assert_eq!(actual.dtype(), &result_dtype);
             assert_eq!(actual.len(), end - start);
-            assert_eq!(expected.dtype(), &target_dtype);
+            assert_eq!(expected.dtype(), &result_dtype);
             assert_eq!(expected.len(), end - start);
             // AllNonDistinct does not support unions, including nested union children.
             // Both inputs have already executed their batch and child operations.

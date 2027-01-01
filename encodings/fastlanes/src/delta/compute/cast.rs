@@ -179,6 +179,7 @@ mod tests {
         let result = array
             .into_array()
             .cast(DType::Primitive(PType::U32, Nullability::NonNullable))
+            .and_then(|a| a.assert_not_null())
             .and_then(|a| {
                 a.execute::<Canonical>(&mut SESSION.create_execution_ctx())
                     .map(|c| c.into_array())

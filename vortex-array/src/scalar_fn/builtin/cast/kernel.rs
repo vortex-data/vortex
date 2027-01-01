@@ -29,15 +29,20 @@ use crate::scalar_fn::builtin::cast::Cast;
 ///
 /// # Nullability
 ///
-/// A cast to a non-nullable dtype **must** fail when the array has a null row. A rule cannot
-/// execute, so it handles this in one of two ways:
+/// [`Cast`] preserves the input's outer nullability: its result dtype already unions that
+/// nullability into the requested target. Narrowing outer nullability is the separate
+/// `assert_not_null` operation. The assertion reducer reuses this trait with the narrowed target,
+/// so a rule receiving a non-nullable dtype narrower than the array dtype **must** either prove
+/// there are no null rows or return `Ok(None)`. A rule cannot execute, so it handles this in one
+/// of two ways:
 ///
 /// - It builds a new [`Validity`], as [`Primitive`] does. It **must** return `Ok(None)` when
 ///   [`Validity::trivially_cast_nullability`] does, and the encoding implements [`CastKernel`] for
 ///   that case.
-/// - It pushes the cast into the children that hold its validity, as FoR does, and the casts of
-///   those children check the nulls. Every null in those children **must** reach a row of the
-///   array. The values of [`Dict`] break this with nulls that no code references.
+/// - It pushes the conversion into the children that hold its validity, as FoR does, and applies
+///   `assert_not_null` to those children when their target is non-nullable. Every null in those
+///   children **must** reach a row of the array. The values of [`Dict`] break this with nulls
+///   that no code references.
 ///
 /// [`test_cast_conformance`] checks both forms with a partially valid array.
 ///
@@ -129,7 +134,10 @@ where
         children: &[DType],
     ) -> bool {
         match (cast_target(parent), children) {
-            (Some(target), [source]) => <V as CastKernel>::supports(supports, source, target),
+            (Some(target), [source]) => {
+                let target = target.union_nullability(source.nullability());
+                <V as CastKernel>::supports(supports, source, &target)
+            }
             _ => false,
         }
     }
@@ -223,7 +231,7 @@ mod tests {
     )]
     #[case::bool_to_int(DType::Bool(NonNullable), int(PType::U8), true)]
     #[case::null_to_nullable(DType::Null, DType::Primitive(PType::I32, Nullable), true)]
-    #[case::null_to_non_nullable(DType::Null, int(PType::I32), false)]
+    #[case::null_to_non_nullable(DType::Null, int(PType::I32), true)]
     #[case::list_elements(list(int(PType::I32)), list(int(PType::I64)), true)]
     #[case::list_elements_unsupported(list(int(PType::I32)), list(DType::Utf8(NonNullable)), false)]
     #[case::fixed_size_list_size(

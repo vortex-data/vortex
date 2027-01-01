@@ -254,13 +254,15 @@ mod tests {
         let result = nullable
             .cast(&DType::Utf8(Nullability::NonNullable))
             .unwrap();
+        assert_eq!(result.dtype(), &DType::Utf8(Nullability::Nullable));
+        let result = result.assert_not_null().unwrap();
         assert_eq!(result.dtype(), &DType::Utf8(Nullability::NonNullable));
         assert_eq!(result.as_utf8().value().unwrap().as_str(), "test");
-        assert!(
-            Scalar::null(DType::Utf8(Nullability::Nullable))
-                .cast(&DType::Utf8(Nullability::NonNullable))
-                .is_err()
-        );
+        let null = Scalar::null(DType::Utf8(Nullability::Nullable))
+            .cast(&DType::Utf8(Nullability::NonNullable))
+            .unwrap();
+        assert_eq!(null.dtype(), &DType::Utf8(Nullability::Nullable));
+        assert!(null.assert_not_null().is_err());
         assert!(
             scalar
                 .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))

@@ -10,12 +10,10 @@ use vortex_aggregates::min::Min;
 use vortex_aggregates::nan_count::NanCount;
 use vortex_aggregates::null_count::NullCount;
 use vortex_array::aggregate_fn::AggregateFnRef;
-use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
-use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
@@ -30,7 +28,6 @@ use vortex_session::VortexSession;
 
 use crate::bound::and;
 use crate::bound::and_collect;
-use crate::bound::cast;
 use crate::bound::compare_with_mode;
 use crate::bound::eq;
 use crate::bound::lit;
@@ -133,17 +130,6 @@ impl StatDerivation for LiteralStatDerivation {
     }
 }
 
-/// Returns whether casting from `from` to `to` cannot fail on any input value (including nulls)
-/// and preserves order, so stats of `cast(x)` can be derived from stats of `x`.
-fn is_infallible_stat_cast(from: &DType, to: &DType) -> bool {
-    // Casting a nullable column to non-nullable can fail on null inputs.
-    if from.is_nullable() && !to.is_nullable() {
-        return false;
-    }
-    // Every value conversion accepted by `cast_is_infallible_for_values` is also order-preserving.
-    cast_is_infallible_for_values(from, to)
-}
-
 /// Derives the statistics of `cast(input)` from the statistics of `input`.
 #[derive(Debug)]
 struct CastStatDerivation;
@@ -161,8 +147,8 @@ impl StatDerivation for CastStatDerivation {
     ) -> Option<BoundExpression> {
         let scalar_fn = expr.as_scalar()?;
         let input = expr.child(0);
-        let target = expr.as_::<Cast>();
-        if !is_infallible_stat_cast(input.dtype(), target) {
+        // The infallible value casts are also order preserving.
+        if !cast_is_infallible_for_values(input.dtype(), expr.dtype()) {
             return None;
         }
         let kernels = session.kernels();
@@ -170,15 +156,11 @@ impl StatDerivation for CastStatDerivation {
             return None;
         }
         if aggregate_fn.is::<Min>() || aggregate_fn.is::<Max>() {
-            // Preserve nullability so missing or empty-zone stats stay null rather than failing a
-            // cast to a non-nullable target dtype.
             let stat = stat_expr(input, aggregate_fn, session)?;
-            let target_nullable = target.as_nullable();
-            let stat_cast = Cast.bind(target_nullable.clone());
-            if !kernels.supports(&stat_cast, std::slice::from_ref(stat.dtype())) {
+            if !kernels.supports(scalar_fn, std::slice::from_ref(stat.dtype())) {
                 return None;
             }
-            return Some(cast(stat, target_nullable));
+            return BoundExpression::try_new(scalar_fn.clone(), [stat]).ok();
         }
         // An infallible cast keeps NaNs as NaNs and nulls as nulls. It changes the sum's dtype
         // and the size of each value, so neither carries over from the input.
@@ -570,6 +552,7 @@ mod tests {
     use crate::Expression;
     use crate::ScalarFnExprExt;
     use crate::and;
+    use crate::assert_not_null;
     use crate::cast;
     use crate::col;
     use crate::compare_with_mode;
@@ -999,14 +982,8 @@ mod tests {
         assert_eq!(
             falsify(&eq(cast_a.clone(), lit(42i64)))?,
             bind_opt(Some(or(
-                gt(
-                    cast(stat(col("a"), Stat::Min), i64_dt.as_nullable()),
-                    lit(42i64)
-                ),
-                gt(
-                    lit(42i64),
-                    cast(stat(col("a"), Stat::Max), i64_dt.as_nullable())
-                ),
+                gt(cast(stat(col("a"), Stat::Min), i64_dt.clone()), lit(42i64)),
+                gt(lit(42i64), cast(stat(col("a"), Stat::Max), i64_dt.clone())),
             )))?
         );
         assert_eq!(
@@ -1014,10 +991,7 @@ mod tests {
             bind_opt(Some(cmp_satisfier(
                 stat(col("a"), Stat::NullCount),
                 lit(0u64),
-                gt(
-                    cast(stat(col("a"), Stat::Min), i64_dt.as_nullable()),
-                    lit(10i64)
-                ),
+                gt(cast(stat(col("a"), Stat::Min), i64_dt), lit(10i64)),
             )))?
         );
 
@@ -1149,7 +1123,7 @@ mod tests {
                 col("f"),
                 lt_eq(
                     cast(
-                        cast(stat(col("f"), Stat::Max), f64_dtype.as_nullable()),
+                        cast(stat(col("f"), Stat::Max), f64_dtype.clone()),
                         nullable_f64,
                     ),
                     lit(Scalar::primitive(5.0f64, Nullability::Nullable)),
@@ -1195,7 +1169,7 @@ mod tests {
         assert_eq!(
             falsify(&int_expr)?,
             bind_opt(Some(lt_eq(
-                cast(stat(col("a"), Stat::Max), f64_dtype.as_nullable()),
+                cast(stat(col("a"), Stat::Max), f64_dtype),
                 lit(5.0f64),
             )))?
         );
@@ -1218,7 +1192,7 @@ mod tests {
         assert_eq!(
             falsify(&expr)?,
             bind_opt(Some(lt_eq(
-                cast(stat(col("d"), Stat::Max), dtype.as_nullable()),
+                cast(stat(col("d"), Stat::Max), dtype),
                 lit(5.0f64),
             )))?
         );
@@ -1227,7 +1201,7 @@ mod tests {
 
     #[test]
     fn skips_stats_through_fallible_cast() -> VortexResult<()> {
-        // Narrowing integer, signed-to-unsigned, float-to-int, and nullable-to-non-nullable casts
+        // Narrowing integer, signed-to-unsigned, float-to-int, and exact nullability assertions
         // can fail on unread zones or selected rows.
         let i16_dtype = DType::Primitive(PType::I16, NonNullable);
         assert_eq!(
@@ -1264,24 +1238,30 @@ mod tests {
         let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
         assert_eq!(
             falsify(&eq(
-                cast(cast(col("a"), nullable_i32.clone()), i32_dtype.clone()),
+                assert_not_null(cast(
+                    cast(col("a"), nullable_i32.clone()),
+                    i32_dtype.clone()
+                )),
                 lit(5i32)
             ))?,
             None
         );
         assert_eq!(
-            falsify(&is_not_null(cast(
+            falsify(&is_not_null(assert_not_null(cast(
                 cast(col("a"), nullable_i32.clone()),
                 i32_dtype.clone()
-            )))?,
+            ))))?,
             None
         );
         assert_eq!(
-            satisfy(&is_not_null(cast(cast(col("a"), nullable_i32), i32_dtype)))?,
+            satisfy(&is_not_null(assert_not_null(cast(
+                cast(col("a"), nullable_i32),
+                i32_dtype
+            ))))?,
             None
         );
 
-        // Types without a canonical cast kernel reject outer-nullability casts.
+        // Widening outer nullability does not change union or variant null counts.
         let union_variants = UnionVariants::new(
             ["i"].into(),
             vec![DType::Primitive(PType::I32, NonNullable)],
@@ -1298,13 +1278,13 @@ mod tests {
             DType::Union(union_variants, Nullability::Nullable),
         ))
         .bind(&union_scope)?;
-        assert_eq!(union_cast.falsify(&SESSION)?, None);
-        assert_eq!(union_cast.satisfy(&SESSION)?, None);
+        assert!(union_cast.falsify(&SESSION)?.is_some());
+        assert!(union_cast.satisfy(&SESSION)?.is_some());
 
         let variant_cast = is_not_null(cast(col("v"), DType::Variant(Nullability::Nullable)))
             .bind(&union_scope)?;
-        assert_eq!(variant_cast.falsify(&SESSION)?, None);
-        assert_eq!(variant_cast.satisfy(&SESSION)?, None);
+        assert!(variant_cast.falsify(&SESSION)?.is_some());
+        assert!(variant_cast.satisfy(&SESSION)?.is_some());
         Ok(())
     }
 }

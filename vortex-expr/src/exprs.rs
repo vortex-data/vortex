@@ -661,7 +661,8 @@ pub fn bound_pack(
 
 /// Creates an expression that casts values to a target data type.
 ///
-/// Converts the input expression's values to the specified target type.
+/// A nullable input produces a nullable result even if `target` is required. Nested
+/// field and element nullability is exact. Use [`assert_not_null`] to reject outer nulls.
 ///
 /// ```rust
 /// # use vortex_array::dtype::{DType, Nullability, PType};

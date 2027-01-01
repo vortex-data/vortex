@@ -41,6 +41,7 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::EmptyMetadata;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
@@ -54,7 +55,8 @@ mod tests {
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
-    use crate::extension::tests::extension_dtype;
+    use crate::dtype::extension::ExtDType;
+    use crate::extension::tests::Opaque;
     use crate::test_harness::ExpectedOutcome;
     use crate::test_harness::assert_execution_paths;
 
@@ -63,8 +65,7 @@ mod tests {
     #[test]
     fn test_cast_runend_ignores_unreferenced_null_extension() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let ext_dtype =
-            extension_dtype(vec![0], DType::Primitive(PType::I64, Nullability::Nullable))?;
+        let ext_dtype = ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::Nullable)?.erased();
         let values = ExtensionArray::try_new(
             ext_dtype,
             PrimitiveArray::from_option_iter([None, Some(5i64)]).into_array(),
@@ -76,14 +77,15 @@ mod tests {
             1,
             &mut ctx,
         )?;
-        let target = extension_dtype(
-            vec![0],
-            DType::Primitive(PType::I64, Nullability::NonNullable),
-        )?;
+        let target = ExtDType::<Opaque>::try_new(EmptyMetadata, Nullability::NonNullable)?.erased();
         let expected = ExtensionArray::try_new(target.clone(), buffer![5i64].into_array())?;
         assert_execution_paths(
             &[runs.into_array()],
-            |inputs| inputs[0].cast(DType::Extension(target.clone())),
+            |inputs| {
+                inputs[0]
+                    .cast(DType::Extension(target.clone()))?
+                    .assert_not_null()
+            },
             ExpectedOutcome::Array(expected.into_array()),
             &mut ctx,
         );

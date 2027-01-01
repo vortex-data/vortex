@@ -52,8 +52,8 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
         _child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let dtype = parent.options;
-        if array.dtype() == parent.options {
+        let dtype = parent.dtype();
+        if array.dtype() == dtype {
             return Ok(Some(array.array().clone()));
         }
 
