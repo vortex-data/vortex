@@ -33,6 +33,7 @@ use vortex_compute::lane_kernels::IndexedSinkExt;
 use vortex_compute::lane_kernels::IndexedSourceExt;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure;
 
 use crate::BitPacked;
 use crate::BitPackedArrayExt;
@@ -407,7 +408,10 @@ fn apply_patches<T: NativePType + WrappingAdd>(
     let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
     let values = patches.values().clone().execute::<PrimitiveArray>(ctx)?;
 
-    assert!(values.all_valid(ctx)?, "Patch values must be all valid");
+    vortex_ensure!(
+        ctx.without_stats(|ctx| values.all_valid(ctx))?,
+        "Patch values must be all valid"
+    );
 
     let values = values.as_slice::<T>();
     match_each_unsigned_integer_ptype!(indices.ptype(), |P| {
@@ -446,7 +450,15 @@ mod tests {
 
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::buffer::BufferHandle;
+    use vortex_array::dtype::PType;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::ByteBuffer;
+    use vortex_buffer::buffer;
     use vortex_session::VortexSession;
 
     use super::*;
@@ -500,6 +512,43 @@ mod tests {
         let bp = BitPackedData::encode(&array.into_array(), 2, &mut ctx)?;
         let decompressed = fused_decompress(bp.as_view(), &(-1_000_000i64).into(), &mut ctx)?;
         assert_arrays_eq!(decompressed, expect, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn test_decompress_fused_rejects_null_patch_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity_bools = BoolArray::from_iter([true, false]).into_array();
+        validity_bools
+            .statistics()
+            .set(Stat::Min, Precision::exact(true));
+        validity_bools
+            .statistics()
+            .set(Stat::Max, Precision::exact(true));
+        let patch_values =
+            PrimitiveArray::new(buffer![100u32, 200], Validity::Array(validity_bools)).into_array();
+        let patches = Patches::new(
+            4,
+            0,
+            buffer![0u32, 2].into_array(),
+            patch_values,
+            None,
+            &mut ctx,
+        )?;
+        let bp = BitPacked::try_new(
+            BufferHandle::new_host(ByteBuffer::empty()),
+            PType::U32,
+            Validity::AllValid,
+            Some(patches),
+            0,
+            4,
+            0,
+        )?;
+        let err = fused_decompress(bp.as_view(), &10u32.into(), &mut ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("Patch values must be all valid"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

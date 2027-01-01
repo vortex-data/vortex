@@ -853,6 +853,7 @@ pub struct ExecutionCtx {
     kernels: Arc<ContextKernels>,
     // OnceLock avoids snapshotting the aggregate kernels when a context does not aggregate.
     aggregate_kernels: OnceLock<AggregateKernels>,
+    ignore_stats: bool,
     #[cfg(debug_assertions)]
     id: usize,
     #[cfg(debug_assertions)]
@@ -884,6 +885,7 @@ impl ExecutionCtx {
             allocator: OnceLock::new(),
             kernels,
             aggregate_kernels: OnceLock::new(),
+            ignore_stats: false,
             #[cfg(debug_assertions)]
             id: {
                 static EXEC_CTX_ID: AtomicUsize = AtomicUsize::new(0);
@@ -933,6 +935,32 @@ impl ExecutionCtx {
     pub fn with_allocator(mut self, allocator: BufferAllocatorRef) -> Self {
         self.allocator = OnceLock::from(allocator);
         self
+    }
+
+    /// Returns whether cached array statistics should be ignored during execution.
+    #[inline]
+    pub fn ignore_stats(&self) -> bool {
+        self.ignore_stats
+    }
+
+    /// Runs `f` with cached array statistics ignored, restoring the previous setting on return.
+    ///
+    /// While active, statistics-backed helpers and aggregates recompute from the array's data
+    /// instead of trusting or mutating cached statistics.
+    pub fn without_stats<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Reset<'a> {
+            ctx: &'a mut ExecutionCtx,
+            prev: bool,
+        }
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.ctx.ignore_stats = self.prev;
+            }
+        }
+        let prev = self.ignore_stats;
+        self.ignore_stats = true;
+        let guard = Reset { ctx: self, prev };
+        f(guard.ctx)
     }
 
     /// Log an execution step at the current depth.

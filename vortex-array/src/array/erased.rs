@@ -392,7 +392,9 @@ impl ArrayRef {
     /// Returns the number of valid elements in the array.
     pub fn valid_count(&self, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
         let len = self.len();
-        if let Precision::Exact(invalid_count) = self.statistics().get_as::<usize>(Stat::NullCount)
+        if !ctx.ignore_stats()
+            && let Precision::Exact(invalid_count) =
+                self.statistics().get_as::<usize>(Stat::NullCount)
         {
             return Ok(len - invalid_count);
         }
@@ -404,15 +406,19 @@ impl ArrayRef {
             // its `Sum` statistic gives. Count canonical host bitmaps directly and fall back to
             // decoding if the session has no `Sum` aggregate.
             Validity::Array(a) => {
-                if let Precision::Exact(count) = a.statistics().get_as::<usize>(Stat::Sum) {
+                if !ctx.ignore_stats()
+                    && let Precision::Exact(count) = a.statistics().get_as::<usize>(Stat::Sum)
+                {
                     count
                 } else if let Some(bools) = a.as_opt::<Bool>()
                     && a.is_host()
                     && !a.dtype().is_nullable()
                 {
                     let count = bools.to_bit_buffer().true_count();
-                    a.statistics()
-                        .set(Stat::Sum, Precision::exact(count as u64));
+                    if !ctx.ignore_stats() {
+                        a.statistics()
+                            .set(Stat::Sum, Precision::exact(count as u64));
+                    }
                     count
                 } else {
                     match a
@@ -428,8 +434,10 @@ impl ArrayRef {
         };
         vortex_ensure!(count <= len, "Valid count exceeds array length");
 
-        self.statistics()
-            .set(Stat::NullCount, Precision::exact(len - count));
+        if !ctx.ignore_stats() {
+            self.statistics()
+                .set(Stat::NullCount, Precision::exact(len - count));
+        }
 
         Ok(count)
     }

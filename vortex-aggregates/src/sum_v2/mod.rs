@@ -188,9 +188,12 @@ impl AggregateFnVTable for SumV2 {
         args: AggregateArgs<'_, Self::Options>,
         partial: &mut Self::Partial,
         batch: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        if args.options.skip_nans || !matches!(&partial.sum, SumState::Float(_)) {
+        if ctx.ignore_stats()
+            || args.options.skip_nans
+            || !matches!(&partial.sum, SumState::Float(_))
+        {
             return Ok(false);
         }
 

@@ -36,7 +36,9 @@ use self::primitive::accumulate_primitive;
 /// See [`NanCount`] for details.
 pub fn nan_count(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<usize> {
     // Short-circuit using cached array statistics.
-    if let Precision::Exact(nan_count_scalar) = array.statistics().get(Stat::NaNCount) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(nan_count_scalar) = array.statistics().get(Stat::NaNCount)
+    {
         return usize::try_from(&nan_count_scalar)
             .map_err(|e| e.with_context("Failed to convert NaN count stat to usize"));
     }

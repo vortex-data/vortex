@@ -72,7 +72,9 @@ pub fn uncompressed_size_in_bytes(array: &ArrayRef, ctx: &mut ExecutionCtx) -> V
 }
 
 fn uncompressed_size_in_bytes_u64(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<u64> {
-    if let Precision::Exact(size) = array.statistics().get(Stat::UncompressedSizeInBytes) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(size) = array.statistics().get(Stat::UncompressedSizeInBytes)
+    {
         return u64::try_from(&size)
             .map_err(|e| e.with_context("Failed to convert uncompressed size stat to u64"));
     }

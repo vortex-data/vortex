@@ -47,7 +47,8 @@ pub fn integer_bounds(
 ) -> VortexResult<Option<IntegerBounds>> {
     ensure_int(array)?;
     let stats = array.statistics();
-    if let Some(min) = stats.get(Stat::Min).as_exact()
+    if !ctx.ignore_stats()
+        && let Some(min) = stats.get(Stat::Min).as_exact()
         && let Some(max) = stats.get(Stat::Max).as_exact()
         && let Some(bounds) = bounds_from(array, &min, &max)
     {
@@ -59,13 +60,15 @@ pub fn integer_bounds(
         SessionMinMax::Empty => return Ok(None),
         SessionMinMax::Bounds(min, max) => {
             if let Some(bounds) = bounds_from(array, &min, &max) {
-                if let (Some(min), Some(max)) = (min.value(), max.value()) {
-                    stats.set(Stat::Min, Precision::Exact(min.clone()));
-                    stats.set(Stat::Max, Precision::Exact(max.clone()));
-                }
-                // Cache the null count too, as computing the `Min` and `Max` statistics does.
-                if stats.get(Stat::NullCount).as_exact().is_none() {
-                    stats.set(Stat::NullCount, Precision::exact(array.invalid_count(ctx)?));
+                if !ctx.ignore_stats() {
+                    if let (Some(min), Some(max)) = (min.value(), max.value()) {
+                        stats.set(Stat::Min, Precision::Exact(min.clone()));
+                        stats.set(Stat::Max, Precision::Exact(max.clone()));
+                    }
+                    // Cache the null count too, as computing the `Min` and `Max` statistics does.
+                    if stats.get(Stat::NullCount).as_exact().is_none() {
+                        stats.set(Stat::NullCount, Precision::exact(array.invalid_count(ctx)?));
+                    }
                 }
                 return Ok(Some(bounds));
             }
@@ -178,23 +181,30 @@ fn scan_array(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ScannedB
     let primitive = array.clone().execute::<PrimitiveArray>(ctx)?;
     let mask = PrimitiveArrayExt::validity(&primitive).execute_mask(primitive.len(), ctx)?;
 
+    let cache_stats = !ctx.ignore_stats();
     let stats = array.statistics();
-    stats.set(
-        Stat::NullCount,
-        Precision::exact(primitive.len() - mask.true_count()),
-    );
+    if cache_stats {
+        stats.set(
+            Stat::NullCount,
+            Precision::exact(primitive.len() - mask.true_count()),
+        );
+    }
 
     match_each_integer_ptype!(array.dtype().as_ptype(), |P| {
         let scanned = scan(primitive.as_slice::<P>(), &mask);
-        stats.set(Stat::IsSorted, Precision::exact(scanned.is_sorted));
-        stats.set(
-            Stat::IsStrictSorted,
-            Precision::exact(scanned.is_strict_sorted),
-        );
+        if cache_stats {
+            stats.set(Stat::IsSorted, Precision::exact(scanned.is_sorted));
+            stats.set(
+                Stat::IsStrictSorted,
+                Precision::exact(scanned.is_strict_sorted),
+            );
+        }
 
         let bounds = scanned.bounds.map(|(min, max)| {
-            stats.set(Stat::Min, Precision::exact(min));
-            stats.set(Stat::Max, Precision::exact(max));
+            if cache_stats {
+                stats.set(Stat::Min, Precision::exact(min));
+                stats.set(Stat::Max, Precision::exact(max));
+            }
             IntegerBounds {
                 min: i128::from(min),
                 max: i128::from(max),
@@ -215,9 +225,76 @@ struct Scanned<P> {
     is_strict_sorted: bool,
 }
 
+/// Returns whether `slice` is in non-decreasing order (`slice[i] <= slice[i + 1]`).
+#[inline]
+pub(crate) fn is_sorted_slice<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] <= next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] <= window[1])
+}
+
+/// Returns whether `slice` is in strictly increasing order (`slice[i] < slice[i + 1]`).
+#[inline]
+pub(crate) fn is_strict_sorted_slice<P: Ord + Copy>(slice: &[P]) -> bool {
+    const CHUNK: usize = 256;
+    let mut pos = 0;
+    while pos + CHUNK < slice.len() {
+        let prev = &slice[pos..pos + CHUNK];
+        let next = &slice[pos + 1..pos + 1 + CHUNK];
+        let mut ok = true;
+        for idx in 0..CHUNK {
+            ok &= prev[idx] < next[idx];
+        }
+        if !ok {
+            return false;
+        }
+        pos += CHUNK;
+    }
+    slice[pos..].windows(2).all(|window| window[0] < window[1])
+}
+
 /// Returns the minimum and maximum of valid values and the sortedness of all elements,
 /// ordering nulls before all valid values to match the `IsSorted` and `IsStrictSorted` aggregates.
-fn scan<P: Copy + PartialOrd>(values: &[P], mask: &Mask) -> Scanned<P> {
+fn scan<P: Copy + Ord>(values: &[P], mask: &Mask) -> Scanned<P> {
+    if let Mask::AllTrue(_) = mask {
+        let Some(&first) = values.first() else {
+            return Scanned {
+                bounds: None,
+                is_sorted: true,
+                is_strict_sorted: true,
+            };
+        };
+        let mut min = first;
+        let mut max = first;
+        let mut is_sorted = true;
+        let mut is_strict_sorted = true;
+        let mut prev = first;
+        for &value in &values[1..] {
+            min = min.min(value);
+            max = max.max(value);
+            is_sorted &= prev <= value;
+            is_strict_sorted &= prev < value;
+            prev = value;
+        }
+        return Scanned {
+            bounds: Some((min, max)),
+            is_sorted,
+            is_strict_sorted,
+        };
+    }
+
     let mut elements = values.iter().enumerate().map(|(idx, &value)| {
         let valid = match mask {
             Mask::AllTrue(_) => true,
@@ -370,6 +447,13 @@ mod tests {
         );
         assert!(integer_is_sorted(&array, &mut ctx)?);
         assert!(integer_is_strict_sorted(&array, &mut ctx)?);
+
+        assert!(!ctx.without_stats(|ctx| integer_is_sorted(&array, ctx))?);
+        assert!(!ctx.without_stats(|ctx| integer_is_strict_sorted(&array, ctx))?);
+        assert_eq!(
+            ctx.without_stats(|ctx| integer_bounds(&array, ctx))?,
+            Some(IntegerBounds { min: 1, max: 3 })
+        );
         Ok(())
     }
 }

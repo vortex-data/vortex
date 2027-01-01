@@ -100,7 +100,9 @@ fn arrays_value_equal(a: &ArrayRef, b: &ArrayRef, ctx: &mut ExecutionCtx) -> Vor
 /// 5. Is all valid AND has minimum and maximum statistics that are equal.
 pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
     // Short-circuit using cached array statistics.
-    if let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(value) = array.statistics().get_as::<bool>(Stat::IsConstant)
+    {
         return Ok(value);
     }
 
@@ -116,9 +118,11 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
         .is_none()
     {
         if array.len() == 1 || array.is::<Constant>() || array.all_invalid(ctx)? {
-            array
-                .statistics()
-                .set(Stat::IsConstant, Precision::Exact(true.into()));
+            if !ctx.ignore_stats() {
+                array
+                    .statistics()
+                    .set(Stat::IsConstant, Precision::Exact(true.into()));
+            }
             return Ok(true);
         }
 
@@ -135,9 +139,11 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
     let result = result_scalar.as_bool().value().unwrap_or(false);
 
     // Cache the computed is_constant as a statistic.
-    array
-        .statistics()
-        .set(Stat::IsConstant, Precision::Exact(result.into()));
+    if !ctx.ignore_stats() {
+        array
+            .statistics()
+            .set(Stat::IsConstant, Precision::Exact(result.into()));
+    }
 
     Ok(result)
 }
@@ -145,7 +151,9 @@ pub fn is_constant(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<boo
 /// Decides whether a non-empty `batch` is constant from its statistics and validity alone, without
 /// decoding its values. Returns `None` when the values must be inspected.
 fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<bool>> {
-    if let Precision::Exact(value) = batch.statistics().get_as::<bool>(Stat::IsConstant) {
+    if !ctx.ignore_stats()
+        && let Precision::Exact(value) = batch.statistics().get_as::<bool>(Stat::IsConstant)
+    {
         return Ok(Some(value));
     }
     if batch.len() == 1 || batch.all_invalid(ctx)? {
@@ -156,15 +164,17 @@ fn batch_is_constant(batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<O
         return Ok(Some(false));
     }
 
-    let stats = batch.statistics();
-    if let Precision::Exact(min) = stats.get(Stat::Min)
-        && let Precision::Exact(max) = stats.get(Stat::Max)
-        && min == max
-        // Extrema skip NaNs even for extensions whose storage is floating point.
-        && (!has_nan_values(batch.dtype())
-            || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64))
-    {
-        return Ok(Some(true));
+    if !ctx.ignore_stats() {
+        let stats = batch.statistics();
+        if let Precision::Exact(min) = stats.get(Stat::Min)
+            && let Precision::Exact(max) = stats.get(Stat::Max)
+            && min == max
+            // Extrema skip NaNs even for extensions whose storage is floating point.
+            && (!has_nan_values(batch.dtype())
+                || stats.get_as::<u64>(Stat::NaNCount) == Precision::exact(0u64))
+        {
+            return Ok(Some(true));
+        }
     }
     Ok(None)
 }

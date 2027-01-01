@@ -195,6 +195,10 @@ impl AggregateFnVTable for Min {
             return Ok(true);
         }
 
+        if ctx.ignore_stats() {
+            return Ok(false);
+        }
+
         match batch.statistics().get_as::<u64>(Stat::NaNCount) {
             Precision::Exact(0) => {
                 // NaN-free batch: the cached NaN-skipping minimum (if any) is valid. `to_scalar`

@@ -19,6 +19,7 @@ use vortex_array::patches::Patches;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
 
 use crate::BitPacked;
 use crate::BitPackedArrayExt;
@@ -152,7 +153,10 @@ pub(crate) fn apply_patches_to_uninit_range<S: NativePType, T: NativePType, F: F
 
     let indices = patches.indices().clone().execute::<PrimitiveArray>(ctx)?;
     let values = patches.values().clone().execute::<PrimitiveArray>(ctx)?;
-    assert!(values.all_valid(ctx)?, "Patch values must be all valid");
+    vortex_ensure!(
+        ctx.without_stats(|ctx| values.all_valid(ctx))?,
+        "Patch values must be all valid"
+    );
     let values = values.as_slice::<S>();
 
     match_each_unsigned_integer_ptype!(indices.ptype(), |P| {
@@ -235,17 +239,22 @@ mod tests {
 
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ListArray;
     use vortex_array::arrays::ListViewArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::buffer::BufferHandle;
     use vortex_array::builders::ListBuilder;
     use vortex_array::builders::ListViewBuilder;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::BufferMut;
+    use vortex_buffer::ByteBuffer;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_session::VortexSession;
@@ -733,6 +742,44 @@ mod tests {
         let single_bp = encode(&single, 6);
         let single_result = unpack(&single_bp)?;
         assert_arrays_eq!(single_result, single, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_rejects_null_patch_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let validity_bools = BoolArray::from_iter([true, false]).into_array();
+        // Forge stats claiming the validity bitmap is all true.
+        validity_bools
+            .statistics()
+            .set(Stat::Min, Precision::exact(true));
+        validity_bools
+            .statistics()
+            .set(Stat::Max, Precision::exact(true));
+        let patch_values =
+            PrimitiveArray::new(buffer![100u32, 200], Validity::Array(validity_bools)).into_array();
+        let patches = Patches::new(
+            4,
+            0,
+            buffer![0u32, 2].into_array(),
+            patch_values,
+            None,
+            &mut ctx,
+        )?;
+        let bitpacked = BitPacked::try_new(
+            BufferHandle::new_host(ByteBuffer::empty()),
+            PType::U32,
+            Validity::AllValid,
+            Some(patches),
+            0,
+            4,
+            0,
+        )?;
+        let err = unpack_array(bitpacked.as_view(), &mut ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("Patch values must be all valid"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }
