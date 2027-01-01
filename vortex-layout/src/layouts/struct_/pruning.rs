@@ -144,6 +144,7 @@ mod tests {
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
@@ -154,6 +155,7 @@ mod tests {
     use vortex_expr::and;
     use vortex_expr::cast;
     use vortex_expr::checked_add;
+    use vortex_expr::compare_with_mode;
     use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::gt;
@@ -609,7 +611,12 @@ mod tests {
     #[case::parent_nulls(is_null(nested_field("int")))]
     #[case::nulls_or_bounds(or(
         is_null(nested_field("float")),
-        lt(nested_field("float"), lit(10.0f64)),
+        compare_with_mode(
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+            nested_field("float"),
+            lit(10.0f64),
+        ),
     ))]
     #[case::not_eq(not_eq(nested_field("int"), lit(0i64)))]
     #[case::narrow_cast(gt(

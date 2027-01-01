@@ -33,6 +33,7 @@ use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
@@ -42,6 +43,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_expr::Expression;
 use vortex_expr::and;
+use vortex_expr::compare_with_mode;
 use vortex_expr::eq;
 use vortex_expr::fill_null;
 use vortex_expr::get_item;
@@ -1643,7 +1645,15 @@ fn nullable_struct_with_zones(store: &Store) -> VortexResult<PlanRef> {
     ),
     0
 )]
-#[case::float_not_eq_dropped(not_eq(get_item("f", get_item("s", root())), lit(5.0f64)), 0)]
+#[case::float_not_eq_dropped(
+    compare_with_mode(
+        CompareOperator::NotEq,
+        CompareMode::TOTAL_ORDER,
+        get_item("f", get_item("s", root())),
+        lit(5.0f64)
+    ),
+    0
+)]
 #[case::bound(lt(get_item("x", get_item("s", root())), lit(10i64)), 1)]
 #[case::nested_bound(lt(get_item("x", get_item("b", get_item("s", root()))), lit(10i64)), 1)]
 #[case::float_is_nan(is_nan(get_item("f", get_item("s", root()))), 1)]

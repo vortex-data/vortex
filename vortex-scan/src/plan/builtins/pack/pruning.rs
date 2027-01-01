@@ -203,13 +203,14 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::scalar::Scalar;
     use vortex_array::scalar::ScalarValue;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_error::VortexResult;
     use vortex_expr::Expression;
     use vortex_expr::and;
     use vortex_expr::cast;
+    use vortex_expr::compare_with_mode;
     use vortex_expr::eq;
-    use vortex_expr::gt;
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::lt_eq;
@@ -231,17 +232,24 @@ mod tests {
         stats::stat(input, Max.bind(NumericalAggregateOpts::skip_nans()))
     }
 
+    fn compare_max(op: CompareOperator, input: Expression) -> Expression {
+        compare_with_mode(op, CompareMode::TOTAL_ORDER, max(input), lit(5.0f64))
+    }
+
     fn unknown() -> Expression {
         lit(Scalar::null(DType::Bool(Nullability::Nullable)))
     }
 
     #[rstest]
     #[case::widening_weakens_proof(
-        lt_eq(max(masked_input()), lit(5.0f64)),
-        lt_eq(max(root()), lit(5.0f64))
+        compare_max(CompareOperator::Lte, masked_input()),
+        compare_max(CompareOperator::Lte, root())
     )]
-    #[case::widening_strengthens_proof(gt(max(masked_input()), lit(5.0f64)), unknown())]
-    #[case::negated_clause_dropped(not(lt_eq(max(masked_input()), lit(5.0f64))), unknown())]
+    #[case::widening_strengthens_proof(compare_max(CompareOperator::Gt, masked_input()), unknown())]
+    #[case::negated_clause_dropped(
+        not(compare_max(CompareOperator::Lte, masked_input())),
+        unknown()
+    )]
     #[case::zero_nan_count(
         eq(stats::nan_count(masked_input()), lit(0u64)),
         stats::all_non_nan(root())
@@ -261,16 +269,16 @@ mod tests {
     #[case::and_with_dropped_clause_collapses(
         and(
             stats::all_non_nan(masked_input()),
-            eq(max(masked_input()), lit(5.0f64))
+            compare_max(CompareOperator::Eq, masked_input())
         ),
         unknown()
     )]
     #[case::or_with_dropped_clause_keeps_live_branch(
         or(
-            eq(max(masked_input()), lit(5.0f64)),
-            lt_eq(max(masked_input()), lit(5.0f64))
+            compare_max(CompareOperator::Eq, masked_input()),
+            compare_max(CompareOperator::Lte, masked_input())
         ),
-        lt_eq(max(root()), lit(5.0f64))
+        compare_max(CompareOperator::Lte, root())
     )]
     fn uses_only_conservative_facts_from_stored_values(
         #[case] proof: Expression,
