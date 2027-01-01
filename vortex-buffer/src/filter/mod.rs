@@ -230,7 +230,7 @@ pub fn append_filtered<T: Copy>(values: &[T], selection: Selection<'_>, out: &mu
     let true_count = selection.true_count();
     // The SIMD kernels can store one vector past the last value that they write, and the
     // branchless copy stores one value past it.
-    out.reserve(true_count + (simd::SLACK_BYTES / size_of::<T>()).max(1));
+    out.reserve(true_count + simd::slack_elems::<T>().max(1));
     let dst = out.spare_capacity_mut();
 
     let written = match selection.repr {
@@ -272,10 +272,8 @@ fn filter_slice<T: Copy>(
 
     let true_count = selection.true_count();
     // The SIMD kernels can store one vector past the last value that they write.
-    let mut out = BufferMut::<T>::with_capacity_in(
-        true_count + simd::SLACK_BYTES / size_of::<T>(),
-        allocator.clone(),
-    );
+    let mut out =
+        BufferMut::<T>::with_capacity_in(true_count + simd::slack_elems::<T>(), allocator.clone());
     let dst = out.spare_capacity_mut();
 
     let written = match selection.repr {
@@ -329,7 +327,7 @@ fn filter_slice_in_place<T: Copy>(values: &mut [T], selection: Selection<'_>) ->
 /// # Safety
 ///
 /// `bits` must select only values of `src`, and `dst` must hold every selected value plus
-/// [`SLACK_BYTES`](simd::SLACK_BYTES).
+/// [`simd::slack_elems::<T>()`].
 unsafe fn compact_bits<T: Copy>(
     src: &[T],
     bits: MaskBits<'_>,

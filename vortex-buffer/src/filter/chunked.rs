@@ -10,7 +10,7 @@ use super::Selection;
 use super::bits::MaskBits;
 use super::bits::low_bits_mask;
 use super::compact_bits;
-use super::simd::SLACK_BYTES;
+use super::simd::slack_elems;
 use crate::BitBuffer;
 use crate::Buffer;
 use crate::BufferAllocatorRef;
@@ -124,10 +124,7 @@ impl<'a, T: Copy, D: ChunkDecoder<T>> ChunkedFilter<'a, T, D> {
         Self {
             decoder,
             // The SIMD kernels can store one vector past the last value that they write.
-            values: BufferMut::with_capacity_in(
-                true_count + SLACK_BYTES / size_of::<T>(),
-                allocator.clone(),
-            ),
+            values: BufferMut::with_capacity_in(true_count + slack_elems::<T>(), allocator.clone()),
             true_count,
             written: 0,
             scratch: Scratch([const { MaybeUninit::uninit() }; FILTER_CHUNK_LEN]),
