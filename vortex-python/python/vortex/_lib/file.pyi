@@ -42,6 +42,7 @@ class VortexFile:
         expr: Expr | None = None,
         limit: int | None = None,
         indices: Array | None = None,
+        row_range: tuple[int, int] | None = None,
         batch_size: int | None = None,
         concurrency: int | None = None,
     ) -> ArrayIterator: ...
@@ -62,6 +63,7 @@ class VortexFile:
         expr: Expr | None = None,
         limit: int | None = None,
         indices: Array | None = None,
+        row_range: tuple[int, int] | None = None,
         batch_size: int | None = None,
         schema: pa.Schema | None = None,
         concurrency: int | None = None,

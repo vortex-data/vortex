@@ -34,7 +34,7 @@ use vortex_file::WriteStrategyBuilder;
 use vortex_functions::expr::in_list_of;
 use vortex_io::session::RuntimeSession;
 use vortex_io::session::RuntimeSessionExt;
-use vortex_layout::scan::repeated_scan::RepeatedScan;
+use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
@@ -43,7 +43,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
     // Initialize the file and runtime outside the measured iterations.
-    scan(&prepare(filter(MEMBERS[0])));
+    scan(prepare(filter(MEMBERS[0])));
     divan::main();
 }
 
@@ -145,17 +145,18 @@ fn filter(members: usize) -> BoundExpression {
 static PROJECTION: LazyLock<BoundExpression> =
     LazyLock::new(|| get_item("payload", root()).bind(FILE.dtype()).unwrap());
 
-fn prepare(filter: BoundExpression) -> RepeatedScan<ArrayRef> {
-    FILE.scan()
+fn prepare(filter: BoundExpression) -> ScanBuilder<ArrayRef> {
+    let builder = FILE
+        .scan()
         .unwrap()
         .with_projection(PROJECTION.clone())
-        .with_filter(filter)
-        .prepare()
-        .unwrap()
+        .with_filter(filter);
+    let splits = builder.full_file_splits().unwrap();
+    builder.with_natural_splits(splits.into())
 }
 
-fn scan(prepared: &RepeatedScan<ArrayRef>) -> ArrayRef {
-    let scan = prepared.execute_array_stream(None).unwrap();
+fn scan(builder: ScanBuilder<ArrayRef>) -> ArrayRef {
+    let scan = builder.into_array_stream().unwrap();
     RUNTIME.block_on(scan.read_all()).unwrap()
 }
 
@@ -166,8 +167,8 @@ fn in_list_scan(bencher: Bencher, members: usize) {
     // evaluates the zone maps and reads the selected payload.
     bencher
         .with_inputs(|| prepare(filter.clone()))
-        .bench_refs(|prepared| {
-            let rows = scan(prepared);
+        .bench_values(|builder| {
+            let rows = scan(builder);
             assert_eq!(rows.len(), members);
             rows
         });

@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 pub mod arrow;
+mod execute;
+pub use execute::check_row_range;
 mod filter;
 pub mod layout;
 mod limit;
 pub mod metrics;
 pub mod multi;
-pub mod repeated_scan;
 pub mod scan_builder;
 pub mod split_by;
 mod splits;

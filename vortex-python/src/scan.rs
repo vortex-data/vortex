@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use pyo3::exceptions::PyIndexError;
@@ -8,11 +9,15 @@ use pyo3::prelude::*;
 use vortex::array::ArrayRef;
 use vortex::array::VortexSessionExecute;
 use vortex::error::VortexResult;
-use vortex::layout::scan::repeated_scan::RepeatedScan;
+use vortex::expr::BoundExpression;
+use vortex::file::VortexFile;
+use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::scalar::Scalar;
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 
 use crate::current_runtime;
 use crate::error::PyVortexResult;
+use crate::file::build_scan_from_bound;
 use crate::install_module;
 use crate::iter::PyArrayIterator;
 use crate::scalar::PyScalar;
@@ -30,8 +35,30 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
 
 #[pyclass(name = "RepeatedScan", module = "vortex", frozen)]
 pub struct PyRepeatedScan {
-    pub scan: Arc<RepeatedScan<ArrayRef>>,
-    pub row_count: u64,
+    pub vxf: VortexFile,
+    pub projection: BoundExpression,
+    pub filter: Option<BoundExpression>,
+    pub limit: Option<u64>,
+    pub indices: Option<StrictSortedBuffer<u64>>,
+    pub batch_size: Option<usize>,
+    pub concurrency: Option<usize>,
+    pub natural_splits: Option<Arc<[u64]>>,
+}
+
+impl PyRepeatedScan {
+    fn scan_builder(&self, row_range: Option<Range<u64>>) -> VortexResult<ScanBuilder<ArrayRef>> {
+        build_scan_from_bound(
+            &self.vxf,
+            self.projection.clone(),
+            self.filter.clone(),
+            self.limit,
+            self.indices.clone(),
+            row_range,
+            self.batch_size,
+            self.concurrency,
+            self.natural_splits.clone(),
+        )
+    }
 }
 
 #[pymethods]
@@ -42,25 +69,27 @@ impl PyRepeatedScan {
         start: Option<u64>,
         stop: Option<u64>,
     ) -> PyVortexResult<PyArrayIterator> {
-        let row_count = slf.get().row_count;
+        let this = slf.get();
+        let row_count = this.vxf.row_count();
         let row_range = match (start, stop) {
             (Some(start), Some(stop)) => Some(start..stop),
             (Some(start), None) => Some(start..row_count),
             (None, Some(stop)) => Some(0..stop),
             (None, None) => None,
         };
+        let builder = this.scan_builder(row_range)?;
 
-        let scan = Arc::clone(&slf.get().scan);
         slf.py().detach(move || {
             let runtime = current_runtime();
             Ok(PyArrayIterator::new(Box::new(
-                scan.execute_array_iter(row_range, &runtime)?,
+                builder.into_array_iter(&runtime)?,
             )))
         })
     }
 
     fn scalar_at(slf: Bound<Self>, index: u64) -> PyVortexResult<Bound<PyScalar>> {
-        let row_count = slf.get().row_count;
+        let this = slf.get();
+        let row_count = this.vxf.row_count();
         if index >= row_count {
             return Err(PyIndexError::new_err(format!(
                 "Index out of bounds: {} >= {}",
@@ -69,11 +98,11 @@ impl PyRepeatedScan {
             .into());
         }
 
-        let scan = Arc::clone(&slf.get().scan);
+        let builder = this.scan_builder(Some(index..index + 1))?;
         let scalar = slf.py().detach(move || -> VortexResult<Option<Scalar>> {
             let session = session();
             let runtime = current_runtime();
-            for batch in scan.execute_array_iter(Some(index..index + 1), &runtime)? {
+            for batch in builder.into_array_iter(&runtime)? {
                 let array = batch?;
                 if array.is_empty() {
                     continue;
