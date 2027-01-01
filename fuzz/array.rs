@@ -36,6 +36,7 @@ use vortex_array::arrays::arbitrary::ArbitraryArrayConfig;
 use vortex_array::arrays::arbitrary::ArbitraryWith;
 use vortex_array::dtype::DType;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::scalar::Scalar;
 use vortex_btrblocks::BtrBlocksCompressor;
 #[cfg(feature = "zstd")]
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
@@ -315,12 +316,6 @@ fn aggregates(
     step: usize,
     ctx: &mut ExecutionCtx,
 ) -> VortexFuzzResult<()> {
-    if has_variant(expected.dtype()) {
-        return Ok(());
-    }
-    let options = NumericalAggregateOpts::default;
-    let low_high = min_max(expected, ctx, options());
-    same(low_high, min_max(actual, ctx, options()), "min_max", step)?;
     same(
         null_count(expected, ctx),
         null_count(actual, ctx),
@@ -333,6 +328,29 @@ fn aggregates(
         "nan_count",
         step,
     )?;
+    let scalars_equal = |l: &Scalar, r: &Scalar| {
+        l.dtype().eq_ignore_nullability(r.dtype()) && variant_scalars_equal(l, r)
+    };
+    same_by(
+        first(expected, ctx),
+        first(actual, ctx),
+        "first",
+        step,
+        scalars_equal,
+    )?;
+    same_by(
+        last(expected, ctx),
+        last(actual, ctx),
+        "last",
+        step,
+        scalars_equal,
+    )?;
+    if has_variant(expected.dtype()) {
+        return Ok(());
+    }
+    let options = NumericalAggregateOpts::default;
+    let low_high = min_max(expected, ctx, options());
+    same(low_high, min_max(actual, ctx, options()), "min_max", step)?;
     same(
         is_constant(expected, ctx),
         is_constant(actual, ctx),
@@ -344,9 +362,7 @@ fn aggregates(
         is_sorted(actual, ctx),
         "is_sorted",
         step,
-    )?;
-    same(first(expected, ctx), first(actual, ctx), "first", step)?;
-    same(last(expected, ctx), last(actual, ctx), "last", step)
+    )
 }
 
 fn has_variant(dtype: &DType) -> bool {
@@ -368,9 +384,20 @@ fn same<T: PartialEq + Debug>(
     name: &str,
     step: usize,
 ) -> VortexFuzzResult<()> {
+    same_by(expected, actual, name, step, PartialEq::eq)
+}
+
+#[expect(clippy::result_large_err)]
+fn same_by<T: Debug>(
+    expected: VortexResult<T>,
+    actual: VortexResult<T>,
+    name: &str,
+    step: usize,
+    eq: impl FnOnce(&T, &T) -> bool,
+) -> VortexFuzzResult<()> {
     let error = match (expected, actual) {
         (Err(_), Err(_)) => return Ok(()),
-        (Ok(expected), Ok(actual)) if expected == actual => return Ok(()),
+        (Ok(expected), Ok(actual)) if eq(&expected, &actual) => return Ok(()),
         (Ok(expected), Ok(actual)) => {
             vortex_err!("{name} mismatch in step {step}: {expected:?} != {actual:?}")
         }
