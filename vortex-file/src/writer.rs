@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_channel::Sender;
 use async_channel::bounded;
+use async_lock::Semaphore;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::channel::oneshot;
@@ -100,6 +101,7 @@ pub struct VortexWriteOptions {
     strategy: Option<Arc<dyn LayoutStrategy>>,
     disable_editions: bool,
     backpressure: Backpressure,
+    segment_slots: Option<Arc<Semaphore>>,
     exclude_dtype: bool,
     /// The aggregates to compute for file-level statistics, per field.
     ///
@@ -127,6 +129,7 @@ impl VortexWriteOptions {
             strategy: None,
             disable_editions: false,
             backpressure: Backpressure::with_limit(DEFAULT_BACKPRESSURE_LIMIT),
+            segment_slots: None,
             session,
             exclude_dtype: false,
             file_statistics: FileStatsSelection::new(),
@@ -165,8 +168,14 @@ impl VortexWriteOptions {
     ///
     /// By default, a write waits when pending and buffered bytes reach 128 MiB, as long as
     /// work can finish without another chunk. See [`Backpressure::ready`]. Pass
-    /// [`Backpressure::with_limit`] for a custom limit or [`Backpressure::new`] for no limit.
+    /// [`Backpressure::with_limit`] for a custom limit or [`Backpressure::new`] for no byte limit.
+    /// Without a byte limit, the sink holds at most two ordered segments, including the one
+    /// currently being written.
     pub fn with_backpressure(mut self, backpressure: Backpressure) -> Self {
+        self.segment_slots = backpressure
+            .limit()
+            .is_none()
+            .then(|| Arc::new(Semaphore::new(2)));
         self.backpressure = backpressure;
         self
     }
@@ -408,17 +417,21 @@ impl VortexWriteOptions {
 
         // Check capacity before polling the input and again with the new chunk counted as pending.
         let stream = unfold(
-            (stream, self.backpressure.clone()),
-            |(mut stream, backpressure)| async move {
-                backpressure.ready().await;
+            (
+                stream,
+                self.backpressure.clone(),
+                self.segment_slots.clone(),
+            ),
+            |(mut stream, backpressure, slots)| async move {
+                wait_for_capacity(&backpressure, slots.as_deref()).await;
                 let chunk = stream.next().await?;
                 let pending = chunk
                     .as_ref()
                     .ok()
                     .map(|array| backpressure.reserve_pending(array.nbytes()));
-                backpressure.ready().await;
+                wait_for_capacity(&backpressure, slots.as_deref()).await;
                 drop(pending);
-                Some((chunk, (stream, backpressure)))
+                Some((chunk, (stream, backpressure, slots)))
             },
         );
 
@@ -460,8 +473,11 @@ impl VortexWriteOptions {
         let mut write = Cursor::new(self.backpressure.track_output(write));
         write.write_all(ByteBuffer::copy_from(MAGIC_BYTES)).await?;
 
-        let (segments, mut recv_stream) =
-            BufferedSegmentSink::new(write.position(), self.backpressure.clone());
+        let (segments, mut recv_stream) = BufferedSegmentSink::new(
+            write.position(),
+            self.backpressure.clone(),
+            self.segment_slots,
+        );
         let segments = Arc::new(segments);
 
         // We spawn the layout future so it is driven in the background while we write the
@@ -483,16 +499,7 @@ impl VortexWriteOptions {
 
         // Flush segments in sequence order as they arrive.
         while let Some(segment) = recv_stream.next().await {
-            let (buffers, reservation) = segment.into_parts();
-            for buffer in buffers {
-                if !buffer.is_empty() {
-                    write.write_all(buffer).await?;
-                }
-            }
-
-            // The bytes are in the bytes written now, so they stop counting as buffered and in
-            // progress.
-            drop(reservation);
+            segment.write_to(&mut write).await?;
         }
 
         let (layout, segment_specs) = layout_fut.await?;
@@ -572,6 +579,7 @@ impl VortexWriteOptions {
 
         let backpressure = self.backpressure.clone();
         let deferred_metadata = self.deferred_metadata.clone();
+        let segment_slots = self.segment_slots.clone();
 
         let (abort, aborted) = oneshot::channel::<()>();
 
@@ -597,6 +605,7 @@ impl VortexWriteOptions {
             dtype,
             terminal_error: None,
             backpressure,
+            segment_slots,
             deferred_metadata,
         }
     }
@@ -780,6 +789,7 @@ pub struct Writer<W> {
     terminal_error: Option<VortexError>,
     // The byte accounting shared with the write task and the layout strategies.
     backpressure: Backpressure,
+    segment_slots: Option<Arc<Semaphore>>,
     // The metadata segments that the write adds to the footer after the last chunk.
     deferred_metadata: DeferredMetadata,
 }
@@ -791,15 +801,17 @@ impl<W> Writer<W> {
         &self.backpressure
     }
 
-    /// Waits for [`Backpressure::ready`] or until the write task stops.
+    /// Waits for room under the byte or segment limit, or until the write task stops.
     ///
     /// A caller can wait here before it produces the next chunk, so that it does not hold a chunk
     /// while the writer is full.
     pub fn ready(&self) -> impl Future<Output = ()> + Send + use<W> {
         let arrays = self.arrays.clone();
         let backpressure = self.backpressure.clone();
+        let slots = self.segment_slots.clone();
         async move {
-            let _ = select(pin!(backpressure.ready()), pin!(arrays.closed())).await;
+            let ready = wait_for_capacity(&backpressure, slots.as_deref());
+            let _ = select(pin!(ready), pin!(arrays.closed())).await;
         }
     }
 
@@ -924,6 +936,14 @@ impl<W> Writer<W> {
             Err(err) => err,
         };
         self.terminal_error.insert(err).clone()
+    }
+}
+
+async fn wait_for_capacity(backpressure: &Backpressure, slots: Option<&Semaphore>) {
+    match slots {
+        // Only the ordered segment takes a slot. Input merely waits for room.
+        Some(slots) => drop(slots.acquire().await),
+        None => backpressure.ready().await,
     }
 }
 

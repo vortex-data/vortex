@@ -120,6 +120,8 @@ impl Default for Backpressure {
 
 impl Backpressure {
     /// Creates the accounting of a write that never waits.
+    ///
+    /// File writers still cap the number of ordered segments waiting for a slow sink.
     pub fn new() -> Self {
         Self::with_limit(u64::MAX)
     }
@@ -187,6 +189,12 @@ impl Backpressure {
     /// Returns the bytes of the work in progress.
     pub fn in_progress_bytes(&self) -> u64 {
         self.write.in_progress.load(Ordering::Acquire)
+    }
+
+    /// Returns the configured limit on pending and buffered bytes, or `None` if unlimited.
+    pub fn limit(&self) -> Option<u64> {
+        let limit = self.write.limit;
+        (limit < u64::MAX).then_some(limit)
     }
 
     /// Returns the compressed bytes divided by the uncompressed bytes over all the samples of the
@@ -493,5 +501,13 @@ mod tests {
         waiter.await?;
         assert_eq!(budget.in_progress_bytes(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn limit_reports_none_when_unlimited_and_clamps_zero_to_one() {
+        assert_eq!(Backpressure::new().limit(), None);
+        assert_eq!(Backpressure::with_limit(u64::MAX).limit(), None);
+        assert_eq!(Backpressure::with_limit(0).limit(), Some(1));
+        assert_eq!(Backpressure::with_limit(10).limit(), Some(10));
     }
 }
