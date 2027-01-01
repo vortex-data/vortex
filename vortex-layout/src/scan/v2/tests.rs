@@ -993,7 +993,7 @@ async fn assert_projection_reads(
 
 #[test]
 fn partition_rows_tile_the_file_on_row_blocks() {
-    let (file_size, row_count) = (1_000u64, 100_000u64);
+    let (file_size, row_count) = (1_000u64, 4_000_000u64);
     let bytes = [0..300, 300..600, 600..1_000];
     let rows: Vec<_> = bytes
         .iter()
@@ -1011,4 +1011,23 @@ fn partition_rows_tile_the_file_on_row_blocks() {
         0..0,
         "a range inside one block owns no rows"
     );
+}
+
+/// A file of few rows, which an engine splits by bytes only when its rows are heavy, is cut on
+/// a finer grid, so that every one of an engine's partitions owns rows.
+#[test]
+fn partitions_of_a_file_of_few_rows_all_own_rows() {
+    let (file_size, row_count, partitions) = (3_200u64, 100_000u64, 32u64);
+    let rows: Vec<_> = (0..partitions)
+        .map(|partition| {
+            let bytes = partition * 100..(partition + 1) * 100;
+            super::partition_row_range(bytes, file_size, row_count)
+        })
+        .collect();
+    assert_eq!(rows[0].start, 0);
+    assert_eq!(rows[rows.len() - 1].end, row_count);
+    for pair in rows.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+    }
+    assert!(rows.iter().all(|rows| !rows.is_empty()), "{rows:?}");
 }
