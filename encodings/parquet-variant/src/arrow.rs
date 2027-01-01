@@ -88,6 +88,7 @@ use crate::extract::find_object_field_conflicts;
 use crate::shred::has_nested_variant;
 use crate::shred::nested_metadata;
 use crate::shred::prepare_unshredding;
+use crate::shred::try_promote_shadowed_fields;
 use crate::shred::visit_different_dictionaries;
 
 /// Arrow canonical extension name for Parquet Variant storage.
@@ -882,7 +883,7 @@ fn ensure_no_shadowed_residual_rows(
 }
 
 /// Parquet Variant forbids a residual object in `value` from repeating a field in `typed_value`.
-/// Merge conflicting rows into `value`
+/// Fill compatible typed fields first. Otherwise merge the conflicting rows into `value`
 /// and mask `typed_value` on those rows.
 fn resolve_shadowed_residual_rows(
     storage: ParquetVariantArray,
@@ -891,7 +892,7 @@ fn resolve_shadowed_residual_rows(
     let (Some(value), Some(typed_value)) = (storage.value(), storage.typed_value()) else {
         return Ok(storage);
     };
-    let Some((shredded_fields, residual_valid, residual, row_metadata, conflict_rows)) =
+    let Some((shredded_fields, mut residual_valid, mut residual, row_metadata, mut conflict_rows)) =
         shadowed_residual_conflicts(&storage.as_view(), typed_value, ctx)?
     else {
         return Ok(storage);
@@ -901,7 +902,31 @@ fn resolve_shadowed_residual_rows(
     }
 
     let len = value.len();
-    let conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
+    let mut conflict_mask = Mask::from_indices(len, conflict_rows.iter().copied());
+    let mut typed_value = typed_value.clone();
+    if let Some((patched, typed, promoted)) = try_promote_shadowed_fields(
+        &typed_value,
+        &row_metadata,
+        &residual,
+        &conflict_mask,
+        &conflict_rows,
+        ctx,
+    )? {
+        if promoted.true_count() == conflict_rows.len() {
+            return ParquetVariant::try_new(
+                storage.validity()?,
+                storage.metadata().clone(),
+                Some(patched),
+                Some(typed),
+            );
+        }
+        conflict_rows.retain(|&row| !promoted.value(row));
+        conflict_mask = &conflict_mask & &!promoted;
+        typed_value = typed;
+        residual = patched.execute::<VarBinViewArray>(ctx)?;
+        residual_valid = residual.validity()?.execute_mask(len, ctx)?;
+    }
+
     let residual_views = residual.resolved_views();
     let metadata_views = row_metadata.resolved_views();
     let typed_only = ParquetVariant::try_new(

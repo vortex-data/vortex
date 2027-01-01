@@ -10,8 +10,11 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
+use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::VariantArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
@@ -28,6 +31,8 @@ use super::shred;
 use super::visit_values;
 use crate::ParquetVariant;
 use crate::ParquetVariantArraySlotsExt;
+use crate::arrow::PrepareMode;
+use crate::arrow::prepare_variant_for_export_with_mode;
 
 /// Caps the total path nodes allocated while sampling, bounding memory on dynamic map keys.
 const MAX_TRACKED_NODES: usize = 16_384;
@@ -163,19 +168,7 @@ impl InferredShredding {
             super::shredding_type(schema)?;
         }
 
-        let mut root = Node::default();
-        // Seed exclusions before visiting the sample so dynamic keys in skipped objects
-        // cannot use up the node budget for other fields.
-        for path in &self.excluded {
-            let mut node = &mut root;
-            for part in path.elements() {
-                let VariantPathElement::Field(name) = part else {
-                    vortex_bail!("expected object field names in excluded Variant path {path}");
-                };
-                node = node.fields.entry(name.as_ref().to_owned()).or_default();
-            }
-            node.excluded = true;
-        }
+        let mut root = self.sample_root()?;
         let sampled = self.observe_sample(array, &mut root, ctx)?;
         let percent = self.min_presence_percent;
         let min_rows = sampled / 100 * percent + (sampled % 100 * percent).div_ceil(100);
@@ -206,6 +199,23 @@ impl InferredShredding {
         Ok(selected.dtype())
     }
 
+    fn sample_root(&self) -> VortexResult<Node> {
+        let mut root = Node::default();
+        // Seed exclusions before visiting the sample so dynamic keys in skipped objects
+        // cannot use up the node budget for other fields.
+        for path in &self.excluded {
+            let mut node = &mut root;
+            for part in path.elements() {
+                let VariantPathElement::Field(name) = part else {
+                    vortex_bail!("expected object field names in excluded Variant path {path}");
+                };
+                node = node.fields.entry(name.as_ref().to_owned()).or_default();
+            }
+            node.excluded = true;
+        }
+        Ok(root)
+    }
+
     fn observe_sample(
         &self,
         array: &ArrayRef,
@@ -233,9 +243,49 @@ impl InferredShredding {
         };
         let mut chunks = Vec::new();
         collect_shreddable_chunks(sample, &mut chunks, ctx)?;
+        let mut saw_typed = false;
+        for chunk in &chunks {
+            // Unification resolves paths shared by differently shredded chunks.
+            // Observe the resulting columns directly, without serializing the sample.
+            let storage = prepare_variant_for_export_with_mode(
+                chunk.clone(),
+                None,
+                PrepareMode::Unify,
+                None,
+                ctx,
+            )?;
+            let array = storage.as_::<ParquetVariant>();
+            let valid = array.validity()?.execute_mask(array.len(), ctx)?;
+            sampled += valid.true_count();
+            saw_typed |= array.typed_value().is_some();
+            Sample {
+                metadata: array.metadata(),
+                remaining_nodes: &mut remaining_nodes,
+                max_depth: self.max_depth,
+                ctx,
+            }
+            .observe(root, &valid, array.value(), array.typed_value(), 0)?;
+            // At the path limit the order of discovery determines which fields
+            // survive. Replay the bounded sample in row order so residual keys
+            // from later rows cannot crowd out an earlier typed field.
+            if saw_typed && remaining_nodes == 0 {
+                *root = self.sample_root()?;
+                return self.observe_plain_sample(chunks, root, ctx);
+            }
+        }
+
+        Ok(sampled)
+    }
+
+    fn observe_plain_sample(
+        &self,
+        chunks: Vec<ArrayRef>,
+        root: &mut Node,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        let mut sampled = 0;
+        let mut remaining_nodes = MAX_TRACKED_NODES;
         for chunk in chunks {
-            // Convert only the bounded sample to plain Variant so each logical
-            // row is counted once, including rows split across both children.
             let schema = chunk.dtype().clone();
             let plain = shred(chunk, &schema, ctx)?;
             let array = plain.as_::<ParquetVariant>();
@@ -245,7 +295,6 @@ impl InferredShredding {
                 root.observe(&value, 0, self.max_depth, &mut remaining_nodes)
             })?;
         }
-
         Ok(sampled)
     }
 }
@@ -347,6 +396,94 @@ struct Node {
     others: usize,
     /// The fields of the objects at this path.
     fields: BTreeMap<String, Node>,
+}
+
+/// State shared by all fields in one sample chunk.
+struct Sample<'a> {
+    metadata: &'a ArrayRef,
+    remaining_nodes: &'a mut usize,
+    max_depth: usize,
+    ctx: &'a mut ExecutionCtx,
+}
+
+impl Sample<'_> {
+    fn observe(
+        &mut self,
+        node: &mut Node,
+        valid: &Mask,
+        value: Option<&ArrayRef>,
+        typed: Option<&ArrayRef>,
+        depth: usize,
+    ) -> VortexResult<()> {
+        if node.excluded || valid.all_false() {
+            return Ok(());
+        }
+        let residual = visit_values(self.metadata, value, valid, self.ctx, |value| {
+            node.observe(&value, depth, self.max_depth, self.remaining_nodes)
+        })?;
+        let Some(typed) = typed else {
+            return Ok(());
+        };
+        let present = valid & &typed.validity()?.execute_mask(valid.len(), self.ctx)?;
+        let rows = present.true_count();
+        if rows == 0 {
+            return Ok(());
+        }
+        match typed.dtype() {
+            DType::Struct(..) => {
+                // The residual observer already counted partially shredded objects.
+                node.objects += present.clone().bitand_not(&residual).true_count();
+                if depth >= self.max_depth {
+                    return Ok(());
+                }
+                let object = typed.clone().execute::<StructArray>(self.ctx)?;
+                for (name, field) in object.names().iter().zip(object.iter_unmasked_fields()) {
+                    let mut fresh = Node::default();
+                    let (child, is_new) = match node.fields.get_mut(name.as_ref()) {
+                        Some(child) if child.excluded => continue,
+                        Some(child) => (child, false),
+                        None if *self.remaining_nodes == 0 => continue,
+                        None => {
+                            *self.remaining_nodes -= 1;
+                            (&mut fresh, true)
+                        }
+                    };
+                    let wrapper = field.clone().execute::<StructArray>(self.ctx)?;
+                    let active =
+                        &present & &wrapper.validity()?.execute_mask(valid.len(), self.ctx)?;
+                    self.observe(
+                        child,
+                        &active,
+                        wrapper.unmasked_field_by_name_opt("value"),
+                        wrapper.unmasked_field_by_name_opt("typed_value"),
+                        depth + 1,
+                    )?;
+                    // Padding and absent columns must not consume the path budget.
+                    if is_new {
+                        if fresh.objects == 0 && fresh.scalar.is_none() && fresh.others == 0 {
+                            *self.remaining_nodes += 1;
+                        } else {
+                            node.fields.insert(name.as_ref().to_owned(), fresh);
+                        }
+                    }
+                }
+            }
+            DType::Utf8(_) => {
+                // String lengths are in the views, even for out-of-line values.
+                let strings = typed.clone().execute::<VarBinViewArray>(self.ctx)?;
+                let bytes = strings
+                    .views()
+                    .iter()
+                    .zip(present.iter())
+                    .filter(|(_, valid)| *valid)
+                    .map(|(view, _)| view.len() as usize)
+                    .sum();
+                node.observe_scalar(typed.dtype().as_nullable(), rows, bytes);
+            }
+            _ => node.others += rows,
+        }
+        Ok(())
+    }
 }
 
 impl Node {

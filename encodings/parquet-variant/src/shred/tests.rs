@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+//! The suite exceeds twenty cases because dictionary ownership, ancestor
+//! validity, promotion and fallback are independent per row. Writer tests
+//! also check storage and chunk boundaries that in-memory reads cannot cover.
+
 mod unsupported;
 
 use std::sync::Arc;
@@ -146,7 +150,7 @@ fn infers_the_fields_of_one_type() -> VortexResult<()> {
 }
 
 #[test]
-fn infers_fully_typed_strings_and_preserves_duplicate_dictionary_slots() -> VortexResult<()> {
+fn infers_fully_typed_strings_without_rebuilding_the_dictionary() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
         r#"{"a":"longer than an inline view","nested":{"short":"x"}}"#,
@@ -193,6 +197,29 @@ fn infers_fully_typed_strings_and_preserves_duplicate_dictionary_slots() -> Vort
         ["x", "x", "a", "nested", "short"]
     );
     assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn inference_admits_the_same_paths_at_the_node_limit() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // The residual keys alone fill the 16,384-node budget. In row order,
+    // the recurring field is visible before most of these keys.
+    let rows = (0..128).map(|row| {
+        let keys = (0..128)
+            .map(|key| format!(r#""k{row}_{key}":1"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"event":"click",{keys}}}"#)
+    });
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values(rows));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let schema = object(&[("event", utf8())]);
+    let shredded = shred_into(raw.clone(), schema.clone())?;
+    let policy = InferredShredding::default();
+    let expected = policy.infer_schema(&raw, &mut ctx)?;
+    assert_eq!(expected, Some(schema));
+    assert_eq!(policy.infer_schema(&shredded, &mut ctx)?, expected);
     Ok(())
 }
 
@@ -355,6 +382,39 @@ fn plain_target_is_idempotent_and_nested_variant_remains_unsupported() -> Vortex
 }
 
 #[test]
+fn reuses_complete_fields_when_adding_and_dropping_siblings() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // The first row has no residual after shredding kind. Adding extra must
+    // leave it missing there and extract it from the second row.
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"kind":"one"}"#,
+        r#"{"kind":"two","extra":"x"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let narrow = object(&[("kind", utf8())]);
+    let wide = object(&[("extra", utf8()), ("kind", utf8())]);
+    let first = shred_into(raw.clone(), narrow.clone())?;
+    let kind = typed_field(&first, "kind")?;
+    let added = shred_into(first, wide.clone())?;
+    assert_eq!(shredded_names(added.clone())?, ["extra", "kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&added, "kind")?));
+    assert_arrays_eq!(
+        typed_field(&added, "extra")?,
+        get(raw.clone(), &["extra"], utf8())?,
+        &mut ctx
+    );
+    assert_arrays_eq!(added, raw, &mut ctx);
+
+    let same = shred_into(added, wide)?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&same, "kind")?));
+    let dropped = shred_into(same, narrow)?;
+    assert_eq!(shredded_names(dropped.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&dropped, "kind")?));
+    assert_arrays_eq!(shred_into(dropped, raw.dtype().clone())?, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
 fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let both = object(&[("kind", utf8()), ("extra", utf8())]);
@@ -387,8 +447,10 @@ fn demotes_a_field_missing_from_the_metadata_dictionary() -> VortexResult<()> {
     let restored = SESSION.arrow().from_arrow_array(exported, &target)?;
     assert_arrays_eq!(restored, raw, &mut ctx);
 
+    let kind = typed_field(&input, "kind")?;
     let result = shred_into(input, object(&[("kind", utf8())]))?;
     assert_eq!(shredded_names(result.clone())?, ["kind"]);
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&result, "kind")?));
     assert_arrays_eq!(
         get(result.clone(), &["extra"], utf8())?,
         get(raw.clone(), &["extra"], utf8())?,
@@ -711,8 +773,10 @@ fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> 
     let mut ctx = SESSION.create_execution_ctx();
     let raw = variants()?;
     let first = shredded()?;
+    let kind = typed_field(&first, "kind")?;
     let target = object(&[("kind", utf8()), ("mixed", utf8())]);
     let second = shred_into(first, target.clone())?;
+    assert!(ArrayRef::ptr_eq(&kind, &typed_field(&second, "kind")?));
     assert_eq!(shredded_names(second.clone())?, ["kind", "mixed"]);
     assert_arrays_eq!(second, raw, &mut ctx);
 
@@ -721,6 +785,125 @@ fn reshreds_nested_and_mixed_fields_without_losing_values() -> VortexResult<()> 
     let plain = shred_into(again, DType::Variant(Nullability::Nullable))?;
     assert!(plain.as_::<Variant>().shredded().is_none());
     assert_arrays_eq!(plain, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unification_fills_missing_leaves_without_masking_siblings() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"one","b":"keep"}"#,
+        r#"{"a":"two","b":"also keep","extra":{"n":1}}"#,
+        r#"{"b":"three"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8()), ("b", utf8())]))?;
+    let second = shred_into(raw.slice(1..3)?, object(&[("b", utf8())]))?;
+    let chunks = ChunkedArray::from_iter([first, second]).into_array();
+    let unified = unify_variant_shredding(chunks, &mut ctx)?;
+    let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(typed.all_valid(&mut ctx)?);
+    // Use plain input as a reference for both direct inference and column reuse.
+    let policy = InferredShredding::default();
+    let schema = policy.infer_schema(&raw, &mut ctx)?.unwrap();
+    assert_eq!(
+        policy.infer_schema(&unified, &mut ctx)?,
+        Some(schema.clone())
+    );
+    let reference = shred(raw.clone(), &schema, &mut ctx)?;
+    let reshredded = shred(unified.clone(), &schema, &mut ctx)?;
+    assert_arrays_eq!(reshredded, reference, &mut ctx);
+    let logical = unified.execute::<VariantArray>(&mut ctx)?.into_array();
+    assert_arrays_eq!(
+        typed_field(&logical, "a")?,
+        VarBinViewArray::from_iter_nullable_str([Some("one"), Some("two"), None]),
+        &mut ctx
+    );
+    assert_arrays_eq!(logical, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn nested_conflict_preserves_compatible_sibling_rows() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"one","b":"first","c":{"name":"x"}}"#,
+        r#"{"c":{"name":"y"},"b":"second"}"#,
+        r#"{"a":"two","b":"third"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(
+        raw.slice(0..1)?,
+        object(&[
+            ("a", utf8()),
+            ("b", utf8()),
+            ("c", object(&[("name", utf8())])),
+        ]),
+    )?;
+    let second = shred_into(raw.slice(1..3)?, object(&[("b", utf8())]))?;
+    let chunks = ChunkedArray::from_iter([first, second]).into_array();
+    let unified = unify_variant_shredding(chunks, &mut ctx)?;
+    let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(
+        typed
+            .validity()?
+            .mask_eq(&Validity::from_iter([true, false, true]), 3, &mut ctx)?
+    );
+    assert_arrays_eq!(unified, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn unrelated_leaf_residual_does_not_prevent_promotion() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":1,"b":"one"}"#,
+        r#"{"a":"next","b":"keep"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8()), ("b", utf8())]))?;
+    let second = shred_into(raw.slice(1..2)?, object(&[("b", utf8())]))?;
+    let unified = unify_variant_shredding(
+        ChunkedArray::from_iter([first, second]).into_array(),
+        &mut ctx,
+    )?;
+    assert!(
+        unified
+            .as_::<ParquetVariant>()
+            .typed_value()
+            .unwrap()
+            .all_valid(&mut ctx)?
+    );
+    let logical = unified.execute::<VariantArray>(&mut ctx)?.into_array();
+    assert_arrays_eq!(
+        typed_field(&logical, "b")?,
+        VarBinViewArray::from_iter_nullable_str([Some("one"), Some("keep")]),
+        &mut ctx
+    );
+    assert_arrays_eq!(logical, raw, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn incompatible_residual_only_masks_its_own_row() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter_values([
+        r#"{"a":"one","b":"first"}"#,
+        r#"{"a":1,"b":"second"}"#,
+        r#"{"a":"two","b":"third"}"#,
+    ]));
+    let raw = ParquetVariant::from_arrow_variant(&json_to_variant(&json)?, &SESSION.arrow())?;
+    let first = shred_into(raw.slice(0..1)?, object(&[("a", utf8()), ("b", utf8())]))?;
+    let second = shred_into(raw.slice(1..3)?, object(&[("b", utf8())]))?;
+    let chunks = ChunkedArray::from_iter([first, second]).into_array();
+    let unified = unify_variant_shredding(chunks, &mut ctx)?;
+    let typed = unified.as_::<ParquetVariant>().typed_value().unwrap();
+    assert!(
+        typed
+            .validity()?
+            .mask_eq(&Validity::from_iter([true, false, true]), 3, &mut ctx)?
+    );
+    assert_arrays_eq!(unified, raw, &mut ctx);
     Ok(())
 }
 
