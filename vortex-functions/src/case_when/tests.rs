@@ -51,6 +51,7 @@ use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::Expression;
 use vortex_expr::cast;
+use vortex_expr::checked_add;
 use vortex_expr::col;
 use vortex_expr::eq;
 use vortex_expr::gt;
@@ -1169,5 +1170,29 @@ fn test_simplify_folds_constant_when_conditions() -> VortexResult<()> {
         "cast(CASE WHEN $.p THEN $.x ELSE \"\" END as utf8?)"
     );
 
+    Ok(())
+}
+
+/// A CASE whose WHEN conditions are all null constants is a null operand, so a strict parent such
+/// as `+` returns null without executing its other, overflowing operand. Executing the array
+/// unoptimized must agree with executing the optimized expression.
+#[test]
+fn constant_null_case_nulls_strict_parent_without_optimizing_expression() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = StructArray::try_from_iter([("a", buffer![i8::MAX].into_array())])?.into_array();
+    let null_bool = lit(Scalar::null(DType::Bool(Nullability::Nullable)));
+    let expr = checked_add(
+        checked_add(col("a"), col("a")),
+        case_when_no_else(null_bool, col("a")),
+    )
+    .bind(input.dtype())?;
+    let expected = PrimitiveArray::from_option_iter([None::<i8>]);
+
+    assert_arrays_eq!(input.clone().apply_bound(&expr)?, expected, &mut ctx);
+    assert_arrays_eq!(
+        input.apply_bound(&expr.optimize_recursive()?)?,
+        expected,
+        &mut ctx
+    );
     Ok(())
 }
