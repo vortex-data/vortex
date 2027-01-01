@@ -25,13 +25,12 @@ impl TakeExecute for ALPRD {
         // values to nullable, but ALPRD stores exceptions as the non-nullable left-parts dtype.
         // Narrow them back so the patches satisfy the invariant `validate_parts` enforces. This is
         // a no-op when the take indices are non-nullable and the values already match.
-        let exceptions_dtype = taken_left_parts.dtype().as_nonnullable();
         let left_parts_exceptions = array
             .left_parts_patches()
             .map(|patches| {
                 patches
                     .take(indices, ctx)?
-                    .map(|taken| taken.map_values(|values| values.cast(exceptions_dtype.clone())))
+                    .map(|taken| taken.map_values(|values| values.assert_not_null()))
                     .transpose()
             })
             .transpose()?

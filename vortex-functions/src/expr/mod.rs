@@ -14,6 +14,7 @@ use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
+use vortex_array::scalar::StructCastMode;
 use vortex_array::scalar_fn::EmptyOptions;
 use vortex_array::scalar_fn::builtin::literal::Literal;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
@@ -610,7 +611,7 @@ pub fn in_list_of_with_mode(
                     || element.dtype().eq_ignore_nullability(&element_dtype),
                 "IN list element {element} is not of type {element_dtype}"
             );
-            element.cast(&element_dtype)
+            element.cast_with_mode(&element_dtype, StructCastMode::ByPosition)
         })
         .collect::<VortexResult<Vec<_>>>()?;
 

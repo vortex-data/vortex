@@ -79,6 +79,13 @@ def test_arrow_indices_use_scan_validation(indexed_file, indices):
         file.to_arrow(indices=indices)
 
 
+def test_scan_rejects_null_index_before_discarding_validity(indexed_file):
+    file, _ = indexed_file
+    indices = vx.array(pa.array([None], type=pa.int32()))
+    with pytest.raises(RuntimeError):
+        file.scan(indices=indices)
+
+
 @pytest.mark.parametrize("indices", [None, [], [1], [0, 2, 5, 8]])
 @pytest.mark.parametrize("batch_size", [None, 1, 3])
 @pytest.mark.parametrize("combine_chunks", [False, True])

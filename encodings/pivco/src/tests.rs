@@ -610,23 +610,13 @@ fn cast_pushdown_and_conformance() -> VortexResult<()> {
     let non_null_u8 = DType::Primitive(PType::U8, Nullability::NonNullable);
     let reduced = <Pivco as CastReduce>::cast(encoded_all_valid.as_view(), &non_null_u8)?
         .vortex_expect("AllValid nullable -> non-nullable u8 reduces");
-    assert_arrays_eq!(
-        reduced,
-        nullable_all_valid
-            .clone()
-            .into_array()
-            .cast(non_null_u8.clone())?,
-        &mut ctx
-    );
+    let expected = PrimitiveArray::from_iter(values.iter().copied()).into_array();
+    assert_arrays_eq!(reduced, expected, &mut ctx);
     let non_null_u32 = DType::Primitive(PType::U32, Nullability::NonNullable);
     let widened =
         <Pivco as CastKernel>::cast(encoded_all_valid.as_view(), &non_null_u32, &mut ctx)?
             .vortex_expect("AllValid nullable -> non-nullable u32 widens");
-    assert_arrays_eq!(
-        widened,
-        nullable_all_valid.into_array().cast(non_null_u32.clone())?,
-        &mut ctx
-    );
+    assert_arrays_eq!(widened, expected.cast(non_null_u32.clone())?, &mut ctx);
 
     // Nullable -> non-nullable cast with actual nulls returns an error.
     let with_nulls = encode(

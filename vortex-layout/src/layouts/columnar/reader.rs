@@ -28,6 +28,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
+use vortex_expr::bound::assert_not_null;
 use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
@@ -386,11 +387,16 @@ fn expand_struct_root(
     };
     let parent_is_cast = Cell::new(false);
     let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
-        if under_cast && expanded.dtype() != node.dtype() {
-            cast(expanded, node.dtype().clone())
-        } else {
-            expanded
+        if !under_cast || expanded.dtype() == node.dtype() {
+            return Ok(expanded);
         }
+
+        let converted = cast(expanded, node.dtype().clone());
+        if converted.dtype() == node.dtype() {
+            return Ok(converted);
+        }
+
+        assert_not_null(converted)
     };
 
     Ok(expr
@@ -399,7 +405,7 @@ fn expand_struct_root(
             let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: with_dtype(expanded_root.clone(), &node, under_cast),
+                    value: with_dtype(expanded_root.clone(), &node, under_cast)?,
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -441,7 +447,7 @@ fn expand_struct_root(
                     .collect();
                 let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_dtype(with_validity(selected), &node, under_cast),
+                    value: with_dtype(with_validity(selected), &node, under_cast)?,
                     changed: true,
                     order: TraversalOrder::Skip,
                 });

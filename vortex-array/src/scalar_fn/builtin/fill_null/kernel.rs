@@ -22,6 +22,7 @@ use crate::kernel::ExecuteParentKernel;
 use crate::kernel::SupportsFn;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar::Scalar;
+use crate::scalar::StructCastMode;
 use crate::scalar_fn::EmptyOptions;
 use crate::scalar_fn::ScalarFnVTableExt;
 use crate::scalar_fn::builtin::fill_null::FillNull as FillNullExpr;
@@ -108,33 +109,35 @@ pub fn short_circuit(array: &ArrayRef, fill_value: &Scalar) -> VortexResult<Opti
         return Ok(Some(array.clone()));
     }
 
-    // If the array has no nulls, fill_null is a no-op (just cast for nullability).
-    if matches!(array.validity()?, Validity::AllValid) {
-        return array.clone().cast(fill_value.dtype().clone()).map(Some);
+    match array.validity()? {
+        Validity::AllValid if fill_value.dtype().is_nullable() => Ok(Some(array.clone())),
+        Validity::AllValid => array.assert_not_null().map(Some),
+        validity if validity.definitely_all_null() => {
+            let value = fill_null_scalar(&Scalar::null(array.dtype().clone()), fill_value)?;
+            Ok(Some(ConstantArray::new(value, array.len()).into_array()))
+        }
+        _ => Ok(None),
     }
-
-    // If all values are null, replace the entire array with the fill value.
-    if array.validity()?.definitely_all_null() {
-        return Ok(Some(
-            ConstantArray::new(fill_value.clone(), array.len()).into_array(),
-        ));
-    }
-
-    Ok(None)
 }
 
-/// Fill null on a [`ConstantArray`] by replacing null scalars with the fill value,
-/// or casting non-null scalars to the fill value's dtype.
 pub(crate) fn fill_null_constant(
     array: ArrayView<Constant>,
     fill_value: &Scalar,
 ) -> VortexResult<ArrayRef> {
-    let scalar = if array.scalar().is_null() {
-        fill_value.clone()
-    } else {
-        array.scalar().cast(fill_value.dtype())?
-    };
+    let scalar = fill_null_scalar(array.scalar(), fill_value)?;
     Ok(ConstantArray::new(scalar, array.len()).into_array())
+}
+
+/// Fills a constant row or the default value of a sparse array.
+///
+/// # Errors
+///
+/// Returns an error if the selected value cannot be represented by the result dtype.
+pub fn fill_null_scalar(input: &Scalar, fill_value: &Scalar) -> VortexResult<Scalar> {
+    let dtype = FillNullExpr::output_dtype(input.dtype(), fill_value.dtype())?;
+    let value = if input.is_null() { fill_value } else { input };
+
+    value.cast_with_mode(&dtype, StructCastMode::ByPosition)
 }
 
 /// Adaptor that wraps a [`FillNullReduce`] impl as an [`ArrayParentReduceRule`].

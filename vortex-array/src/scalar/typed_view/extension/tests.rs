@@ -299,8 +299,7 @@ fn test_ext_scalar_cast_null_to_non_nullable() {
         Scalar::null(DType::Primitive(PType::I32, Nullability::Nullable)),
     );
 
-    // Cast null to non-nullable should fail
-    let result = scalar.cast(&DType::Primitive(PType::I32, Nullability::NonNullable));
+    let result = scalar.cast(&scalar.dtype().as_nonnullable());
     assert!(result.is_err());
 }
 

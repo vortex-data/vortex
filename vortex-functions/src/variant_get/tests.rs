@@ -1472,7 +1472,7 @@ fn variant_get_over_variant_pack_reduces(
     let (core, fields) = pack_over_core(complete)?;
     let packed_core = match reduced {
         Reduced::ToShredded => {
-            let core = core.cast(DType::Variant(Nullability::NonNullable))?;
+            let core = core.assert_not_null()?;
             ScalarFnArray::try_new(Unreadable.bind(EmptyOptions), [core])?.into_array()
         }
         Reduced::ToCore | Reduced::No => core.clone(),
@@ -1576,7 +1576,7 @@ fn variant_get_through_parent_mask(
     #[case] third: Option<i32>,
 ) -> VortexResult<()> {
     let (core, fields) = pack_over_core(complete)?;
-    let core = core.cast(DType::Variant(Nullability::NonNullable))?;
+    let core = core.assert_not_null()?;
     let valid = BoolArray::from_iter([true, false, true, true]).into_array();
     let input = StructArray::from_fields(&[("core", core), ("fields", fields), ("valid", valid)])?
         .into_array();

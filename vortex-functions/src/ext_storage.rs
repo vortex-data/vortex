@@ -289,7 +289,10 @@ mod tests {
         let scalar = Scalar::extension_ref(ext_dtype(Nullability::Nullable), storage_scalar);
         let constant = ConstantArray::new(scalar, 3).into_array();
         let non_nullable_dtype = DType::Extension(ext_dtype(Nullability::NonNullable));
-        let expr = ext_storage(vortex_expr::cast(root(), non_nullable_dtype));
+        let expr = ext_storage(vortex_expr::assert_not_null(vortex_expr::cast(
+            root(),
+            non_nullable_dtype,
+        )));
 
         let result = constant.apply(&expr)?;
         let mut ctx = SESSION.create_execution_ctx();

@@ -134,8 +134,7 @@ impl ExecuteParentKernel<Struct> for StructFillNullKernel {
 
 /// Fills nulls by zipping the input with a constant fill over the input validity.
 ///
-/// Reuses `zip` instead of rebuilding offsets here. The zip result is nullable like the input, so
-/// a cast gives it the nullability of the fill value. The result is lazy.
+/// The zip result is nullable like the input. A required fill makes every row valid.
 #[derive(Debug)]
 struct ZipFillNullKernel(fn(&DType) -> bool);
 
@@ -173,10 +172,12 @@ impl<V: VTable> ExecuteParentKernel<V> for ZipFillNullKernel {
         let fill = ConstantArray::new(fill_value.cast(&result_dtype)?, len).into_array();
         let is_valid = arr.validity()?.to_array(len);
 
-        Zip::try_new(arr, fill, is_valid)?
-            .into_array()
-            .cast(result_dtype)
-            .map(Some)
+        let filled = Zip::try_new(arr, fill, is_valid)?.into_array();
+        if result_dtype.is_nullable() {
+            Ok(Some(filled))
+        } else {
+            filled.assert_not_null().map(Some)
+        }
     }
 
     fn supports(

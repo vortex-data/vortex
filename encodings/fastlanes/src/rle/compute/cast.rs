@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn try_cast_rle_success() {
+    fn try_cast_rle_success() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let primitive = PrimitiveArray::new(
             Buffer::from_iter([10u8, 20, 30, 40, 50]),
@@ -120,29 +120,30 @@ mod tests {
 
         let casted = encoded
             .into_array()
-            .cast(DType::Primitive(PType::U16, Nullability::NonNullable))
-            .unwrap();
+            .cast(DType::Primitive(PType::U16, Nullability::NonNullable))?
+            .assert_not_null()?;
         assert_arrays_eq!(
             casted,
             PrimitiveArray::from_iter([10u16, 20, 30, 40, 50]),
             &mut ctx
         );
+        Ok(())
     }
 
     #[test]
-    #[should_panic]
-    fn try_cast_rle_fail() {
+    fn try_cast_rle_fail() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let primitive = PrimitiveArray::new(
             Buffer::from_iter([10u8, 20, 30, 40, 50]),
             Validity::from_iter([true, false, true, true, false]),
         );
         let encoded = rle(&primitive, &mut ctx);
-        let result = encoded
+        let casted = encoded
             .into_array()
-            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))
-            .and_then(|a| a.execute::<Canonical>(&mut ctx).map(|c| c.into_array()));
-        result.unwrap();
+            .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?
+            .assert_not_null()?;
+        assert!(casted.execute::<Canonical>(&mut ctx).is_err());
+        Ok(())
     }
 
     #[rstest]
@@ -212,11 +213,8 @@ mod tests {
         let encoded = rle(&primitive, &mut ctx).into_array();
         // Rows 1..12 are all valid, while row 0 and chunk padding (2500..3072) are null.
         let sliced = encoded.slice(1..12)?.execute::<ArrayRef>(&mut ctx)?;
-        let casted = sliced.cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
-        let expected = primitive
-            .into_array()
-            .slice(1..12)?
-            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?;
+        let casted = sliced.cast(DType::from(PType::I32))?.assert_not_null()?;
+        let expected = PrimitiveArray::from_iter([-50i32; 11]);
         assert_arrays_eq!(casted, expected, &mut ctx);
         Ok(())
     }

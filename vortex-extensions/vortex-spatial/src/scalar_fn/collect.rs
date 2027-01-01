@@ -35,7 +35,6 @@ use vortex_array::scalar_fn::TypedScalarFnInstance;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
-use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure_eq;
@@ -180,14 +179,8 @@ fn collect_list_rows(
         )
     };
 
-    let output_element_dtype = output_dtype
-        .storage_dtype()
-        .as_list_element_opt()
-        .vortex_expect("collect output storage is always a list")
-        .as_ref()
-        .clone();
     let storage = ListViewArray::try_new(
-        element_storage.cast(output_element_dtype)?,
+        element_storage.assert_not_null()?,
         offsets,
         sizes,
         validity,

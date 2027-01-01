@@ -86,6 +86,7 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Zstd;
@@ -139,52 +140,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_cast_sliced_zstd_nullable_to_nonnullable() {
+    #[rstest]
+    #[case::all_valid(Validity::AllValid)]
+    #[case::null_before_slice(Validity::from_iter([false, true, true, true, true, true]))]
+    fn test_cast_sliced_zstd_nullable_to_nonnullable(
+        #[case] validity: Validity,
+    ) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::new(
-            buffer![10u32, 20, 30, 40, 50, 60],
-            Validity::from_iter([true, true, true, true, true, true]),
-        );
-        let zstd = Zstd::from_primitive(&values, 0, 128, &mut ctx).unwrap();
-        let sliced = zstd.slice(1..5).unwrap();
-        let casted = sliced
-            .cast(DType::Primitive(PType::U32, Nullability::NonNullable))
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Primitive(PType::U32, Nullability::NonNullable)
-        );
-        // Verify the values are correct
+        let values = PrimitiveArray::new(buffer![10u32, 20, 30, 40, 50, 60], validity);
+        let encoded = Zstd::from_primitive(&values, 0, 128, &mut ctx)?;
+        let casted = encoded
+            .slice(1..5)?
+            .cast(DType::from(PType::U32))?
+            .assert_not_null()?;
+
         assert_arrays_eq!(
             casted,
             PrimitiveArray::from_iter([20u32, 30, 40, 50]),
             &mut ctx
         );
-    }
-
-    #[test]
-    fn test_cast_sliced_zstd_part_valid_to_nonnullable() {
-        let mut ctx = SESSION.create_execution_ctx();
-        let values = PrimitiveArray::from_option_iter([
-            None,
-            Some(20u32),
-            Some(30),
-            Some(40),
-            Some(50),
-            Some(60),
-        ]);
-        let zstd = Zstd::from_primitive(&values, 0, 128, &mut ctx).unwrap();
-        let sliced = zstd.slice(1..5).unwrap();
-        let casted = sliced
-            .cast(DType::Primitive(PType::U32, Nullability::NonNullable))
-            .unwrap();
-        assert_eq!(
-            casted.dtype(),
-            &DType::Primitive(PType::U32, Nullability::NonNullable)
-        );
-        let expected = PrimitiveArray::from_iter([20u32, 30, 40, 50]);
-        assert_arrays_eq!(casted, expected, &mut ctx);
+        Ok(())
     }
 
     #[rstest]

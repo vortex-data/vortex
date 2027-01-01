@@ -642,7 +642,9 @@ pub(crate) fn row_indices(
     let detach = indices.len() >= DETACHED_ROW_INDICES;
 
     let decode = move || {
-        let casted = indices.cast(DType::Primitive(PType::U64, NonNullable))?;
+        let casted = indices
+            .cast(DType::Primitive(PType::U64, NonNullable))?
+            .assert_not_null()?;
         let indices = casted
             .execute::<PrimitiveArray>(&mut session().create_execution_ctx())?
             .into_buffer::<u64>();

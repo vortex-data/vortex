@@ -209,8 +209,14 @@ mod tests {
         // Even when the field dtype is unchanged, a nullable-to-non-nullable struct cast under
         // get_item can fail on a null parent row and must not be stripped.
         let nullable_scope = scope.as_nullable();
-        let null_assert_struct =
-            lt(get_item("a", cast(root(), scope.clone())), lit(0i64)).bind(&nullable_scope)?;
+        let null_assert_struct = lt(
+            get_item(
+                "a",
+                vortex_expr::assert_not_null(cast(root(), scope.clone())),
+            ),
+            lit(0i64),
+        )
+        .bind(&nullable_scope)?;
         assert!(!is_falsified_by_file_stats(
             &null_assert_struct,
             2,

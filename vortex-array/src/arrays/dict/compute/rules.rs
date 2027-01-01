@@ -231,7 +231,7 @@ impl ArrayParentReduceRule<Dict> for DictionaryScalarFnValuesPushDownRule {
         // dtype may still be nullable. Remove that declared nullability while rebuilding the
         // dictionary, then cast its output to the function's declared dtype.
         if !signature.is_strict() && array.codes().dtype().is_nullable() {
-            let non_nullable_codes = array.codes().cast(array.codes().dtype().as_nonnullable())?;
+            let non_nullable_codes = array.codes().assert_not_null()?;
 
             // SAFETY: The validity guard proves that the codes contain no nulls. Removing their
             // declared nullability preserves every code, and `transformed_values` has one entry
