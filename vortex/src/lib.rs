@@ -344,6 +344,12 @@ pub mod encodings {
         pub use vortex_decimal_byte_parts::*;
     }
 
+    /// Composable delta integer encoding.
+    pub mod delta {
+        #[doc(no_inline)]
+        pub use vortex_delta::*;
+    }
+
     /// Elias-Fano and unary integer encodings.
     pub mod elias_fano {
         #[doc(no_inline)]

@@ -12,6 +12,7 @@ immutable = false
 [added]
 arrays = [
     "vortex.binned",
+    "vortex.delta",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
@@ -36,6 +37,7 @@ aggregates = [
 [components]
 arrays = [
     "vortex.binned",
+    "vortex.delta",
     "vortex.patched.bool",
     "vortex.patched.float",
     "vortex.patched.integer",
