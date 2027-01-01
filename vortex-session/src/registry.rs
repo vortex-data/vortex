@@ -1,46 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::hash::Hash;
+use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 
-use lasso::Key;
-use lasso::Spur;
-use lasso::ThreadedRodeo;
 use parking_lot::RwLock;
 use vortex_error::VortexExpect;
-use vortex_utils::aliases::DefaultHashBuilder;
 use vortex_utils::aliases::hash_set::HashSet;
 
-/// Global string interner for [`Id`] values.
-static INTERNER: LazyLock<ThreadedRodeo<Spur, DefaultHashBuilder>> =
-    LazyLock::new(|| ThreadedRodeo::with_hasher(DefaultHashBuilder::default()));
+use crate::interner::StringInterner;
 
-/// A lightweight, copyable identifier backed by a global string interner.
-///
-/// Used for array encoding IDs, scalar function IDs, layout IDs, and similar
-/// globally-unique string identifiers throughout Vortex. Equality and hashing
-/// are O(1) symbol comparisons.
+/// Global string interner for [`Id`] values.
+static INTERNER: StringInterner = StringInterner::new();
+
+/// A lightweight, copyable identifier. Eq and Hash are O(1)
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Id(Spur);
+pub struct Id(NonZeroU32);
 
 impl Id {
     /// Intern a string and return its `Id`.
     pub fn new(s: &str) -> Self {
-        Self(INTERNER.get_or_intern(s))
+        Self::from_index(INTERNER.intern(s, || Cow::Owned(s.to_string())))
     }
 
     /// Intern a string and return its `Id`.
     pub fn new_static(s: &'static str) -> Self {
-        Self(INTERNER.get_or_intern_static(s))
+        Self::from_index(INTERNER.intern(s, || Cow::Borrowed(s)))
+    }
+
+    fn from_index(index: u32) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(index))
     }
 
     /// Returns the id's index in the global interner.
@@ -50,15 +48,13 @@ impl Id {
     #[doc(hidden)]
     #[inline]
     pub fn index(&self) -> usize {
-        self.0.into_usize()
+        (self.0.get() - 1) as usize
     }
 
     /// Returns the interned string.
+    #[inline]
     pub fn as_str(&self) -> &str {
-        let s = INTERNER.resolve(&self.0);
-        // SAFETY: INTERNER is 'static and its arena is append-only, so resolved string
-        // pointers are stable for the lifetime of the program.
-        unsafe { &*(s as *const str) }
+        INTERNER.get(self.0.get() - 1)
     }
 }
 
