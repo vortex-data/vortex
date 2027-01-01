@@ -40,6 +40,7 @@ use crate::LayoutReaderRef;
 use crate::LazyReaderChildren;
 use crate::RowSplits;
 use crate::SplitRange;
+use crate::expr_cache::WeakExprCache;
 use crate::layouts::indexed::IndexSpec;
 use crate::layouts::indexed::IndexedLayout;
 use crate::layouts::indexed::index::IndexExactness;
@@ -67,9 +68,9 @@ pub struct IndexedReader {
     lazy_children: Arc<LazyReaderChildren>,
     /// The indexes this session can probe, each opened once.
     indexes: Vec<Arc<dyn OpenIndex>>,
-    /// Cached claims keyed by expression. `None` means no index claimed the expression, so the
-    /// lookup is not retried.
-    claims: DashMap<BoundExpression, Option<Claims>>,
+    /// Cached claims keyed by weak expression identity. `None` means no index claimed the
+    /// expression, so the lookup is not retried while the expression is live.
+    claims: WeakExprCache<Option<Claims>>,
 }
 
 /// The indexes that claimed one expression.
@@ -114,7 +115,7 @@ impl IndexedReader {
             name,
             lazy_children,
             indexes,
-            claims: DashMap::default(),
+            claims: WeakExprCache::new(),
         })
     }
 
@@ -122,24 +123,19 @@ impl IndexedReader {
         self.lazy_children.get(0)
     }
 
-    /// The claims on `expr`, planned once per expression per file.
+    /// The claims on `expr`, planned once per live expression per reader.
     ///
     /// The vacant-entry insert holds the shard lock across planning so two splits racing on the
     /// same expression plan it only once; planning only touches the child readers, never this map,
     /// so it cannot re-enter.
     fn claims(&self, expr: &BoundExpression) -> VortexResult<Option<Claims>> {
-        if let Some(cached) = self.claims.get(expr) {
-            return Ok(cached.value().clone());
-        }
+        self.claims
+            .try_get_or_insert_with(expr, || self.plan_claims(expr))
+    }
 
-        match self.claims.entry(expr.clone()) {
-            Entry::Occupied(entry) => Ok(entry.get().clone()),
-            Entry::Vacant(entry) => {
-                let claims = self.plan_claims(expr)?;
-                entry.insert(claims.clone());
-                Ok(claims)
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn cached_claims_len(&self) -> usize {
+        self.claims.len()
     }
 
     fn plan_claims(&self, expr: &BoundExpression) -> VortexResult<Option<Claims>> {

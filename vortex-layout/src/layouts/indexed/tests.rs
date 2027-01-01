@@ -1750,3 +1750,35 @@ mod fixed_superset {
         }
     }
 }
+
+#[tokio::test]
+async fn indexed_reader_evicts_dropped_claim_expressions() -> VortexResult<()> {
+    use crate::expr_cache::WeakExprCache;
+    use crate::layouts::indexed::reader::IndexedReader;
+
+    let session = session_with_exact_index();
+    let (layout, segments) = write(&session, exact_configs()).await?;
+    let reader = text_reader(&session, &layout, segments)?;
+    let indexed = reader
+        .as_any()
+        .downcast_ref::<IndexedReader>()
+        .expect("expected IndexedReader");
+    let dtype = reader.dtype().clone();
+
+    let total = WeakExprCache::<()>::EVICT_INTERVAL * 3;
+    for i in 0..total {
+        let expr = eq(root(), lit(format!("ephemeral_{i}"))).bind(&dtype)?;
+        drop(
+            reader
+                .pruning_evaluation(&(0..reader.row_count()), &expr, Mask::new_true(ROWS.len()))?
+                .await?,
+        );
+    }
+
+    assert!(
+        indexed.cached_claims_len() < total,
+        "expected dead claim entries to be evicted, found {} for {total} probes",
+        indexed.cached_claims_len(),
+    );
+    Ok(())
+}

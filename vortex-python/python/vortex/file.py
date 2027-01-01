@@ -57,7 +57,8 @@ def open(
         read the footer. Vortex cannot check that it belongs to this file, so the file must be the
         same one and must not have changed since.
     without_segment_cache : :class:`bool`
-        If true, disable the segment cache for this file, useful when memory is constrained.
+        If true, disable the segment and layout reader caches for this file, useful when memory is
+        constrained.
     segment_cache : :class:`vortex.SegmentCache` | None
         A cache shared with other files, used in place of this file's own segment cache.
         Requires ``cache_key``.
@@ -127,7 +128,8 @@ def open_readable(
         :class:`vortex.io.ReadAt` or a pyarrow file, 192 by default. Not accepted for a binary file
         object, whose reads are serialized because each one has to ``seek`` first.
     without_segment_cache : :class:`bool`
-        If true, disable the segment cache for this file, useful when memory is constrained.
+        If true, disable the segment and layout reader caches for this file, useful when memory is
+        constrained.
     segment_cache : :class:`vortex.SegmentCache` | None
         A cache shared with other files, used in place of this file's own segment cache.
         Requires ``cache_key``.
