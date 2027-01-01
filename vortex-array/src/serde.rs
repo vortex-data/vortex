@@ -101,7 +101,21 @@ impl ArrayRef {
         session: &VortexSession,
         options: &SerializeOptions,
     ) -> VortexResult<Vec<ByteBuffer>> {
-        let root = ArrayNodeFlatBuffer::try_new_with_fallback(ctx, session, self)?;
+        self.serialize_with_fallback_and_bound_filter(ctx, session, options, |_| true)
+    }
+
+    /// Like [`Self::serialize_with_fallback`], but writes cached min and max only for nodes
+    /// whose dtype passes `include_bounds`. The array and its children keep their cached
+    /// statistics.
+    pub fn serialize_with_fallback_and_bound_filter(
+        &self,
+        ctx: &ArrayContext,
+        session: &VortexSession,
+        options: &SerializeOptions,
+        include_bounds: fn(&DType) -> bool,
+    ) -> VortexResult<Vec<ByteBuffer>> {
+        let mut root = ArrayNodeFlatBuffer::try_new_with_fallback(ctx, session, self)?;
+        root.include_bounds = include_bounds;
         serialize_flatbuffer(root, options)
     }
 }
@@ -475,10 +489,26 @@ fn try_rewrite_and_build(
     Ok(None)
 }
 
+/// The cached statistics of `array` without its min and max.
+///
+/// This filters a copy, because the caller shares the cache of the array.
+fn stats_without_bounds(array: &ArrayRef) -> StatsSet {
+    array.statistics().with_typed_stats_set(|stats| {
+        stats
+            .values
+            .iter()
+            .filter(|(stat, _)| !matches!(stat, Stat::Min | Stat::Max))
+            .cloned()
+            .collect()
+    })
+}
+
 /// A utility struct for creating an [`fba::ArrayNode`] flatbuffer.
 pub struct ArrayNodeFlatBuffer<'a> {
     ctx: &'a ArrayContext,
     array: ArraySerializationTree,
+    /// Whether to write the cached min and max of a node of the given dtype.
+    include_bounds: fn(&DType) -> bool,
 }
 
 impl<'a> ArrayNodeFlatBuffer<'a> {
@@ -511,7 +541,11 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
                 n_buffers_recursive
             );
         };
-        Ok(Self { ctx, array })
+        Ok(Self {
+            ctx,
+            array,
+            include_bounds: |_| true,
+        })
     }
 
     pub fn try_write_flatbuffer<'fb>(
@@ -561,10 +595,18 @@ impl<'a> ArrayNodeFlatBuffer<'a> {
 
         let buffers = (nbuffers > 0)
             .then(|| fbb.create_vector_from_iter((0..nbuffers).map(|i| i + buffer_idx)));
+
         let statistics = array.source.statistics();
-        let stats = (!statistics.with_typed_stats_set(|stats| stats.values.is_empty()))
-            .then(|| statistics.write_flatbuffer(fbb))
-            .transpose()?;
+        let stats = if (self.include_bounds)(array.source.dtype()) {
+            (!statistics.with_typed_stats_set(|stats| stats.values.is_empty()))
+                .then(|| statistics.write_flatbuffer(fbb))
+                .transpose()?
+        } else {
+            let stats = stats_without_bounds(&array.source);
+            (!stats.is_empty())
+                .then(|| stats.write_flatbuffer(fbb))
+                .transpose()?
+        };
 
         Ok(fba::ArrayNode::create(
             fbb,
@@ -1167,6 +1209,7 @@ mod tests {
     use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::session::ArraySession;
+    use crate::stats::StatsProvider;
     use crate::test_harness::assert_decode_rejects_non_nullable;
     use crate::validity::Validity;
 
@@ -1490,6 +1533,57 @@ mod tests {
             PrimitiveArray::from_iter(0..8i32),
             &mut session.create_execution_ctx()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_skips_stored_list_bounds_but_keeps_null_count() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let bytes = PrimitiveArray::from_iter([1u8, 2]).into_array();
+        let validity = Validity::from_iter([true, false]);
+        let lists = ListArray::try_new(
+            bytes.clone(),
+            PrimitiveArray::from_iter([0u32, 1, 2]).into_array(),
+            validity.clone(),
+            &mut ctx,
+        )?;
+        let fixed = FixedSizeListArray::try_new(bytes, 1, validity, 2)?;
+
+        for array in [lists.into_array(), fixed.into_array()] {
+            let first = array.execute_scalar(0, &mut ctx)?;
+            let bound = first.into_value().expect("valid row");
+            let cache = array.statistics();
+            cache.set(Stat::Min, Precision::Exact(bound.clone()));
+            cache.set(Stat::Max, Precision::Inexact(bound));
+            cache.set(Stat::NullCount, Precision::Exact(1u64.into()));
+
+            let write_ctx = ArrayContext::empty();
+            let blob = serialize_blob(&array, &write_ctx, &SESSION)?;
+            let serialized = SerializedArray::try_from(blob)?;
+            let stats = serialized.flatbuffer().stats().expect("stored stats");
+            assert!(stats.min().is_some() && stats.max().is_some());
+
+            let read_ctx = ReadContext::new(write_ctx.to_ids());
+            let decoded = serialized.decode(array.dtype(), array.len(), &read_ctx, &SESSION)?;
+            assert!(decoded.statistics().get(Stat::Min).is_absent());
+            assert!(decoded.statistics().get(Stat::Max).is_absent());
+            assert_eq!(
+                decoded.statistics().get(Stat::NullCount),
+                Precision::Exact(1u64.into())
+            );
+
+            // Inspect the wire bytes directly. Decoding would hide a missing writer filter.
+            let buffers = array.serialize_with_fallback_and_bound_filter(
+                &write_ctx,
+                &SESSION,
+                &SerializeOptions::default(),
+                |_| false,
+            )?;
+            let tree = SerializedArray::from_array_tree(buffers[buffers.len() - 2].clone())?;
+            let stats = tree.flatbuffer().stats().expect("stored null count");
+            assert!(stats.min().is_none() && stats.max().is_none());
+            assert_eq!(stats.null_count(), Some(1));
+        }
         Ok(())
     }
 

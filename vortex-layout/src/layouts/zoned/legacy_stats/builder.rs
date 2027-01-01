@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use vortex_aggregates::min_max::supports_min_max;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -62,6 +63,7 @@ impl LegacyStatsAccumulator {
         };
         let builders = stats
             .iter()
+            .filter(|&&stat| supports_min_max(dtype) || !matches!(stat, Stat::Min | Stat::Max))
             .filter_map(|&stat| {
                 stat.dtype(dtype)
                     .map(|stat_dtype| legacy_stats_builder(stat, &stat_dtype.as_nullable()))
@@ -303,5 +305,39 @@ impl<T: ScalarTruncation> LegacyStatsArrayBuilder for TruncatedStatsBuilder<T> {
                 ArrayBuilder::finish(&mut self.is_truncated),
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rstest::rstest;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::stats::Stat;
+
+    use super::LegacyStatsAccumulator;
+
+    fn fixed_size_bytes() -> DType {
+        let byte = DType::Primitive(PType::U8, Nullability::NonNullable);
+
+        DType::FixedSizeList(Arc::new(byte), 16, Nullability::NonNullable)
+    }
+
+    #[rstest]
+    #[case::fixed_size_list(fixed_size_bytes(), false)]
+    #[case::list(DType::list(PType::U8, Nullability::NonNullable), false)]
+    #[case::primitive(DType::Primitive(PType::U8, Nullability::NonNullable), true)]
+    fn legacy_zones_bound_only_dtypes_with_extrema(
+        #[case] dtype: DType,
+        #[case] expect_bounds: bool,
+    ) {
+        let stats = LegacyStatsAccumulator::new(&dtype).stats();
+
+        assert_eq!(stats.contains(&Stat::Max), expect_bounds);
+        assert_eq!(stats.contains(&Stat::Min), expect_bounds);
+        assert!(stats.contains(&Stat::NullCount));
     }
 }

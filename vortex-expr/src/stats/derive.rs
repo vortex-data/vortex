@@ -76,7 +76,7 @@ pub fn stat_expr(
     // even when the predicate itself is well-typed. Such stats cannot be lowered later,
     // so do not reference them in the rewrite.
     aggregate_fn
-        .return_dtype(expr.dtype())
+        .state_dtype(expr.dtype())
         .is_some()
         .then(|| bound::stat(expr.clone(), aggregate_fn.clone()))
 }

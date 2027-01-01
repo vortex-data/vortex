@@ -69,7 +69,7 @@ pub(crate) fn dynamic_stats_proof(
     let mut children = Vec::new();
     for (input_idx, input) in expr.children().iter().enumerate() {
         for aggregate_fn in proof_aggregates() {
-            if aggregate_fn.return_dtype(input.dtype()).is_some() {
+            if aggregate_fn.state_dtype(input.dtype()).is_some() {
                 children.push(stat(input.clone(), aggregate_fn.clone()));
                 stats.push((input_idx, aggregate_fn));
             }

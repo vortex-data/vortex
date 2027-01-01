@@ -483,26 +483,46 @@ impl VortexSessionDefault for VortexSession {
 #[cfg(test)]
 mod test {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
+    use rstest::rstest;
+    use vortex_aggregates::stat_aggregate_fn;
+    use vortex_array::ArrayRef;
+    use vortex_array::ExecutionCtx;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::ExtensionArray;
+    use vortex_array::arrays::FixedSizeListArray;
+    use vortex_array::arrays::ListArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::extension::ExtensionArrayExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::FieldNames;
+    use vortex_array::stats::Precision;
+    use vortex_array::stats::Stat;
+    use vortex_array::stats::StatsProvider;
     use vortex_array::stream::ArrayStreamExt;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_buffer::ByteBufferMut;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::gt;
     use vortex_expr::lit;
     use vortex_expr::root;
     use vortex_file::OpenOptionsSessionExt;
+    use vortex_file::VortexFile;
     use vortex_file::WriteOptionsSessionExt;
     use vortex_file::WriteStrategyBuilder;
     use vortex_functions::expr::select;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex_layout::layouts::zoned::Zoned;
+    use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
+    use vortex_layout::layouts::zoned::writer::ZonedStrategy;
     use vortex_session::VortexSession;
+    use vortex_uuid::Uuid;
+    use vortex_uuid::UuidMetadata;
 
     use crate as vortex;
     use crate::VortexSessionDefault;
@@ -747,6 +767,113 @@ mod test {
         assert_eq!(fsb.len(), 2);
         assert_eq!(fsb.value(0), b"0123456789abcdef");
         assert_eq!(fsb.value(1), b"fedcba9876543210");
+        Ok(())
+    }
+
+    /// Caches the exact min and max of `rows`, whose first row is the least and last the greatest.
+    fn cache_bounds(rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        for (stat, row) in [(Stat::Min, 0), (Stat::Max, rows.len() - 1)] {
+            let value = rows.execute_scalar(row, ctx)?.into_value();
+            let value = value.expect("the rows fixtures hold no nulls");
+
+            rows.statistics().set(stat, Precision::Exact(value));
+        }
+
+        Ok(())
+    }
+
+    fn fixed_size_list_rows(ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let bytes = buffer![0u8..32].into_array();
+        let rows = FixedSizeListArray::try_new(bytes, 16, Validity::NonNullable, 2)?.into_array();
+        cache_bounds(&rows, ctx)?;
+
+        Ok(rows)
+    }
+
+    fn list_rows(ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let bytes = buffer![0u8..32].into_array();
+        let offsets = buffer![0u32, 16, 32].into_array();
+        let rows = ListArray::try_new(bytes, offsets, Validity::NonNullable, ctx)?.into_array();
+        cache_bounds(&rows, ctx)?;
+
+        Ok(rows)
+    }
+
+    /// UUIDs over the storage of [`fixed_size_list_rows`], which keeps its cached bounds.
+    fn uuid_rows(ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let storage = fixed_size_list_rows(ctx)?;
+        let uuids = ExtensionArray::try_new_from_vtable(Uuid, UuidMetadata::default(), storage)?;
+
+        Ok(uuids.into_array())
+    }
+
+    /// The list array of `rows`: the storage of an extension, or else `rows` itself.
+    fn list_storage(rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if !rows.dtype().is_extension() {
+            return Ok(rows.clone());
+        }
+
+        let extension = rows.clone().execute::<ExtensionArray>(ctx)?;
+
+        Ok(extension.storage_array().clone())
+    }
+
+    /// Writes `rows` as one zoned column with the default statistics and reopens the file.
+    async fn write_zoned_and_reopen(
+        session: &VortexSession,
+        rows: &ArrayRef,
+    ) -> VortexResult<VortexFile> {
+        let strategy = ZonedStrategy::new(
+            FlatLayoutStrategy::default(),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::default(),
+        );
+
+        let mut buffer = ByteBufferMut::empty();
+        session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(Arc::new(strategy))
+            .write(&mut buffer, rows.to_array_stream())
+            .await?;
+
+        session.open_options().open_buffer(buffer)
+    }
+
+    /// The same 16 bytes per row record a min and max only as a UUID. A list keeps its cached
+    /// bounds in memory, but the file stores them nowhere.
+    #[rstest]
+    #[case::uuid(uuid_rows, true)]
+    #[case::fixed_size_list(fixed_size_list_rows, false)]
+    #[case::list(list_rows, false)]
+    #[tokio::test]
+    async fn default_bounds_cover_uuids_but_not_lists(
+        #[case] rows: fn(&mut ExecutionCtx) -> VortexResult<ArrayRef>,
+        #[case] expect_bounds: bool,
+    ) -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let rows = rows(&mut ctx)?;
+
+        let file = write_zoned_and_reopen(&session, &rows).await?;
+        let (file_stats, _) = file.file_stats().expect("default file statistics").get(0);
+        let zoned = file.footer().layout().as_opt::<Zoned>();
+        let zone_aggregates = zoned.expect("root zone map").zone_maps()[0].aggregate_fns();
+        let read = file.scan()?.into_array_stream()?.read_all().await?;
+
+        let cached_lists = list_storage(&rows, &mut ctx)?;
+        let read_lists = list_storage(&read, &mut ctx)?;
+        for stat in [Stat::Min, Stat::Max] {
+            let aggregate = stat_aggregate_fn(stat).expect("min and max are aggregates");
+
+            assert_eq!(file_stats.get(&aggregate).is_exact(), expect_bounds);
+            assert_eq!(zone_aggregates.contains(&aggregate), expect_bounds);
+            assert!(read_lists.statistics().get(stat).is_absent());
+            assert!(cached_lists.statistics().get(stat).is_exact());
+        }
+
+        assert_arrays_eq!(read, rows, &mut ctx);
+
         Ok(())
     }
 }

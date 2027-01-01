@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use vortex_aggregates::min_max::supports_min_max;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarTruncation;
@@ -143,13 +144,14 @@ impl LayoutStrategy for FlatLayoutStrategy {
             _ => {}
         }
 
-        let buffers = chunk.serialize_with_fallback(
+        let buffers = chunk.serialize_with_fallback_and_bound_filter(
             ctx.array_ctx(),
             session,
             &SerializeOptions {
                 offset: 0,
                 include_padding: self.include_padding,
             },
+            supports_min_max,
         )?;
         // there is at least the flatbuffer and the length
         assert!(buffers.len() >= 2);

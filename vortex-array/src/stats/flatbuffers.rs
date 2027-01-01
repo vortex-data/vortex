@@ -129,10 +129,13 @@ impl StatsSet {
         array_dtype: &DType,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        // Older arrays and legacy file footers can contain a scalar per list element.
+        let skip_bounds = matches!(array_dtype, DType::List(..) | DType::FixedSizeList(..));
         let mut stats_set = StatsSet::default();
 
         for stat in Stat::all() {
             match stat {
+                Stat::Min | Stat::Max if skip_bounds => continue,
                 Stat::IsConstant => {
                     if let Some(is_constant) = fb.is_constant() {
                         stats_set.set(Stat::IsConstant, Precision::Exact(is_constant.into()));

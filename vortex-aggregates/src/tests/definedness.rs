@@ -555,21 +555,17 @@ fn definedness_and_nullable_accumulators_preserve_dtypes() -> VortexResult<()> {
         for batch in &batches {
             let stored = batch.dtype();
             let (partial, result) = dtypes(stored);
+            if needs_extrema(&aggregate) && !supports_min_max(stored) {
+                assert!(result.is_none());
+                assert!(aggregate.accumulator(stored).is_err());
+                assert!(aggregate.accumulator_grouped(stored).is_err());
+                continue;
+            }
             let Some(result) = result else {
                 assert!(partial.is_none(), "{aggregate} over {stored}");
                 continue;
             };
             let partial = partial.expect("supported aggregate has a partial dtype");
-
-            if needs_extrema(&aggregate) && !supports_min_max(stored) {
-                let mut acc = aggregate.accumulator(stored)?;
-                let err = acc
-                    .accumulate(batch, &mut ctx)
-                    .expect_err("no canonical list kernel");
-
-                assert!(err.to_string().contains("min_max kernel"), "{err}");
-                continue;
-            }
 
             // Nullable accumulators accept non-nullable batches with the same result.
             let mut nullable_acc = aggregate.accumulator(&stored.as_nullable())?;
