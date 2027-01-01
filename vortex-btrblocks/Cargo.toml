@@ -18,7 +18,6 @@ all-features = true
 itertools = { workspace = true }
 parking_lot = { workspace = true }
 pco = { workspace = true, optional = true }
-rand = { workspace = true }
 vortex-aggregates = { workspace = true }
 vortex-alp = { workspace = true }
 vortex-array = { workspace = true }
@@ -46,9 +45,9 @@ vortex-zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 divan = { workspace = true }
-enum-iterator = { workspace = true }
 insta = { workspace = true }
 mimalloc = { workspace = true }
+rand = { workspace = true }
 rstest = { workspace = true }
 vortex-array = { path = "../vortex-array", default-features = false, features = [
     "_test-harness",

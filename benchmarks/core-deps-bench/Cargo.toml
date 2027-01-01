@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+# Keep this crate standalone even when copied into a base commit worktree whose root Cargo.toml
+# does not list it in `workspace.exclude`.
+[workspace]
+
+[package]
+name = "vortex-core-deps-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", rev = "123162340c410ac7a051b98e6c3b8d44a4a0c8a4" }
+vortex-aggregates = { path = "../../vortex-aggregates" }
+vortex-array = { path = "../../vortex-array", features = ["_test-harness"] }
+vortex-buffer = { path = "../../vortex-buffer" }
+vortex-compressor = { path = "../../vortex-compressor" }
+vortex-error = { path = "../../vortex-error" }
+vortex-fastlanes = { path = "../../encodings/fastlanes" }
+vortex-session = { path = "../../vortex-session" }
+
+[profile.release]
+# Match root `[profile.bench]` to keep codegen comparable and compile times bounded.
+codegen-units = 16
+lto = "off"
