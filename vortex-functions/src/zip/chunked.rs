@@ -9,7 +9,9 @@ use vortex_array::IntoArray;
 use vortex_array::arrays::Chunked;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::chunked::ChunkedArrayExt;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_error::VortexResult;
+use vortex_mask::Mask;
 
 use crate::builtins::ArrayFunctions;
 use crate::zip::ZipKernel;
@@ -24,12 +26,20 @@ impl ZipKernel for Chunked {
         if_true: ArrayView<'_, Chunked>,
         if_false: &ArrayRef,
         mask: &ArrayRef,
-        _ctx: &mut ExecutionCtx,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
         let Some(if_false) = if_false.as_opt::<Chunked>() else {
             return Ok(None);
         };
         let dtype = zip_return_dtype(if_true.dtype(), if_false.dtype())?;
+        // Evaluate the mask once, like `Zip` itself. Chunks that ignore the mask would otherwise
+        // never surface its errors.
+        // Null mask entries select `if_false`, matching `Zip`'s SQL ELSE semantics.
+        let mask = mask
+            .clone()
+            .fill_null(false)?
+            .execute::<Mask>(ctx)?
+            .into_array();
         let chunks = if_true.paired_chunks(&if_false).map(|pair| {
             let pair = pair?;
             mask.slice(pair.pos)?.zip(pair.left, pair.right)
@@ -56,16 +66,22 @@ mod tests {
 
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
+    use vortex_array::RecursiveCanonical;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::Chunked;
     use vortex_array::arrays::ChunkedArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::ListViewArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::chunked::ChunkedArrayExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
@@ -207,6 +223,37 @@ mod tests {
                 .all(|chunk| chunk.dtype() == expected_list.dtype())
         );
         assert_arrays_eq!(zipped, expected_list, &mut ctx);
+        Ok(())
+    }
+
+    /// Chunks that ignore the mask still see it evaluated, so batch execution reports a failing
+    /// mask like a row read does.
+    #[test]
+    fn test_chunked_zip_evaluates_mask_for_null_chunks() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let branch = || -> VortexResult<ArrayRef> {
+            Ok(ChunkedArray::try_new(
+                vec![
+                    NullArray::new(1).into_array(),
+                    NullArray::new(1).into_array(),
+                ],
+                DType::Null,
+            )?
+            .into_array())
+        };
+        // Casting i64::MAX to i32 fails, so the mask cannot be evaluated.
+        let mask = PrimitiveArray::from_iter([i64::MAX, i64::MAX])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?
+            .compare(
+                ConstantArray::new(0i32, 2).into_array(),
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+            )?;
+        let zipped = mask.zip(branch()?, branch()?)?;
+
+        assert!(zipped.execute_scalar(0, &mut ctx).is_err());
+        assert!(zipped.execute::<RecursiveCanonical>(&mut ctx).is_err());
         Ok(())
     }
 }

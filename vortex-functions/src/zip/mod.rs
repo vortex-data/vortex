@@ -87,12 +87,12 @@ pub(crate) fn initialize(session: &VortexSession) {
     );
     kernels.register_execute_parent_kernel(Zip.id(), ListView, ZipExecuteAdaptor(ListView));
     kernels.register_execute_parent_kernel(Zip.id(), Map, ZipExecuteAdaptor(Map));
+    kernels.register_execute_parent_kernel(Zip.id(), Null, ZipExecuteAdaptor(Null));
     kernels.register_execute_parent_kernel(Zip.id(), Primitive, ZipExecuteAdaptor(Primitive));
     kernels.register_execute_parent_kernel(Zip.id(), Struct, ZipExecuteAdaptor(Struct));
     kernels.register_execute_parent_kernel(Zip.id(), VarBinView, ZipExecuteAdaptor(VarBinView));
     kernels.register_execute_parent_kernel(Zip.id(), Widen, ZipExecuteAdaptor(Widen));
     kernels.register_reduce_parent_rule(Zip, Extension, const { &ZipReduceAdaptor(Extension) });
-    kernels.register_reduce_parent_rule(Zip, Null, const { &ZipReduceAdaptor(Null) });
 }
 
 /// An expression that conditionally selects between two arrays based on a boolean mask.

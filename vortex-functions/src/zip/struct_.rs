@@ -36,10 +36,16 @@ impl ZipKernel for Struct {
             "input arrays to zip must have the same field names",
         );
 
+        // Evaluate the mask once, like `Zip` itself, rather than once per field. Fields that
+        // ignore the mask would otherwise never surface its errors.
+        // Null mask entries select `if_false`, matching `Zip`'s SQL ELSE semantics.
+        let mask = mask.clone().fill_null(false)?.execute::<Mask>(ctx)?;
+        let mask_array = mask.clone().into_array();
+
         let fields = if_true
             .iter_unmasked_fields()
             .zip(if_false.iter_unmasked_fields())
-            .map(|(t, f)| mask.zip(t.clone(), f.clone()))
+            .map(|(t, f)| mask_array.zip(t.clone(), f.clone()))
             .collect::<VortexResult<Vec<_>>>()?;
 
         let v1 = if_true.validity()?;
@@ -50,11 +56,10 @@ impl ZipKernel for Struct {
             (Validity::AllInvalid, Validity::AllInvalid) => Validity::AllInvalid,
 
             (v1, v2) => {
-                let mask_mask = mask.clone().fill_null(false)?.execute::<Mask>(ctx)?;
                 let v1m = v1.execute_mask(if_true.len(), ctx)?;
                 let v2m = v2.execute_mask(if_false.len(), ctx)?;
 
-                let combined = v1m.bitand(&mask_mask).bitor(&v2m.bitand(&mask_mask.not()));
+                let combined = v1m.bitand(&mask).bitor(&v2m.bitand(&mask.not()));
                 Validity::from_mask(
                     combined,
                     if_true.dtype().nullability() | if_false.dtype().nullability(),
@@ -73,12 +78,25 @@ impl ZipKernel for Struct {
 mod tests {
     use std::sync::LazyLock;
 
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
+    use vortex_array::RecursiveCanonical;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::NullArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldNames;
+    use vortex_array::dtype::Nullability;
+    use vortex_array::dtype::PType;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
+    use vortex_buffer::BitBuffer;
+    use vortex_error::VortexResult;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
@@ -169,5 +187,56 @@ mod tests {
         │ 40i32 │
         └───────┘
         ");
+    }
+
+    /// A struct whose fields ignore the mask still evaluates it once, so batch execution reports
+    /// a failing mask like a row read does.
+    #[test]
+    fn zip_evaluates_mask_for_mask_independent_fields() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let branch = || -> ArrayRef {
+            StructArray::new(
+                FieldNames::from_iter(["a"]),
+                vec![NullArray::new(1).into_array()],
+                1,
+                Validity::AllValid,
+            )
+            .into_array()
+        };
+        // Casting i64::MAX to i32 fails, so the mask cannot be evaluated.
+        let mask = PrimitiveArray::from_iter([i64::MAX])
+            .into_array()
+            .cast(DType::Primitive(PType::I32, Nullability::NonNullable))?
+            .compare(
+                ConstantArray::new(0i32, 1).into_array(),
+                CompareOperator::Gt,
+                CompareMode::TOTAL_ORDER,
+            )?;
+        let zipped = mask.zip(branch(), branch())?;
+
+        assert!(zipped.execute_scalar(0, &mut ctx).is_err());
+        assert!(zipped.execute::<RecursiveCanonical>(&mut ctx).is_err());
+        Ok(())
+    }
+
+    /// A struct without fields has no field zip to execute the mask, but the mask still
+    /// executes, as it does for a zip of any other encoding, so an error in it is not hidden.
+    #[test]
+    fn test_zip_no_fields_executes_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        // The validity is an array, so the cast fails when it executes, not when it is optimized.
+        let validity = Validity::Array(BoolArray::from_iter([false]).into_array());
+        let failing_mask = BoolArray::new(BitBuffer::from_iter([true]), validity)
+            .into_array()
+            .cast(DType::Bool(Nullability::NonNullable))?;
+        let no_fields =
+            || StructArray::new(FieldNames::default(), vec![], 1, Validity::NonNullable);
+
+        let result = failing_mask
+            .zip(no_fields().into_array(), no_fields().into_array())?
+            .execute::<ArrayRef>(&mut ctx);
+
+        assert!(result.is_err(), "expected the failing mask to fail the zip");
+        Ok(())
     }
 }
