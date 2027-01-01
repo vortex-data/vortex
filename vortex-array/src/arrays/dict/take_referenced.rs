@@ -84,7 +84,7 @@ enum ReferencedRows {
     },
 }
 
-fn remap_referenced<P: AsPrimitive<usize>>(
+fn remap_referenced<P: AsPrimitive<usize> + TryInto<usize>>(
     indices: &[P],
     validity: &Mask,
     len: usize,
@@ -100,7 +100,10 @@ fn remap_referenced<P: AsPrimitive<usize>>(
     // Count bits in batches so high-cardinality takes can abandon marking early.
     for (chunk_idx, chunk) in indices.chunks(chunk_size).enumerate() {
         let mut mark = |idx: P| {
-            let row = idx.as_();
+            let row: usize = idx.try_into().ok()?;
+            if row >= len {
+                return None;
+            }
             *words.get_mut(row / 64)? |= 1 << (row % 64);
             Some(())
         };
@@ -140,11 +143,13 @@ fn remap_referenced<P: AsPrimitive<usize>>(
         }
     }
     // Payloads at null positions can be out of bounds. The output validity masks their ranks.
-    let remapped = Buffer::from_trusted_len_iter(
-        indices
-            .iter()
-            .map(|idx| ranks.get(idx.as_()).copied().unwrap_or(0)),
-    );
+    let remapped = Buffer::from_trusted_len_iter(indices.iter().map(|&idx| {
+        idx.try_into()
+            .ok()
+            .and_then(|row| ranks.get(row))
+            .copied()
+            .unwrap_or(0)
+    }));
     Some(ReferencedRows::Scattered {
         rows: referenced.freeze(),
         remapped,
@@ -154,7 +159,7 @@ fn remap_referenced<P: AsPrimitive<usize>>(
 /// Samples large takes before paying for a full marking pass. The observed collisions estimate
 /// the size of a uniform index domain. Skew can change the estimate, so the gather path still
 /// counts the actual rows and bulk decode always remains a valid fallback.
-fn likely_dense<P: AsPrimitive<usize>>(
+fn likely_dense<P: AsPrimitive<usize> + TryInto<usize>>(
     indices: &[P],
     len: usize,
     limit: usize,
@@ -169,7 +174,10 @@ fn likely_dense<P: AsPrimitive<usize>>(
     let samples = indices.len().div_ceil(step);
     let mut repeats = 0;
     for &idx in indices.iter().step_by(step) {
-        let row = idx.as_();
+        let row: usize = idx.try_into().ok()?;
+        if row >= len {
+            return None;
+        }
         let word = words.get_mut(row / 64)?;
         let bit = 1 << (row % 64);
         repeats += usize::from(*word & bit != 0);

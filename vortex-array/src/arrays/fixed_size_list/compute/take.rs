@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use itertools::Itertools;
-use num_traits::AsPrimitive;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexResult;
@@ -23,6 +22,9 @@ use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::dict::TakeExecute;
+use crate::arrays::dict::try_piece_range;
+use crate::arrays::dict::validate_take_index;
+use crate::arrays::dict::validate_take_indices;
 use crate::arrays::fixed_size_list::FixedSizeListArrayExt;
 use crate::arrays::fixed_size_list::FixedSizeListArraySlotsExt;
 use crate::arrays::piecewise_sequence::constant_unsigned_usize;
@@ -31,6 +33,7 @@ use crate::arrays::primitive::PrimitiveArrayExt;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
+use crate::dtype::UnsignedPType;
 use crate::executor::ExecutionCtx;
 use crate::match_each_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
@@ -145,23 +148,17 @@ fn take_piecewise_fsl(
         )
     })?;
 
-    let starts: Vec<usize> = match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
-        starts
-            .as_slice::<S>()
-            .iter()
-            .map(|&start| start.as_())
-            .collect()
+    let starts: Vec<u64> = match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
+        unsigned_slice_as_u64(starts.as_slice::<S>())
     });
-    let lengths: Vec<usize> = match lengths {
-        Columnar::Constant(lengths) => vec![constant_unsigned_usize(&lengths); starts.len()],
+    let lengths: Vec<u64> = match lengths {
+        Columnar::Constant(lengths) => {
+            vec![u64::try_from(constant_unsigned_usize(&lengths)?)?; starts.len()]
+        }
         Columnar::Canonical(lengths) => {
             let lengths = lengths.into_primitive();
             match_each_unsigned_integer_ptype!(lengths.ptype(), |L| {
-                lengths
-                    .as_slice::<L>()
-                    .iter()
-                    .map(|&length| length.as_())
-                    .collect()
+                unsigned_slice_as_u64(lengths.as_slice::<L>())
             })
         }
     };
@@ -173,22 +170,12 @@ fn take_piecewise_fsl(
         if length == 0 {
             continue;
         }
-        let end = start
-            .checked_add(length)
-            .ok_or_else(|| vortex_err!("PiecewiseSequenceArray range overflows usize"))?;
-        if end > array_len {
-            vortex_bail!(
-                "index {} out of bounds from {} to {}",
-                end - 1,
-                0,
-                array_len
-            );
-        }
+        let range = try_piece_range(start, length, array_len)?;
         total_len = total_len
-            .checked_add(length)
+            .checked_add(range.len())
             .ok_or_else(|| vortex_err!("PiecewiseSequenceArray output length overflows usize"))?;
-        element_starts.push(u64::try_from(start * list_size)?);
-        element_lengths.push(u64::try_from(length * list_size)?);
+        element_starts.push(u64::try_from(range.start * list_size)?);
+        element_lengths.push(u64::try_from(range.len() * list_size)?);
     }
     vortex_ensure_eq!(
         total_len,
@@ -306,20 +293,12 @@ fn take_non_empty_non_degenerate_elements<I: IntegerPType>(
     let starts = indices
         .iter()
         .zip_eq(indices_validity.iter())
-        .map(|(&data_idx, is_index_valid)| {
+        .map(|(&data_idx, is_index_valid)| -> VortexResult<u64> {
             if !is_index_valid {
                 return Ok(0);
             }
 
-            let data_idx: usize = data_idx.as_();
-            if data_idx >= array_len {
-                vortex_bail!(
-                    "index {} out of bounds from {} to {}",
-                    data_idx,
-                    0,
-                    array_len
-                );
-            }
+            let data_idx = validate_take_index(data_idx, array_len)?;
             Ok((data_idx * list_size) as u64)
         })
         .process_results(|iter| iter.collect::<BufferMut<u64>>())?;
@@ -337,21 +316,11 @@ fn bounds_check_valid_indices<I: IntegerPType>(
 ) -> VortexResult<()> {
     let indices: &[I] = indices_array.as_slice::<I>();
     let indices_validity = indices_array.validity()?.execute_mask(indices.len(), ctx)?;
+    validate_take_indices(indices, &indices_validity, array_len)
+}
 
-    for (&data_idx, is_index_valid) in indices.iter().zip_eq(indices_validity.iter()) {
-        if is_index_valid {
-            let data_idx = data_idx.as_();
-            if data_idx >= array_len {
-                vortex_bail!(
-                    "index {} out of bounds from {} to {}",
-                    data_idx,
-                    0,
-                    array_len
-                );
-            }
-        }
-    }
-    Ok(())
+fn unsigned_slice_as_u64<T: UnsignedPType + Into<u64>>(slice: &[T]) -> Vec<u64> {
+    slice.iter().copied().map(Into::into).collect()
 }
 
 fn default_elements(

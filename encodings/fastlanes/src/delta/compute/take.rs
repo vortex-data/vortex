@@ -6,12 +6,14 @@ use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::dtype::IntegerPType;
 use vortex_array::match_each_integer_ptype;
 use vortex_array::match_each_unsigned_integer_ptype;
+use vortex_array::scalar::Scalar;
 use vortex_buffer::Buffer;
 use vortex_buffer::filter::ChunkDecoder;
 use vortex_error::VortexResult;
@@ -41,6 +43,14 @@ impl TakeExecute for Delta {
         indices: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        let index_validity = indices.validity()?.execute_mask(indices.len(), ctx)?;
+        if index_validity.all_false() {
+            return Ok(Some(
+                ConstantArray::new(Scalar::null(array.dtype().as_nullable()), indices.len())
+                    .into_array(),
+            ));
+        }
+
         if indices.len() * FULL_ARRAY_DECODE_RATIO > array.len() {
             let decoded = array.array().clone().execute::<PrimitiveArray>(ctx)?;
             return decoded.into_array().take(indices.clone()).map(Some);
@@ -48,7 +58,6 @@ impl TakeExecute for Delta {
 
         let validity = array.validity()?.take(indices)?;
         let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
-        let index_validity = indices.validity()?.execute_mask(indices.len(), ctx)?;
         let bases = array.bases().clone().execute::<PrimitiveArray>(ctx)?;
         let ptype = bases.ptype();
         // Deltas are decoded as unsigned; `wrapping_add` is the same for either signedness.

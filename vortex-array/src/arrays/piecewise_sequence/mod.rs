@@ -9,7 +9,6 @@
 //! arithmetic, while index arithmetic is checked.
 
 use itertools::Itertools;
-use num_traits::AsPrimitive;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::VortexExpect;
@@ -88,7 +87,7 @@ pub(crate) fn is_constant_one(multipliers: &ArrayRef) -> bool {
     )
 }
 
-pub(crate) fn constant_unsigned_usize(array: &ConstantArray) -> usize {
+pub(crate) fn constant_unsigned_usize(array: &ConstantArray) -> VortexResult<usize> {
     let pvalue = array
         .scalar()
         .as_primitive_opt()
@@ -96,10 +95,10 @@ pub(crate) fn constant_unsigned_usize(array: &ConstantArray) -> usize {
         .vortex_expect("validated PiecewiseSequence length constants are primitive");
 
     match pvalue {
-        PValue::U8(value) => value as usize,
-        PValue::U16(value) => value as usize,
-        PValue::U32(value) => value as usize,
-        PValue::U64(value) => value.as_(),
+        PValue::U8(value) => Ok(usize::from(value)),
+        PValue::U16(value) => Ok(usize::from(value)),
+        PValue::U32(value) => Ok(usize::try_from(value)?),
+        PValue::U64(value) => Ok(usize::try_from(value)?),
         _ => unreachable!("validated PiecewiseSequence length constants are unsigned"),
     }
 }

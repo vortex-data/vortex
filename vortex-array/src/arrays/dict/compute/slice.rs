@@ -5,6 +5,8 @@ use std::ops::Range;
 
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
 
 use super::select::select_codes;
 use crate::ArrayRef;
@@ -88,17 +90,28 @@ pub(super) fn slice_constant_code(
     code: &Scalar,
     len: usize,
 ) -> VortexResult<Option<ArrayRef>> {
-    let code = code.as_primitive().as_::<usize>();
-    if let Some(code) = code {
-        let values = array.values().slice(code..code + 1)?;
-        let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
-        Ok(Some(
-            DictArray::new(codes.into_array(), values).into_array(),
-        ))
-    } else {
-        Ok(Some(
+    let code = code.as_primitive();
+    match code.as_opt::<usize>() {
+        Some(Some(code)) => {
+            let end = code.checked_add(1).ok_or_else(|| {
+                vortex_err!(
+                    "index {code} out of bounds from 0 to {}",
+                    array.values().len()
+                )
+            })?;
+            let values = array.values().slice(code..end)?;
+            let codes = ConstantArray::new(Scalar::zero_value(array.codes().dtype()), len);
+            Ok(Some(
+                DictArray::new(codes.into_array(), values).into_array(),
+            ))
+        }
+        Some(None) => Ok(Some(
             ConstantArray::new(Scalar::null(array.dtype().clone()), len).into_array(),
-        ))
+        )),
+        None => vortex_bail!(
+            "index {code} out of bounds from 0 to {}",
+            array.values().len()
+        ),
     }
 }
 

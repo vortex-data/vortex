@@ -13,6 +13,7 @@ use vortex_mask::Mask;
 use super::super::contiguous_filter_range;
 use super::small_take_rank_lookup_len;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::dict::validate_take_index;
 use crate::dtype::IntegerPType;
 use crate::match_each_integer_ptype;
 
@@ -54,7 +55,7 @@ fn sequential_take_len_typed<P: IntegerPType>(
     filtered_len: usize,
 ) -> VortexResult<Option<usize>> {
     for (idx, rank) in ranks.iter().enumerate() {
-        if rank.as_() != idx {
+        if rank.to_usize() != Some(idx) {
             return Ok(None);
         }
     }
@@ -144,16 +145,7 @@ pub(in crate::arrays::filter) fn validate_rank<P: IntegerPType>(
     rank: P,
     filtered_len: usize,
 ) -> VortexResult<usize> {
-    let rank: usize = rank.as_();
-    if rank >= filtered_len {
-        vortex_bail!(
-            "index {} out of bounds from {} to {}",
-            rank,
-            0,
-            filtered_len
-        );
-    }
-    Ok(rank)
+    validate_take_index(rank, filtered_len)
 }
 
 #[inline]

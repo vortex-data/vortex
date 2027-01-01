@@ -10,9 +10,10 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_err;
 
+use crate::arrays::dict::try_piece_range;
 use crate::dtype::UnsignedPType;
 
-pub(super) fn take_slices<S: UnsignedPType, L: UnsignedPType>(
+pub(super) fn take_slices<S: UnsignedPType + Into<u64>, L: UnsignedPType + Into<u64>>(
     values: &ByteBuffer,
     byte_width: usize,
     record_count: usize,
@@ -24,7 +25,7 @@ pub(super) fn take_slices<S: UnsignedPType, L: UnsignedPType>(
     let slices = starts
         .iter()
         .zip_eq(lengths)
-        .map(|(&start, &length)| (start.as_(), length.as_()));
+        .map(|(&start, &length)| (start.into(), length.into()));
     copy_slices(
         values,
         byte_width,
@@ -35,7 +36,7 @@ pub(super) fn take_slices<S: UnsignedPType, L: UnsignedPType>(
     )
 }
 
-pub(super) fn take_slices_constant_length<S: UnsignedPType>(
+pub(super) fn take_slices_constant_length<S: UnsignedPType + Into<u64>>(
     values: &ByteBuffer,
     byte_width: usize,
     record_count: usize,
@@ -57,7 +58,7 @@ pub(super) fn take_slices_constant_length<S: UnsignedPType>(
         values,
         byte_width,
         record_count,
-        starts.iter().map(|start| (start.as_(), length)),
+        starts.iter().map(|&start| (start.into(), length as u64)),
         output_len,
         allocator,
     )
@@ -67,7 +68,7 @@ fn copy_slices(
     values: &ByteBuffer,
     byte_width: usize,
     record_count: usize,
-    slices: impl IntoIterator<Item = (usize, usize)>,
+    slices: impl IntoIterator<Item = (u64, u64)>,
     output_len: usize,
     allocator: &BufferAllocatorRef,
 ) -> VortexResult<ByteBuffer> {
@@ -92,20 +93,21 @@ fn copy_slices(
     let mut cursor = 0usize;
 
     for (start, length) in slices {
-        let end = start
-            .checked_add(length)
-            .ok_or_else(|| vortex_err!("PiecewiseSequenceArray slice end overflows usize"))?;
-        vortex_ensure!(
-            end <= record_count,
-            "PiecewiseSequenceArray slice {start}..{end} exceeds array length {record_count}"
-        );
-        // These multiplications cannot overflow because `end <= record_count` and the complete
-        // values buffer length was checked above.
-        let byte_start = start * byte_width;
-        let byte_length = length * byte_width;
+        let range = try_piece_range(start, length, record_count)?;
+        // These multiplications cannot overflow because `range.end <= record_count` and the
+        // complete values buffer length was checked above.
+        let byte_start = range.start * byte_width;
+        let byte_length = range.len() * byte_width;
         let source = &values[byte_start..][..byte_length];
-        spare[cursor..][..source.len()].write_copy_of_slice(source);
-        cursor += source.len();
+        let next_cursor = cursor
+            .checked_add(source.len())
+            .ok_or_else(|| vortex_err!("PiecewiseSequenceArray output length overflows usize"))?;
+        vortex_ensure!(
+            next_cursor <= output_byte_len,
+            "PiecewiseSequenceArray expanded byte length exceeds declared byte length",
+        );
+        spare[cursor..next_cursor].write_copy_of_slice(source);
+        cursor = next_cursor;
     }
 
     // SAFETY: The loop initialized the prefix `0..cursor` of the spare capacity.

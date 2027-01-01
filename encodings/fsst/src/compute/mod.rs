@@ -14,12 +14,14 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::dict::TakeExecute;
+use vortex_array::arrays::dict::take_index_limit;
 use vortex_array::arrays::dict::take_referenced;
 use vortex_array::arrays::list::known_offset_span;
 use vortex_array::arrays::primitive::PrimitiveArrayExt;
 use vortex_array::arrays::varbin::take_varbin;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::IntegerPType;
+use vortex_array::dtype::UnsignedPType;
 use vortex_array::match_each_unsigned_integer_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_error::VortexResult;
@@ -104,18 +106,21 @@ fn take_fits_byte_budget(
     let offsets = offsets.clone().execute::<PrimitiveArray>(ctx)?;
     let indices = indices.clone().execute::<PrimitiveArray>(ctx)?;
     let validity = indices.validity()?.execute_mask(indices.len(), ctx)?;
-    // Dispatch only on widths: offsets and valid indices are nonnegative.
+    let orig_indices_ptype = indices.ptype();
+    let limit = take_index_limit(offsets.len().saturating_sub(1), orig_indices_ptype);
+    // Dispatch only on widths: offsets are nonnegative and `limit` caps signed indices at
+    // `I::MAX + 1` so negative values never wrap into large arrays.
     let offsets = offsets.reinterpret_cast(offsets.ptype().to_unsigned());
-    let indices = indices.reinterpret_cast(indices.ptype().to_unsigned());
+    let indices = indices.reinterpret_cast(orig_indices_ptype.to_unsigned());
     Ok(match_each_unsigned_integer_ptype!(offsets.ptype(), |O| {
         let offsets = offsets.as_slice::<O>();
         match_each_unsigned_integer_ptype!(indices.ptype(), |I| {
             let indices = indices.as_slice::<I>();
             match validity.indices() {
-                AllOr::All => selected_bytes_fit(offsets, indices.iter().copied(), budget),
+                AllOr::All => selected_bytes_fit(offsets, indices.iter().copied(), limit, budget),
                 AllOr::None => true,
                 AllOr::Some(valid) => {
-                    selected_bytes_fit(offsets, valid.iter().map(|&i| indices[i]), budget)
+                    selected_bytes_fit(offsets, valid.iter().map(|&i| indices[i]), limit, budget)
                 }
             }
         })
@@ -123,13 +128,18 @@ fn take_fits_byte_budget(
 }
 
 // Count repeats before copying codes: gathering decodes each selected occurrence separately.
-fn selected_bytes_fit<O: IntegerPType, I: IntegerPType>(
+fn selected_bytes_fit<O: IntegerPType, I: UnsignedPType + Into<u64>>(
     offsets: &[O],
     mut indices: impl Iterator<Item = I>,
+    limit: u64,
     mut budget: u64,
 ) -> bool {
     indices.all(|index| {
-        let Some(index) = index.to_usize().filter(|&i| i < offsets.len() - 1) else {
+        let raw: u64 = index.into();
+        if raw >= limit {
+            return false;
+        }
+        let Ok(index) = usize::try_from(raw) else {
             return false;
         };
         let remaining = offsets[index + 1]
@@ -166,6 +176,7 @@ mod tests {
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::mask::test_mask_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
+    use vortex_array::compute::conformance::take::test_take_out_of_bounds;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::optimizer::ArrayOptimizer;
@@ -517,6 +528,20 @@ mod tests {
             test_filter_conformance(&sliced, &mut ctx);
             test_mask_conformance(&sliced, &mut ctx);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_take_fsst_out_of_bounds_returns_error() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let varbin = VarBinArray::from_iter(
+            (0..300).map(|i| Some(format!("https://example.com/item/{i:04}"))),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let compressor = fsst_train_compressor(&varbin, &mut ctx)?;
+        let array = fsst_compress(&varbin, &compressor, &mut ctx)?.into_array();
+        test_take_out_of_bounds(&array, &mut ctx);
         Ok(())
     }
 }

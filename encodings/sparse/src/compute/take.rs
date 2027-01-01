@@ -65,6 +65,7 @@ mod test {
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::compute::conformance::take::test_take_conformance;
+    use vortex_array::compute::conformance::take::test_take_out_of_bounds;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
@@ -239,5 +240,20 @@ mod test {
     ).unwrap())]
     fn test_take_sparse_conformance(#[case] sparse: SparseArray) {
         test_take_conformance(&sparse.into_array(), &mut SESSION.create_execution_ctx());
+    }
+
+    #[test]
+    fn test_take_sparse_out_of_bounds_returns_error() -> vortex_error::VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let sparse = Sparse::try_new(
+            buffer![0u32, 100, 255].into_array(),
+            buffer![1i32, 2, 3].into_array(),
+            300,
+            Scalar::from(0i32),
+            &mut ctx,
+        )?
+        .into_array();
+        test_take_out_of_bounds(&sparse, &mut ctx);
+        Ok(())
     }
 }

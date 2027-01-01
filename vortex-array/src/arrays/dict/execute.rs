@@ -40,8 +40,10 @@ use crate::arrays::VarBinViewArray;
 use crate::arrays::VariantArray;
 use crate::arrays::dict::TakeExecute;
 use crate::arrays::dict::TakeReduce;
+use crate::arrays::dict::validate_take_indices;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::variant::VariantArraySlotsExt;
+use crate::match_each_integer_ptype;
 
 /// Take from a canonical array using indices (codes), returning a new canonical array.
 ///
@@ -54,7 +56,7 @@ pub(crate) fn take_canonical(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Canonical> {
     Ok(match values {
-        CanonicalView::Null(a) => Canonical::Null(take_null(a, codes)),
+        CanonicalView::Null(a) => Canonical::Null(take_null(a, codes, ctx)?),
         CanonicalView::Bool(a) => Canonical::Bool(take_bool(a, codes, ctx)?),
         CanonicalView::Primitive(a) => Canonical::Primitive(take_primitive(a, codes, ctx)?),
         CanonicalView::Decimal(a) => Canonical::Decimal(take_decimal(a, codes, ctx)?),
@@ -62,13 +64,13 @@ pub(crate) fn take_canonical(
         CanonicalView::FixedSizeBinary(a) => {
             Canonical::FixedSizeBinary(take_fixed_size_binary(a, codes, ctx)?)
         }
-        CanonicalView::List(a) => Canonical::List(take_listview(a, codes, ctx)),
-        CanonicalView::Map(a) => Canonical::Map(take_map(a, codes, ctx)),
+        CanonicalView::List(a) => Canonical::List(take_listview(a, codes, ctx)?),
+        CanonicalView::Map(a) => Canonical::Map(take_map(a, codes, ctx)?),
         CanonicalView::FixedSizeList(a) => {
-            Canonical::FixedSizeList(take_fixed_size_list(a, codes, ctx))
+            Canonical::FixedSizeList(take_fixed_size_list(a, codes, ctx)?)
         }
-        CanonicalView::Struct(a) => Canonical::Struct(take_struct(a, codes)),
-        CanonicalView::Union(a) => Canonical::Union(take_union(a, codes)),
+        CanonicalView::Struct(a) => Canonical::Struct(take_struct(a, codes)?),
+        CanonicalView::Union(a) => Canonical::Union(take_union(a, codes)?),
         CanonicalView::Extension(a) => {
             Canonical::Extension(take_extension(a, codes, all_values_referenced, ctx)?)
         }
@@ -84,9 +86,17 @@ pub(crate) fn take_canonical(
     })
 }
 
-/// Take for NullArray is trivial - just create a new NullArray with the new length.
-fn take_null(_array: ArrayView<'_, Null>, codes: ArrayView<'_, Primitive>) -> NullArray {
-    NullArray::new(codes.len())
+/// Take for NullArray validates all non-null codes before producing the new NullArray.
+fn take_null(
+    array: ArrayView<'_, Null>,
+    codes: ArrayView<'_, Primitive>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<NullArray> {
+    let mask = codes.validity()?.execute_mask(codes.len(), ctx)?;
+    match_each_integer_ptype!(codes.ptype(), |I| {
+        validate_take_indices(codes.as_slice::<I>(), &mask, array.len())?;
+    });
+    Ok(NullArray::new(codes.len()))
 }
 
 fn take_bool(
@@ -139,66 +149,65 @@ fn take_varbinview(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<VarBinViewArray> {
     let codes_ref = codes.array();
-    Ok(<VarBinView as TakeExecute>::take(array, codes_ref, ctx)?
+    <VarBinView as TakeExecute>::take(array, codes_ref, ctx)?
         .vortex_expect("take varbinview should not return None")
-        .as_::<VarBinView>()
-        .into_owned())
+        .execute::<VarBinViewArray>(ctx)
 }
 
 fn take_listview(
     array: ArrayView<'_, ListView>,
     codes: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
-) -> ListViewArray {
+) -> VortexResult<ListViewArray> {
     let codes_ref = codes.array();
-    <ListView as TakeExecute>::take(array, codes_ref, ctx)
-        .vortex_expect("take listview execute")
+    Ok(<ListView as TakeExecute>::take(array, codes_ref, ctx)?
         .vortex_expect("ListView TakeExecute should not return None")
         .as_::<ListView>()
-        .into_owned()
+        .into_owned())
 }
 
 fn take_map(
     array: ArrayView<'_, Map>,
     codes: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
-) -> MapArray {
-    <Map as TakeExecute>::take(array, codes.array(), ctx)
-        .vortex_expect("take map execute")
+) -> VortexResult<MapArray> {
+    Ok(<Map as TakeExecute>::take(array, codes.array(), ctx)?
         .vortex_expect("Map TakeExecute should not return None")
         .as_::<Map>()
-        .into_owned()
+        .into_owned())
 }
 
 fn take_fixed_size_list(
     array: ArrayView<'_, FixedSizeList>,
     codes: ArrayView<'_, Primitive>,
     ctx: &mut ExecutionCtx,
-) -> FixedSizeListArray {
+) -> VortexResult<FixedSizeListArray> {
     let codes_ref = codes.array();
-    <FixedSizeList as TakeExecute>::take(array, codes_ref, ctx)
-        .vortex_expect("take fixed size list array")
+    <FixedSizeList as TakeExecute>::take(array, codes_ref, ctx)?
         .vortex_expect("take fixed size list should not return None")
         .execute::<FixedSizeListArray>(ctx)
-        .vortex_expect("canonicalize taken fixed size list")
 }
 
-fn take_struct(array: ArrayView<'_, Struct>, codes: ArrayView<'_, Primitive>) -> StructArray {
+fn take_struct(
+    array: ArrayView<'_, Struct>,
+    codes: ArrayView<'_, Primitive>,
+) -> VortexResult<StructArray> {
     let codes_ref = codes.array();
-    <Struct as TakeReduce>::take(array, codes_ref)
-        .vortex_expect("take struct array")
+    Ok(<Struct as TakeReduce>::take(array, codes_ref)?
         .vortex_expect("take struct should not return None")
         .as_::<Struct>()
-        .into_owned()
+        .into_owned())
 }
 
-fn take_union(array: ArrayView<'_, Union>, codes: ArrayView<'_, Primitive>) -> UnionArray {
+fn take_union(
+    array: ArrayView<'_, Union>,
+    codes: ArrayView<'_, Primitive>,
+) -> VortexResult<UnionArray> {
     let codes_ref = codes.array();
-    <Union as TakeReduce>::take(array, codes_ref)
-        .vortex_expect("take union array")
+    Ok(<Union as TakeReduce>::take(array, codes_ref)?
         .vortex_expect("take union should not return None")
         .as_::<Union>()
-        .into_owned()
+        .into_owned())
 }
 
 fn take_extension(

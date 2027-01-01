@@ -611,28 +611,33 @@ fn touched_chunk_offsets(chunk_offsets: &[usize], touched: &[usize]) -> Vec<usiz
     touched_offsets
 }
 
-fn unsigned_slice_as_usize<T: UnsignedPType>(array: &PrimitiveArray) -> Vec<usize> {
+fn unsigned_slice_as_usize<T: UnsignedPType + Into<u64>>(
+    array: &PrimitiveArray,
+) -> VortexResult<Vec<usize>> {
     array
         .as_slice::<T>()
         .iter()
-        .map(|&value| value.as_())
+        .map(|&value| Ok(usize::try_from(value.into())?))
         .collect()
 }
 
-fn contiguous_slice_ranges(starts: &PrimitiveArray, lengths: Columnar) -> (Vec<usize>, Vec<usize>) {
+fn contiguous_slice_ranges(
+    starts: &PrimitiveArray,
+    lengths: Columnar,
+) -> VortexResult<(Vec<usize>, Vec<usize>)> {
     let starts = match_each_unsigned_integer_ptype!(starts.ptype(), |S| {
-        unsigned_slice_as_usize::<S>(starts)
+        unsigned_slice_as_usize::<S>(starts)?
     });
     let lengths = match lengths {
-        Columnar::Constant(lengths) => vec![constant_unsigned_usize(&lengths); starts.len()],
+        Columnar::Constant(lengths) => vec![constant_unsigned_usize(&lengths)?; starts.len()],
         Columnar::Canonical(lengths) => {
             let lengths = lengths.into_primitive();
             match_each_unsigned_integer_ptype!(lengths.ptype(), |L| {
-                unsigned_slice_as_usize::<L>(&lengths)
+                unsigned_slice_as_usize::<L>(&lengths)?
             })
         }
     };
-    (starts, lengths)
+    Ok((starts, lengths))
 }
 
 /// Splits contiguous [`PiecewiseSequence`] runs at chunk boundaries into
@@ -643,7 +648,7 @@ fn split_piecewise_runs(
     lengths: Columnar,
     output_len: usize,
 ) -> VortexResult<Vec<(usize, usize, usize)>> {
-    let (starts, lengths) = contiguous_slice_ranges(starts, lengths);
+    let (starts, lengths) = contiguous_slice_ranges(starts, lengths)?;
     let chunk_offsets = array.chunk_offset_values();
     let array_len = array.as_ref().len();
 

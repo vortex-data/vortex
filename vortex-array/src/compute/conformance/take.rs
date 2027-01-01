@@ -9,9 +9,11 @@ use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::IntoArray as _;
 use crate::RecursiveCanonical;
+use crate::arrays::ConstantArray;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
 use crate::dtype::Nullability;
+use crate::validity::Validity;
 
 /// Test conformance of the take compute function for an array.
 ///
@@ -30,6 +32,7 @@ pub fn test_take_conformance(array: &ArrayRef, ctx: &mut ExecutionCtx) {
         test_take_selective(array, ctx);
         test_take_first_and_last(array, ctx);
         test_take_with_nullable_indices(array, ctx);
+        test_take_null_slot_out_of_bounds_ignored(array, ctx);
         test_take_repeated_indices(array, ctx);
     }
 
@@ -51,6 +54,115 @@ pub fn test_take_conformance(array: &ArrayRef, ctx: &mut ExecutionCtx) {
     if len >= 1024 {
         test_take_large_indices(array, ctx);
     }
+}
+
+/// Verifies that taking with out-of-bounds indices returns an error rather than panicking or
+/// wrapping negative signed indices into large arrays.
+pub fn test_take_out_of_bounds(array: &ArrayRef, ctx: &mut ExecutionCtx) {
+    let len = array.len();
+    assert!(
+        len > 0,
+        "test_take_out_of_bounds requires a non-empty array"
+    );
+
+    // Positive out-of-bounds index (non-null).
+    let oob = PrimitiveArray::from_iter([0u64, len as u64]).into_array();
+    assert!(
+        array
+            .take(oob)
+            .and_then(|a| a.execute::<RecursiveCanonical>(ctx))
+            .is_err(),
+        "positive out-of-bounds take index must return Err for {}",
+        array.encoding_id()
+    );
+
+    // Negative `i8` index (catches signed->unsigned wraparound when `len > i8::MAX`).
+    let neg_i8 = PrimitiveArray::from_iter([0i8, -1i8]).into_array();
+    assert!(
+        array
+            .take(neg_i8)
+            .and_then(|a| a.execute::<RecursiveCanonical>(ctx))
+            .is_err(),
+        "negative i8 take index must return Err for {}",
+        array.encoding_id()
+    );
+
+    // Nullable indices where a valid lane is out of bounds and a null lane is also out of bounds.
+    let nullable_oob = PrimitiveArray::new(
+        buffer![0i8, -1i8, -2i8],
+        Validity::from_iter([true, false, true]),
+    )
+    .into_array();
+    assert!(
+        array
+            .take(nullable_oob)
+            .and_then(|a| a.execute::<RecursiveCanonical>(ctx))
+            .is_err(),
+        "nullable valid-lane negative take index must return Err for {}",
+        array.encoding_id()
+    );
+
+    // Constant negative index (exercises DictConstantCodesKernel).
+    let const_neg = ConstantArray::new(-1i8, 2).into_array();
+    assert!(
+        array
+            .take(const_neg)
+            .and_then(|a| a.execute::<RecursiveCanonical>(ctx))
+            .is_err(),
+        "constant negative take index must return Err for {}",
+        array.encoding_id()
+    );
+}
+
+fn test_take_null_slot_out_of_bounds_ignored(array: &ArrayRef, ctx: &mut ExecutionCtx) {
+    // Garbage payloads at null index positions must be ignored without failing.
+    let indices = PrimitiveArray::new(buffer![0i8, -1i8], Validity::from_iter([true, false]));
+    let result = array
+        .take(indices.into_array())
+        .vortex_expect("take with null-slot OOB payload should construct")
+        .execute::<RecursiveCanonical>(ctx)
+        .vortex_expect("take with null-slot OOB payload should succeed")
+        .0
+        .into_array();
+    assert_eq!(result.len(), 2);
+    assert_eq!(
+        array
+            .execute_scalar(0, ctx)
+            .vortex_expect("scalar_at should succeed in conformance test")
+            .into_nullable(),
+        result
+            .execute_scalar(0, ctx)
+            .vortex_expect("scalar_at should succeed in conformance test")
+    );
+    assert!(
+        result
+            .execute_scalar(1, ctx)
+            .vortex_expect("scalar_at should succeed in conformance test")
+            .is_null()
+    );
+
+    // All-null indices with garbage payloads must also succeed.
+    let all_null = PrimitiveArray::new(buffer![-1i8, -2i8], Validity::from_iter([false, false]));
+    let result = array
+        .take(all_null.into_array())
+        .vortex_expect("take with all-null OOB payloads should construct")
+        .execute::<RecursiveCanonical>(ctx)
+        .vortex_expect("take with all-null OOB payloads should succeed")
+        .0
+        .into_array();
+    assert_eq!(result.len(), 2);
+    assert!(
+        result
+            .execute_scalar(0, ctx)
+            .vortex_expect("scalar_at should succeed in conformance test")
+            .is_null()
+    );
+    assert!(
+        result
+            .execute_scalar(1, ctx)
+            .vortex_expect("scalar_at should succeed in conformance test")
+            .is_null()
+    );
 }
 
 pub(super) fn test_take_all(array: &ArrayRef, ctx: &mut ExecutionCtx) {

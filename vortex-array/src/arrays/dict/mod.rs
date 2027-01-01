@@ -23,6 +23,9 @@ mod execute;
 mod take;
 pub use take::*;
 
+mod take_indices;
+pub use take_indices::*;
+
 mod take_referenced;
 pub use take_referenced::*;
 
