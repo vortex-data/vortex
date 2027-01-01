@@ -86,19 +86,51 @@ pub(crate) fn decode_binned(
         return Ok(Canonical::empty(array.dtype()).into_primitive());
     }
     let data = array.data();
+    let pow2 = data.is_pow2_table();
     match array.dtype().as_ptype() {
-        PType::F64 => decode_direct(array, ctx, |block, dst| block.unpack_f64(dst)),
-        PType::U64 => decode_direct(array, ctx, |block, dst| block.unpack(dst)),
-        PType::I64 if !data.is_pow2_table() => {
-            decode_direct(array, ctx, |block, dst| block.unpack_i64(dst))
+        PType::F64 => decode_direct(array, 0, ctx, |block, dst| block.unpack_f64(dst)),
+        PType::F32 => decode_direct(array, 0, ctx, |block, dst| block.unpack_f32(dst)),
+        PType::F16 => decode_direct(array, 0, ctx, |block, dst| block.unpack_f16(dst)),
+        PType::U64 => decode_direct(array, 0, ctx, |block, dst| block.unpack(dst)),
+        PType::I64 => {
+            let flip = if pow2 { 0 } else { 1u64 << 63 };
+            decode_direct::<i64>(array, flip, ctx, |block, dst| {
+                // SAFETY: `i64` and `u64` have identical size and alignment.
+                let words = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u64>(), dst.len())
+                };
+                block.unpack(words);
+            })
+        }
+        PType::U32 => decode_direct(array, 0, ctx, |block, dst| block.unpack_u32(dst)),
+        PType::I32 => {
+            let flip = if pow2 { 0 } else { 1u64 << 31 };
+            decode_direct::<i32>(array, flip, ctx, |block, dst| {
+                // SAFETY: `i32` and `u32` have identical size and alignment.
+                let words = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u32>(), dst.len())
+                };
+                block.unpack_u32(words);
+            })
+        }
+        PType::U16 => decode_direct(array, 0, ctx, |block, dst| block.unpack_u16(dst)),
+        PType::I16 => {
+            let flip = if pow2 { 0 } else { 1u64 << 15 };
+            decode_direct::<i16>(array, flip, ctx, |block, dst| {
+                // SAFETY: `i16` and `u16` have identical size and alignment.
+                let words = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), dst.len())
+                };
+                block.unpack_u16(words);
+            })
         }
         ptype => match_each_ordered_ptype!(ptype, data, |T, convert| {
             let mut scratch = Vec::new();
-            decode_blocks(array, ctx, |block, skip, dst: &mut [T]| {
-                scratch.resize(block.len(), 0);
-                block.unpack(&mut scratch);
+            decode_blocks(array, 0, ctx, |block, skip, dst: &mut [T]| {
+                scratch.resize(block.len(), 0u16);
+                block.unpack_u16(&mut scratch);
                 for (value, &q) in dst.iter_mut().zip(&scratch[skip..]) {
-                    *value = convert(q);
+                    *value = convert(u64::from(q));
                 }
             })
         }),
@@ -108,11 +140,12 @@ pub(crate) fn decode_binned(
 /// Unpack complete blocks into the final buffer. Only sliced edges need scratch space.
 fn decode_direct<T: NativePType>(
     array: ArrayView<'_, Binned>,
+    sign_flip: u64,
     ctx: &mut ExecutionCtx,
     unpack: impl Fn(&Block<'_>, &mut [T]),
 ) -> VortexResult<PrimitiveArray> {
     let mut scratch = Vec::new();
-    decode_blocks(array, ctx, |block, skip, dst| {
+    decode_blocks(array, sign_flip, ctx, |block, skip, dst| {
         if dst.len() == block.len() {
             unpack(block, dst);
         } else {
@@ -126,11 +159,12 @@ fn decode_direct<T: NativePType>(
 /// Both ID sources feed the same validated block into the typed output.
 fn decode_blocks<T: NativePType>(
     array: ArrayView<'_, Binned>,
+    sign_flip: u64,
     ctx: &mut ExecutionCtx,
     mut unpack: impl FnMut(&Block<'_>, usize, &mut [T]),
 ) -> VortexResult<PrimitiveArray> {
     let data = array.data();
-    let decoder = Decoder::new(data)?;
+    let decoder = Decoder::new_with_sign_flip(data, sign_flip)?;
     let mut out = BufferMut::<T>::zeroed_in(array.len(), ctx.allocator().clone());
     let ids = array.bin_ids().optimize_ctx(ctx)?;
     let mut visit = |b: usize, start: usize, syms: &[u8]| -> VortexResult<()> {
