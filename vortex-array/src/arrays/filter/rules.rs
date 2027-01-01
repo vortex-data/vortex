@@ -60,6 +60,9 @@ impl ArrayParentReduceRule<Filter> for FilterGetItemRule {
         parent: ScalarFnArrayView<'_, GetItem>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !GetItem::child_absorbs_get_item(array.child()) {
+            return Ok(None);
+        }
         let field = array.child().get_item(parent.options.clone())?;
         Ok(Some(field.filter(array.filter_mask().clone())?))
     }

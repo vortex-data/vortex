@@ -14,8 +14,12 @@ use vortex_session::registry::CachedId;
 use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::IntoArray;
+use crate::arrays::Chunked;
+use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
+use crate::arrays::Masked;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::Struct;
 use crate::arrays::StructArray;
 use crate::arrays::struct_::StructArrayExt;
 use crate::builtins::ArrayBuiltins;
@@ -51,6 +55,16 @@ impl GetItem {
         field_name: impl Into<FieldName>,
     ) -> VortexResult<ScalarFnArray> {
         ScalarFnArray::try_new(GetItem.bind(field_name.into()), [input])
+    }
+
+    /// Whether applying `GetItem` directly to `child` is guaranteed to reduce away into another
+    /// encoding rather than remaining a `ScalarFn(GetItem)` that `ScalarFnSliceReduceRule` or
+    /// `ScalarFilterPushdownRule` would push a surrounding `Slice` or `Filter` right back through.
+    pub(crate) fn child_absorbs_get_item(child: &ArrayRef) -> bool {
+        child.is::<Chunked>()
+            || child.is::<Struct>()
+            || child.is::<Masked>()
+            || child.is::<Constant>()
     }
 
     /// Read `field_name` out of `struct_node`, without a `get_item` node where possible.
