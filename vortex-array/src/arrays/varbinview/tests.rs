@@ -38,6 +38,18 @@ use crate::validity::Validity;
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
 #[test]
+#[should_panic(expected = "Utf8 values must be valid UTF-8")]
+fn test_from_iter_rejects_invalid_utf8() {
+    VarBinViewArray::from_iter([Some([0xf0])], DType::Utf8(Nullability::NonNullable));
+}
+
+#[test]
+fn test_from_iter_preserves_non_utf8_binary() {
+    let array = VarBinViewArray::from_iter([Some([0xf0])], DType::Binary(Nullability::NonNullable));
+    assert_eq!(array.bytes_at(0).as_slice(), &[0xf0]);
+}
+
+#[test]
 pub fn varbin_view() {
     let mut ctx = SESSION.create_execution_ctx();
     let binary_arr =

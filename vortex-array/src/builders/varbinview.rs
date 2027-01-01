@@ -190,18 +190,42 @@ impl VarBinViewBuilder {
         self.views_builder.push(view);
     }
 
+    fn validate_utf8(&self, value: &[u8]) {
+        assert!(
+            !self.dtype.is_utf8() || simdutf8::basic::from_utf8(value).is_ok(),
+            "Utf8 values must be valid UTF-8"
+        );
+    }
+
+    /// Appends a string without revalidating its UTF-8 bytes.
+    pub(crate) fn append_str(&mut self, value: &str) {
+        self.append_value_view(value.as_bytes());
+        self.nulls.append_non_null();
+    }
+
     /// Appends a value to the builder.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the builder has dtype [`DType::Utf8`] and `value` is not valid UTF-8.
     pub fn append_value<S: AsRef<[u8]>>(&mut self, value: S) {
-        self.append_value_view(value.as_ref());
+        let bytes = value.as_ref();
+        self.validate_utf8(bytes);
+        self.append_value_view(bytes);
         self.nulls.append_non_null();
     }
 
     /// Appends `n` copies of `value` as non-null entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics for invalid UTF-8 if `n` is nonzero and the builder has dtype [`DType::Utf8`].
     pub fn append_n_values<S: AsRef<[u8]>>(&mut self, value: S, n: usize) {
         if n == 0 {
             return;
         }
         let bytes = value.as_ref();
+        self.validate_utf8(bytes);
         let view = if bytes.len() <= BinaryView::MAX_INLINED_SIZE {
             BinaryView::make_view(bytes, 0, 0)
         } else {
@@ -954,7 +978,7 @@ impl ArrayBuilder for VarBinViewBuilder {
 
         match self.dtype() {
             DType::Utf8(_) => match scalar.as_utf8().value() {
-                Some(value) => self.append_value(value),
+                Some(value) => self.append_str(value),
                 None => self.append_null(),
             },
             DType::Binary(_) => match scalar.as_binary().value() {
@@ -1958,6 +1982,35 @@ mod tests {
             Some("small"),
         ]);
         assert_arrays_eq!(actual, expected, &mut ctx);
+    }
+
+    #[test]
+    #[should_panic(expected = "Utf8 values must be valid UTF-8")]
+    fn test_append_n_values_rejects_invalid_utf8() {
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            DType::Utf8(Nullability::Nullable),
+            2,
+            BufferAllocatorRef::statically_allocated(),
+        );
+        builder.append_n_values(b"longer than twelve bytes\xff", 2);
+    }
+
+    #[test]
+    fn test_append_n_values_utf8() {
+        let mut ctx = SESSION.create_execution_ctx();
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            DType::Utf8(Nullability::Nullable),
+            3,
+            BufferAllocatorRef::statically_allocated(),
+        );
+        builder.append_n_values([0xff], 0);
+        builder.append_null();
+        builder.append_n_values("café".as_bytes(), 2);
+        assert_arrays_eq!(
+            builder.finish_into_varbinview(),
+            VarBinViewArray::from_iter_nullable_str([None, Some("café"), Some("café")]),
+            &mut ctx
+        );
     }
 
     #[test]

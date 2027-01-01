@@ -615,6 +615,10 @@ impl VarBinViewData {
     }
 
     /// Accumulate an iterable set of values into our type here.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dtype` is [`DType::Utf8`] and any non-null value is not valid UTF-8.
     #[expect(
         clippy::same_name_method,
         reason = "intentionally named from_iter like Iterator::from_iter"
@@ -649,7 +653,7 @@ impl VarBinViewData {
         );
 
         for item in iter {
-            builder.append_value(item.as_ref());
+            builder.append_str(item.as_ref());
         }
 
         builder.finish_into_varbinview().into_data()
@@ -668,7 +672,7 @@ impl VarBinViewData {
         for item in iter {
             match item {
                 None => builder.append_null(),
-                Some(v) => builder.append_value(v.as_ref()),
+                Some(v) => builder.append_str(v.as_ref()),
             }
         }
 
@@ -739,6 +743,10 @@ impl Array<VarBinView> {
     }
 
     /// Construct a `VarBinViewArray` from an iterator of optional byte slices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dtype` is [`DType::Utf8`] and any non-null value is not valid UTF-8.
     #[expect(
         clippy::same_name_method,
         reason = "intentionally named from_iter like Iterator::from_iter"
@@ -770,7 +778,7 @@ impl Array<VarBinView> {
             BufferAllocatorRef::statically_allocated(),
         );
         for value in iter {
-            builder.append_value(value.as_ref());
+            builder.append_str(value.as_ref());
         }
         builder.finish_into_varbinview()
     }
@@ -786,7 +794,7 @@ impl Array<VarBinView> {
         );
         for value in iter {
             match value {
-                Some(value) => builder.append_value(value.as_ref()),
+                Some(value) => builder.append_str(value.as_ref()),
                 None => builder.append_null(),
             }
         }
