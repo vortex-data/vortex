@@ -28,7 +28,10 @@ use vortex_io::session::RuntimeSessionExt;
 
 use super::*;
 use crate::execution::driver::ScanDriver;
+use crate::plan::ConcatPlan;
 use crate::plan::LazyPlanRef;
+use crate::plan::ListPackPlan;
+use crate::plan::PlanSlots;
 use crate::row_idx::row_idx;
 use crate::test::NoSegments;
 use crate::test::SESSION;
@@ -202,5 +205,110 @@ fn unfiltered_chunk_rows_scales_only_for_identity_projection() -> VortexResult<(
         .with_projection(get_item("ints", root()).bind(&dtype)?)
         .prepare()?;
     assert_eq!(projected.chunk_rows, MAX_ROWS_PER_CHUNK);
+    Ok(())
+}
+
+#[test]
+fn prepare_skips_lazy_concat_chunks_without_list_pack() -> VortexResult<()> {
+    let fsl_dtype = DType::FixedSizeList(
+        Arc::new(DType::Primitive(PType::F32, Nullability::NonNullable)),
+        4,
+        Nullability::NonNullable,
+    );
+    let fsl_inits = Arc::new(AtomicUsize::new(0));
+    let mut fsl_slots = PlanSlots::with_capacity(2);
+    for chunk_idx in 0..2u32 {
+        let fsl_dtype = fsl_dtype.clone();
+        let fsl_inits = Arc::clone(&fsl_inits);
+        fsl_slots.push(Some(LazyPlanRef::lazy(move || {
+            fsl_inits.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::test::flat(10, fsl_dtype.clone(), chunk_idx))
+        })));
+    }
+    // SAFETY: Two 10-row chunks of `fsl_dtype` cover `0..20`.
+    let fsl_concat = unsafe {
+        ConcatPlan::from_slots_unchecked(fsl_dtype.clone(), 20, Arc::from([0, 10]), fsl_slots)
+    }
+    .into_plan();
+    let fsl_scan = ScanBuilder::new(
+        SESSION.clone(),
+        ScanInput {
+            dtype: fsl_dtype,
+            root: LazyPlanRef::ready(fsl_concat),
+            locations: Arc::new([]),
+            segments: Arc::new(NoSegments),
+            cache: None,
+        },
+    )
+    .prepare()?;
+    assert!(!fsl_scan.reads_lists());
+    assert_eq!(fsl_inits.load(Ordering::SeqCst), 0);
+
+    let list_dtype = DType::List(
+        Arc::new(DType::Primitive(PType::I64, Nullability::NonNullable)),
+        Nullability::NonNullable,
+    );
+    let flat_list_inits = Arc::new(AtomicUsize::new(0));
+    let mut flat_list_slots = PlanSlots::with_capacity(3);
+    for chunk_idx in 0..3u32 {
+        let list_dtype = list_dtype.clone();
+        let flat_list_inits = Arc::clone(&flat_list_inits);
+        flat_list_slots.push(Some(LazyPlanRef::lazy(move || {
+            flat_list_inits.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::test::flat(10, list_dtype.clone(), chunk_idx))
+        })));
+    }
+    // SAFETY: Three 10-row chunks of `list_dtype` cover `0..30`.
+    let flat_list_concat = unsafe {
+        ConcatPlan::from_slots_unchecked(
+            list_dtype.clone(),
+            30,
+            Arc::from([0, 10, 20]),
+            flat_list_slots,
+        )
+    }
+    .into_plan();
+    let flat_list_scan = ScanBuilder::new(
+        SESSION.clone(),
+        ScanInput {
+            dtype: list_dtype.clone(),
+            root: LazyPlanRef::ready(flat_list_concat),
+            locations: Arc::new([]),
+            segments: Arc::new(NoSegments),
+            cache: None,
+        },
+    )
+    .prepare()?;
+    assert!(!flat_list_scan.reads_lists());
+    assert_eq!(flat_list_inits.load(Ordering::SeqCst), 1);
+
+    let list_pack = ListPackPlan::try_new(
+        Nullability::NonNullable,
+        10,
+        crate::test::flat(
+            40,
+            DType::Primitive(PType::I64, Nullability::NonNullable),
+            0,
+        ),
+        crate::test::flat(
+            11,
+            DType::Primitive(PType::U64, Nullability::NonNullable),
+            1,
+        ),
+        None,
+    )?
+    .into_plan();
+    let list_pack_scan = ScanBuilder::new(
+        SESSION.clone(),
+        ScanInput {
+            dtype: list_dtype,
+            root: LazyPlanRef::ready(list_pack),
+            locations: Arc::new([]),
+            segments: Arc::new(NoSegments),
+            cache: None,
+        },
+    )
+    .prepare()?;
+    assert!(list_pack_scan.reads_lists());
     Ok(())
 }

@@ -58,6 +58,7 @@ mod tests {
     use crate::col;
     use crate::eq;
     use crate::lit;
+    use crate::pack;
     use crate::root;
     use crate::test_harness::struct_dtype;
 
@@ -137,6 +138,38 @@ mod tests {
                 .bind(&dtype)?
                 .is_root_bound_to(&DType::Bool(Nullability::NonNullable))
         );
+        Ok(())
+    }
+
+    /// Roots that share a dtype are compared once, and a root that does not share it is still
+    /// compared.
+    #[test]
+    fn roots_are_compared_whether_or_not_they_share_a_dtype() -> VortexResult<()> {
+        let dtype = struct_dtype();
+        let other = DType::Bool(Nullability::NonNullable);
+        let node = |lhs: &DType, rhs: &DType| -> VortexResult<BoundExpression> {
+            pack([("lhs", root()), ("rhs", root())], Nullability::NonNullable)
+                .bind(&dtype)?
+                .with_children([
+                    BoundExpression::new_root(lhs.clone()),
+                    BoundExpression::new_root(rhs.clone()),
+                ])
+        };
+
+        let shared = node(&dtype, &dtype)?;
+        // The same dtype built again shares nothing with `dtype`.
+        let rebuilt = node(&struct_dtype(), &struct_dtype())?;
+        let mixed = node(&dtype, &other)?;
+
+        assert_eq!(shared, rebuilt);
+        assert_ne!(shared, mixed);
+        assert_ne!(mixed, shared);
+        assert_ne!(mixed, node(&other, &dtype)?);
+
+        assert!(shared.is_root_bound_to(&dtype));
+        assert!(rebuilt.is_root_bound_to(&dtype));
+        assert!(!mixed.is_root_bound_to(&dtype));
+        assert!(!mixed.is_root_bound_to(&other));
         Ok(())
     }
 

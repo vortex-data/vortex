@@ -43,6 +43,7 @@ use crate::execution::pipeline::Scan;
 use crate::execution::pipeline::Split;
 use crate::plan::Eval;
 use crate::plan::FilterPlan;
+use crate::plan::PlanByPtr;
 use crate::plan::PlanRef;
 use crate::plan::RowIdx;
 use crate::plan::Zoned;
@@ -53,6 +54,8 @@ use crate::plan::plan_row_idx_expression;
 use crate::planning::planner::Planner;
 use crate::planning::planner::PlannerOutput;
 use crate::planning::planner::State;
+use crate::prepare::ListElements;
+use crate::prepare::collect_list_elements;
 use crate::source::SegmentId;
 
 /// A dynamic conjunct keeping at least this fraction of its input rows is considered unselective.
@@ -67,6 +70,7 @@ pub struct FilterPlans {
     /// Orders the conjuncts, static and dynamic together, by their observed selectivity.
     expression: FilterExpr,
     conjuncts: Vec<Conjunct>,
+    list_elements: ListElements,
 }
 
 /// One conjunct of a filter: its plan, its pruning plans, and what is known of its dynamic values.
@@ -123,7 +127,7 @@ impl FilterPlans {
             expression
         };
         let expression = FilterExpr::new(expression);
-        let conjuncts = expression
+        let conjuncts: Vec<Conjunct> = expression
             .conjuncts()
             .iter()
             .enumerate()
@@ -158,10 +162,18 @@ impl FilterPlans {
                 })
             })
             .collect::<VortexResult<_>>()?;
+        let predicates: Vec<_> = conjuncts.iter().map(|c| c.predicate.clone()).collect();
+        let list_elements = collect_list_elements(&predicates)?;
         Ok(Self {
             expression,
             conjuncts,
+            list_elements,
         })
+    }
+
+    /// Distinct list element counts read by the conjunct plans.
+    pub(crate) fn list_elements(&self) -> &[(PlanByPtr, u64)] {
+        &self.list_elements
     }
 
     /// The current version of the conjunct's dynamic values, `None` for a static conjunct.
