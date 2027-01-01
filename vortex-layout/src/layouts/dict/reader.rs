@@ -10,20 +10,28 @@ use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use futures::try_join;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::Primitive;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::IntegerPType;
 use vortex_array::dtype::Nullability;
+use vortex_array::match_each_integer_ptype;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
+use vortex_buffer::BitBuffer;
+use vortex_buffer::BitBufferMut;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_error::vortex_ensure_eq;
+use vortex_error::vortex_err;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::ExactBoundExpr;
@@ -49,6 +57,12 @@ use crate::layouts::SharedArrayFuture;
 use crate::layouts::SharedFutureSlot;
 use crate::layouts::is_shared_future_usable;
 use crate::segments::SegmentSource;
+
+// On short or dense inputs, compacting codes and scattering matches can cost more than a full take.
+const MIN_FILTER_CODES_ROWS: usize = 8192;
+const FILTER_CODES_THRESHOLD: f64 = 0.2;
+// Above this density, a bulk take can beat individual lookups, especially for a single match.
+const DIRECT_LOOKUP_THRESHOLD: f64 = 1.0 / 32.0;
 
 pub struct DictReader {
     layout: DictLayout,
@@ -208,6 +222,27 @@ fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bo
     can_push
 }
 
+fn filter_plain_codes<C: IntegerPType>(
+    codes: &[C],
+    rows: &BitBuffer,
+    matches: &BitBuffer,
+) -> VortexResult<Mask> {
+    vortex_ensure_eq!(codes.len(), rows.len());
+    let mut result = BitBufferMut::new_unset(rows.len());
+    let bytes = result.as_mut_slice();
+    rows.try_for_each_set_index(|row| -> VortexResult<()> {
+        let code = codes[row]
+            .to_usize()
+            .filter(|&code| code < matches.len())
+            .ok_or_else(|| {
+                vortex_err!("dictionary code out of bounds for {} values", matches.len())
+            })?;
+        bytes[row / 8] |= u8::from(matches.value(code)) << (row % 8);
+        Ok(())
+    })?;
+    Ok(Mask::from_buffer(result.freeze()))
+}
+
 // On expression pushdown, "inner" is packed as field with this name.
 // "outer" expects this name as input.
 const PUSHDOWN_ANNOTATION: &str = "";
@@ -362,12 +397,49 @@ impl LayoutReader for DictReader {
             let mask = mask.await?;
 
             let mut ctx = session.create_execution_ctx();
+            if mask.len() < MIN_FILTER_CODES_ROWS
+                || mask.density() >= FILTER_CODES_THRESHOLD
+                || values.is_empty()
+            {
+                let dict_mask = values
+                    .take(codes)?
+                    .fill_null(false)?
+                    .execute::<Mask>(&mut ctx)?;
+                return Ok(mask.bitand(&dict_mask));
+            }
+
+            // A partial read can wrap plain codes in a lazy slice.
+            let codes = codes.optimize_ctx(&ctx)?;
+            if mask.density() <= DIRECT_LOOKUP_THRESHOLD
+                && let Some(rows) = mask.values()
+                && let Some(plain) = codes.as_opt::<Primitive>()
+                && plain.ptype().is_int()
+                && !codes.dtype().is_nullable()
+                && plain.buffer_handle().is_on_host()
+            {
+                let matches = values.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+                return match matches {
+                    Mask::AllTrue(_) => Ok(mask),
+                    Mask::AllFalse(_) => Ok(Mask::new_false(mask.len())),
+                    Mask::Values(bits) => match_each_integer_ptype!(plain.ptype(), |C| {
+                        filter_plain_codes(
+                            plain.as_slice::<C>(),
+                            rows.bit_buffer(),
+                            bits.bit_buffer(),
+                        )
+                    }),
+                };
+            }
+
+            // Expose the boolean take kernel before it decodes codes: a uniform predicate
+            // result can skip the filter entirely for non-nullable codes.
             let dict_mask = values
-                .take(codes)?
+                .execute::<Canonical>(&mut ctx)?
+                .into_array()
+                .take(codes.filter(mask.clone())?)?
                 .fill_null(false)?
                 .execute::<Mask>(&mut ctx)?;
-
-            Ok(mask.bitand(&dict_mask))
+            Ok(mask.intersect_by_rank(&dict_mask))
         }))
     }
 
@@ -1244,6 +1316,69 @@ mod tests {
             .execute::<Mask>(&mut ctx)?;
         assert_eq!(mask, Mask::new_true(4));
         Ok(())
+    }
+
+    #[rstest]
+    #[case::plain(PrimitiveArray::from_iter([1i32, 0, 2, 0].into_iter().cycle().take(8193)), 0)]
+    #[case::plain_slice(PrimitiveArray::from_iter([0u16, 1, 0, 2].into_iter().cycle().take(8194)), 1)]
+    #[case::nullable_slice(PrimitiveArray::from_option_iter(
+        [Some(0u16), Some(1), None, Some(2)].into_iter().cycle().take(8194),
+    ), 1)]
+    fn sparse_filter_keeps_matches_at_their_original_positions(
+        #[case] codes: PrimitiveArray,
+        #[case] start: u64,
+    ) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values = PrimitiveArray::from_option_iter([Some(7i32), Some(11), None]);
+            let values = write_flat_layout(values.into_array(), &segments, &session).await?;
+            let codes = write_flat_layout(codes.into_array(), &segments, &session).await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let predicate = eq(root(), lit(11i32)).bind(reader.dtype())?;
+            let mask = Mask::from_indices(8196, [3, 4, 5, 65, 66, 67, 8191, 8195]).slice(3..);
+            let result = reader
+                .filter_evaluation(&(start..start + 8193), &predicate, MaskFuture::ready(mask))?
+                .await?;
+            assert_eq!(result, Mask::from_indices(8193, [0, 64, 8188, 8192]));
+            Ok(())
+        })
+    }
+
+    #[rstest]
+    #[case::out_of_bounds(vec![7i32, 11], "dictionary code out of bounds")]
+    #[case::empty(vec![], "Cannot take non-null indices from an empty array")]
+    fn sparse_filter_rejects_invalid_selected_codes(
+        #[case] values: Vec<i32>,
+        #[case] message: &str,
+    ) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(
+                PrimitiveArray::from_iter(values).into_array(),
+                &segments,
+                &session,
+            )
+            .await?;
+            let codes = PrimitiveArray::from_iter([0i32, -1, 2, 1].into_iter().cycle().take(8192));
+            let codes = write_flat_layout(codes.into_array(), &segments, &session).await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let predicate = eq(root(), lit(11i32)).bind(reader.dtype())?;
+            for row in [1, 2] {
+                let mask = Mask::from_indices(8192, [row]);
+                let err = reader
+                    .filter_evaluation(&(0..8192), &predicate, MaskFuture::ready(mask))?
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains(message), "{err}");
+            }
+            Ok(())
+        })
     }
 
     #[test]
