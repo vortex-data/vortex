@@ -7,6 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_session::ArcSwapMap;
@@ -41,7 +42,7 @@ pub(crate) enum RewriteLookup {
 #[derive(Clone, Debug)]
 pub struct StatsSession {
     rewrite_rules: ArcSwapMap<ScalarFnId, StatsRewriteRuleSet>,
-    rewrite_cache: Arc<RwLock<RewriteCache>>,
+    rewrite_cache: Arc<RewriteCache>,
     stat_derivations: Arc<RwLock<HashMap<ScalarFnId, StatDerivationRef>>>,
 }
 
@@ -49,7 +50,7 @@ impl Default for StatsSession {
     fn default() -> Self {
         let this = Self {
             rewrite_rules: ArcSwapMap::default(),
-            rewrite_cache: Arc::new(RwLock::new(RewriteCache::default())),
+            rewrite_cache: Arc::new(RewriteCache::default()),
             stat_derivations: Arc::new(RwLock::new(HashMap::default())),
         };
         register_builtins(&this);
@@ -67,9 +68,8 @@ impl StatsSession {
     pub fn register_rewrite_ref(&self, rule: StatsRewriteRuleRef) {
         // Change the rules while the cache is locked, so that a lookup reads the revision and the
         // rules of the same registration.
-        let mut cache = self.rewrite_cache.write();
-        self.rewrite_rules.push(rule.scalar_fn_id(), rule);
-        cache.invalidate();
+        self.rewrite_cache
+            .invalidate(|| self.rewrite_rules.push(rule.scalar_fn_id(), rule));
     }
 
     /// Return the rewrite rules registered for `scalar_fn_id`.
@@ -80,19 +80,19 @@ impl StatsSession {
         self.rewrite_rules.get(&scalar_fn_id)
     }
 
-    fn is_cacheable_expr(
-        &self,
-        cache: &RewriteCache,
-        proof: StatsProof,
-        expr: &BoundExpression,
-    ) -> bool {
+    fn is_cacheable_expr(&self, proof: StatsProof, expr: &BoundExpression) -> bool {
         let cacheable_node = expr.as_scalar().is_none_or(|scalar_fn| {
             self.rewrite_rules_for(scalar_fn.id())
                 .is_none_or(|rules| rules.iter().all(|rule| rule.is_cacheable()))
         });
         cacheable_node
             && expr.children().iter().all(|child| {
-                cache.contains(proof, child) || self.is_cacheable_expr(cache, proof, child)
+                // Only predicates are rewritten, so the cache holds neither the scope nor a value,
+                // and looking one up would only take a shard lock.
+                let is_predicate =
+                    child.as_scalar().is_some() && matches!(child.dtype(), DType::Bool(_));
+                (is_predicate && self.rewrite_cache.contains(proof, child))
+                    || self.is_cacheable_expr(proof, child)
             })
     }
 
@@ -104,15 +104,8 @@ impl StatsSession {
         expr: &BoundExpression,
         scalar_fn_id: ScalarFnId,
     ) -> RewriteLookup {
-        let cache = self.rewrite_cache.read();
-        if let Some(rewrite) = cache.get(proof, expr) {
-            return RewriteLookup::Cached(rewrite);
-        }
-
-        RewriteLookup::Uncached {
-            revision: cache.revision(),
-            rules: self.rewrite_rules_for(scalar_fn_id),
-        }
+        self.rewrite_cache
+            .lookup(proof, expr, || self.rewrite_rules_for(scalar_fn_id))
     }
 
     /// Adds the `proof` rewrite of `expr`, if `expr` is cacheable and no rule was registered after
@@ -124,17 +117,11 @@ impl StatsSession {
         expr: &BoundExpression,
         rewrite: Option<BoundExpression>,
     ) {
-        // Check cacheability under the read lock so uncacheable (dynamic) predicates never take
-        // the exclusive write lock and serialize concurrent scans.
-        {
-            let cache = self.rewrite_cache.read();
-            if cache.revision() != revision || !self.is_cacheable_expr(&cache, proof, expr) {
-                return;
-            }
+        // Check cacheability first, so that uncacheable (dynamic) predicates never take a write
+        // lock.
+        if self.is_cacheable_expr(proof, expr) {
+            self.rewrite_cache.insert(revision, proof, expr, rewrite);
         }
-        self.rewrite_cache
-            .write()
-            .insert(revision, proof, expr, rewrite);
     }
 
     /// Register how the statistics of a scalar function's result derive from its inputs'.
@@ -149,11 +136,11 @@ impl StatsSession {
     pub fn register_stat_derivation_ref(&self, derivation: StatDerivationRef) {
         // Change the derivations while the cache is locked, so that a lookup reads the revision
         // and the derivations of the same registration.
-        let mut cache = self.rewrite_cache.write();
-        self.stat_derivations
-            .write()
-            .insert(derivation.scalar_fn_id(), derivation);
-        cache.invalidate();
+        self.rewrite_cache.invalidate(|| {
+            self.stat_derivations
+                .write()
+                .insert(derivation.scalar_fn_id(), derivation);
+        });
     }
 
     /// Return the statistic derivation registered for `scalar_fn_id`.
