@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::cell::Cell;
 use std::ops::BitAnd;
 use std::ops::Deref;
 use std::ops::Range;
@@ -19,7 +18,6 @@ use vortex_array::dtype::RESERVED_VALIDITY_FIELD_NAME;
 use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
-use vortex_array::scalar_fn::builtin::cast::Cast;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
@@ -28,7 +26,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_expr::analysis::AnnotationFn;
-use vortex_expr::bound::cast;
 use vortex_expr::bound::get_item;
 use vortex_expr::bound::is_not_null;
 use vortex_expr::bound::mask;
@@ -345,15 +342,21 @@ impl ColumnarReader {
     }
 }
 
+/// Expands the root into its stored fields and, for a nullable struct, its validity.
+///
+/// The expansion has the dtype of the root itself. Each field reads the stored child rather than a
+/// field of the nullable struct, so it keeps the child's dtype instead of becoming nullable, and
+/// only the outer `mask` applies the struct's validity.
 fn expanded_struct_root(
     root_dtype: &DType,
     fields: &StructFields,
 ) -> VortexResult<BoundExpression> {
     let root = BoundExpression::new_root(root_dtype.clone());
+    let stored = BoundExpression::new_root(root_dtype.as_nonnullable());
     let children = fields
         .names()
         .iter()
-        .map(|name| get_item(name.clone(), root.clone()))
+        .map(|name| get_item(name.clone(), stored.clone()))
         .collect::<Vec<_>>();
     let packed = pack(
         fields.names().iter().cloned().zip(children),
@@ -384,22 +387,12 @@ fn expand_struct_root(
         Some(validity) => mask(expr, validity.clone()),
         None => expr,
     };
-    let parent_is_cast = Cell::new(false);
-    let with_dtype = |expanded: BoundExpression, node: &BoundExpression, under_cast: bool| {
-        if under_cast && expanded.dtype() != node.dtype() {
-            cast(expanded, node.dtype().clone())
-        } else {
-            expanded
-        }
-    };
 
     Ok(expr
         .transform_down(|node| {
-            let is_cast = node.as_scalar().is_some_and(|f| f.is::<Cast>());
-            let under_cast = parent_is_cast.replace(is_cast);
             if node.is_root() {
                 return Ok(Transformed {
-                    value: with_dtype(expanded_root.clone(), &node, under_cast),
+                    value: expanded_root.clone(),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -441,7 +434,7 @@ fn expand_struct_root(
                     .collect();
                 let selected = pack(names.into_iter().zip(children), Nullability::NonNullable);
                 return Ok(Transformed {
-                    value: with_dtype(with_validity(selected), &node, under_cast),
+                    value: with_validity(selected),
                     changed: true,
                     order: TraversalOrder::Skip,
                 });
@@ -818,11 +811,13 @@ mod tests {
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_expr::ArrayExprExt;
     use vortex_expr::Expression;
     use vortex_expr::and;
     use vortex_expr::cast;
     use vortex_expr::col;
     use vortex_expr::eq;
+    use vortex_expr::fill_null;
     use vortex_expr::get_item;
     use vortex_expr::gt;
     use vortex_expr::is_not_null;
@@ -1828,6 +1823,41 @@ mod tests {
         assert_eq!(result.dtype(), expr.dtype());
         let expected = PrimitiveArray::from_option_iter([Some(1i32); 3]);
         assert_arrays_eq!(result, expected, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// Folding `mask($, false)` to a null literal keeps the non-nullable fields of `$`, so a
+    /// fill that matches `$` exactly can fill the struct built around it.
+    #[rstest]
+    fn test_masked_root_keeps_field_dtypes(
+        #[from(null_struct_layout)] (segments, layout): (Arc<dyn SegmentSource>, LayoutRef),
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let row = Scalar::struct_(
+            reader.dtype().clone(),
+            [Scalar::from(1i32), Scalar::from(2i32), Scalar::from(3i32)],
+        );
+        let fill = Scalar::struct_(
+            DType::struct_([("x", reader.dtype().clone())], Nullability::Nullable),
+            [row],
+        );
+        let packed = pack([("x", mask(root(), lit(false)))], Nullability::Nullable);
+        let expr = lt(lit(fill.clone()), fill_null(packed, lit(fill))).bind(reader.dtype())?;
+
+        let future = reader.projection_evaluation(&(0..3), &expr, MaskFuture::new_true(3))?;
+        let result = block_on(|_| future)?;
+
+        let array = StructArray::try_from_iter_with_validity(
+            [
+                ("a", buffer![7i32, 2, 3].into_array()),
+                ("b", buffer![4i32, 5, 6].into_array()),
+                ("c", buffer![4i32, 5, 6].into_array()),
+            ],
+            Validity::Array(BoolArray::from_iter([false, true, true]).into_array()),
+        )?;
+        let expected = array.into_array().apply_bound(&expr)?;
+        assert_arrays_eq!(result, expected, &mut ctx);
         Ok(())
     }
 
