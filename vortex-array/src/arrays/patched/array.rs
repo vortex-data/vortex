@@ -101,7 +101,7 @@ impl PatchStrategy {
         Ok(())
     }
 
-    fn replace(dtype: &DType) -> VortexResult<Self> {
+    pub(super) fn replace(dtype: &DType) -> VortexResult<Self> {
         if dtype.is_boolean() {
             Ok(Self::Bool(BoolPatchStrategy::Replace))
         } else if dtype.is_int() {
