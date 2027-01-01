@@ -232,6 +232,27 @@ public final class ListContainsFilterTest {
     }
 
     @Test
+    public void anExpressionOutlivesItsClosedInputs() {
+        Expression filter;
+        try (Expression type = utf8();
+                Expression name = Expression.column("name");
+                Expression set = Expression.literalStringList(type, false, new String[] {"row-1", "row-6"})) {
+            filter = Expression.in(name, set);
+        }
+        try (filter) {
+            assertEquals(List.of(1, 6), scanIds(filter));
+        }
+    }
+
+    @Test
+    public void aClosedExpressionIsRejected() {
+        Expression set = Expression.literalStringList(utf8(), false, new String[] {"row-1"});
+        set.close();
+        set.close();
+        assertThrows(IllegalStateException.class, () -> Expression.in(Expression.column("name"), set));
+    }
+
+    @Test
     public void aBulkSetWithANullElementFollowsSqlNullRules() {
         // maybe = [null, 2, null, 4, null, 6]. As with literalList, the null element makes every non-match null.
         Expression set = Expression.literalIntList(i32(), true, new int[] {2});
