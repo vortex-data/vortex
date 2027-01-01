@@ -4,6 +4,7 @@
 package dev.vortex.spark.write;
 
 import dev.vortex.api.Session;
+import dev.vortex.api.VortexWriteSummary;
 import dev.vortex.api.VortexWriter;
 import dev.vortex.io.NativeWritable;
 import dev.vortex.relocated.org.apache.arrow.memory.ArrowBuf;
@@ -18,6 +19,7 @@ import dev.vortex.spark.VortexSparkSession;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Map;
+import java.util.Optional;
 import org.apache.spark.TaskContext;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.execution.datasources.OutputWriter;
@@ -31,6 +33,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Each row is appended straight into a batch of Arrow vectors as it arrives, and a full batch is handed to the
  * Vortex writer.
+ *
+ * <p>After a successful {@link #close()}, {@link #summary()} describes the file and the memory the writer used.
  */
 public final class VortexOutputWriter extends OutputWriter {
     private static final Logger logger = LoggerFactory.getLogger(VortexOutputWriter.class);
@@ -67,6 +71,10 @@ public final class VortexOutputWriter extends OutputWriter {
     private VectorSchemaRoot vectorSchemaRoot;
     private ArrowFieldWriter<?>[] fieldWriters;
     private int batchRowCount = 0;
+    private long batchCount = 0;
+    private long peakBatchBytes = 0;
+    private long peakBufferedBytes = 0;
+    private VortexOutputWriteSummary summary;
     private Exception writeFailure;
     private boolean closed = false;
 
@@ -265,7 +273,14 @@ public final class VortexOutputWriter extends OutputWriter {
         // Null slots are only allocated by setRowCount, so this is the batch's final size.
         boolean overLimit = batchMemory != null && batchMemory.full();
 
+        long batchBytes = 0;
+        for (FieldVector vector : vectorSchemaRoot.getFieldVectors()) {
+            batchBytes += vector.getBufferSize();
+        }
+        peakBatchBytes = Math.max(peakBatchBytes, batchBytes);
         vortexWriter.writeBatch(vectorSchemaRoot, allocator);
+        batchCount++;
+        peakBufferedBytes = Math.max(peakBufferedBytes, vortexWriter.bufferedBytes());
 
         // Vectors reallocate their largest capacity for the next batch. After a batch at the byte limit, that would
         // fill the next one on its first row. Shrinking reads the batch's buffers, so it must precede clear().
@@ -299,6 +314,7 @@ public final class VortexOutputWriter extends OutputWriter {
 
         boolean aborting = writeFailure != null || taskFailed();
         IOException failure = null;
+        VortexWriteSummary fileSummary = null;
 
         if (!aborting) {
             try {
@@ -315,7 +331,7 @@ public final class VortexOutputWriter extends OutputWriter {
                 if (aborting || failure != null) {
                     vortexWriter.abort();
                 } else {
-                    vortexWriter.finish();
+                    fileSummary = vortexWriter.finish();
                 }
             } catch (IOException e) {
                 failure = addFailure(failure, e);
@@ -349,6 +365,19 @@ public final class VortexOutputWriter extends OutputWriter {
         if (failure != null) {
             throw new UncheckedIOException("Failed to close Vortex output " + filePath, failure);
         }
+
+        if (!aborting && fileSummary != null) {
+            summary = new VortexOutputWriteSummary(fileSummary, batchCount, peakBatchBytes, peakBufferedBytes);
+            logger.debug("Closed the writer for {}: {}", filePath, summary);
+        }
+    }
+
+    /**
+     * What this writer wrote, once {@link #close()} has finished the file. Empty before then, and after a close that
+     * failed or dropped the file because the write or the task had failed.
+     */
+    public Optional<VortexOutputWriteSummary> summary() {
+        return Optional.ofNullable(summary);
     }
 
     @Override
