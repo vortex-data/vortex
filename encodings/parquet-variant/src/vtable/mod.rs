@@ -245,12 +245,15 @@ mod tests {
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
     use vortex_array::aggregate_fn::fns::all_non_distinct::variant_scalars_equal;
+    use vortex_array::arrays::Chunked;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::PiecewiseSequenceArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray as VxStruct;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::VariantArray;
+    use vortex_array::arrays::chunked::ChunkedArrayExt;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
@@ -978,6 +981,65 @@ mod tests {
             )?
         };
         ParquetVariant::from_arrow_variant_nullable(&shredded, &SESSION.arrow())
+    }
+
+    #[test]
+    fn interleaved_take_merges_compatible_variant_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let raw = shredded_chunk(
+            &[
+                Some(r#"{"k":"one"}"#),
+                None,
+                Some(r#"{"k":"two"}"#),
+                Some(r#"{"k":"three"}"#),
+            ],
+            "k",
+            &DataType::Utf8,
+        )?;
+        let typed = raw.clone().execute::<VariantArray>(&mut ctx)?;
+        // A layout reader can already have canonicalized the unshredded core.
+        let core = VariantArray::try_new(typed.core_storage().clone(), None)?;
+        let wrapped =
+            VariantArray::try_new(core.into_array(), typed.shredded().cloned())?.into_array();
+        let input = ChunkedArray::from_iter([wrapped.slice(0..2)?, wrapped.slice(2..4)?]);
+        let nullable = PrimitiveArray::from_option_iter([
+            Some(3u64),
+            Some(0),
+            None,
+            Some(2),
+            Some(1),
+            Some(3),
+        ])
+        .into_array();
+        let pieces = PiecewiseSequenceArray::try_new(
+            buffer![0u64, 2, 1, 3].into_array(),
+            ConstantArray::new(1u64, 4).into_array(),
+            ConstantArray::new(1u64, 4).into_array(),
+            4,
+        )?
+        .into_array();
+        // Both primitive takes visit every row, but only the first preserves local order.
+        let interleaved = buffer![0u64, 2, 1, 3].into_array();
+        let reversed = buffer![1u64, 3, 0, 2].into_array();
+        for indices in [nullable, pieces, interleaved, reversed] {
+            let taken = input
+                .take(indices.clone())?
+                .execute::<VariantArray>(&mut ctx)?;
+            // The final reorder can leave a lazy take over the merged storage.
+            let core = taken
+                .core_storage()
+                .clone()
+                .execute::<VariantArray>(&mut ctx)?;
+            assert!(core.core_storage().is::<ParquetVariant>());
+            // Compatible physical columns should grow with source chunks, not output runs.
+            for child in taken.as_ref().depth_first_traversal() {
+                if let Some(chunks) = child.as_opt::<Chunked>() {
+                    assert!(chunks.nchunks() <= input.nchunks());
+                }
+            }
+            assert_arrays_eq!(taken, raw.take(indices)?, &mut ctx);
+        }
+        Ok(())
     }
 
     /// Arrow export rejects un-unified conflicting or shadowed shredding, and preserves every row
