@@ -6,8 +6,14 @@ use std::iter::Iterator;
 use divan::Bencher;
 use mimalloc::MiMalloc;
 use num_traits::PrimInt;
+use rand::RngExt;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use vortex_buffer::BitBuffer;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
+use vortex_buffer::filter::Selection;
+use vortex_buffer::filter::append_filtered;
 use vortex_error::VortexExpect;
 
 #[global_allocator]
@@ -97,4 +103,23 @@ fn map_new_output(bencher: Bencher, n: i32) {
                 .iter()
                 .for_each(|&i| unsafe { out.push_unchecked((i as u32) + 1) })
         });
+}
+
+/// A 60% bitmap exercises the SIMD filter for all four widths on both x86 and Arm.
+/// Reuse the destination so each sample measures compaction without allocation.
+#[vortex_bench_support::cpu_features]
+#[divan::bench(types = [u8, u16, u32, u64], sample_size = 16)]
+fn append_filtered_bitmap<T: Copy + From<u8>>(bencher: Bencher) {
+    const LEN: usize = 65_536;
+    let values: Vec<T> = (0..=u8::MAX).cycle().take(LEN).map(T::from).collect();
+    let mut rng = StdRng::seed_from_u64(42);
+    let bits = BitBuffer::from_iter((0..LEN).map(|_| rng.random_bool(0.6)));
+    // SAFETY: The count comes from the same immutable bitmap.
+    let selection = unsafe { Selection::from_bitmap_unchecked(&bits, bits.true_count()) };
+    let mut out = BufferMut::with_capacity(LEN);
+    bencher.bench_local(|| {
+        out.clear();
+        append_filtered(&values, selection, &mut out);
+        divan::black_box(out.as_slice());
+    });
 }
