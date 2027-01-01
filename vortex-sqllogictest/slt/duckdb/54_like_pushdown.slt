@@ -19,6 +19,11 @@ SELECT s FROM '${TMP_FILE}' WHERE prefix(s, 'page_');
 page_view
 
 query T
+SELECT s FROM '${TMP_FILE}' WHERE starts_with(s, 'page_');
+----
+page_view
+
+query T
 SELECT s FROM '${TMP_FILE}' WHERE s GLOB 'page_*';
 ----
 page_view
@@ -28,8 +33,28 @@ SELECT s FROM '${TMP_FILE}' WHERE suffix(s, '0%');
 ----
 100%
 
+query T
+SELECT s FROM '${TMP_FILE}' WHERE ends_with(s, '0%');
+----
+100%
+
 query TT
 EXPLAIN (FORMAT json) SELECT s FROM '${TMP_FILE}' WHERE prefix(s, 'page_');
+----
+<REGEX>:"Filters": "[^"]* like
+
+query TT
+EXPLAIN (FORMAT json) SELECT s FROM '${TMP_FILE}' WHERE starts_with(s, 'page_');
+----
+<REGEX>:"Filters": "[^"]* like
+
+query TT
+EXPLAIN (FORMAT json) SELECT s FROM '${TMP_FILE}' WHERE suffix(s, '0%');
+----
+<REGEX>:"Filters": "[^"]* like
+
+query TT
+EXPLAIN (FORMAT json) SELECT s FROM '${TMP_FILE}' WHERE ends_with(s, '0%');
 ----
 <REGEX>:"Filters": "[^"]* like
 
