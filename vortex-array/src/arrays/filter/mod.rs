@@ -24,6 +24,7 @@ pub use kernel::FilterReduceAdaptor;
 
 mod rules;
 mod slice;
+pub(crate) mod sparse_offsets;
 
 mod vtable;
 pub use vtable::Filter;
