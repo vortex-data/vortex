@@ -13,8 +13,9 @@
 //! Array constructors do not optimize. The optimizer works top down: it tries the rules of a node,
 //! then optimizes the children that were never optimized, and tries the rules of the node again if
 //! a child changed. Thus a rule for a child encoding sees that encoding, not a lazy wrapper around
-//! it. The nodes that a rule builds are optimized before the next pass, so two rules that are
-//! inverses of each other cannot rewrite a node back and forth.
+//! it. The nodes that a rule builds are optimized before the next pass. Two rules that are
+//! inverses of each other still rewrite a node back and forth when the nodes they build do not
+//! collapse, so no rule may undo another unconditionally.
 //!
 //! The optimizer marks the arrays that it returns. Optimizing a marked array again tries no rule.
 
@@ -424,9 +425,10 @@ impl<'a> Optimizer<'a> {
     /// below its result.
     ///
     /// Rules and constructors build lazy arrays, so these nodes are not yet optimized, at any
-    /// depth. Optimizing them as each rewrite happens keeps the optimizer from undoing one rule
-    /// with its inverse: `slice(get_item(s))` and `get_item(slice(s))` rewrite into each other
-    /// until the inner `slice(s)` collapses into `s`'s own encoding.
+    /// depth. Optimizing them as each rewrite happens lets a rule see the encoding its rewrite
+    /// reached rather than a lazy wrapper. This does not stop two rules that are inverses of each
+    /// other from rewriting a node back and forth when the inner node never collapses, so no two
+    /// rules may be unconditional inverses.
     ///
     /// A child that is already optimized is left as it is without visiting its subtree, which
     /// skips the subtrees a rule carries over from the array it rewrote.

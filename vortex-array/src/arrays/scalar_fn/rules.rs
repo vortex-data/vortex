@@ -22,6 +22,7 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::builtin::get_item::GetItem;
 use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
 
@@ -60,6 +61,12 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnPackToStructRule {
     }
 }
 
+/// Pushes a slice below a scalar function, into each of its children.
+///
+/// A slice stays above `get_item`: the slice encoding's parent rule moves `get_item` below a
+/// slice, so that a projection reaches encodings that cannot slice without executing. Pushing
+/// the slice back below `get_item` would undo that rule, and when neither the slice nor the
+/// `get_item` of the struct collapses, the two rules would rewrite into each other forever.
 #[derive(Debug)]
 struct ScalarFnSliceReduceRule;
 impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
@@ -71,6 +78,10 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFnSliceReduceRule {
         parent: ArrayView<'_, Slice>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if array.scalar_fn().is::<GetItem>() {
+            return Ok(None);
+        }
+
         let range = parent.slice_range();
 
         let children: Vec<_> = array
@@ -97,6 +108,10 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnAbstractReduceRule {
     }
 }
 
+/// Pushes a filter below a scalar function, into each of its children.
+///
+/// A filter stays above `get_item` for the same reason as in [`ScalarFnSliceReduceRule`]:
+/// the filter encoding's parent rule moves `get_item` below a filter.
 #[derive(Debug)]
 struct ScalarFilterPushdownRule;
 
@@ -109,6 +124,10 @@ impl ArrayParentReduceRule<ScalarFn> for ScalarFilterPushdownRule {
         parent: ArrayView<'_, Filter>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
+        if child.scalar_fn().is::<GetItem>() {
+            return Ok(None);
+        }
+
         let nchildren = child
             .iter_children()
             .filter(|c| !c.is::<Constant>())
