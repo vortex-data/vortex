@@ -58,6 +58,8 @@ pub(crate) fn initialize(session: &VortexSession) {
 }
 
 /// Shreds an unshredded Variant by a schema.
+/// A root Variant schema folds existing typed columns into plain storage
+/// without changing the input dtype.
 ///
 /// The schema is a tree of the typed columns to shred into: a struct for an object, a list for
 /// an array, and any other dtype for a typed leaf. The result holds the same values as the input.

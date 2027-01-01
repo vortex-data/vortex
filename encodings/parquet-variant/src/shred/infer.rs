@@ -239,6 +239,7 @@ impl InferredShredding {
                 chunk,
                 None,
                 PrepareMode::ExportShredded,
+                None,
                 ctx,
             )?;
             visit_rows(
