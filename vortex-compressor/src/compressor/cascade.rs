@@ -36,6 +36,7 @@ use vortex_error::vortex_err;
 
 use super::CascadingCompressor;
 use super::constant;
+use super::select::SelectedScheme;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::EstimateScore;
@@ -415,11 +416,13 @@ impl CascadingCompressor {
     /// The winner's [`encode`] output has its registered children compressed by
     /// [`compress_encoded`](Self::compress_encoded).
     ///
-    /// If a winner is found and its compressed output is actually smaller than the exact
-    /// uncompressed size—or the winner is `default_scheme`, which is always accepted—that output
-    /// is returned as [`Selection::Compressed`]. Otherwise, the original array is returned
-    /// as [`Selection::Unchanged`], and the caller decides whether it is a valid result: it is for
-    /// leaf arrays, but not for arrays like extensions whose children have yet to be compressed.
+    /// Candidates are tried best estimate first. The first output that is actually smaller than
+    /// the exact uncompressed size—or that `default_scheme`, which is always accepted,
+    /// produced—is returned as [`Selection::Compressed`], so a scheme whose estimate was too
+    /// optimistic costs one wasted compression rather than the whole selection. If no candidate
+    /// is accepted, the original array is returned as [`Selection::Unchanged`], and the caller
+    /// decides whether it is a valid result: it is for leaf arrays, but not for arrays like
+    /// extensions whose children have yet to be compressed.
     ///
     /// Empty, all-null, and constant arrays are handled by the compressor itself before any
     /// scheme evaluation (constant detection is skipped while compressing samples).
@@ -490,37 +493,57 @@ impl CascadingCompressor {
 
         let data = ArrayAndStats::new(array, merged_opts);
 
-        if eligible_schemes.is_empty() {
-            return Ok(Selection::unchanged(data));
+        // Estimates can be too optimistic, so a scheme whose output does not beat the input hands
+        // over to the next-best candidate instead of ending selection.
+        for selected in
+            self.rank_schemes_with_output(&eligible_schemes, &data, compress_ctx.clone(), exec_ctx)?
+        {
+            if let Some(compressed) = self.try_scheme(
+                selected,
+                default_scheme,
+                &data,
+                &compress_ctx,
+                before_nbytes,
+                exec_ctx,
+            )? {
+                return Ok(Selection::Compressed(compressed));
+            }
         }
 
-        let Some(selected) = self.choose_best_scheme_with_output(
-            &eligible_schemes,
-            &data,
-            compress_ctx.clone(),
-            exec_ctx,
-        )?
-        else {
-            return Ok(Selection::unchanged(data));
-        };
-        let winner = selected.scheme;
-        let winner_estimate = selected.estimate;
+        Ok(Selection::unchanged(data))
+    }
 
-        // Run the winning scheme's `encode` and compress the children it registers, unless an
-        // estimate already produced its complete output. On failure, emit an ERROR event carrying
-        // the scheme name and cascade history before propagating.
-        let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
+    /// Compresses `data` with a ranked candidate, returning the output only if it is smaller than
+    /// `before_nbytes` or the candidate is `default_scheme`, which is always accepted.
+    ///
+    /// A [`TrialOutput`] that is smaller than the candidate's output replaces it: the candidate
+    /// was ranked on an estimate, while the trial output's size is a measurement.
+    fn try_scheme(
+        &self,
+        selected: SelectedScheme,
+        default_scheme: Option<&'static dyn Scheme>,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        before_nbytes: u64,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let scheme = selected.scheme;
+
+        // Run the scheme's `encode` and compress the children it registers, unless an estimate
+        // already produced its complete output. On failure, emit an ERROR event carrying the
+        // scheme name and cascade history before propagating.
+        let _winner_span = trace::winner_compress_span(scheme.id(), before_nbytes).entered();
         let compressed = match selected.output {
             Some(compressed) => compressed,
             None => {
-                let error_ctx = trace::enabled_error_context(&compress_ctx);
-                self.compress_with_scheme(winner, &data, &compress_ctx, exec_ctx)
+                let error_ctx = trace::enabled_error_context(compress_ctx);
+                self.compress_with_scheme(scheme, data, compress_ctx, exec_ctx)
                     .inspect_err(|err| {
                         // NB: this is the only way we can tell which scheme panicked / bailed on
                         // their data, especially for third-party schemes where the error site may
                         // not carry any compressor context.
                         trace::scheme_compress_failed(
-                            winner.id(),
+                            scheme.id(),
                             before_nbytes,
                             error_ctx.as_ref(),
                             err,
@@ -529,7 +552,6 @@ impl CascadingCompressor {
             }
         };
 
-        // The winner was picked on estimates. A trial output is measured, so it wins when smaller.
         let compressed = match data.get::<TrialOutput>() {
             Some(trial) if trial.array.nbytes() < compressed.nbytes() => trial.array.clone(),
             _ => compressed,
@@ -539,20 +561,16 @@ impl CascadingCompressor {
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
 
         let accepted = after_nbytes < before_nbytes
-            || default_scheme.is_some_and(|default| winner.id() == default.id());
+            || default_scheme.is_some_and(|default| scheme.id() == default.id());
 
         trace::record_winner_compress_result(
             after_nbytes,
-            winner_estimate.trace_ratio(),
+            selected.estimate.trace_ratio(),
             actual_ratio,
             accepted,
         );
 
-        if accepted {
-            Ok(Selection::Compressed(compressed))
-        } else {
-            Ok(Selection::unchanged(data))
-        }
+        Ok(accepted.then_some(compressed))
     }
 }
 

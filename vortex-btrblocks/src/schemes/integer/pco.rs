@@ -105,7 +105,6 @@ mod tests {
     use vortex_buffer::BitBuffer;
     use vortex_buffer::Buffer;
     use vortex_compressor::CascadingCompressor;
-    use vortex_compressor::scheme::Scheme;
     use vortex_error::VortexResult;
     use vortex_pco::Pco;
     use vortex_session::VortexSession;
@@ -184,23 +183,19 @@ mod tests {
             assert!(actual.is::<Pco>());
             let actual_ratio = array.nbytes() as f64 / actual.nbytes() as f64;
 
-            let exact: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-                ratio: actual_ratio,
-            }));
-            let loose: &'static dyn Scheme = Box::leak(Box::new(TargetRatioScheme {
-                ratio: actual_ratio * 0.90,
-            }));
+            // A reference scheme that ranks above Pco is tried first; one that ranks below it
+            // never is, because Pco's output is accepted.
+            let exact: &'static TargetRatioScheme =
+                Box::leak(Box::new(TargetRatioScheme::new(actual_ratio)));
+            CascadingCompressor::new(vec![exact, &PcoScheme]).compress(&array, &mut ctx)?;
+            assert!(exact.was_tried());
 
-            assert!(
-                !CascadingCompressor::new(vec![exact, &PcoScheme])
-                    .compress(&array, &mut ctx)?
-                    .is::<Pco>()
-            );
-            assert!(
-                CascadingCompressor::new(vec![loose, &PcoScheme])
-                    .compress(&array, &mut ctx)?
-                    .is::<Pco>()
-            );
+            let loose: &'static TargetRatioScheme =
+                Box::leak(Box::new(TargetRatioScheme::new(actual_ratio * 0.90)));
+            let compressed =
+                CascadingCompressor::new(vec![loose, &PcoScheme]).compress(&array, &mut ctx)?;
+            assert!(compressed.is::<Pco>());
+            assert!(!loose.was_tried());
         }
         Ok(())
     }
