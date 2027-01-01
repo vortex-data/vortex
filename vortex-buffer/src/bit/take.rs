@@ -486,6 +486,17 @@ mod tests {
     }
 
     #[test]
+    fn byte_indices_cover_both_table_halves() {
+        let bits = random_bits(263);
+        let view = bits.as_view().slice(7..);
+        let indices: Vec<u8> = (0..=u8::MAX).map(u8::reverse_bits).collect();
+        let taken = take_bits(view, &indices, None);
+        for (i, &index) in indices.iter().enumerate() {
+            assert_eq!(taken.value(i), view.value(usize::from(index)));
+        }
+    }
+
+    #[test]
     fn clears_bits_after_len() {
         // Bit 0 is set, so the padded indices of the tail chunk look up a set bit.
         let bits = BitBuffer::collect_bool(100, |i| i % 3 == 0);
