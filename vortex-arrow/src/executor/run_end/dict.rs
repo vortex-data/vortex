@@ -11,7 +11,9 @@ use arrow_select::take::take;
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_error::VortexResult;
 
@@ -69,14 +71,18 @@ fn dict_to_run_end(
     let data = runs.to_data();
     let ends = data.child_data()[0].clone();
     let run_codes = make_array(data.child_data()[1].clone());
-    let taken = if values.len() > run_codes.len() {
+    let dictionary_target = matches!(values_field.data_type(), DataType::Dictionary(..));
+    let taken = if dictionary_target || values.len() > run_codes.len() {
         let codes = ctx
             .session()
             .arrow()
             .from_arrow_array(run_codes, &codes_field)?;
-        values
-            .take(codes)?
-            .execute_arrow_with_options(Some(values_field), options, ctx)?
+        let values = if dictionary_target {
+            DictArray::try_new(codes, values.clone())?.into_array()
+        } else {
+            values.take(codes)?
+        };
+        values.execute_arrow_with_options(Some(values_field), options, ctx)?
     } else {
         let arrow_values =
             values
@@ -98,6 +104,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use arrow_array::Array as _;
+    use arrow_array::Int64Array;
     use arrow_array::RunArray;
     use arrow_array::StringArray;
     use arrow_array::cast::AsArray;
@@ -165,13 +172,65 @@ mod tests {
 
     #[test]
     fn null_codes_export_null_runs() -> VortexResult<()> {
-        let codes = PrimitiveArray::from_option_iter([Some(1u8), Some(1), None, None, Some(0)])
-            .into_array();
-        let exported = export(DictArray::try_new(codes, values())?.into_array())?;
-        assert_eq!(
-            flat(&exported)?,
-            StringArray::from(vec![Some("b"), Some("b"), None, None, Some("a")])
-        );
+        let codes = PrimitiveArray::from_option_iter([
+            Some(2u8),
+            Some(2),
+            Some(3),
+            Some(0),
+            Some(1),
+            None,
+            None,
+            Some(0),
+        ])
+        .into_array();
+        let values =
+            VarBinViewArray::from_iter_nullable_str([Some("a"), None, Some("b"), Some("a")]);
+        let dict = DictArray::try_new(codes, values.into_array())?.into_array();
+        for values_type in [
+            DataType::Utf8,
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+        ] {
+            let target = DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", values_type, true)),
+            );
+            let exported = dict.clone().execute_arrow(
+                Some(&Field::new("", target.clone(), true)),
+                &mut SESSION.create_execution_ctx(),
+            )?;
+            assert_eq!(exported.data_type(), &target);
+            assert_eq!(
+                flat(&exported)?,
+                StringArray::from(vec![
+                    Some("b"),
+                    Some("b"),
+                    Some("a"),
+                    Some("a"),
+                    None,
+                    None,
+                    None,
+                    Some("a"),
+                ])
+            );
+            let runs = exported
+                .as_any()
+                .downcast_ref::<RunArray<Int32Type>>()
+                .ok_or_else(|| vortex_err!("expected a RunArray"))?;
+            assert_eq!(runs.run_ends().values(), &[2, 3, 4, 5, 7, 8]);
+            if let DataType::Dictionary(..) = runs.values().data_type() {
+                let dictionary = runs.values().as_any_dictionary();
+                assert_eq!(
+                    dictionary.values().as_string::<i32>(),
+                    &StringArray::from(vec![Some("a"), None, Some("b"), Some("a")])
+                );
+                assert_eq!(
+                    cast(dictionary.keys(), &DataType::Int64)?.as_ref(),
+                    &Int64Array::from(vec![Some(2), Some(3), Some(0), Some(1), None, Some(0)])
+                        as &dyn arrow_array::Array
+                );
+            }
+        }
         Ok(())
     }
 
