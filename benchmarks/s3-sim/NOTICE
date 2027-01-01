@@ -1,0 +1,6 @@
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright the Vortex contributors
+
+S3 latency quantiles and transfer rates in profiles/s3-standard.json
+derive from Apache DataFusion, licensed under Apache-2.0.
+https://github.com/apache/datafusion/blob/8b13466ce80db419237e04c60d291b6c98ed3f7b/benchmarks/src/util/simulated_object_store.rs

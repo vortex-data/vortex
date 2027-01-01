@@ -8,6 +8,8 @@ use anyhow::Context;
 use anyhow::Result;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
+use s3_sim::Config;
+use s3_sim::SimulatedStore;
 use url::Url;
 
 /// Construct independent clients over a single bucket snapshot.
@@ -43,8 +45,17 @@ async fn resolve_s3(url: &Url, env: impl Fn(&str) -> Option<OsString>) -> Result
                 Some(value) if value == "disk" => false,
                 _ => anyhow::bail!("VORTEX_SIM_S3_BACKING must be memory or disk"),
             };
+            let config = match env("VORTEX_SIM_S3_CONFIG") {
+                Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+                None => Config::default(),
+            };
             let inner = s3_sim::backing(root.as_ref(), memory).await?;
-            Ok(Box::new(move || Ok(Arc::clone(&inner))))
+            Ok(Box::new(move || {
+                Ok(Arc::new(SimulatedStore::new(
+                    Arc::clone(&inner),
+                    config.clone(),
+                )?))
+            }))
         }
         other => anyhow::bail!("unsupported remote data dir scheme: {other}"),
     }
@@ -76,6 +87,7 @@ mod tests {
         let memory = open(Some("memory")).await?;
         let disk = open(None).await?;
         let first = memory()?;
+        assert!(!Arc::ptr_eq(&first, &memory()?));
         std::fs::write(&file, b"changed")?;
         assert_eq!(first.get(&key).await?.bytes().await?.as_ref(), b"original");
         assert_eq!(
