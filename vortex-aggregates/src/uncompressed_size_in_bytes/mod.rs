@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(
             array
                 .statistics()
-                .compute_uncompressed_size_in_bytes(&mut ctx),
+                .compute_uncompressed_size_in_bytes(&mut ctx)?,
             None
         );
         Ok(())

@@ -443,7 +443,7 @@ mod tests {
             .clone()
             .into_array()
             .statistics()
-            .compute_min::<T>(ctx)
+            .compute_min::<T>(ctx)?
             .vortex_expect("min");
         let encoded = PrimitiveArray::new(
             values

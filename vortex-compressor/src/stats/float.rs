@@ -200,7 +200,7 @@ where
 
     let null_count = array
         .statistics()
-        .compute_null_count(ctx)
+        .compute_null_count(ctx)?
         .ok_or_else(|| vortex_err!("Failed to compute null_count"))?;
     let value_count = u32::try_from(array.len() - null_count)?;
     let null_count = u32::try_from(null_count)?;

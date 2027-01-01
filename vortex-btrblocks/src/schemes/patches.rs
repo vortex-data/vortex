@@ -26,12 +26,12 @@ use crate::Scheme;
 /// Smallest nonconstant patch values worth compressing.
 const MIN_PATCH_VALUE_BYTES: u64 = 16 * 1024;
 
-fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> bool {
-    vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)
-        .ok()
-        .flatten()
-        .and_then(|value| value.as_bool().value())
-        .unwrap_or_default()
+fn is_constant(values: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    Ok(
+        vortex_aggregates::compute_stat(values, Stat::IsConstant, ctx)?
+            .and_then(|value| value.as_bool().value())
+            .unwrap_or_default(),
+    )
 }
 
 /// Compresses the given patches by downscaling integers and checking for constant values.
@@ -44,7 +44,7 @@ pub fn compress_patches(patches: Patches, ctx: &mut ExecutionCtx) -> VortexResul
         .into_array();
 
     let values = patches.values();
-    let values = if is_constant(values, ctx) {
+    let values = if is_constant(values, ctx)? {
         ConstantArray::new(values.execute_scalar(0, ctx)?, values.len()).into_array()
     } else {
         values.clone()
@@ -134,7 +134,7 @@ impl KeptPatches {
             let patched = Patched::from_array_and_patches(array.clone(), &patches, ctx)?;
             let values = patched.patch_values();
             let compress_values =
-                values.nbytes() >= MIN_PATCH_VALUE_BYTES || is_constant(values, ctx);
+                values.nbytes() >= MIN_PATCH_VALUE_BYTES || is_constant(values, ctx)?;
             let mut children = PatchChildren::keep(vec![
                 Child::new(scheme, index + 1, patched.patch_indices().clone()),
                 Child::new(scheme, index + 2, patched.lane_offsets().clone()),

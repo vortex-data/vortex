@@ -245,7 +245,7 @@ fn rle_with_indices(array: &PrimitiveArray, encoding: Indices) -> VortexResult<R
         .narrow(&mut ctx)?;
     let max = indices
         .statistics()
-        .compute_max::<u64>(&mut ctx)
+        .compute_max::<u64>(&mut ctx)?
         .unwrap_or_default();
     let indices: ArrayRef = match encoding {
         Indices::Primitive => indices.into_array(),
@@ -256,7 +256,7 @@ fn rle_with_indices(array: &PrimitiveArray, encoding: Indices) -> VortexResult<R
             let deltas = delta.deltas().clone().execute::<PrimitiveArray>(&mut ctx)?;
             let max_delta = deltas
                 .statistics()
-                .compute_max::<u64>(&mut ctx)
+                .compute_max::<u64>(&mut ctx)?
                 .unwrap_or_default();
             let deltas = if max_delta == 0 {
                 ConstantArray::new(0u8, deltas.len()).into_array()
