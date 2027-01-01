@@ -27,6 +27,7 @@ use crate::plan::LazyPlanRef;
 use crate::plan::Pack;
 use crate::plan::PlanRef;
 use crate::plan::PlanSlots;
+use crate::plan::Zoned;
 
 fn reduce(
     plan: &PlanRef,
@@ -38,7 +39,14 @@ fn reduce(
     }
 
     for (slot, child) in plan.slots().present() {
-        if let Some(rewritten) = reduce_parent(child.get()?, plan, slot, session, mode)? {
+        let child = child.get()?;
+        if mode == OptimizeMode::FileStats
+            && let Some(zoned) = child.as_opt::<Zoned>()
+            && let Some(eval) = plan.as_opt::<Eval>()
+        {
+            return zoned.pruning_plan(eval, true);
+        }
+        if let Some(rewritten) = reduce_parent(child, plan, slot, session, mode)? {
             return Ok(Some(rewritten));
         }
     }
@@ -60,11 +68,20 @@ pub fn optimize_pruning(plan: PlanRef, session: &VortexSession) -> VortexResult<
     optimize_with_mode(plan, session, OptimizeMode::Pruning)
 }
 
+/// Preserves zone maps at projected leaves and restricts pruning to whole-column maps.
+pub fn optimize_file_stats(plan: PlanRef, session: &VortexSession) -> VortexResult<PlanRef> {
+    optimize_with_mode(plan, session, OptimizeMode::FileStats)
+}
+
 fn optimize_with_mode(
     plan: PlanRef,
     session: &VortexSession,
     mode: OptimizeMode,
 ) -> VortexResult<PlanRef> {
+    // Statistics consumers need the tables, never the data child or its payloads.
+    if mode == OptimizeMode::FileStats && plan.is::<Zoned>() {
+        return Ok(plan);
+    }
     // Concat has no local rewrites. Optimizing its independent chunks eagerly traverses the
     // entire file even when a partition only scans a small row range.
     if let Some(concat) = plan.as_opt::<Concat>() {
@@ -120,8 +137,8 @@ fn optimize_with_mode(
 /// `NOT`) switches children back to [`OptimizeMode::Exact`], because weakening a sub-proof under a
 /// negation can turn a `false` proof into `true` and skip a matching zone.
 fn child_optimize_mode(plan: &PlanRef, slot: usize, mode: OptimizeMode) -> OptimizeMode {
-    if mode == OptimizeMode::Exact {
-        return OptimizeMode::Exact;
+    if mode != OptimizeMode::Pruning {
+        return mode;
     }
 
     if let Some(eval) = plan.as_opt::<Eval>() {

@@ -137,6 +137,53 @@ fn zone_maps_are_children_after_the_data() -> VortexResult<()> {
 }
 
 #[test]
+fn zero_width_v1_zone_has_no_file_statistics() -> VortexResult<()> {
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        let (table, ..) = zone_map(Stat::Max, 3, 1);
+        let metadata = ZonedMetadata {
+            zone_len: 0,
+            aggregate_specs: zone_map_metadata(Stat::Max, 3)?.aggregate_specs.into(),
+            logical_stats: true,
+        };
+        let serialized = LayoutSerialization {
+            serialized_id: zoned_v1_id(),
+            metadata: metadata.serialize(),
+        };
+        let layout = read(&serialized, vec![data(), table], &session)?;
+        let segments: Arc<dyn SegmentSource> = Arc::new(TestSegments::default());
+        let expr = root().bind(layout.dtype())?;
+        for rows in [0..ROWS, 1..ROWS] {
+            let stats = crate::lowering::eval_plan_expression_stats(
+                &layout, &expr, rows, &segments, &session,
+            )
+            .await?;
+            assert!(stats.is_none());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn zoned_wire_width_is_checked_before_serializing() -> VortexResult<()> {
+    let width = u32::MAX as usize;
+    for multiple in [false, true] {
+        let layout = |len| {
+            let mut maps = vec![zone_map(Stat::Max, len, 1)];
+            if multiple {
+                maps.push(zone_map(Stat::Min, 3, 2));
+            }
+            ZonedLayout::try_new_with_zone_maps(data(), maps).map(|layout| layout.into_layout())
+        };
+        let reopened = reopen(&layout(width)?)?;
+        assert_eq!(reopened.as_::<Zoned>().zone_maps()[0].zone_len(), width);
+        assert!(reopen(&layout(width + 1)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_layout_needs_a_zone_map() {
     assert!(ZonedLayout::try_new_with_zone_maps(data(), []).is_err());
 }
