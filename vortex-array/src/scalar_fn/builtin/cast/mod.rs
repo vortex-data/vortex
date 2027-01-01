@@ -42,6 +42,7 @@ use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -121,6 +122,12 @@ pub(crate) fn check_extension_cast_with_mode(
         (DType::Map(source, _), DType::Map(target, _)) => {
             check_extension_cast_with_mode(&source.key_dtype(), &target.key_dtype(), mode)?;
             check_extension_cast_with_mode(&source.value_dtype(), &target.value_dtype(), mode)
+        }
+        (DType::Union(source, _), DType::Union(target, _)) => {
+            for (source, target) in source.variants().zip(target.variants()) {
+                check_extension_cast_with_mode(&source, &target, mode)?;
+            }
+            Ok(())
         }
         (DType::Struct(source, _), DType::Struct(target, _)) => {
             check_struct_extension_cast(source, target, mode)
@@ -227,6 +234,7 @@ impl ScalarFnVTable for Cast {
     fn return_dtype(&self, dtype: &DType, arg_dtypes: &[DType]) -> VortexResult<DType> {
         let source = &arg_dtypes[0];
         check_extension_cast(source, dtype)?;
+        check_struct_cast_dtypes(source, dtype, StructCastMode::ByName)?;
         Ok(dtype.clone())
     }
 
@@ -302,6 +310,9 @@ impl ScalarFnVTable for Cast {
         dtype: &DType,
         node: &T,
     ) -> VortexResult<ReduceNodeValidity<T>> {
+        if !node.is_infallible() {
+            return Ok(ReduceNodeValidity::Irreducible);
+        }
         Ok(ReduceNodeValidity::Reduced(if dtype.is_nullable() {
             is_not_null_node(&node.child(0))?
         } else {

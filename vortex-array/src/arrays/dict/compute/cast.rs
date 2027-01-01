@@ -291,6 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn null_check_on_cast_evaluates_only_referenced_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = buffer![300i32, 5].into_array();
+        let target = DType::Primitive(PType::I8, Nullability::NonNullable);
+        let valid = DictArray::try_new(buffer![1u8, 1].into_array(), values.clone())?
+            .into_array()
+            .cast(target.clone())?
+            .is_not_null()?;
+        assert_arrays_eq!(valid, BoolArray::from_iter([true, true]), &mut ctx);
+
+        let invalid = DictArray::try_new(buffer![0u8, 1].into_array(), values)?
+            .into_array()
+            .cast(target)?
+            .is_not_null()?;
+        assert!(invalid.execute::<BoolArray>(&mut ctx).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_cast_dict_rejects_referenced_out_of_range_value() -> VortexResult<()> {
         let ctx = &mut SESSION.create_execution_ctx();
         let dict = dict_encode(&buffer![1000i64, 1, 1, 1].into_array(), ctx)?;

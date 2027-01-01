@@ -12,6 +12,7 @@ use vortex_error::vortex_ensure;
 
 use crate::ArrayRef;
 use crate::ArraySlots;
+use crate::ArrayView;
 use crate::array::Array;
 use crate::array::ArrayData;
 use crate::array::ArrayDataRef;
@@ -20,6 +21,8 @@ use crate::array::TypedArrayRef;
 use crate::arrays::ScalarFn;
 use crate::dtype::DType;
 use crate::scalar_fn::ScalarFnRef;
+use crate::scalar_fn::builtin::cast::Cast;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::scalar_fn::builtin::literal::Literal;
 
 // ScalarFnArray has a variable number of slots (one per child)
@@ -91,6 +94,38 @@ pub trait ScalarFnArrayExt: TypedArrayRef<ScalarFn> {
     }
 }
 impl<T: TypedArrayRef<ScalarFn>> ScalarFnArrayExt for T {}
+
+/// Returns whether `array` or any nested child (including array-backed validity) contains a
+/// fallible scalar function.
+pub(crate) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
+    array
+        .as_opt::<ScalarFn>()
+        .is_some_and(|scalar_fn| !scalar_fn_is_infallible(&scalar_fn))
+        || array.children_iter().any(contains_fallible_scalar_fn)
+}
+
+/// Like the signature's `is_infallible`, but also accepts lossless casts.
+pub(crate) fn scalar_fn_is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
+    let scalar_fn = array.scalar_fn();
+    if scalar_fn.signature().is_infallible() {
+        return true;
+    }
+
+    if !scalar_fn.is::<Cast>() {
+        return false;
+    }
+
+    let child = array.get_child(0);
+    let from = child.dtype();
+    let to = array.dtype();
+    let null_safe = to.is_nullable()
+        || !from.is_nullable()
+        || child
+            .validity()
+            .is_ok_and(|validity| validity.definitely_no_nulls());
+
+    null_safe && cast_is_infallible_for_values(from, to)
+}
 
 impl Array<ScalarFn> {
     /// Create a new ScalarFnArray from a scalar function and its children.

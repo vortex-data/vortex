@@ -131,6 +131,11 @@ impl ScalarFnVTable for StatFn {
         stat_array(&input, options.aggregate_fn(), dtype, args.row_count())
     }
 
+    fn is_infallible(&self, _: &Self::Options) -> bool {
+        // A missing statistic yields a null, not a conversion error.
+        true
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         false
     }

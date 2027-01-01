@@ -75,6 +75,10 @@ impl ScalarFnVTable for RowIdx {
         );
     }
 
+    fn is_infallible(&self, _options: &Self::Options) -> bool {
+        true
+    }
+
     fn is_strict(&self, _options: &Self::Options) -> bool {
         true
     }

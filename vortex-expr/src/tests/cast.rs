@@ -112,6 +112,22 @@ fn simplify_folds_cast_of_literal() -> VortexResult<()> {
 }
 
 #[test]
+fn folded_struct_cast_matches_by_name() -> VortexResult<()> {
+    let required = Nullability::NonNullable;
+    let int = DType::from(PType::I32);
+    let source = DType::struct_([("a", int.clone()), ("b", int.clone())], required);
+    let target = DType::struct_([("b", int.clone()), ("a", int)], required);
+    let value = Scalar::struct_(source, [Scalar::from(1i32), Scalar::from(2i32)]);
+    let optimized = cast(lit(value), target.clone())
+        .bind(&test_harness::struct_dtype())?
+        .optimize()?;
+
+    let expected = Scalar::struct_(target, [Scalar::from(2i32), Scalar::from(1i32)]);
+    assert_eq!(optimized.as_opt::<Literal>(), Some(&expected));
+    Ok(())
+}
+
+#[test]
 fn simplify_folds_cast_of_decimal_literal() -> VortexResult<()> {
     let decimal = Scalar::decimal(
         DecimalValue::I128(319),

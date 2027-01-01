@@ -252,6 +252,8 @@ mod tests {
         let top_level_non_nullable = fully_nullable_array.dtype().as_nonnullable();
         let casted = fully_nullable_array
             .cast(top_level_non_nullable.clone())
+            .unwrap()
+            .assert_not_null()
             .unwrap();
         assert_eq!(casted.dtype(), &top_level_non_nullable);
         assert_arrays_eq!(

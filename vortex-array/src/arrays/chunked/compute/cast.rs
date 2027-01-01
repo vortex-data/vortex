@@ -13,9 +13,18 @@ use crate::arrays::chunked::ChunkedArrayExt;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::scalar_fn::builtin::cast::CastReduce;
+use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 
 impl CastReduce for Chunked {
     fn cast(array: ArrayView<'_, Chunked>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        if !cast_is_infallible_for_values(array.dtype(), dtype)
+            || (array.dtype().is_nullable()
+                && !dtype.is_nullable()
+                && !array.validity()?.definitely_no_nulls())
+        {
+            return Ok(None);
+        }
+
         let chunks = array.iter_chunks().map(|chunk| chunk.cast(dtype.clone()));
         chunks.process_results(|chunks| {
             // SAFETY: every chunk is cast to the requested dtype.

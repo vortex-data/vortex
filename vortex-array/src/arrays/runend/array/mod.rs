@@ -44,6 +44,7 @@ use crate::arrays::ListViewArray;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinView;
+use crate::arrays::dict::has_fallible_scalar_fn;
 use crate::arrays::listview::ListViewArraySlotsExt;
 #[cfg(debug_assertions)]
 use crate::arrays::primitive::integer_is_strict_sorted;
@@ -155,6 +156,14 @@ impl VTable for RunEnd {
 
     fn execute(array: Array<Self>, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
         let array = require_child!(array, array.ends(), RunEndSlots::ENDS => Primitive);
+        // A logical slice can retain whole runs on either side. Dictionary selection moves
+        // the gather below lazy scalar functions, so only referenced values can fail.
+        if has_fallible_scalar_fn(array.values())
+            && (array.is_empty()
+                || array.find_physical_range(0..array.len(), ctx)?.len() != array.values().len())
+        {
+            return Ok(ExecutionResult::done(array.to_dict(ctx)?));
+        }
         let array = require_child!(array, array.values(), RunEndSlots::VALUES => AnyCanonical);
         run_end_canonicalize(array, ctx).map(ExecutionResult::done)
     }

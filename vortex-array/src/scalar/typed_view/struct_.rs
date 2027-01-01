@@ -26,6 +26,7 @@ use crate::dtype::StructFields;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 use crate::scalar::StructCastMode;
+use crate::scalar::map_cast_preserves_sortedness;
 use crate::scalar_fn::builtin::cast::check_extension_cast_with_mode;
 
 /// A scalar value representing a struct with named fields.
@@ -305,6 +306,10 @@ pub(crate) fn map_struct_cast_fields(
     source: &StructFields,
     target: &StructFields,
 ) -> Vec<Option<usize>> {
+    if source.names() == target.names() {
+        return (0..source.nfields()).map(Some).collect();
+    }
+
     let mut positions: HashMap<&FieldName, SmallVec<[usize; 1]>> =
         HashMap::with_capacity(source.nfields());
     for (i, name) in source.names().as_ref().iter().enumerate().rev() {
@@ -354,9 +359,8 @@ pub(crate) fn visit_struct_cast_fields(
     Ok(())
 }
 
-/// Recursively validates struct cast dtype rules (including inside nested structs, lists,
-/// fixed-size lists, and maps) for null scalars and empty containers where per-element casting
-/// does not run.
+/// Checks nested schema requirements even for null scalars and empty containers, where
+/// per-element casting never runs.
 pub(crate) fn check_struct_cast_dtypes(
     source: &DType,
     target: &DType,
@@ -382,6 +386,9 @@ pub(crate) fn check_struct_cast_dtypes(
                 Ok(())
             })?;
         }
+        (DType::FixedSizeList(_, from, _), DType::FixedSizeList(_, to, _)) if from != to => {
+            vortex_bail!("Cannot cast fixed-size lists of width {from} to width {to}");
+        }
         (DType::List(src_elem, _), DType::List(dst_elem, _))
         | (DType::FixedSizeList(src_elem, ..), DType::FixedSizeList(dst_elem, ..))
         | (DType::List(src_elem, _), DType::FixedSizeList(dst_elem, ..))
@@ -389,6 +396,10 @@ pub(crate) fn check_struct_cast_dtypes(
             check_struct_cast_dtypes(src_elem, dst_elem, mode)?;
         }
         (DType::Map(src_map, _), DType::Map(dst_map, _)) => {
+            vortex_ensure!(
+                map_cast_preserves_sortedness(src_map, dst_map),
+                "Cannot cast {source} to {target}: cannot guarantee sorted map keys"
+            );
             check_struct_cast_dtypes(&src_map.key_dtype(), &dst_map.key_dtype(), mode)?;
             check_struct_cast_dtypes(&src_map.value_dtype(), &dst_map.value_dtype(), mode)?;
         }

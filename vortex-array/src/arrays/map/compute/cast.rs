@@ -17,6 +17,7 @@ use crate::dtype::DType;
 use crate::dtype::MapDType;
 use crate::executor::ExecutionCtx;
 use crate::kernel::SupportsFn;
+use crate::scalar::map_cast_preserves_sortedness;
 use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
@@ -29,9 +30,9 @@ fn prepare_map_cast_target(
         return Ok(None);
     };
 
-    if target_map_dtype.keys_sorted() && !array.keys_sorted() {
+    if !map_cast_preserves_sortedness(array.map_dtype(), target_map_dtype) {
         vortex_bail!(
-            "Cannot cast {} to {dtype}: source does not assert sorted map keys",
+            "Cannot cast {} to {dtype}: cannot guarantee sorted map keys",
             array.dtype()
         );
     }
@@ -65,9 +66,8 @@ impl CastReduce for Map {
 impl CastKernel for Map {
     fn supports(supports: SupportsFn<'_>, source: &DType, target: &DType) -> bool {
         match (source, target) {
-            // Map keys cannot be asserted sorted by a cast, and the entries cast as a struct.
             (DType::Map(source, _), DType::Map(target, _)) => {
-                (source.keys_sorted() || !target.keys_sorted())
+                map_cast_preserves_sortedness(source, target)
                     && cast_supported(supports, &source.entries_dtype(), &target.entries_dtype())
             }
             _ => false,

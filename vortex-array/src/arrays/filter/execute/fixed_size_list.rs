@@ -77,7 +77,7 @@ pub fn filter_fixed_size_list(
 ///
 /// The element bitmap is built directly rather than from a list of ranges: each run of selected
 /// lists is filled a word at a time.
-fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) -> Mask {
+pub(crate) fn compute_mask_for_fsl_elements(selection_mask: &MaskValues, list_size: usize) -> Mask {
     let selection = selection_mask.bit_buffer();
     let len = selection.len() * list_size;
 

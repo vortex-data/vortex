@@ -90,7 +90,7 @@ where
         parent: ScalarFnArrayView<'_, Cast>,
         _child_idx: usize,
     ) -> VortexResult<Option<ArrayRef>> {
-        let dtype = parent.options;
+        let dtype = parent.dtype();
         if array.dtype() == dtype {
             return Ok(Some(array.array().clone()));
         }
@@ -115,7 +115,7 @@ where
         _child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let dtype = parent.options;
+        let dtype = parent.dtype();
         if array.dtype() == dtype {
             return Ok(Some(array.array().clone()));
         }

@@ -23,10 +23,9 @@ use crate::arrays::ScalarFnArray;
 use crate::arrays::dict::DictArraySlotsExt;
 use crate::arrays::extension::ExtensionArrayExt;
 use crate::arrays::scalar_fn::ScalarFnArrayExt;
+use crate::arrays::scalar_fn::scalar_fn_is_infallible;
 use crate::builtins::ArrayBuiltins;
 use crate::scalar::Scalar;
-use crate::scalar_fn::builtin::cast::Cast;
-use crate::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use crate::validity::Validity;
 
 /// Returns the rows of `array` that `codes` select.
@@ -108,39 +107,7 @@ pub fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
         return false;
     };
 
-    !is_infallible(&scalar_fn) || scalar_fn.iter_children().any(has_fallible_scalar_fn)
-}
-
-/// Returns whether `array` or any nested child (including array-backed validity) contains a
-/// fallible scalar function.
-pub(in crate::arrays::dict) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
-    array
-        .as_opt::<ScalarFn>()
-        .is_some_and(|scalar_fn| !is_infallible(&scalar_fn))
-        || array.children_iter().any(contains_fallible_scalar_fn)
-}
-
-/// Like the signature's `is_infallible`, but also accepts lossless casts.
-fn is_infallible(array: &ArrayView<'_, ScalarFn>) -> bool {
-    let scalar_fn = array.scalar_fn();
-    if scalar_fn.signature().is_infallible() {
-        return true;
-    }
-
-    if !scalar_fn.is::<Cast>() {
-        return false;
-    }
-
-    let child = array.get_child(0);
-    let from = child.dtype();
-    let to = array.dtype();
-    let null_safe = to.is_nullable()
-        || !from.is_nullable()
-        || child
-            .validity()
-            .is_ok_and(|validity| validity.definitely_no_nulls());
-
-    null_safe && cast_is_infallible_for_values(from, to)
+    !scalar_fn_is_infallible(&scalar_fn) || scalar_fn.iter_children().any(has_fallible_scalar_fn)
 }
 
 /// Applies the scalar functions of `array` to the rows of their inputs that `codes` select.

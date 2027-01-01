@@ -15,6 +15,7 @@ use crate::array::probe::array::check_dtype;
 use crate::array::probe::array::child_of;
 use crate::arrays::BoolArray;
 use crate::arrays::ScalarFn;
+use crate::arrays::scalar_fn::contains_fallible_scalar_fn;
 use crate::scalar::Scalar;
 use crate::validity::Validity;
 
@@ -60,6 +61,10 @@ impl RepeatedArrayProbe {
     /// Whether the row at `index` is valid, through the retained validity.
     pub fn execute_is_valid(&mut self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
         check_bounds(&self.array, index)?;
+        // Materializing validity for the entire scalar function can fail on an unprobed row.
+        if self.array.is::<ScalarFn>() && contains_fallible_scalar_fn(&self.array) {
+            return Ok(!self.execute_scalar(index, ctx)?.is_null());
+        }
         if !self.array.dtype().is_nullable() {
             return Ok(true);
         }

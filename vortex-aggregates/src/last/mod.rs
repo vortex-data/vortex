@@ -122,6 +122,8 @@ impl AggregateFnVTable for Last {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
+        // Probing only the selected row would skip errors in the rest of the batch.
+        let batch = batch.clone().execute_for_validity(ctx)?;
         if let Some(idx) = batch.validity()?.execute_mask(batch.len(), ctx)?.last() {
             let scalar = batch.execute_scalar(idx, ctx)?;
             partial.value = Some(scalar.into_nullable());
@@ -172,6 +174,7 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::Nullability::Nullable;
@@ -190,6 +193,15 @@ mod tests {
         crate::initialize(&session);
         session
     });
+
+    #[test]
+    fn last_reports_overflow_outside_selected_row() -> VortexResult<()> {
+        let array = buffer![300i32, 7]
+            .into_array()
+            .cast(DType::Primitive(PType::I8, Nullability::NonNullable))?;
+        assert!(last(&array, &mut SESSION.create_execution_ctx()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn last_non_null() -> VortexResult<()> {

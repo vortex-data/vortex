@@ -10,7 +10,6 @@ pub(crate) mod rules;
 pub(crate) mod select;
 mod slice;
 
-pub(super) use select::contains_fallible_scalar_fn;
 use select::select_codes;
 use vortex_error::VortexResult;
 
@@ -21,6 +20,7 @@ use crate::ArrayRef;
 use crate::ExecutionCtx;
 use crate::array::ArrayView;
 use crate::arrays::dict::DictArraySlotsExt;
+pub(super) use crate::arrays::scalar_fn::contains_fallible_scalar_fn;
 
 impl TakeExecute for Dict {
     fn take(

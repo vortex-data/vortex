@@ -95,6 +95,8 @@ pub mod masked;
 pub use masked::Masked;
 pub use masked::MaskedArray;
 
+mod nested_cast;
+
 pub mod null;
 pub use null::Null;
 pub use null::NullArray;

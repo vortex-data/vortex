@@ -86,6 +86,11 @@ impl GetItem {
             .scalar_fn()
             .and_then(|scalar_fn| scalar_fn.signature().forwarded_field(field_name))
         {
+            if (0..struct_node.child_count())
+                .any(|idx| idx != child_idx && !struct_node.child(idx).is_infallible())
+            {
+                return Ok(None);
+            }
             return Self::apply_now(&struct_node.child(child_idx), field_name).map(Some);
         }
 
@@ -113,6 +118,12 @@ impl GetItem {
         let Some(idx) = pack.names.find(field_name) else {
             return Ok(None);
         };
+
+        if (0..struct_node.child_count())
+            .any(|other| other != idx && !struct_node.child(other).is_infallible())
+        {
+            return Ok(None);
+        }
 
         let field = struct_node.child(idx);
         if !pack.nullability.is_nullable() {
