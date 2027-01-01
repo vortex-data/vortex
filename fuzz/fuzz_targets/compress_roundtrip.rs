@@ -32,7 +32,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
 use vortex_fuzz::array::arbitrary_array;
-use vortex_fuzz::array::array_eq;
+use vortex_fuzz::array::check_array_eq;
 use vortex_fuzz::init_tracing;
 use vortex_mask::Mask;
 
@@ -62,7 +62,7 @@ impl<'a> Arbitrary<'a> for EncodingKind {
     }
 }
 
-/// Source array or pre-built encoded array for [`FuzzCompressRoundtrip`].
+/// Source array or pre-built encoded array for [`Input`].
 #[derive(Debug)]
 enum CompressTarget {
     /// Standalone encoded array (`Dict`, `Constant`, `RunEnd`).
@@ -154,13 +154,13 @@ fn arbitrary_btrblocks_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Arra
     arbitrary_array(u, 0..=ARRAY_MAX_LEN)
 }
 
-fn fuzz(fuzz: Input) -> VortexResult<bool> {
+fn fuzz(input: Input) -> VortexResult<()> {
     let Input {
         target,
         slice_range,
         take_indices,
         filter_mask,
-    } = fuzz;
+    } = input;
 
     let mut ctx = SESSION.create_execution_ctx();
 
@@ -172,7 +172,7 @@ fn fuzz(fuzz: Input) -> VortexResult<bool> {
                 .0
                 .into_array();
 
-            array_eq(&canonical, &array, 0, &mut ctx)?;
+            check_array_eq(&canonical, &array, 0, &mut ctx)?;
             (array, canonical)
         }
         CompressTarget::BtrBlocks {
@@ -207,7 +207,7 @@ fn fuzz(fuzz: Input) -> VortexResult<bool> {
                 .execute::<RecursiveCanonical>(&mut ctx)?
                 .0
                 .into_array();
-            array_eq(&reference, &canonical, 0, &mut ctx)?;
+            check_array_eq(&reference, &canonical, 0, &mut ctx)?;
             (compressed, reference)
         }
     };
@@ -223,7 +223,7 @@ fn fuzz(fuzz: Input) -> VortexResult<bool> {
         .and_then(|sliced| sliced.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    array_eq(&expected_slice, &actual_slice, 1, &mut ctx)?;
+    check_array_eq(&expected_slice, &actual_slice, 1, &mut ctx)?;
 
     // Step 2: take equivalence.
     let indices = PrimitiveArray::from_iter(take_indices).into_array();
@@ -237,7 +237,7 @@ fn fuzz(fuzz: Input) -> VortexResult<bool> {
         .and_then(|taken| taken.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    array_eq(&expected_take, &actual_take, 2, &mut ctx)?;
+    check_array_eq(&expected_take, &actual_take, 2, &mut ctx)?;
 
     // Step 3: filter equivalence.
     let expected_filter = reference
@@ -250,16 +250,14 @@ fn fuzz(fuzz: Input) -> VortexResult<bool> {
         .and_then(|filtered| filtered.execute::<RecursiveCanonical>(&mut ctx))?
         .0
         .into_array();
-    array_eq(&expected_filter, &actual_filter, 3, &mut ctx)?;
-    Ok(true)
+    check_array_eq(&expected_filter, &actual_filter, 3, &mut ctx)
 }
 
 fuzz_target!(
     init: init_tracing(),
     |input: Input| -> Corpus {
     match fuzz(input) {
-        Ok(true) => Corpus::Keep,
-        Ok(false) => Corpus::Reject,
+        Ok(()) => Corpus::Keep,
         Err(e) => vortex_panic!(e),
     }
 });

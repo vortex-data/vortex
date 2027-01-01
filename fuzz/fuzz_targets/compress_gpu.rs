@@ -55,7 +55,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_panic;
 use vortex_fuzz::SESSION;
-use vortex_fuzz::array::array_eq;
+use vortex_fuzz::array::check_array_eq;
 use vortex_fuzz::init_tracing;
 
 static RUNTIME: LazyLock<Runtime> =
@@ -526,9 +526,12 @@ fn arbitrary_gpu_primitive_dtype(u: &mut Unstructured<'_>) -> Result<DType> {
     Ok(DType::Primitive(ptype, nullability))
 }
 
-async fn fuzz(fuzz: Input) -> VortexResult<bool> {
-    vortex_ensure!(vortex_cuda::cuda_available());
-    let Input { array } = fuzz;
+async fn fuzz(input: Input) -> VortexResult<()> {
+    vortex_ensure!(
+        vortex_cuda::cuda_available(),
+        "no CUDA device available to run the fuzzer"
+    );
+    let Input { array } = input;
     let mut ctx = SESSION.create_execution_ctx();
 
     let cpu_canonical = array.clone().execute::<Canonical>(&mut ctx)?;
@@ -539,16 +542,14 @@ async fn fuzz(fuzz: Input) -> VortexResult<bool> {
 
     let cpu_array = cpu_canonical.into_array();
     let gpu_array = gpu_host_canonical.into_array();
-    array_eq(&cpu_array, &gpu_array, 0, &mut ctx)?;
-    Ok(true)
+    check_array_eq(&cpu_array, &gpu_array, 0, &mut ctx)
 }
 
 fuzz_target!(
     init: init_tracing(),
     |input: Input| -> Corpus {
     match RUNTIME.block_on(fuzz(input)) {
-        Ok(true) => Corpus::Keep,
-        Ok(false) => Corpus::Reject,
+        Ok(()) => Corpus::Keep,
         Err(e) => vortex_panic!(e),
     }
 });

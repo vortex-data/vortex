@@ -30,7 +30,7 @@ use vortex_mask::Mask;
 
 use crate::RUNTIME;
 use crate::SESSION;
-use crate::array::array_eq;
+use crate::array::check_array_eq;
 use crate::file::file_input;
 use crate::file::has_duplicate_field_names;
 use crate::tree::SLOT_BYTES;
@@ -43,7 +43,7 @@ pub fn run_file_scan_expr<I: Iterator<Item = VortexResult<ArrayRef>>>(
     match run(Unstructured::new(data), scan) {
         Ok(true) => Corpus::Keep,
         Ok(false) => Corpus::Reject,
-        Err(e) => vortex_panic!("{e}"),
+        Err(e) => vortex_panic!(e),
     }
 }
 
@@ -106,7 +106,7 @@ fn run<I: Iterator<Item = VortexResult<ArrayRef>>>(
         let optimized = once(true);
         let expected = memory(&array, &projection, filter.as_ref(), &mut ctx);
         let mut differs = |name: &str, expected: &ArrayRef, actual: &ArrayRef| {
-            let result = array_eq(expected, actual, 0, &mut ctx);
+            let result = check_array_eq(expected, actual, 0, &mut ctx);
             result.err().map(|error| format!("{name}: {error}"))
         };
         let infallible = is_infallible(&projection) && filter.as_ref().is_none_or(is_infallible);

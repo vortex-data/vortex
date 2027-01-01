@@ -14,8 +14,7 @@ fuzz_target!(
     init: init_tracing(),
     |input: Input| -> Corpus {
     match fuzz(input) {
-        Ok(true) => Corpus::Keep,
-        Ok(false) => Corpus::Reject,
+        Ok(()) => Corpus::Keep,
         Err(e) => vortex_panic!(e),
     }
 });
