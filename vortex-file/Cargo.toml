@@ -65,6 +65,7 @@ allocator-api2 = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 divan = { workspace = true }
+hegeltest = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
@@ -74,6 +75,7 @@ vortex-array = { path = "../vortex-array", default-features = false, features = 
     "_test-harness",
 ] }
 vortex-arrow = { path = "../vortex-arrow", default-features = false }
+vortex-hegel = { path = "../vortex-hegel" }
 vortex-io = { path = "../vortex-io", default-features = false, features = [
     "tokio",
 ] }

@@ -18,6 +18,8 @@ use flatbuffers::FlatBufferBuilder;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::pin_mut;
+use hegel::TestCase;
+use hegel::generators as gs;
 #[cfg(feature = "object_store")]
 use object_store::ObjectStoreExt;
 #[cfg(feature = "object_store")]
@@ -30,6 +32,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use tokio::sync::watch;
+use vortex_aggregates::all_null::AllNull;
 use vortex_aggregates::approx_distinct::ApproxDistinct;
 use vortex_aggregates::approx_distinct::ApproxDistinctOptions;
 use vortex_aggregates::is_compound_sorted::IsCompoundSorted;
@@ -44,6 +47,7 @@ use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
 use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::BoolArray;
@@ -64,6 +68,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
@@ -106,6 +111,7 @@ use vortex_edition::declarations::core::CORE_2026_08_3;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::Expression;
 use vortex_expr::ScalarFnExprExt;
@@ -120,8 +126,14 @@ use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::lt_eq;
+use vortex_expr::not;
 use vortex_expr::or;
 use vortex_expr::root;
+use vortex_functions::between::BetweenOptions;
+use vortex_functions::between::StrictComparison;
+use vortex_functions::expr::between;
+use vortex_functions::expr::ilike;
+use vortex_functions::expr::in_list_of;
 use vortex_functions::expr::is_nan;
 use vortex_functions::expr::is_null;
 use vortex_functions::expr::lower;
@@ -152,6 +164,7 @@ use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex_layout::session::LayoutSession;
+use vortex_mask::Mask;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 use vortex_temporal::arrays::TemporalArray;
@@ -167,6 +180,7 @@ use crate::V1_FOOTER_FBS_SIZE;
 use crate::VERSION;
 use crate::VortexFile;
 use crate::WriteOptionsSessionExt;
+use crate::WriteSummary;
 use crate::flatbuffers::footer as fb;
 use crate::footer::SegmentSpec;
 use crate::v2::ScanDriver;
@@ -4495,45 +4509,224 @@ async fn scan_matching(file: &VortexFile, predicate: Expression) -> VortexResult
         .await
 }
 
+#[derive(Clone, Copy, Debug, hegel::DefaultGenerator)]
+enum PresenceStats {
+    Counts,
+    AllNull,
+    ParentOnly,
+    OtherFieldOnly,
+    None,
+}
+
+/// Whether the request is present, its method, its second field, a number and a flag.
+type PresenceRow = (bool, Option<String>, Option<String>, Option<i32>, bool);
+
+fn draw_presence_rows(tc: &TestCase) -> Vec<PresenceRow> {
+    let method = || gs::optional(hegel::one_of!(gs::just("GET".to_owned()), gs::text()));
+    let mut rows = tc.draw(gs::vecs(gs::tuples5(
+        gs::booleans(),
+        method(),
+        method(),
+        gs::optional(gs::integers::<i32>()),
+        gs::booleans(),
+    )));
+    let (no_method, no_second, no_number) =
+        tc.draw(gs::tuples3(gs::booleans(), gs::booleans(), gs::booleans()));
+    for (_, method, second, number, _) in &mut rows {
+        method.take_if(|_| no_method);
+        second.take_if(|_| no_second);
+        number.take_if(|_| no_number);
+    }
+    rows
+}
+
+/// Writes `rows` with the request's second field named `second_name`. Only a flat layout can hold
+/// two fields named `method`.
+async fn presence_file(
+    rows: &[PresenceRow],
+    second_name: &str,
+    stats: PresenceStats,
+) -> VortexResult<(ArrayRef, VortexFile)> {
+    let methods = VarBinViewArray::from_iter_nullable_str(rows.iter().map(|row| row.1.as_deref()));
+    let seconds = VarBinViewArray::from_iter_nullable_str(rows.iter().map(|row| row.2.as_deref()));
+    let parent = StructArray::try_new(
+        ["method", second_name].into(),
+        vec![methods.into_array(), seconds.into_array()],
+        rows.len(),
+        Validity::from_iter(rows.iter().map(|row| row.0)),
+    )?;
+    let numbers = PrimitiveArray::from_option_iter(rows.iter().map(|row| row.3));
+    let keep = BoolArray::from_iter(rows.iter().map(|row| row.4));
+    let input = StructArray::from_fields(&[
+        ("request", parent.into_array()),
+        ("number", numbers.into_array()),
+        ("keep", keep.into_array()),
+    ])?
+    .into_array();
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .include_nested_statistics()
+        .exclude_legacy_statistics();
+    if second_name == "method" {
+        writer = writer.with_strategy(Arc::new(FlatLayoutStrategy::default()));
+    }
+    let writer = match stats {
+        PresenceStats::Counts => writer.with_file_statistics(pruning_aggregate_fns()),
+        // AllNull is not in the default writer edition.
+        PresenceStats::AllNull => writer
+            .disable_editions()
+            .with_file_statistics(vec![AllNull.bind(EmptyOptions)]),
+        PresenceStats::ParentOnly => {
+            writer.with_field_file_statistics(field_path!(request.method), vec![])
+        }
+        PresenceStats::OtherFieldOnly => {
+            writer.with_field_file_statistics(field_path!(request), vec![])
+        }
+        PresenceStats::None => writer.with_file_statistics(vec![]),
+    };
+    writer
+        .write(&mut buf, input.clone().to_array_stream())
+        .await?;
+    Ok((input, SESSION.open_options().open_buffer(buf)?))
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+#[vortex_hegel::test(test_cases = 200, print_blob = true)]
+async fn test_can_prune_presence_never_loses_matches(tc: TestCase) {
+    let rows = draw_presence_rows(&tc);
+    let second_name = tc.draw(gs::sampled_from(&["other", "method"]));
+    let stats = tc.draw(gs::default::<PresenceStats>());
+    let (input, file) = presence_file(&rows, second_name, stats)
+        .await
+        .expect("write nested file");
+    let method = get_item("method", col("request"));
+    let number = tc.draw(gs::integers::<i32>());
+    let leaves = [
+        eq(method.clone(), lit("GET")),
+        ilike(method.clone(), lit("%et%")),
+        is_null(method.clone()),
+        in_list_of(
+            method.clone(),
+            DType::Utf8(Nullability::NonNullable),
+            vec!["GET".into(), "PUT".into()],
+        )
+        .expect("string list"),
+        gt(col("number"), lit(number)),
+        col("keep"),
+        between(
+            lit("M"),
+            method,
+            lit(tc.draw(gs::text())),
+            BetweenOptions {
+                lower_strict: StrictComparison::NonStrict,
+                upper_strict: StrictComparison::NonStrict,
+            },
+        ),
+        lt(
+            cast(
+                col("number"),
+                DType::Primitive(PType::I64, Nullability::Nullable),
+            ),
+            lit(Into::<i64>::into(number)),
+        ),
+    ];
+    // One cast anywhere in the predicate turns off the null proof, so half the cases have none.
+    let casts = usize::from(tc.draw(gs::booleans()));
+    let leaves = &leaves[..leaves.len() - 1 + casts];
+    let leaf = || tc.draw(gs::sampled_from(leaves));
+    let ops = || gs::vecs(gs::sampled_from(&["and", "or", "not"]));
+    let mut predicate = leaf();
+    for op in tc.draw(hegel::one_of!(ops().max_size(2), ops())) {
+        predicate = match op {
+            "and" => and(predicate, leaf()),
+            "or" => or(predicate, leaf()),
+            _ => not(predicate),
+        };
+    }
+    assert_scan_matches(&input, &file, predicate).await;
+}
+
+async fn assert_scan_matches(input: &ArrayRef, file: &VortexFile, predicate: Expression) {
+    let matches = matching_rows(input, &predicate).expect("evaluate unfiltered input");
+    let pruned = file.can_prune(&predicate).expect("check file statistics");
+    assert!(
+        !pruned || matches.all_false(),
+        "{predicate} matched {matches:?}"
+    );
+    let scanned = scan_matching(file, predicate).await.expect("scan file");
+    let expected = input.filter(matches).expect("filter input");
+    assert_arrays_eq!(scanned, expected, &mut SESSION.create_execution_ctx());
+}
+
+/// Evaluates `predicate` over `input` directly, without a file or its statistics.
+fn matching_rows(input: &ArrayRef, predicate: &Expression) -> VortexResult<Mask> {
+    input
+        .clone()
+        .apply(predicate)?
+        .fill_null(false)?
+        .execute::<Mask>(&mut SESSION.create_execution_ctx())
+}
+
+fn duplicate_requests(
+    methods: ArrayRef,
+    outer_validity: Validity,
+    first_validity: Validity,
+    second_validity: Validity,
+) -> VortexResult<(ArrayRef, Scalar)> {
+    let request = |validity| {
+        StructArray::try_new(
+            ["method"].into(),
+            vec![methods.clone()],
+            methods.len(),
+            validity,
+        )
+    };
+    let first = request(first_validity)?;
+    let literal = Scalar::struct_(first.dtype().clone(), [Scalar::from("GET").into_nullable()]);
+    let outer = StructArray::try_new(
+        ["request", "request"].into(),
+        vec![first.into_array(), request(second_validity)?.into_array()],
+        methods.len(),
+        outer_validity,
+    )?;
+    let input = StructArray::from_fields(&[("outer", outer.into_array())])?.into_array();
+    Ok((input, literal))
+}
+
+async fn write_duplicate_requests(
+    input: &ArrayRef,
+    leaf_stats: bool,
+) -> VortexResult<(WriteSummary, VortexFile)> {
+    let mut writer = SESSION
+        .write_options()
+        .include_nested_statistics()
+        .with_strategy(Arc::new(FlatLayoutStrategy::default()));
+    if !leaf_stats {
+        writer = writer.with_field_file_statistics(field_path!(outer.request.method), vec![]);
+    }
+    let mut buf = ByteBufferMut::empty();
+    let summary = writer
+        .write(&mut buf, input.clone().to_array_stream())
+        .await?;
+    Ok((summary, SESSION.open_options().open_buffer(buf)?))
+}
+
 /// Only the second `request` has its own statistics entry. The first inherits nullability from
 /// `outer` when read, so checking the expression's type cannot tell the two apart.
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
-    let request = |validity| {
-        StructArray::try_new(
-            ["method"].into(),
-            vec![VarBinViewArray::from_iter_nullable_str([Some("GET")]).into_array()],
-            1,
-            validity,
-        )
-    };
-    let first = request(Validity::NonNullable)?;
-    let literal = Scalar::struct_(first.dtype().clone(), [Scalar::from("GET").into_nullable()]);
-    let outer = StructArray::try_new(
-        ["request", "request"].into(),
-        vec![
-            first.into_array(),
-            request(Validity::AllInvalid)?.into_array(),
-        ],
-        1,
+    let (input, literal) = duplicate_requests(
+        VarBinViewArray::from_iter_nullable_str([Some("GET")]).into_array(),
         Validity::AllValid,
+        Validity::NonNullable,
+        Validity::AllInvalid,
     )?;
-    let input = StructArray::from_fields(&[("outer", outer.into_array())])?.into_array();
     let request = get_item("request", col("outer"));
     for leaf_stats in [true, false] {
-        let mut writer = SESSION
-            .write_options()
-            .include_nested_statistics()
-            .with_strategy(Arc::new(FlatLayoutStrategy::default()));
-        if !leaf_stats {
-            writer = writer.with_field_file_statistics(field_path!(outer.request.method), vec![]);
-        }
-        let mut buf = ByteBufferMut::empty();
-        let summary = writer
-            .write(&mut buf, input.clone().to_array_stream())
-            .await?;
-        let file = SESSION.open_options().open_buffer(buf)?;
+        let (summary, file) = write_duplicate_requests(&input, leaf_stats).await?;
         for stats in [summary.footer().statistics(), file.file_stats()] {
             let stats = stats.expect("nested file statistics");
             assert!(stats.get_by_path(&field_path!(outer.request)).is_none());
@@ -4560,11 +4753,49 @@ async fn test_can_prune_duplicate_struct_names() -> VortexResult<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+#[vortex_hegel::test(test_cases = 100, print_blob = true)]
+async fn test_can_prune_presence_duplicate_structs(tc: TestCase) {
+    let rows = tc.draw(gs::vecs(gs::tuples3(
+        gs::booleans(),
+        gs::booleans(),
+        gs::optional(hegel::one_of!(gs::just("GET".to_owned()), gs::text())),
+    )));
+    let methods = VarBinViewArray::from_iter_nullable_str(rows.iter().map(|row| row.2.as_deref()));
+    let outer = Validity::from_iter(rows.iter().map(|row| row.0));
+    let nullable = if tc.draw(gs::booleans()) {
+        Validity::AllInvalid
+    } else {
+        Validity::from_iter(rows.iter().map(|row| row.1))
+    };
+    let (first, second) = if tc.draw(gs::booleans()) {
+        (Validity::NonNullable, nullable)
+    } else {
+        (nullable, Validity::NonNullable)
+    };
+    let (input, literal) = duplicate_requests(methods.into_array(), outer, first, second)
+        .expect("build duplicate requests");
+    let (_, file) = write_duplicate_requests(&input, tc.draw(gs::booleans()))
+        .await
+        .expect("write file");
+    let request = get_item("request", col("outer"));
+    for predicate in [
+        eq(request.clone(), lit(literal)),
+        eq(get_item("method", request.clone()), lit("GET")),
+        is_not_null(request.clone()),
+        is_null(request),
+    ] {
+        assert_scan_matches(&input, &file, predicate).await;
+    }
+}
+
 /// A field name resolves to the first field that has it, so pruning must use that field's
 /// statistics.
 #[rstest]
 #[case::later_all_null([Some("GET"), None], [None, None])]
 #[case::later_out_of_range([Some("GET"), None], [Some("PUT"), Some("PUT")])]
+#[case::first_all_null([None, None], [Some("GET"), None])]
 #[case::first_out_of_range([Some("PUT"), Some("PUT")], [Some("GET"), None])]
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
@@ -4572,31 +4803,123 @@ async fn test_can_prune_duplicate_field_names(
     #[case] first: [Option<&str>; 2],
     #[case] later: [Option<&str>; 2],
 ) -> VortexResult<()> {
-    let request = StructArray::try_new(
-        ["method", "method"].into(),
-        vec![
-            VarBinViewArray::from_iter_nullable_str(first).into_array(),
-            VarBinViewArray::from_iter_nullable_str(later).into_array(),
-        ],
-        first.len(),
-        Validity::NonNullable,
-    )?;
-    let input = StructArray::from_fields(&[("request", request.into_array())])?;
-    let mut buf = ByteBufferMut::empty();
-    SESSION
-        .write_options()
-        .include_nested_statistics()
-        .exclude_legacy_statistics()
-        .with_strategy(Arc::new(FlatLayoutStrategy::default()))
-        .write(&mut buf, input.into_array().to_array_stream())
-        .await?;
-    let file = SESSION.open_options().open_buffer(buf)?;
+    let rows: Vec<PresenceRow> = iter::zip(first, later)
+        .map(|(a, b)| (true, a.map(str::to_owned), b.map(str::to_owned), None, true))
+        .collect();
+    let (_, file) = presence_file(&rows, "method", PresenceStats::Counts).await?;
     let filter = eq(get_item("method", col("request")), lit("GET"));
     let matches = first.iter().flatten().filter(|v| **v == "GET").count();
 
     assert_eq!(file.can_prune(&filter)?, matches == 0);
     assert_eq!(scan_matching(&file, filter).await?.len(), matches);
     Ok(())
+}
+
+/// `'M' BETWEEN NULL AND 'A'` is false, not null, so its negation matches.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_between_null_bound() -> VortexResult<()> {
+    let rows: Vec<PresenceRow> = vec![(true, None, None, None, true)];
+    let (_, file) = presence_file(&rows, "other", PresenceStats::Counts).await?;
+    let filter = between(
+        lit("M"),
+        get_item("method", col("request")),
+        lit("A"),
+        BetweenOptions {
+            lower_strict: StrictComparison::NonStrict,
+            upper_strict: StrictComparison::NonStrict,
+        },
+    );
+    assert!(file.can_prune(&filter)?);
+    assert!(!file.can_prune(&not(filter.clone()))?);
+    assert_eq!(scan_matching(&file, not(filter)).await?.len(), 1);
+    Ok(())
+}
+
+/// File statistics must not discard a fallible comparison. The scan can still skip the cast
+/// when another conjunct rules out the file or the left operand is already null.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_can_prune_all_null_with_failing_cast() -> VortexResult<()> {
+    let rows: Vec<PresenceRow> = vec![(true, None, None, Some(1000), true)];
+    let (input, file) = presence_file(&rows, "other", PresenceStats::Counts).await?;
+    let method = get_item("method", col("request"));
+    let no_match = eq(method, lit("GET"));
+    let overflows = lt(
+        cast(
+            col("number"),
+            DType::Primitive(PType::I8, Nullability::Nullable),
+        ),
+        lit(0i8),
+    );
+
+    for filter in [
+        eq(no_match.clone(), overflows.clone()),
+        eq(overflows.clone(), no_match.clone()),
+        or(no_match.clone(), overflows.clone()),
+    ] {
+        assert!(matching_rows(&input, &filter).is_err());
+        assert!(!file.can_prune(&filter)?, "{filter}");
+    }
+    let either = or(no_match.clone(), overflows.clone());
+    assert!(scan_matching(&file, either).await.is_err());
+
+    let both = and(overflows, no_match);
+    assert!(!file.can_prune(&both)?);
+    assert!(scan_matching(&file, both).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+#[vortex_hegel::test(test_cases = 50, print_blob = true)]
+async fn test_can_prune_presence_requires_evidence(tc: TestCase) {
+    let rows: Vec<PresenceRow> = tc
+        .draw(
+            gs::vecs(gs::tuples3(
+                gs::booleans(),
+                gs::optional(gs::just("GET".to_owned())),
+                gs::booleans(),
+            ))
+            .min_size(1),
+        )
+        .into_iter()
+        .map(|(valid, method, keep)| (valid, method, None, Some(1), keep))
+        .collect();
+    let stats = tc.draw(gs::default::<PresenceStats>());
+    let all_null = rows.iter().all(|row| !row.0 || row.1.is_none());
+    let expected = match stats {
+        PresenceStats::Counts | PresenceStats::AllNull => all_null,
+        PresenceStats::ParentOnly => rows.iter().all(|row| !row.0),
+        PresenceStats::OtherFieldOnly | PresenceStats::None => false,
+    };
+    let (_, file) = presence_file(&rows, "other", stats)
+        .await
+        .expect("write nested file");
+    let method = get_item("method", col("request"));
+    let either = or(eq(method.clone(), lit("GET")), gt(col("number"), lit(1i32)));
+    assert_eq!(
+        file.can_prune(&either)
+            .expect("combine null and max proofs"),
+        expected && matches!(stats, PresenceStats::Counts | PresenceStats::ParentOnly),
+    );
+    for predicate in [
+        eq(method.clone(), lit("GET")),
+        ilike(method.clone(), lit("%et%")),
+        not(eq(method.clone(), lit("POST"))),
+        in_list_of(
+            method,
+            DType::Utf8(Nullability::NonNullable),
+            vec!["GET".into(), "PUT".into()],
+        )
+        .expect("string list"),
+    ] {
+        assert_eq!(
+            file.can_prune(&predicate).expect("check file statistics"),
+            expected,
+            "{predicate}"
+        );
+    }
 }
 
 async fn lower_pruning_file(values: Vec<Option<String>>) -> VortexResult<VortexFile> {

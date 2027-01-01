@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use vortex_aggregates::all_null::AllNull;
+use vortex_aggregates::null_count::NullCount;
 use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::arrays::NullArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
+use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_error::VortexResult;
 use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
@@ -17,11 +23,84 @@ use vortex_expr::bound::lit;
 use vortex_expr::stats::bind::StatBinder;
 use vortex_expr::stats::bind::bind_stats;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_functions::between::Between;
 use vortex_session::VortexSession;
 
 use crate::FileStatistics;
 
 pub(crate) fn is_falsified_by_file_stats(
+    expr: &BoundExpression,
+    row_count: u64,
+    file_stats: &FileStatistics,
+    session: &VortexSession,
+) -> VortexResult<bool> {
+    if matches!(expr.dtype(), DType::Bool(_)) && is_infallible(expr) {
+        return cannot_match(expr, row_count, file_stats, session);
+    }
+    falsified_by_rewrite(expr, row_count, file_stats, session)
+}
+
+fn is_infallible(expr: &BoundExpression) -> bool {
+    expr.as_scalar()
+        .is_none_or(|f| f.signature().is_infallible())
+        && expr.children().iter().all(is_infallible)
+}
+
+fn cannot_match(
+    expr: &BoundExpression,
+    row_count: u64,
+    file_stats: &FileStatistics,
+    session: &VortexSession,
+) -> VortexResult<bool> {
+    if let Some(op) = expr.as_opt::<Boolean>() {
+        let left = cannot_match(expr.child(0), row_count, file_stats, session)?;
+        return Ok(match op {
+            BooleanOperator::And => {
+                left || cannot_match(expr.child(1), row_count, file_stats, session)?
+            }
+            BooleanOperator::Or => {
+                left && cannot_match(expr.child(1), row_count, file_stats, session)?
+            }
+        });
+    }
+
+    // A null bound makes BETWEEN unable to match, but it can still return false.
+    // Only use this weaker proof in filter position, never underneath NOT.
+    if always_null(expr, row_count, file_stats)
+        || (expr.is::<Between>()
+            && expr
+                .children()
+                .iter()
+                .any(|c| always_null(c, row_count, file_stats)))
+    {
+        return Ok(true);
+    }
+    falsified_by_rewrite(expr, row_count, file_stats, session)
+}
+
+fn always_null(expr: &BoundExpression, row_count: u64, file_stats: &FileStatistics) -> bool {
+    if !expr.dtype().is_nullable() {
+        return false;
+    }
+    if let Some(path) = direct_field_path(expr)
+        && let Some((stats, field_dtype)) = file_stats.get_by_path(&path)
+        && field_dtype.as_nullable() == expr.dtype().as_nullable()
+    {
+        if let Some(count) = stats.get(&NullCount.bind(EmptyOptions)).as_exact() {
+            return u64::try_from(&count).ok() == Some(row_count);
+        }
+        if let Some(flag) = stats.get(&AllNull.bind(EmptyOptions)).as_exact() {
+            return flag.as_bool().value() == Some(true);
+        }
+    }
+    expr.as_scalar().is_some_and(|f| f.signature().is_strict())
+        && expr
+            .children()
+            .iter()
+            .any(|c| always_null(c, row_count, file_stats))
+}
+
+fn falsified_by_rewrite(
     expr: &BoundExpression,
     row_count: u64,
     file_stats: &FileStatistics,
