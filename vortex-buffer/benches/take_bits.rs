@@ -52,6 +52,17 @@ fn make_1m_u32(count: usize) -> Vec<u32> {
         .collect()
 }
 
+// Wide indices bypass the byte table and the 32-bit gather even on AVX-512 hosts.
+// Short takes expose the cost of expanding the bitmap, while long takes amortize it.
+#[vortex_bench_support::cpu_features]
+#[divan::bench(args = [64, 1_024, 65_536], sample_size = 64)]
+fn take_u64_from_4096(bencher: Bencher, count: usize) {
+    let bits = make_bits(4096);
+    let mut rng = StdRng::seed_from_u64(48);
+    let indices: Vec<u64> = (0..count).map(|_| rng.random_range(0..4096u64)).collect();
+    bencher.bench(|| take_bits(bits.as_view(), &indices, None));
+}
+
 #[vortex_bench_support::cpu_features]
 #[divan::bench(args = INDEX_COUNT)]
 fn take_u16_from_4096(bencher: Bencher, count: usize) {
