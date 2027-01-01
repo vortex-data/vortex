@@ -240,7 +240,7 @@ impl ExecuteParentKernel<Variant> for VariantShredKernel {
         child_idx: usize,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        if child_idx != 0 || array.shredded().is_none() || !parent.options.schema().is_variant() {
+        if child_idx != 0 || array.shredded().is_none() {
             return Ok(None);
         }
         shred(array.array().clone(), parent.options.schema(), ctx).map(Some)

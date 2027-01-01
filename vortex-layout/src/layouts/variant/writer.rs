@@ -31,6 +31,7 @@ use vortex_functions::variant_get::VariantGet;
 use vortex_functions::variant_get::VariantGetOptions;
 use vortex_functions::variant_get::VariantPath;
 use vortex_functions::variant_shred::VariantShred;
+use vortex_functions::variant_shred::VariantShredding;
 use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
@@ -42,6 +43,7 @@ use super::VariantLayout;
 use super::sample::MAX_BUFFERED_BYTES;
 use super::sample::SamplingStream;
 use super::sample::extend_sample;
+use super::sample::policy_input;
 use super::sample::sample_rows;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -64,7 +66,7 @@ use crate::sequence::SequentialStreamExt;
 /// it may lead to unreadable files in the future.
 #[derive(Clone)]
 pub struct VariantStrategy {
-    shredding: Option<Arc<dyn VariantShreddingPolicy>>,
+    shredding: Option<VariantShredding>,
     /// Writes the struct of the core storage and the shredded child.
     storage: Arc<dyn LayoutStrategy>,
     /// Writes a Variant stream that is not shredded.
@@ -82,9 +84,9 @@ impl VariantStrategy {
         }
     }
 
-    /// Applies a schema policy to unshredded batches of this Variant stream.
-    pub fn with_shredding(mut self, policy: Arc<dyn VariantShreddingPolicy>) -> Self {
-        self.shredding = Some(policy);
+    /// Applies a schema policy to eligible batches of this Variant stream.
+    pub fn with_shredding(mut self, policy: impl Into<VariantShredding>) -> Self {
+        self.shredding = Some(policy.into());
         self
     }
 }
@@ -113,9 +115,10 @@ impl LayoutStrategy for VariantStrategy {
         }
         let dtype = stream.dtype().clone();
         let mut stream = SamplingStream::new(stream);
-        let policy = self.shredding.as_deref();
+        let policy = self.shredding.as_ref().map(|config| config.policy.as_ref());
+        let reshred = self.shredding.as_ref().is_some_and(|config| config.reshred);
         let mut pending_sample = policy.and_then(|policy| policy.sample_rows(0, None));
-        let mut schema: Option<DType> = None;
+        let mut schema = Decision::Preserve;
         let mut run_rows: u64 = 0;
         let mut writers = Vec::new();
         let mut active = None;
@@ -131,7 +134,7 @@ impl LayoutStrategy for VariantStrategy {
                 .optimize_ctx(&exec)?
                 .execute::<VariantArray>(&mut exec)?;
             if let Some(policy) = policy
-                && let Some(input) = VariantShred::shreddable_input(&variant, &mut exec)?
+                && let Some(input) = policy_input(&variant, reshred, &mut exec)?
             {
                 variant = input;
                 if let Some(rows) = pending_sample.take() {
@@ -148,8 +151,8 @@ impl LayoutStrategy for VariantStrategy {
                         drop(variant);
                         let sample_eof = eof.split_off();
                         let sample = extend_sample(
-                            (chunk, defined),
-                            sample,
+                            reshred,
+                            (chunk, defined, sample),
                             rows,
                             &mut stream,
                             sample_eof,
@@ -162,8 +165,13 @@ impl LayoutStrategy for VariantStrategy {
                     }
                     schema = select_schema(policy, &sample, &mut exec)?;
                 }
-                if let Some(active_schema) = &schema {
-                    variant = VariantShred::try_new(variant.into_array(), active_schema.clone())?
+                let target = match &schema {
+                    Decision::Preserve => None,
+                    Decision::Plain => variant.shredded().is_some().then_some(&dtype),
+                    Decision::Shred(target) => Some(target),
+                };
+                if let Some(target) = target {
+                    variant = VariantShred::try_new(variant.into_array(), target.clone())?
                         .into_array()
                         .execute::<VariantArray>(&mut exec)?;
                 }
@@ -249,18 +257,29 @@ impl LayoutStrategy for VariantStrategy {
     }
 }
 
+/// Deferring a sample keeps the previous decision. Before the first sample,
+/// the writer has no permission to discard an existing shredded tree.
+enum Decision {
+    Preserve,
+    Plain,
+    Shred(DType),
+}
+
 fn select_schema(
     policy: &dyn VariantShreddingPolicy,
     sample: &ArrayRef,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<Option<DType>> {
+) -> VortexResult<Decision> {
     let schema = policy.schema(sample, ctx)?;
     debug!(
         rows = sample.len(),
         ?schema,
         "Selected Variant shredding schema"
     );
-    Ok(schema)
+    Ok(match schema {
+        Some(dtype) if !dtype.is_variant() => Decision::Shred(dtype),
+        _ => Decision::Plain,
+    })
 }
 
 #[derive(Clone, PartialEq, Eq)]

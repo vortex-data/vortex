@@ -13,6 +13,7 @@ use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::definedness::Definedness;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::VariantArray;
+use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_error::VortexResult;
 use vortex_functions::variant_shred::VariantShred;
@@ -70,10 +71,22 @@ pub(super) fn sample_rows(
     }
 }
 
+/// Both lookahead and replay must apply the policy to the same set of chunks.
+pub(super) fn policy_input(
+    variant: &VariantArray,
+    reshred: bool,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<VariantArray>> {
+    if reshred && variant.shredded().is_some() {
+        return Ok(Some(variant.clone()));
+    }
+    VariantShred::shreddable_input(variant, ctx)
+}
+
 /// Extend a short sample while retaining the original chunks and masks for replay.
 pub(super) async fn extend_sample(
-    first: (ArrayRef, Definedness),
-    first_sample: ArrayRef,
+    reshred: bool,
+    first: (ArrayRef, Definedness, ArrayRef),
     rows: usize,
     input: &mut SamplingStream,
     eof: SequencePointer,
@@ -81,7 +94,7 @@ pub(super) async fn extend_sample(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let dtype = input.input.dtype().clone();
-    let (first, first_defined) = first;
+    let (first, first_defined, first_sample) = first;
     let mut remaining = rows - first_sample.len();
     let mut sample = vec![first_sample];
     let mut bytes = first.nbytes();
@@ -96,7 +109,7 @@ pub(super) async fn extend_sample(
         let (id, mut chunk, defined) = item.into_parts();
         if !chunk.is_empty() {
             let variant = chunk.optimize_ctx(ctx)?.execute::<VariantArray>(ctx)?;
-            if let Some(input) = VariantShred::shreddable_input(&variant, ctx)? {
+            if let Some(input) = policy_input(&variant, reshred, ctx)? {
                 chunk = input.into_array();
                 let visible = sample_rows(&chunk, &defined, remaining)?;
                 remaining -= visible.len();
