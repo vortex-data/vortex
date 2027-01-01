@@ -60,6 +60,11 @@ use vortex_array::kernel::SupportsFn;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::ScalarFnVTable;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::CastExecuteAdaptor;
+use vortex_array::scalar_fn::builtin::cast::CastKernel;
+use vortex_array::scalar_fn::builtin::cast::CastReduce;
+use vortex_array::scalar_fn::builtin::cast::CastReduceAdaptor;
 use vortex_array::scalar_fn::builtin::mask::Mask as MaskFn;
 use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
 use vortex_array::scalar_fn::builtin::mask::MaskKernel;
@@ -167,6 +172,16 @@ pub(crate) fn initialize(session: &VortexSession) {
         MaskFn,
         ParquetVariant,
         const { &MaskReduceAdaptor(ParquetVariant) },
+    );
+    kernels.register_reduce_parent_rule(
+        Cast,
+        ParquetVariant,
+        const { &CastReduceAdaptor(ParquetVariant) },
+    );
+    kernels.register_execute_parent_kernel(
+        Cast.id(),
+        ParquetVariant,
+        CastExecuteAdaptor(ParquetVariant),
     );
     kernels.register_execute_parent_kernel(VariantGet.id(), ParquetVariant, VariantGetKernel);
     kernels.register_execute_parent_kernel(VariantShred.id(), ParquetVariant, VariantShredKernel);
@@ -563,6 +578,56 @@ impl TakeReduce for ParquetVariant {
     }
 }
 
+// Rebuild just the validity slot. Canonicalizing first would put the same Parquet
+// storage back under the Variant whose core we are casting.
+impl CastReduce for ParquetVariant {
+    fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+        let DType::Variant(nullability) = dtype else {
+            return Ok(None);
+        };
+        let Some(validity) = array
+            .parquet_variant_validity()
+            .trivially_cast_nullability(*nullability, array.len())?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            ParquetVariant::try_new(
+                validity,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
+}
+
+impl CastKernel for ParquetVariant {
+    fn cast(
+        array: ArrayView<'_, Self>,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let DType::Variant(nullability) = dtype else {
+            return Ok(None);
+        };
+        let validity =
+            array
+                .parquet_variant_validity()
+                .cast_nullability(*nullability, array.len(), ctx)?;
+        Ok(Some(
+            ParquetVariant::try_new(
+                validity,
+                array.metadata().clone(),
+                array.value().cloned(),
+                array.typed_value().cloned(),
+            )?
+            .into_array(),
+        ))
+    }
+}
+
 impl MaskReduce for ParquetVariant {
     const VALIDITY_IS_METADATA_ONLY: bool = true;
 
@@ -620,24 +685,31 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::Canonical;
     use vortex_array::IntoArray;
+    use vortex_array::RecursiveCanonical;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::Chunked;
     use vortex_array::arrays::ChunkedArray;
     use vortex_array::arrays::Constant;
     use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::MaskedArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::ScalarFn;
     use vortex_array::arrays::StructArray as VortexStructArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
     use vortex_array::arrays::Variant;
     use vortex_array::arrays::VariantArray;
+    use vortex_array::arrays::chunked::ChunkedArrayExt;
     use vortex_array::arrays::struct_::StructArrayExt;
     use vortex_array::arrays::variant::VariantArraySlotsExt;
     use vortex_array::arrays::variant::decode_unshredded_storage;
     use vortex_array::assert_arrays_eq;
     use vortex_array::assert_nth_scalar_is_null;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::compute::conformance::cast::test_cast_conformance;
     use vortex_array::compute::conformance::filter::test_filter_conformance;
     use vortex_array::compute::conformance::take::test_take_conformance;
     use vortex_array::dtype::DType as VortexDType;
@@ -653,6 +725,7 @@ mod tests {
     use vortex_array::validity::Validity;
     use vortex_arrow::ArrowSessionExt;
     use vortex_arrow::ExecuteArrowExt;
+    use vortex_buffer::buffer;
     use vortex_enum::Enum;
     use vortex_enum::EnumMetadata;
     use vortex_error::VortexExpect;
@@ -1822,6 +1895,171 @@ mod tests {
             taken.execute_scalar(2, &mut ctx)?,
             arr.execute_scalar(2, &mut ctx)?.into_nullable()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_variant_cast_keeps_parquet_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = make_shredded_typed_array()?;
+        let nullable = input
+            .cast(input.dtype().as_nullable())?
+            .optimize_ctx(&*SESSION)?;
+        assert!(nullable.is::<ParquetVariant>());
+        let narrowed = nullable
+            .cast(input.dtype().clone())?
+            .optimize_ctx(&*SESSION)?;
+        assert!(narrowed.is::<ParquetVariant>());
+        assert_arrays_eq!(narrowed, input, &mut ctx);
+
+        let canonical_nullable = input
+            .cast(input.dtype().as_nullable())?
+            .execute::<VariantArray>(&mut ctx)?;
+        let canonical_narrowed = canonical_nullable
+            .into_array()
+            .cast(input.dtype().clone())?
+            .execute::<VariantArray>(&mut ctx)?;
+        assert!(canonical_narrowed.core_storage().is::<ParquetVariant>());
+        assert_arrays_eq!(canonical_narrowed, input, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn variant_narrow_resolves_wrapped_parquet_storage() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let non_nullable = VortexDType::Variant(Nullability::NonNullable);
+        let nullable_dtype = VortexDType::Variant(Nullability::Nullable);
+        let base = make_unshredded_array()?;
+        let nullable_pv = base.cast(nullable_dtype.clone())?.optimize_ctx(&*SESSION)?;
+        assert!(nullable_pv.is::<ParquetVariant>());
+
+        // Slice(ParquetVariant) and Filter(ParquetVariant) narrow to ParquetVariant without
+        // leaving a lazy Cast.
+        let sliced_expected = base.slice(1..3)?;
+        let sliced_variant = VariantArray::try_new(nullable_pv.slice(1..3)?, None)?.into_array();
+        let sliced_narrowed = sliced_variant
+            .cast(non_nullable.clone())?
+            .execute::<RecursiveCanonical>(&mut ctx)?
+            .0
+            .into_array();
+        let sliced_core = sliced_narrowed.as_::<Variant>().core_storage();
+        assert!(!sliced_core.is::<ScalarFn>());
+        assert!(sliced_core.is::<ParquetVariant>());
+        assert_arrays_eq!(sliced_narrowed, sliced_expected, &mut ctx);
+
+        let filter_mask = Mask::from_iter([true, false, true, true]);
+        let filtered_expected = base.filter(filter_mask.clone())?;
+        let filtered_variant =
+            VariantArray::try_new(nullable_pv.filter(filter_mask)?, None)?.into_array();
+        let filtered_narrowed = filtered_variant
+            .cast(non_nullable.clone())?
+            .execute::<RecursiveCanonical>(&mut ctx)?
+            .0
+            .into_array();
+        let filtered_core = filtered_narrowed.as_::<Variant>().core_storage();
+        assert!(!filtered_core.is::<ScalarFn>());
+        assert!(filtered_core.is::<ParquetVariant>());
+        assert_arrays_eq!(filtered_narrowed, filtered_expected, &mut ctx);
+
+        // Dict with nullable all-valid Validity::Array codes over ParquetVariant.
+        let dict_codes = PrimitiveArray::new(
+            buffer![0u32, 2, 1],
+            Validity::Array(BoolArray::from_iter([true, true, true]).into_array()),
+        )
+        .into_array();
+        let dict_expected = base.take(buffer![0u32, 2, 1].into_array())?;
+        let dict_variant = VariantArray::try_new(
+            DictArray::try_new(dict_codes, nullable_pv.clone())?.into_array(),
+            None,
+        )?
+        .into_array();
+        let dict_narrowed = dict_variant
+            .cast(non_nullable.clone())?
+            .execute::<RecursiveCanonical>(&mut ctx)?
+            .0
+            .into_array();
+        let dict_core = dict_narrowed.as_::<Variant>().core_storage();
+        assert!(!dict_core.is::<ScalarFn>());
+        assert!(dict_core.is::<ParquetVariant>());
+        assert_arrays_eq!(dict_narrowed, dict_expected, &mut ctx);
+
+        // Nested Masked(Masked(ParquetVariant)) and Chunked([Masked(ParquetVariant, AllValid)]).
+        let inner_masked = MaskedArray::try_new(base.clone(), Validity::AllValid, &mut ctx)?;
+        let outer_masked = MaskedArray::try_new(
+            inner_masked.clone().into_array(),
+            Validity::Array(BoolArray::from_iter([true, true, true, true]).into_array()),
+            &mut ctx,
+        )?;
+        let nested_masked_variant =
+            VariantArray::try_new(outer_masked.into_array(), None)?.into_array();
+        let nested_narrowed = nested_masked_variant
+            .cast(non_nullable.clone())?
+            .execute::<RecursiveCanonical>(&mut ctx)?
+            .0
+            .into_array();
+        let nested_core = nested_narrowed.as_::<Variant>().core_storage();
+        assert!(!nested_core.is::<ScalarFn>());
+        assert!(nested_core.is::<ParquetVariant>());
+        assert_arrays_eq!(nested_narrowed, base, &mut ctx);
+
+        let chunked_core =
+            ChunkedArray::try_new(vec![inner_masked.into_array(), nullable_pv], nullable_dtype)?
+                .into_array();
+        let chunked_expected =
+            ChunkedArray::try_new(vec![base.clone(), base], non_nullable.clone())?.into_array();
+        let chunked_variant = VariantArray::try_new(chunked_core, None)?.into_array();
+        let chunked_narrowed = chunked_variant
+            .cast(non_nullable)?
+            .execute::<RecursiveCanonical>(&mut ctx)?
+            .0
+            .into_array();
+        let chunked_core = chunked_narrowed.as_::<Variant>().core_storage();
+        assert!(!chunked_core.is::<ScalarFn>());
+        assert!(chunked_core.is::<Chunked>());
+        assert!(
+            chunked_core
+                .as_::<Chunked>()
+                .iter_chunks()
+                .all(|chunk| !chunk.is::<ScalarFn>())
+        );
+        assert_arrays_eq!(chunked_narrowed, chunked_expected, &mut ctx);
+        Ok(())
+    }
+
+    #[test]
+    fn variant_narrow_without_parquet_cast_kernel_errors_instead_of_recursing() -> VortexResult<()>
+    {
+        let empty_session = VortexSession::empty();
+        let mut empty_ctx = empty_session.create_execution_ctx();
+        let non_nullable = VortexDType::Variant(Nullability::NonNullable);
+        let nullable_dtype = VortexDType::Variant(Nullability::Nullable);
+
+        let unshredded_nullable = make_unshredded_array()?
+            .cast(nullable_dtype.clone())?
+            .optimize_ctx(&*SESSION)?;
+        let shredded_nullable = make_shredded_typed_array()?
+            .cast(nullable_dtype)?
+            .optimize_ctx(&*SESSION)?;
+
+        for core in [unshredded_nullable, shredded_nullable] {
+            let variant = VariantArray::try_new(core, None)?.into_array();
+            let result = variant
+                .cast(non_nullable.clone())?
+                .execute::<RecursiveCanonical>(&mut empty_ctx);
+            assert!(
+                result.is_err(),
+                "expected narrowing error without ParquetVariant cast kernel"
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::plain(make_unshredded_array()?)]
+    #[case::mixed_validity(make_nullable_array()?)]
+    #[case::shredded(make_shredded_typed_array()?)]
+    fn parquet_variant_cast_conformance(#[case] array: ArrayRef) -> VortexResult<()> {
+        test_cast_conformance(&array, &mut SESSION.create_execution_ctx());
         Ok(())
     }
 

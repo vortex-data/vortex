@@ -68,20 +68,11 @@ impl ExecuteParentKernel<Struct> for StructCastKernel {
             return false;
         };
 
-        // NB: Unwrap both struct dtypes before checking equality. Support declarations are queried
-        // without a child-encoding filter, so returning early on `source == target` before this
-        // guard would claim identity casts for every dtype, not only structs.
         let (Some(source), Some(target)) =
             (source.as_struct_fields_opt(), target.as_struct_fields_opt())
         else {
             return false;
         };
-
-        // Identical fields only change outer nullability, which `struct_cast` always handles
-        // without recursing into field casts.
-        if source == target {
-            return true;
-        }
 
         // Match `struct_cast_fields`: look up each target field by name, allowing missing source
         // fields only when the target field is nullable so it can be filled with nulls.

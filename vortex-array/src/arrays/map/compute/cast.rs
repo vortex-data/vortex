@@ -21,34 +21,24 @@ use crate::scalar_fn::builtin::cast::CastKernel;
 use crate::scalar_fn::builtin::cast::CastReduce;
 use crate::scalar_fn::builtin::cast::cast_supported;
 
-fn prepare_map_cast_target(
-    array: ArrayView<'_, Map>,
-    dtype: &DType,
-) -> VortexResult<Option<(MapDType, DType)>> {
-    let Some(target_map_dtype) = dtype.as_map_opt() else {
-        return Ok(None);
-    };
-
-    if target_map_dtype.keys_sorted() && !array.keys_sorted() {
-        vortex_bail!(
-            "Cannot cast {} to {dtype}: source does not assert sorted map keys",
-            array.dtype()
-        );
-    }
-
+fn prepare_map_cast_target(dtype: &DType) -> Option<(MapDType, DType)> {
+    let target_map_dtype = dtype.as_map_opt()?;
     let target_entries_dtype = DType::List(
         Arc::new(target_map_dtype.entries_dtype()),
         dtype.nullability(),
     );
-    Ok(Some((target_map_dtype.clone(), target_entries_dtype)))
+    Some((target_map_dtype.clone(), target_entries_dtype))
 }
 
 impl CastReduce for Map {
     fn cast(array: ArrayView<'_, Self>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        let Some((target_map_dtype, target_entries_dtype)) = prepare_map_cast_target(array, dtype)?
-        else {
+        let Some((target_map_dtype, target_entries_dtype)) = prepare_map_cast_target(dtype) else {
             return Ok(None);
         };
+        if target_map_dtype.keys_sorted() && !array.keys_sorted() {
+            // Defer error to execution so dead branches do not fail optimization.
+            return Ok(None);
+        }
 
         let Some(entries) = <ListView as CastReduce>::cast(
             array.entries().as_::<ListView>(),
@@ -79,10 +69,15 @@ impl CastKernel for Map {
         dtype: &DType,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let Some((target_map_dtype, target_entries_dtype)) = prepare_map_cast_target(array, dtype)?
-        else {
+        let Some((target_map_dtype, target_entries_dtype)) = prepare_map_cast_target(dtype) else {
             return Ok(None);
         };
+        if target_map_dtype.keys_sorted() && !array.keys_sorted() {
+            vortex_bail!(
+                "Cannot cast {} to {dtype}: source does not assert sorted map keys",
+                array.dtype()
+            );
+        }
 
         let Some(entries) = <ListView as CastKernel>::cast(
             array.entries().as_::<ListView>(),

@@ -10,14 +10,14 @@ use crate::arrays::Constant;
 use crate::arrays::ConstantArray;
 use crate::dtype::DType;
 use crate::scalar::StructCastMode;
-use crate::scalar::check_struct_cast_dtypes;
 use crate::scalar_fn::builtin::cast::CastReduce;
 
 impl CastReduce for Constant {
     fn cast(array: ArrayView<'_, Constant>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
-        check_struct_cast_dtypes(array.dtype(), dtype, StructCastMode::ByName)?;
         match array.scalar().cast_with_mode(dtype, StructCastMode::ByName) {
             Ok(scalar) => Ok(Some(ConstantArray::new(scalar, array.len()).into_array())),
+            // Defer failing casts (including incompatible struct casts) to execution so dead
+            // branches do not fail optimization.
             Err(_) => Ok(None),
         }
     }

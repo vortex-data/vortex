@@ -1045,16 +1045,14 @@ fn slice_cast_targets(dtype: &DType) -> Vec<DType> {
 
             targets
         }
-        DType::Struct(fields, nullability) => {
+        DType::Struct(_, nullability)
+        | DType::Union(_, nullability)
+        | DType::Variant(nullability) => {
             let opposite = match nullability {
                 Nullability::NonNullable => Nullability::Nullable,
                 Nullability::Nullable => Nullability::NonNullable,
             };
-            vec![DType::Struct(fields.clone(), opposite)]
-        }
-        DType::Union(..) => vortex_panic!("TODO(connor)[Union]: unimplemented"),
-        DType::Variant(_) => {
-            vortex_panic!("Variant conformance casting is not implemented")
+            vec![dtype.with_nullability(opposite)]
         }
         DType::Extension(_) => vec![], // Extension types typically only cast to themselves
     }

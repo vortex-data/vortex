@@ -778,6 +778,92 @@ fn selected_rows_do_not_execute_erroring_branches_or_later_conditions() -> Vorte
 }
 
 #[test]
+fn optimizing_skips_cast_errors_of_unselected_branches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let i32_non_null = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let failing_all_invalid = PrimitiveArray::new(buffer![1i32, 2, 3], Validity::AllInvalid)
+        .into_array()
+        .cast(i32_non_null.clone())?;
+    let failing_null_cast = NullArray::new(3).into_array().cast(i32_non_null)?;
+
+    for failing_cast in [failing_all_invalid, failing_null_cast] {
+        assert!(
+            failing_cast
+                .optimize_ctx(&*SESSION)
+                .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+                .is_err()
+        );
+
+        let case = ScalarFnArray::try_new(
+            CaseWhen.bind(CaseWhenOptions {
+                num_when_then_pairs: 1,
+                has_else: true,
+            }),
+            vec![
+                BoolArray::from_iter([false, false, false]).into_array(),
+                failing_cast,
+                ConstantArray::new(7i32, 3).into_array(),
+            ],
+        )?
+        .into_array();
+        assert_arrays_eq!(
+            case.optimize_ctx(&*SESSION)?,
+            buffer![7i32, 7, 7].into_array(),
+            &mut ctx
+        );
+    }
+
+    // Incompatible struct cast on a Constant in an unselected branch also defers its error.
+    let target_struct = DType::Struct(
+        StructFields::new(
+            ["b"].into(),
+            vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+        ),
+        Nullability::NonNullable,
+    );
+    let source_struct = Scalar::struct_(
+        DType::Struct(
+            StructFields::new(
+                ["a"].into(),
+                vec![DType::Primitive(PType::I32, Nullability::NonNullable)],
+            ),
+            Nullability::NonNullable,
+        ),
+        vec![Scalar::from(1i32)],
+    );
+    let failing_const_struct = ConstantArray::new(source_struct, 3)
+        .into_array()
+        .cast(target_struct.clone())?;
+    assert!(
+        failing_const_struct
+            .optimize_ctx(&*SESSION)
+            .and_then(|cast| cast.execute::<Canonical>(&mut ctx))
+            .is_err()
+    );
+    let expected_struct =
+        ConstantArray::new(Scalar::struct_(target_struct, vec![Scalar::from(7i32)]), 3)
+            .into_array();
+    let case_struct = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        vec![
+            BoolArray::from_iter([false, false, false]).into_array(),
+            failing_const_struct,
+            expected_struct.clone(),
+        ],
+    )?
+    .into_array();
+    assert_arrays_eq!(
+        case_struct.optimize_ctx(&*SESSION)?,
+        expected_struct,
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
 fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();

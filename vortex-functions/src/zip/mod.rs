@@ -471,6 +471,7 @@ mod tests {
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::BufferGrowthStrategy;
     use vortex_array::builders::VarBinViewBuilder;
+    use vortex_array::builders::VariantBuilder;
     use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -889,6 +890,37 @@ mod tests {
                 Scalar::variant(Scalar::primitive(expected, Nullability::NonNullable)),
             );
         }
+        Ok(())
+    }
+
+    /// Zipping Variant branches of different nullability casts the non-nullable branch to the
+    /// nullable result, both when the mask selects only `if_true` and when it is mixed.
+    #[rstest]
+    #[case::empty(vec![])]
+    #[case::all_true(vec![true, true])]
+    #[case::mixed(vec![true, false])]
+    fn test_zip_variant_widens_nullability(#[case] mask: Vec<bool>) -> VortexResult<()> {
+        let len = mask.len();
+        let nullable = DType::Variant(Nullability::Nullable);
+        let value =
+            |value: i32| Scalar::variant(Scalar::primitive(value, Nullability::NonNullable));
+        let if_true = VariantArray::try_new(ConstantArray::new(value(1), len).into_array(), None)?;
+        let if_false = VariantArray::try_new(
+            ConstantArray::new(value(2).cast(&nullable)?, len).into_array(),
+            None,
+        )?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let zipped = Mask::from_iter(mask.iter().copied())
+            .into_array()
+            .zip(if_true.into_array(), if_false.into_array())?;
+
+        assert_eq!(zipped.dtype(), &nullable);
+        let mut expected = VariantBuilder::new(Nullability::Nullable);
+        for selected in mask {
+            expected.append_scalar(&value(if selected { 1 } else { 2 }))?;
+        }
+        assert_arrays_eq!(zipped, expected.finish_into_variant()?, &mut ctx);
         Ok(())
     }
 

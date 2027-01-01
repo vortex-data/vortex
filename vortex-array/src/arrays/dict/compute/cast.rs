@@ -317,7 +317,7 @@ mod tests {
         for (codes, expected_err) in [
             (
                 PrimitiveArray::new(buffer![0u32], Validity::AllInvalid).into_array(),
-                "Cannot cast AllInvalid to NonNullable",
+                "Cannot cast array with invalid values to non-nullable type",
             ),
             (
                 PrimitiveArray::new(buffer![0u32, 0], Validity::from_iter([true, false]))
@@ -356,7 +356,7 @@ mod tests {
         for (codes, expected_err) in [
             (
                 PrimitiveArray::new(buffer![0u64], Validity::AllInvalid).into_array(),
-                "Cannot cast AllInvalid to NonNullable",
+                "Cannot cast array with invalid values to non-nullable type",
             ),
             (
                 PrimitiveArray::new(buffer![0u64, 0], Validity::from_iter([true, false]))
@@ -388,7 +388,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("Cannot cast AllInvalid to NonNullable"),
+                .contains("Cannot cast array with invalid values to non-nullable type"),
             "unexpected error: {err}"
         );
 

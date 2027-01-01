@@ -19,7 +19,9 @@ use crate::scalar_fn::builtin::cast::CastReduce;
 impl CastReduce for Null {
     fn cast(array: ArrayView<'_, Null>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
         if !dtype.is_nullable() {
-            vortex_bail!("Cannot cast Null to {}", dtype);
+            // Defer error to execution so dead branches (e.g. unselected CASE WHEN) do not fail
+            // optimization.
+            return Ok(None);
         }
         if dtype == &DType::Null {
             return Ok(Some(array.array().clone()));
@@ -30,14 +32,17 @@ impl CastReduce for Null {
     }
 }
 
-/// Executes the same cast as [`CastReduce`], so that the cast has an execute-parent kernel on
-/// `Null` to declare which targets it supports.
+/// Executes [`Null`] casts, reporting errors for non-nullable targets at execution time and
+/// declaring which targets `Null` supports.
 impl CastKernel for Null {
     fn cast(
         array: ArrayView<'_, Null>,
         dtype: &DType,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !dtype.is_nullable() {
+            vortex_bail!("Cannot cast Null to {}", dtype);
+        }
         <Null as CastReduce>::cast(array, dtype)
     }
 
@@ -53,6 +58,7 @@ mod tests {
     use rstest::rstest;
     use vortex_session::VortexSession;
 
+    use crate::Canonical;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::NullArray;
@@ -101,13 +107,15 @@ mod tests {
 
     #[test]
     fn test_cast_null_to_non_nullable_fails() {
+        let mut ctx = SESSION.create_execution_ctx();
         let null_array = NullArray::new(5);
-        // The cast is rejected when it is optimized.
-        let result = null_array
+        // Optimization leaves the failing cast in place so dead branches do not error.
+        let optimized = null_array
             .into_array()
             .cast(DType::Primitive(PType::I32, Nullability::NonNullable))
-            .and_then(|cast| cast.optimize_ctx(&SESSION));
-        assert!(result.is_err());
+            .and_then(|cast| cast.optimize_ctx(&SESSION))
+            .unwrap();
+        assert!(optimized.execute::<Canonical>(&mut ctx).is_err());
     }
 
     #[rstest]

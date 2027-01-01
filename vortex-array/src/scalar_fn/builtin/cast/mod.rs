@@ -33,7 +33,9 @@ use crate::arrays::Map;
 use crate::arrays::Null;
 use crate::arrays::Primitive;
 use crate::arrays::ScalarFnArray;
+use crate::arrays::Union;
 use crate::arrays::VarBinView;
+use crate::arrays::Variant;
 use crate::arrays::struct_::compute::cast::struct_cast;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
@@ -42,6 +44,7 @@ use crate::dtype::StructFields;
 use crate::kernel::SupportsFn;
 use crate::proto::expr as pb;
 use crate::scalar::StructCastMode;
+use crate::scalar::check_struct_cast_dtypes;
 use crate::scalar::visit_struct_cast_fields;
 use crate::scalar_fn::Arity;
 use crate::scalar_fn::ChildName;
@@ -231,9 +234,10 @@ impl ScalarFnVTable for Cast {
     }
 
     fn supports(&self, _supports: SupportsFn<'_>, target: &DType, args: &[DType]) -> bool {
-        // What `execute` handles itself; the canonical encodings' cast kernels declare the rest.
+        // Identity and outer-nullability-only casts are supported for every canonical encoding;
+        // the canonical encodings' cast kernels declare the rest.
         match args {
-            [source] => source == target,
+            [source] => source.as_nullable() == target.as_nullable(),
             _ => false,
         }
     }
@@ -322,15 +326,15 @@ impl ScalarFnVTable for Cast {
 /// Canonical encodings that can manipulate validity directly all implement [`CastKernel`] —
 /// the kernel is the execution-time complement of their [`CastReduce`] rule and can compute
 /// statistics (e.g. min of the validity array) when the reduce rule had to give up.
-/// Encodings that delegate to scalars or storage (e.g. [`Null`], [`Constant`], [`Extension`])
-/// only implement [`CastReduce`] because they never need execution-level information.
+/// Encodings that delegate to storage (e.g. [`Extension`]) only implement [`CastReduce`] because
+/// they never need execution-level information.
 fn cast_canonical(
     canonical: CanonicalView<'_>,
     dtype: &DType,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     match canonical {
-        CanonicalView::Null(a) => <Null as CastReduce>::cast(a, dtype),
+        CanonicalView::Null(a) => <Null as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Bool(a) => <Bool as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Primitive(a) => <Primitive as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Decimal(a) => <Decimal as CastKernel>::cast(a, dtype, ctx),
@@ -340,21 +344,17 @@ fn cast_canonical(
         CanonicalView::Map(a) => <Map as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::FixedSizeList(a) => <FixedSizeList as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Struct(a) => struct_cast(a, dtype, ctx),
-        CanonicalView::Union(_) => {
-            vortex_bail!(
-                "TODO(connor)[Union]: implement Union casting with conformance coverage for \
-                 outer nullability changes, including validation of nullable-to-nonnullable casts"
-            )
-        }
+        // Variant-changing union casts remain unsupported.
+        CanonicalView::Union(a) => <Union as CastKernel>::cast(a, dtype, ctx),
         CanonicalView::Extension(a) => <Extension as CastReduce>::cast(a, dtype),
-        CanonicalView::Variant(_) => {
-            vortex_bail!("Variant arrays don't support casting")
-        }
+        CanonicalView::Variant(a) => <Variant as CastKernel>::cast(a, dtype, ctx),
     }
 }
 
-/// Cast a constant array by dispatching to its [`CastReduce`] implementation.
+/// Cast a constant array by checking struct dtype compatibility eagerly at execution time and
+/// delegating to its [`CastReduce`] implementation.
 fn cast_constant(array: ArrayView<Constant>, dtype: &DType) -> VortexResult<Option<ArrayRef>> {
+    check_struct_cast_dtypes(array.dtype(), dtype, StructCastMode::ByName)?;
     <Constant as CastReduce>::cast(array, dtype)
 }
 
