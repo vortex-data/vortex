@@ -127,6 +127,11 @@ name = "flat_filter"
 harness = false
 required-features = ["_test-harness"]
 
+[[bench]]
+name = "dict_filter"
+harness = false
+required-features = ["_test-harness"]
+
 [lints]
 workspace = true
 
