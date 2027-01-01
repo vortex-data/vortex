@@ -17,6 +17,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorAdapter;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -26,6 +27,8 @@ use vortex_expr::BoundExpression;
 use vortex_expr::stats::StatsSessionExt;
 use vortex_functions::between::Between;
 use vortex_functions::between::find_between;
+use vortex_functions::list_contains::ListContainsAny;
+use vortex_functions::list_contains::fuse_list_contains_or;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::Task;
 use vortex_io::session::RuntimeSessionExt;
@@ -392,6 +395,11 @@ impl<A: 'static + Send> ScanBuilder<A> {
         } else {
             self.filter
         };
+        let bound_filter = if self.session.kernels().has_execute(ListContainsAny.id()) {
+            bound_filter.map(fuse_list_contains_or).transpose()?
+        } else {
+            bound_filter
+        };
 
         // Compute the row splits of the scan.
         let splits =
@@ -549,22 +557,32 @@ mod test {
     use futures::task::noop_waker_ref;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_array::ArrayContext;
     use vortex_array::IntoArray;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::ListViewArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldMask;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
     use vortex_expr::BoundExpression;
     use vortex_expr::ExactBoundExpr;
+    use vortex_expr::ScalarFnExprExt;
     use vortex_expr::and;
     use vortex_expr::col;
     use vortex_expr::eq;
@@ -573,13 +591,18 @@ mod test {
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::lt;
+    use vortex_expr::or;
     use vortex_expr::root;
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::expr::list_contains;
+    use vortex_functions::list_contains::ListContainsAny;
+    use vortex_functions::list_contains::ListContainsAnyOptions;
     use vortex_io::runtime::BlockingRuntime;
     use vortex_io::runtime::single::SingleThreadRuntime;
     use vortex_io::runtime::tokio::TokioRuntime;
+    use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_scan::selection::Selection;
     use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
@@ -589,8 +612,11 @@ mod test {
     use super::referenced_field_masks;
     use crate::ArrayFuture;
     use crate::LayoutReader;
+    use crate::LayoutStrategy;
+    use crate::LayoutWriterContext;
     use crate::RowSplits;
     use crate::SplitRange;
+    use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::scan::limit::RowLimit;
     use crate::scan::split_by::SplitBy;
     use crate::scan::test::SCAN_SESSION;
@@ -600,6 +626,10 @@ mod test {
     use crate::scan::test::keep_all;
     use crate::scan::test::keep_odd;
     use crate::scan::test::session_with_handle;
+    use crate::segments::SegmentSource;
+    use crate::segments::TestSegments;
+    use crate::sequence::SequenceId;
+    use crate::sequence::SequentialArrayStreamExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1215,6 +1245,118 @@ mod test {
         )
         .bind(&dtype)?;
         assert_eq!(filter_exprs.lock().as_slice(), [expected]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_fuses_list_contains_or_filter() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+        vortex_functions::initialize(&session);
+        let filter_exprs = Arc::new(Mutex::new(Vec::new()));
+        let dtype = DType::Struct(
+            StructFields::from_iter([
+                ("id", DType::Primitive(PType::I32, Nullability::NonNullable)),
+                (
+                    "keywords",
+                    DType::List(
+                        Arc::new(DType::Utf8(Nullability::NonNullable)),
+                        Nullability::Nullable,
+                    ),
+                ),
+            ]),
+            Nullability::NonNullable,
+        );
+        let reader = Arc::new(
+            TestLayoutReader::new(4)
+                .with_dtype(dtype.clone())
+                .with_filter_exprs(Arc::clone(&filter_exprs)),
+        );
+        let filter = or(
+            list_contains(col("keywords"), lit("apple")),
+            list_contains(col("keywords"), lit("nvidia")),
+        )
+        .bind(&dtype)?;
+
+        let _values = collect_scan_values(
+            ScanBuilder::new(session, reader)
+                .with_projection(col("id").bind(&dtype)?)
+                .with_filter(filter)
+                .into_array_iter(&runtime)?,
+        )?;
+        drain_runtime(&runtime);
+
+        let expected_needles = Scalar::list(
+            DType::Utf8(Nullability::NonNullable),
+            vec![
+                Scalar::utf8("apple", Nullability::NonNullable),
+                Scalar::utf8("nvidia", Nullability::NonNullable),
+            ],
+            Nullability::NonNullable,
+        );
+        let expected = ListContainsAny.try_new_bound_expr(
+            ListContainsAnyOptions::try_new(expected_needles, CompareMode::TOTAL_ORDER)?,
+            [col("keywords").bind(&dtype)?],
+        )?;
+        assert_eq!(filter_exprs.lock().as_slice(), [expected]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_end_to_end_list_contains_or_with_dict_elements() -> VortexResult<()> {
+        let runtime = SingleThreadRuntime::default();
+        let session = crate::test::new_session().with_handle(runtime.handle());
+        let mut ctx = session.create_execution_ctx();
+
+        // 5 rows:
+        // 0: ["apple", "banana"]  -> match
+        // 1: ["cherry"]           -> no match
+        // 2: null                 -> null (filtered out)
+        // 3: []                   -> no match
+        // 4: ["banana", "nvidia"] -> match
+        let dict_values =
+            VarBinViewArray::from_iter_str(["apple", "banana", "cherry", "nvidia"]).into_array();
+        let codes = buffer![0u32, 1, 2, 1, 3].into_array();
+        let elements = DictArray::try_new(codes, dict_values)?.into_array();
+        let keywords = ListViewArray::try_new(
+            elements,
+            buffer![0u32, 2, 3, 3, 3].into_array(),
+            buffer![2u32, 1, 0, 0, 2].into_array(),
+            Validity::from_iter([true, true, false, true, true]),
+            &mut ctx,
+        )?
+        .into_array();
+        let ids = buffer![10i32, 20, 30, 40, 50].into_array();
+        let table = StructArray::from_fields(&[("id", ids), ("keywords", keywords)])?.into_array();
+        let dtype = table.dtype().clone();
+
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let layout = runtime.block_on(FlatLayoutStrategy::default().write_stream(
+            LayoutWriterContext::new(ArrayContext::empty()),
+            Arc::<TestSegments>::clone(&segments),
+            table.to_array_stream().sequenced(ptr),
+            eof,
+            &session,
+        ))?;
+        let source: Arc<dyn SegmentSource> = segments;
+        let reader = layout.new_reader("root".into(), source, &session, &Default::default())?;
+
+        let filter = or(
+            list_contains(col("keywords"), lit("apple")),
+            list_contains(col("keywords"), lit("nvidia")),
+        )
+        .bind(&dtype)?;
+
+        let values = collect_scan_values(
+            ScanBuilder::new(session, reader)
+                .with_projection(col("id").bind(&dtype)?)
+                .with_filter(filter)
+                .into_array_iter(&runtime)?,
+        )?;
+        drain_runtime(&runtime);
+
+        assert_eq!(values, [10, 50]);
         Ok(())
     }
 
