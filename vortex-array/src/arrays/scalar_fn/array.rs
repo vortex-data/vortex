@@ -98,7 +98,7 @@ impl<T: TypedArrayRef<ScalarFn>> ScalarFnArrayExt for T {}
 
 /// Returns whether `array` or any nested child (including array-backed validity) contains a
 /// fallible scalar function.
-pub(crate) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
+pub fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
     array
         .as_opt::<ScalarFn>()
         .is_some_and(|scalar_fn| !scalar_fn_is_infallible(&scalar_fn))

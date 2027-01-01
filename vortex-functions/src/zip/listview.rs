@@ -31,6 +31,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 
 use crate::zip::ZipKernel;
+use crate::zip::cast_branch;
 use crate::zip::zip_return_dtype;
 
 /// Zip two [`ListViewArray`]s by selecting whole list views per row.
@@ -66,16 +67,11 @@ impl ZipKernel for ListView {
         let result_elements_dtype =
             zip_return_dtype(if_true.elements().dtype(), if_false.elements().dtype())?;
 
-        // `if_false`'s elements share the element dtype up to nullability; normalize so both chunks
-        // of the concatenated elements array have an identical dtype.
-        let true_elements = if_true
-            .elements()
-            .cast(result_elements_dtype.clone())?
-            .optimize_ctx(ctx)?;
-        let false_elements = if_false
-            .elements()
-            .cast(result_elements_dtype.clone())?
-            .optimize_ctx(ctx)?;
+        // Both chunks of the concatenated elements array must have the same dtype.
+        let true_elements =
+            cast_branch(if_true.elements(), &result_elements_dtype)?.optimize_ctx(ctx)?;
+        let false_elements =
+            cast_branch(if_false.elements(), &result_elements_dtype)?.optimize_ctx(ctx)?;
 
         // `if_false` views index into the second half of the concatenated elements.
         let false_shift = true_elements.len() as u64;

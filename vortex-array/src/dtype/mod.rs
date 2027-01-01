@@ -28,6 +28,7 @@ mod field;
 mod field_mask;
 mod field_names;
 mod map;
+mod merge;
 mod native_dtype;
 mod nullability;
 mod ptype;

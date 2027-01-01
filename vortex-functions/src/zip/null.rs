@@ -4,6 +4,8 @@
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::arrays::Null;
+use vortex_array::arrays::scalar_fn::contains_fallible_scalar_fn;
+use vortex_array::dtype::DType;
 use vortex_error::VortexResult;
 
 use crate::zip::ZipReduce;
@@ -11,10 +13,15 @@ use crate::zip::ZipReduce;
 impl ZipReduce for Null {
     fn zip(
         array: ArrayView<'_, Null>,
-        _if_false: &ArrayRef,
-        _mask: &ArrayRef,
+        if_false: &ArrayRef,
+        mask: &ArrayRef,
     ) -> VortexResult<Option<ArrayRef>> {
-        // Both branches have the null dtype, so every selected row is null.
+        if if_false.dtype() != &DType::Null
+            || contains_fallible_scalar_fn(if_false)
+            || contains_fallible_scalar_fn(mask)
+        {
+            return Ok(None);
+        }
         Ok(Some(array.array().clone()))
     }
 }

@@ -49,7 +49,12 @@ impl ScalarFnProbe<'_, '_> {
         if value.dtype() == self.dtype() {
             return Ok(value);
         }
-        value.cast(self.dtype())
+        let value = value.cast(self.dtype())?;
+        if self.dtype().is_nullable() {
+            Ok(value)
+        } else {
+            value.assert_not_null()
+        }
     }
 
     pub(crate) fn probe_all(&mut self) -> VortexResult<Scalar> {
