@@ -10,6 +10,7 @@
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferAllocatorRef;
 use vortex_buffer::BufferMut;
+use vortex_buffer::ByteBufferMut;
 use vortex_buffer::filter;
 use vortex_mask::MaskValues;
 
@@ -43,6 +44,30 @@ pub(crate) fn append_filtered_slice<T: Copy>(
     }
 
     filter::append_filtered(values, mask.selection(), out);
+}
+
+/// Appends the records of `width` bytes in `values` that `mask` keeps to the end of `out`.
+///
+/// A contiguous selection is copied as one slice. Other selections use
+/// [`filter::append_filtered_records`].
+pub(crate) fn append_filtered_records(
+    values: &[u8],
+    width: usize,
+    mask: &MaskValues,
+    out: &mut ByteBufferMut,
+) {
+    assert_eq!(Some(values.len()), mask.len().checked_mul(width));
+
+    if width == 0 {
+        return;
+    }
+
+    if let Some(range) = contiguous_values_range(mask) {
+        out.extend_from_slice(&values[range.start * width..range.end * width]);
+        return;
+    }
+
+    filter::append_filtered_records(values, width, mask.selection(), out);
 }
 
 /// Materialize sparse indices when enough sibling arrays will reuse the same mask.

@@ -10,6 +10,8 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure_eq;
 use vortex_error::vortex_panic;
+use vortex_mask::Mask;
+use vortex_mask::MaskValues;
 
 use crate::ArrayRef;
 use crate::ExecutionCtx;
@@ -19,6 +21,7 @@ use crate::arrays::Decimal;
 use crate::arrays::DecimalArray;
 use crate::arrays::decimal::cast_value_in_precision;
 use crate::arrays::decimal::precision_bounds;
+use crate::arrays::filter::append_filtered_slice;
 use crate::builders::ArrayBuilder;
 use crate::builders::DEFAULT_BUILDER_CAPACITY;
 use crate::builders::LazyBitBufferBuilder;
@@ -169,6 +172,22 @@ impl DecimalBuilder {
             values.buffer.push_n(value, n);
         });
         self.nulls.append_n_non_nulls(n);
+    }
+
+    pub(crate) fn append_filtered(
+        &mut self,
+        array: ArrayView<'_, Decimal>,
+        selection: &MaskValues,
+        validity: &Mask,
+    ) -> VortexResult<()> {
+        vortex_ensure_eq!(array.dtype(), self.dtype());
+        debug_assert_eq!(selection.true_count(), validity.len());
+        delegate_fn!(&mut self.values, |T, values| {
+            let buffer = array.buffer::<T>();
+            append_filtered_slice(buffer.as_slice(), selection, &mut values.buffer);
+        });
+        self.nulls.append_validity_mask(validity);
+        Ok(())
     }
 
     /// Appends a canonical [`DecimalArray`] of the builder's dtype.
