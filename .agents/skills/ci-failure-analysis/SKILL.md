@@ -6,7 +6,7 @@ description: Analyze Vortex GitHub Actions CI failures. Use when asked to invest
 # Vortex CI Failure Analysis Skill
 
 Analyze failed GitHub Actions runs for the Vortex repository and identify whether the failure is
-caused by the PR, pre-existing flakiness, infrastructure, or an unrelated main-branch issue.
+caused by the PR, pre-existing flakiness, infrastructure, or an unrelated issue on `develop`.
 
 ## Inputs
 
@@ -59,12 +59,12 @@ can answer the question.
 
    ```bash
    cargo test -p <crate-name> <test-name>
-   cargo clippy -p <crate-name> --all-targets --all-features
+   cargo clippy -p <crate-name> --all-targets --all-features -- -D warnings
    make -C docs doctest
    uv run --all-packages pytest <path>
    ```
 
-7. Check whether the same failure appears on recent main-branch runs or open issues before calling
+7. Check whether the same failure appears on recent `develop` runs or open issues before calling
    it PR-caused.
 
 ## Report Format

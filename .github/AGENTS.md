@@ -45,6 +45,6 @@ and `HEGEL_DATABASE` to `.hegel/nightly`, which run caches so saved failures rep
 next night. To reproduce a failure locally, run the test with the `#[hegel::reproduce_failure(...)]`
 line its log prints, or download `hegel-db` artifact and point `HEGEL_DATABASE` at it.
 
-Run opens an issue with a tag "hegel-test" for every failed test and counts
+Run opens an issue with the label `hegel-bug` for every failed test and counts
 occurrence of similar issues in the failing test's ticket. Every failed test
 generates a JUnit report.
