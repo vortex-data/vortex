@@ -40,6 +40,7 @@ use crate::file::extract_properties;
 use crate::io::JavaFileSystem;
 use crate::io::read_coalesce_config;
 use crate::object_store::object_store_fs;
+use crate::session::footer_cache;
 use crate::session::session_ref;
 
 /// Wraps an `Arc<dyn DataSource>` behind a single pointer.
@@ -97,7 +98,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
             .collect::<VortexResult<_>>()?;
 
         // Glob by the path the resolver reports — only it knows how deep each store is mounted.
-        let mut builder = MultiFileDataSource::new(session.clone());
+        let mut builder =
+            MultiFileDataSource::new(session.clone()).with_footer_cache(footer_cache(session));
         for glob_url in &glob_urls {
             let (fs, glob) = object_store_fs(glob_url, &properties, session.handle())?;
             builder = builder.with_glob(glob, Some(fs));
@@ -170,7 +172,8 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
         }
 
         let fs: FileSystemRef = Arc::new(fs);
-        let mut builder = MultiFileDataSource::new(session.clone());
+        let mut builder =
+            MultiFileDataSource::new(session.clone()).with_footer_cache(footer_cache(session));
         for path in ordered_paths {
             builder = builder.with_glob(path, Some(Arc::clone(&fs)));
         }

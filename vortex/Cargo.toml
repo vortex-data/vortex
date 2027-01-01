@@ -77,17 +77,8 @@ vortex-array = { path = "../vortex-array", default-features = false, features = 
 ] }
 
 [features]
-default = [
-    "files",
-    "moka",
-    "multi",
-    "parquet-variant",
-    "smol",
-    "wasm-bindgen",
-    "zstd",
-]
+default = ["files", "multi", "parquet-variant", "smol", "wasm-bindgen", "zstd"]
 files = ["dep:vortex-file"]
-moka = ["vortex-layout/moka"]
 multi = ["vortex-file?/multi"]
 memmap2 = ["vortex-buffer/memmap2"]
 object_store = ["vortex-file?/object_store", "vortex-io/object_store"]

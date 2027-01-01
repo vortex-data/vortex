@@ -6,6 +6,7 @@
 #![deny(missing_docs)]
 
 pub mod aliases;
+pub mod cache;
 pub mod debug_with;
 #[cfg(feature = "dyn-traits")]
 pub mod dyn_traits;

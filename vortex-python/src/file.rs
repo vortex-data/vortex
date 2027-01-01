@@ -34,7 +34,7 @@ use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::split_by::SplitBy;
-use vortex::layout::segments::MokaSegmentCache;
+use vortex::layout::segments::InMemorySegmentCache;
 use vortex::layout::segments::SegmentEviction;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_arrow::ArrowSessionExt;
@@ -310,7 +310,7 @@ fn open_options(
         // A private cache holds only this file, so any key will do. It serves re-reads of this
         // one file, where TinyLFU keeps a stable hot set that LRU would evict on every pass.
         (None, None) => Ok(options.with_segment_cache(Arc::new(
-            MokaSegmentCache::new(256 << 20, SegmentEviction::TinyLfu).for_file(""),
+            InMemorySegmentCache::new(256 << 20, SegmentEviction::TinyLfu).for_file(""),
         ))),
     }
 }
@@ -330,7 +330,7 @@ fn open_options(
 ///     The most bytes of segments to hold. The least recently used segments are evicted first.
 #[pyclass(name = "SegmentCache", module = "vortex", frozen)]
 pub struct PySegmentCache {
-    cache: MokaSegmentCache,
+    cache: InMemorySegmentCache,
 }
 
 #[pymethods]
@@ -338,7 +338,7 @@ impl PySegmentCache {
     #[new]
     fn new(max_bytes: u64) -> Self {
         Self {
-            cache: MokaSegmentCache::new(max_bytes, SegmentEviction::Lru),
+            cache: InMemorySegmentCache::new(max_bytes, SegmentEviction::Lru),
         }
     }
 
@@ -348,8 +348,7 @@ impl PySegmentCache {
     /// -------
     /// :class:`int`
     #[getter]
-    fn size_bytes(&self, py: Python) -> u64 {
-        self.sync(py);
+    fn size_bytes(&self) -> u64 {
         self.cache.weighted_size()
     }
 
@@ -359,21 +358,13 @@ impl PySegmentCache {
     /// -------
     /// :class:`int`
     #[getter]
-    fn entry_count(&self, py: Python) -> u64 {
-        self.sync(py);
+    fn entry_count(&self) -> u64 {
         self.cache.entry_count()
     }
 
     /// Remove every cached segment.
     fn clear(&self) {
         self.cache.invalidate_all();
-    }
-}
-
-impl PySegmentCache {
-    /// Apply pending inserts and evictions, so that the counts are exact.
-    fn sync(&self, py: Python) {
-        py.detach(|| current_runtime().block_on(self.cache.run_pending_tasks()));
     }
 }
 

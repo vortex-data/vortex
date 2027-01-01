@@ -37,6 +37,7 @@ use crate::errors::try_or_throw;
 use crate::io::java_readable;
 use crate::io::read_coalesce_config;
 use crate::object_store::object_store_fs;
+use crate::session::footer_cache;
 use crate::session::session_ref;
 use crate::statistics::ColumnStatistics;
 use crate::statistics::column_statistics_to_java;
@@ -138,8 +139,10 @@ fn open_file(
     file_size: Option<u64>,
     include_metadata: bool,
 ) -> VortexResult<VortexFile> {
+    let cache = footer_cache(session);
     RUNTIME.block_on(open_cached(
         session,
+        cache.as_ref(),
         Some(cache_key),
         source,
         file_size,

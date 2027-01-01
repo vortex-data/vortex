@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -21,7 +22,7 @@ use vortex::error::vortex_err;
 use vortex::error::vortex_panic;
 use vortex::file::Footer;
 use vortex::file::VortexFile;
-use vortex::file::multi::MultiFileSession;
+use vortex::file::multi::InMemoryFooterCache;
 use vortex::file::multi::open_cached;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::file::v2::FileStatsLayoutReader;
@@ -36,7 +37,6 @@ use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex::layout::scan::v2::ScanFile;
 use vortex::mask::Mask;
-use vortex::session::SessionExt as _;
 
 use crate::REGISTRY;
 use crate::RUNTIME;
@@ -137,11 +137,23 @@ pub struct FileScanState {
     cache: ConversionCache,
 }
 
+/// Host-owned process-wide footer cache (100 MiB) shared across DuckDB scans.
+static FOOTER_CACHE: LazyLock<InMemoryFooterCache> =
+    LazyLock::new(|| InMemoryFooterCache::new(100 * 1024 * 1024));
+
 impl OpenFileReader {
     async fn open(path: String) -> VortexResult<Self> {
         let (fs, fs_path) = resolve_filesystem(&parse_uri_or_path(&path)?)?;
         let source = fs.open_read(&fs_path).await?;
-        let file = open_cached(&SESSION, Some(&path), source, None, &|options| options).await?;
+        let file = open_cached(
+            &SESSION,
+            &*FOOTER_CACHE,
+            Some(&path),
+            source,
+            None,
+            &|options| options,
+        )
+        .await?;
         let mut scan_file = file.scan_file();
         scan_file.cache.get_or_insert_default();
         Ok(OpenFileReader {
@@ -481,14 +493,11 @@ pub fn can_get_partition_stats(bind: &BindState) -> bool {
 }
 
 /// Called by one thread for every file. When we open files, we cache footers
-/// in MultiFileSession so this function retrieves the cached data if present.
+/// in [`FOOTER_CACHE`] so this function retrieves the cached data if present.
 /// If any footer is not present, it sets a flag in BindState so we won't try
 /// again.
 pub fn footer_get_cached(bind: &mut BindState, path: &str) -> VortexResult<Option<Footer>> {
-    let footer = SESSION
-        .get_opt::<MultiFileSession>()
-        .vortex_expect("MultiFileSession not found")
-        .get_footer(path);
+    let footer = FOOTER_CACHE.get_footer(path);
     bind.no_footer_caches |= footer.is_none();
     Ok(footer)
 }
