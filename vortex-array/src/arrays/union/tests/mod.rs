@@ -87,6 +87,32 @@ fn nullable_union_array() -> VortexResult<UnionArray> {
 }
 
 #[test]
+fn assert_not_null_checks_only_type_ids() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = nullable_union_array()?.into_array();
+    let invalid = input.assert_not_null()?;
+    assert!(invalid.execute::<Canonical>(&mut ctx).is_err());
+
+    // Row 2 selects a null value through a valid type ID.
+    let present = input
+        .slice(2..3)?
+        .assert_not_null()?
+        .execute::<Canonical>(&mut ctx)?
+        .into_array();
+    let expected = Scalar::union(
+        nullable_variants()?,
+        9,
+        Scalar::null_native::<i64>(),
+        Nullability::NonNullable,
+    )?;
+
+    assert_eq!(present.dtype(), expected.dtype());
+    assert_eq!(present.execute_scalar(0, &mut ctx)?, expected);
+
+    Ok(())
+}
+
+#[test]
 fn scalar_probe_nullable_union() -> VortexResult<()> {
     let array = nullable_union_array()?.into_array();
     test_scalar_probe_consistency(&array, &mut SESSION.create_execution_ctx());

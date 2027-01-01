@@ -12,6 +12,7 @@ use vortex_session::registry::Id;
 
 use crate::scalar_fn::ScalarFnPluginRef;
 use crate::scalar_fn::ScalarFnVTable;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
@@ -53,6 +54,7 @@ impl Default for ScalarFnSession {
 
         // Register the functions vortex-array is built on. `vortex_functions::initialize` registers
         // the rest.
+        this.register(AssertNotNull);
         this.register(Boolean);
         this.register(Cast);
         this.register(Compare);

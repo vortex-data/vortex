@@ -107,6 +107,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(case_when, &m)?)?;
     m.add_function(wrap_pyfunction!(zip_, &m)?)?;
     m.add_function(wrap_pyfunction!(mask, &m)?)?;
+    m.add_function(wrap_pyfunction!(assert_not_null, &m)?)?;
     m.add_function(wrap_pyfunction!(cast, &m)?)?;
     m.add_function(wrap_pyfunction!(ext_storage, &m)?)?;
     m.add_function(wrap_pyfunction!(variant_get, &m)?)?;
@@ -1404,6 +1405,14 @@ pub fn mask(child: PyIntoExpr, mask: PyIntoExpr) -> PyExpr {
 pub fn cast(child: PyIntoExpr, dtype: PyDType) -> PyExpr {
     PyExpr {
         inner: expr::cast(child.into_inner(), dtype.into_inner()),
+    }
+}
+
+/// Reject outer nulls without changing nested nullability.
+#[pyfunction]
+pub fn assert_not_null(child: PyIntoExpr) -> PyExpr {
+    PyExpr {
+        inner: expr::assert_not_null(child.into_inner()),
     }
 }
 

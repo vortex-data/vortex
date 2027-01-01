@@ -10,6 +10,7 @@ pub use array::ScalarFnArrayExt;
 pub use vtable::*;
 
 use crate::optimizer::kernels::ArrayKernelsExt;
+use crate::scalar_fn::builtin::assert_not_null::AssertNotNull;
 use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::compare::Compare;
@@ -28,6 +29,7 @@ pub(crate) fn initialize(session: &vortex_session::VortexSession) {
     let kernels = session.kernels();
     // The array a `ScalarFnArray` exposes as its validity.
     kernels.register_execute(ScalarFnValidity);
+    kernels.register_scalar_fn(AssertNotNull);
     kernels.register_scalar_fn(Boolean);
     kernels.register_scalar_fn(Cast);
     kernels.register_scalar_fn(Compare);
