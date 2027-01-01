@@ -43,9 +43,7 @@ pub trait StatBinder {
     /// Bind the row count covered by each row of the stats scope.
     ///
     /// Returns `Ok(None)` if unknown. The returned expression must not contain [`RowCount`].
-    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>> {
-        Ok(None)
-    }
+    fn bind_row_count(&self) -> VortexResult<Option<BoundExpression>>;
 
     /// Resolve a scope-dependent placeholder after binding its children.
     ///
@@ -53,7 +51,10 @@ pub trait StatBinder {
     /// Return `None` to keep the expression. Replacements must be fully bound.
     fn bind_placeholder(&self, expr: &BoundExpression) -> VortexResult<Option<BoundExpression>> {
         if expr.children().is_empty() && expr.is::<RowCount>() {
-            self.bind_row_count()
+            match self.bind_row_count()? {
+                Some(bound) => Ok(Some(bound)),
+                None => self.missing_stat(expr.dtype().clone()).map(Some),
+            }
         } else {
             Ok(None)
         }
