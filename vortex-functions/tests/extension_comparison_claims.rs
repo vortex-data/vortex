@@ -29,8 +29,10 @@ mod tests {
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::extension::ExtDType;
+    use vortex_array::scalar::Scalar;
     use vortex_array::scalar_fn::builtin::operators::CompareMode;
     use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_array::test_harness::ExpectedOutcome;
     use vortex_array::test_harness::assert_execution_paths;
     use vortex_array::validity::Validity;
@@ -42,12 +44,14 @@ mod tests {
     use vortex_expr::col;
     use vortex_expr::compare;
     use vortex_expr::eq;
+    use vortex_expr::lit;
     use vortex_expr::lt;
     use vortex_expr::root;
     use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
     use vortex_functions::between::BetweenOptions;
     use vortex_functions::between::StrictComparison;
     use vortex_functions::expr::between;
+    use vortex_functions::expr::list_contains_with_mode;
     use vortex_functions::list_contains::ListContains;
     use vortex_json::Json;
     use vortex_session::VortexSession;
@@ -178,6 +182,38 @@ mod tests {
         };
         let expr = between(root(), root(), root(), options);
         assert_missing_claim(expr, &vector_dtype()?, "between", Claim::Ord);
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::total_order(FloatOrder::TotalOrder, [true, false, false])]
+    #[case::zeros_equal(FloatOrder::ZerosEqual, [true, true, false])]
+    #[case::canonical(FloatOrder::Canonical, [true, true, true])]
+    #[case::ieee754(FloatOrder::Ieee754, [true, true, false])]
+    fn test_vector_set_membership_follows_the_float_order(
+        #[case] order: FloatOrder,
+        #[case] expected: [bool; 3],
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let elements = vectors(&[[0.0, 1.0], [f32::NAN, 1.0]])?;
+        let set = Scalar::list(
+            elements.dtype().clone(),
+            vec![
+                elements.execute_scalar(0, &mut ctx)?,
+                elements.execute_scalar(1, &mut ctx)?,
+            ],
+            NonNullable,
+        );
+        let needles = vectors(&[[0.0, 1.0], [-0.0, 1.0], [-f32::NAN, 1.0]])?;
+
+        let expr = list_contains_with_mode(lit(set), root(), CompareMode::new(order));
+        let expr = expr.bind(needles.dtype())?.optimize()?;
+        assert_arrays_eq!(
+            needles.apply_bound(&expr)?,
+            BoolArray::from_iter(expected),
+            &mut ctx
+        );
 
         Ok(())
     }

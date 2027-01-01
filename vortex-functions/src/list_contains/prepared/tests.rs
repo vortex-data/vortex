@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::sync::Arc;
 use std::sync::LazyLock;
 
 use rstest::rstest;
@@ -13,6 +14,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::Dict;
 use vortex_array::arrays::DictArray;
+use vortex_array::arrays::ExtensionArray;
 use vortex_array::arrays::FilterArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
@@ -48,6 +50,8 @@ use vortex_expr::lit;
 use vortex_expr::root;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TimeUnit;
 
 use super::PreparedSet;
 use crate::expr::list_contains;
@@ -250,6 +254,51 @@ fn test_runend_pushdown_structure() -> VortexResult<()> {
         BoolArray::from_iter([false, false, true, true, true, true]),
         &mut ctx
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::default(MembershipOptions::list_contains(CompareMode::TOTAL_ORDER), [Some(false), Some(true), None, Some(true)])]
+#[case::sql(SQL, [None, Some(true), None, Some(true)])]
+fn test_extension_pushdown_shares_one_storage_set(
+    #[case] options: MembershipOptions,
+    #[case] expected: [Option<bool>; 4],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let date = Date::new(TimeUnit::Days, Nullability::Nullable).erased();
+    let dates = |days: [Option<i32>; 2]| {
+        ExtensionArray::new(
+            date.clone(),
+            PrimitiveArray::from_option_iter(days).into_array(),
+        )
+        .into_array()
+    };
+    let needles = ChunkedArray::try_new(
+        vec![dates([Some(1), Some(2)]), dates([None, Some(2)])],
+        DType::Extension(date.clone()),
+    )?
+    .into_array();
+    let list = Scalar::try_new(
+        DType::List(
+            Arc::new(DType::Extension(date.clone())),
+            Nullability::NonNullable,
+        ),
+        set_with_null().into_value(),
+    )?;
+
+    let array = options
+        .try_new_array(
+            ConstantArray::new(list, needles.len()).into_array(),
+            needles,
+        )?
+        .into_array()
+        .optimize_ctx(&SESSION)?;
+
+    let sets: Vec<_> = array.as_::<Chunked>().iter_chunks().map(list_set).collect();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].list(), &set_with_null());
+    assert!(sets[0].shares_set_with(&sets[1]));
+    assert_arrays_eq!(array, BoolArray::from_iter(expected), &mut ctx);
     Ok(())
 }
 

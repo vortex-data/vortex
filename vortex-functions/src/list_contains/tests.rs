@@ -71,6 +71,7 @@ use vortex_expr::root;
 use vortex_session::VortexSession;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
+use vortex_temporal::datetime::TimestampOptions;
 
 use super::InList;
 use super::ListContains;
@@ -393,6 +394,7 @@ enum ElemSpec {
     Bool,
     I64,
     F64,
+    Timestamp,
     Decimal18,
     Utf8,
     Binary,
@@ -412,6 +414,9 @@ impl ElemSpec {
             Self::Bool => DType::Bool(nullability),
             Self::I64 => DType::Primitive(PType::I64, nullability),
             Self::F64 => DType::Primitive(PType::F64, nullability),
+            Self::Timestamp => {
+                DType::Extension(Timestamp::new(TimeUnit::Microseconds, nullability).erased())
+            }
             Self::Decimal18 => DType::Decimal(DecimalDType::new(18, 1), nullability),
             Self::Utf8 => DType::Utf8(nullability),
             Self::Binary => DType::Binary(nullability),
@@ -459,6 +464,9 @@ fn draw_oracle_val(tc: &TestCase, spec: ElemSpec) -> OracleVal {
             OracleVal::I64(v)
         }
         ElemSpec::F64 => OracleVal::F64(draw_f64(tc)),
+        ElemSpec::Timestamp => {
+            OracleVal::I64(tc.draw(gs::integers::<i64>().min_value(-8).max_value(12)))
+        }
         ElemSpec::Decimal18 => OracleVal::Decimal(i256::from_i128(i128::from(
             tc.draw(gs::integers::<i8>().min_value(-6).max_value(6)),
         ))),
@@ -516,6 +524,13 @@ fn oracle_val_to_scalar(
         (ElemSpec::Bool, OracleVal::Bool(b)) => Scalar::bool(*b, nullability),
         (ElemSpec::I64, OracleVal::I64(v)) => Scalar::primitive(*v, nullability),
         (ElemSpec::F64, OracleVal::F64(v)) => Scalar::primitive(*v, nullability),
+        (ElemSpec::Timestamp, OracleVal::I64(v)) => Scalar::extension::<Timestamp>(
+            TimestampOptions {
+                unit: TimeUnit::Microseconds,
+                tz: None,
+            },
+            Scalar::primitive(*v, nullability),
+        ),
         (ElemSpec::Decimal18, OracleVal::Decimal(v)) => {
             Scalar::decimal((*v).into(), DecimalDType::new(18, 1), nullability)
         }
@@ -936,10 +951,11 @@ fn hegel_list_contains_variable_haystack_oracle(tc: TestCase) {
 
 // ==================== Hegel Oracle 2: Constant Haystack / PreparedSet ====================
 
-const PREPARED_SET_SPECS: [ElemSpec; 8] = [
+const PREPARED_SET_SPECS: [ElemSpec; 9] = [
     ElemSpec::Bool,
     ElemSpec::I64,
     ElemSpec::F64,
+    ElemSpec::Timestamp,
     ElemSpec::Decimal18,
     ElemSpec::Utf8,
     ElemSpec::Binary,
