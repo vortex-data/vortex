@@ -20,6 +20,8 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
@@ -30,9 +32,9 @@ use vortex_array::scalar_fn::ExecutionArgs;
 use vortex_array::scalar_fn::ScalarFnId;
 use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
-use vortex_array::scalar_fn::VecExecutionArgs;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::compare::CompareOptions;
+use vortex_array::scalar_fn::builtin::compare::scalar_cmp;
 use vortex_array::scalar_fn::builtin::operators::CompareMode;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_array::scalar_fn::display::ExprDisplay;
@@ -128,11 +130,55 @@ impl ScalarFnVTable for DynamicComparison {
         supports(&compare, &[lhs.clone(), dynamic.rhs.dtype.clone()])
     }
 
+    /// Reads the current bound once so concurrent updates cannot observe a missing value on one
+    /// check and a value on the next. When the bound is absent or null, `lhs` is not read.
+    fn probe_scalar(
+        &self,
+        dynamic: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        let Some(rhs) = dynamic.rhs.scalar() else {
+            return Ok(Scalar::bool(dynamic.default, args.dtype().nullability()));
+        };
+        if rhs.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+        let lhs = args.get(0)?;
+        if lhs.is_null() {
+            return Ok(Scalar::null(args.dtype().clone()));
+        }
+        if dynamic
+            .compare_mode
+            .agrees_with_total_order(dynamic.operator, lhs.dtype(), Some(&rhs))
+        {
+            scalar_cmp(&lhs, &rhs, dynamic.operator)
+        } else {
+            args.execute_fn(
+                &Compare.bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode)),
+                vec![lhs, rhs],
+            )
+        }
+    }
+
+    fn probe_is_valid(
+        &self,
+        dynamic: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<bool> {
+        let Some(rhs) = dynamic.rhs.scalar() else {
+            return Ok(true);
+        };
+        if rhs.is_null() {
+            return Ok(false);
+        }
+        args.is_valid(0)
+    }
+
     fn execute(
         &self,
         dynamic: &Self::Options,
         args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let lhs = args.get(0)?;
         let dtype = self.return_dtype(dynamic, slice::from_ref(lhs.dtype()))?;
@@ -141,11 +187,11 @@ impl ScalarFnVTable for DynamicComparison {
             return Ok(ConstantArray::new(default, args.row_count()).into_array());
         };
 
+        // Return the strict comparison unexecuted rather than executing a step of it here. Its
+        // validity then follows from `lhs`'s validity alone, so a caller that needs only the
+        // validity does not evaluate `lhs`'s values.
         let rhs = ConstantArray::new(scalar, args.row_count()).into_array();
-        let operands = VecExecutionArgs::new(vec![lhs, rhs], args.row_count());
-        Compare
-            .bind(CompareOptions::new(dynamic.operator, dynamic.compare_mode))
-            .execute(&operands, ctx)
+        lhs.compare(rhs, dynamic.operator, dynamic.compare_mode)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -389,14 +435,25 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
+    use vortex_array::scalar::NumericOperator;
+    use vortex_array::scalar_fn::VecExecutionArgs;
+    use vortex_array::scalar_fn::builtin::operators::FloatOrder;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_expr::ArrayExprExt;
+    use vortex_expr::checked_add;
+    use vortex_expr::eq;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::numeric;
+    use vortex_expr::pack;
     use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use super::*;
     use crate::expr::dynamic;
+    use crate::expr::dynamic_with_mode;
+    use crate::expr::is_null;
     use crate::tests::opaque_scalar;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
@@ -554,6 +611,129 @@ mod tests {
         let result = input.apply(&expr)?;
         assert_arrays_eq!(result, BoolArray::from_iter([true, true, false]), &mut ctx);
 
+        Ok(())
+    }
+
+    #[test]
+    fn probe_without_value_skips_fallible_lhs() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let expr = dynamic(
+            CompareOperator::Lt,
+            || None,
+            DType::Primitive(PType::I32, Nullability::Nullable),
+            true,
+            checked_add(root(), lit(1i32)),
+        );
+        let result = buffer![i32::MAX, i32::MAX].into_array().apply(&expr)?;
+
+        assert_arrays_eq!(
+            result,
+            BoolArray::from_iter([Some(true), Some(true)]),
+            &mut ctx
+        );
+        let mut probe = result.repeated_probe();
+        for row in 0..2 {
+            assert_eq!(
+                result.execute_scalar(row, &mut ctx)?,
+                Scalar::bool(true, Nullability::Nullable)
+            );
+            assert_eq!(
+                probe.execute_scalar(row, &mut ctx)?,
+                Scalar::bool(true, Nullability::Nullable)
+            );
+            assert!(result.probe().execute_is_valid(row, &mut ctx)?);
+            assert!(probe.execute_is_valid(row, &mut ctx)?);
+        }
+        Ok(())
+    }
+
+    /// With a known value, the result is null exactly where the strict comparison's input is, so
+    /// its validity does not depend on the input's values. Here they overflow, but every packed
+    /// row is valid.
+    #[test]
+    fn validity_with_value_skips_input_values() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = buffer![38036u16, 64764].into_array();
+        let packed = pack(
+            [("a", numeric(NumericOperator::Mul, root(), lit(64513u16)))],
+            Nullability::Nullable,
+        );
+        let cmp = dynamic(
+            CompareOperator::NotEq,
+            || Some(false.into()),
+            DType::Bool(Nullability::NonNullable),
+            false,
+            eq(packed.clone(), packed),
+        );
+        let cmp_arr = input.clone().apply(&cmp)?;
+        let valid = input.clone().apply(&is_not_null(cmp.clone()))?;
+        let invalid = input.apply(&is_null(cmp))?;
+
+        assert_arrays_eq!(valid, BoolArray::from_iter([true, true]), &mut ctx);
+        assert_arrays_eq!(invalid, BoolArray::from_iter([false, false]), &mut ctx);
+        let mut valid_probe = valid.repeated_probe();
+        let mut invalid_probe = invalid.repeated_probe();
+        let mut cmp_probe = cmp_arr.repeated_probe();
+        for row in 0..2 {
+            assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(true));
+            assert_eq!(
+                valid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(true)
+            );
+            assert_eq!(invalid.execute_scalar(row, &mut ctx)?, Scalar::from(false));
+            assert_eq!(
+                invalid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(false)
+            );
+            assert!(cmp_arr.probe().execute_is_valid(row, &mut ctx)?);
+            assert!(cmp_probe.execute_is_valid(row, &mut ctx)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_respects_compare_mode() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let input = buffer![-0.0f64, 0.0, f64::NAN].into_array();
+        let float_dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+
+        let ieee_eq_zero = input.clone().apply(&dynamic_with_mode(
+            CompareOperator::Eq,
+            CompareMode::new(FloatOrder::Ieee754),
+            || Some(0.0f64.into()),
+            float_dtype.clone(),
+            false,
+            root(),
+        ))?;
+        let total_eq_zero = input.clone().apply(&dynamic_with_mode(
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+            || Some(0.0f64.into()),
+            float_dtype.clone(),
+            false,
+            root(),
+        ))?;
+        let ieee_lt_one = input.apply(&dynamic_with_mode(
+            CompareOperator::Lt,
+            CompareMode::new(FloatOrder::Ieee754),
+            || Some(1.0f64.into()),
+            float_dtype,
+            false,
+            root(),
+        ))?;
+
+        for (array, expected) in [
+            (ieee_eq_zero, [true, true, false]),
+            (total_eq_zero, [false, true, false]),
+            (ieee_lt_one, [true, true, false]),
+        ] {
+            assert_arrays_eq!(array, BoolArray::from_iter(expected), &mut ctx);
+            let mut probe = array.repeated_probe();
+            for (row, expected) in expected.into_iter().enumerate() {
+                assert_eq!(array.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+                assert_eq!(probe.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+            }
+        }
         Ok(())
     }
 }

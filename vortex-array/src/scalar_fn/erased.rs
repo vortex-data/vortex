@@ -155,6 +155,10 @@ impl ScalarFnRef {
         self.0.probe_scalar(args)
     }
 
+    pub(crate) fn probe_is_valid(&self, args: &mut ScalarFnProbe<'_, '_>) -> VortexResult<bool> {
+        self.0.probe_is_valid(args)
+    }
+
     /// Execute the expression given the input arguments.
     pub fn execute(
         &self,

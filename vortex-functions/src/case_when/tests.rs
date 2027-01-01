@@ -61,6 +61,7 @@ use vortex_expr::root;
 use vortex_session::VortexSession;
 
 use super::*;
+use crate::builtins::ArrayFunctions;
 use crate::expr::case_when;
 use crate::expr::case_when_no_else;
 use crate::expr::is_null;
@@ -836,6 +837,109 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     );
     assert!(probe.execute_scalar(1, &mut ctx)?.is_null());
     assert!(probe.execute_scalar(2, &mut ctx)?.is_null());
+    Ok(())
+}
+
+#[rstest]
+#[case::with_else(true, [true, true, false])]
+#[case::without_else(false, [true, false, false])]
+fn null_checks_read_branch_validity_without_evaluating_fields(
+    #[case] has_else: bool,
+    #[case] expected: [bool; 3],
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let division = || {
+        buffer![1i32, 2, 3]
+            .into_array()
+            .numeric(buffer![0i32, 0, 0].into_array(), NumericOperator::Div)
+    };
+    let mut children = vec![
+        BoolArray::from_iter([Some(true), Some(false), None]).into_array(),
+        StructArray::try_from_iter([("value", division()?)])?.into_array(),
+    ];
+    if has_else {
+        children.push(
+            StructArray::try_new(
+                ["value"].into(),
+                [division()?],
+                3,
+                Validity::from_iter([false, true, false]),
+            )?
+            .into_array(),
+        );
+    }
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else,
+        }),
+        children,
+    )?
+    .into_array();
+
+    let valid = case.is_not_null()?;
+    let invalid = case.is_null()?;
+    assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+    assert_arrays_eq!(
+        invalid,
+        BoolArray::from_iter(expected.map(|v| !v)),
+        &mut ctx
+    );
+    let mut valid_probe = valid.repeated_probe();
+    let mut invalid_probe = invalid.repeated_probe();
+    let mut case_probe = case.repeated_probe();
+    for (row, expected) in expected.into_iter().enumerate() {
+        assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+        assert_eq!(
+            valid_probe.execute_scalar(row, &mut ctx)?,
+            Scalar::from(expected)
+        );
+        assert_eq!(
+            invalid.execute_scalar(row, &mut ctx)?,
+            Scalar::from(!expected)
+        );
+        assert_eq!(
+            invalid_probe.execute_scalar(row, &mut ctx)?,
+            Scalar::from(!expected)
+        );
+        assert_eq!(case.probe().execute_is_valid(row, &mut ctx)?, expected);
+        assert_eq!(case_probe.execute_is_valid(row, &mut ctx)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn null_condition_with_non_nullable_fallible_else_skips_else_value() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let condition = BoolArray::from_iter([Some(true), Some(false), None]).into_array();
+    let then_branch =
+        PrimitiveArray::from_option_iter([None::<i32>, Some(1), Some(2)]).into_array();
+    let fallible_else = buffer![1i32, 2, 3]
+        .into_array()
+        .numeric(buffer![0i32, 0, 0].into_array(), NumericOperator::Div)?;
+    let case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: true,
+        }),
+        vec![condition, then_branch, fallible_else],
+    )?
+    .into_array();
+
+    let expected = [false, true, true];
+    let valid = case.is_not_null()?;
+    assert_arrays_eq!(valid, BoolArray::from_iter(expected), &mut ctx);
+    let mut valid_probe = valid.repeated_probe();
+    let mut case_probe = case.repeated_probe();
+    for (row, expected) in expected.into_iter().enumerate() {
+        assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(expected));
+        assert_eq!(
+            valid_probe.execute_scalar(row, &mut ctx)?,
+            Scalar::from(expected)
+        );
+        assert_eq!(case.probe().execute_is_valid(row, &mut ctx)?, expected);
+        assert_eq!(case_probe.execute_is_valid(row, &mut ctx)?, expected);
+    }
     Ok(())
 }
 

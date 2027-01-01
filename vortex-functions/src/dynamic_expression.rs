@@ -15,6 +15,7 @@ use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::scalar_fn::ScalarFnProbe;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
@@ -22,6 +23,7 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -108,11 +110,27 @@ impl ScalarFnVTable for DynamicExpression {
         true
     }
 
+    fn probe_scalar(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<Scalar> {
+        args.probe_expanded()
+    }
+
+    fn probe_is_valid(
+        &self,
+        _options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<bool> {
+        args.probe_expanded_is_valid()
+    }
+
     fn execute(
         &self,
         options: &Self::Options,
         args: &dyn ExecutionArgs,
-        ctx: &mut ExecutionCtx,
+        _ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let inputs = (0..args.num_inputs())
             .map(|idx| args.get(idx))
@@ -123,11 +141,12 @@ impl ScalarFnVTable for DynamicExpression {
         let scope = StructArray::try_new(names, inputs, args.row_count(), Validity::NonNullable)?
             .into_array();
 
+        // Return the predicate unexecuted, so that a caller that needs only its validity can
+        // derive it from the predicate's own functions without evaluating values.
         let predicate = options.current(scope.dtype())?;
         scope
             .apply_bound(&predicate)?
-            .cast(DType::Bool(Nullability::Nullable))?
-            .execute(ctx)
+            .cast(DType::Bool(Nullability::Nullable))
     }
 }
 
@@ -241,10 +260,15 @@ mod tests {
 
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::scalar::NumericOperator;
     use vortex_buffer::buffer;
+    use vortex_expr::and;
     use vortex_expr::col;
+    use vortex_expr::eq;
     use vortex_expr::get_item;
+    use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::lt;
     use vortex_expr::root;
@@ -253,6 +277,7 @@ mod tests {
     use super::*;
     use crate::dynamic::DynamicExprUpdates;
     use crate::expr::dynamic_expression;
+    use crate::expr::is_null;
 
     #[derive(Debug, Default)]
     struct Threshold(AtomicU64);
@@ -302,6 +327,151 @@ mod tests {
                 &mut ctx
             );
         }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct SelfEquality;
+
+    impl Display for SelfEquality {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "self_equality")
+        }
+    }
+
+    impl DynamicExpressionSource for SelfEquality {
+        fn generation(&self) -> u64 {
+            0
+        }
+
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            eq(root(), root()).bind(scope)
+        }
+    }
+
+    /// The predicate compares the non-nullable scope of inputs, so its validity does not depend on
+    /// the values of the input's field, which overflow here.
+    #[test]
+    fn validity_skips_predicate_input_values() -> VortexResult<()> {
+        let overflowing = buffer![38036u16, 64764].into_array().numeric(
+            ConstantArray::new(64513u16, 2).into_array(),
+            NumericOperator::Mul,
+        )?;
+        let input = StructArray::try_new(
+            FieldNames::from(["a"]),
+            [overflowing],
+            2,
+            Validity::AllValid,
+        )?
+        .into_array();
+        let dyn_expr = dynamic_expression(Arc::new(SelfEquality), [root()]);
+        let dyn_arr = input.clone().apply(&dyn_expr)?;
+        let valid = input.clone().apply(&is_not_null(dyn_expr.clone()))?;
+        let invalid = input.apply(&is_null(dyn_expr))?;
+
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        assert_arrays_eq!(valid, BoolArray::from_iter([true, true]), &mut ctx);
+        assert_arrays_eq!(invalid, BoolArray::from_iter([false, false]), &mut ctx);
+        let mut valid_probe = valid.repeated_probe();
+        let mut invalid_probe = invalid.repeated_probe();
+        let mut dyn_probe = dyn_arr.repeated_probe();
+        for row in 0..2 {
+            assert_eq!(valid.execute_scalar(row, &mut ctx)?, Scalar::from(true));
+            assert_eq!(
+                valid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(true)
+            );
+            assert_eq!(invalid.execute_scalar(row, &mut ctx)?, Scalar::from(false));
+            assert_eq!(
+                invalid_probe.execute_scalar(row, &mut ctx)?,
+                Scalar::from(false)
+            );
+            assert!(dyn_arr.probe().execute_is_valid(row, &mut ctx)?);
+            assert!(dyn_probe.execute_is_valid(row, &mut ctx)?);
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    struct SwitchablePredicate(AtomicU64);
+
+    impl Display for SwitchablePredicate {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "switchable")
+        }
+    }
+
+    impl DynamicExpressionSource for SwitchablePredicate {
+        fn generation(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+            match self.generation() {
+                // Ignores child 1 completely.
+                0 => lt(get_item(input_field_name(0), root()), lit(5u64)).bind(scope),
+                // Short-circuits child 1 via Kleene AND with false.
+                _ => and(
+                    lit(false),
+                    lt(get_item(input_field_name(1), root()), lit(10u16)),
+                )
+                .bind(scope),
+            }
+        }
+    }
+
+    #[test]
+    fn probe_skips_unused_or_short_circuited_fallible_inputs_and_tracks_generation()
+    -> VortexResult<()> {
+        let source = Arc::new(SwitchablePredicate::default());
+        let overflowing = buffer![38036u16, 64764].into_array().numeric(
+            ConstantArray::new(64513u16, 2).into_array(),
+            NumericOperator::Mul,
+        )?;
+        let input = StructArray::from_fields(&[
+            ("a", buffer![1u64, 10].into_array()),
+            ("bad", overflowing),
+        ])?
+        .into_array();
+        let expr = dynamic_expression(
+            Arc::clone(&source) as Arc<dyn DynamicExpressionSource>,
+            [col("a"), col("bad")],
+        );
+        let array = input.apply(&expr)?;
+
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+        let mut probe = array.repeated_probe();
+
+        assert_arrays_eq!(
+            array,
+            BoolArray::from_iter([Some(true), Some(false)]),
+            &mut ctx
+        );
+        assert_eq!(array.execute_scalar(0, &mut ctx)?, Scalar::from(Some(true)));
+        assert_eq!(
+            probe.execute_scalar(1, &mut ctx)?,
+            Scalar::from(Some(false))
+        );
+
+        // Advance generation: repeated probe observes the new predicate and still skips `bad`.
+        source.0.store(1, Ordering::SeqCst);
+        assert_arrays_eq!(
+            array,
+            BoolArray::from_iter([Some(false), Some(false)]),
+            &mut ctx
+        );
+        assert_eq!(
+            array.execute_scalar(0, &mut ctx)?,
+            Scalar::from(Some(false))
+        );
+        assert_eq!(
+            probe.execute_scalar(0, &mut ctx)?,
+            Scalar::from(Some(false))
+        );
+        assert_eq!(
+            probe.execute_scalar(1, &mut ctx)?,
+            Scalar::from(Some(false))
+        );
         Ok(())
     }
 }

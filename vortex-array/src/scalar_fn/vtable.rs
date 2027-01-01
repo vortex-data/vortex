@@ -207,6 +207,18 @@ pub trait ScalarFnVTable: 'static + Sized + Clone + Send + Sync {
         args.probe_all()
     }
 
+    /// Whether the result for this row is valid, without evaluating values when possible.
+    ///
+    /// The default delegates to [`probe_scalar`](Self::probe_scalar). Functions whose validity
+    /// can be determined without reading fallible inputs should override this.
+    fn probe_is_valid(
+        &self,
+        options: &Self::Options,
+        args: &mut ScalarFnProbe<'_, '_>,
+    ) -> VortexResult<bool> {
+        Ok(!self.probe_scalar(options, args)?.is_null())
+    }
+
     /// Execute the expression over the input arguments.
     ///
     /// Superseded by [`execute_step`](Self::execute_step). Vortex only calls this method through
@@ -485,6 +497,13 @@ impl ReduceNode for ExpressionReduceNode<'_> {
     }
 
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        let dtype = self.expression.dtype();
+        if !dtype.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(self.new_constant(true.into())));
+        }
+        if *dtype == DType::Null {
+            return Ok(ReduceNodeValidity::Reduced(self.new_constant(false.into())));
+        }
         match self.expression.as_scalar() {
             Some(scalar_fn) => scalar_fn.validity_expression(self),
             None => Ok(ReduceNodeValidity::Irreducible),
@@ -576,6 +595,13 @@ impl ReduceNode for ArrayReduceNode<'_> {
     }
 
     fn validity(&self) -> VortexResult<ReduceNodeValidity<Self>> {
+        let dtype = self.array.dtype();
+        if !dtype.is_nullable() {
+            return Ok(ReduceNodeValidity::Reduced(self.new_constant(true.into())));
+        }
+        if *dtype == DType::Null {
+            return Ok(ReduceNodeValidity::Reduced(self.new_constant(false.into())));
+        }
         if let Some(scalar_fn) = self.array.as_opt::<ScalarFn>() {
             return scalar_fn.data().scalar_fn().validity_array(self);
         }
