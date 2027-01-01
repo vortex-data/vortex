@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -25,12 +26,14 @@ use crate::ArraySlots;
 use crate::Canonical;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
+use crate::array::TypedArrayRef;
 use crate::arrays::Chunked;
 use crate::arrays::ChunkedArray;
 use crate::arrays::DictArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
 use crate::arrays::ListViewArray;
+use crate::arrays::NullArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::StructArray;
 use crate::arrays::VarBinViewArray;
@@ -796,5 +799,82 @@ fn serialize_deserialize_roundtrip(
     assert_eq!(roundtripped_chunked.nchunks(), array.nchunks());
     assert_eq!(roundtripped_chunked.chunk_offset_values(), expected_offsets);
     assert_arrays_eq!(roundtripped, array, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn mismatched_typed_array_ref_cannot_poison_offsets_cache() -> VortexResult<()> {
+    struct MismatchedTypedRef {
+        data_owner: ChunkedArray,
+        slots_owner: ArrayRef,
+    }
+
+    impl AsRef<ArrayRef> for MismatchedTypedRef {
+        fn as_ref(&self) -> &ArrayRef {
+            &self.slots_owner
+        }
+    }
+
+    impl Deref for MismatchedTypedRef {
+        type Target = ChunkedData;
+
+        fn deref(&self) -> &Self::Target {
+            &self.data_owner
+        }
+    }
+
+    impl TypedArrayRef<Chunked> for MismatchedTypedRef {}
+
+    let dtype = DType::from(PType::U64);
+    let data_owner = ChunkedArray::try_new(
+        [buffer![1u64, 2].into_array(), buffer![3u64, 4].into_array()],
+        dtype.clone(),
+    )?;
+    let slots_owner = ChunkedArray::try_new(
+        [
+            buffer![10u64].into_array(),
+            buffer![20u64, 30, 40].into_array(),
+        ],
+        dtype,
+    )?
+    .into_array();
+
+    let wrapper = MismatchedTypedRef {
+        data_owner: data_owner.clone(),
+        slots_owner: slots_owner.clone(),
+    };
+    assert_eq!(wrapper.chunk_offset_values(), [0, 1, 4]);
+    assert!(data_owner.chunk_offsets.get().is_none());
+    assert_eq!(data_owner.chunk_offset_values(), [0, 2, 4]);
+    assert_eq!(
+        slots_owner.as_::<Chunked>().chunk_offset_values(),
+        [0, 1, 4]
+    );
+    Ok(())
+}
+
+#[test]
+fn validate_and_try_new_reject_length_overflow() -> VortexResult<()> {
+    let chunks = vec![
+        NullArray::new(usize::MAX).into_array(),
+        NullArray::new(1).into_array(),
+    ];
+
+    let Err(validate_err) = ChunkedData::validate(&chunks, &DType::Null) else {
+        vortex_bail!("expected ChunkedData::validate to reject length overflow");
+    };
+    assert!(
+        validate_err.to_string().contains("overflow"),
+        "{validate_err}"
+    );
+
+    let Err(try_new_err) = ChunkedArray::try_new(chunks, DType::Null) else {
+        vortex_bail!("expected ChunkedArray::try_new to reject length overflow");
+    };
+    assert!(
+        try_new_err.to_string().contains("overflow"),
+        "{try_new_err}"
+    );
+
     Ok(())
 }

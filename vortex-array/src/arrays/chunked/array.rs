@@ -103,8 +103,9 @@ pub trait ChunkedArrayExt: TypedArrayRef<Chunked> {
 
     /// Returns the cached chunk boundary offsets, computing them on first access.
     fn chunk_offset_values(&self) -> &[usize] {
-        self.chunk_offsets.get_or_init(|| {
-            let chunks = ChunkedArraySlotsExt::chunks(self);
+        let array = self.as_ref().as_::<Chunked>();
+        array.data().chunk_offsets.get_or_init(|| {
+            let chunks = ChunkedArraySlotsExt::chunks(array);
             let mut offset = 0usize;
             (0..chunks.len() + 1)
                 .map(|idx| {
@@ -200,10 +201,14 @@ impl ChunkedData {
     ///
     /// This function checks all the invariants required by `ChunkedArray::new_unchecked`.
     pub fn validate(chunks: &[ArrayRef], dtype: &DType) -> VortexResult<()> {
+        let mut total_len = 0usize;
         for chunk in chunks {
             if chunk.dtype() != dtype {
                 vortex_bail!("expected type: {} but instead got {}", dtype, chunk.dtype());
             }
+            total_len = total_len
+                .checked_add(chunk.len())
+                .ok_or_else(|| vortex_err!("ChunkedArray total length overflow"))?;
         }
 
         Ok(())
@@ -325,11 +330,12 @@ impl Array<Chunked> {
     ///
     /// # Safety
     ///
-    /// All chunks must have exactly the same [`DType`] as the provided `dtype`.
+    /// All chunks must have exactly the same [`DType`] as the provided `dtype`, and the sum of
+    /// their lengths must not overflow `usize`.
     pub unsafe fn new_unchecked(chunks: impl IntoIterator<Item = ArrayRef>, dtype: DType) -> Self {
         let chunks = chunks.into_iter();
         let (expected_nchunks, _) = chunks.size_hint();
-        // SAFETY: the caller guarantees the dtype of every chunk.
+        // SAFETY: the caller guarantees each chunk's dtype and that total length fits in usize.
         unsafe { Self::new_unchecked_sized(chunks, dtype, expected_nchunks) }
     }
 
@@ -340,7 +346,8 @@ impl Array<Chunked> {
     ///
     /// # Safety
     ///
-    /// All chunks must have exactly the same [`DType`] as the provided `dtype`.
+    /// All chunks must have exactly the same [`DType`] as the provided `dtype`, and the sum of
+    /// their lengths must not overflow `usize`.
     pub unsafe fn new_unchecked_sized(
         chunks: impl IntoIterator<Item = ArrayRef>,
         dtype: DType,
@@ -348,7 +355,7 @@ impl Array<Chunked> {
     ) -> Self {
         let parts = Self::parts_from_chunks_with_capacity::<false>(chunks, dtype, expected_nchunks)
             .vortex_expect("unchecked chunked construction cannot fail");
-        // SAFETY: the caller guarantees the dtype of every chunk.
+        // SAFETY: the caller guarantees each chunk's dtype and that total length fits in usize.
         unsafe { Self::from_chunked_parts_unchecked(parts) }
     }
 
