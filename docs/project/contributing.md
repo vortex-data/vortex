@@ -67,6 +67,8 @@ AI can help you gather context, organize notes, or improve a draft. Use it to cl
 explanation, not to write the issue for you. If you cannot write it in your own words, then you
 should consider if you fully understand the issue in the first place.
 
+In other words: **Do not open a fully AI-generated tracking issue or epic. It will be closed.**
+
 ### Human vs. Agent PRs
 
 We distinguish between two kinds of AI-assisted PRs:
@@ -105,6 +107,7 @@ AI agents (bots, scheduled actions, etc.) are permitted to:
 
 AI agents must **not**:
 
+- Write an entire tracking issue or epic, or open a fully AI-generated one.
 - Merge or approve pull requests.
 - Push code to protected branches.
 
