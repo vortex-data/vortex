@@ -18,6 +18,38 @@ use crate::bit::get_bit_unchecked;
 // Vec
 const COLLECT_TO_VEC: usize = 4096;
 
+/// Structural classification of the set and unset bits in a [`BitBufferView`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitPattern {
+    /// Every bit is `false` (including an empty bitmap).
+    AllUnset,
+    /// Every bit is `true` (and the bitmap is non-empty).
+    AllSet,
+    /// Exactly one bit is `true`, at the given index.
+    SingleSet(usize),
+    /// Exactly one bit is `false`, at the given index.
+    SingleUnset(usize),
+    /// At least two bits are `true` and at least two bits are `false`.
+    Mixed,
+}
+
+/// Classifies `bits` into a uniform, single-set, single-unset, or mixed pattern.
+pub fn classify_bits(bits: BitBufferView<'_>) -> BitPattern {
+    let len = bits.len();
+    if len == 0 {
+        return BitPattern::AllUnset;
+    }
+    match bits.true_count() {
+        0 => BitPattern::AllUnset,
+        count if count == len => BitPattern::AllSet,
+        1 => BitPattern::SingleSet(bits.select(0).vortex_expect("one set bit")),
+        count if count == len - 1 => {
+            BitPattern::SingleUnset(first_unset(bits).vortex_expect("one unset bit"))
+        }
+        _ => BitPattern::Mixed,
+    }
+}
+
 /// Select bits at indices into a new BitBuffer
 pub fn take_bits<I>(
     bits: BitBufferView<'_>,
@@ -38,26 +70,24 @@ where
     // If we don't have a lot of indices, mostly full/empty case is very fast.
     // This is, for example, the case of comparing a dict to a constant.
     if bits.len() <= indices.len() * 64 {
-        match bits.true_count() {
-            0 => return BitBuffer::new_unset(indices.len()),
-            count if count == bits.len() => return BitBuffer::new_set(indices.len()),
-            1 => {
-                let target = bits.select(0).vortex_expect("one set bit");
+        match classify_bits(bits) {
+            BitPattern::AllUnset => return BitBuffer::new_unset(indices.len()),
+            BitPattern::AllSet => return BitBuffer::new_set(indices.len()),
+            BitPattern::SingleSet(target) => {
                 return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
                     // SAFETY: we're already iterating over every index, a bound
                     // is excessive
                     unsafe { indices.get_unchecked(i) }.as_() == target
                 });
             }
-            count if count == bits.len() - 1 => {
-                let target = first_unset(bits).vortex_expect("one unset bit");
+            BitPattern::SingleUnset(target) => {
                 return BitBuffer::collect_bool_multiversioned(indices.len(), |i| {
                     // SAFETY: we're already iterating over every index, a bound
                     // is excessive
                     unsafe { indices.get_unchecked(i) }.as_() != target
                 });
             }
-            _ => {}
+            BitPattern::Mixed => {}
         }
     }
 
