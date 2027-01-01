@@ -18,8 +18,13 @@ use num_traits::AsPrimitive;
 use num_traits::WrappingAdd;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
+use vortex_array::arrays::Patched;
 use vortex_array::arrays::Primitive;
+use vortex_array::arrays::patched::IntegerPatchStrategy;
 use vortex_array::arrays::patched::PatchReplace;
+use vortex_array::arrays::patched::PatchStrategy;
+use vortex_array::arrays::patched::PatchedArrayExt;
+use vortex_array::arrays::patched::PatchedArraySlotsExt;
 use vortex_array::block::Block;
 use vortex_array::block::BlockBuf;
 use vortex_array::block::BlockOp;
@@ -34,6 +39,7 @@ use vortex_array::block::Written;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PhysicalPType;
 use vortex_array::match_each_integer_ptype;
+use vortex_array::patches::Patches;
 use vortex_array::scalar::Scalar;
 use vortex_buffer::Alignment;
 use vortex_buffer::Buffer;
@@ -64,7 +70,14 @@ pub(crate) fn packed_source(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>> {
     match_each_integer_ptype!(bp.dtype().as_ptype(), |T| {
-        packed_source_with::<T, _>(bp, BitPackingStrategy, true, |value| value, ctx)
+        packed_source_with::<T, _>(
+            bp,
+            BitPackingStrategy,
+            true,
+            bp.patches(),
+            |value| value,
+            ctx,
+        )
     })
 }
 
@@ -76,18 +89,34 @@ pub(crate) fn for_block_source(
     array: ArrayView<'_, FoR>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>> {
-    let (Some(bp), FoRReferences::Global(reference)) =
-        (array.encoded().as_opt::<BitPacked>(), array.references())
-    else {
+    let FoRReferences::Global(reference) = array.references() else {
+        return Ok(None);
+    };
+    let encoded = array.encoded();
+    let (bp, patches) = if let Some(bp) = encoded.as_opt::<BitPacked>() {
+        (bp, bp.patches())
+    } else if let Some(patched) = encoded.as_opt::<Patched>()
+        && matches!(
+            patched.strategy(),
+            PatchStrategy::Integer(IntegerPatchStrategy::Replace)
+        )
+        && let Some(bp) = patched.inner().as_opt::<BitPacked>()
+        && bp.patches().is_none()
+    {
+        // The wrapper replaces residuals before FoR adds its reference. The fused source
+        // adds the same reference to each replacement as it does to inline exceptions.
+        (bp, Some(patched.absolute_patches(ctx)?))
+    } else {
         return Ok(None);
     };
     match_each_integer_ptype!(bp.dtype().as_ptype(), |T| {
-        for_source_typed::<T>(bp, reference, ctx)
+        for_source_typed::<T>(bp, patches, reference, ctx)
     })
 }
 
 fn for_source_typed<T>(
     bp: ArrayView<'_, BitPacked>,
+    patches: Option<Patches>,
     reference: &Scalar,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>>
@@ -104,6 +133,7 @@ where
         bp,
         FoRStrategy(reference.as_()),
         false,
+        patches,
         |value: T| value.wrapping_add(&reference),
         ctx,
     )
@@ -130,6 +160,7 @@ fn packed_source_with<T, S>(
     bp: ArrayView<'_, BitPacked>,
     strategy: S,
     direct_output: bool,
+    patches: Option<Patches>,
     patch: impl Fn(T) -> T,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<Box<dyn BlockSource>>>
@@ -155,8 +186,7 @@ where
         }
     };
     let validity = BitPackedArrayExt::validity(&bp).execute_mask(bp.len(), ctx)?;
-    let patches = bp
-        .patches()
+    let patches = patches
         .map(|patches| BlockPatches::try_new(&patches, ctx, |_, value: T| patch(value)))
         .transpose()?;
     Ok(Some(Box::new(PackedSource::<T, S> {
@@ -649,6 +679,40 @@ mod tests {
             assert_fuses_like_execute(&array, chains)?;
             assert_fuses_like_execute(&array.slice(517..4013)?, 1)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn for_source_adds_reference_to_patched_residuals() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let values = PrimitiveArray::from_option_iter(
+            (0..4096i32).map(|row| (row != 1024).then_some(row % 8)),
+        );
+        let packed = bitpack_encode(&values, 3, None, &mut ctx)?.into_array();
+        let patches = Patches::new(
+            values.len(),
+            0,
+            buffer![101u32, 1024, 2048].into_array(),
+            PrimitiveArray::from_option_iter([None, Some(50i32), Some(i32::MIN)]).into_array(),
+            None,
+            &mut ctx,
+        )?;
+        let residuals = Patched::from_array_and_patches(packed, &patches, &mut ctx)?.into_array();
+        let inner = FoR::try_new(residuals, Scalar::from(-10i32))?;
+        assert!(super::for_block_source(inner.as_view(), &mut ctx)?.is_some());
+        let array = FoR::try_new(inner.into_array(), Scalar::from(1i32))?.into_array();
+        let expected = PrimitiveArray::from_option_iter((0..4096i32).map(|row| match row {
+            101 => None,
+            1024 => Some(41),
+            2048 => Some(i32::MIN.wrapping_sub(9)),
+            _ => Some(row % 8 - 9),
+        }));
+        assert_arrays_eq!(
+            array.slice(100..3100)?,
+            expected.slice(100..3100)?,
+            &mut ctx
+        );
+        assert_arrays_eq!(array, expected, &mut ctx);
         Ok(())
     }
 
