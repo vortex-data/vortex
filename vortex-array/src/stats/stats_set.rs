@@ -4,7 +4,6 @@
 use std::any::type_name;
 use std::fmt::Debug;
 
-use enum_iterator::all;
 use num_traits::CheckedAdd;
 use smallvec::SmallVec;
 use smallvec::smallvec;
@@ -298,7 +297,7 @@ impl MutTypedStatsSetRef<'_, '_> {
     /// Merge stats set `other` into `self`, with the semantic assumption that `other`
     /// contains stats from a disjoint array that is *appended* to the array represented by `self`.
     pub fn merge_ordered(mut self, other: &TypedStatsSetRef) -> Self {
-        for s in all::<Stat>() {
+        for s in Stat::all() {
             match s {
                 Stat::IsConstant => self.merge_is_constant(other),
                 Stat::IsSorted => self.merge_is_sorted(other),
@@ -318,7 +317,7 @@ impl MutTypedStatsSetRef<'_, '_> {
     /// Merge stats set `other` into `self`, from a disjoint array, with no ordering assumptions.
     /// Stats that are not commutative (e.g., is_sorted) are dropped from the result.
     pub fn merge_unordered(mut self, other: &TypedStatsSetRef) -> Self {
-        for s in all::<Stat>() {
+        for s in Stat::all() {
             if !s.is_commutative() {
                 self.clear(s);
                 continue;

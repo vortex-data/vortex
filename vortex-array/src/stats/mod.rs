@@ -8,7 +8,6 @@
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_buffer::MutableBuffer;
 use arrow_buffer::bit_iterator::BitIterator;
-use enum_iterator::last;
 pub use stats_set::*;
 
 mod array;
@@ -27,10 +26,11 @@ pub use precision::*;
 pub use provider::*;
 pub use stat::*;
 pub use stat_bound::*;
-use vortex_error::VortexExpect;
 
 pub fn as_stat_bitset_bytes(stats: &[Stat]) -> Vec<u8> {
-    let max_stat = u8::from(last::<Stat>().vortex_expect("last stat")) as usize + 1;
+    let max_stat = Stat::ALL.iter().fold(0usize, |max, &stat| {
+        max.max(usize::from(u8::from(stat)) + 1)
+    });
     // TODO(ngates): use vortex-buffer::BitBuffer
     let mut stat_bitset = BooleanBufferBuilder::new_from_buffer(
         MutableBuffer::from_len_zeroed(max_stat.div_ceil(8)),
