@@ -22,11 +22,16 @@ use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::optimizer::rules::ArrayReduceRule;
 use crate::optimizer::rules::ReduceRuleSet;
 use crate::scalar_fn::ArrayReduceNode;
+use crate::scalar_fn::builtin::mask::Mask as MaskFn;
 use crate::scalar_fn::builtin::pack::Pack;
 use crate::validity::Validity;
+use crate::validity::has_definitely_all_null_validity;
 
-pub(super) const RULES: ReduceRuleSet<ScalarFn> =
-    ReduceRuleSet::new(&[&ScalarFnPackToStructRule, &ScalarFnAbstractReduceRule]);
+pub(super) const RULES: ReduceRuleSet<ScalarFn> = ReduceRuleSet::new(&[
+    &ScalarFnPackToStructRule,
+    &ScalarFnAbstractReduceRule,
+    &ScalarFnMaskAllNullRule,
+]);
 
 pub(crate) fn register_parent_rules(session: &VortexSession) {
     let kernels = session.kernels();
@@ -92,6 +97,23 @@ impl ArrayReduceRule<ScalarFn> for ScalarFnAbstractReduceRule {
         let node = ArrayReduceNode::new(array.as_ref());
         if let Some(reduced) = array.scalar_fn().reduce_array(&node)? {
             return Ok(Some(reduced.into_array()));
+        }
+        Ok(None)
+    }
+}
+
+/// Drops a `Mask` wrapper over an input that is already definitely all null, leaving the mask
+/// operand unevaluated while preserving any fallible children of the input itself.
+#[derive(Debug)]
+struct ScalarFnMaskAllNullRule;
+impl ArrayReduceRule<ScalarFn> for ScalarFnMaskAllNullRule {
+    fn reduce(&self, array: ArrayView<'_, ScalarFn>) -> VortexResult<Option<ArrayRef>> {
+        if !array.scalar_fn().is::<MaskFn>() {
+            return Ok(None);
+        }
+        let input = array.get_child(0);
+        if has_definitely_all_null_validity(input)? {
+            return Ok(Some(input.clone()));
         }
         Ok(None)
     }

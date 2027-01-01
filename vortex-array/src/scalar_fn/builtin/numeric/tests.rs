@@ -11,13 +11,16 @@ use vortex_session::VortexSession;
 
 use super::numeric_op_result_decimal_dtype as result_decimal_dtype;
 use crate::ArrayRef;
+use crate::Canonical;
 use crate::Columnar;
 use crate::IntoArray;
 use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
+use crate::arrays::DictArray;
 use crate::arrays::PrimitiveArray;
+use crate::arrays::RunEnd;
 use crate::arrays::WidenArray;
 use crate::arrays::decimal::DecimalDataParts;
 use crate::assert_arrays_eq;
@@ -964,4 +967,82 @@ fn test_decimal_result_dtype(
 #[test]
 fn test_decimal_mul_result_scale_overflow_errors() {
     assert!(result_decimal_dtype(DecimalDType::new(40, 40), NumericOperator::Mul).is_err());
+}
+
+#[rstest]
+#[case::primitive_all_invalid(
+    PrimitiveArray::new(buffer![1u32, 2], Validity::AllInvalid).into_array(),
+    buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?,
+)]
+#[case::dict_all_invalid(
+    DictArray::try_new(
+        buffer![0u8, 1].into_array(),
+        PrimitiveArray::new(buffer![1u32, 2], Validity::AllInvalid).into_array(),
+    )?
+    .into_array(),
+    buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?,
+)]
+#[case::run_end_all_invalid(
+    RunEnd::try_new(
+        buffer![1u32, 2].into_array(),
+        PrimitiveArray::new(buffer![1u32, 2], Validity::AllInvalid).into_array(),
+        &mut SESSION.create_execution_ctx(),
+    )?
+    .into_array(),
+    buffer![0u32, 0]
+        .into_array()
+        .numeric(buffer![0u32, 0].into_array(), NumericOperator::Div)?,
+)]
+#[case::decimal_all_invalid(
+    DecimalArray::new(
+        buffer![1i8, 2],
+        DecimalDType::new(2, 0),
+        Validity::AllInvalid,
+        &mut SESSION.create_execution_ctx(),
+    )
+    .into_array(),
+    ConstantArray::new(
+        Scalar::null(DType::Decimal(DecimalDType::new(2, 0), Nullability::Nullable)),
+        2,
+    )
+    .into_array()
+    .cast(DType::Decimal(DecimalDType::new(2, 0), Nullability::NonNullable))?,
+)]
+fn numeric_all_null_operand_skips_fallible_sibling(
+    #[case] all_null: ArrayRef,
+    #[case] fallible: ArrayRef,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+
+    for (lhs, rhs) in [(all_null.clone(), fallible.clone()), (fallible, all_null)] {
+        let sum = lhs.numeric(rhs, NumericOperator::Add)?;
+        let expected = ConstantArray::new(Scalar::null(sum.dtype().clone()), 2);
+        assert!(sum.execute_scalar(0, &mut ctx)?.is_null());
+        let mut probe = sum.repeated_probe();
+        for row in 0..sum.len() {
+            assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+        }
+        assert_arrays_eq!(sum, expected, &mut ctx);
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_fallible_codes_all_null_dict_errors_consistently() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let codes = buffer![256u32, 0]
+        .into_array()
+        .cast(DType::Primitive(PType::U8, Nullability::NonNullable))?;
+    let values = PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array();
+    let dict = DictArray::try_new(codes, values)?.into_array();
+    let sum = dict.numeric(buffer![1i32, 2].into_array(), NumericOperator::Add)?;
+
+    assert!(sum.execute_scalar(0, &mut ctx).is_err());
+    assert!(sum.repeated_probe().execute_scalar(0, &mut ctx).is_err());
+    assert!(sum.execute::<Canonical>(&mut ctx).is_err());
+    Ok(())
 }

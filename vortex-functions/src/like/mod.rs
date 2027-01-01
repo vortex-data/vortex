@@ -26,6 +26,7 @@ use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::kernel::SupportsFn;
+use vortex_array::matcher::Matcher;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::proto::expr as pb;
 use vortex_array::require_input;
@@ -39,6 +40,7 @@ use vortex_array::scalar_fn::ScalarFnVTable;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
 use vortex_array::scalar_fn::display::ExprDisplay;
 use vortex_array::session::SessionRegisterExt;
+use vortex_array::validity::is_definitely_all_null;
 use vortex_buffer::BitBuffer;
 use vortex_buffer::BitBufferMut;
 use vortex_buffer::BufferAllocatorRef;
@@ -201,12 +203,12 @@ impl ScalarFnVTable for Like {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ScalarFnExecutionResult> {
-        // A null pattern decides every row without reading the input.
-        if !args.input_matches(1, |pattern| {
-            pattern
-                .as_constant()
-                .is_some_and(|pattern| pattern.is_null())
-        })? {
+        // An all-null input or pattern decides every row without evaluating the other operand.
+        let columnar = |idx| args.input_matches(idx, AnyColumnar::matches);
+        if !(columnar(0)? && columnar(1)?)
+            && !is_definitely_all_null(&args.get(0)?)?
+            && !is_definitely_all_null(&args.get(1)?)?
+        {
             require_input!(args, 0 => AnyColumnar);
             require_input!(args, 1 => AnyColumnar);
         }
@@ -245,6 +247,12 @@ pub(crate) fn execute_like(
 
     if len == 0 {
         return Ok(Canonical::empty(&DType::Bool(nullability)).into_array());
+    }
+
+    if is_definitely_all_null(array)? || is_definitely_all_null(pattern)? {
+        return Ok(
+            ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), len).into_array(),
+        );
     }
 
     if let Some(pattern_const) = pattern.as_constant() {
@@ -463,19 +471,28 @@ fn bytes_eq(lhs: &[u8], rhs: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::ConstantArray;
+    use vortex_array::arrays::DictArray;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::varbinview::BinaryView;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
+    use vortex_array::validity::Validity;
+    use vortex_buffer::Buffer;
+    use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_expr::get_item;
     use vortex_expr::lit;
     use vortex_expr::root;
@@ -500,11 +517,7 @@ mod tests {
 
     const LONG: &str = "a value far too long to live inside its own view";
 
-    fn run_like(
-        array: vortex_array::ArrayRef,
-        pattern: vortex_array::ArrayRef,
-        options: LikeOptions,
-    ) -> vortex_array::ArrayRef {
+    fn run_like(array: ArrayRef, pattern: ArrayRef, options: LikeOptions) -> ArrayRef {
         Like::try_new(array, pattern, options).unwrap().into_array()
     }
 
@@ -753,7 +766,7 @@ mod tests {
 
     /// A non-columnar input is executed through the executor before the pattern is matched.
     #[test]
-    fn executes_non_columnar_input_iteratively() -> vortex_error::VortexResult<()> {
+    fn executes_non_columnar_input_iteratively() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
         let chunks = vec![
             VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array(),
@@ -769,6 +782,58 @@ mod tests {
         .into_array();
 
         assert_arrays_eq!(result, BoolArray::from_iter([true, false, true]), &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::constant_null(
+        ConstantArray::new(Scalar::null(DType::Utf8(Nullability::Nullable)), 2).into_array()
+    )]
+    #[case::varbinview_all_invalid(
+        VarBinViewArray::try_new(
+            Buffer::from_iter([BinaryView::empty_view(); 2]),
+            Arc::from([]),
+            DType::Utf8(Nullability::Nullable),
+            Validity::AllInvalid,
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array()
+    )]
+    #[case::dict_all_invalid(
+        DictArray::try_new(
+            buffer![0u8, 1].into_array(),
+            VarBinViewArray::try_new(
+                Buffer::from_iter([BinaryView::empty_view(); 2]),
+                Arc::from([]),
+                DType::Utf8(Nullability::Nullable),
+                Validity::AllInvalid,
+                &mut SESSION.create_execution_ctx(),
+            )?
+            .into_array(),
+        )?
+        .into_array()
+    )]
+    fn like_all_null_operand_skips_fallible_sibling(
+        #[case] all_null: ArrayRef,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fallible_utf8 = VarBinViewArray::from_iter_nullable_str([Some("a%"), None])
+            .into_array()
+            .cast(DType::Utf8(Nullability::NonNullable))?;
+        let expected = ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2);
+
+        for (input, pattern) in [
+            (all_null.clone(), fallible_utf8.clone()),
+            (fallible_utf8, all_null),
+        ] {
+            let result = Like::try_new(input, pattern, LikeOptions::default())?.into_array();
+            assert!(result.execute_scalar(0, &mut ctx)?.is_null());
+            let mut probe = result.repeated_probe();
+            for row in 0..result.len() {
+                assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+            }
+            assert_arrays_eq!(result, expected, &mut ctx);
+        }
         Ok(())
     }
 }

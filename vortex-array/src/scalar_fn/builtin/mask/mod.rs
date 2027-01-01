@@ -38,6 +38,7 @@ use crate::scalar_fn::builtin::boolean::Boolean;
 use crate::scalar_fn::builtin::cast::Cast;
 use crate::scalar_fn::builtin::operators::BooleanOperator;
 use crate::scalar_fn::is_not_null_node;
+use crate::validity::has_definitely_all_null_validity;
 
 /// An expression that masks an input based on a boolean mask.
 ///
@@ -133,6 +134,10 @@ impl ScalarFnVTable for Mask {
             return Ok(result);
         }
 
+        if has_definitely_all_null_validity(&input)? {
+            return Ok(input);
+        }
+
         execute_canonical(input, mask_array, ctx)
     }
 
@@ -186,29 +191,20 @@ impl ScalarFnVTable for Mask {
     }
 }
 
-/// Try to handle masking when at least one of the input or mask is a constant array.
+/// Try to handle masking when the mask is a constant array.
 ///
 /// Returns `Ok(Some(result))` if the constant case was handled, `Ok(None)` if not.
 fn execute_constant(input: &ArrayRef, mask_array: &ArrayRef) -> VortexResult<Option<ArrayRef>> {
-    let len = input.len();
-
     if let Some(constant_mask) = mask_array.as_opt::<Constant>() {
         let mask_value = constant_mask.scalar().as_bool().value().unwrap_or(false);
         return if mask_value {
             input.cast(input.dtype().as_nullable()).map(Some)
         } else {
             Ok(Some(
-                ConstantArray::new(Scalar::null(input.dtype().as_nullable()), len).into_array(),
+                ConstantArray::new(Scalar::null(input.dtype().as_nullable()), input.len())
+                    .into_array(),
             ))
         };
-    }
-
-    if let Some(constant_input) = input.as_opt::<Constant>()
-        && constant_input.scalar().is_null()
-    {
-        return Ok(Some(
-            ConstantArray::new(Scalar::null(input.dtype().as_nullable()), len).into_array(),
-        ));
     }
 
     Ok(None)
@@ -229,18 +225,25 @@ fn execute_canonical(
 mod tests {
     use std::sync::LazyLock;
 
+    use rstest::rstest;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
     use crate::arrays::BoolArray;
+    use crate::arrays::ChunkedArray;
     use crate::arrays::ConstantArray;
+    use crate::arrays::MaskedArray;
     use crate::arrays::PrimitiveArray;
+    use crate::arrays::RunEnd;
+    use crate::arrays::StructArray;
     use crate::assert_arrays_eq;
     use crate::builtins::ArrayBuiltins;
     use crate::dtype::DType;
+    use crate::dtype::FieldNames;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::scalar::NumericOperator;
@@ -252,17 +255,20 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
-    #[test]
-    fn null_input_skips_fallible_mask() -> VortexResult<()> {
-        let mut ctx = SESSION.create_execution_ctx();
+    fn failing_mask() -> VortexResult<ArrayRef> {
         let zero = buffer![0u32, 0].into_array();
-        let mask = zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
+        zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
             zero,
             CompareOperator::Eq,
             CompareMode::TOTAL_ORDER,
-        )?;
+        )
+    }
+
+    #[test]
+    fn null_input_skips_fallible_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
         let input = ConstantArray::new(Scalar::null_native::<i32>(), 2).into_array();
-        let masked = input.clone().mask(mask)?;
+        let masked = input.clone().mask(failing_mask()?)?;
         assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
         assert!(
             masked
@@ -271,6 +277,59 @@ mod tests {
                 .is_null()
         );
         assert_arrays_eq!(masked, input, &mut ctx);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::primitive_all_invalid(
+        PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array()
+    )]
+    #[case::run_end_all_invalid(
+        RunEnd::try_new(
+            buffer![1u32, 2].into_array(),
+            PrimitiveArray::new(buffer![1i32, 2], Validity::AllInvalid).into_array(),
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array()
+    )]
+    #[case::chunked_all_invalid(
+        ChunkedArray::try_new(
+            vec![
+                PrimitiveArray::new(buffer![1i32], Validity::AllInvalid).into_array(),
+                PrimitiveArray::new(buffer![2i32], Validity::AllInvalid).into_array(),
+            ],
+            DType::Primitive(PType::I32, Nullability::Nullable),
+        )?
+        .into_array()
+    )]
+    #[case::masked_all_invalid(
+        MaskedArray::try_new(
+            buffer![1i32, 2].into_array(),
+            Validity::AllInvalid,
+            &mut SESSION.create_execution_ctx(),
+        )?
+        .into_array()
+    )]
+    #[case::struct_all_invalid(
+        StructArray::try_new(
+            FieldNames::from(["a"]),
+            vec![buffer![1i32, 2].into_array()],
+            2,
+            Validity::AllInvalid,
+        )?
+        .into_array()
+    )]
+    fn all_null_input_skips_fallible_mask(#[case] input: ArrayRef) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let masked = input.mask(failing_mask()?)?;
+        let expected = ConstantArray::new(Scalar::null(masked.dtype().clone()), 2);
+
+        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
+        let mut probe = masked.repeated_probe();
+        for row in 0..masked.len() {
+            assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+        }
+        assert_arrays_eq!(masked, expected, &mut ctx);
         Ok(())
     }
 

@@ -52,16 +52,34 @@ mod test {
     use std::sync::LazyLock;
 
     use rstest::rstest;
+    use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::ConstantArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::scalar_fn::ExactScalarFn;
+    use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::compute::conformance::mask::test_mask_conformance;
     use vortex_array::dtype::Nullability;
+    use vortex_array::kernel::ExecuteParentKernel;
+    use vortex_array::matcher::Matcher;
+    use vortex_array::patches::Patches;
+    use vortex_array::scalar::NumericOperator;
+    use vortex_array::scalar::Scalar;
+    use vortex_array::scalar_fn::builtin::mask::Mask as MaskExpr;
+    use vortex_array::scalar_fn::builtin::mask::MaskExecuteAdaptor;
     use vortex_array::scalar_fn::builtin::mask::MaskKernel;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
+    use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ALP;
+    use crate::Exponents;
     use crate::alp::array::ALPArrayExt;
     use crate::alp_encode;
 
@@ -80,7 +98,7 @@ mod test {
         0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
         1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0
     ].into_array())]
-    fn test_mask_alp_conformance(#[case] array: vortex_array::ArrayRef) {
+    fn test_mask_alp_conformance(#[case] array: ArrayRef) {
         let mut ctx = SESSION.create_execution_ctx();
         let array_primitive = array.execute::<PrimitiveArray>(&mut ctx).unwrap();
         let alp = alp_encode(array_primitive.as_view(), None, &mut ctx).unwrap();
@@ -109,14 +127,52 @@ mod test {
         assert!(alp.patches().is_some(), "expected patches");
 
         let keep_mask = BoolArray::from_iter([false, true, true, true, true]).into_array();
-        let masked = <crate::ALP as MaskKernel>::mask(alp.as_view(), &keep_mask, &mut ctx)
+        let masked = <ALP as MaskKernel>::mask(alp.as_view(), &keep_mask, &mut ctx)
             .unwrap()
             .unwrap();
 
-        let masked_alp = masked.as_opt::<crate::ALP>().unwrap();
+        let masked_alp = masked.as_opt::<ALP>().unwrap();
         let masked_patches = masked_alp.patches().unwrap();
 
         assert_eq!(masked.dtype().nullability(), Nullability::Nullable);
         assert_eq!(masked_patches.dtype().nullability(), Nullability::Nullable);
+    }
+
+    #[test]
+    fn test_mask_all_invalid_alp_with_patches_skips_fallible_mask() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let encoded = PrimitiveArray::new(buffer![0i32, 0], Validity::AllInvalid).into_array();
+        let patches = Patches::new(
+            2,
+            0,
+            buffer![0u64].into_array(),
+            PrimitiveArray::new(buffer![f32::NAN], Validity::AllInvalid).into_array(),
+            None,
+            &mut ctx,
+        )?;
+        let alp = ALP::try_new(encoded, Exponents { e: 0, f: 0 }, Some(patches))?;
+        let zero = buffer![0u32, 0].into_array();
+        let failing_mask = zero.numeric(zero.clone(), NumericOperator::Div)?.compare(
+            zero,
+            CompareOperator::Eq,
+            CompareMode::TOTAL_ORDER,
+        )?;
+        let masked = alp.clone().into_array().mask(failing_mask)?;
+
+        // Verify MaskExecuteAdaptor short-circuits directly before ALP::MaskKernel runs.
+        let parent = ExactScalarFn::<MaskExpr>::try_match(&masked).unwrap();
+        let adapted = MaskExecuteAdaptor(ALP)
+            .execute_parent(alp.as_view(), parent, 0, &mut ctx)?
+            .unwrap();
+        assert!(ArrayRef::ptr_eq(&adapted, alp.as_array()));
+
+        let expected = ConstantArray::new(Scalar::null(masked.dtype().clone()), 2);
+        assert!(masked.execute_scalar(0, &mut ctx)?.is_null());
+        let mut probe = masked.repeated_probe();
+        for row in 0..masked.len() {
+            assert!(probe.execute_scalar(row, &mut ctx)?.is_null());
+        }
+        assert_arrays_eq!(masked, expected, &mut ctx);
+        Ok(())
     }
 }

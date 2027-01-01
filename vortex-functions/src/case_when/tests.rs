@@ -839,6 +839,71 @@ fn scalar_reads_skip_unselected_fallible_branches_and_later_conditions() -> Vort
     Ok(())
 }
 
+/// The struct on the left is columnar, but its field fails to cast nulls to a non-nullable type.
+/// Batch execution never reads that field, because the `CASE` on the right is null.
+#[test]
+fn scalar_reads_of_strict_parent_skip_failing_lhs_beside_null_case() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let all_null = Validity::Array(BoolArray::from_iter([false, false]).into_array());
+    let failing_cast = PrimitiveArray::new(buffer![0i64, 0], all_null)
+        .into_array()
+        .cast(DType::Primitive(PType::I64, Nullability::NonNullable))?;
+    let null_cond =
+        ConstantArray::new(Scalar::null(DType::Bool(Nullability::Nullable)), 2).into_array();
+    let lhs = StructArray::try_from_iter([("a", failing_cast)])?.into_array();
+    let null_case = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![
+            null_cond.clone(),
+            StructArray::try_from_iter([("a", buffer![1i64, 2].into_array())])?.into_array(),
+        ],
+    )?
+    .into_array();
+    let compare = lhs.compare(null_case, CompareOperator::Lt, CompareMode::TOTAL_ORDER)?;
+
+    let null_bool = Scalar::null(DType::Bool(Nullability::Nullable));
+    assert_arrays_eq!(compare, ConstantArray::new(null_bool.clone(), 2), &mut ctx);
+    assert_eq!(compare.execute_scalar(0, &mut ctx)?, null_bool);
+    assert_eq!(
+        compare.repeated_probe().execute_scalar(1, &mut ctx)?,
+        null_bool
+    );
+
+    // Also cover `Numeric::probe_scalar`, which bypasses `ScalarFnProbe::probe_all`, with a
+    // columnar primitive lhs whose validity array fails on cast beside a null `CASE`.
+    let failing_validity = BoolArray::new(
+        vortex_buffer::BitBuffer::new_unset(2),
+        Validity::Array(BoolArray::from_iter([false, false]).into_array()),
+    )
+    .into_array()
+    .cast(DType::Bool(Nullability::NonNullable))?;
+    let lhs_prim =
+        PrimitiveArray::new(buffer![1i64, 2], Validity::Array(failing_validity)).into_array();
+    let null_case_i64 = ScalarFnArray::try_new(
+        CaseWhen.bind(CaseWhenOptions {
+            num_when_then_pairs: 1,
+            has_else: false,
+        }),
+        vec![null_cond, buffer![1i64, 2].into_array()],
+    )?
+    .into_array();
+    let add = lhs_prim.numeric(null_case_i64, NumericOperator::Add)?;
+    let null_i64 = Scalar::null(DType::Primitive(PType::I64, Nullability::Nullable));
+    // Batch execution skips `lhs_prim`'s failing validity once `null_case_i64` evaluates to null.
+    let executed_add = add.clone().execute::<Canonical>(&mut ctx)?;
+    assert_arrays_eq!(
+        executed_add,
+        ConstantArray::new(null_i64.clone(), 2),
+        &mut ctx
+    );
+    assert_eq!(add.execute_scalar(0, &mut ctx)?, null_i64);
+    assert_eq!(add.repeated_probe().execute_scalar(1, &mut ctx)?, null_i64);
+    Ok(())
+}
+
 #[rstest]
 #[case::with_else(true)]
 #[case::without_else(false)]

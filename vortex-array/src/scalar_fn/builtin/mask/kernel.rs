@@ -17,6 +17,7 @@ use crate::arrays::scalar_fn::ScalarFnArrayView;
 use crate::kernel::ExecuteParentKernel;
 use crate::optimizer::rules::ArrayParentReduceRule;
 use crate::scalar_fn::builtin::mask::Mask as MaskExpr;
+use crate::validity::has_definitely_all_null_validity;
 
 /// Mask an array without reading buffers.
 ///
@@ -79,6 +80,12 @@ where
             return Ok(None);
         }
 
+        // Masking an all-null input has no effect; preserve the input and leave the mask
+        // unevaluated.
+        if has_definitely_all_null_validity(array.array())? {
+            return Ok(Some(array.array().clone()));
+        }
+
         let parent_ref: ArrayRef = (*parent).clone();
         let mask_child = parent_ref
             .nth_child(1)
@@ -117,6 +124,9 @@ where
         // Only execute the input child (index 0), not the mask child (index 1).
         if child_idx != 0 {
             return Ok(None);
+        }
+        if has_definitely_all_null_validity(array.array())? {
+            return Ok(Some(array.array().clone()));
         }
         let mask_child = parent
             .nth_child(1)

@@ -113,7 +113,7 @@ pub fn has_fallible_scalar_fn(array: &ArrayRef) -> bool {
 
 /// Returns whether `array` or any nested child (including array-backed validity) contains a
 /// fallible scalar function.
-pub(in crate::arrays::dict) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
+pub(crate) fn contains_fallible_scalar_fn(array: &ArrayRef) -> bool {
     array
         .as_opt::<ScalarFn>()
         .is_some_and(|scalar_fn| !is_infallible(&scalar_fn))
