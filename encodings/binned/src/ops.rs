@@ -44,7 +44,7 @@ impl OperationsVTable<Binned> for Binned {
             // Read only the block that holds the row.
             let pos = data.offset() + index;
             let block = pos / data.block_size();
-            let decoder = Decoder::new(data)?;
+            let decoder = Decoder::for_block(array, block, ctx)?;
             let read = |ids: &[u8]| decoder.block(block, ids)?.value(pos % data.block_size());
             let ids = array.bin_ids().optimize_ctx(ctx)?;
             if let Some(pb) = data.aligned_pivco(&ids) {

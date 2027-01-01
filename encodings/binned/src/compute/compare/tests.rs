@@ -184,21 +184,15 @@ fn compare_after_narrowing_to_the_output_type() -> VortexResult<()> {
     let opts = ByteOptions::op_pha().with_block_size(4);
     let empty = BufferHandle::new_host(ByteBuffer::empty());
     // The decoded u8 value is 0, even though the ordered bin starts at 256.
-    let data = BinnedData::try_new(
-        0,
-        4,
-        0,
-        Arc::from([256u64]),
-        Arc::from([0u8]),
-        empty.clone(),
-        empty,
-    )?;
+    let data = BinnedData::try_new(0, 4, 0, Arc::from([256u64]), Arc::from([0u8]), empty)?;
+    let no_bits = PrimitiveArray::from_iter(Vec::<u8>::new()).into_array();
     let ids = PrimitiveArray::from_iter([0u8; 4]);
     let input = Binned::try_new(
         ids.dtype().clone(),
         ids.len(),
         data,
         Pivco::encode_with_options(ids.as_view(), opts, &mut ctx)?.into_array(),
+        no_bits,
         Validity::NonNullable,
     )?;
     let rhs = ConstantArray::new(Scalar::from(0u8), 4).into_array();
@@ -217,6 +211,7 @@ fn compare_after_narrowing_to_the_output_type() -> VortexResult<()> {
         values.len(),
         encoded.data().clone(),
         encoded.bin_ids().clone(),
+        encoded.raw_bits().clone(),
         Validity::NonNullable,
     )?;
     let rhs = ConstantArray::new(Scalar::from(0i8), 4).into_array();
@@ -262,20 +257,13 @@ fn overlapping_bins_fall_back_and_match_decoded_values() -> VortexResult<()> {
     ));
     let mut raw = vec![3u8, 2, 0];
     raw.resize(raw.len() + 16, 0);
-    let data = BinnedData::try_new(
-        0,
-        4,
-        0,
-        Arc::from([0u64, 3]),
-        Arc::from([2u8, 0]),
-        offsets,
-        BufferHandle::new_host(ByteBuffer::from(raw)),
-    )?;
+    let data = BinnedData::try_new(0, 4, 0, Arc::from([0u64, 3]), Arc::from([2u8, 0]), offsets)?;
     let array = Binned::try_new(
         DType::Primitive(PType::U64, Nullability::NonNullable),
         4,
         data,
         pivco_ids,
+        PrimitiveArray::from_iter(raw).into_array(),
         Validity::NonNullable,
     )?;
     let decoded = array

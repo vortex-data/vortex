@@ -130,7 +130,7 @@ fn decode_blocks<T: NativePType>(
     mut unpack: impl FnMut(&Block<'_>, usize, &mut [T]),
 ) -> VortexResult<PrimitiveArray> {
     let data = array.data();
-    let decoder = Decoder::new(data)?;
+    let decoder = Decoder::new(array, ctx)?;
     let mut out = BufferMut::<T>::zeroed_in(array.len(), ctx.allocator().clone());
     let ids = array.bin_ids().optimize_ctx(ctx)?;
     let mut visit = |b: usize, start: usize, syms: &[u8]| -> VortexResult<()> {
