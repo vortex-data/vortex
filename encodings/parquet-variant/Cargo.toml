@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }
@@ -35,7 +36,6 @@ vortex-session = { workspace = true }
 vortex-temporal = { workspace = true }
 
 [dev-dependencies]
-arrow-buffer = { workspace = true }
 divan = { workspace = true }
 hegeltest = { workspace = true }
 mimalloc = { workspace = true }
