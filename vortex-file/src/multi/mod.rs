@@ -31,6 +31,7 @@ use vortex_layout::scan::multi::MultiLayoutDataSource;
 use vortex_scan::DataSource;
 use vortex_session::VortexSession;
 
+use crate::FieldIds;
 use crate::OpenOptionsSessionExt;
 use crate::VortexFile;
 use crate::VortexOpenOptions;
@@ -128,6 +129,23 @@ impl MultiFileDataSource {
     /// Discovers files via glob, opens the first file eagerly to determine the schema,
     /// and creates lazy factories for the remaining files.
     pub async fn build(self) -> VortexResult<MultiLayoutDataSource> {
+        self.build_inner().await.map(|(ds, _)| ds)
+    }
+
+    /// Build the [`DataSource`] and read any standardized [`FieldIds`] from the first discovered
+    /// file.
+    ///
+    /// Remaining files open lazily and their field IDs are not checked; callers requiring
+    /// cross-file field ID consistency must open and validate each file separately.
+    pub async fn build_with_field_ids(
+        self,
+    ) -> VortexResult<(MultiLayoutDataSource, VortexResult<Option<FieldIds>>)> {
+        let (ds, first_file) = self.build_inner().await?;
+        let field_ids = first_file.field_ids().await;
+        Ok((ds, field_ids))
+    }
+
+    async fn build_inner(self) -> VortexResult<(MultiLayoutDataSource, VortexFile)> {
         if self.glob_sources.is_empty() {
             vortex_bail!("MultiFileDataSource requires at least one glob pattern");
         }
@@ -204,7 +222,7 @@ impl MultiFileDataSource {
 
         debug!(file_count, dtype = %inner.dtype(), "built MultiFileDataSource");
 
-        Ok(inner)
+        Ok((inner, first_file))
     }
 }
 

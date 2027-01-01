@@ -25,6 +25,7 @@ use vortex_layout::scan::metrics::ScanUsage;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::scan::v2::ScanFile;
+use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
 use vortex_layout::segments::UsageSegmentSource;
 use vortex_scan::DataSourceRef;
@@ -33,6 +34,8 @@ use vortex_scan::prepare::SegmentLocation;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
+use crate::FIELD_IDS_METADATA_KEY;
+use crate::FieldIds;
 use crate::FileStatistics;
 use crate::footer::Footer;
 use crate::pruning::is_falsified_by_file_stats;
@@ -155,6 +158,31 @@ impl VortexFile {
     /// Statistics can be used for query optimization and data exploration.
     pub fn file_stats(&self) -> Option<&FileStatistics> {
         self.footer.statistics()
+    }
+
+    /// Reads and validates the standardized [`FIELD_IDS_METADATA_KEY`] metadata segment, if present.
+    ///
+    /// Returns `Ok(None)` when the file has no `vortex:field_ids` segment, `Ok(Some(FieldIds))`
+    /// when decoded and validated against `self.dtype()`, or `Err` when the segment is present
+    /// but uses an unsupported future encoding or is malformed.
+    ///
+    /// Reuses bytes covered by the initial tail read without additional storage I/O and never
+    /// fetches unrelated user metadata segments.
+    pub async fn field_ids(&self) -> VortexResult<Option<FieldIds>> {
+        let first_metadata_id = self.footer.segment_map().len();
+        let Some((index, _)) = self
+            .footer
+            .metadata_segments()
+            .enumerate()
+            .find(|(_, (key, _))| *key == FIELD_IDS_METADATA_KEY)
+        else {
+            return Ok(None);
+        };
+
+        let id = u32::try_from(first_metadata_id + index).map(SegmentId::from)?;
+        let handle = self.segment_source.request(id).await?;
+        let buffer = handle.try_into_host()?.await?;
+        FieldIds::from_bytes(buffer.as_slice(), self.dtype()).map(Some)
     }
 
     /// The user-defined metadata segments loaded for this file.

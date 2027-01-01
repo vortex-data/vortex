@@ -38,6 +38,7 @@ use vortex::error::vortex_bail;
 use vortex::error::vortex_err;
 use vortex::expr::root;
 use vortex::expr::stats::Precision;
+use vortex::file::FieldIds;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::scan::arrow::RecordBatchIteratorAdapter;
 use vortex::scan::DataSourceScan;
@@ -65,8 +66,12 @@ use crate::session::session_ref;
 /// converted to Arrow ahead of Java, so the conversion stays within the scan's bound.
 #[allow(dead_code)]
 pub(crate) enum NativeScan {
-    Pending(Box<dyn DataSourceScan>, Option<NonZeroUsize>),
-    Started(PartitionStream, Option<NonZeroUsize>),
+    Pending(
+        Box<dyn DataSourceScan>,
+        Option<NonZeroUsize>,
+        Option<Arc<FieldIds>>,
+    ),
+    Started(PartitionStream, Option<NonZeroUsize>, Option<Arc<FieldIds>>),
     Finished,
 }
 
@@ -74,7 +79,7 @@ pub(crate) enum NativeScan {
 /// `split_concurrency`.
 #[allow(dead_code)]
 pub(crate) enum NativePartition {
-    Pending(PartitionRef, Option<NonZeroUsize>),
+    Pending(PartitionRef, Option<NonZeroUsize>, Option<Arc<FieldIds>>),
     Started(SendableArrayStream),
     Finished,
 }
@@ -236,8 +241,17 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_create(
         )?;
 
         let split_concurrency = request.split_concurrency;
+        let field_ids = if request.projection == root() {
+            ds.scan_field_ids()
+        } else {
+            None
+        };
         let scan = RUNTIME.block_on(async { ds.inner().scan(request).await })?;
-        Ok(Box::into_raw(Box::new(NativeScan::Pending(scan, split_concurrency))) as jlong)
+        Ok(Box::into_raw(Box::new(NativeScan::Pending(
+            scan,
+            split_concurrency,
+            field_ids,
+        ))) as jlong)
     })
 }
 
@@ -271,10 +285,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_arrowSchema(
             throw_runtime!("null arrow schema address");
         }
         let scan = unsafe { &*(pointer as *const NativeScan) };
-        let NativeScan::Pending(scan, _) = scan else {
+        let NativeScan::Pending(scan, _, field_ids) = scan else {
             throw_runtime!("schema unavailable: scan already started");
         };
-        let arrow_schema = session.arrow().to_arrow_schema(scan.dtype())?;
+        let mut arrow_schema = session.arrow().to_arrow_schema(scan.dtype())?;
+        if let Some(field_ids) = field_ids {
+            arrow_schema = field_ids.apply_to_arrow_schema(&arrow_schema)?;
+        }
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
         unsafe {
             ptr::write(schema_addr as *mut FFI_ArrowSchema, ffi_schema);
@@ -296,7 +313,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_partitionCount(
             throw_runtime!("invalid scan pointer");
         }
         let scan = unsafe { &*(pointer as *const NativeScan) };
-        let NativeScan::Pending(scan, _) = scan else {
+        let NativeScan::Pending(scan, ..) = scan else {
             throw_runtime!("partition count unavailable: scan already started");
         };
         let (rows, cardinality) = match scan.partition_count() {
@@ -329,9 +346,13 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_nextPartition(
         // only rewrite it on the happy path where we want to keep streaming.
         ptr::write(slot, NativeScan::Finished);
 
-        let (mut stream, split_concurrency) = match owned {
-            NativeScan::Pending(scan, split_concurrency) => (scan.partitions(), split_concurrency),
-            NativeScan::Started(stream, split_concurrency) => (stream, split_concurrency),
+        let (mut stream, split_concurrency, field_ids) = match owned {
+            NativeScan::Pending(scan, split_concurrency, field_ids) => {
+                (scan.partitions(), split_concurrency, field_ids)
+            }
+            NativeScan::Started(stream, split_concurrency, field_ids) => {
+                (stream, split_concurrency, field_ids)
+            }
             NativeScan::Finished => return Ok(0),
         };
 
@@ -341,8 +362,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeScan_nextPartition(
                 let handle = Box::into_raw(Box::new(NativePartition::Pending(
                     partition,
                     split_concurrency,
+                    field_ids.as_ref().map(Arc::clone),
                 ))) as jlong;
-                ptr::write(slot, NativeScan::Started(stream, split_concurrency));
+                ptr::write(
+                    slot,
+                    NativeScan::Started(stream, split_concurrency, field_ids),
+                );
                 Ok(handle)
             }
             None => Ok(0),
@@ -375,7 +400,7 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_rowCount(
             throw_runtime!("invalid partition pointer");
         }
         let partition = unsafe { &*(pointer as *const NativePartition) };
-        let NativePartition::Pending(partition, _) = partition else {
+        let NativePartition::Pending(partition, ..) = partition else {
             throw_runtime!("row count unavailable: partition already started");
         };
         let (rows, cardinality) = match partition.row_count() {
@@ -414,8 +439,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_scanArrow(
             throw_runtime!("null arrow stream address");
         }
 
-        let (partition, split_concurrency) = match partition {
-            NativePartition::Pending(p, split_concurrency) => (p, split_concurrency),
+        let (partition, split_concurrency, field_ids) = match partition {
+            NativePartition::Pending(p, split_concurrency, field_ids) => {
+                (p, split_concurrency, field_ids)
+            }
             _ => throw_runtime!("partition already consumed"),
         };
         let lookahead = split_concurrency
@@ -425,7 +452,11 @@ pub extern "system" fn Java_dev_vortex_jni_NativePartition_scanArrow(
         let array_stream = partition.execute()?;
         let dtype = array_stream.dtype().clone();
 
-        let schema = Arc::new(session.arrow().to_arrow_schema(&dtype)?);
+        let mut arrow_schema = session.arrow().to_arrow_schema(&dtype)?;
+        if let Some(field_ids) = &field_ids {
+            arrow_schema = field_ids.apply_to_arrow_schema(&arrow_schema)?;
+        }
+        let schema = Arc::new(arrow_schema);
         let target = Arc::new(Field::new_struct("", schema.fields().clone(), false));
 
         let handle = RUNTIME.handle();

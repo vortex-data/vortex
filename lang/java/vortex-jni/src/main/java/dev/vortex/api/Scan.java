@@ -60,6 +60,9 @@ public final class Scan implements Iterator<Partition>, AutoCloseable {
 
     /**
      * Arrow schema produced by this scan. Must be called before the first call to {@link #hasNext()}/{@link #next()}.
+     *
+     * <p>Unprojected scans over a single-file {@link DataSource} preserve its field IDs on both this schema and each
+     * partition's Arrow stream. Projected scans and multi-file data sources omit unverified field IDs.
      */
     public synchronized Schema arrowSchema(BufferAllocator allocator) {
         if (closed) {

@@ -25,6 +25,7 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_ensure;
 use vortex::error::vortex_err;
 use vortex::expr::stats::Precision;
+use vortex::file::FieldIds;
 use vortex::file::multi::MultiFileDataSource;
 use vortex::file::multi::parse_uri_or_path;
 use vortex::io::filesystem::FileSystemRef;
@@ -45,6 +46,8 @@ use crate::session::session_ref;
 /// Wraps an `Arc<dyn DataSource>` behind a single pointer.
 pub(crate) struct NativeDataSource {
     inner: DataSourceRef,
+    field_ids: Result<Option<Arc<FieldIds>>, Arc<str>>,
+    is_single_file: bool,
 }
 
 impl NativeDataSource {
@@ -61,6 +64,21 @@ impl NativeDataSource {
 
     pub(crate) fn inner(&self) -> &DataSourceRef {
         &self.inner
+    }
+
+    /// Field IDs verified across the entire data source.
+    ///
+    /// Multi-file sources open later files lazily without validating their field IDs, so scans
+    /// only attach field IDs when the source consists of a single file.
+    pub(crate) fn scan_field_ids(&self) -> Option<Arc<FieldIds>> {
+        self.is_single_file
+            .then(|| {
+                self.field_ids
+                    .as_ref()
+                    .ok()
+                    .and_then(|ids| ids.as_ref().map(Arc::clone))
+            })
+            .flatten()
     }
 }
 
@@ -103,10 +121,18 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_open(
             builder = builder.with_glob(glob, Some(fs));
         }
 
-        let inner = RUNTIME
-            .block_on(builder.build())
-            .map(|ds| Arc::new(ds) as DataSourceRef)?;
-        Ok(Box::new(NativeDataSource { inner }).into_raw())
+        let (inner, field_ids) = RUNTIME.block_on(builder.build_with_field_ids())?;
+        let is_single_file = inner.children().len() == 1;
+        let field_ids = field_ids
+            .map(|ids| ids.map(Arc::new))
+            .map_err(|err| Arc::from(err.to_string()));
+        let inner: DataSourceRef = Arc::new(inner);
+        Ok(Box::new(NativeDataSource {
+            inner,
+            field_ids,
+            is_single_file,
+        })
+        .into_raw())
     })
 }
 
@@ -175,10 +201,18 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_openFiles(
             builder = builder.with_glob(path, Some(Arc::clone(&fs)));
         }
 
-        let inner = RUNTIME
-            .block_on(builder.build())
-            .map(|ds| Arc::new(ds) as DataSourceRef)?;
-        Ok(Box::new(NativeDataSource { inner }).into_raw())
+        let (inner, field_ids) = RUNTIME.block_on(builder.build_with_field_ids())?;
+        let is_single_file = inner.children().len() == 1;
+        let field_ids = field_ids
+            .map(|ids| ids.map(Arc::new))
+            .map_err(|err| Arc::from(err.to_string()));
+        let inner: DataSourceRef = Arc::new(inner);
+        Ok(Box::new(NativeDataSource {
+            inner,
+            field_ids,
+            is_single_file,
+        })
+        .into_raw())
     })
 }
 
@@ -194,7 +228,22 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_free(
     drop(unsafe { Box::from_raw(pointer as *mut NativeDataSource) });
 }
 
-/// Export the data source's schema into the Arrow C Data Interface schema struct at
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_validateFieldIds(
+    mut env: EnvUnowned,
+    _class: JClass,
+    pointer: jlong,
+) {
+    try_or_throw(&mut env, |_| {
+        let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
+        if let Err(err) = &ds.field_ids {
+            return Err(vortex_err!("{err}").into());
+        }
+        Ok(())
+    });
+}
+
+/// Export the Arrow schema with any successfully decoded field IDs.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
     mut env: EnvUnowned,
@@ -209,7 +258,10 @@ pub extern "system" fn Java_dev_vortex_jni_NativeDataSource_arrowSchema(
         }
         let session = unsafe { session_ref(session_ptr) }?;
         let ds = unsafe { NativeDataSource::from_ptr(pointer) }?;
-        let arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
+        let mut arrow_schema = session.arrow().to_arrow_schema(ds.inner.dtype())?;
+        if let Ok(Some(field_ids)) = &ds.field_ids {
+            arrow_schema = field_ids.apply_to_arrow_schema(&arrow_schema)?;
+        }
         let ffi_schema = FFI_ArrowSchema::try_from(&arrow_schema)?;
         unsafe {
             ptr::write(schema_addr as *mut FFI_ArrowSchema, ffi_schema);

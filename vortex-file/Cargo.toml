@@ -15,6 +15,7 @@ version = { workspace = true }
 all-features = true
 
 [dependencies]
+arrow-schema = { workspace = true }
 async-channel = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
@@ -63,7 +64,6 @@ vortex-zstd = { workspace = true, optional = true }
 [dev-dependencies]
 allocator-api2 = { workspace = true }
 arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
 divan = { workspace = true }
 mimalloc = { workspace = true }
 rand = { workspace = true }

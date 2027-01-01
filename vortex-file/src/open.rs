@@ -30,6 +30,7 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::DeserializeStep;
 use crate::EOF_SIZE;
+use crate::FIELD_IDS_METADATA_KEY;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
 use crate::footer::Footer;
@@ -473,6 +474,8 @@ async fn resolve_metadata(
     let requests = footer
         .metadata_segments()
         .enumerate()
+        // Enumerate first so skipping the reserved field IDs segment preserves segment IDs.
+        .filter(|(_, (key, _))| *key != FIELD_IDS_METADATA_KEY)
         .map(|(index, (key, locator))| {
             let id = u32::try_from(first_metadata_id + index).map(SegmentId::from);
             let key = key.to_string();
@@ -542,6 +545,7 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
+    use vortex_array::arrays::StructArray;
     use vortex_array::buffer::BufferHandle;
     use vortex_array::memory::BufferAllocatorRef;
     use vortex_array::memory::MemorySessionExt;
@@ -566,6 +570,8 @@ mod tests {
     use vortex_session::registry::ReadContext;
 
     use super::*;
+    use crate::FieldId;
+    use crate::FieldIds;
     use crate::WriteOptionsSessionExt;
     use crate::footer::SegmentSpec;
 
@@ -702,15 +708,16 @@ mod tests {
         crate::register_default_encodings(&session);
         crate::enable_all_registered_array_encodings(&session);
 
+        let array = StructArray::try_from_iter([("x", Buffer::from(vec![1u32]).into_array())])?
+            .into_array();
+        let ids = FieldIds::from_pre_order(array.dtype(), [Some(FieldId::new(7))])?;
         let metadata = ByteBuffer::copy_from(vec![0x5a; INITIAL_READ_SIZE * 2]);
         let mut output = ByteBufferMut::empty();
         let summary = session
             .write_options()
             .with_metadata_segment("outside", metadata.clone())
-            .write(
-                &mut output,
-                Buffer::from(vec![1u32]).into_array().to_array_stream(),
-            )
+            .with_field_ids(ids.clone())
+            .write(&mut output, array.to_array_stream())
             .await?;
         let locator = *summary
             .footer()
@@ -728,6 +735,13 @@ mod tests {
             reads: Arc::clone(&default_reads),
         };
         let default_file = session.open_options().open_read(default_reader).await?;
+        let reads_after_open = default_reads.lock().len();
+        assert_eq!(default_file.field_ids().await?, Some(ids));
+        assert_eq!(
+            default_reads.lock().len(),
+            reads_after_open,
+            "field IDs inside initial tail read must not trigger extra storage reads"
+        );
         assert!(default_file.metadata_segment("outside").is_none());
         assert!(
             !default_reads
