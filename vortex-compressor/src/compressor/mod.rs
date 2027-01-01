@@ -4,6 +4,7 @@
 //! Cascading array compression implementation.
 
 mod cascade;
+mod column;
 mod constant;
 mod encoded;
 mod plan_reuse;
@@ -11,11 +12,18 @@ mod sample;
 mod select;
 mod structural;
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 pub(crate) use cascade::TrialOutput;
 pub(crate) use cascade::exact_uncompressed_size;
-pub(crate) use plan_reuse::NodeState;
+pub use column::ChunkOutcome;
+pub use column::ChunkPlan;
+pub use column::ColumnCompressor;
+use parking_lot::Mutex;
+pub(crate) use plan_reuse::ColumnState;
+pub(crate) use plan_reuse::NodeEvent;
+pub(crate) use plan_reuse::NodeVisit;
 pub use plan_reuse::PlanReuseOptions;
 pub(crate) use plan_reuse::compression_ratio;
 pub(crate) use plan_reuse::ratio_within;
@@ -67,8 +75,8 @@ pub struct CascadingCompressor {
     /// Shared global scheme templates used across all columns and cascade nodes.
     schemes: Vec<Arc<dyn Scheme>>,
 
-    /// Root node state tree shared by clones of this column compressor instance.
-    root: Arc<NodeState>,
+    /// What [`Self::compress`] learned, shared by the clones of this compressor.
+    column: Arc<Mutex<ColumnState>>,
 
     /// Descendant exclusion rules for the compressor's own cascading (e.g. excluding Dict from
     /// list offsets).
@@ -112,11 +120,10 @@ impl CascadingCompressor {
         }];
         let schemes: Vec<Arc<dyn Scheme>> =
             schemes.into_iter().map(IntoScheme::into_scheme).collect();
-        let root = NodeState::new();
 
         Self {
             schemes,
-            root,
+            column: Arc::default(),
             root_exclusions,
             child_policy: None,
             plan_reuse: Some(PlanReuseOptions::default()),
@@ -148,13 +155,24 @@ impl CascadingCompressor {
     /// or another write.
     pub fn fork_column(&self) -> Self {
         Self {
-            root: NodeState::new(),
+            column: Arc::default(),
             variant_storage: self
                 .variant_storage
                 .as_ref()
                 .map(|storage| Arc::new(storage.fork_column())),
             ..self.clone()
         }
+    }
+
+    /// Creates a compressor for the chunks of one column, or returns `None` when plan reuse is
+    /// disabled.
+    ///
+    /// It has this compressor's configuration and empty state. The outcome of a chunk is visible to
+    /// the chunk `lag` positions later, which bounds how many chunks can run concurrently. The
+    /// output depends on `lag`, so do not derive it from the number of cores.
+    pub fn column(&self, lag: NonZeroU64) -> Option<ColumnCompressor> {
+        self.plan_reuse
+            .map(|options| ColumnCompressor::new(Arc::new(self.fork_column()), options, lag))
     }
 
     /// Sets a policy that decides, child by child, whether to compress what schemes register,

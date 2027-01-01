@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 
-use crate::compressor::NodeState;
+use crate::compressor::NodeVisit;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
@@ -33,8 +33,8 @@ pub struct CompressorContext {
     /// whose output may still lose to another scheme).
     is_estimating: bool,
 
-    /// Per-node state handle for stateful compression, absent during trials or stateless mode.
-    node: Option<Arc<NodeState>>,
+    /// This chunk's visit of the current node for stateful compression, absent during trials or stateless mode.
+    node: Option<Arc<NodeVisit>>,
 
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
@@ -87,12 +87,6 @@ impl CompressorContext {
         self.is_trial
     }
 
-    /// Whether this call is running inside speculative estimation (either a discarded trial or a
-    /// whole-input estimate that has not yet won selection).
-    pub(crate) fn is_estimating(&self) -> bool {
-        self.is_trial || self.is_estimating
-    }
-
     /// Returns the merged stats generation options for this compression site.
     pub fn merged_stats_options(&self) -> GenerateStatsOptions {
         self.merged_stats_options
@@ -133,14 +127,14 @@ impl CompressorContext {
         self
     }
 
-    /// Attaches a per-node state handle for stateful compression.
-    pub(crate) fn with_node(mut self, node: Arc<NodeState>) -> Self {
+    /// Attaches the chunk's visit of a node for stateful compression.
+    pub(crate) fn with_node(mut self, node: Arc<NodeVisit>) -> Self {
         self.node = Some(node);
         self
     }
 
-    /// Borrows the per-node state handle at this cascade position, if any.
-    pub(crate) fn node(&self) -> Option<&Arc<NodeState>> {
+    /// Borrows the chunk's visit of the node at this cascade position, if any.
+    pub(crate) fn node(&self) -> Option<&Arc<NodeVisit>> {
         self.node.as_ref()
     }
 
@@ -168,7 +162,7 @@ impl CompressorContext {
     }
 
     /// Returns a fresh root context for a structural child (such as a struct field or list
-    /// element), preserving sampling/trial mode while descending into the child's [`NodeState`].
+    /// element), preserving sampling/trial mode while descending into the child's [`NodeVisit`].
     pub(crate) fn structural_child(&self, owner: SchemeId, index: usize) -> Self {
         Self {
             is_sample: self.is_sample,

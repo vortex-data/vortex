@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
@@ -29,8 +31,10 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
-use super::NodeState;
+use super::ColumnState;
+use super::NodeEvent;
 use crate::CascadingCompressor;
+use crate::ChunkPlan;
 use crate::PlanReuseOptions;
 use crate::builtins::IntDictScheme;
 use crate::scheme::Child;
@@ -185,21 +189,31 @@ fn whole_input_estimate_does_not_record_child_plan() -> VortexResult<()> {
     let compressor = CascadingCompressor::empty().with_scheme(Arc::clone(&scheme));
     let input = low_cardinality(0, 8);
     let mut ctx = SESSION.create_execution_ctx();
-    let parent = CompressorContext::new().with_node(Arc::clone(&compressor.root));
-    let child_node = compressor.root.child(IntDictScheme.id(), 0);
+    let mut column = ColumnState::default();
+    let options = PlanReuseOptions::default();
+
+    let visit = column.plan(1);
+    let parent = CompressorContext::new().with_node(Arc::clone(&visit));
     let estimated = compressor.compress_child(
         &input,
-        &parent.clone().with_estimating(),
+        &parent.with_estimating(),
         IntDictScheme.id(),
         0,
         &mut ctx,
     )?;
+    column.observe(&visit, options);
     assert!(estimated.is::<Dict>());
-    assert!(child_node.plan().is_none());
+    assert!(column.root().child(IntDictScheme.id(), 0).is_none());
+
+    let visit = column.plan(1);
+    let parent = CompressorContext::new().with_node(Arc::clone(&visit));
     let actual = compressor.compress_child(&input, &parent, IntDictScheme.id(), 0, &mut ctx)?;
+    column.observe(&visit, options);
     assert!(actual.is::<Dict>());
-    let state = child_node.plan().and_then(|plan| plan.state);
-    assert!(state.is_some());
+
+    let child = column.root().child(IntDictScheme.id(), 0);
+    let plan = child.and_then(|child| child.plan());
+    assert!(plan.is_some_and(|plan| plan.state.is_some()));
     Ok(())
 }
 
@@ -301,20 +315,31 @@ fn challenges_on_ratio_drift_and_cadence_and_protects_losing_state() -> VortexRe
 }
 
 #[test]
-fn due_challenge_is_claimed_once() {
-    let node = NodeState::new();
-    let dtype = low_cardinality(0, 8).dtype().clone();
-    let winner = IntDictScheme.id();
+fn one_chunk_per_lag_window_challenges() {
+    const LAG: u64 = 4;
+    let options = PlanReuseOptions::default().with_challenge_after(Some(2));
+    let mut column = ColumnState::default();
 
-    node.record_winner(dtype.clone(), winner, 2.0, None);
-    for _ in 0..2 {
-        node.record_replay(&dtype, winner, None);
-    }
+    let first = column.plan(LAG);
+    first.report(NodeEvent::Selected {
+        dtype: low_cardinality(0, 8).dtype().clone(),
+        winner: IntDictScheme.id(),
+        ratio: 2.0,
+        state: None,
+    });
+    column.observe(&first, options);
 
-    assert!(!node.claim_challenge(&dtype, winner, None));
-    assert!(!node.claim_challenge(&dtype, winner, Some(3)));
-    assert!(node.claim_challenge(&dtype, winner, Some(2)));
-    assert!(!node.claim_challenge(&dtype, winner, Some(2)));
+    // Chunks 1 and 2 replay, and chunk 3 challenges. No outcome is observed, as if the challenge
+    // were still running, so the next chunk to challenge is one lag later.
+    let due: Vec<bool> = (1..9)
+        .map(|_| {
+            let visit = column.plan(LAG);
+            visit
+                .plan()
+                .is_some_and(|plan| visit.is_challenge_due(plan))
+        })
+        .collect();
+    assert_eq!(due, [false, false, true, false, false, false, true, false]);
 }
 
 #[test]
@@ -419,10 +444,10 @@ fn losing_callback_estimate_does_not_record_child_plans() -> VortexResult<()> {
 
     let out = compressor.compress(&input, &mut ctx)?;
     assert_arrays_eq!(out, input, &mut ctx);
-    assert!(compressor.root.plan().is_some());
 
-    let child = compressor.root.child(LosingCallbackScheme.id(), 0);
-    assert!(child.plan().is_none());
+    let column = compressor.column.lock().clone();
+    assert!(column.root().plan().is_some());
+    assert!(column.root().child(LosingCallbackScheme.id(), 0).is_none());
     Ok(())
 }
 
@@ -672,11 +697,74 @@ fn fork_column_starts_with_empty_state() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
 
     template.compress(&low_cardinality(0, 8), &mut ctx)?;
-    assert!(template.root.plan().is_some());
+    assert!(template.column.lock().root().plan().is_some());
 
     let forked = template.fork_column();
-    assert!(forked.root.plan().is_none());
+    assert!(forked.column.lock().root().plan().is_none());
     assert_eq!(forked.plan_reuse(), template.plan_reuse());
+    Ok(())
+}
+
+/// Compresses `chunks` with `in_flight` chunks planned at a time, as a writer would, and returns the
+/// size of each output.
+fn compress_column(
+    compressor: &CascadingCompressor,
+    chunks: &[ArrayRef],
+    in_flight: usize,
+) -> VortexResult<Vec<u64>> {
+    let lag = NonZeroU64::new(4).ok_or_else(|| vortex_err!("lag is zero"))?;
+    let mut column = compressor
+        .column(lag)
+        .ok_or_else(|| vortex_err!("plan reuse is disabled"))?;
+    let mut ctx = SESSION.create_execution_ctx();
+    let mut running = VecDeque::new();
+    let mut outcomes = VecDeque::new();
+    let mut sizes = Vec::new();
+
+    for chunk in chunks {
+        let required = column.required_outcomes();
+        while running.len() >= in_flight
+            || column.observed_outcomes() + (outcomes.len() as u64) < required
+        {
+            let (plan, chunk): (ChunkPlan, &ArrayRef) = running
+                .pop_front()
+                .ok_or_else(|| vortex_err!("no chunk is running"))?;
+            let (compressed, outcome) = plan.compress(chunk, &mut ctx)?;
+            assert_arrays_eq!(compressed, chunk, &mut ctx);
+            sizes.push(compressed.nbytes());
+            outcomes.push_back(outcome);
+        }
+
+        while column.observed_outcomes() < required {
+            let outcome = outcomes
+                .pop_front()
+                .ok_or_else(|| vortex_err!("no outcome is ready"))?;
+            column.observe(outcome);
+        }
+        running.push_back((column.plan(), chunk));
+    }
+
+    for (plan, chunk) in running {
+        sizes.push(plan.compress(chunk, &mut ctx)?.0.nbytes());
+    }
+    Ok(sizes)
+}
+
+#[test]
+fn column_output_does_not_depend_on_concurrency() -> VortexResult<()> {
+    let compressor = CascadingCompressor::empty().with_scheme(BoundedScheme {
+        shrink: 0,
+        trains: Arc::new(AtomicUsize::new(0)),
+    });
+    let chunks: Vec<ArrayRef> = (0..24)
+        .map(|i| low_cardinality(i * 37 % 11, 4 + i % 5 * 8))
+        .collect();
+
+    let serial = compress_column(&compressor, &chunks, 1)?;
+    assert_eq!(serial.len(), chunks.len());
+    for in_flight in [2, 3, 16] {
+        assert_eq!(compress_column(&compressor, &chunks, in_flight)?, serial);
+    }
     Ok(())
 }
 

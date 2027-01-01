@@ -117,7 +117,7 @@ impl LayoutStrategy for LegacyStatsStrategy {
         let data_layout = self
             .child
             .write_stream(
-                ctx.clone(),
+                ctx.with_compression_branch(0),
                 Arc::clone(&segment_sink),
                 stream,
                 data_eof,
@@ -136,7 +136,13 @@ impl LayoutStrategy for LegacyStatsStrategy {
             .sequenced(eof.split_off());
         let zones_layout = self
             .stats
-            .write_stream(ctx, Arc::clone(&segment_sink), stats_stream, eof, session)
+            .write_stream(
+                ctx.with_compression_branch(1),
+                Arc::clone(&segment_sink),
+                stats_stream,
+                eof,
+                session,
+            )
             .await?;
 
         Ok(LegacyStatsLayout::try_new(data_layout, zones_layout, block_size, stats)?.into_layout())

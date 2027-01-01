@@ -63,6 +63,7 @@ use crate::LayoutWriterContext;
 use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
+use crate::layouts::compressed::fork_isolated;
 use crate::layouts::dict::DictLayout;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
@@ -188,9 +189,8 @@ impl LayoutStrategy for DictStrategy {
             None => (None, None), // empty stream
             Some(sample) => {
                 let mut exec_ctx = session.create_execution_ctx();
-                let compressed = self
-                    .probe_compressor
-                    .compress_chunk(&sample, &mut exec_ctx)?;
+                let compressed =
+                    fork_isolated(&self.probe_compressor).compress_chunk(&sample, &mut exec_ctx)?;
                 let sample_size =
                     u64::try_from(uncompressed_size_in_bytes(&sample, &mut exec_ctx)?)
                         .map_err(|e| vortex_err!("probe size does not fit in u64: {e}"))?;
@@ -236,6 +236,7 @@ impl LayoutStrategy for DictStrategy {
         let dtype2 = dtype.clone();
         let child_layouts = stream! {
             pin_mut!(runs);
+            let mut run_index = 0;
 
             while let Some(run) = runs.next().await {
                 let (codes_stream, values_fut) = match run {
@@ -247,7 +248,15 @@ impl LayoutStrategy for DictStrategy {
                 };
                 let codes = Arc::clone(&self.codes);
                 let codes_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                // Runs of one column share deterministic branches (0 = codes, 1 = values)
+                // within the write's CompressionScope, so that later runs start from what run 0
+                // learned.
+                let run_ctx = ctx.with_compression_run(run_index);
+                run_index += 1;
+                let ctx2 = run_ctx
+                    .clone()
+                    .with_child_scope()
+                    .with_compression_branch(0);
                 if let Some((uncompressed, compressed)) = codes_probe {
                     ctx2.backpressure().record_ratio(uncompressed, compressed);
                 }
@@ -265,7 +274,9 @@ impl LayoutStrategy for DictStrategy {
 
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
-                let ctx2 = ctx.clone().with_child_scope();
+                let ctx2 = run_ctx
+                    .with_child_scope()
+                    .with_compression_branch(1);
                 let segment_sink2 = Arc::clone(&segment_sink);
                 let dtype2 = dtype2.clone();
                 let session2 = session.clone();

@@ -532,7 +532,7 @@ impl LayoutStrategy for IndexedStrategy {
         let data_layout = self
             .data
             .write_stream(
-                ctx.clone(),
+                ctx.with_compression_branch(0),
                 Arc::clone(&segment_sink),
                 stream,
                 data_eof,
@@ -551,7 +551,7 @@ impl LayoutStrategy for IndexedStrategy {
 
         let mut index_layouts = Vec::with_capacity(indexes.len());
         let mut specs = Vec::with_capacity(indexes.len());
-        for index in indexes {
+        for (index_pos, index) in indexes.into_iter().enumerate() {
             let vtable = index.vtable.clone();
             let partition_len = index.partition_len;
             let declared = index.index_dtype.clone();
@@ -577,7 +577,7 @@ impl LayoutStrategy for IndexedStrategy {
             let layout = self
                 .index
                 .write_stream(
-                    ctx.clone(),
+                    ctx.with_compression_branch((index_pos + 1) as u64),
                     Arc::clone(&segment_sink),
                     content.sequenced(content_ptr),
                     child_eof,
