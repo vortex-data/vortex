@@ -26,3 +26,17 @@ race:crossbeam_deque*steal
 
 # Non-lock-free AtomicCell uses SeqLock which uses fences.
 race:crossbeam_utils::atomic::atomic_cell::atomic_compare_exchange_weak
+
+# Taken from DuckDB's .sanitizer-thread-suppressions.txt (v2.0.0) -
+# https://github.com/duckdb/duckdb/blob/v2.0.0/.sanitizer-thread-suppressions.txt
+# DuckDB's hash/complex joins intentionally write `true` to per-row match flags
+# concurrently without atomics (e.g. JoinHashTable::ScanStructure::NextInnerJoin
+# and NextRightSemiOrAntiJoin), and moodycamel's lock-free queue and other
+# internal DuckDB paths trigger known benign TSan reports.
+deadlock:duckdb::*InitializeIndexes
+race:duckdb::InsertMatchesAndIncrementMisses
+race:duckdb::JoinHashTable::ScanStructure::NextInnerJoin
+race:duckdb::JoinHashTable::ScanStructure::NextRightSemiOrAntiJoin
+race:duckdb_moodycamel
+race:duckdb::*ValidityAppend
+race:duckdb::*ResolveComplexJoin
