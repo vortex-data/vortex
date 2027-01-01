@@ -50,6 +50,11 @@ const ST_DISTANCE_FILTER: &str = "ST_Distance(geometry, ST_GeomFromText('POINT (
 /// Matches the same two points as [`ST_DISTANCE_FILTER`], phrased as `ST_DWithin`.
 const ST_DWITHIN_FILTER: &str = "ST_DWithin(geometry, ST_GeomFromText('POINT (1 1)'), 3.0)";
 
+// The radius comparison inside ST_DWithin follows IEEE 754, including NaN and signed zero.
+const ST_DWITHIN_NAN: &str = "ST_DWithin(geometry, ST_GeomFromText('POINT (1 1)'), 'NaN'::DOUBLE)";
+const ST_DWITHIN_NEG_ZERO: &str =
+    "ST_DWithin(geometry, ST_GeomFromText('POINT (1 1)'), '-0.0'::DOUBLE)";
+
 /// Matches two of [`POINTS`]: the boundary point of [`ST_INTERSECTS_FILTER`]'s polygon is not
 /// contained (OGC contains excludes the boundary).
 const ST_CONTAINS_FILTER: &str =
@@ -151,6 +156,8 @@ fn assert_pushed(conn: &Connection, table: &str, filter: &str, expected: i64) {
 #[case::st_intersects(ST_INTERSECTS_FILTER, 3)]
 #[case::st_distance(ST_DISTANCE_FILTER, 2)]
 #[case::st_dwithin(ST_DWITHIN_FILTER, 2)]
+#[case::st_dwithin_nan(ST_DWITHIN_NAN, 0)]
+#[case::st_dwithin_negative_zero(ST_DWITHIN_NEG_ZERO, 1)]
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i64) {
@@ -166,6 +173,8 @@ fn spatial_filter_pushes_on_file_scan(#[case] filter: &str, #[case] expected: i6
 #[case::st_intersects(ST_INTERSECTS_FILTER, 3)]
 #[case::st_distance(ST_DISTANCE_FILTER, 2)]
 #[case::st_dwithin(ST_DWITHIN_FILTER, 2)]
+#[case::st_dwithin_nan(ST_DWITHIN_NAN, 0)]
+#[case::st_dwithin_negative_zero(ST_DWITHIN_NEG_ZERO, 1)]
 #[case::st_contains(ST_CONTAINS_FILTER, 2)]
 #[case::st_within(ST_WITHIN_FILTER, 2)]
 fn spatial_filter_pushes_through_view(#[case] filter: &str, #[case] expected: i64) {

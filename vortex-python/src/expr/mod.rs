@@ -15,8 +15,7 @@ use vortex::dtype::FieldNames;
 use vortex::dtype::Nullability;
 use vortex::expr;
 use vortex::expr::Expression;
-use vortex::expr::ScalarFnExprExt;
-use vortex::expr::binary;
+use vortex::expr::binary_with_mode;
 use vortex::expr::lit;
 use vortex::expr::proto::ExprSerializeProtoExt;
 use vortex::extension::datetime::TemporalRounding;
@@ -28,7 +27,6 @@ use vortex::functions::variant_get::VariantPath;
 use vortex::functions::variant_get::VariantPathElement;
 use vortex::proto::expr as pb;
 use vortex::scalar::NumericOperator;
-use vortex::scalar_fn::builtin::numeric::Numeric;
 use vortex::scalar_fn::builtin::operators::BinaryOperator;
 use vortex::scalar_fn::builtin::operators::BooleanOperator;
 use vortex::scalar_fn::builtin::operators::CompareMode;
@@ -192,7 +190,12 @@ fn py_binary_operator<'py>(
     Bound::new(
         left.py(),
         PyExpr {
-            inner: binary(operator, left.inner.clone(), right),
+            inner: binary_with_mode(
+                operator,
+                CompareMode::TOTAL_ORDER,
+                left.inner.clone(),
+                right,
+            ),
         },
     )
 }
@@ -207,7 +210,12 @@ fn py_reflected_operator<'py>(
     Bound::new(
         right.py(),
         PyExpr {
-            inner: binary(operator, left, right.inner.clone()),
+            inner: binary_with_mode(
+                operator,
+                CompareMode::TOTAL_ORDER,
+                left,
+                right.inner.clone(),
+            ),
         },
     )
 }
@@ -730,7 +738,7 @@ pub fn or_collect(exprs: &Bound<'_, PyAny>) -> PyResult<Option<PyExpr>> {
 }
 
 macro_rules! binary_fn {
-    ($name:ident, $factory:path, $doc:literal) => {
+    ($name:ident, $op:path, $doc:literal) => {
         #[doc = $doc]
         /// Parameters
         /// ----------
@@ -743,50 +751,59 @@ macro_rules! binary_fn {
         #[pyfunction]
         pub fn $name(left: PyIntoExpr, right: PyIntoExpr) -> PyExpr {
             PyExpr {
-                inner: $factory(left.into_inner(), right.into_inner()),
+                inner: binary_with_mode(
+                    $op,
+                    CompareMode::TOTAL_ORDER,
+                    left.into_inner(),
+                    right.into_inner(),
+                ),
             }
         }
     };
 }
 
-binary_fn!(eq, expr::eq, "True where both arguments are equal.");
+binary_fn!(
+    eq,
+    CompareOperator::Eq,
+    "True where both arguments are equal."
+);
 binary_fn!(
     not_eq,
-    expr::not_eq,
+    CompareOperator::NotEq,
     "True where the arguments are not equal."
 );
-binary_fn!(gt, expr::gt, "True where `left` is greater than `right`.");
+binary_fn!(
+    gt,
+    CompareOperator::Gt,
+    "True where `left` is greater than `right`."
+);
 binary_fn!(
     gt_eq,
-    expr::gt_eq,
+    CompareOperator::Gte,
     "True where `left` is greater than or equal to `right`."
 );
-binary_fn!(lt, expr::lt, "True where `left` is less than `right`.");
+binary_fn!(
+    lt,
+    CompareOperator::Lt,
+    "True where `left` is less than `right`."
+);
 binary_fn!(
     lt_eq,
-    expr::lt_eq,
+    CompareOperator::Lte,
     "True where `left` is less than or equal to `right`."
 );
 binary_fn!(
     add,
-    expr::checked_add,
+    NumericOperator::Add,
     "The sum of the arguments, erroring on overflow."
 );
-binary_fn!(sub, sub_expr, "The difference between the arguments.");
-binary_fn!(mul, mul_expr, "The product of the arguments.");
-binary_fn!(div, div_expr, "`left` divided by `right`.");
-
-fn sub_expr(left: Expression, right: Expression) -> Expression {
-    Numeric.new_expr(NumericOperator::Sub, [left, right])
-}
-
-fn mul_expr(left: Expression, right: Expression) -> Expression {
-    Numeric.new_expr(NumericOperator::Mul, [left, right])
-}
-
-fn div_expr(left: Expression, right: Expression) -> Expression {
-    Numeric.new_expr(NumericOperator::Div, [left, right])
-}
+binary_fn!(
+    sub,
+    NumericOperator::Sub,
+    "The difference between the arguments."
+);
+binary_fn!(mul, NumericOperator::Mul, "The product of the arguments.");
+binary_fn!(div, NumericOperator::Div, "`left` divided by `right`.");
 
 /// Compares the arguments, and orders floats with the given semantics.
 ///

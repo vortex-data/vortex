@@ -97,6 +97,7 @@ use vortex::expr::ScalarFnExprExt;
 use vortex::expr::between;
 use vortex::expr::change_time_unit;
 use vortex::expr::compare_with_mode;
+use vortex::expr::eq;
 use vortex::expr::ext_storage;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -1636,10 +1637,7 @@ fn test_unsupported_field_is_declined_only_when_referenced(
         ));
         assert_eq!(
             convert(expr, &schema)?,
-            Compare.new_expr(
-                CompareOperator::Eq.into(),
-                [get_item("id", root()), lit(42i32)]
-            ),
+            eq(get_item("id", root()), lit(42i32)),
         );
     }
     Ok(())

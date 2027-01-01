@@ -22,7 +22,9 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
+use crate::ArrayExprExt;
 use crate::Expression;
+use crate::binary_with_mode;
 use crate::col;
 use crate::compare_with_mode;
 use crate::eq;
@@ -202,4 +204,20 @@ fn int_list_scalar() -> Scalar {
         vec![1i32.into()],
         Nullability::NonNullable,
     )
+}
+
+#[rstest]
+#[case::canonical(CANONICAL, true)]
+#[case::total(CompareMode::TOTAL_ORDER, false)]
+fn binary_preserves_signed_zero_order(
+    #[case] mode: CompareMode,
+    #[case] expected: bool,
+) -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter([-0.0f64]).into_array();
+    let expr = binary_with_mode(CompareOperator::Eq, mode, root(), lit(0.0f64));
+    let value = input
+        .apply(&expr)?
+        .execute_scalar(0, &mut SESSION.create_execution_ctx())?;
+    assert_eq!(value, Scalar::bool(expected, Nullability::NonNullable));
+    Ok(())
 }

@@ -51,7 +51,7 @@ use vortex::expr::Expression;
 use vortex::expr::ScalarFnExprExt;
 use vortex::expr::and_collect;
 use vortex::expr::between;
-use vortex::expr::binary;
+use vortex::expr::binary_with_mode;
 use vortex::expr::compare_with_mode;
 use vortex::expr::get_item;
 use vortex::expr::in_list_with_mode;
@@ -326,7 +326,12 @@ pub extern "system" fn Java_dev_vortex_jni_NativeExpression_binary(
         let operator = parse_op(op)?;
         let lhs = unsafe { expr_ref(lhs) }?.clone();
         let rhs = unsafe { expr_ref(rhs) }?.clone();
-        Ok(into_raw(binary(operator, lhs, rhs)))
+        Ok(into_raw(binary_with_mode(
+            operator,
+            CompareMode::TOTAL_ORDER,
+            lhs,
+            rhs,
+        )))
     })
 }
 
