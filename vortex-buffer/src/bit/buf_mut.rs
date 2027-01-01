@@ -539,7 +539,7 @@ impl BitBufferMut {
     #[inline]
     pub fn clear(&mut self) {
         // Also clear the byte buffer (not just `len`) so the "bits beyond len are zero"
-        // invariant holds; `append_false` and `append_buffer` rely on it.
+        // invariant holds.
         self.buffer.clear();
         self.len = 0;
         self.offset = 0;
@@ -675,52 +675,38 @@ impl BitBufferMut {
         self.len = len;
 
         // Clear stale bits in the final partial byte so the "bits beyond len are zero" invariant
-        // holds. `append_false` (and `append_buffer`) rely on it to avoid a read-modify-write.
+        // holds.
         self.clear_trailing_bits();
     }
 
     /// Append a new boolean into the bit buffer, incrementing the length.
     #[inline]
     pub fn append(&mut self, value: bool) {
-        if value {
-            self.append_true()
+        let bit = self.offset + self.len;
+        let index = bit / 8;
+        let shift = bit % 8;
+        if let Some(byte) = self.buffer.as_mut_slice().get_mut(index) {
+            // Keep the logical prefix and replace all spare bits, including any
+            // dirtied through a mutable byte view.
+            let mask = 1u8 << shift;
+            *byte = (*byte & (mask - 1)) | (mask & u8::from(value).wrapping_neg());
         } else {
-            self.append_false()
+            debug_assert_eq!(shift, 0);
+            self.buffer.push(u8::from(value));
         }
+        self.len += 1;
     }
 
     /// Append a new true value to the buffer.
     #[inline]
     pub fn append_true(&mut self) {
-        let bit_pos = self.offset + self.len;
-        let byte_pos = bit_pos / 8;
-        let bit_in_byte = bit_pos % 8;
-
-        // Ensure buffer has enough bytes
-        if byte_pos >= self.buffer.len() {
-            self.buffer.push(0u8);
-        }
-
-        // Set the bit
-        self.buffer.as_mut_slice()[byte_pos] |= 1 << bit_in_byte;
-        self.len += 1;
+        self.append(true);
     }
 
     /// Append a new false value to the buffer.
     #[inline]
     pub fn append_false(&mut self) {
-        let bit_pos = self.offset + self.len;
-        let byte_pos = bit_pos / 8;
-
-        // Ensure buffer has enough bytes (pushed as 0x00, so bit is already unset).
-        if byte_pos >= self.buffer.len() {
-            self.buffer.push(0u8);
-        }
-        debug_assert_eq!(self.buffer.as_slice()[byte_pos] & (1 << (bit_pos % 8)), 0);
-
-        // The bit is guaranteed to be 0: new bytes are zero-initialized, and
-        // existing bytes have this bit unset (it's beyond the current length).
-        self.len += 1;
+        self.append(false);
     }
 
     /// Append several boolean values into the bit buffer. After this operation,
@@ -829,8 +815,8 @@ impl BitBufferMut {
 
     /// Get the underlying bytes as a mutable slice.
     ///
-    /// Callers mutating the slice must keep spare trailing bits beyond `offset + len` zeroed, as
-    /// `append_false` and `append_buffer` rely on that invariant.
+    /// Spare trailing bits beyond `offset + len` are outside the logical buffer.
+    /// Appending overwrites them before they become visible.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         self.buffer.as_mut_slice()
@@ -1641,6 +1627,15 @@ mod tests {
         assert_eq!(
             from_copy_from.freeze(),
             bitbuffer![true, true, true, true, true, false]
+        );
+
+        let mut dirtied_via_mut_slice = BitBufferMut::new_unset(3);
+        dirtied_via_mut_slice.as_mut_slice().fill(0xFF);
+        dirtied_via_mut_slice.append_false();
+        dirtied_via_mut_slice.append_true();
+        assert_eq!(
+            dirtied_via_mut_slice.freeze(),
+            bitbuffer![true, true, true, false, true]
         );
     }
 
