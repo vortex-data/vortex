@@ -19,6 +19,7 @@ mod widen;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::ops::Not;
 use std::sync::Arc;
 
 pub use kernel::*;
@@ -41,13 +42,10 @@ use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::Widen;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::scalar_fn::ScalarFnProbe;
-use vortex_array::builders::ArrayBuilder;
-use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::StructFields;
 use vortex_array::kernel::SupportsFn;
-use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
@@ -67,11 +65,11 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
-use vortex_mask::MaskValues;
 use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::builtins::ArrayFunctions;
+use crate::case_when::merge_case_branches;
 
 /// Registers [`Zip`] and its kernels for vortex-array's canonical encodings.
 pub(crate) fn initialize(session: &VortexSession) {
@@ -223,9 +221,6 @@ impl ScalarFnVTable for Zip {
             return mask.into_array().zip(if_true, if_false);
         }
 
-        let Mask::Values(mask) = mask else {
-            unreachable!("trivial masks returned above");
-        };
         zip_impl(&if_true, &if_false, &mask, ctx)
     }
 
@@ -276,7 +271,7 @@ impl ScalarFnVTable for Zip {
 fn zip_impl(
     if_true: &ArrayRef,
     if_false: &ArrayRef,
-    mask: &MaskValues,
+    mask: &Mask,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     assert_eq!(
@@ -293,22 +288,21 @@ fn zip_impl(
         );
     }
 
-    // `append_to_builder` requires exact dtype equality, so normalize branch
-    // nullability to the output dtype before appending slices into the builder.
-    let if_true = if_true.cast(return_type.clone())?.optimize_ctx(ctx)?;
-    let if_false = if_false.cast(return_type.clone())?.optimize_ctx(ctx)?;
-
-    zip_impl_with_builder(
-        &if_true,
-        &if_false,
-        mask,
-        builder_with_capacity_in(&return_type, if_true.len(), ctx.allocator()),
+    // A zip is a CASE WHEN with a single branch. Appending a slice of a branch per mask run costs
+    // every run the whole block its rows sit in when the branch holds encoded descendants, such as
+    // the core storage of a Variant, and leaves the result in as many pieces as there are runs. So
+    // only a coarse mask goes run by run, and a fragmented one appends each branch once.
+    merge_case_branches(
+        &[(mask.clone(), if_true.clone())],
+        &mask.not(),
+        if_false,
+        &return_type,
         ctx,
     )
 }
 
-/// Returns whether [`builder_with_capacity_in`] supports `dtype`, which has no builder when it is
-/// or contains a union.
+/// Returns whether [`vortex_array::builders::builder_with_capacity_in`] supports `dtype`, which
+/// has no builder when it is or contains a union.
 pub(crate) fn has_builder(dtype: &DType) -> bool {
     match dtype {
         DType::Union(..) => false,
@@ -388,31 +382,6 @@ pub fn zip_nullability_union(lhs: &DType, rhs: &DType) -> Option<DType> {
         _ if lhs.eq_ignore_nullability(rhs) => Some(lhs.with_nullability(nullability)),
         _ => None,
     }
-}
-
-fn zip_impl_with_builder(
-    if_true: &ArrayRef,
-    if_false: &ArrayRef,
-    mask: &MaskValues,
-    mut builder: Box<dyn ArrayBuilder>,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
-    for (start, end) in mask.slices() {
-        if builder.len() < *start {
-            if_false
-                .slice(builder.len()..*start)?
-                .append_to_builder(builder.as_mut(), ctx)?;
-        }
-        if_true
-            .slice(*start..*end)?
-            .append_to_builder(builder.as_mut(), ctx)?;
-    }
-    if builder.len() < if_false.len() {
-        if_false
-            .slice(builder.len()..if_false.len())?
-            .append_to_builder(builder.as_mut(), ctx)?;
-    }
-    Ok(builder.finish())
 }
 
 /// Combine two validities for a row-wise zip: take `if_true`'s validity where `mask` is set and
