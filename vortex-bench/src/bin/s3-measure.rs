@@ -27,7 +27,6 @@ use object_store::GetRange;
 use object_store::ObjectMeta;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use rand::RngExt;
@@ -37,13 +36,14 @@ use rand::seq::SliceRandom;
 use serde::Serialize;
 use serde_json::json;
 use url::Url;
+use vortex_bench::utils::s3::open_s3;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 #[derive(Parser)]
 struct Args {
-    /// Read-only dataset prefix. Objects must fit the largest requested range.
+    /// Read-only s3:// or sim-s3:// dataset prefix. Objects must fit the largest requested range.
     #[arg(long)]
     source: Url,
     #[arg(long)]
@@ -323,7 +323,7 @@ async fn collect(args: Args, store: Arc<dyn ObjectStore>, prefix: Path) -> anyho
         &json!({
             "kind": "environment", "schema_version": 1, "measurement_id": args.measurement_id,
             "ci_run_id": std::env::var("GITHUB_RUN_ID").ok(), "ci_run_attempt": std::env::var("GITHUB_RUN_ATTEMPT").ok(),
-            "sha": std::env::var("GITHUB_SHA").ok(), "source": args.source.as_str(), "local_smoke": args.allow_local,
+            "sha": std::env::var("GITHUB_SHA").ok(), "source": args.source.as_str(), "local_smoke": args.allow_local || args.source.scheme() != "s3",
             "endpoint_override": endpoint_override,
             "region": std::env::var("AWS_REGION").ok(), "instance_id": std::env::var("RUNS_ON_INSTANCE_ID").ok(),
             "instance_type": std::env::var("RUNS_ON_INSTANCE_TYPE").ok(), "availability_zone": std::env::var("RUNS_ON_AWS_AZ").ok(),
@@ -486,13 +486,11 @@ async fn main() -> anyhow::Result<()> {
         "Source must be a plain object prefix"
     );
     let store: Arc<dyn ObjectStore> = match args.source.scheme() {
-        "s3" => Arc::new(
-            AmazonS3Builder::from_env()
-                .with_bucket_name(args.source.host_str().context("Missing bucket")?)
-                .build()?,
-        ),
+        "s3" | "sim-s3" => open_s3(&args.source).await?,
         "file" if args.allow_local => Arc::new(LocalFileSystem::new()),
-        _ => anyhow::bail!("Use an s3:// prefix; filesystem smoke runs need --allow-local"),
+        _ => anyhow::bail!(
+            "Use an s3:// or sim-s3:// prefix; filesystem smoke runs need --allow-local"
+        ),
     };
     let prefix = Path::from_url_path(args.source.path())?;
     collect(args, store, prefix).await

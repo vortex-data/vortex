@@ -28,7 +28,6 @@ use vortex_bench::random_access::RandomAccessor;
 use vortex_bench::random_access::RemoteDataDir;
 use vortex_bench::random_access::VortexRandomAccessor;
 use vortex_bench::utils::constants::STORAGE_NVME;
-use vortex_bench::utils::constants::STORAGE_S3;
 use vortex_bench::v3;
 
 use crate::render::RandomAccessRun;
@@ -245,28 +244,26 @@ fn display_name(dataset: &str, pattern: Option<AccessPattern>) -> String {
 /// For other datasets, includes dataset and pattern:
 /// `random-access/{dataset}/{pattern}/{format}-tokio-local-disk`.
 ///
-/// Remote runs use a `-tokio-s3` suffix so their results form a separate series from the
-/// local-disk ones.
+/// Use the storage scheme to separate S3, simulated S3 and local disk results.
 fn measurement_name(
     dataset: &str,
     pattern: Option<AccessPattern>,
     format: Format,
-    remote: bool,
+    storage: &str,
 ) -> String {
     let fmt = format.ext();
-    let suffix = source_suffix(remote);
+    let suffix = source_suffix(storage);
     match pattern {
-        Some(p) => format!("random-access/{}/{}/{}-{}", dataset, p.name(), fmt, suffix),
-        None => format!("random-access/{}-{}", fmt, suffix),
+        Some(p) => format!("random-access/{dataset}/{}/{fmt}-tokio-{suffix}", p.name()),
+        None => format!("random-access/{fmt}-tokio-{suffix}"),
     }
 }
 
 /// Name suffix identifying where the benchmarked files are read from.
-fn source_suffix(remote: bool) -> &'static str {
-    if remote {
-        "tokio-s3"
-    } else {
-        "tokio-local-disk"
+fn source_suffix(storage: &str) -> &str {
+    match storage {
+        STORAGE_NVME => "local-disk",
+        scheme => scheme,
     }
 }
 
@@ -286,7 +283,10 @@ const S3_TIMING_VERSION: u8 = 2;
 fn s3_dataset_suffix(remote: &RemoteDataDir) -> Result<String> {
     let uri = remote.uri("")?;
     let fixture: String = byte_serialize(uri.as_bytes()).collect();
-    Ok(format!("-read-v{S3_TIMING_VERSION}-{fixture}-s3"))
+    Ok(format!(
+        "-read-v{S3_TIMING_VERSION}-{fixture}-{}",
+        remote.storage()
+    ))
 }
 
 fn push_v3_random_access_record(
@@ -342,10 +342,10 @@ async fn open_accessor(
     remote: Option<&RemoteDataDir>,
 ) -> Result<Box<dyn RandomAccessor>> {
     let name = format!(
-        "random-access/{}/{}-{}",
+        "random-access/{}/{}-tokio-{}",
         dataset.name(),
         format.ext(),
-        source_suffix(remote.is_some())
+        source_suffix(remote.map_or(STORAGE_NVME, RemoteDataDir::storage))
     );
 
     if let Some(remote) = remote {
@@ -401,6 +401,10 @@ async fn open_s3_accessor(
         }
         #[cfg(feature = "lance")]
         Format::Lance => {
+            anyhow::ensure!(
+                remote.storage() == "s3",
+                "Lance opens its own storage client and does not support sim-s3"
+            );
             let uri = remote.uri(&dataset.relative_path(format))?;
             Ok(Box::new(
                 lance_bench::random_access::LanceRandomAccessor::open_uri(&uri, name).await?,
@@ -460,11 +464,7 @@ pub async fn run(config: RunConfig) -> Result<()> {
 
     let remote = remote_data_dir.as_ref();
     let remote_dataset_suffix = remote.map(s3_dataset_suffix).transpose()?;
-    let storage = if remote.is_some() {
-        STORAGE_S3
-    } else {
-        STORAGE_NVME
-    };
+    let storage = remote.map_or(STORAGE_NVME, RemoteDataDir::storage);
 
     let reopen_variants: &[bool] = match open_mode {
         OpenMode::Cached => &[false],
@@ -489,7 +489,7 @@ pub async fn run(config: RunConfig) -> Result<()> {
     for dataset in &datasets {
         for format in &formats {
             if dataset.name() == "taxi" {
-                let name = measurement_name(dataset.name(), None, *format, remote.is_some());
+                let name = measurement_name(dataset.name(), None, *format, storage);
                 for &reopen in reopen_variants {
                     let bench_name = if reopen {
                         format!("{name}-footer")
@@ -521,8 +521,7 @@ pub async fn run(config: RunConfig) -> Result<()> {
 
             for pattern in &patterns {
                 let indices = generate_indices(dataset.as_ref(), *pattern);
-                let name =
-                    measurement_name(dataset.name(), Some(*pattern), *format, remote.is_some());
+                let name = measurement_name(dataset.name(), Some(*pattern), *format, storage);
                 for &reopen in reopen_variants {
                     let bench_name = if reopen {
                         format!("{name}-footer")
@@ -647,14 +646,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v3_random_access_records_include_the_fixture_and_timing_revision() -> Result<()> {
+    #[tokio::test]
+    async fn v3_random_access_records_include_the_fixture_and_timing_revision() -> Result<()> {
         let mut run = fake_run("taxi", Some(AccessPattern::Uniform), true);
-        run.timing.storage = STORAGE_S3.to_string();
+        run.timing.storage = "s3".to_string();
 
         for version in ["v1", "v2"] {
             let url = url::Url::parse(&format!("s3://bucket/random-access/{version}/"))?;
-            let remote = RemoteDataDir::try_new(url)?;
+            let remote = RemoteDataDir::try_new(url).await?;
             let suffix = s3_dataset_suffix(&remote)?;
 
             let mut records = Vec::new();
@@ -671,6 +670,20 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn simulation_has_its_own_measurement_series() {
+        for (storage, suffix) in [
+            (STORAGE_NVME, "local-disk"),
+            ("s3", "s3"),
+            ("sim-s3", "sim-s3"),
+        ] {
+            assert_eq!(
+                measurement_name("taxi", None, Format::Parquet, storage),
+                format!("random-access/parquet-tokio-{suffix}")
+            );
+        }
     }
 
     #[test]

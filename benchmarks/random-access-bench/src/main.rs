@@ -88,9 +88,8 @@ struct Args {
     /// Whether to reopen the file on each iteration, use a cached handle, or run both.
     #[arg(long, value_enum, default_value_t = OpenMode::Both)]
     open_mode: OpenMode,
-    /// Read the data files from this remote directory (e.g. `s3://bucket/prefix/`) instead of
-    /// local disk. The directory must mirror the layout of the local benchmark data directory,
-    /// as produced by `--prepare-data`.
+    /// Read from `s3://bucket/prefix/` or `sim-s3://local/prefix/` using the layout
+    /// produced by `--prepare-data`. Simulation supports Vortex, compact Vortex and Parquet.
     #[arg(long)]
     remote_data_dir: Option<Url>,
     /// Materialize the local data files for the selected datasets and formats, print their
@@ -127,10 +126,10 @@ async fn main() -> Result<()> {
         display_format: args.display_format,
         output_path: args.output_path,
         ingest_output: args.ingest_output,
-        remote_data_dir: args
-            .remote_data_dir
-            .map(RemoteDataDir::try_new)
-            .transpose()?,
+        remote_data_dir: match args.remote_data_dir {
+            Some(url) => Some(RemoteDataDir::try_new(url).await?),
+            None => None,
+        },
     };
 
     random_access_bench::run(run_config).await

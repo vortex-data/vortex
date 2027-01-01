@@ -191,18 +191,23 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Memory-backed buckets preload all objects. Share that snapshot across formats.
+    let (store_url, make_store) =
+        datafusion_bench::object_store_factory(benchmark.data_url()).await?;
     runner
         .run_all_async(
             &filtered_queries,
             mode,
             |format| {
                 let benchmark = &*benchmark;
+                let store_url = &store_url;
+                let make_store = &make_store;
                 async move {
                     let session = datafusion_bench::get_session_context();
                     for sql in benchmark.engine_init_sql(Engine::DataFusion) {
                         session.sql(&sql).await?.collect().await?;
                     }
-                    datafusion_bench::make_object_store(&session, benchmark.data_url())?;
+                    session.register_object_store(store_url, make_store()?);
                     register_benchmark_tables(&session, benchmark, format, scan_v2, scan_api)
                         .await?;
                     Ok((session, format))

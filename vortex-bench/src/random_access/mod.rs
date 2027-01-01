@@ -18,7 +18,6 @@ use arrow_array::RecordBatchReader;
 use arrow_ipc::writer::FileWriter;
 use async_trait::async_trait;
 use object_store::ObjectStore;
-use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectStorePath;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -30,6 +29,7 @@ use crate::Format;
 use crate::idempotent;
 use crate::utils::parquet::S3_ROW_GROUP_ROWS;
 use crate::utils::parquet::parquet_writer_properties;
+use crate::utils::s3::open_s3;
 
 pub mod take;
 
@@ -127,22 +127,15 @@ pub struct RemoteDataDir {
 }
 
 impl RemoteDataDir {
-    /// Build an object store for `url` (e.g. `s3://bucket/prefix/`) from the ambient environment.
-    pub fn try_new(url: Url) -> Result<Self> {
-        let store: Arc<dyn ObjectStore> = match url.scheme() {
-            "s3" => {
-                let bucket = url
-                    .host_str()
-                    .ok_or_else(|| anyhow!("remote data dir has no bucket: {url}"))?;
-                Arc::new(
-                    AmazonS3Builder::from_env()
-                        .with_bucket_name(bucket)
-                        .build()?,
-                )
-            }
-            other => return Err(anyhow!("unsupported remote data dir scheme: {other}")),
-        };
+    /// Open a real or simulated S3 directory before timing any reads.
+    pub async fn try_new(url: Url) -> Result<Self> {
+        let store = open_s3(&url).await?;
         Ok(Self { url, store })
+    }
+
+    /// Keep simulated measurements separate from the real S3 series.
+    pub fn storage(&self) -> &str {
+        self.url.scheme()
     }
 
     /// The object store backing this directory.
@@ -272,25 +265,28 @@ mod tests {
         Ok(())
     }
 
-    fn remote(url: &str) -> Result<RemoteDataDir> {
+    async fn remote(url: &str) -> Result<RemoteDataDir> {
         // `from_env` needs no credentials to construct the client.
-        RemoteDataDir::try_new(Url::parse(url)?)
+        RemoteDataDir::try_new(Url::parse(url)?).await
     }
 
-    #[test]
-    fn key_mirrors_the_local_data_dir_layout() -> Result<()> {
+    #[tokio::test]
+    async fn key_mirrors_the_local_data_dir_layout() -> Result<()> {
         let relative_path = "random_access/taxi/taxi.parquet";
 
         assert_eq!(
-            remote("s3://bucket/prefix/")?.key(relative_path).as_ref(),
+            remote("s3://bucket/prefix/")
+                .await?
+                .key(relative_path)
+                .as_ref(),
             "prefix/random_access/taxi/taxi.parquet"
         );
         assert_eq!(
-            remote("s3://bucket/")?.key(relative_path).as_ref(),
+            remote("s3://bucket/").await?.key(relative_path).as_ref(),
             relative_path
         );
         assert_eq!(
-            remote("s3://bucket/prefix/")?.uri(relative_path)?,
+            remote("s3://bucket/prefix/").await?.uri(relative_path)?,
             "s3://bucket/prefix/random_access/taxi/taxi.parquet"
         );
         Ok(())
@@ -344,9 +340,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unsupported_scheme_is_rejected() -> Result<()> {
-        let err = RemoteDataDir::try_new(Url::parse("gs://bucket/prefix/")?).unwrap_err();
+    #[tokio::test]
+    async fn unsupported_scheme_is_rejected() -> Result<()> {
+        let err = RemoteDataDir::try_new(Url::parse("gs://bucket/prefix/")?)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "unsupported remote data dir scheme: gs");
         Ok(())
     }
