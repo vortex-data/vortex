@@ -137,16 +137,19 @@ mod tests {
 
         let array = PrimitiveArray::from_iter(values);
 
-        let unamortized =
-            CascadingCompressor::new(vec![&UnamortizedScheme(PcoScheme), &ALPRDScheme])
-                .compress(&array.clone().into_array(), &mut ctx)?;
+        let unamortized = CascadingCompressor::empty()
+            .with_scheme(UnamortizedScheme(PcoScheme))
+            .with_scheme(ALPRDScheme)
+            .compress(&array.clone().into_array(), &mut ctx)?;
         assert!(
             unamortized.is::<ALPRD>(),
             "without fixed_nbytes amortization, float PcoScheme should lose to ALPRD on the production sample, got {}",
             unamortized.encoding_id()
         );
 
-        let compressed = CascadingCompressor::new(vec![&PcoScheme, &ALPRDScheme])
+        let compressed = CascadingCompressor::empty()
+            .with_scheme(PcoScheme)
+            .with_scheme(ALPRDScheme)
             .compress(&array.clone().into_array(), &mut ctx)?;
         assert!(
             compressed.is::<Pco>(),

@@ -162,7 +162,7 @@ fn nulls_count_as_one_dictionary_entry() -> VortexResult<()> {
 #[test]
 fn unique_values_are_not_admitted() -> VortexResult<()> {
     let data = string_data(&cycled(8192, 8192));
-    let compressor = CascadingCompressor::new(vec![&StringDictScheme]);
+    let compressor = CascadingCompressor::new([StringDictScheme]);
     let mut exec_ctx = SESSION.create_execution_ctx();
     let (profile, sample) = profile_and_probe(&data, &mut exec_ctx)?;
     let sample = sample.ok_or_else(|| vortex_err!("probe did not finish"))?;
@@ -239,7 +239,7 @@ fn candidate_uses_full_u16_code_range() -> VortexResult<()> {
 #[test]
 fn completed_candidate_is_reused() -> VortexResult<()> {
     let data = string_data(&cycled(65_536, 4096));
-    let compressor = CascadingCompressor::new(vec![&StringDictScheme]);
+    let compressor = CascadingCompressor::new([StringDictScheme]);
     let mut exec_ctx = SESSION.create_execution_ctx();
     let verdict = estimate_dictionary(&compressor, &data, None, &mut exec_ctx)?;
     assert!(matches!(verdict, EstimateVerdict::Ratio(_)));
@@ -330,7 +330,7 @@ fn candidate_and_scheme_order_codes_by_descending_frequency() -> VortexResult<()
     );
 
     let compressed =
-        CascadingCompressor::new(vec![&StringDictScheme]).compress(data.array(), &mut exec_ctx)?;
+        CascadingCompressor::new([StringDictScheme]).compress(data.array(), &mut exec_ctx)?;
     let dict = compressed
         .as_opt::<Dict>()
         .ok_or_else(|| vortex_err!("expected Dict"))?;

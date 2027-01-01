@@ -312,7 +312,10 @@ mod tests {
     #[test]
     fn picks_pivco_bytes_for_a_skewed_column() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&BITPACKING, &IntDictScheme, &PivcoScheme]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(BITPACKING)
+            .with_scheme(IntDictScheme)
+            .with_scheme(PivcoScheme);
         for validity in [
             Validity::NonNullable,
             Validity::from_iter((0..65_536).map(|i| i % 9 != 0)),
@@ -334,7 +337,7 @@ mod tests {
     #[test]
     fn skips_short_uniform_and_non_u8_columns() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&PivcoScheme]);
+        let compressor = CascadingCompressor::new([PivcoScheme]);
 
         let short = PrimitiveArray::from_iter(skewed(1_000)).into_array();
         assert!(compressor.compress(&short, &mut ctx)?.is::<Primitive>());
@@ -354,7 +357,9 @@ mod tests {
     #[test]
     fn null_heavy_column_accounts_for_validity_bitmap() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&SparseScheme, &PivcoScheme]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(SparseScheme)
+            .with_scheme(PivcoScheme);
         let values: Vec<Option<u8>> = (0..20_000usize)
             .map(|i| (i % 100 == 0).then(|| u8::try_from(i % 251).vortex_expect("fits in u8")))
             .collect();

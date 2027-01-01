@@ -88,13 +88,16 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let decision = self.child_decision(child.kind, &child.array, requested, compress_ctx);
-        match (decision, child.kind) {
-            (ChildDecision::Keep, _) => Ok(child.array),
-            (ChildDecision::Compress, ChildKind::Cascade { scheme, index }) => {
+        if decision == ChildDecision::Keep {
+            return Ok(child.array);
+        }
+
+        match child.kind {
+            ChildKind::Cascade { scheme, index } => {
                 self.compress_child(&child.array, compress_ctx, scheme, index, exec_ctx)
             }
-            (ChildDecision::Compress, ChildKind::Validity) => Ok(self
-                .compress_bitmap(&child.array, exec_ctx)?
+            ChildKind::Validity => Ok(self
+                .compress_bitmap(&child.array, compress_ctx, exec_ctx)?
                 .unwrap_or(child.array)),
         }
     }

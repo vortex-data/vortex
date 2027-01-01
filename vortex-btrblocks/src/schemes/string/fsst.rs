@@ -20,6 +20,7 @@ use vortex_error::VortexResult;
 use vortex_fsst::FSST;
 use vortex_fsst::FSSTArrayExt;
 use vortex_fsst::FSSTArraySlotsExt;
+use vortex_fsst::FsstCompressor;
 use vortex_fsst::fsst_compress;
 use vortex_fsst::fsst_train_compressor;
 
@@ -28,6 +29,7 @@ use crate::Child;
 use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
+use crate::SchemeState;
 
 /// FSST (Fast Static Symbol Table) compression.
 ///
@@ -35,6 +37,8 @@ use crate::Scheme;
 /// [`crate::CompressionSession`] (alongside `OnPairScheme`); the sample-based selector
 /// keeps whichever is smaller per column. FSST compresses faster, OnPair
 /// usually wins on ratio.
+///
+/// The symbol table is trained once and reused on later chunks of a column.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FSSTScheme;
 
@@ -72,17 +76,29 @@ impl Scheme for FSSTScheme {
         CompressionEstimate::Deferred(DeferredEstimate::Sample)
     }
 
-    /// Children: uncompressed lengths=0, codes offsets=1. The codes store the input's validity,
-    /// which is registered.
-    fn encode(
+    fn train(
         &self,
         data: &ArrayAndStats,
         _compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        let array = data.array();
-        let compressor_fsst = fsst_train_compressor(array, exec_ctx)?;
-        let fsst = fsst_compress(array, &compressor_fsst, exec_ctx)?;
+    ) -> VortexResult<Option<SchemeState>> {
+        let table = fsst_train_compressor(data.array(), exec_ctx)?;
+        Ok(Some(SchemeState::new(table)))
+    }
+
+    /// Children: uncompressed lengths=0, codes offsets=1. The codes store the input's validity,
+    /// which is registered.
+    ///
+    /// Any table can encode any string: FSST escapes the bytes that have no symbol.
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        _compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        let table = state.get::<FsstCompressor>()?;
+        let fsst = fsst_compress(data.array(), table, exec_ctx)?;
 
         let uncompressed_lengths = fsst
             .uncompressed_lengths()
@@ -101,7 +117,7 @@ impl Scheme for FSSTScheme {
         let dtype = fsst.dtype().clone();
         let codes_bytes = codes.bytes().clone();
         let codes_dtype = codes.dtype().clone();
-        Ok(Encoded::new(
+        let encoded = Encoded::new(
             vec![
                 Child::new(self, 0, uncompressed_lengths.into_array()),
                 Child::new(self, 1, codes_offsets.into_array()),
@@ -126,6 +142,7 @@ impl Scheme for FSSTScheme {
                 .into_array())
             },
         )
-        .with_validity(codes.validity()?))
+        .with_validity(codes.validity()?);
+        Ok(Some(encoded))
     }
 }

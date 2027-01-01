@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn unsampled_tail_still_breaks_a_sequence() -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![&SequenceScheme]);
+        let compressor = CascadingCompressor::new([SequenceScheme]);
         // The aligned sample never includes the last partial chunk.
         let array = PrimitiveArray::from_iter((0..8192i64).chain([-1])).into_array();
         let compressed = compressor.compress(&array, &mut ctx)?;

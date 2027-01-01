@@ -3,6 +3,8 @@
 
 //! Decimal compression scheme using byte-part decomposition.
 
+use std::sync::Arc;
+
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -100,12 +102,12 @@ impl Scheme for DecimalScheme {
         }
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&decimal_byte_parts_v2_id()) {
-            &DECIMAL_V2
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        Some(if allowed(&decimal_byte_parts_v2_id()) {
+            Arc::new(DECIMAL_V2)
         } else {
-            &DECIMAL_V1
-        }
+            Arc::new(DECIMAL_V1)
+        })
     }
 
     /// Children: msp=0, then up to three lower parts in v2 mode.
@@ -260,8 +262,10 @@ mod tests {
         )
         .into_array();
 
-        let compressor =
-            CascadingCompressor::new(vec![&DecimalDictScheme, &DECIMAL_V1, &BITPACKING_V1]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(DecimalDictScheme)
+            .with_scheme(DECIMAL_V1)
+            .with_scheme(BITPACKING_V1);
         let compressed = compressor.compress(&array, &mut ctx)?;
 
         assert!(compressed.is::<Dict>(), "{}", compressed.display_tree());
@@ -285,7 +289,9 @@ mod tests {
             (allow_v1 && *id == decimal_byte_parts_v1_id())
                 || (allow_v2 && *id == decimal_byte_parts_v2_id())
         };
-        let refined = scheme.refine(&allowed);
+        let refined = scheme
+            .refine(&allowed)
+            .expect("decimal refine returns variant");
         assert_eq!(refined.id(), scheme.id());
         let expected = if expect_v2 {
             vec![decimal_byte_parts_v1_id(), decimal_byte_parts_v2_id()]

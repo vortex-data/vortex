@@ -301,9 +301,10 @@ mod tests {
         )
         .into_array();
 
-        let compressed =
-            CascadingCompressor::new(vec![&NullDominatedSparseScheme, &SampleProbeScheme])
-                .compress(&input, &mut ctx)?;
+        let compressed = CascadingCompressor::empty()
+            .with_scheme(NullDominatedSparseScheme)
+            .with_scheme(SampleProbeScheme)
+            .compress(&input, &mut ctx)?;
         assert!(SAW_SAMPLE_CTX.load(Ordering::Relaxed));
         assert!(compressed.is::<Sparse>());
         assert_arrays_eq!(compressed, input, &mut ctx);

@@ -57,7 +57,7 @@ static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 /// Constant detection is built into the compressor, so it must work with no schemes at all.
 fn empty_compressor() -> CascadingCompressor {
-    CascadingCompressor::new(Vec::new())
+    CascadingCompressor::empty()
 }
 
 #[test]
@@ -237,8 +237,10 @@ fn constant_timestamp_compresses_without_schemes() -> VortexResult<()> {
         .into_array()
 )]
 fn constant_compresses_with_dict_schemes(#[case] array: ArrayRef) -> VortexResult<()> {
-    let compressor =
-        CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme]);
+    let compressor = CascadingCompressor::empty()
+        .with_scheme(IntDictScheme)
+        .with_scheme(FloatDictScheme)
+        .with_scheme(StringDictScheme);
     let mut ctx = SESSION.create_execution_ctx();
 
     let compressed = compressor.compress(&array, &mut ctx)?;
@@ -284,7 +286,10 @@ fn masked_constant_compresses_to_masked_constant(
 ) -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = if dictionary {
-        CascadingCompressor::new(vec![&IntDictScheme, &FloatDictScheme, &StringDictScheme])
+        CascadingCompressor::empty()
+            .with_scheme(IntDictScheme)
+            .with_scheme(FloatDictScheme)
+            .with_scheme(StringDictScheme)
     } else {
         empty_compressor()
     };
@@ -399,7 +404,7 @@ fn nullable_float_bit_patterns(
         storage
     };
     let compressor = if dictionary {
-        CascadingCompressor::new(vec![&FloatDictScheme])
+        CascadingCompressor::new([FloatDictScheme])
     } else {
         empty_compressor()
     };
@@ -503,8 +508,7 @@ fn string_and_binary_constants(
         is_constant_for_compression(&array, true, &mut ctx)?,
         constant
     );
-    let compressed =
-        CascadingCompressor::new(vec![&StringDictScheme]).compress(&array, &mut ctx)?;
+    let compressed = CascadingCompressor::new([StringDictScheme]).compress(&array, &mut ctx)?;
     assert_arrays_eq!(compressed, array, &mut ctx);
     if constant {
         if nullable {

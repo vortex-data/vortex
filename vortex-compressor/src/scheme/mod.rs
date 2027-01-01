@@ -11,10 +11,12 @@ pub use ctx::MAX_CASCADE;
 mod encoded;
 pub(crate) mod estimate;
 mod exclusion;
+mod state;
 use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 
 pub use encoded::Child;
 pub use encoded::ChildDecision;
@@ -33,6 +35,8 @@ pub use exclusion::AncestorExclusion;
 pub use exclusion::AncestorScope;
 pub use exclusion::ChildSelection;
 pub use exclusion::DescendantExclusion;
+pub use state::SchemeState;
+pub(crate) use state::train_and_encode;
 use vortex_array::ArrayId;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -121,6 +125,10 @@ impl fmt::Display for SchemeId {
 /// compressor uses scheme order for deterministic tie-breaking, so non-deterministic estimates make
 /// compressed output harder to reproduce and compare.
 ///
+/// Scheme instances are shared across writes, columns, and cascade nodes, so they should hold only
+/// immutable configuration. A scheme that learns from the data, such as one with a symbol table,
+/// implements [`train`](Scheme::train), and the compressor keeps what it learned.
+///
 /// [`scheme_name`]: Scheme::scheme_name
 /// [`matches`]: Scheme::matches
 /// [`encode`]: Scheme::encode
@@ -129,7 +137,7 @@ impl fmt::Display for SchemeId {
 /// [`stats_options`]: Scheme::stats_options
 /// [`descendant_exclusions`]: Scheme::descendant_exclusions
 /// [`ancestor_exclusions`]: Scheme::ancestor_exclusions
-pub trait Scheme: AsDynScheme + Debug + Send + Sync {
+pub trait Scheme: Debug + Send + Sync {
     /// The globally unique name for this scheme (e.g. `"vortex.int.bitpacking"`).
     fn scheme_name(&self) -> &'static str;
 
@@ -147,13 +155,13 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// formats declares the wire IDs the scheme writes, which may differ from its in-memory ID.
     fn produced_encodings(&self) -> Vec<ArrayId>;
 
-    /// Returns the variant of this scheme to use given which serialized IDs are `allowed`.
+    /// Returns the variant of this scheme to use given which serialized IDs are `allowed`, or
+    /// `None` to keep this scheme unchanged.
     ///
-    /// The default returns `self`. A variant must share this scheme's [`SchemeId`]. Every ID the
-    /// variant declares in [`produced_encodings`](Self::produced_encodings) must still be allowed
-    /// for it to be used.
-    fn refine(&self, _allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        self.as_dyn()
+    /// A refined variant must share this scheme's [`SchemeId`]. Every ID the variant declares in
+    /// [`produced_encodings`](Self::produced_encodings) must still be allowed for it to be used.
+    fn refine(&self, _allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        None
     }
 
     /// Returns the stats generation options this scheme requires. The compressor merges all
@@ -261,19 +269,66 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// leave it uncompressed, and register the encoding's own validity with
     /// [`Encoded::with_validity`].
     ///
-    /// Every scheme should implement this. The default makes the compressor call the deprecated
-    /// [`compress`](Self::compress) instead, so that schemes written before `encode` keep working.
+    /// Every scheme should implement this, except one that implements [`train`](Self::train), for
+    /// which the default trains and encodes. For any other scheme the default makes the compressor
+    /// call the deprecated [`compress`](Self::compress) instead, so that schemes written before
+    /// `encode` keep working.
     ///
     /// # Errors
     ///
     /// Returns an error if encoding fails.
     fn encode(
         &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        Ok(
+            match train_and_encode(self, data, compress_ctx, exec_ctx)? {
+                Some((encoded, _)) => encoded,
+                None => Encoded::uses_compress(),
+            },
+        )
+    }
+
+    /// Learns state from `data`, which may be a sample, or returns `None` if this scheme has none.
+    ///
+    /// A scheme with a symbol table, a dictionary, or learned bins implements this and
+    /// [`encode_with`](Self::encode_with) instead of [`encode`](Self::encode). It only says how to
+    /// train and how to encode. The compressor decides when to reuse the state: it keeps the state
+    /// of the scheme that wins at a cascade position, and replays it on later chunks of the column
+    /// until the compression ratio drifts or a challenge is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if training fails.
+    fn train(
+        &self,
         _data: &ArrayAndStats,
         _compress_ctx: &CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Encoded> {
-        Ok(Encoded::uses_compress())
+    ) -> VortexResult<Option<SchemeState>> {
+        Ok(None)
+    }
+
+    /// Encodes the array with `state` from [`train`](Self::train), leaving its children for the
+    /// compressor as [`encode`](Self::encode) does.
+    ///
+    /// `state` may come from an earlier chunk with the same dtype. Returns `None` if it cannot
+    /// represent `data`, for example because it has no code for one of the values. The compressor
+    /// then trains again on `data`. State trained on `data` itself must be able to encode it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding fails.
+    fn encode_with(
+        &self,
+        _data: &ArrayAndStats,
+        _state: &SchemeState,
+        _compress_ctx: &CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        Ok(None)
     }
 
     /// Compresses the array using this scheme, compressing its children itself.
@@ -331,17 +386,131 @@ pub trait SchemeExt: Scheme {
 
 impl<T: Scheme + ?Sized> SchemeExt for T {}
 
-/// Upcast of a [`Scheme`] implementor to `&dyn Scheme`.
-///
-/// This trait is automatically implemented for every sized type that implements [`Scheme`]. It
-/// lets default methods such as [`refine`](Scheme::refine) return `self` as a trait object.
-pub trait AsDynScheme {
-    /// Returns `self` as a `&dyn Scheme`.
-    fn as_dyn(&self) -> &dyn Scheme;
+/// Converts a scheme value, static reference, or shared [`Arc`] into an `Arc<dyn Scheme>`.
+pub trait IntoScheme {
+    /// Converts `self` into a shared scheme handle.
+    fn into_scheme(self) -> Arc<dyn Scheme>;
 }
 
-impl<T: Scheme> AsDynScheme for T {
-    fn as_dyn(&self) -> &dyn Scheme {
+impl IntoScheme for Arc<dyn Scheme> {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
         self
+    }
+}
+
+impl<S: Scheme + 'static> IntoScheme for Arc<S> {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        self
+    }
+}
+
+impl<S: Scheme + 'static> IntoScheme for S {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        Arc::new(self)
+    }
+}
+
+/// Wraps a `&'static dyn Scheme` reference as an owned [`Scheme`] for [`IntoScheme`].
+#[derive(Debug, Clone, Copy)]
+struct StaticScheme(&'static dyn Scheme);
+
+impl IntoScheme for &'static dyn Scheme {
+    fn into_scheme(self) -> Arc<dyn Scheme> {
+        Arc::new(StaticScheme(self))
+    }
+}
+
+impl Scheme for StaticScheme {
+    fn scheme_name(&self) -> &'static str {
+        self.0.scheme_name()
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        self.0.matches(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        self.0.produced_encodings()
+    }
+
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        self.0.refine(allowed)
+    }
+
+    fn stats_options(&self) -> GenerateStatsOptions {
+        self.0.stats_options()
+    }
+
+    fn num_children(&self) -> usize {
+        self.0.num_children()
+    }
+
+    fn descendant_exclusions(&self) -> Vec<DescendantExclusion> {
+        self.0.descendant_exclusions()
+    }
+
+    fn ancestor_exclusions(&self) -> Vec<AncestorExclusion> {
+        self.0.ancestor_exclusions()
+    }
+
+    fn fixed_nbytes(&self, compressed: &ArrayRef) -> u64 {
+        self.0.fixed_nbytes(compressed)
+    }
+
+    fn fixed_nbytes_chunks(
+        &self,
+        data: &ArrayAndStats,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<usize> {
+        self.0.fixed_nbytes_chunks(data, exec_ctx)
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        self.0
+            .expected_compression_ratio(data, compress_ctx, exec_ctx)
+    }
+
+    fn encode(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Encoded> {
+        self.0.encode(data, compress_ctx, exec_ctx)
+    }
+
+    fn train(
+        &self,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<SchemeState>> {
+        self.0.train(data, compress_ctx, exec_ctx)
+    }
+
+    fn encode_with(
+        &self,
+        data: &ArrayAndStats,
+        state: &SchemeState,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Encoded>> {
+        self.0.encode_with(data, state, compress_ctx, exec_ctx)
+    }
+
+    #[expect(deprecated, reason = "forwards deprecated compress fallback")]
+    fn compress(
+        &self,
+        compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        self.0.compress(compressor, data, compress_ctx, exec_ctx)
     }
 }

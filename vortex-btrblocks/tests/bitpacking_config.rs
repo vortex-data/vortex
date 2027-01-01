@@ -122,7 +122,7 @@ fn compress_roundtrip(
 
 /// Only BitPacking, with every serialized ID allowed, so it refines to v2.
 fn bitpacking_only() -> BtrBlocksCompressorBuilder {
-    BtrBlocksCompressorBuilder::empty().with_new_scheme(&BITPACKING_V1)
+    BtrBlocksCompressorBuilder::empty().with_new_scheme(BITPACKING_V1)
 }
 
 #[rstest]

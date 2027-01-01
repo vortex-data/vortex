@@ -3,6 +3,8 @@
 
 //! ALP (Adaptive Lossless floating-Point) encoding.
 
+use std::sync::Arc;
+
 use vortex_alp::ALP;
 use vortex_alp::ALPArrayExt;
 use vortex_alp::ALPArraySlotsExt;
@@ -53,12 +55,12 @@ impl Scheme for ALPScheme {
         vec![ALP.id(), Constant.id()]
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        if allowed(&float_patches_id()) {
-            &PatchedALPScheme
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        Some(if allowed(&float_patches_id()) {
+            Arc::new(PatchedALPScheme)
         } else {
-            self
-        }
+            Arc::new(ALPScheme)
+        })
     }
 
     /// Children: encoded_ints=0.
@@ -136,7 +138,7 @@ impl Scheme for PatchedALPScheme {
     fn matches(&self, canonical: &Canonical) -> bool {
         ALPScheme.matches(canonical)
     }
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
         ALPScheme.refine(allowed)
     }
     fn produced_encodings(&self) -> Vec<ArrayId> {

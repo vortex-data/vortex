@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn test_compress() -> VortexResult<()> {
         let compressor = BtrBlocksCompressorBuilder::empty()
-            .with_new_scheme(&EliasFanoScheme)
+            .with_new_scheme(EliasFanoScheme)
             .build();
         let mut ctx = SESSION.create_execution_ctx();
 

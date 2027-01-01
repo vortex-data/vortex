@@ -4,9 +4,11 @@
 //! Compression context for recursive compression.
 
 use std::fmt;
+use std::sync::Arc;
 
 use vortex_error::VortexExpect;
 
+use crate::compressor::NodeState;
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
@@ -26,6 +28,13 @@ pub struct CompressorContext {
 
     /// Whether we're compressing only to measure a ratio, with the output discarded.
     is_trial: bool,
+
+    /// Whether this call is running inside speculative estimation (including whole-input trials
+    /// whose output may still lose to another scheme).
+    is_estimating: bool,
+
+    /// Per-node state handle for stateful compression, absent during trials or stateless mode.
+    node: Option<Arc<NodeState>>,
 
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
@@ -51,6 +60,8 @@ impl CompressorContext {
         Self {
             is_sample: false,
             is_trial: false,
+            is_estimating: false,
+            node: None,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -74,6 +85,12 @@ impl CompressorContext {
     /// the output that is kept, such as trying a candidate that itself runs nested trials.
     pub fn is_trial(&self) -> bool {
         self.is_trial
+    }
+
+    /// Whether this call is running inside speculative estimation (either a discarded trial or a
+    /// whole-input estimate that has not yet won selection).
+    pub(crate) fn is_estimating(&self) -> bool {
+        self.is_trial || self.is_estimating
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -116,26 +133,59 @@ impl CompressorContext {
         self
     }
 
+    /// Attaches a per-node state handle for stateful compression.
+    pub(crate) fn with_node(mut self, node: Arc<NodeState>) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// Borrows the per-node state handle at this cascade position, if any.
+    pub(crate) fn node(&self) -> Option<&Arc<NodeState>> {
+        self.node.as_ref()
+    }
+
     /// Returns a context marked as compressing a subsample, which is also a trial.
     pub fn with_sampling(mut self) -> Self {
         self.is_sample = true;
-        self.is_trial = true;
-        self
+        self.with_trial()
     }
 
     /// Returns a context marked as a trial whose output is discarded.
     pub fn with_trial(mut self) -> Self {
         self.is_trial = true;
+        self.is_estimating = true;
+        self.node = None;
         self
     }
 
-    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
-    pub(crate) fn fresh_root(&self) -> Self {
+    /// Marks this context as speculative estimation without setting `is_trial` or `is_sample`.
+    pub(crate) fn with_estimating(mut self) -> Self {
+        // The scheme can still lose, so its children must not record winners or advance live
+        // plans before that choice is made.
+        self.node = None;
+        self.is_estimating = true;
+        self
+    }
+
+    /// Returns a fresh root context for a structural child (such as a struct field or list
+    /// element), preserving sampling/trial mode while descending into the child's [`NodeState`].
+    pub(crate) fn structural_child(&self, owner: SchemeId, index: usize) -> Self {
         Self {
             is_sample: self.is_sample,
             is_trial: self.is_trial,
+            is_estimating: self.is_estimating,
+            node: self.node.as_ref().map(|node| node.child(owner, index)),
             ..Self::new()
         }
+    }
+
+    /// Structural root context for list/listview metadata (offsets or sizes), preserving root
+    /// exclusions while tracking state under its own child node.
+    pub(crate) fn list_metadata(&self, index: usize) -> Self {
+        let mut child = self.structural_child(ROOT_SCHEME_ID, index);
+        child.cascade_history.push((ROOT_SCHEME_ID, index));
+        child.allowed_cascading -= 1;
+        child
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is
@@ -148,6 +198,7 @@ impl CompressorContext {
             .allowed_cascading
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
+        self.node = self.node.as_ref().map(|node| node.child(id, child_index));
         self.cascade_history.push((id, child_index));
         self
     }

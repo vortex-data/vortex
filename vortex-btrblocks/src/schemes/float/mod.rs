@@ -71,7 +71,9 @@ mod tests {
             .collect();
         let array = PrimitiveArray::from_iter(values).into_array();
 
-        let compressor = CascadingCompressor::new(vec![&FloatDictScheme, &BITPACKING]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(FloatDictScheme)
+            .with_scheme(BITPACKING);
         let compressed = compressor.compress(&array, &mut ctx)?;
         let dict = compressed
             .as_opt::<Dict>()

@@ -98,7 +98,9 @@ mod tests {
 
     fn assert_1bit_patched_dict(scheme: &'static dyn Scheme, array: ArrayRef) -> VortexResult<()> {
         let mut ctx = SESSION.create_execution_ctx();
-        let compressor = CascadingCompressor::new(vec![scheme, &BITPACKING]);
+        let compressor = CascadingCompressor::empty()
+            .with_scheme(scheme)
+            .with_scheme(BITPACKING);
         let compressed = compressor.compress(&array, &mut ctx)?;
         let dict = compressed.as_opt::<Dict>().expect("expected Dict");
         let packed = dict
@@ -226,8 +228,11 @@ mod tests {
         }
         let array = VarBinViewArray::from_iter_str(data).into_array();
 
-        let runend_compressor =
-            CascadingCompressor::new(vec![&StringDictScheme, &RunEndScheme, &DELTA, &BITPACKING]);
+        let runend_compressor = CascadingCompressor::empty()
+            .with_scheme(StringDictScheme)
+            .with_scheme(RunEndScheme)
+            .with_scheme(DELTA)
+            .with_scheme(BITPACKING);
         let compressed = runend_compressor.compress(&array, &mut ctx)?;
         let dict = compressed.as_opt::<Dict>().expect("expected Dict at root");
         let runend = dict
@@ -241,8 +246,11 @@ mod tests {
         );
         assert_arrays_eq!(compressed, array, &mut ctx);
 
-        let rle_compressor =
-            CascadingCompressor::new(vec![&StringDictScheme, &IntRLEScheme, &DELTA, &BITPACKING]);
+        let rle_compressor = CascadingCompressor::empty()
+            .with_scheme(StringDictScheme)
+            .with_scheme(IntRLEScheme)
+            .with_scheme(DELTA)
+            .with_scheme(BITPACKING);
         let compressed = rle_compressor.compress(&array, &mut ctx)?;
         let dict = compressed.as_opt::<Dict>().expect("expected Dict at root");
         let rle = dict

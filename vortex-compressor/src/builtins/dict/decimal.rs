@@ -251,7 +251,7 @@ mod tests {
         let array = decimal((0..1024).map(|i| distinct[i % 3]), validity).into_array();
 
         let compressed =
-            CascadingCompressor::new(vec![&DecimalDictScheme]).compress(&array, &mut ctx)?;
+            CascadingCompressor::new([DecimalDictScheme]).compress(&array, &mut ctx)?;
 
         assert!(compressed.is::<Dict>(), "{}", compressed.display_tree());
         assert_arrays_eq!(compressed, array, &mut ctx);
@@ -269,7 +269,7 @@ mod tests {
         let array = decimal(raw, Validity::NonNullable).into_array();
 
         let compressed =
-            CascadingCompressor::new(vec![&DecimalDictScheme]).compress(&array, &mut ctx)?;
+            CascadingCompressor::new([DecimalDictScheme]).compress(&array, &mut ctx)?;
         let dict = compressed.as_opt::<Dict>().expect("expected Dict");
         assert_arrays_eq!(
             dict.values(),
@@ -292,7 +292,7 @@ mod tests {
         let array = decimal((0..1024).map(|i| i * 17), Validity::NonNullable).into_array();
 
         let compressed =
-            CascadingCompressor::new(vec![&DecimalDictScheme]).compress(&array, &mut ctx)?;
+            CascadingCompressor::new([DecimalDictScheme]).compress(&array, &mut ctx)?;
 
         assert!(!compressed.is::<Dict>(), "{}", compressed.display_tree());
         Ok(())

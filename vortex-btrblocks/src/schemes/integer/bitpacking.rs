@@ -3,6 +3,8 @@
 
 //! BitPacking integer encoding.
 
+use std::sync::Arc;
+
 use itertools::Itertools;
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
@@ -216,13 +218,16 @@ impl Scheme for BitPackingScheme {
         encodings
     }
 
-    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> &dyn Scheme {
-        match (allowed(&bitpacked_v2_id()), allowed(&integer_patches_id())) {
-            (false, false) => &BITPACKING_V1,
-            (false, true) => &const { Self::v1().with_patched_array() },
-            (true, false) => &const { Self::v2() },
-            (true, true) => &const { Self::v2().with_patched_array() },
+    fn refine(&self, allowed: &dyn Fn(&ArrayId) -> bool) -> Option<Arc<dyn Scheme>> {
+        let mut scheme = if allowed(&bitpacked_v2_id()) {
+            Self::v2()
+        } else {
+            Self::v1()
+        };
+        if allowed(&integer_patches_id()) {
+            scheme = scheme.with_patched_array();
         }
+        Some(Arc::new(scheme))
     }
 
     /// Children: block offsets=0 in v2 mode; patch values=1 with a `Patched` array.
@@ -335,7 +340,9 @@ mod tests {
         let allowed = |id: &ArrayId| {
             (allow_v1 && *id == bitpacked_v1_id()) || (allow_v2 && *id == bitpacked_v2_id())
         };
-        let refined = scheme.refine(&allowed);
+        let refined = scheme
+            .refine(&allowed)
+            .expect("bitpacking refine returns variant");
         assert_eq!(refined.id(), scheme.id());
         let expected: &dyn Scheme = if expect_v2 {
             &BITPACKING_V2

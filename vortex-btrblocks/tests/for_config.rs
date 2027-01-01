@@ -113,8 +113,8 @@ fn compress_roundtrip(
 /// Only FoR and BitPacking, with every serialized ID allowed, so FoR refines to v2.
 fn for_only() -> BtrBlocksCompressorBuilder {
     BtrBlocksCompressorBuilder::empty()
-        .with_new_scheme(&FOR_V1)
-        .with_new_scheme(&BITPACKING)
+        .with_new_scheme(FOR_V1)
+        .with_new_scheme(BITPACKING)
 }
 
 #[rstest]

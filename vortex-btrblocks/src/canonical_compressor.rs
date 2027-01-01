@@ -53,6 +53,12 @@ impl BtrBlocksCompressor {
         BtrBlocksCompressorBuilder::from_session(session).build()
     }
 
+    /// Creates a compressor with the same configuration and empty learned state, for another column
+    /// or another write.
+    pub fn fork_column(&self) -> Self {
+        Self(self.0.fork_column())
+    }
+
     /// Compresses an array using BtrBlocks-inspired compression.
     pub fn compress(&self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.0.compress(array, ctx)
