@@ -37,6 +37,10 @@ mod validation_tests;
 #[cfg(any(test, feature = "_test-harness"))]
 pub mod dict_test;
 
+pub mod bitmap_indices;
+pub use bitmap_indices::BitmapIndices;
+pub use bitmap_indices::BitmapIndicesArray;
+
 pub mod bool;
 pub use bool::Bool;
 pub use bool::BoolArray;
@@ -152,6 +156,7 @@ pub use widen::Widen;
 pub use widen::WidenArray;
 
 pub(crate) fn initialize(session: &VortexSession) {
+    bitmap_indices::initialize(session);
     bool::initialize(session);
     chunked::initialize(session);
     constant::initialize(session);
@@ -186,6 +191,7 @@ pub(crate) fn initialize(session: &VortexSession) {
 /// [`scalar_fn::initialize`].
 fn register_executes(session: &VortexSession) {
     let kernels = session.kernels();
+    kernels.register_execute(BitmapIndices);
     kernels.register_execute(Bool);
     kernels.register_execute(Chunked);
     kernels.register_execute(Constant);
