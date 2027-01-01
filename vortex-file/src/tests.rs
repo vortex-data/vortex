@@ -83,6 +83,7 @@ use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
+use vortex_array::serde::SerializeOptions;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
 use vortex_array::stream::ArrayStreamAdapter;
@@ -135,11 +136,13 @@ use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
+use vortex_layout::layouts::chunked::ChunkedLayout;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::constant::ConstantStrategy;
 use vortex_layout::layouts::dict::DictLayoutEncoding;
 use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::flat::FlatLayout;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex_layout::layouts::table::TableStrategy;
 use vortex_layout::layouts::zoned::LegacyStats;
@@ -147,6 +150,7 @@ use vortex_layout::layouts::zoned::Zoned;
 use vortex_layout::layouts::zoned::writer::ZoneMapOptions;
 use vortex_layout::layouts::zoned::writer::ZonedLayoutOptions;
 use vortex_layout::layouts::zoned::writer::ZonedStrategy;
+use vortex_layout::plan::physical::SegmentScan;
 use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
@@ -154,6 +158,7 @@ use vortex_layout::scan::v2::ScanBuilder as V2ScanBuilder;
 use vortex_layout::session::LayoutSession;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
+use vortex_session::registry::ReadContext;
 use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
@@ -3296,6 +3301,99 @@ async fn file_footer_contains_is_compound_sorted() -> VortexResult<()> {
         root_stats.get(&aggregate),
         Precision::exact(Scalar::bool(true, Nullability::NonNullable)),
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_custom_raw_segment_passthrough() -> VortexResult<()> {
+    let source = PrimitiveArray::from_iter([1i64, 2, 3]).into_array();
+    let mut src_buf = ByteBufferMut::empty();
+    // Put the primitive encoding at index zero, ahead of the sorted session IDs.
+    let primitive = source.encoding_id();
+    SESSION
+        .write_options()
+        .write_custom(
+            &mut src_buf,
+            Some(ReadContext::new(vec![primitive])),
+            move |ctx, sink, mut seq| async move {
+                let buffers = source.serialize_with_fallback(
+                    ctx.array_ctx(),
+                    &SESSION,
+                    &SerializeOptions::default(),
+                )?;
+                let id = sink.write(seq.advance(), buffers).await?;
+                let layout = FlatLayout::new(
+                    source.len() as u64,
+                    source.dtype().clone(),
+                    id,
+                    ReadContext::new(ctx.array_ctx().to_ids()),
+                );
+                Ok((layout.into_layout(), None))
+            },
+        )
+        .await?;
+
+    let src_file = SESSION.open_options().open_buffer(src_buf.freeze())?;
+    let src_read_ctx = src_file.footer().array_read_ctx().clone();
+    assert_eq!(src_read_ctx.resolve(0), Some(primitive));
+    let src_plan = src_file.footer().layout().new_plan()?;
+    let seg_scan = src_plan
+        .slot_required(0)?
+        .as_opt::<SegmentScan>()
+        .vortex_expect("flat layout lowers to Filter(SegmentScan)")
+        .clone();
+    let seg_id = seg_scan.data().segment_id();
+    let array_tree = seg_scan.data().array_tree().cloned();
+    let alignment = src_file.footer().segment_map()[*seg_id as usize].alignment;
+
+    let mut dst_buf = ByteBufferMut::empty();
+    let src_segments = src_file.segment_source();
+    let dtype = src_file.dtype().clone();
+    let row_count = src_file.row_count();
+
+    SESSION
+        .write_options()
+        .write_custom(
+            &mut dst_buf,
+            Some(src_read_ctx),
+            move |dst_ctx, dst_sink, mut seq_ptr| async move {
+                let raw = src_segments
+                    .request(seg_id)
+                    .await?
+                    .try_into_host_sync()?
+                    .aligned(alignment);
+                let new_seg_id = dst_sink.write(seq_ptr.advance(), vec![raw]).await?;
+                let extra = PrimitiveArray::from_iter([4i64, 5]).into_array();
+                let buffers = extra.serialize_with_fallback(
+                    dst_ctx.array_ctx(),
+                    &SESSION,
+                    &SerializeOptions::default(),
+                )?;
+                let extra_id = dst_sink.write(seq_ptr.advance(), buffers).await?;
+                let ctx = ReadContext::new(dst_ctx.array_ctx().to_ids());
+                let copied = FlatLayout::new_with_metadata(
+                    row_count,
+                    dtype.clone(),
+                    new_seg_id,
+                    ctx.clone(),
+                    array_tree,
+                );
+                let added = FlatLayout::new(extra.len() as u64, dtype.clone(), extra_id, ctx);
+                let chunks = vec![copied.into_layout(), added.into_layout()];
+                Ok((ChunkedLayout::from_chunks(dtype, chunks), None))
+            },
+        )
+        .await?;
+
+    let dst_file = SESSION.open_options().open_buffer(dst_buf.freeze())?;
+    assert_eq!(
+        dst_file.footer().array_read_ctx().ids(),
+        src_file.footer().array_read_ctx().ids()
+    );
+    let expected = PrimitiveArray::from_iter([1i64, 2, 3, 4, 5]).into_array();
+    let actual = dst_file.scan()?.into_array_stream()?.read_all().await?;
+    assert_arrays_eq!(actual, expected, &mut SESSION.create_execution_ctx());
 
     Ok(())
 }
