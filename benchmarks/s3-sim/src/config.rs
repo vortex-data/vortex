@@ -12,8 +12,10 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Constant latency plus transfer time (default 26 ms and 125 MiB/s).
+    /// Replay joint GET phase observations by size and load (default Vortex S3).
     #[default]
+    Empirical,
+    /// Constant latency plus transfer time (default 26 ms and 125 MiB/s).
     Fixed,
     /// Independent operation latency tables and a constant transfer rate.
     Distribution,
@@ -21,13 +23,13 @@ pub enum Mode {
     Local,
 }
 
-/// Simulation settings. The default uses fixed latency and bandwidth.
+/// Simulation settings. The default uses the bundled Vortex S3 observations.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Request timing model.
     pub mode: Mode,
-    /// JSON profile for distribution mode.
+    /// JSON profile for empirical or distribution mode.
     pub profile: Option<PathBuf>,
     /// Override GET header latency (and fixed-mode metadata defaults), in milliseconds.
     pub latency_ms: Option<u32>,
@@ -35,15 +37,15 @@ pub struct Config {
     pub head_latency_ms: Option<u32>,
     /// Override latency per LIST page in milliseconds.
     pub list_latency_ms: Option<u32>,
-    /// Override per-stream rate in MiB/s.
+    /// Override per-stream rate in MiB/s. In empirical mode this caps sampled throughput.
     pub connection_mib_s: Option<NonZeroU32>,
     /// Share an optional GET bandwidth budget across all streams in MiB/s.
     pub total_mib_s: Option<NonZeroU32>,
     /// Concurrent simulated requests, including those streaming a body (default 128).
     pub max_connections: Option<NonZeroUsize>,
-    /// Additional network effects. Disabled by default.
+    /// Additional network effects. Empirical profiles can supply connection setup.
     pub network: Network,
-    /// Deterministic draw seed (default 20261027).
+    /// Deterministic draw seed (default from profile or 20261027).
     pub seed: Option<u64>,
 }
 
@@ -66,7 +68,7 @@ impl Table {
         let table: Self = match (config.mode, &config.profile) {
             (Mode::Distribution, Some(path)) => serde_json::from_slice(&std::fs::read(path)?)?,
             (Mode::Fixed | Mode::Local, Some(_)) => {
-                anyhow::bail!("profile requires distribution mode")
+                anyhow::bail!("profile requires empirical or distribution mode")
             }
             _ => serde_json::from_str(include_str!("../profiles/s3-standard.json"))?,
         };
@@ -84,7 +86,7 @@ impl Table {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Network {
-    /// Extra latency on first use of each simulated pool slot.
+    /// Extra latency on first use of each simulated pool slot. Zero overrides a learned cost.
     pub connection_setup_ms: Option<u32>,
     /// Maximum persistent latency penalty per simulated connection.
     pub connection_jitter_ms: Option<u32>,

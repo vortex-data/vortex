@@ -315,7 +315,7 @@ mod tests {
                 .is_err()
         );
         drop(stream);
-        assert_eq!(store.metrics().active, 0);
+        assert_eq!(store.metrics().active_gets, 0);
         let start = Instant::now();
         store.get_range(&key, 0..131072).await?;
         elapsed(start, 145);
@@ -429,6 +429,133 @@ mod tests {
             0
         );
         assert_eq!(store.metrics().list, 3);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn profile_setup_applies_once_per_slot_unless_overridden() -> anyhow::Result<()> {
+        let profile = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            profile.path(),
+            serde_json::to_vec(&serde_json::json!({
+                "profile_version": 2, "seed": 1, "connection_setup_ms": 24,
+                "training": {"measurement_windows": [["test", 1], ["test", 2]]},
+                "bands": [{"max_bytes": 4096, "observations": 1,
+                    "samples": [[10000, 0, 0, 4096, 1, 4096]], "concurrency": []}]
+            }))?,
+        )?;
+        for (setup, first_ms) in [(None, 34), (Some(0), 10), (Some(8), 18)] {
+            let store = store(Config {
+                profile: Some(profile.path().into()),
+                network: Network {
+                    connection_setup_ms: setup,
+                    ..Default::default()
+                },
+                ..Config::default()
+            })
+            .await?;
+            for ms in [first_ms, 10] {
+                let start = Instant::now();
+                store.get_range(&Path::from("a/one"), 0..4096).await?;
+                elapsed(start, ms);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn steady_state_burst_uses_the_shared_load_band() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profile.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "profile_version": 1, "seed": 1, "steady_state": true,
+                "training": {"measurement_windows": [["test", 1], ["test", 2]]},
+                "bands": [{"max_bytes": 1024, "observations": 2,
+                    "samples": [[10000, 0, 0, 128, 1],[30000, 0, 0, 128, 1]],
+                    "concurrency": [
+                        {"max_inflight": 1, "observations": 1, "samples": [[10000, 0, 0, 128, 1]]},
+                        {"max_inflight": 4, "observations": 1, "samples": [[30000, 0, 0, 128, 1]]}
+                    ]}]
+            }))?,
+        )?;
+        let store = store(Config {
+            profile: Some(path),
+            ..Config::default()
+        })
+        .await?;
+        let key = Path::from("a/one");
+        let start = Instant::now();
+        tokio::try_join!(
+            store.get_range(&key, 0..128),
+            store.get_range(&key, 128..256)
+        )?;
+        elapsed(start, 30);
+        let start = Instant::now();
+        store.get_range(&key, 0..128).await?;
+        elapsed(start, 10);
+        assert_eq!(store.metrics().get_bands, [1, 2, 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_chunk_can_split_or_span_frames() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profile.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "profile_version": 2, "seed": 1,
+                "training": {"measurement_windows": [["test", 1], ["test", 2]]},
+                "bands": [{"max_bytes": 4096, "observations": 1,
+                    "samples": [[10000, 1000, 9000, 4096, 1, 1024]], "concurrency": []},
+                    {"max_bytes": 32768, "observations": 1,
+                    "samples": [[10000, 5000, 80000, 32768, 1, 16384]], "concurrency": []}]
+            }))?,
+        )?;
+        let store = store(Config {
+            profile: Some(path),
+            ..Config::default()
+        })
+        .await?;
+        let start = Instant::now();
+        let mut small = store
+            .get_opts(
+                &Path::from("a/one"),
+                object_store::GetOptions {
+                    range: Some((0..4096).into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_stream();
+        for (bytes, ms) in [(1024, 11), (3072, 20)] {
+            assert_eq!(
+                small.try_next().await?.map(|frame| frame.len()),
+                Some(bytes)
+            );
+            elapsed(start, ms);
+        }
+        assert!(small.try_next().await?.is_none());
+        let start = Instant::now();
+        let mut stream = store
+            .get_opts(
+                &Path::from("a/one"),
+                object_store::GetOptions {
+                    range: Some((0..32768).into()),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .into_stream();
+        for ms in [15, 15, 55, 95] {
+            assert_eq!(
+                stream.try_next().await?.map(|frame| frame.len()),
+                Some(8192)
+            );
+            elapsed(start, ms);
+        }
         Ok(())
     }
 

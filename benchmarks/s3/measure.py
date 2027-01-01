@@ -39,8 +39,14 @@ def wait_until(target: float):
 
 
 def read_window(path: Path) -> tuple[dict, list[dict]]:
+    environment, rows, _ = read_trace(path)
+    return environment, rows
+
+
+def read_trace(path: Path) -> tuple[dict, list[dict], list[dict]]:
+    """Validate one complete sweep and return its environment, summaries and raw records."""
     records = [json.loads(line) for line in path.read_text().splitlines() if line]
-    if not records or records[0].get("kind") != "environment" or records[0].get("schema_version") != 1:
+    if not records or records[0].get("kind") != "environment" or records[0].get("schema_version") not in (1, 2):
         raise ValueError("Missing versioned measurement environment")
     if records[-1].get("kind") != "complete" or records[-1].get("errors") != 0:
         raise ValueError("Incomplete or failed measurement; do not train on this window")
@@ -106,7 +112,7 @@ def read_window(path: Path) -> tuple[dict, list[dict]]:
             row[field + "_p90_ms"] = quantile(timings, 0.9)
         row["aggregate_mib_per_second"] = cell["bytes"] / 1048576 / cell["seconds"]
         rows.append(row)
-    return environment, rows
+    return environment, rows, records
 
 
 def configuration(args: argparse.Namespace) -> dict:

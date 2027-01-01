@@ -34,7 +34,7 @@ then obtains fresh credentials before collecting that window. Python inherits th
 credentials; it does not fetch tokens, assume roles or write credential files. Standalone multi-window
 runs use the caller's standard AWS credential provider, which must remain valid for the study.
 
-Each JSONL starts with a **schema version 1 environment**: actual CI run/attempt and commit,
+Each JSONL starts with a version 2 environment record containing the CI run, attempt, commit,
 measurement window ID, source, hardware/region/availability zone, CPU/memory, seed, probe configuration,
 and the complete object size/ETag/version manifest. It also identifies local smoke tests and custom
 endpoints so a learner can reject them as real-S3 training inputs. Credentials are excluded.
@@ -125,3 +125,40 @@ custom JSON file of the same shape specified by `profile`. Use `local` alone
 to disable pacing. See [Config and Network](../s3-sim/src/config.rs) for tuning options.
 Logical connections and prefix groups let you test sensitivity to contention.
 They do not identify real S3 partitions. Writes pass through to the backing store.
+
+### Learning and replay
+
+The default `empirical` mode samples GET header delay, first-byte gap and
+remaining transfer time together by range size and concurrent GET count.
+The [bundled profile](../s3-sim/profiles/ci-us-east-1-c8gd16.json) comes from Vortex
+experiments [#10975](https://github.com/vortex-data/vortex/pull/10975) and
+[#10976](https://github.com/vortex-data/vortex/pull/10976) in us-east-1.
+It has no HEAD or LIST observations, so those use the S3 Standard table.
+Specify `{"mode":"fixed"}` to use the fixed defaults above.
+
+To train on two or more distinct real S3 measurement windows from the
+same hardware, region and commit, use the JSONL files from S3 Measurements.
+
+```bash
+python3 benchmarks/s3/learn.py window1.jsonl window2.jsonl --output profile.json
+echo '{"mode":"empirical","profile":"profile.json"}' > simulation.json
+export VORTEX_SIM_S3_CONFIG=$PWD/simulation.json
+```
+
+For a profile that includes connection setup, pass `--behavior-samples 24`
+to each `s3-measure` run on a flat prefix with two or more objects of at
+least 1 MiB each. The learner takes the median of the paired first and
+second 4 KiB GET time differences. This includes SDK initialization.
+Replay charges it once per new pool slot. Set `network.connection_setup_ms`
+to override the fitted cost, or to zero to disable it. Older profiles and
+the bundled baseline have no setup cost.
+
+Trace version 2 records first-chunk size and mixes the round into the high
+bits of the range seed. Version 1 remains readable. The learner keeps joint
+phase timings, weighted by completed GET count, including the slowest 0.1%
+of requests individually. These include SDK overhead and any retries.
+The simulator samples requests independently, so it cannot reproduce
+correlated stalls. Each profile records whether sweeps shared a host.
+
+Keep evaluation scans out of training. A per-stream limit in empirical mode
+caps the sampled transfer rate. Extra jitter and cold penalties are opt-in.
