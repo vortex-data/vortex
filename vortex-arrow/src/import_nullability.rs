@@ -30,9 +30,18 @@ pub(crate) fn import_leaf(
     nullable: bool,
     import: impl FnOnce(Validity) -> ArrayRef,
 ) -> VortexResult<ArrayRef> {
+    try_import_leaf(arrow_nulls, nullable, |validity| Ok(import(validity)))
+}
+
+/// Fallible counterpart to [`import_leaf`].
+pub(crate) fn try_import_leaf(
+    arrow_nulls: Option<&NullBuffer>,
+    nullable: bool,
+    import: impl FnOnce(Validity) -> VortexResult<ArrayRef>,
+) -> VortexResult<ArrayRef> {
     let needs_fill = !nullable && arrow_nulls.is_some_and(|nulls| nulls.null_count() > 0);
     let validity = nulls(arrow_nulls, nullable || needs_fill)?;
-    let array = import(validity);
+    let array = import(validity)?;
     if !needs_fill {
         return Ok(array);
     }
