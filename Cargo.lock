@@ -12179,6 +12179,7 @@ dependencies = [
  "vortex-mask",
  "vortex-session",
  "vortex-temporal",
+ "vortex-utils",
  "vortex-uuid",
 ]
 

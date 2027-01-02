@@ -21,6 +21,7 @@ use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::list::ListArraySlotsExt;
 use vortex_array::arrays::masked::MaskedArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::varbinview::ResolvedViews;
 use vortex_array::arrays::variant::VariantArraySlotsExt;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
@@ -31,6 +32,8 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::Mask;
+use vortex_utils::aliases::hash_map::Entry;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ParquetVariant;
 use crate::ParquetVariantArray;
@@ -94,29 +97,73 @@ fn field_metadata(
             return Ok(original.clone());
         }
     }
-    extend_metadata(
-        original,
-        valid,
-        |row| {
-            fields
-                .iter()
-                .filter(move |(_, present)| present.value(row))
-                .map(|(name, _)| name.as_ref())
-        },
-        ctx,
-    )
+
+    let metadata = original.clone().execute::<VarBinViewArray>(ctx)?;
+    let views = metadata.resolved_views();
+    let start = if original.as_constant().is_some() {
+        // The shared dictionary already failed the coverage check.
+        0
+    } else {
+        covered_prefix(&views, valid, fields)?
+    };
+    if start == valid.len() {
+        return Ok(original.clone());
+    }
+    extend_metadata(original, &views, valid, start, |row| {
+        fields
+            .iter()
+            .filter(move |(_, present)| present.value(row))
+            .map(|(name, _)| name.as_ref())
+    })
+}
+
+/// Number of leading rows whose dictionaries already contain every name they use.
+/// Interleaved objects can share a dictionary without sharing the same fields.
+fn covered_prefix(
+    views: &ResolvedViews<'_>,
+    valid: &Mask,
+    fields: &[(FieldName, Mask)],
+) -> VortexResult<usize> {
+    // One bit per distinct dictionary in each field's word. On high-cardinality
+    // input, resume ordinary extension at the first dictionary that doesn't fit.
+    let mut dictionaries = HashMap::<&[u8], (u64, VariantMetadata<'_>)>::default();
+    let mut checked = vec![0u64; fields.len()];
+    for (row, valid) in valid.iter().enumerate() {
+        if !valid {
+            continue;
+        }
+        let bytes = views.bytes(row);
+        let next = dictionaries.len();
+        let (bit, dict) = match dictionaries.entry(bytes) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if next == u64::BITS as usize {
+                    return Ok(row);
+                }
+                entry.insert((1u64 << next, VariantMetadata::try_new(bytes)?))
+            }
+        };
+        for ((name, present), seen) in fields.iter().zip(&mut checked) {
+            if *seen & *bit == 0 && present.value(row) {
+                if dict.get_entry(name.as_ref()).is_none() {
+                    return Ok(row);
+                }
+                *seen |= *bit;
+            }
+        }
+    }
+    Ok(valid.len())
 }
 
 fn extend_metadata<'a, I: Iterator<Item = &'a str>>(
     original: &ArrayRef,
+    views: &ResolvedViews<'_>,
     valid: &Mask,
+    start: usize,
     names: impl Fn(usize) -> I,
-    ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let metadata = original.clone().execute::<VarBinViewArray>(ctx)?;
-    let views = metadata.resolved_views();
     let mut updates = Vec::new();
-    for (row, valid) in valid.iter().enumerate() {
+    for (row, valid) in valid.iter().enumerate().skip(start) {
         if !valid {
             continue;
         }
@@ -239,11 +286,13 @@ pub(crate) fn nested_metadata(
         .into_iter()
         .map(owner_names)
         .collect::<VortexResult<Vec<_>>>()?;
+    let metadata = core.metadata().clone().execute::<VarBinViewArray>(ctx)?;
     mask(extend_metadata(
         core.metadata(),
+        &metadata.resolved_views(),
         &valid,
+        0,
         |row| rows[row].iter().map(FieldName::as_ref),
-        ctx,
     )?)
 }
 
